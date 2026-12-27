@@ -279,7 +279,7 @@ fn show_rename_entry(
         return;
     }
     if rename {
-        let new_name = state.overlay_query.trim().to_owned();
+        let new_name = std::mem::take(&mut state.overlay_query);
         state.overlay = Overlay::None;
         if workspace_label {
             if let Err(err) = state.rename_workspace_folder(path, &new_name) {
@@ -287,25 +287,9 @@ fn show_rename_entry(
             }
             return;
         }
-        if new_name.is_empty() {
-            return;
-        }
-        if let Some(parent) = path.parent() {
-            let dest = parent.join(new_name);
-            match vsr_workspace::rename_entry(path, &dest, false) {
-                Ok(()) => {
-                    if let (Some(root), Some(tree)) =
-                        (state.workspace_root.clone(), &mut state.file_tree)
-                    {
-                        let _ = tree.refresh_dir(&root);
-                        state.spawn_file_index(&root);
-                    }
-                    state.toast(NotificationLevel::Info, "Renamed");
-                }
-                Err(err) => {
-                    state.toast(NotificationLevel::Error, format!("Rename failed: {err}"));
-                }
-            }
+        match state.rename_explorer_entry(path, &new_name) {
+            Ok(()) => state.toast(NotificationLevel::Info, "Renamed"),
+            Err(err) => state.toast(NotificationLevel::Error, format!("Rename failed: {err}")),
         }
     }
 }

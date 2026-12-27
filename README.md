@@ -124,6 +124,8 @@ Build `dev` from source to try these changes. The [stable downloads](https://git
 
 **Switching projects** — Open files outside the active roots follow your User settings for Auto Save, trailing whitespace and the final newline. Save As uses the rules of the destination. Settings for the new folder can still change how the window looks.
 
+**Explorer rename** — Renaming a file or folder keeps open buffers and their unsaved changes. The next Save goes to the new path. Resolve external changes and name collisions first. On a case-insensitive drive use a distinct intermediate name for a case-only rename.
+
 ### New in 0.2.1
 
 Workspace Replace All now applies only the lines shown in its preview. Older versions could also replace across a line break. If you use regular expressions across a workspace, upgrade before applying changes.

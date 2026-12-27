@@ -35,6 +35,7 @@ use crate::snippets::{
 use crate::theme::ThemePalette;
 
 pub(crate) mod breakpoints;
+mod rename;
 mod saving;
 mod split;
 pub(crate) mod watches;
