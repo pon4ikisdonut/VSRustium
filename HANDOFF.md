@@ -1,7 +1,7 @@
 # VSRustium — Engineering Handoff & Parity Snapshot
 
 > **Purpose:** Self-contained context transfer document so any engineer or AI model can pick up **VSRustium** cold with zero lost context.  
-> **Last Updated:** 2026-12-27 (Phase 3 working tree: advanced LSP/DAP, Replace/conflicts, incremental sync and CI; uncommitted)  
+> **Last Updated:** 2026-12-27 (Phase 3 committed and pushed; current release `0.1.2`)
 > **Maintainer Role:** `@handoff` (exclusive owner of `HANDOFF.md`; never edits code, manifests, or git state)
 
 ---
@@ -10,11 +10,11 @@
 
 | Field | Value |
 | --- | --- |
-| **Project Name** | VSRustium (`v0.1.0`) |
+| **Project Name** | VSRustium (`v0.1.2`) |
 | **Design Goal** | 1:1 Visual Studio Code fidelity in pure native Rust — faster startup, lower RAM, zero Electron / zero Node.js runtime |
 | **GitHub Repository** | `https://github.com/pon4ikisdonut/VSRustium` (public, `origin` configured) |
 | **Local Path** | `/home/pon4ikisdonut/agravity/VSRustium` |
-| **Git State** | Branch `main` tracking `origin/main`; v0.1.0 **`1657dde`** (`#34`) → Phase 2 **`d567f36`** (`#50`) → copyright **`551e34a`** (`#60`, `chore: set copyright and author to pon4ikisdonut`) |
+| **Git State** | Branch `main` tracking `origin/main`; current release **`0.1.2`**, with Phase 3 editor/LSP/DAP integrations and CI fixes committed and pushed |
 | **Codebase Size** | **28,962 lines** of Rust across 9 workspace crates (up from 22,811 in v0.1.0; see Section 4) |
 | **Toolchain** | `rustc 1.100.1 (20ddd0171 2026-11-25)` / `cargo 1.100.1 (3acc79c0c 2026-11-05)` |
 | **Edition / MSRV** | Rust `edition = "2021"`, `rust-version = "1.91"`, `resolver = "2"` |
@@ -328,12 +328,12 @@ ls -lh target/release/vsr-app
 
 ### Phase 3 working tree update (2026-12-27)
 
-- Implemented in the working tree; no commit or push was performed. Multiple focused subagents implemented and reviewed the changes; final independent review reported no Critical or Important blockers.
+- Implemented, reviewed, committed and pushed. Multiple focused subagents implemented and reviewed the changes; final independent review reported no Critical or Important blockers.
 - **Keybindings and snippets:** context-aware `keybindings.json` dispatch with chord/context handling and terminal-focus regressions fixed; snippet loading, scoped expansion, type-then-Tab navigation and offset reconciliation are wired into the editor.
 - **Replace and file safety:** Replace in Files preview/apply UI, expected-only checked replacements, per-operation cancellation reporting, snapshot conflict detection, clean-buffer reload and explicit overwrite-anyway flow are implemented. External non-cooperating writers can still race the final rename.
 - **LSP/DAP:** ordered full/incremental `didChange` with an exact UTF-16 journal and full-sync fallback; signature help, references, rename, code actions and document symbols have backend/state/UI pickers with stale-request and workspace-edit validation. DAP controls, conditional breakpoint library support, live host, Debug Console REPL, variables/stack UI and real focus handling are wired.
 - **Dark Modern/config:** remaining pixel/layout deltas, typed color mappings, minimap settings/UI/width, theme `include` chaining and deterministic `semanticTokenColors` parsing/conservative rendering are implemented.
-- **CI:** Linux checks retained and macOS/Windows matrix plus MSRV `1.91` jobs added in `.github/workflows/ci.yml`; workflow execution on those platforms is not locally verified. Windows fixes include canonical path/URI handling, deterministic Git line endings, Unix-only PTY integration tests, and Windows lock-contention error mapping. Pushes to `main` with `[BUILD]` in the commit message run the release job: patch version bump, release build/smoke test, artifact upload, and a `[skip ci]` version commit pushed back to `main` (see `README.md`).
+- **CI:** Linux, macOS, Windows and MSRV `1.91` jobs are green on GitHub Actions. Windows fixes include canonical path/URI handling, deterministic Git line endings, Unix-only PTY integration tests, and Windows lock-contention error mapping. Pushes to `main` with `[BUILD]` in the commit message run the release job: patch version bump, release build/smoke test, artifact upload, and a `[skip ci]` version commit pushed back to `main` (see `README.md`). The `0.1.2` release flow and artifact upload were verified.
 - **Verification:** `cargo fmt --all -- --check` passed; `cargo clippy --workspace --all-targets --locked -- -D warnings` passed; `cargo test --workspace --locked` passed with zero failures. Debug and release `--version`/`--smoke-test` passed (`OK (themes=4, commands=70, lsp_specs=9, extensions=0)`). Local release build completed in about 1m12s; `target/release/vsr-app` is 29 MiB, with approximately 2.3ms `--version` and 29.2ms `--smoke-test` startup timings on this host.
 - **Remaining limitations:** GUI visual inspection is blocked by the environment's glutin/X11 configuration error; full LSP semantic-token modifiers/fontStyle/server semantic tokens, command-only code-action execution, automatic signature-help triggering, DAP `launch.json` and F5/F10/F11 keybindings, mirrored snippet tabstops, packaging/cargo-deny and cross-platform CI execution remain follow-ups.
 
