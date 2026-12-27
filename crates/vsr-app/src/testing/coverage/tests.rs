@@ -1,3 +1,5 @@
+mod measured;
+
 use super::*;
 use crate::testing::Explorer;
 use std::{fs, time::Duration};

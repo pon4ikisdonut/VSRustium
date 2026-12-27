@@ -49,7 +49,7 @@ fn selection<'a>(model: &'a Explorer, state: &VsrAppState) -> Result<&'a TestId,
     Ok(id)
 }
 
-fn executable(command: &str, cwd: &Path) -> Result<String, String> {
+pub(super) fn executable(command: &str, cwd: &Path) -> Result<String, String> {
     if command.is_empty() || command.starts_with('-') || command.chars().any(char::is_control) {
         return Err("Choose an executable without command-line arguments.".into());
     }
@@ -67,7 +67,7 @@ fn executable(command: &str, cwd: &Path) -> Result<String, String> {
     let path = std::path::absolute(path).map_err(|err| err.to_string())?;
     #[cfg(windows)]
     if path.extension().is_none_or(|ext| !ext.eq_ignore_ascii_case("exe")) {
-        return Err("Debug Test requires an .exe interpreter and adapter.".into());
+        return Err("Choose a Windows .exe executable.".into());
     }
     Ok(command_path(&path)?.into_owned())
 }

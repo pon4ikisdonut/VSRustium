@@ -9,6 +9,36 @@ if action == "debug" and (len(ids) != 1 or not ids[0].strip() or ids[0].lstrip()
     sys.exit("Debug Test requires one test ID.")
 requested = set(ids)
 root = Path.cwd().resolve()
+measuring = action == "coverage"
+protocol = None
+
+
+class CoverageStream:
+    """Use only the inherited, anonymous file. Project stdout goes to the log pipe."""
+    def __init__(self):
+        import os
+        self.file = os.fdopen(os.dup(1), "wb")
+        os.dup2(2, 1)
+        self.left = 4 * 1024 * 1024
+
+    def write(self, text):
+        data = text.encode("utf-8")
+        if len(data) > self.left:
+            raise ValueError("Test results or LCOV exceed the coverage size limit.")
+        self.left -= len(data)
+        self.file.write(data)
+        return len(text)
+
+    def flush(self):
+        self.file.flush()
+
+
+if measuring:
+    protocol = CoverageStream()
+    expected = json.load(sys.stdin)
+    if not expected or not isinstance(expected, dict):
+        sys.exit("Coverage requires a test selection.")
+    requested = set(expected)
 
 
 def source(filename, line):
@@ -20,13 +50,23 @@ def source(filename, line):
             pass
 
 
+def exact_selection(items):
+    found = set()
+    for name, filename, line in items:
+        location = source(filename, line)
+        if not location or name in found or expected.get(name) != [str(Path(location["path"])), line]:
+            return False
+        found.add(name)
+    return found == requested
+
+
 def emit(name, status, filename=None, line=None, failure=None):
     if action == "debug":
         return  # The debug console already shows the framework's own output.
     item = {"name": name, "status": status, "source": source(filename, line)}
     if failure:
         item["failure"] = failure
-    print("\nVSR:" + json.dumps(item, separators=(",", ":")), flush=True)
+    print("\nVSR:" + json.dumps(item, separators=(",", ":")), file=protocol, flush=True)
 
 
 def run_unittest():
@@ -40,13 +80,13 @@ def run_unittest():
             else:
                 yield case
 
-    def report(case, status, failure=None):
+    def location(case):
         method = getattr(case, getattr(case, "_testMethodName", ""), None)
         code = getattr(inspect.unwrap(method), "__code__", None)
-        if code is None:
-            emit(case.id(), status, failure=failure)
-        else:
-            emit(case.id(), status, code.co_filename, code.co_firstlineno, failure)
+        return (code.co_filename, code.co_firstlineno) if code else (None, None)
+
+    def report(case, status, failure=None):
+        emit(case.id(), status, *location(case), failure)
 
     loader = unittest.TestLoader()
     suite = loader.discover(".")
@@ -62,6 +102,8 @@ def run_unittest():
             sys.exit("Test not found. Discover again.")
         if action == "debug" and suite.countTestCases() != 1:
             sys.exit("Ambiguous test ID. Discover again.")
+        if measuring and not exact_selection((case.id(), *location(case)) for case in suite):
+            sys.exit("Coverage selection changed or is ambiguous. Discover again.")
 
     class Results(unittest.TextTestResult):
         def startTest(self, test):
@@ -129,6 +171,7 @@ def run_pytest():
                 config.hook.pytest_deselected(items=others)
                 items[:] = [item for item in items if item.nodeid in requested]
 
+        @pytest.hookimpl(trylast=True)
         def pytest_collection_finish(self, session):
             if action == "debug" and (len(session.items) != 1 or session.items[0].nodeid not in requested):
                 pytest.exit("Expected one matching test. Discover again.", returncode=4)
@@ -138,6 +181,10 @@ def run_pytest():
                 self.locations[item.nodeid] = source
                 if action == "list":
                     emit(item.nodeid, "ready", *source)
+            if measuring and not exact_selection(
+                (item.nodeid, *self.locations[item.nodeid]) for item in session.items
+            ):
+                pytest.exit("Coverage selection changed or is ambiguous. Discover again.", returncode=4)
 
         def pytest_runtest_logreport(self, report):
             name = report.nodeid
@@ -163,7 +210,47 @@ def run_pytest():
         options.append("--collect-only")
     elif action == "debug":
         options.append("--capture=no")
+    elif measuring:
+        # Do not let project addopts start another coverage writer or distribute the run.
+        options.extend(["-o", "addopts=", "-p", "no:cov", "-p", "no:cacheprovider", "-p", "no:xdist"])
     return int(pytest.main(options, plugins=[Reporter()]))
 
 
-sys.exit(run_pytest() if provider == "pytest" else run_unittest())
+def run_with_coverage(run):
+    import contextlib
+    import os
+    # -I keeps local coverage.py files and PYTHONPATH out of this import.
+    try:
+        import coverage
+    except ImportError:
+        sys.exit("Install coverage.py with LCOV support in " + sys.executable)
+    if not hasattr(getattr(coverage, "Coverage", None), "lcov_report"):
+        sys.exit("Upgrade coverage.py for LCOV support in " + sys.executable)
+    tracer = coverage.Coverage(config_file=False, data_file=None)
+    sys.path.insert(0, str(root))
+    tracer.start()
+    result = run()
+    tracer.stop()
+    if result not in (0, 1):
+        return result
+    protocol.write("\nVSR-LCOV\n")
+    protocol.flush()
+    protocol.left = 16 * 1024 * 1024
+    try:
+        os.chdir(root)
+        files = [name for name in tracer.get_data().measured_files()
+                 if Path(name).is_relative_to(root) and Path(name).resolve().is_relative_to(root)]
+        if not files:
+            raise ValueError("No measured Python files in the active folder.")
+        with contextlib.redirect_stdout(protocol):
+            tracer.lcov_report(morfs=files, outfile="-")
+        protocol.file.write(b"\nVSR-END\n")
+    except Exception as error:
+        print("Cannot generate LCOV:", error, file=sys.stderr)
+    finally:
+        protocol.file.close()
+    return result
+
+
+run = run_pytest if provider == "pytest" else run_unittest
+sys.exit(run_with_coverage(run) if measuring else run())

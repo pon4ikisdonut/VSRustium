@@ -98,6 +98,8 @@ Build `dev` from source to try these changes. The [stable downloads](https://git
 
 **Workspace files** — Rename or remove a folder, then use **Save Workspace** or **Save Workspace As**. Surviving folders retain unknown fields, comments and their original path spelling where possible. Save As updates relative paths when the destination directory changes. Save or revert any open workspace JSON first. If another window changed the folders on disk, reopen the workspace before saving.
 
+**Python test coverage** — With `coverage.py` supporting LCOV installed in the chosen Python environment, select a saved local unittest or pytest case or a filtered group. **Run with Coverage** displays measured project files, including imports and tests, even after an assertion failure. Unvisited modules have no data. A normal rerun runs the same IDs without coverage. The isolated interpreter ignores `PYTHONPATH` and user site packages. Put pytest in that environment as well for pytest projects.
+
 ### New in 0.2.1
 
 Workspace Replace All now applies only the lines shown in its preview. Older versions could also replace across a line break. If you use regular expressions across a workspace, upgrade before applying changes.
@@ -136,7 +138,7 @@ For **JS / TS · node:test**, install Node.js 22.18+ with built-in TypeScript su
 
 **Debug a Python test** — Install `debugpy-adapter` on PATH. Select one discovered local unittest or pytest case, choose **Debug Test**, check the folder, exact test ID, Python executable and adapter, then choose **Start Debugging**. Save the source first. Parameters are part of the selection. Container runs and other providers cannot use this action.
 
-**Code Coverage** — Generate LCOV externally. Open **Code Coverage → Load LCOV** for `coverage/lcov.info` or browse for a report in the active folder. Sort by missed lines or path and click a line to open the source. The viewer reads line data and caps input at 16 MiB. Branch coverage, built-in generation and third-party test adapters are unavailable. Generated tests, custom harnesses, nonstandard module layouts and some doctest filters can limit discovery or navigation.
+**Code Coverage** — In 0.2.1, generate LCOV externally. On `dev`, you can also measure selected local Python tests. Open **Code Coverage → Load LCOV** for `coverage/lcov.info` or browse for a report in the active folder. Sort by missed lines or path and click a line to open the source. The viewer reads line data and caps input at 16 MiB. Branch coverage and third-party test adapters are unavailable. Generated tests, custom harnesses, nonstandard module layouts and some doctest filters can limit discovery or navigation.
 
 **Extension recommendations** — Open Extensions and enter `@recommended` to see suggestions from `.vscode/extensions.json` in each folder and from the saved workspace's `extensions` section. Each suggestion shows its source. Already installed packages and IDs in `unwantedRecommendations` are hidden. Choose **Search Open VSX** to look up an ID. Discovery is local and never installs or runs a package.
 

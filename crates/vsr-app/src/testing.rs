@@ -66,6 +66,7 @@ enum Action {
     Discover,
     All,
     Selected(Vec<TestId>),
+    Coverage(Arc<coverage::Selection>),
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Deserialize)]
@@ -272,6 +273,7 @@ impl Explorer {
             publish_diagnostics(state, &self.tests);
         } else if self.route.as_ref() != self.route(state) {
             self.stop();
+            self.coverage.clear_generated();
             *self = Self {
                 root: self.root.clone(),
                 provider: self.provider,
@@ -304,6 +306,15 @@ impl Explorer {
         {
             return;
         }
+        if let Action::Coverage(selection) = &action {
+            if !selection.current(self, app) {
+                self.status = "Coverage selection changed. Select the tests again.";
+                return;
+            }
+            self.coverage = coverage::Panel::default();
+        } else {
+            self.coverage.clear_generated();
+        }
         self.auto.pause();
         self.debug_review = None;
         let runner = Runner {
@@ -315,8 +326,11 @@ impl Explorer {
         };
         let (cancel, rx) = oneshot::channel();
         let (tx, result) = oneshot::channel();
-        self.status =
-            if matches!(action, Action::Discover) { "Discovering…" } else { "Running…" };
+        self.status = match action {
+            Action::Discover => "Discovering…",
+            Action::Coverage(_) => "Running with coverage…",
+            _ => "Running…",
+        };
         self.pending =
             Some(Pending { action: action.clone(), changed: false, result, cancel: Some(cancel) });
         self.output.clear();
@@ -335,6 +349,17 @@ impl Explorer {
         let Some(mut pending) = self.pending.take() else { return };
         match pending.result.try_recv() {
             Ok(report) => {
+                if let Action::Coverage(selection) = &pending.action {
+                    // An edit or Cancel may land after the worker queued its reply.
+                    if pending.cancel.is_none() && !pending.changed {
+                        self.status = "Cancelled";
+                        return;
+                    }
+                    if pending.changed || !selection.current(self, state) {
+                        self.status = "Coverage target changed. Discover again.";
+                        return;
+                    }
+                }
                 if pending.changed && matches!(pending.action, Action::Discover) {
                     self.status = "Files changed during discovery";
                     return;
@@ -354,6 +379,9 @@ impl Explorer {
     }
 
     fn receive(&mut self, action: Action, mut report: Report) {
+        if matches!(action, Action::Coverage(_)) && report.status != "Cancelled" {
+            self.coverage.generated(report.coverage.take(), &report.output);
+        }
         self.status = report.status;
         self.output = report.output;
         self.lines.clear();
@@ -377,22 +405,31 @@ impl Explorer {
                 self.status
             ));
             self.history.truncate(8);
-            self.last = Some(action.clone());
         }
-        match action {
-            Action::Selected(selected) => {
-                for id in selected {
-                    let mut case = report
-                        .tests
-                        .remove(&id)
-                        .unwrap_or_else(|| Case { status: Status::Missing, ..Case::default() });
-                    if case.source.is_none() {
-                        case.source = self.tests.get(&id).and_then(|old| old.source.clone());
-                    }
-                    self.tests.insert(id, case);
-                }
+        let selected = match action {
+            Action::Selected(ids) => Some(ids),
+            Action::Coverage(selection) => Some(selection.ids.clone()),
+            Action::All => {
+                self.last = Some(Action::All);
+                None
             }
-            Action::Discover | Action::All => self.tests = report.tests,
+            Action::Discover => None,
+        };
+        if let Some(ids) = selected {
+            for id in &ids {
+                let mut case = report
+                    .tests
+                    .remove(id)
+                    .unwrap_or_else(|| Case { status: Status::Missing, ..Case::default() });
+                if case.source.is_none() {
+                    case.source = self.tests.get(id).and_then(|old| old.source.clone());
+                }
+                self.tests.insert(id.clone(), case);
+            }
+            // Rerun repeats the IDs. Only the explicit coverage action measures them.
+            self.last = Some(Action::Selected(ids));
+        } else {
+            self.tests = report.tests;
         }
         self.tree.rebuild(self.provider, &self.tests);
     }
@@ -489,6 +526,7 @@ fn settings(ui: &mut Ui, state: &mut VsrAppState, model: &mut Explorer) {
                 .changed();
         }
         if changed {
+            model.coverage.clear_generated();
             *model = Explorer {
                 root: model.root.clone(),
                 provider,
@@ -543,6 +581,18 @@ fn actions(ui: &mut Ui, state: &VsrAppState, model: &mut Explorer) {
         {
             action = Some(Action::Selected(model.tree.selected_ids()));
         }
+        let eligibility = coverage::eligible(model, state);
+        if ui
+            .add_enabled(eligibility.is_ok(), Button::new("Run with Coverage"))
+            .on_disabled_hover_text(eligibility.err().unwrap_or_default())
+            .on_hover_text("Run the selected local Python test or filtered group with coverage.py")
+            .clicked()
+        {
+            match coverage::Selection::capture(model, state) {
+                Ok(selection) => action = Some(Action::Coverage(Arc::new(selection))),
+                Err(error) => model.status = error,
+            }
+        }
         if ui.add_enabled(enabled && model.last.is_some(), Button::new("Rerun")).clicked() {
             action = model.last.clone();
         }
@@ -591,9 +641,11 @@ fn draw(ui: &mut Ui, state: &mut VsrAppState, model: &mut Explorer) -> bool {
     if !close {
         model.auto_discovery(state, ui);
     }
-    let coverage_source = model.coverage.show(ui, state, &model.root);
+    let measuring = matches!(model.pending.as_ref().map(|p| &p.action), Some(Action::Coverage(_)));
+    let coverage_source = model.coverage.show(ui, state, &model.root, measuring);
     if ui
-        .add(
+        .add_enabled(
+            !measuring,
             egui::TextEdit::singleline(&mut model.tree.filter)
                 .hint_text("Filter tests")
                 .desired_width(ui.available_width()),
@@ -609,7 +661,10 @@ fn draw(ui: &mut Ui, state: &mut VsrAppState, model: &mut Explorer) -> bool {
         model.tests.len(),
         model.tree.failed.len()
     ));
-    let mut open = model.tree.show(ui, &state.palette, &model.tests, height).or(coverage_source);
+    let mut open = ui
+        .add_enabled_ui(!measuring, |ui| model.tree.show(ui, &state.palette, &model.tests, height))
+        .inner
+        .or(coverage_source);
     debug::show(ui, state, model);
     if let Some(id) = model.tree.selected_test() {
         let case = &model.tests[id];

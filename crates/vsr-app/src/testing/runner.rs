@@ -1,4 +1,5 @@
 //! Background execution. All provider and target names are separate argv entries.
+mod measured;
 pub(super) mod node;
 
 use super::{cargo, Action, Case, Cases, Provider, Status, Target, TestId};
@@ -35,6 +36,7 @@ pub(super) struct Report {
     pub output: String,
     pub tests: Cases,
     pub incomplete: bool,
+    pub coverage: Option<Result<super::coverage::Report, String>>,
 }
 
 impl Report {
@@ -119,10 +121,12 @@ impl Runner {
         match self.run_inner(&action, &mut cancel, &mut report).await {
             Err(e) if e.kind() == io::ErrorKind::Interrupted => {
                 report.tests.clear();
+                report.coverage = None;
                 report.status = "Cancelled";
             }
             Err(e) => {
                 report.tests.clear();
+                report.coverage = None;
                 report.status = "Could not run tests";
                 report.output.push_str(&format!("\n{e}\n"));
             }
@@ -154,7 +158,9 @@ impl Runner {
         report: &mut Report,
     ) -> io::Result<()> {
         let canonical = self.root.canonicalize()?;
-        if self.provider == Provider::Node {
+        if let Action::Coverage(selection) = action {
+            measured::run(self, selection, cancel, report).await?;
+        } else if self.provider == Provider::Node {
             node::run(self, &canonical, action, cancel, report).await?;
         } else {
             self.run_batches(action, cancel, report).await?;
@@ -338,16 +344,35 @@ async fn execute(
 }
 
 async fn execute_with_input(
-    mut cmd: Command,
+    cmd: Command,
     root: &Path,
     cancel: &mut oneshot::Receiver<()>,
     stdout_limit: usize,
     input: Option<&[u8]>,
 ) -> io::Result<ProcessOutput> {
+    execute_process(cmd, root, cancel, Capture::Pipe(stdout_limit), input).await
+}
+
+enum Capture<'a> {
+    Pipe(usize),
+    Report(&'a std::fs::File, std::time::Duration),
+}
+
+async fn execute_process(
+    mut cmd: Command,
+    root: &Path,
+    cancel: &mut oneshot::Receiver<()>,
+    capture: Capture<'_>,
+    input: Option<&[u8]>,
+) -> io::Result<ProcessOutput> {
     if !matches!(cancel.try_recv(), Err(oneshot::error::TryRecvError::Empty)) {
         return Err(cancelled());
     }
-    cmd.current_dir(root).stdout(Stdio::piped()).stderr(Stdio::piped()).kill_on_drop(true);
+    let output = match capture {
+        Capture::Pipe(_) => Stdio::piped(),
+        Capture::Report(file, _) => Stdio::from(file.try_clone()?),
+    };
+    cmd.current_dir(root).stdout(output).stderr(Stdio::piped()).kill_on_drop(true);
     if input.is_some() {
         cmd.stdin(Stdio::piped());
     }
@@ -356,7 +381,7 @@ async fn execute_with_input(
     #[cfg(windows)]
     cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
     let mut child = cmd.spawn()?;
-    let stdout = child.stdout.take().ok_or_else(|| io::Error::other("Missing test stdout"))?;
+    let stdout = child.stdout.take();
     let stderr = child.stderr.take().ok_or_else(|| io::Error::other("Missing test stderr"))?;
     let stdin = child.stdin.take();
     let wait = async {
@@ -371,13 +396,33 @@ async fn execute_with_input(
             }
             Ok(())
         };
+        let read_output = async {
+            match (stdout, &capture) {
+                (Some(pipe), Capture::Pipe(limit)) => drain(pipe, *limit).await,
+                (None, Capture::Report(..)) => Ok((String::new(), false)),
+                _ => Err(io::Error::other("Missing test stdout")),
+            }
+        };
         let (exit, (stdout, out_cut), (stderr, err_cut), ()) =
-            tokio::try_join!(child.wait(), drain(stdout, stdout_limit), drain(stderr, CAP), send)?;
+            tokio::try_join!(child.wait(), read_output, drain(stderr, CAP), send)?;
         Ok(ProcessOutput { success: exit.success(), stdout, stderr, truncated: out_cut || err_cut })
+    };
+    let stop = async {
+        match capture {
+            Capture::Pipe(_) => {
+                let _ = cancel.await;
+            }
+            Capture::Report(_, timeout) => {
+                if tokio::time::timeout(timeout, cancel).await.is_err() {
+                    return io::Error::new(io::ErrorKind::TimedOut, "Coverage run timed out.");
+                }
+            }
+        }
+        cancelled()
     };
     tokio::select! {
         biased;
-        _ = cancel => {
+        reason = stop => {
             if let Some(pid) = child.id() {
                 #[cfg(unix)]
                 let _ = Command::new("/bin/kill")
@@ -387,7 +432,7 @@ async fn execute_with_input(
                     .args(["/T", "/F", "/PID", &pid.to_string()]).output().await;
             }
             let _ = child.kill().await;
-            Err(cancelled())
+            Err(reason)
         }
         result = wait => result,
     }

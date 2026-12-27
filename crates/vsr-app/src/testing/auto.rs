@@ -118,7 +118,7 @@ impl Auto {
         self.notice = None;
     }
 
-    fn stale(&self) -> bool {
+    pub(super) fn stale(&self) -> bool {
         self.stale
     }
 }
@@ -142,8 +142,14 @@ impl Explorer {
         }
         self.auto.stale = true;
         self.debug_review = None;
+        self.coverage.clear_generated();
         if let Some(pending) = &mut self.pending {
             pending.changed = true;
+            if matches!(pending.action, Action::Coverage(_)) {
+                if let Some(cancel) = pending.cancel.take() {
+                    let _ = cancel.send(());
+                }
+            }
         }
         // Dropping the old receiver also rejects results queued before this edit.
         self.auto.scan = None;

@@ -1,8 +1,9 @@
-//! Explicit, read-only LCOV imports. Never execute a project command or infer
-//! coverage from aggregate counters when there are no line records.
+//! Line coverage snapshots. Imports stay read-only and independent of test execution.
+mod selection;
 use super::{Source, VsrAppState};
 use anyhow::{bail, ensure, Context as _, Result};
 use egui::{Button, Context, ScrollArea, Ui};
+pub(super) use selection::{eligible, Selection};
 use std::{
     cmp::Reverse,
     collections::BTreeMap,
@@ -13,7 +14,7 @@ use std::{
 use tokio::sync::oneshot;
 
 const DEFAULT_REPORT: &str = "coverage/lcov.info";
-const MAX_BYTES: u64 = 16 * 1024 * 1024;
+pub(super) const MAX_BYTES: u64 = 16 * 1024 * 1024;
 const MAX_PATH: usize = 4096;
 const MAX_RECORDS: usize = 8192;
 const MAX_ENTRIES: usize = 500_000;
@@ -26,7 +27,7 @@ struct FileCoverage {
 }
 
 #[derive(Debug)]
-struct Report {
+pub(super) struct Report {
     name: PathBuf,
     files: Vec<FileCoverage>,
     by_missed: Vec<usize>,
@@ -38,7 +39,7 @@ struct Report {
 
 // Reject absolute paths outside the root before touching them. On Windows the
 // canonical workspace uses a verbatim prefix, but LCOV usually stores drive paths.
-fn local_file(root: &Path, path: &Path) -> Result<PathBuf> {
+pub(super) fn local_file(root: &Path, path: &Path) -> Result<PathBuf> {
     ensure!(path.as_os_str().len() <= MAX_PATH, "Path is too long");
     let relative = if path.is_absolute() {
         #[cfg(windows)]
@@ -148,7 +149,13 @@ impl Record {
     }
 }
 
-fn parse(root: &Path, name: PathBuf, text: &str, cancelled: impl Fn() -> bool) -> Result<Report> {
+pub(super) fn parse(
+    root: &Path,
+    name: PathBuf,
+    text: &str,
+    cancelled: impl Fn() -> bool,
+) -> Result<Report> {
+    ensure!(text.len() as u64 <= MAX_BYTES, "LCOV report exceeds 16 MiB");
     let mut data = BTreeMap::new();
     let mut current: Option<Record> = None;
     let (mut records, mut entries) = (0, 0);
@@ -224,9 +231,40 @@ pub(super) struct Panel {
     error: Option<String>,
     by_path: bool,
     selected: usize,
+    generated: bool,
+    reveal: bool,
 }
 
 impl Panel {
+    pub(super) fn importing(&self) -> bool {
+        self.pending.is_some()
+    }
+
+    pub(super) fn clear_generated(&mut self) {
+        if self.generated {
+            *self = Self::default();
+        }
+    }
+
+    pub(super) fn generated(&mut self, result: Option<Result<Report, String>>, output: &str) {
+        *self = Self { generated: true, reveal: true, ..Self::default() };
+        match result {
+            Some(Ok(report)) => {
+                self.selected = report.by_missed[0];
+                self.report = Some(report);
+            }
+            Some(Err(error)) => self.error = Some(error),
+            None => {
+                let message = output
+                    .lines()
+                    .rev()
+                    .find(|line| !line.trim().is_empty())
+                    .unwrap_or("Coverage unavailable. See test output.");
+                self.error = Some(message.chars().take(512).collect());
+            }
+        }
+    }
+
     fn import(&mut self, state: &VsrAppState, ctx: &Context, root: &Path, path: PathBuf) {
         if self.pending.is_some() || state.active_root().map(PathBuf::as_path) != Some(root) {
             return;
@@ -257,9 +295,20 @@ impl Panel {
         self.pending = None;
     }
 
-    pub(super) fn show(&mut self, ui: &mut Ui, state: &VsrAppState, root: &Path) -> Option<Source> {
+    pub(super) fn show(
+        &mut self,
+        ui: &mut Ui,
+        state: &VsrAppState,
+        root: &Path,
+        measuring: bool,
+    ) -> Option<Source> {
         let mut open = None;
-        ui.collapsing("Code Coverage", |ui| {
+        let reveal = std::mem::take(&mut self.reveal);
+        egui::CollapsingHeader::new("Code Coverage").open(reveal.then_some(true)).show(ui, |ui| {
+            if measuring {
+                ui.weak("Collecting Python line coverage…");
+                return;
+            }
             if self.pending.is_some() {
                 ui.horizontal_wrapped(|ui| {
                     ui.label("Reading LCOV…");
@@ -331,7 +380,7 @@ impl Report {
     ) -> Option<Source> {
         let mut open = None;
         ui.add(egui::Label::new(self.name.display().to_string()).truncate())
-            .on_hover_text("Imported snapshot. Load a new report after running tests.");
+            .on_hover_text("Line coverage snapshot from saved files.");
         let hit = self.total - self.missed;
         ui.add(
             egui::ProgressBar::new(hit as f32 / self.total as f32)

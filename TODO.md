@@ -62,7 +62,8 @@ The goal is a fast native Rust editor for everyday use with familiar VS Code wor
 | Testing | [x] On dev, track Cargo packages, binary and test identity, hierarchy and source navigation | Two binaries with the same test name can run independently. |
 | Testing | [x] On dev, pytest, failed-test rerun and per-test diagnostics | Run parameterized tests, cancel a long run, rerun failures and navigate to the correct line. |
 | Testing | [x] Static node:test discovery and refresh, Python test debugging and LCOV import | Discover nested JS/TS tests without execution. Stop at a real Python breakpoint and navigate to an uncovered line. |
-| Testing | [ ] Extension adapters, more runners and coverage generation | Run an extension-provided test, preserve its ID through a refresh and display its file and line coverage. |
+| Testing | [x] Measure local Python coverage | Check a selected test, a filtered failing group, source changes and missing packages. |
+| Testing | [ ] Extension adapters and more runners | Run an extension-provided test, preserve its ID through a refresh and display its file and line coverage. |
 | Extensions | [x] On dev, disable, enable, uninstall and update managed extensions with rollback | Keep external installations read-only and preserve the enabled state. Continue testing locked files and concurrent windows. |
 | Extensions | [x] Recommendations, dependency checks and editor snapshot events | Distinguish required packages from packs and reject missing or disabled requirements. Dispose commands on shutdown. |
 | Extensions | [ ] Activation events, multiple hosts, workspace-specific enablement and more APIs | Run a documented fixture set with independent activation, crash recovery and explicit trust. |
