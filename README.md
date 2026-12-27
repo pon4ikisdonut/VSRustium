@@ -6,20 +6,22 @@ VSRustium is an independent, native reimplementation of the VS Code workbench an
 
 ![VSRustium editing its own Rust source on Linux](docs/workbench.png)
 
+[Changelog](CHANGELOG.md)
+
 ## Install on Linux
 
-Download a package from [GitHub Releases](https://github.com/pon4ikisdonut/VSRustium/releases/latest). These commands install version 0.1.3 on x86-64.
+Download a package from [GitHub Releases](https://github.com/pon4ikisdonut/VSRustium/releases/latest). These commands install version 0.1.4 on x86-64 with glibc 2.43 or newer.
 
 **Arch Linux and Artix Linux**
 
 ```sh
-sudo pacman -U ./vsrustium-0.1.3-1-x86_64.pkg.tar.zst
+sudo pacman -U ./vsrustium-0.1.4-1-x86_64.pkg.tar.zst
 ```
 
 **Debian and Ubuntu**
 
 ```sh
-sudo apt install ./vsrustium_0.1.3_amd64.deb
+sudo apt install ./vsrustium_0.1.4_amd64.deb
 ```
 
 Run `vsr-app .` in your project directory. For the standalone binary, run `chmod +x vsr-app` once and launch it with `./vsr-app .`. To rebuild the Arch package from the release, run `makepkg` in [packaging/arch](packaging/arch).
@@ -37,8 +39,8 @@ The VS Code Extension Host, Marketplace installation, remote development and not
 - **Search and replace.** Search the current file or the workspace with case, whole-word and regular expression options. Preview workspace replacements before applying Replace All. VSRustium checks for changes to files since the preview.
 - **Work with Git.** Review side-by-side diffs and inline blame, stage or discard changes, commit or amend, switch branches, stash, fetch, pull and push using the local Git CLI.
 - **Run commands.** Open multiple PTY terminals, split a terminal or maximize the panel. Filter Problems, Output and Debug Console entries.
-- **Recover edits on the development branch.** Unsaved edits and local history are stored unencrypted in the app data directory. To disable them, set `"files.hotExit": "off"` and `"workbench.localHistory.enabled": false` in user settings and restart. Existing backups remain on disk.
-- **Customize the workbench.** The development branch has ten built-in themes, including Midnight Tide, Ember, Orchid, Parchment, Glacier and High Contrast Light. Preview with the arrow keys in the theme picker and press Esc to cancel. The Extensions view reads manifests and can optionally inspect `~/.vscode/extensions`.
+- **Recover edits.** Unsaved edits and local history are stored unencrypted in the app data directory. To disable them, set `"files.hotExit": "off"` and `"workbench.localHistory.enabled": false` in user settings and restart. Existing backups remain on disk.
+- **Customize the workbench.** VSRustium has ten built-in themes, including Midnight Tide, Ember, Orchid, Parchment, Glacier and High Contrast Light. Preview with the arrow keys in the theme picker and press Esc to cancel. The Extensions view reads manifests and can optionally inspect `~/.vscode/extensions`.
 
 Files over 512 KiB use viewport-based syntax highlighting and a sampled minimap.
 
@@ -181,8 +183,8 @@ Place `.json` or `.code-snippets` files in the snippets directory before startin
 | Open keyboard shortcuts (JSONC) | `Ctrl+K Ctrl+S` |
 | Quick Open | `Ctrl+P` |
 | Go to line / document symbol | `Ctrl+G` / `Ctrl+Shift+O` |
-| Build task picker (development branch) | `Ctrl+Shift+B` |
-| Markdown preview (development branch) | `Ctrl+Shift+V` |
+| Build task picker | `Ctrl+Shift+B` |
+| Markdown preview | `Ctrl+Shift+V` |
 | Settings / color theme | `Ctrl+,` / `Ctrl+K Ctrl+T` |
 | Toggle sidebar / bottom panel | `Ctrl+B` / `Ctrl+J` |
 | Explorer / Search / Source Control | `Ctrl+Shift+E` / `Ctrl+Shift+F` / `Ctrl+Shift+G` |
