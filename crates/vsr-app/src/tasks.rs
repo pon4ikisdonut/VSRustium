@@ -10,7 +10,7 @@ use serde_json::Value;
 use vsr_core::NotificationLevel;
 use vsr_terminal::TerminalSpawnOptions;
 
-use crate::state::{Overlay, PanelTab, VsrAppState};
+use crate::state::{Overlay, VsrAppState};
 
 const MAX_BYTES: u64 = 1024 * 1024;
 
@@ -226,30 +226,12 @@ impl Task {
     }
 
     fn run(&self, state: &mut VsrAppState) {
-        let (rows, cols) = state.terminal_last_size;
         let mut options = TerminalSpawnOptions::default()
-            .with_size(rows.max(4), cols.max(10))
             .with_shell(self.executable.clone())
             .with_args(self.args.clone())
             .with_cwd(self.cwd.clone());
         options.env.clone_from(&self.env);
-        if let Some(cb) = &state.repaint_cb {
-            options = options.with_on_output(Arc::clone(cb));
-        }
-        match state.terminal_manager.create(options, Some(self.label.clone())) {
-            Ok(_) => {
-                state.panel_visible = true;
-                state.active_panel_tab = PanelTab::Terminal;
-                state.terminal_focused = true;
-                state.editor_focused = false;
-                state.debug_console_focused = false;
-                state.terminal_selection = None;
-                state.terminal_selecting = false;
-            }
-            Err(error) => {
-                state.toast(NotificationLevel::Error, format!("Task failed to start: {error}"))
-            }
-        }
+        state.start_terminal(options, Some(self.label.clone()));
     }
 }
 

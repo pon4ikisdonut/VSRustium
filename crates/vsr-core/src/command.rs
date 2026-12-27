@@ -246,6 +246,7 @@ pub fn builtin_commands() -> Vec<CommandDescriptor> {
             None
         ),
         cmd!("markdown.showPreview", "Open Preview", Some("Markdown"), Some("Ctrl+Shift+V")),
+        cmd!("remote.ssh.terminal", "New Terminal...", Some("Remote-SSH"), None),
         cmd!("git.openMergeEditor", "Open Merge Editor", Some("Git"), None),
         cmd!("editor.emmet.action.expandAbbreviation", "Expand Abbreviation", Some("Emmet"), None),
         // Run and Debug

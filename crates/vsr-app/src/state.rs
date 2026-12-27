@@ -66,6 +66,7 @@ pub enum Overlay {
     BranchPicker,
     Tasks,
     MarkdownPreview,
+    RemoteSsh,
     MergeEditor,
     LocalHistory,
     GoToLine,
@@ -3725,9 +3726,7 @@ impl VsrAppState {
 
     /// Spawns a new integrated terminal tab configured with the current workspace root and font/shell.
     pub fn spawn_terminal_tab(&mut self) {
-        let (rows, cols) = self.terminal_last_size;
-        let mut opts =
-            vsr_terminal::TerminalSpawnOptions::default().with_size(rows.max(4), cols.max(10));
+        let mut opts = vsr_terminal::TerminalSpawnOptions::default();
         if let Some(shell) = &self.settings.terminal_integrated_shell {
             if !shell.trim().is_empty() {
                 opts = opts.with_shell(shell.clone());
@@ -3736,16 +3735,30 @@ impl VsrAppState {
         if let Some(root) = &self.workspace_root {
             opts = opts.with_cwd(root.clone());
         }
+        self.start_terminal(opts, None);
+    }
+
+    pub(crate) fn start_terminal(
+        &mut self,
+        mut opts: vsr_terminal::TerminalSpawnOptions,
+        title: Option<String>,
+    ) {
+        let (rows, cols) = self.terminal_last_size;
+        opts = opts.with_size(rows.max(4), cols.max(10));
         if let Some(cb) = &self.repaint_cb {
             let cb_clone = Arc::clone(cb);
             opts = opts.with_on_output(Arc::new(move || cb_clone()));
         }
 
-        match self.terminal_manager.create(opts, None) {
+        match self.terminal_manager.create(opts, title) {
             Ok(id) => {
                 self.panel_visible = true;
                 self.active_panel_tab = PanelTab::Terminal;
                 self.terminal_focused = true;
+                self.editor_focused = false;
+                self.debug_console_focused = false;
+                self.terminal_selection = None;
+                self.terminal_selecting = false;
                 self.log_buffer.push_info("terminal", format!("Spawned {id}"));
             }
             Err(err) => {
