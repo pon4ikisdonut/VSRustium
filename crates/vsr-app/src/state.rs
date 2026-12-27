@@ -103,6 +103,7 @@ pub enum Overlay {
         remaining: Vec<u64>,
     },
     ConfirmQuit,
+    ConfirmWorkspace,
 }
 
 /// Text selection inside the integrated terminal grid (`(row, col)` inclusive-exclusive).
@@ -1099,6 +1100,11 @@ impl VsrAppState {
 
     /// Opens a workspace folder, builds the explorer tree, starts watcher, indexes files, and probes Git.
     pub fn open_folder(&mut self, folder: &Path) {
+        self.try_open_folder(folder);
+    }
+
+    /// Report success so pending settings drafts survive a failed switch.
+    pub(crate) fn try_open_folder(&mut self, folder: &Path) -> bool {
         if folder.extension().is_some_and(|ext| ext == "code-workspace") && folder.is_file() {
             return self.open_workspace(folder);
         }
@@ -1108,20 +1114,20 @@ impl VsrAppState {
                 NotificationLevel::Error,
                 format!("Not a directory: {}", canonical.display()),
             );
-            return;
+            return false;
         }
 
         let name =
             canonical.file_name().unwrap_or(canonical.as_os_str()).to_string_lossy().to_string();
-        self.activate_folders(vec![(canonical, name)], None);
+        self.activate_folders(vec![(canonical, name)], None)
     }
 
     pub(crate) fn activate_folders(
         &mut self,
         folders: Vec<(PathBuf, String)>,
         file: Option<PathBuf>,
-    ) {
-        let Some((canonical, _)) = folders.first().cloned() else { return };
+    ) -> bool {
+        let Some((canonical, _)) = folders.first().cloned() else { return false };
         // Invalidate any replace preview/apply state from a previous root.
         self.invalidate_replace_preview();
         // Also cancel any in-flight workspace search from a previous root.
@@ -1142,7 +1148,7 @@ impl VsrAppState {
             Ok(tree) => self.file_tree = Some(tree),
             Err(err) => {
                 self.toast(NotificationLevel::Error, format!("Explorer error: {err}"));
-                return;
+                return false;
             }
         }
 
@@ -1168,6 +1174,7 @@ impl VsrAppState {
 
         self.start_watcher(&canonical);
         self.reset_git_workspace();
+        true
     }
 
     /// Starts or restarts the debounced filesystem watcher for `root`.

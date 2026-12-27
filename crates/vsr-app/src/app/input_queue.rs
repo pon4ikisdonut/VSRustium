@@ -99,12 +99,8 @@ impl OrderedInput {
             }
         } else if std::mem::take(&mut self.deferred_close) && !close {
             crate::actions::execute_command(state, ctx, "workbench.action.quit");
-        } else if close
-            && state.has_dirty_tabs()
-            && (!state.hot_exit_enabled || crate::session::save(state).is_err())
-        {
+        } else if close && crate::multi::guard::intercept_quit(state, ctx, false) {
             ctx.send_viewport_cmd(ViewportCommand::CancelClose);
-            state.overlay = Overlay::ConfirmQuit;
         }
     }
 }

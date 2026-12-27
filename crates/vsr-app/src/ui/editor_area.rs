@@ -850,7 +850,7 @@ fn welcome_actions(ui: &mut Ui, state: &mut VsrAppState) {
         execute_command(state, ui.ctx(), cmd);
     }
     if let Some(path) = folder {
-        state.open_folder(&path);
+        crate::multi::guard::open(state, ui.ctx(), path);
     }
 }
 

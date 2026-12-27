@@ -48,8 +48,12 @@ impl Tracker {
             AutoSave::OnFocusChange => blurred || previous != active,
             AutoSave::AfterDelay => true,
         };
-        if (!triggered(workspace.mode) && !triggered(user.mode))
-            || matches!(state.overlay, Overlay::ConfirmQuit | Overlay::ConfirmCloseTab { .. })
+        if state.should_quit
+            || (!triggered(workspace.mode) && !triggered(user.mode))
+            || matches!(
+                state.overlay,
+                Overlay::ConfirmQuit | Overlay::ConfirmWorkspace | Overlay::ConfirmCloseTab { .. }
+            )
         {
             return None;
         }
@@ -265,6 +269,33 @@ mod tests {
             state.conflict_state(opened),
             Some(crate::state::ConflictState::Modified(_))
         ));
+        Ok(())
+    }
+
+    #[test]
+    fn a_discarded_editor_is_not_written_while_confirming_workspace_or_quitting(
+    ) -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let file = dir.path().join("draft.txt");
+        fs::write(&file, "original")?;
+        let mut state = test_state(dir.path(), "{}")?;
+        state.settings.files_auto_save = AutoSave::AfterDelay;
+        state.settings.extra.insert("files.autoSaveDelay".into(), 50.into());
+        state.open_file(&file).unwrap();
+        state.active_doc_mut().unwrap().insert_text("draft ");
+        let mut tracker = Tracker::default();
+        let now = Instant::now();
+        tracker.update(&mut state, true, true, now);
+        for overlay in [Overlay::ConfirmQuit, Overlay::ConfirmWorkspace] {
+            state.overlay = overlay;
+            tracker.update(&mut state, false, false, now + Duration::from_secs(1));
+            assert_eq!(fs::read_to_string(&file)?, "original");
+        }
+        state.overlay = Overlay::None;
+        state.should_quit = true;
+        tracker.update(&mut state, false, false, now + Duration::from_secs(2));
+        assert_eq!(fs::read_to_string(&file)?, "original");
+        assert!(state.active_doc().unwrap().is_dirty());
         Ok(())
     }
 

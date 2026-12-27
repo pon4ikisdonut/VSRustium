@@ -171,7 +171,7 @@ pub fn show(state: &mut VsrAppState, ui: &mut Ui) {
             }
         }
         if let Some(folder) = open {
-            state.open_folder(&folder);
+            crate::multi::guard::open(state, ui.ctx(), folder);
         }
     });
     let mut left = ui.new_child(

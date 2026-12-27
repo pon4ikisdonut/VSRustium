@@ -145,6 +145,7 @@ impl VsrApp {
         if matches!(
             self.state.overlay,
             Overlay::MergeEditor
+                | Overlay::ConfirmWorkspace
                 | Overlay::RemoteSsh
                 | Overlay::Containers
                 | Overlay::Profiles

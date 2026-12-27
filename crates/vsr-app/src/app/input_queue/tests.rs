@@ -203,6 +203,80 @@ fn quick_open_does_not_take_text_typed_after_enter() -> anyhow::Result<()> {
 }
 
 #[test]
+fn workspace_guard_intercepts_quit_and_native_close_after_the_settings_tab_closed(
+) -> anyhow::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let (mut app, ctx) = editing_app(dir.path())?;
+    let path = app.state.paths.settings_path();
+    let text = r#"{"editor.tabSize":6}"#;
+    app.state.open_settings_tab();
+    crate::ui::settings_view::drafts::edit(&app.state, &ctx, &path, text);
+    app.state.close_tab(app.state.active_tab.unwrap());
+    assert!(!app.state.has_dirty_tabs());
+    run_batch(&mut app, &ctx, vec![shortcut(Key::Q)]);
+    assert_eq!(app.state.overlay, Overlay::ConfirmWorkspace);
+
+    let frame = |app: &mut VsrApp, events, close| {
+        let mut input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(360., 420.))),
+            events,
+            ..Default::default()
+        };
+        if close {
+            input
+                .viewports
+                .get_mut(&input.viewport_id)
+                .unwrap()
+                .events
+                .push(egui::ViewportEvent::Close);
+        }
+        ctx.run(input, |ctx| {
+            crate::ui::overlays::show(&mut app.state, ctx);
+            app.input.finish(ctx, &mut app.state);
+        })
+    };
+    let click = |app: &mut VsrApp, label: &str| {
+        frame(app, vec![], false);
+        let output = frame(app, vec![], false);
+        let pos = output
+            .shapes
+            .iter()
+            .find_map(|shape| match &shape.shape {
+                egui::Shape::Text(text) if text.galley.text() == label => {
+                    let center = text.visual_bounding_rect().center();
+                    assert!(shape.clip_rect.contains(center));
+                    Some(center)
+                }
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("missing {label}"));
+        let button = |pressed| Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        frame(app, vec![Event::PointerMoved(pos), button(true)], false);
+        frame(app, vec![button(false)], false)
+    };
+    click(&mut app, "Cancel");
+    assert_eq!(app.state.overlay, Overlay::None);
+    assert!(!path.exists() && !app.state.should_quit);
+    let blocked = frame(&mut app, vec![], true);
+    assert!(blocked.viewport_output[&egui::ViewportId::ROOT]
+        .commands
+        .contains(&egui::ViewportCommand::CancelClose));
+    assert_eq!(app.state.overlay, Overlay::ConfirmWorkspace);
+    let saved = click(&mut app, "Save Changes");
+    assert!(saved.viewport_output[&egui::ViewportId::ROOT]
+        .commands
+        .contains(&egui::ViewportCommand::Close));
+    assert_eq!(std::fs::read_to_string(path)?, text);
+    assert!(!app.state.should_quit);
+    Ok(())
+}
+
+#[test]
 fn quit_on_a_clean_tab_cannot_discard_following_input() -> anyhow::Result<()> {
     let root = tempfile::tempdir()?;
     let (mut app, ctx) = editing_app(root.path())?;

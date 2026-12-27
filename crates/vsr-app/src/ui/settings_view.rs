@@ -1,6 +1,7 @@
 //! Interactive settings editor. Edits are saved to the selected scope only.
 mod catalog;
 mod document;
+pub(crate) mod drafts;
 mod sync;
 
 use crate::folder_settings::Scope;

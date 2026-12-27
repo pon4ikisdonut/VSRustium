@@ -213,4 +213,44 @@ with tempfile.TemporaryDirectory(prefix="vsr-desktop-") as temp:
                  "new chord opened the expected file without a restart")
         if originals != (target.read_bytes(), sibling.read_bytes()):
             raise RuntimeError("Changing a shortcut modified another file")
+
+    # Exercise Quit in the same X11 batch as the last text. The dirty file
+    # is created by input already delivered to the editor before it closes.
+    last_file = work / "проверка ввода.txt"
+    before = "original\r\nЗдравствуйте, 世界\r\n"
+    after = "last " + before
+    for mode in ("onExit", "off"):
+        quit_profile = root / f"quit {mode}"
+        config = quit_profile / "config/User/settings.json"
+        config.parent.mkdir(parents=True)
+        config.write_text(json.dumps({
+            "update.mode": "none", "files.autoSave": "off", "files.hotExit": mode,
+        }))
+        last_file.write_bytes(before.encode("utf-8-sig"))
+        with editor(root, quit_profile, last_file) as proc:
+            key("ctrl+Home")
+            with queued_input(proc):
+                key("ctrl+q")
+                xdo("type", "--delay", 25, "last ")
+            if mode == "onExit":
+                if proc.wait(timeout=15) != 0:
+                    raise RuntimeError("Hot Exit failed to close the editor")
+                if (last_file.read_bytes() != before.encode("utf-8-sig")
+                        or backups(quit_profile, last_file) != [after]):
+                    raise RuntimeError("Hot Exit lost the final edit or wrote the file")
+            else:
+                time.sleep(1.5)
+                if proc.poll() is not None or last_file.read_bytes() != before.encode("utf-8-sig"):
+                    raise RuntimeError("Quit bypassed the prompt with Hot Exit disabled")
+                key("Escape")
+                key("ctrl+s")
+                wait_for(proc, lambda: last_file.read_bytes() == after.encode("utf-8-sig"),
+                         "cancelling Quit preserved the final edit with Hot Exit off")
+        if mode == "onExit":
+            with editor(root, quit_profile, work) as proc:
+                key("ctrl+s")
+                wait_for(proc, lambda: last_file.read_bytes() == after.encode("utf-8-sig"),
+                         "a new window recovered the final edit after Ctrl+Q")
+                wait_for(proc, lambda: backups(quit_profile, last_file) == [],
+                         "saving the recovered document cleared its backup")
 PY

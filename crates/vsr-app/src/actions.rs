@@ -56,7 +56,7 @@ pub fn execute_command(state: &mut VsrAppState, ctx: &Context, command_id: &str)
         }
         "workbench.action.files.openFolder" => {
             if let Some(dir) = rfd::FileDialog::new().pick_folder() {
-                state.open_folder(&dir);
+                crate::multi::guard::open(state, ctx, dir);
             }
         }
         "workbench.action.files.save" => {
@@ -116,7 +116,7 @@ pub fn execute_command(state: &mut VsrAppState, ctx: &Context, command_id: &str)
         "workbench.action.openWorkspace"
         | "workbench.action.addRootFolder"
         | "workbench.action.saveWorkspace"
-        | "workbench.action.saveWorkspaceAs" => crate::multi::command(state, command_id),
+        | "workbench.action.saveWorkspaceAs" => crate::multi::command(state, ctx, command_id),
         "workbench.action.openRecent" => open_overlay(state, Overlay::RecentFolders),
         "workbench.action.reopenClosedEditor" => state.reopen_closed_file(),
         "workbench.action.quickOpen" => {
@@ -483,11 +483,7 @@ pub fn execute_command(state: &mut VsrAppState, ctx: &Context, command_id: &str)
         "git.stash" => spawn_git_op(state, GitOp::StashPush(None)),
         "git.stashPop" => spawn_git_op(state, GitOp::StashPop),
         "workbench.action.quit" => {
-            if state.has_dirty_tabs()
-                && (!state.hot_exit_enabled || crate::session::save(state).is_err())
-            {
-                state.overlay = Overlay::ConfirmQuit;
-            } else {
+            if !crate::multi::guard::intercept_quit(state, ctx, false) {
                 // A last edit can arrive before the native Close. Only an
                 // explicit "Don't Save" may bypass that final dirty check.
                 ctx.send_viewport_cmd(egui::ViewportCommand::Close);

@@ -1,5 +1,6 @@
 //! Named local workspace folders with a dedicated recovery identity.
 mod file;
+pub(crate) mod guard;
 mod layout;
 
 pub(crate) use file::read;
@@ -40,7 +41,10 @@ impl VsrAppState {
     }
     pub(crate) fn workspace_folders_changed(&self) -> bool {
         if self.workspace_file.is_none() {
-            return self.folders.len() > 1;
+            return self.folders.len() > 1
+                || self.folders.first().is_some_and(|(path, name)| {
+                    path.file_name().unwrap_or(path.as_os_str()).to_string_lossy() != *name
+                });
         }
         self.saved_folders.len() != self.folders.len()
             || self.folders.iter().zip(&self.saved_folders).any(|((path, name), (saved, entry))| {
@@ -53,16 +57,20 @@ impl VsrAppState {
                 }
             })
     }
-    pub(crate) fn open_workspace(&mut self, path: &Path) {
+    pub(crate) fn open_workspace(&mut self, path: &Path) -> bool {
         match read(path) {
             Ok((folders, originals)) => {
                 let file = path.canonicalize().unwrap_or_else(|_| path.to_owned());
-                self.activate_folders(folders, Some(file.clone()));
-                if self.workspace_file.as_ref() == Some(&file) {
-                    self.saved_folders = originals;
+                if !self.activate_folders(folders, Some(file)) {
+                    return false;
                 }
+                self.saved_folders = originals;
+                true
             }
-            Err(err) => self.toast(NotificationLevel::Error, format!("Open workspace: {err}")),
+            Err(err) => {
+                self.toast(NotificationLevel::Error, format!("Open workspace: {err}"));
+                false
+            }
         }
     }
     fn save_workspace(&mut self, path: &Path) -> Result<()> {
@@ -140,45 +148,68 @@ impl VsrAppState {
     }
 }
 
-pub(crate) fn command(state: &mut VsrAppState, id: &str) {
-    let dialog = rfd::FileDialog::new().add_filter("Code Workspace", &["code-workspace"]);
+fn save_destination() -> Result<Option<PathBuf>> {
+    let Some(mut path) = rfd::FileDialog::new()
+        .add_filter("Code Workspace", &["code-workspace"])
+        .set_file_name("project.code-workspace")
+        .save_file()
+    else {
+        return Ok(None);
+    };
+    if path.extension().is_none() {
+        path.set_extension("code-workspace");
+        ensure!(
+            !path.exists(),
+            "Choose the existing .code-workspace file explicitly to replace it."
+        );
+    }
+    Ok(Some(path))
+}
+
+pub(crate) fn command(state: &mut VsrAppState, ctx: &egui::Context, id: &str) {
     match id {
         "workbench.action.openWorkspace" => {
-            if let Some(path) = dialog.pick_file() {
-                state.open_workspace(&path)
+            if let Some(path) =
+                rfd::FileDialog::new().add_filter("Code Workspace", &["code-workspace"]).pick_file()
+            {
+                guard::open(state, ctx, path);
             }
         }
         "workbench.action.addRootFolder" => {
             if let Some(path) = rfd::FileDialog::new().pick_folder() {
                 let mut folders = state.folders.clone();
                 match add(&mut folders, &path, None) {
-                    Ok(()) => state.activate_folders(folders, state.workspace_file.clone()),
+                    Ok(()) => {
+                        state.activate_folders(folders, state.workspace_file.clone());
+                    }
                     Err(err) => state.toast(NotificationLevel::Error, err.to_string()),
                 }
             }
         }
-        "workbench.action.saveWorkspace" if state.workspace_file.is_some() => {
-            if let Some(path) = state.workspace_file.clone() {
-                if let Err(err) = state.save_workspace(&path) {
-                    state.toast(NotificationLevel::Error, err.to_string());
-                }
-            }
-        }
         _ => {
-            if let Some(mut path) = dialog.set_file_name("project.code-workspace").save_file() {
-                if path.extension().is_none() {
-                    path.set_extension("code-workspace");
-                    if path.exists() {
-                        state.toast(
-                            NotificationLevel::Error,
-                            "Choose the existing .code-workspace file explicitly to replace it.",
-                        );
-                        return;
-                    }
-                }
-                if let Err(err) = state.save_workspace(&path) {
-                    state.toast(NotificationLevel::Error, err.to_string())
-                }
+            let destination =
+                if id == "workbench.action.saveWorkspace" && state.workspace_file.is_some() {
+                    Ok(state.workspace_file.clone())
+                } else {
+                    save_destination()
+                };
+            let save = |path: Option<PathBuf>| -> Result<()> {
+                let Some(path) = path else { return Ok(()) };
+                let target = file::destination_path(&path)?;
+                ensure!(
+                    !crate::ui::settings_view::drafts::pending(state, ctx).iter().any(
+                        |(draft, _)| {
+                            state.workspace_file.as_ref() == Some(draft)
+                                || draft == &target
+                                || draft.canonicalize().as_ref().ok() == Some(&target)
+                        }
+                    ),
+                    "Save the Settings (JSON) draft before saving the workspace."
+                );
+                state.save_workspace(&target)
+            };
+            if let Err(err) = destination.and_then(save) {
+                state.toast(NotificationLevel::Error, err.to_string());
             }
         }
     }
@@ -243,7 +274,7 @@ mod tests {
         assert_eq!(variable, command_path(&api).unwrap());
         assert!(expand_variables("${workspaceFolder:api}", &web, None, &state.folders).is_err());
         fs::write(&file, source.replace(": 17", ": 19"))?;
-        command(&mut state, "workbench.action.saveWorkspace");
+        command(&mut state, &egui::Context::default(), "workbench.action.saveWorkspace");
         assert!(!state.workspace_folders_changed());
         let saved = fs::read_to_string(&file)?;
         for marker in [

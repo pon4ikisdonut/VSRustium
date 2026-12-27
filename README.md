@@ -126,6 +126,8 @@ Build `dev` from source to try these changes. The [stable downloads](https://git
 
 **Explorer rename** — Renaming a file or folder keeps open buffers and their unsaved changes. The next Save goes to the new path. Resolve external changes and name collisions first. On a case-insensitive drive use a distinct intermediate name for a case-only rename.
 
+**Unsaved workspace changes** — A prompt lists changed folders and JSON settings drafts before quitting or switching local projects. Save the changes, discard them, or cancel to keep editing. Saving several files can succeed for some and fail for others. The window stays open with any remaining drafts. Only regular text editors have crash recovery.
+
 ### New in 0.2.1
 
 Workspace Replace All now applies only the lines shown in its preview. Older versions could also replace across a line break. If you use regular expressions across a workspace, upgrade before applying changes.

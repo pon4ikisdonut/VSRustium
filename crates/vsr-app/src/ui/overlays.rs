@@ -20,6 +20,10 @@ pub fn show(state: &mut VsrAppState, ctx: &Context) {
     if state.overlay != Overlay::ThemePicker {
         cancel_theme_preview(state);
     }
+    if state.overlay == Overlay::ConfirmWorkspace {
+        crate::multi::guard::show(state, ctx);
+        return;
+    }
     // LSP pickers take priority over the generic overlay system
     if state.references_picker.is_some() {
         show_references_picker(state, ctx);
@@ -62,7 +66,7 @@ pub fn show(state: &mut VsrAppState, ctx: &Context) {
     }
 
     match overlay {
-        Overlay::None => {}
+        Overlay::None | Overlay::ConfirmWorkspace => {}
         Overlay::MarkdownPreview => crate::preview::show(state, ctx),
         Overlay::Marketplace => crate::marketplace::show(state, ctx),
         Overlay::Testing => crate::testing::show(state, ctx),
@@ -500,14 +504,15 @@ fn show_confirm_quit(state: &mut VsrAppState, ctx: &Context) {
     match decision {
         Decision::SaveAll => {
             state.overlay = Overlay::None;
-            if save_all(state) {
+            if save_all(state) && !crate::multi::guard::intercept_quit(state, ctx, false) {
                 ctx.send_viewport_cmd(egui::ViewportCommand::Close);
             }
         }
         Decision::DontSave => {
             state.overlay = Overlay::None;
-            state.should_quit = true;
-            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            if !crate::multi::guard::intercept_quit(state, ctx, true) {
+                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            }
         }
         Decision::Cancel => {
             state.overlay = Overlay::None;

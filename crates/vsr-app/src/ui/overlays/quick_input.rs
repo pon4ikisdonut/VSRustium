@@ -52,7 +52,7 @@ impl Item {
 
     fn run(self, state: &mut VsrAppState, ctx: &Context) {
         match self.action {
-            Action::Folder(path) => state.open_folder(&path),
+            Action::Folder(path) => crate::multi::guard::open(state, ctx, path),
             Action::Command(id) => execute_command(state, ctx, &id),
             Action::Activate { package, command } => {
                 crate::host::activate_command(state, &package, &command)
