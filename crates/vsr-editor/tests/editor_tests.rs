@@ -539,3 +539,29 @@ fn phase2_rope_streaming_brackets_on_large_buffer() {
     assert!(!spans.is_empty());
     assert!(spans.iter().all(|s| !s.unmatched));
 }
+
+#[test]
+fn status_bar_encoding_and_eol_changes_round_trip() {
+    use vsr_editor::EncodingInfo;
+    let original = "a\n🌍\nline";
+    let mut doc = EditorDocument::from_bytes(DocumentId(1), None, original.as_bytes());
+    doc.set_selection(Position::new(1, 1), Position::new(2, 3));
+    let before = doc.core_selections();
+    doc.set_line_ending(LineEnding::Crlf);
+    assert_eq!(doc.core_selections(), before);
+    assert_eq!(doc.to_save_bytes(), "a\r\n🌍\r\nline".as_bytes());
+    assert!(doc.is_dirty());
+    assert!(doc.undo());
+    assert_eq!(doc.line_ending(), LineEnding::Lf);
+    assert_eq!(doc.to_save_bytes(), original.as_bytes());
+    assert!(!doc.is_dirty());
+    assert!(doc.redo());
+    assert_eq!(doc.line_ending(), LineEnding::Crlf);
+    assert_eq!(doc.core_selections(), before);
+    doc.mark_saved();
+    doc.encoding = EncodingInfo::Utf8Bom;
+    assert!(doc.is_dirty());
+    assert!(doc.to_save_bytes().starts_with(&UTF8_BOM));
+    doc.mark_saved();
+    assert!(!doc.is_dirty());
+}

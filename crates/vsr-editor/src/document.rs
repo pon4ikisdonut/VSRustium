@@ -97,6 +97,7 @@ pub struct EditorDocument {
     pub version: u64,
     /// Detected/configured encoding metadata.
     pub encoding: EncodingInfo,
+    saved_encoding: EncodingInfo,
     /// Spaces per tab stop.
     pub tab_size: usize,
     /// Whether Tab inserts spaces instead of literal `\t`.
@@ -131,6 +132,7 @@ impl EditorDocument {
             breakpoints: BTreeSet::new(),
             version: 1,
             encoding: EncodingInfo::Utf8,
+            saved_encoding: EncodingInfo::Utf8,
             tab_size: 4,
             insert_spaces: true,
             auto_closing_brackets: true,
@@ -168,6 +170,7 @@ impl EditorDocument {
             breakpoints: BTreeSet::new(),
             version: 1,
             encoding: EncodingInfo::Utf8,
+            saved_encoding: EncodingInfo::Utf8,
             tab_size: 4,
             insert_spaces: true,
             auto_closing_brackets: true,
@@ -186,6 +189,7 @@ impl EditorDocument {
         let (text, has_bom, malformed_count) = decode_utf8_lossy(bytes, BomPolicy::Strip);
         let mut doc = Self::from_text(id, path, language, &text);
         doc.encoding = if has_bom { EncodingInfo::Utf8Bom } else { EncodingInfo::Utf8 };
+        doc.saved_encoding = doc.encoding;
         doc.malformed_utf8_count = malformed_count;
         doc
     }
@@ -213,11 +217,12 @@ impl EditorDocument {
 
     /// Returns `true` if the document has unsaved edits.
     pub fn is_dirty(&self) -> bool {
-        self.history.is_dirty()
+        self.history.is_dirty() || self.encoding != self.saved_encoding
     }
 
     /// Marks the current document state as saved.
     pub fn mark_saved(&mut self) {
+        self.saved_encoding = self.encoding;
         self.history.mark_saved();
     }
 
@@ -237,13 +242,16 @@ impl EditorDocument {
             let op = EditOp::new(0, old, new);
             self.pending_syntax_edits.push(PendingSyntaxEdit::from_op(&self.buffer, &op));
             self.journal.push(JournalEntry::from_op(&self.buffer, &op));
-            self.buffer.set_line_ending(ending);
+            let group = EditGroup::LineEnding { from: self.line_ending(), to: ending };
             let before = self.cursors.clone();
-            for c in &mut self.cursors {
-                c.clamp(&self.buffer);
-            }
+            let selections = self.core_selections();
+            self.buffer.set_line_ending(ending);
+            self.cursors = selections
+                .into_iter()
+                .map(|s| Cursor::from_core_selection(&self.buffer, s))
+                .collect();
             let after = self.cursors.clone();
-            self.history.push(vec![op], before, after, EditGroup::Command, Instant::now());
+            self.history.push(vec![op], before, after, group, Instant::now());
             self.version += 1;
         } else {
             self.buffer.set_line_ending(ending);

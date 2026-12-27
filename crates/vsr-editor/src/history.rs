@@ -2,7 +2,7 @@
 
 use std::time::{Duration, Instant};
 
-use crate::buffer::TextBuffer;
+use crate::buffer::{LineEnding, TextBuffer};
 use crate::cursor::Cursor;
 
 /// Maximum number of undo transactions retained by default.
@@ -26,6 +26,8 @@ pub enum EditGroup {
     Replace,
     /// Explicit atomic multi-edit batch (never coalesced).
     Atomic,
+    /// Preserve the original storage convention when reverting a conversion.
+    LineEnding { from: LineEnding, to: LineEnding },
 }
 
 /// One primitive text replacement anchored at a character offset in the buffer
@@ -116,12 +118,18 @@ impl Transaction {
         for op in &self.ops {
             op.apply(buffer);
         }
+        if let EditGroup::LineEnding { to, .. } = self.group {
+            buffer.restore_line_ending(to);
+        }
     }
 
     /// Reverts all ops in reverse order.
     pub fn revert(&self, buffer: &mut TextBuffer) {
         for op in self.ops.iter().rev() {
             op.revert(buffer);
+        }
+        if let EditGroup::LineEnding { from, .. } = self.group {
+            buffer.restore_line_ending(from);
         }
     }
 }
@@ -327,6 +335,9 @@ impl UndoHistory {
             journal.push(JournalEntry::from_op(buffer, &inv));
             inv.apply(buffer);
         }
+        if let EditGroup::LineEnding { from, .. } = tx.group {
+            buffer.restore_line_ending(from);
+        }
         self.current_revision = tx.revision_before;
         self.coalesce_broken = true;
         let restore = tx.selections_before.clone();
@@ -354,6 +365,9 @@ impl UndoHistory {
             edits.push(PendingSyntaxEdit::from_op(buffer, op));
             journal.push(JournalEntry::from_op(buffer, op));
             op.apply(buffer);
+        }
+        if let EditGroup::LineEnding { to, .. } = tx.group {
+            buffer.restore_line_ending(to);
         }
         self.current_revision = tx.revision_after;
         self.coalesce_broken = true;
@@ -524,7 +538,11 @@ fn can_merge_transactions(
             // Backspace deletes backward (start == prev.start - 1) or forward delete (same start).
             next.start_char == last.start_char || next.start_char + 1 == last.start_char
         }
-        EditGroup::Paste | EditGroup::Command | EditGroup::Replace | EditGroup::Atomic => false,
+        EditGroup::Paste
+        | EditGroup::Command
+        | EditGroup::Replace
+        | EditGroup::Atomic
+        | EditGroup::LineEnding { .. } => false,
     }
 }
 

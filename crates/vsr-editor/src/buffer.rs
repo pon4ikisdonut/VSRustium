@@ -111,6 +111,11 @@ impl TextBuffer {
         self.line_ending = ending;
     }
 
+    /// The history operation already restored the exact bytes, including mixed EOLs.
+    pub(crate) fn restore_line_ending(&mut self, ending: LineEnding) {
+        self.line_ending = ending;
+    }
+
     /// Total length in UTF-8 bytes.
     pub fn len_bytes(&self) -> usize {
         self.rope.len_bytes()
