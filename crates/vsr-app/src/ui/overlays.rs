@@ -494,9 +494,7 @@ fn show_references_picker(state: &mut VsrAppState, ctx: &Context) {
         return;
     };
 
-    if !matches!(overlay, Overlay::Notebook | Overlay::RemoteSsh | Overlay::Tasks)
-        && ctx.input(|i| i.key_pressed(Key::Escape))
-    {
+    if ctx.input(|i| i.key_pressed(Key::Escape)) {
         state.references_picker = None;
         return;
     }
@@ -639,9 +637,7 @@ fn show_rename_picker(state: &mut VsrAppState, ctx: &Context) {
         return;
     };
 
-    if !matches!(overlay, Overlay::Notebook | Overlay::RemoteSsh | Overlay::Tasks)
-        && ctx.input(|i| i.key_pressed(Key::Escape))
-    {
+    if ctx.input(|i| i.key_pressed(Key::Escape)) {
         state.rename_picker = None;
         return;
     }
@@ -806,9 +802,7 @@ fn show_code_action_picker(state: &mut VsrAppState, ctx: &Context) {
         return;
     };
 
-    if !matches!(overlay, Overlay::Notebook | Overlay::RemoteSsh | Overlay::Tasks)
-        && ctx.input(|i| i.key_pressed(Key::Escape))
-    {
+    if ctx.input(|i| i.key_pressed(Key::Escape)) {
         state.code_action_picker = None;
         return;
     }
