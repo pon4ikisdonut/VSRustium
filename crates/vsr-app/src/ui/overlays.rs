@@ -43,8 +43,15 @@ pub fn show(state: &mut VsrAppState, ctx: &Context) {
         return;
     }
 
-    if !matches!(overlay, Overlay::Notebook | Overlay::RemoteSsh | Overlay::Tasks)
-        && ctx.input(|i| i.key_pressed(Key::Escape))
+    if !matches!(
+        overlay,
+        Overlay::Containers
+            | Overlay::Testing
+            | Overlay::Marketplace
+            | Overlay::Notebook
+            | Overlay::RemoteSsh
+            | Overlay::Tasks
+    ) && ctx.input(|i| i.key_pressed(Key::Escape))
     {
         cancel_theme_preview(state);
         quick_input::release_focus(ctx);
@@ -55,6 +62,9 @@ pub fn show(state: &mut VsrAppState, ctx: &Context) {
     match overlay {
         Overlay::None => {}
         Overlay::MarkdownPreview => crate::preview::show(state, ctx),
+        Overlay::Marketplace => crate::marketplace::show(state, ctx),
+        Overlay::Testing => crate::testing::show(state, ctx),
+        Overlay::Containers => crate::containers::show(state, ctx),
         Overlay::Notebook => crate::notebook::show(state, ctx),
         Overlay::RemoteSsh => crate::remote::show(state, ctx),
         Overlay::MergeEditor => crate::merge::show(state, ctx),

@@ -10,6 +10,9 @@ use crate::theme::ThemePalette;
 pub(super) fn show_extensions(state: &mut VsrAppState, ui: &mut Ui) {
     let p = state.palette.clone();
     ui.spacing_mut().item_spacing.y = 0.0;
+    if ui.button("Browse Marketplace...").clicked() {
+        crate::actions::open_overlay(state, crate::state::Overlay::Marketplace);
+    }
     let mut refresh = false;
     let mut focus = false;
     header_bar(ui, &p, "EXTENSIONS", |ui| {
@@ -107,6 +110,7 @@ pub(super) fn show_extensions(state: &mut VsrAppState, ui: &mut Ui) {
         source = None;
     }
     let mut manifest = None;
+    let mut launch = None;
     let mut list = ScrollArea::vertical().auto_shrink([false, false]);
     if search.changed() || refresh {
         list = list.vertical_scroll_offset(0.0);
@@ -124,6 +128,13 @@ pub(super) fn show_extensions(state: &mut VsrAppState, ui: &mut Ui) {
                 source = Some(ext.source);
             }
             card.context_menu(|ui| {
+                if ext.source == ExtensionSource::VsRustium
+                    && ext.manifest.extra.contains_key("main")
+                    && ui.button("Run Extension...").clicked()
+                {
+                    launch = Some(ext.path.clone());
+                    ui.close_menu();
+                }
                 if ui.button("Copy Extension ID").clicked() {
                     ui.ctx().copy_text(ext.id.clone());
                     ui.close_menu();
@@ -147,6 +158,9 @@ pub(super) fn show_extensions(state: &mut VsrAppState, ui: &mut Ui) {
     });
     if let Some(source) = source {
         ui.data_mut(|d| d.insert_temp(selection_id, source));
+    }
+    if let Some(path) = launch {
+        crate::host::run_folder(state, &path);
     }
     if let Some(path) = manifest {
         state.open_file(&path);

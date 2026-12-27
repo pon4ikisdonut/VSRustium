@@ -228,6 +228,8 @@ const MENUS: &[(&str, Key, &[Item])] = &[
         &[
             Command("New Terminal", "workbench.action.terminal.new", "Ctrl+Shift+`"),
             Command("New SSH Terminal...", "remote.ssh.terminal", ""),
+            Command("Test Explorer", "workbench.view.testing", ""),
+            Command("Dev Containers...", "remote.containers", ""),
             Command("Run Task...", "workbench.action.tasks.runTask", ""),
             Command("Run Build Task", "workbench.action.tasks.build", "Ctrl+Shift+B"),
             Command("Toggle Terminal", "workbench.action.terminal.toggleTerminal", "Ctrl+`"),

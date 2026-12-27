@@ -2,6 +2,7 @@
 
 pub mod actions;
 pub mod app;
+mod containers;
 mod custom_themes;
 pub mod dap_host;
 mod emmet;
@@ -13,6 +14,7 @@ mod keybindings;
 mod launch;
 pub mod log_buffer;
 pub mod lsp_host;
+mod marketplace;
 mod merge;
 mod notebook;
 mod preview;
@@ -21,6 +23,7 @@ mod session;
 pub mod snippets;
 pub mod state;
 mod tasks;
+mod testing;
 pub mod theme;
 pub mod ui;
 

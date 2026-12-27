@@ -11,6 +11,9 @@ use crate::state::{ActivityView, AsyncMessage, Overlay, PanelTab, VsrAppState};
 pub fn execute_command(state: &mut VsrAppState, ctx: &Context, command_id: &str) {
     match command_id {
         "markdown.showPreview" => open_overlay(state, Overlay::MarkdownPreview),
+        "extensions.marketplace" => open_overlay(state, Overlay::Marketplace),
+        "workbench.view.testing" => open_overlay(state, Overlay::Testing),
+        "remote.containers" => open_overlay(state, Overlay::Containers),
         "extensions.runLocal" => crate::host::pick(state),
         "extensions.stopLocal" => {
             state.host = Default::default();

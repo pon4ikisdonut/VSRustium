@@ -17,7 +17,7 @@ pub fn show(state: &mut VsrAppState, ui: &mut Ui) {
         bar.y_range(),
         egui::Stroke::new(1.0_f32, p.activity_bar_border),
     );
-    let slot = bar.height().min(7. * 48.) / 7.;
+    let slot = bar.height().min(8. * 48.) / 8.;
     let mut pending = None;
     let views = [
         (
@@ -71,7 +71,18 @@ pub fn show(state: &mut VsrAppState, ui: &mut Ui) {
             pending = Some(view);
         }
     }
-    let mut command = None;
+    let test_rect = Rect::from_min_size(bar.min + vec2(0., slot * 5.), vec2(bar.width(), slot));
+    let test = ui
+        .interact(test_rect, ui.id().with("testing"), Sense::click())
+        .on_hover_text("Test Explorer");
+    icons::codicon(
+        &painter,
+        test_rect.center(),
+        '\u{ea79}',
+        24.,
+        if test.hovered() { p.activity_bar_fg } else { p.activity_bar_inactive_fg },
+    );
+    let mut command = test.clicked().then_some("workbench.view.testing");
     for (index, glyph, tip, items) in [
         (
             2.,

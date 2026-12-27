@@ -127,7 +127,13 @@ impl VsrApp {
     fn handle_global_shortcuts(&mut self, ctx: &Context) {
         if matches!(
             self.state.overlay,
-            Overlay::MergeEditor | Overlay::RemoteSsh | Overlay::Notebook | Overlay::Tasks
+            Overlay::MergeEditor
+                | Overlay::RemoteSsh
+                | Overlay::Containers
+                | Overlay::Testing
+                | Overlay::Marketplace
+                | Overlay::Notebook
+                | Overlay::Tasks
         ) {
             return;
         }

@@ -67,6 +67,9 @@ pub enum Overlay {
     BranchPicker,
     Tasks,
     MarkdownPreview,
+    Marketplace,
+    Testing,
+    Containers,
     Notebook,
     RemoteSsh,
     MergeEditor,
@@ -622,6 +625,7 @@ pub struct VsrAppState {
 
     // Workspace
     pub workspace_root: Option<PathBuf>,
+    pub(crate) folders: Vec<(PathBuf, String)>,
     pub file_tree: Option<FileTree>,
     pub file_index: Vec<PathBuf>,
     index_cancel: Arc<AtomicBool>,
@@ -737,6 +741,14 @@ pub struct VsrAppState {
 }
 
 impl VsrAppState {
+    pub(crate) fn active_root(&self) -> Option<&PathBuf> {
+        self.active_doc()
+            .and_then(|d| d.path.as_ref())
+            .and_then(|path| {
+                self.folders.iter().find(|(root, _)| path.starts_with(root)).map(|(root, _)| root)
+            })
+            .or(self.workspace_root.as_ref())
+    }
     /// Constructs a fully wired `VsrAppState` without requiring a display server.
     pub fn new(initial_path: Option<PathBuf>, log_buffer: LogBuffer) -> anyhow::Result<Self> {
         let runtime = Arc::new(
@@ -832,6 +844,7 @@ impl VsrAppState {
             log_buffer,
 
             workspace_root: None,
+            folders: Vec::new(),
             file_tree: None,
             file_index: Vec::new(),
             index_cancel: Arc::default(),
