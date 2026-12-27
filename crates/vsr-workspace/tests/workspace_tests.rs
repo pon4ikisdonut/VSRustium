@@ -721,3 +721,119 @@ fn sibling_roots_expand_and_refresh_independently() {
     tree.refresh_dir(&a).unwrap();
     assert!(tree.find_node(&b.join("src/data")).is_some());
 }
+
+#[test]
+fn conditional_exclusions_only_use_sibling_names_and_prune_matching_directories(
+) -> vsr_workspace::Result<()> {
+    let temp = TempDir::new()?;
+    let root = temp.path().canonicalize()?;
+    for dir in ["code", "other", "code/out", "other/out"] {
+        fs::create_dir_all(root.join(dir))?;
+    }
+    for file in [
+        "code/猫.main.js",
+        "code/猫.main.ts",
+        "code/.enabled",
+        "code/plain.js",
+        "code/out/hidden.js",
+        "other/out/visible.js",
+        "other/猫.main.js",
+        "other/test.js",
+        "other/test.ts",
+    ] {
+        fs::write(root.join(file), "target_value")?;
+    }
+    let options = SearchOptions {
+        sibling_exclude_globs: vec![
+            ("code/*.js".into(), "$(basename).ts".into()),
+            ("**/out".into(), ".enabled".into()),
+        ],
+        exclude_globs: vec!["*.ts".into(), ".enabled".into()],
+        ..SearchOptions::literal("target_value")
+    };
+    let filter = GlobFilter::from_patterns(&options.exclude_globs, false)?
+        .with_siblings(&options.sibling_exclude_globs, false)?;
+    let mut tree = FileTree::with_filter(&root, filter.clone(), false)?;
+    tree.expand(&root.join("code"))?;
+    tree.expand(&root.join("other"))?;
+    tree.expand(&root.join("other/out"))?;
+    let paths = vsr_workspace::index_workspace_files_filtered(&root, &filter, 100, None)?;
+    let search = search_workspace(&root, &options)?;
+    assert_eq!(paths.len(), 4);
+    assert_eq!(search.results.len(), 4);
+    for file in ["code/plain.js", "other/out/visible.js", "other/猫.main.js", "other/test.js"] {
+        let path = root.join(file);
+        assert!(paths.contains(&path), "{path:?}");
+        assert!(search.results.iter().any(|hit| hit.path == path));
+        assert!(tree.find_node(&path).is_some());
+    }
+    for file in ["code/猫.main.js", "code/out", "code/out/hidden.js"] {
+        assert!(tree.find_node(&root.join(file)).is_none());
+    }
+    fs::remove_file(root.join("code/猫.main.ts"))?;
+    tree.refresh_dir(&root.join("code"))?;
+    assert!(tree.find_node(&root.join("code/猫.main.js")).is_some());
+    assert_eq!(search_workspace(&root, &options)?.results.len(), 5);
+    Ok(())
+}
+
+#[test]
+fn sibling_rules_cannot_select_paths_or_mask_unrelated_file_names() {
+    for invalid in [
+        "",
+        ".",
+        "..",
+        "../$(basename).ts",
+        r".\other",
+        "C:other",
+        "abc\0x",
+        "$(basename)$(basename)",
+    ] {
+        assert!(matches!(
+            GlobFilter::empty().with_siblings(&[("*.js".into(), invalid.into())], false),
+            Err(WorkspaceError::InvalidSibling(_))
+        ));
+    }
+    assert!(GlobFilter::empty().with_siblings(&[("[".into(), "literal".into())], false).is_err());
+}
+
+#[test]
+fn replace_rechecks_new_siblings_on_files_and_parent_directories() -> vsr_workspace::Result<()> {
+    let temp = TempDir::new()?;
+    let root = temp.path().canonicalize()?;
+    fs::create_dir(root.join("generated"))?;
+    for path in ["first.js", "second.js", "generated/third.js", "fourth.js"] {
+        fs::write(root.join(path), "edit_this\r\n")?;
+    }
+    fs::write(root.join("fourth.ts"), "initial")?;
+    let options = SearchOptions {
+        sibling_exclude_globs: vec![
+            ("*.js".into(), "$(basename).ts".into()),
+            ("generated".into(), ".built".into()),
+        ],
+        ..SearchOptions::literal("edit_this")
+    };
+    let plan = vsr_workspace::preview_replacements(std::slice::from_ref(&root), &options, "done")?;
+    assert_eq!(plan.changes.len(), 3);
+    fs::write(root.join("first.ts"), "new")?;
+    fs::write(root.join(".built"), "new")?;
+    fs::remove_file(root.join("fourth.ts"))?;
+    let result = plan.apply(None)?;
+    assert_eq!(result.files_modified, 1);
+    assert_eq!(result.results.len(), 3);
+    assert_eq!(
+        result
+            .results
+            .iter()
+            .filter(
+                |r| matches!(&r.outcome, ReplaceFileOutcome::Error(s) if s.contains("new sibling"))
+            )
+            .count(),
+        2
+    );
+    assert_eq!(fs::read(root.join("second.js"))?, b"done\r\n");
+    for file in ["first.js", "generated/third.js", "fourth.js"] {
+        assert_eq!(fs::read(root.join(file))?, b"edit_this\r\n");
+    }
+    Ok(())
+}

@@ -18,8 +18,8 @@ pub use keybindings::{
     KeybindingMatcher, Modifiers,
 };
 pub use settings::{
-    load_merged_settings, AutoClosingBrackets, AutoSave, CursorBlinking, LineNumbers,
-    RenderWhitespace, Settings, SettingsPatch, TelemetryLevel, WordWrap,
+    load_merged_settings, AutoClosingBrackets, AutoSave, CursorBlinking, FileExclusion,
+    LineNumbers, RenderWhitespace, Settings, SettingsPatch, TelemetryLevel, WordWrap,
 };
 pub use snippets::{
     expand_snippet, load_snippets_dir, load_snippets_from_json, ExpandedSnippet, Snippet,

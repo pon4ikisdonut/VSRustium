@@ -12,12 +12,27 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 use vsr_config::{
-    parse_jsonc_value, AutoClosingBrackets, AutoSave, CursorBlinking, LineNumbers,
+    parse_jsonc_value, AutoClosingBrackets, AutoSave, CursorBlinking, FileExclusion, LineNumbers,
     RenderWhitespace, Settings, SettingsPatch, WordWrap,
 };
 use vsr_core::NotificationLevel;
 use vsr_editor::EditorDocument;
 use vsr_workspace::{GlobFilter, SearchOptions};
+
+pub(crate) fn exclusion_filter(
+    map: &BTreeMap<String, FileExclusion>,
+) -> vsr_workspace::Result<GlobFilter> {
+    let mut enabled = Vec::new();
+    let mut siblings = Vec::new();
+    for (glob, rule) in map {
+        match rule {
+            FileExclusion::Enabled(true) => enabled.push(glob),
+            FileExclusion::Enabled(false) => {}
+            FileExclusion::Sibling { when } => siblings.push((glob.clone(), when.clone())),
+        }
+    }
+    GlobFilter::from_patterns(&enabled, false)?.with_siblings(&siblings, false)
+}
 
 const FOLDER_FILE: &str = ".vscode/settings.json";
 const MAX_FOLDER_BYTES: u64 = 1024 * 1024;
@@ -78,7 +93,7 @@ impl Scope {
         if let Some(local) = patch.files_exclude.take() {
             let mut map = base.files_exclude.clone();
             map.extend(local);
-            GlobFilter::from_exclude_map(&map, false)?;
+            exclusion_filter(&map)?;
             patch.files_exclude = Some(map);
         }
         base.apply_patch(patch)?;
@@ -217,7 +232,7 @@ struct UserWrites {
 #[derive(Clone, Default)]
 pub(crate) struct Cache {
     roots: BTreeMap<PathBuf, Arc<OnceLock<Layer>>>,
-    base: Arc<BTreeMap<String, bool>>,
+    base: Arc<BTreeMap<String, FileExclusion>>,
     user_writes: Option<UserWrites>,
 }
 
@@ -238,7 +253,7 @@ impl Cache {
         let filter = if let Some(local) = patch.files_exclude.take() {
             let mut map = (*self.base).clone();
             map.extend(local);
-            Some(GlobFilter::from_exclude_map(&map, false)?)
+            Some(exclusion_filter(&map)?)
         } else {
             None
         };
@@ -265,9 +280,12 @@ impl Cache {
             return false;
         }
         let current = self.read(root);
-        let changed = current.filter.as_ref().map(GlobFilter::patterns)
-            != layer.filter.as_ref().map(GlobFilter::patterns)
-            || layer.error != current.error;
+        let changed = layer.error != current.error
+            || match (&current.filter, &layer.filter) {
+                (Some(current), Some(old)) => !current.same_rules(old),
+                (None, None) => false,
+                _ => true,
+            };
         current.opened.store(true, Ordering::Relaxed);
         self.roots.insert(root.to_owned(), Arc::new(OnceLock::from(current)));
         changed
@@ -298,6 +316,9 @@ impl Cache {
         for (root, filter) in self.filters(cancel) {
             let mut patterns = filter.patterns().to_vec();
             patterns.extend_from_slice(extra);
+            options
+                .folder_sibling_exclude_globs
+                .insert(root.clone(), filter.sibling_patterns().to_vec());
             options.folder_exclude_globs.insert(root, patterns);
         }
     }

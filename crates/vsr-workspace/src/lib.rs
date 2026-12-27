@@ -25,7 +25,7 @@ pub use lock::{
 pub use recent::{RecentEntry, RecentWorkspaces, DEFAULT_MAX_RECENT_WORKSPACES};
 pub use search::{
     apply_workspace_replacements, apply_workspace_replacements_checked, fuzzy_filter_files,
-    index_workspace_files, preview_replacements, search_workspace,
+    index_workspace_files, index_workspace_files_filtered, preview_replacements, search_workspace,
     search_workspace_replace_preview, CheckedReplaceApplySummary, FuzzyFileMatch,
     ReplaceApplySummary, ReplaceFileOutcome, ReplaceFileResult, ReplacePlan, ReplacePreview,
     SearchOptions, SearchResult, SearchSummary, DEFAULT_MAX_FILE_SIZE_BYTES,

@@ -240,7 +240,12 @@ impl FileTree {
 
     /// Replace the active exclude patterns and refresh the tree while preserving expansion state.
     pub fn set_exclude_patterns(&mut self, patterns: &[String]) -> Result<()> {
-        self.exclude = GlobFilter::from_patterns(patterns, false)?;
+        self.set_exclude_filter(GlobFilter::from_patterns(patterns, false)?)
+    }
+
+    /// Install a complete workspace filter before reapplying per-folder settings.
+    pub fn set_exclude_filter(&mut self, filter: GlobFilter) -> Result<()> {
+        self.exclude = filter;
         self.folder_excludes.clear();
         let root_path = self.root.path.clone();
         self.refresh_dir(&root_path)
@@ -258,7 +263,7 @@ impl FileTree {
         for child in &mut self.root.children {
             let old = before.get(&child.path).unwrap_or(&self.exclude);
             let new = self.folder_excludes.get(&child.path).unwrap_or(&self.exclude);
-            if old.patterns() != new.patterns() {
+            if !old.same_rules(new) {
                 if let Err(e) = refresh_node_recursive(
                     child,
                     &child.path.clone(),
@@ -341,10 +346,14 @@ fn read_sorted_children(
         .map_err(|source| WorkspaceError::IoPath { path: dir.to_path_buf(), source })?;
 
     let mut nodes = Vec::new();
+    let mut names = (!exclude.sibling_patterns().is_empty()).then(HashSet::new);
     for entry in entries.flatten() {
         let path = entry.path();
         let file_name = entry.file_name();
         let name = file_name.to_string_lossy().into_owned();
+        if let Some(all) = &mut names {
+            all.insert(file_name);
+        }
         let is_hidden = name.starts_with('.');
 
         if is_hidden && !show_hidden {
@@ -380,6 +389,14 @@ fn read_sorted_children(
         });
     }
 
+    // A hidden sibling still exists. Use the original listing so rendering
+    // never performs one metadata lookup per matching row.
+    if let Some(all) = names {
+        nodes.retain(|node| {
+            let path = node.path.strip_prefix(root_path).unwrap_or(&node.path);
+            !exclude.sibling_matches(path, |name| all.contains(name))
+        });
+    }
     nodes.sort_by(compare_nodes);
     Ok(nodes)
 }

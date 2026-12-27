@@ -1132,3 +1132,30 @@ fn workbench_color_overrides_use_active_theme_and_ignore_invalid_values() {
     assert_eq!(theme.raw_color("editor.background"), Some("#123456"));
     assert_eq!(theme.raw_color("editor.foreground"), Some("#eeeeee"));
 }
+
+#[test]
+fn conditional_file_exclusions_round_trip_without_enabling_their_globs() {
+    let settings = Settings::from_jsonc(
+        r#"{
+        "files.exclude": {
+           "generated": true,
+           "**/*.map": false,
+           "**/*.js": {"when":"$(basename).ts"},
+        }
+    }"#,
+    )
+    .expect("sibling rule");
+    assert_eq!(settings.active_exclude_globs(), vec!["generated"]);
+    assert_eq!(settings.sibling_exclude_globs(), vec![("**/*.js".into(), "$(basename).ts".into())]);
+    let value = serde_json::to_value(&settings).expect("settings serialize");
+    assert_eq!(
+        value["files.exclude"],
+        json!({
+            "generated":true, "**/*.map":false, "**/*.js":{"when":"$(basename).ts"}
+        })
+    );
+    for invalid in [json!({"when":true}), json!({}), json!({"when":"x", "other":1}), json!("yes")] {
+        let input = json!({"files.exclude":{"*.js":invalid}}).to_string();
+        assert!(Settings::from_jsonc(&input).is_err(), "{input}");
+    }
+}

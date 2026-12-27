@@ -323,3 +323,59 @@ fn first_editor_observes_settings_created_after_the_initial_folder_scan() -> Res
     assert!(!state.file_index.contains(&hidden));
     Ok(())
 }
+
+#[test]
+fn sibling_rules_follow_named_folders_during_scan_preview_and_save() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let base = temp.path().canonicalize()?;
+    let mut state = state_in(&base)?;
+    let left = base.join("Первый");
+    let right = base.join("Second");
+    for dir in [&left, &right] {
+        fs::create_dir_all(dir.join(".vscode"))?;
+        fs::write(dir.join("модуль.min.js"), "remember_source_97\r\n")?;
+        fs::write(dir.join("модуль.min.ts"), "source\r\n")?;
+    }
+    let left_file = left.join("модуль.min.js");
+    let right_file = right.join("модуль.min.js");
+    let config = right.join(FOLDER_FILE);
+    fs::write(&config, r#"{"files.exclude":{"*.js":false}}"#)?;
+    let workspace = base.join("project.code-workspace");
+    fs::write(
+        &workspace,
+        r#"{
+        "folders":[{"path":"Первый"},{"path":"Second"}],
+        "settings":{"files.exclude":{"*.js":{"when":"$(basename).ts"}}}
+    }"#,
+    )?;
+    state.open_workspace(&workspace);
+    state.search.query = "remember_source_97".into();
+    state.search.replace_text = "saved".into();
+    state.trigger_workspace_search();
+    state.trigger_replace_preview();
+    finish_scans(&mut state);
+    assert_eq!(state.search.summary.results.len(), 1);
+    assert_eq!(state.search.summary.results[0].path, right_file);
+    assert_eq!(state.search.replace_preview.len(), 1);
+    assert_eq!(state.search.replace_preview[0].path, right_file);
+    assert!(!state.file_index.contains(&left_file));
+    assert!(state.file_index.contains(&right_file));
+    assert!(state.file_tree.as_ref().unwrap().find_node(&left_file).is_none());
+    assert!(state.file_tree.as_ref().unwrap().find_node(&right_file).is_some());
+    state.trigger_replace_all();
+    finish_scans(&mut state);
+    assert_eq!(fs::read(&left_file)?, b"remember_source_97\r\n");
+    assert_eq!(fs::read(&right_file)?, b"saved\r\n");
+    // Keep the same glob and change only the sibling expression.
+    for (suffix, shown) in [("ts", false), ("tsx", true)] {
+        let json =
+            serde_json::json!({"files.exclude":{"*.js":{"when":format!("$(basename).{suffix}")}}});
+        fs::write(&config, json.to_string())?;
+        state.reload_changed_settings(std::slice::from_ref(&config));
+        finish_scans(&mut state);
+        assert_eq!(state.file_index.contains(&right_file), shown);
+        assert_eq!(state.file_tree.as_ref().unwrap().find_node(&right_file).is_some(), shown);
+        assert!(!state.file_index.contains(&left_file));
+    }
+    Ok(())
+}

@@ -16,6 +16,71 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 
+#[derive(Default)]
+struct SiblingCache {
+    names: BTreeMap<usize, (PathBuf, std::collections::HashSet<std::ffi::OsString>)>,
+}
+
+impl SiblingCache {
+    fn contains(
+        &mut self,
+        depth: usize,
+        path: &Path,
+        candidate: &std::ffi::OsStr,
+        cancel: Option<&AtomicBool>,
+    ) -> Result<bool> {
+        let Some(parent) = path.parent() else { return Ok(false) };
+        let (dir, entries) = self.names.entry(depth).or_default();
+        if dir != parent || dir.as_os_str().is_empty() {
+            // Compare literal names, including hidden and ignored siblings.
+            // Do not open an entry, resolve a link or interpret a template as a path.
+            let mut names = std::collections::HashSet::new();
+            for item in std::fs::read_dir(parent)? {
+                if cancel.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
+                    return Err(WorkspaceError::Task("Cancelled sibling check".into()));
+                }
+                names.insert(item?.file_name());
+            }
+            *dir = parent.to_owned();
+            *entries = names;
+        }
+        Ok(entries.contains(candidate))
+    }
+
+    /// The source bytes may be unchanged even though a new sibling now
+    /// excludes the file or one of its parents. Never add new targets.
+    fn check_target(
+        &mut self,
+        root: &Path,
+        path: &Path,
+        filter: &GlobFilter,
+        cancel: Option<&AtomicBool>,
+    ) -> Result<()> {
+        for ancestor in path.ancestors().take_while(|p| *p != root) {
+            let Ok(rel) = ancestor.strip_prefix(root) else { continue };
+            let mut failure = None;
+            let hidden = filter.sibling_matches(rel, |name| {
+                match self.contains(rel.components().count(), ancestor, name, cancel) {
+                    Ok(found) => found,
+                    Err(error) => {
+                        failure = Some(error);
+                        true
+                    }
+                }
+            });
+            if let Some(error) = failure {
+                return Err(error);
+            }
+            if hidden {
+                return Err(WorkspaceError::Task(
+                    "Excluded by a new sibling since preview. Run Preview again.".into(),
+                ));
+            }
+        }
+        Ok(())
+    }
+}
+
 /// Default hard cap on returned search matches.
 pub const DEFAULT_MAX_SEARCH_RESULTS: usize = 5_000;
 /// Default maximum file size scanned during content search (4 MiB).
@@ -37,6 +102,9 @@ pub struct SearchOptions {
     /// Complete exclusion patterns for canonical project roots with resource overrides.
     /// Other roots use exclude_globs. Per-query exclusions belong in both lists.
     pub folder_exclude_globs: BTreeMap<PathBuf, Vec<String>>,
+    /// Workspace sibling conditions, and complete per-root replacements (possibly empty).
+    pub sibling_exclude_globs: Vec<(String, String)>,
+    pub folder_sibling_exclude_globs: BTreeMap<PathBuf, Vec<(String, String)>>,
     pub max_results: usize,
     pub max_file_size_bytes: u64,
     pub respect_gitignore: bool,
@@ -53,6 +121,8 @@ impl Default for SearchOptions {
             include_globs: Vec::new(),
             exclude_globs: Vec::new(),
             folder_exclude_globs: BTreeMap::new(),
+            sibling_exclude_globs: Vec::new(),
+            folder_sibling_exclude_globs: BTreeMap::new(),
             max_results: DEFAULT_MAX_SEARCH_RESULTS,
             max_file_size_bytes: DEFAULT_MAX_FILE_SIZE_BYTES,
             respect_gitignore: true,
@@ -64,7 +134,9 @@ impl Default for SearchOptions {
 impl SearchOptions {
     fn exclude_for(&self, root: &Path) -> Result<GlobFilter> {
         let rules = self.folder_exclude_globs.get(root).unwrap_or(&self.exclude_globs);
-        GlobFilter::from_patterns(rules, false)
+        let siblings =
+            self.folder_sibling_exclude_globs.get(root).unwrap_or(&self.sibling_exclude_globs);
+        GlobFilter::from_patterns(rules, false)?.with_siblings(siblings, false)
     }
 
     /// Convenience constructor for a literal search query.
@@ -206,15 +278,29 @@ fn collect_candidate_files(
         .filter_entry({
             let root = root.to_path_buf();
             let exclude = exclude.clone();
+            // Only conditional hits need a directory listing. Cache the last
+            // directory per depth so a descent doesn't re-read all parent names.
+            let siblings = std::sync::Mutex::new(SiblingCache::default());
+            let cancelled = cancel.cloned();
             move |entry| {
-                if entry.file_type().is_some_and(|ft| ft.is_dir()) {
-                    let path = entry.path();
-                    path == root
-                        || (!should_skip_dir(path, &root)
-                            && !exclude.is_excluded(path.strip_prefix(&root).unwrap_or(path)))
-                } else {
-                    true
+                let path = entry.path();
+                if path == root
+                    || cancelled.as_ref().is_some_and(|flag| flag.load(Ordering::Relaxed))
+                {
+                    return true;
                 }
+                if entry.file_type().is_some_and(|ft| ft.is_dir()) && should_skip_dir(path, &root) {
+                    return false;
+                }
+                let rel = path.strip_prefix(&root).unwrap_or(path);
+                !exclude.is_excluded(rel)
+                    && !exclude.sibling_matches(rel, |name| {
+                        siblings
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                            .contains(entry.depth(), path, name, cancelled.as_deref())
+                            .unwrap_or(true)
+                    })
             }
         });
 
@@ -235,9 +321,6 @@ fn collect_candidate_files(
         let path = dent.path();
         let rel = path.strip_prefix(root).unwrap_or(path);
 
-        if !exclude.is_empty() && exclude.is_excluded(rel) {
-            continue;
-        }
         if !include.is_empty() && !include.is_match(rel) {
             continue;
         }
@@ -412,13 +495,23 @@ pub fn index_workspace_files(
     max_files: usize,
     cancel: Option<&Arc<AtomicBool>>,
 ) -> Result<Vec<PathBuf>> {
+    let exclude = GlobFilter::from_patterns(exclude_globs, false)?;
+    index_workspace_files_filtered(root, &exclude, max_files, cancel)
+}
+
+/// Quick Open uses the same conditional exclusions as a workspace search.
+pub fn index_workspace_files_filtered(
+    root: &Path,
+    exclude: &GlobFilter,
+    max_files: usize,
+    cancel: Option<&Arc<AtomicBool>>,
+) -> Result<Vec<PathBuf>> {
     if !root.is_dir() {
         return Err(WorkspaceError::NotADirectory(root.to_path_buf()));
     }
     let include = GlobFilter::empty();
-    let exclude = GlobFilter::from_patterns(exclude_globs, false)?;
     let (mut files, _cancelled) =
-        collect_candidate_files(root, &include, &exclude, true, None, Some(max_files), cancel);
+        collect_candidate_files(root, &include, exclude, true, None, Some(max_files), cancel);
     files.sort_by(|a, b| {
         let ra = a.strip_prefix(root).unwrap_or(a);
         let rb = b.strip_prefix(root).unwrap_or(b);
@@ -503,6 +596,8 @@ fn fuzzy_score(candidate: &str, query_lower: &str) -> Option<i64> {
 pub struct ReplacePlan {
     pub changes: Vec<ReplacePreview>,
     pub snapshots: BTreeMap<PathBuf, FileSnapshot>,
+    /// Exact conditional rules that were in effect when this plan was created.
+    pub sibling_filters: BTreeMap<PathBuf, GlobFilter>,
 }
 
 // Bound the retained before/after text independently of the number of matching
@@ -633,6 +728,9 @@ pub fn preview_replacements(
         if stopped {
             return Ok(ReplacePlan::default());
         }
+        if !exclude.sibling_patterns().is_empty() && !files.is_empty() {
+            plan.sibling_filters.insert(root.clone(), exclude);
+        }
         for path in files {
             if cancelled() {
                 return Ok(ReplacePlan::default());
@@ -690,7 +788,15 @@ impl ReplacePlan {
         if !by_file.keys().eq(self.snapshots.keys()) {
             return Err(WorkspaceError::Task("Incomplete preview. Run Preview again.".into()));
         }
+        let mut siblings = SiblingCache::default();
         Ok(apply_checked(&self.snapshots, cancel, |path, text| {
+            if !self.sibling_filters.is_empty() {
+                if let Some((root, filter)) =
+                    path.ancestors().find_map(|p| self.sibling_filters.get_key_value(p))
+                {
+                    siblings.check_target(root, path, filter, cancel)?;
+                }
+            }
             let mut rows = by_file.remove(path).unwrap_or_default().into_iter().peekable();
             let mismatch = || WorkspaceError::Task("Preview changed. Run Preview again.".into());
             let update = rewrite_lines(text, |number, line| {
@@ -826,7 +932,7 @@ pub fn apply_workspace_replacements_checked(
     // Preserve setup validation for glob options, but do not use them to add targets: the
     // preview snapshot map is the sole authority for checked replacements.
     let _include = GlobFilter::from_patterns(&options.include_globs, false)?;
-    let _exclude = GlobFilter::from_patterns(&options.exclude_globs, false)?;
+    let _exclude = options.exclude_for(root)?;
 
     Ok(apply_checked(expected, cancel, |_, text| {
         rewrite_lines(text, |_, line| line_change(line, &regex, replacement, options.is_regex))

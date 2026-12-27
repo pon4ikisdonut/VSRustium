@@ -21,6 +21,11 @@ pub enum WorkspaceError {
         source: globset::Error,
     },
 
+    #[error(
+        "files.exclude pattern '{0}' expects one sibling filename, optionally with $(basename)"
+    )]
+    InvalidSibling(String),
+
     #[error("invalid search regex '{pattern}': {source}")]
     InvalidRegex {
         pattern: String,

@@ -266,6 +266,7 @@ pub struct WorkspaceSearchState {
     /// File snapshots captured when the preview was generated, used as
     /// `expected` snapshots for the checked apply.
     pub expected_snapshots: BTreeMap<PathBuf, FileSnapshot>,
+    pub preview_sibling_filters: BTreeMap<PathBuf, vsr_workspace::GlobFilter>,
 }
 
 /// Non-destructive conflict state for a file that was modified/deleted externally.
@@ -1244,23 +1245,29 @@ impl VsrAppState {
         self.index_cancel = Arc::default();
         let cancel = Arc::clone(&self.index_cancel);
         let roots = if self.folders.len() > 1 { self.roots() } else { vec![root.to_path_buf()] };
-        let excludes = self.settings.active_exclude_globs();
+        let excludes = self.settings.files_exclude.clone();
         let cache = self.folder_settings.clone();
         let tx = self.async_tx.clone();
         let repaint = self.repaint_cb.clone();
         self.runtime.spawn_blocking(move || {
             let mut files = Vec::new();
             let filters = cache.filters(&cancel);
+            let base = crate::folder_settings::exclusion_filter(&excludes);
             for root in roots {
                 if cancel.load(Ordering::Relaxed) {
                     return;
                 }
-                let patterns =
-                    filters.get(&root).map_or(excludes.as_slice(), |filter| filter.patterns());
-                files.extend(
-                    vsr_workspace::index_workspace_files(&root, patterns, 10_000, Some(&cancel))
+                if let Some(filter) = filters.get(&root).or_else(|| base.as_ref().ok()) {
+                    files.extend(
+                        vsr_workspace::index_workspace_files_filtered(
+                            &root,
+                            filter,
+                            10_000,
+                            Some(&cancel),
+                        )
                         .unwrap_or_default(),
-                );
+                    );
+                }
             }
             if cancel.load(Ordering::Relaxed) {
                 return;
@@ -1338,6 +1345,7 @@ impl VsrAppState {
             is_regex: self.search.use_regex,
             include_globs,
             exclude_globs,
+            sibling_exclude_globs: self.settings.sibling_exclude_globs(),
             cancel,
             ..SearchOptions::default()
         }
@@ -1361,6 +1369,7 @@ impl VsrAppState {
         self.search.replace_applied = None;
         self.search.replace_error = None;
         self.search.expected_snapshots.clear();
+        self.search.preview_sibling_filters.clear();
         if !self.search.replace_apply_running {
             self.search.replace_running = false;
         }
@@ -1524,6 +1533,7 @@ impl VsrAppState {
         let plan = ReplacePlan {
             changes: std::mem::take(&mut self.search.replace_preview),
             snapshots: std::mem::take(&mut self.search.expected_snapshots),
+            sibling_filters: std::mem::take(&mut self.search.preview_sibling_filters),
         };
 
         let tx = self.async_tx.clone();
@@ -2262,7 +2272,12 @@ impl VsrAppState {
         self.apply_resource_settings();
         if let Some(root) = self.workspace_root.clone() {
             if let Some(tree) = &mut self.file_tree {
-                let _ = tree.set_exclude_patterns(&self.settings.active_exclude_globs());
+                if let Err(error) =
+                    crate::folder_settings::exclusion_filter(&self.settings.files_exclude)
+                        .and_then(|filter| tree.set_exclude_filter(filter))
+                {
+                    self.toast(NotificationLevel::Warning, format!("Explorer filter: {error}"));
+                }
             }
             self.spawn_file_index(&root);
         }
@@ -2896,6 +2911,7 @@ impl VsrAppState {
                     match result {
                         Ok(plan) => {
                             self.search.expected_snapshots = plan.snapshots;
+                            self.search.preview_sibling_filters = plan.sibling_filters;
                             self.search.replace_preview = plan.changes;
                             self.search.replace_error = None;
                         }

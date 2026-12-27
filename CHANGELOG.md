@@ -19,6 +19,7 @@ The [20-workflow estimate](docs/PARITY.md) remains **67.5%**. The updates below 
 - Run a language server from a pinned local Linux container after separate confirmation. Translate project paths and reject stale sessions, remote endpoints and targets outside the bind mount.
 - Measure selected JS and TS tests in one run. Match nested node:test selections by their complete names and reject extra, repeated or missing results.
 - Share folder-specific file exclusions across Explorer, Quick Open, search and replace. Skip excluded directories and discard old previews after a filter change.
+- Support `files.exclude` sibling conditions in user, workspace and folder JSONC. Recheck the previewed rules when applying replacements and report files hidden by new siblings.
 - Show session-local Watch expressions, values, types and errors in the selected debug frame. Ignore stale responses after a step, stop, edit or removal.
 - Align conflict lines with context and diff3 base comparisons. Keep one editable draft per conflict, protect against stale documents and confirm before discarding drafts.
 - Ignore test results delivered after Cancel. Remember runtime duplicates in unchanged Node test files and stop Unix test descendants holding the launcher’s pipes open.
