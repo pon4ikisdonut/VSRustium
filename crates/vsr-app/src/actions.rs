@@ -238,7 +238,8 @@ pub fn execute_command(state: &mut VsrAppState, ctx: &Context, command_id: &str)
             state.settings_json_requested = command_id == "workbench.action.openSettingsJson";
             state.open_settings_tab();
         }
-        "workbench.action.openGlobalKeybindings" => crate::keybindings::open(state),
+        "workbench.action.openGlobalKeybindings" => state.open_shortcuts_tab(),
+        "workbench.action.openGlobalKeybindingsFile" => crate::keybindings::open(state),
         "workbench.action.importColorTheme" => {
             if let Some(label) = crate::custom_themes::pick(state) {
                 match crate::ui::settings_view::save_theme(state, ctx, &label) {

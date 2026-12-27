@@ -220,6 +220,12 @@ pub fn builtin_commands() -> Vec<CommandDescriptor> {
             Some("Ctrl+K Ctrl+S")
         ),
         cmd!(
+            "workbench.action.openGlobalKeybindingsFile",
+            "Open Keyboard Shortcuts (JSON)",
+            Some("Preferences"),
+            None
+        ),
+        cmd!(
             "workbench.action.selectTheme",
             "Color Theme",
             Some("Preferences"),

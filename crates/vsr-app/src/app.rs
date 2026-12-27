@@ -22,7 +22,7 @@ const KEY_CHORD_TIMEOUT: Duration = Duration::from_secs(2);
 
 // These shortcuts existed before the default keybinding table was complete. Defaults
 // always take precedence; this list is only a compatibility fallback for the others.
-const LEGACY_FALLBACK_SHORTCUTS: &[(&str, &str)] = &[
+pub(crate) const LEGACY_FALLBACK_SHORTCUTS: &[(&str, &str)] = &[
     ("ctrl+shift+m", "workbench.actions.view.problems"),
     ("ctrl+shift+`", "workbench.action.terminal.new"),
     ("ctrl+\\", "workbench.action.splitEditor"),
@@ -137,6 +137,11 @@ impl VsrApp {
     }
 
     fn handle_global_shortcuts(&mut self, ctx: &Context) {
+        if crate::keybindings::capture(&self.state, ctx) {
+            self.pending_chords.clear();
+            self.pending_chord_since = None;
+            return;
+        }
         if matches!(
             self.state.overlay,
             Overlay::MergeEditor
@@ -353,7 +358,7 @@ fn key_event_specs(key: Key, modifiers: egui::Modifiers) -> Vec<KeyEventSpec> {
 }
 
 /// Uses VS Code spellings for punctuation, where egui's `Key::name` is descriptive.
-fn keybinding_key(key: Key) -> String {
+pub(crate) fn keybinding_key(key: Key) -> String {
     let name = match key {
         Key::ArrowDown => "down",
         Key::ArrowLeft => "left",
@@ -509,7 +514,8 @@ fn legacy_command(
     candidates.iter().find_map(|candidate| {
         LEGACY_FALLBACK_SHORTCUTS.iter().find_map(|&(key, command)| {
             let chord = KeyChord::parse(key).ok()?;
-            chord.matches(candidate).then_some(command)
+            (chord.matches(candidate) && !matcher.fallback_removed(&chord, command))
+                .then_some(command)
         })
     })
 }
@@ -954,7 +960,18 @@ mod tests {
                 r#"[{"key":"ctrl+shift+m","command":"workbench.action.openSettings","when":"terminalFocus"}]"#,
             )
             .expect("valid custom binding");
-        assert_eq!(legacy_command(&[problems], &custom, &defaults), None);
+        assert_eq!(legacy_command(std::slice::from_ref(&problems), &custom, &defaults), None);
+        let mut removed = defaults.clone();
+        removed
+            .extend_from_jsonc(
+                r#"[{"key":"ctrl+shift+m","command":"-workbench.actions.view.problems"}]"#,
+            )
+            .unwrap();
+        assert_eq!(legacy_command(&[problems], &removed, &defaults), None);
+        assert_eq!(
+            legacy_command(&[ctrl_key("q")], &removed, &defaults),
+            Some("workbench.action.quit")
+        );
     }
 
     #[test]

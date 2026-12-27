@@ -694,6 +694,13 @@ fn show_items(
                 (name, Action::Command(id), shortcut, enabled, checked)
             }
         };
+        let binding;
+        let shortcut = if let Action::Command(id) = action {
+            binding = crate::keybindings::hint(&state.keybindings, id, shortcut);
+            binding.as_deref().unwrap_or_default()
+        } else {
+            shortcut
+        };
         let row = Button::new(RichText::new(name).size(MENU_FONT))
             .wrap_mode(egui::TextWrapMode::Extend)
             .shortcut_text(RichText::new(shortcut).size(MENU_FONT));

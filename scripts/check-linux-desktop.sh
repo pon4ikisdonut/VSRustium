@@ -179,4 +179,38 @@ with tempfile.TemporaryDirectory(prefix="vsr-desktop-") as temp:
         key("s")
         check_files(proc, "one left rescued edited ", b"two right new independent\n",
                     "mouse clicks kept both panes in place and Save All wrote both documents")
+
+    # Use a separate profile so the original recovery test keeps its bindings.
+    shortcut_profile = root / "keybinding profile"
+    prefs = shortcut_profile / "config/User"
+    prefs.mkdir(parents=True)
+    (prefs / "settings.json").write_bytes((user / "settings.json").read_bytes())
+    bindings = prefs / "keybindings.json"
+    bindings.write_text("[]")
+    expected = [
+        {"key": "ctrl+p", "command": "-workbench.action.quickOpen"},
+        {"key": "ctrl+alt+k ctrl+alt+p", "command": "workbench.action.quickOpen"},
+    ]
+    chosen = work / "assigned.txt"
+    chosen.write_bytes(b"shortcut test\n")
+    originals = target.read_bytes(), sibling.read_bytes()
+    with editor(root, shortcut_profile, work) as proc:
+        key("ctrl+k")
+        key("ctrl+s")
+        xdo("type", "--delay", 35, "workbench.action.quickOpen")
+        key("Return")
+        xdo("type", "--delay", 35, "ctrl+alt+k ctrl+alt+p")
+        key("Return")
+        wait_for(proc, lambda: json.loads(bindings.read_bytes()) == expected,
+                 "keyboard editor changed exactly the selected command")
+        key("ctrl+alt+k")
+        key("ctrl+alt+p")
+        xdo("type", "--delay", 30, chosen.name)
+        key("Return")
+        prefix("assigned ")
+        key("ctrl+s")
+        wait_for(proc, lambda: chosen.read_bytes() == b"assigned shortcut test\n",
+                 "new chord opened the expected file without a restart")
+        if originals != (target.read_bytes(), sibling.read_bytes()):
+            raise RuntimeError("Changing a shortcut modified another file")
 PY

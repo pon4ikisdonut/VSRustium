@@ -222,7 +222,7 @@ fn persist(state: &VsrAppState, keep_edits: bool) -> Result<()> {
         let saved = match &tab.content {
             TabContent::Welcome => Tab::Welcome,
             TabContent::Settings => Tab::Settings,
-            TabContent::Diff { .. } => continue,
+            TabContent::Diff { .. } | TabContent::Shortcuts => continue,
             TabContent::Editor(doc) => {
                 if !keep_edits && doc.path.is_none() {
                     continue;

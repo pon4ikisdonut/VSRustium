@@ -2,8 +2,8 @@
 use std::path::{Path, PathBuf};
 
 use egui::{
-    pos2, vec2, Align, Align2, Color32, Context, FontId, Id, Key, Modifiers, Rect, ScrollArea,
-    Sense, Stroke, StrokeKind, Ui,
+    pos2, vec2, Align, Color32, Context, FontId, Id, Key, Modifiers, Rect, ScrollArea, Sense,
+    Stroke, StrokeKind, Ui,
 };
 use vsr_core::{builtin_commands, NotificationLevel, Position};
 
@@ -39,7 +39,7 @@ enum Action {
 struct Item {
     label: String,
     detail: String,
-    keys: Option<&'static str>,
+    keys: Option<String>,
     icon: Option<char>,
     action: Action,
 }
@@ -222,7 +222,11 @@ fn results<'a>(state: &VsrAppState, query: &'a str) -> Results<'a> {
                 continue;
             };
             let mut item = Item::new(label, Action::Command(cmd.id.to_string()));
-            item.keys = cmd.keybinding_hint;
+            item.keys = crate::keybindings::hint(
+                &state.keybindings,
+                cmd.id.as_str(),
+                cmd.keybinding_hint.unwrap_or_default(),
+            );
             ranked.push((score, item));
         }
         ranked.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.label.cmp(&b.1.label)));
@@ -667,33 +671,10 @@ fn paint_item(
     } else if matches!(item.action, Action::Theme(_)) {
         left += 21.;
     }
-    if let Some(keys) = item.keys.filter(|_| rect.width() > 300.) {
-        for chord in keys.split_whitespace().rev() {
-            for (n, key) in chord.split('+').rev().enumerate() {
-                if n > 0 {
-                    painter.text(
-                        pos2(right - 4., y),
-                        Align2::CENTER_CENTER,
-                        "+",
-                        FontId::proportional(11.),
-                        fg,
-                    );
-                    right -= 8.;
-                }
-                let galley = painter.layout_no_wrap(key.to_owned(), FontId::proportional(11.), fg);
-                let width = (galley.size().x + 7.).max(17.);
-                right -= width;
-                let cap = Rect::from_min_size(pos2(right, y - 8.), vec2(width, 16.));
-                painter.rect(
-                    cap,
-                    3,
-                    Color32::from_gray(128).gamma_multiply(0.18),
-                    Stroke::new(1_f32, Color32::from_gray(128).gamma_multiply(0.48)),
-                    StrokeKind::Inside,
-                );
-                painter.galley(cap.center() - galley.size() * 0.5, galley, fg);
-            }
-            right -= 6.;
+    if let Some(keys) = item.keys.as_deref().filter(|_| rect.width() > 300.) {
+        let area = Rect::from_min_max(pos2(left + 100., y - 9.), pos2(right, y + 9.));
+        if let Some(width) = crate::keybindings::paint_caps(&painter, area, keys, true, fg) {
+            right -= width + 6.;
         }
     }
     if right <= left {

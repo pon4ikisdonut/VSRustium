@@ -102,6 +102,8 @@ Build `dev` from source to try these changes. The [stable downloads](https://git
 
 **Workspace extensions** — In Extensions, choose a managed package and select **Disable (Workspace)**. The command, language and theme lists respect this choice. **Enable (Workspace)** leaves any profile-wide block in place. Other windows pick up changes on **Refresh Extensions** or reopen. Stop a host in another window of the same project before changing its active dependencies. Save an unnamed multi-folder workspace first. Save As creates a separate scope.
 
+**Keyboard Shortcuts** — Press **Ctrl+K Ctrl+S**. Search by command, keys or condition, then click a row or press Enter on the first match. Type a binding or choose **Record**. Press Enter after one chord, type a second chord or cancel with Esc. Review overlaps before applying. **Remove** affects one binding. **Reset** removes all user overrides for the command. The menu and Command Palette follow the new shortcut. Use **Open JSON** for `when` clauses and other advanced edits.
+
 ### New in 0.2.1
 
 Workspace Replace All now applies only the lines shown in its preview. Older versions could also replace across a line break. If you use regular expressions across a workspace, upgrade before applying changes.
@@ -324,7 +326,7 @@ Open Settings with `Ctrl+,`, choose a scope, edit the controls or the JSONC docu
 
 Auto Save defaults to `off`. Set `files.autoSave` to `afterDelay`, `onFocusChange` or `onWindowChange`. The delay defaults to 1000 ms and is controlled by `files.autoSaveDelay`. Auto Save skips untitled documents and stops if a file has changed on disk.
 
-Press `Ctrl+K Ctrl+S` to edit your keybindings in JSONC. Saving a valid file reloads the bindings immediately. Invalid JSONC leaves your previous bindings active.
+In 0.2.1, `Ctrl+K Ctrl+S` opens JSONC. On `dev` it opens Keyboard Shortcuts. Choose **Open JSON** or run **Preferences: Open Keyboard Shortcuts (JSON)** to edit the file. Saving a valid file reloads bindings immediately. Invalid JSONC leaves previous bindings active.
 
 VSRustium uses platform directories. These are the default Linux paths.
 
@@ -346,7 +348,7 @@ Place `.json` or `.code-snippets` files in the snippets directory before startin
 | Action | Default shortcut |
 | --- | --- |
 | Command Palette | `Ctrl+Shift+P` / `F1` |
-| Open keyboard shortcuts (JSONC) | `Ctrl+K Ctrl+S` |
+| Open Keyboard Shortcuts (JSONC in 0.2.1) | `Ctrl+K Ctrl+S` |
 | Quick Open | `Ctrl+P` |
 | Go to line / document symbol | `Ctrl+G` / `Ctrl+Shift+O` |
 | Build task picker | `Ctrl+Shift+B` |

@@ -85,6 +85,11 @@ fn main() -> anyhow::Result<()> {
         "debug" => state.active_view = ActivityView::Debug,
         "extensions" => state.active_view = ActivityView::Extensions,
         "testing" => state.active_view = ActivityView::Testing,
+        "shortcuts" => vsr_app::actions::execute_command(
+            &mut state,
+            &egui::Context::default(),
+            "workbench.action.openGlobalKeybindings",
+        ),
         "profiles" => vsr_app::actions::open_overlay(&mut state, vsr_app::state::Overlay::Profiles),
         "split" => {
             // Give both source files room on a laptop-sized display.

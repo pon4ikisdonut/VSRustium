@@ -264,6 +264,7 @@ fn show_tab_bar(state: &mut VsrAppState, ui: &mut Ui) {
         let icon = pos2(rect.left() + 18.0, y);
         match tab.content {
             TabContent::Welcome => icons::codicon(&painter, icon, '\u{ec29}', 16.0, p.info_fg),
+            TabContent::Shortcuts => icons::codicon(&painter, icon, '\u{ea65}', 16.0, fg),
             TabContent::Settings => icons::codicon(&painter, icon, '\u{eb51}', 16.0, fg),
             _ => icons::file_icon(
                 &painter,
@@ -548,6 +549,7 @@ fn show_active_content(
             KindTag::Diff(diff.clone(), rel_path.clone(), *staged)
         }
         TabContent::Settings => KindTag::Settings,
+        TabContent::Shortcuts => return crate::keybindings::show(state, ui, tab_id, is_primary),
         TabContent::Welcome => return show_welcome(state, ui),
     };
 

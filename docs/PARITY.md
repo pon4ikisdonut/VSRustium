@@ -30,7 +30,7 @@ Use an isolated profile and disposable projects for these checks. [HANDOFF.md](.
 | Local Git | 1 | Switch between two repositories, edit their commit drafts and stage in only one. | Requires the Git executable. Advanced merge tooling is scored separately. |
 | Integrated terminals | 1 | Start a local shell, resize, split and close a PTY. | Terminal profile management and shell integration vary by platform. |
 | Theme switching | 1 | Preview a theme, cancel, then import a self-contained JSONC theme and reopen. | External icon packs and theme inheritance have limits. |
-| Settings and shortcuts | 1 | Edit one named folder's tab width and save a JSONC shortcut. Check that the other folder is unchanged. | Shortcuts use JSONC. Folder overrides have a fixed scope. |
+| Settings and shortcuts | 1 | Edit one named folder's tab width and save a JSONC shortcut. Check that the other folder is unchanged. | Advanced conditions still use JSONC. Folder overrides have a fixed scope. |
 | Language intelligence | 0.5 | Open two Rust roots, change one buffer without saving, restart rust-analyzer and check the new session. | Features depend on the installed server. Semantic features and workspace edits are incomplete. |
 | Debugging | 0.5 | Choose a folder-specific debugpy launch, review its arguments, break and continue. | Local launches only. Attach, compound launches and conditional breakpoints remain open. |
 | Build tasks | 0.5 | Resolve a named folder, review a process task and rerun it after editing tasks.json. | Task graphs, problem matchers and custom shells are incomplete. |

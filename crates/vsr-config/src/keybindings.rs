@@ -120,9 +120,12 @@ pub struct CompiledKeybinding {
 }
 
 /// Matches incoming keyboard chords against VS Code-style keybindings.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct KeybindingMatcher {
     rules: Vec<CompiledKeybinding>,
+    // Workbench fallbacks are evaluated only when the matcher has neither a
+    // rule nor a prefix. Keep unconditional removals for that final step.
+    removed: std::collections::HashSet<(KeyChord, String)>,
 }
 
 impl KeybindingMatcher {
@@ -130,7 +133,7 @@ impl KeybindingMatcher {
     /// and skipping unparseable entries.
     #[must_use]
     pub fn from_bindings(bindings: Vec<Keybinding>) -> Self {
-        let mut matcher = Self { rules: Vec::new() };
+        let mut matcher = Self::default();
         for binding in bindings {
             matcher.apply_binding(binding);
         }
@@ -142,6 +145,9 @@ impl KeybindingMatcher {
             return;
         };
         if let Some(target_cmd) = binding.command.as_str().strip_prefix('-') {
+            if binding.when.is_none() && chords.len() == 1 {
+                self.removed.insert((chords[0].clone(), target_cmd.to_owned()));
+            }
             self.rules.retain(|rule| {
                 let same_cmd = rule.command.as_str() == target_cmd;
                 let same_chords = rule.chords == chords;
@@ -364,6 +370,13 @@ impl KeybindingMatcher {
             }
             rule.when.as_deref().is_none_or(|expr| eval_when(expr, ctx))
         })
+    }
+
+    /// Whether an unconditional negative command also suppresses a built-in
+    /// fallback for this exact chord. Later positive rules still take priority.
+    #[must_use]
+    pub fn fallback_removed(&self, chord: &KeyChord, command: &str) -> bool {
+        !self.removed.is_empty() && self.removed.contains(&(chord.clone(), command.to_owned()))
     }
 
     /// Returns all currently compiled rules (useful for Keyboard Shortcuts UI).

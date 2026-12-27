@@ -1,4 +1,10 @@
-//! User keyboard shortcuts are edited in the standard JSONC editor.
+//! Keyboard Shortcuts and the user keybindings.json editor share a matcher.
+
+mod document;
+mod view;
+pub(crate) use view::{capture, paint_caps, show};
+#[cfg(test)]
+mod view_tests;
 
 use std::fs;
 use std::io::{self, Write};
@@ -52,6 +58,64 @@ pub(crate) fn reload_if_needed(state: &mut VsrAppState, saved: &Path) {
     }
 }
 
+/// Keep menu and Command Palette hints in sync with the matcher. Prefer a
+/// user override, then the menu's original chord if it still exists (e.g.
+/// Help uses F1, while View advertises Ctrl+Shift+P for the same command).
+pub(crate) fn hint(
+    matcher: &vsr_config::KeybindingMatcher,
+    id: &str,
+    printed: &str,
+) -> Option<String> {
+    use std::sync::LazyLock;
+    use vsr_config::{KeyChord, KeybindingMatcher};
+    static DEFAULTS: LazyLock<KeybindingMatcher> = LazyLock::new(KeybindingMatcher::with_defaults);
+    let rules = matcher.rules();
+    let mut best = None;
+    for (i, rule) in rules.iter().enumerate().rev().filter(|(_, r)| r.command.as_str() == id) {
+        // A later matching rule wins. A shorter active chord also consumes
+        // the first key before a longer sequence can finish.
+        if rules.iter().enumerate().any(|(j, r)| {
+            let masks = r.when.is_none() || r.when == rule.when;
+            masks
+                && ((i < j && rule.chords == r.chords)
+                    || (r.chords.len() < rule.chords.len() && rule.chords.starts_with(&r.chords)))
+        }) {
+            continue;
+        }
+        let text = document::format_sequence(&rule.chords);
+        if !DEFAULTS.rules().contains(rule) {
+            return short_hint(text);
+        }
+        if text.eq_ignore_ascii_case(printed) {
+            return short_hint(text);
+        }
+        best = Some(text);
+    }
+    if let Some(text) = best {
+        return short_hint(text);
+    }
+    if let Some(&(name, command)) =
+        crate::app::LEGACY_FALLBACK_SHORTCUTS.iter().find(|(_, c)| *c == id)
+    {
+        let chord = KeyChord::parse(name).ok()?;
+        if matcher.fallback_removed(&chord, command)
+            || rules.iter().any(|r| r.chords.first() == Some(&chord))
+        {
+            return None;
+        }
+        return Some(document::format_sequence(&[chord]));
+    }
+    // Some widget-local hints do not correspond to a global matcher rule.
+    if printed.is_empty() || DEFAULTS.rules().iter().any(|r| r.command.as_str() == id) {
+        return None;
+    }
+    Some(printed.to_owned())
+}
+
+fn short_hint(text: String) -> Option<String> {
+    (text.len() <= 42 && !text.chars().any(char::is_control)).then_some(text)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -70,7 +134,7 @@ mod tests {
         let dir = tempfile::tempdir().expect("config");
         let mut state = test_state(dir.path());
         let ctx = egui::Context::default();
-        let command = "workbench.action.openGlobalKeybindings";
+        let command = "workbench.action.openGlobalKeybindingsFile";
         execute_command(&mut state, &ctx, command);
         let path = state.paths.keybindings_path();
         assert_eq!(state.active_doc().expect("editor").buffer.text(), TEMPLATE);

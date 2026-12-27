@@ -133,6 +133,7 @@ pub enum TabContent {
     Editor(Box<EditorDocument>),
     Diff { path: PathBuf, rel_path: String, staged: bool, diff: FileDiff },
     Settings,
+    Shortcuts,
     Welcome,
 }
 
@@ -160,6 +161,7 @@ impl EditorTab {
                 }
             }
             TabContent::Settings => "Settings".to_owned(),
+            TabContent::Shortcuts => "Keyboard Shortcuts".to_owned(),
             TabContent::Welcome => "Welcome".to_owned(),
         }
     }
@@ -168,7 +170,10 @@ impl EditorTab {
     pub fn is_dirty(&self) -> bool {
         match &self.content {
             TabContent::Editor(doc) => doc.is_dirty(),
-            TabContent::Diff { .. } | TabContent::Settings | TabContent::Welcome => false,
+            TabContent::Diff { .. }
+            | TabContent::Settings
+            | TabContent::Shortcuts
+            | TabContent::Welcome => false,
         }
     }
 
@@ -177,7 +182,7 @@ impl EditorTab {
         match &self.content {
             TabContent::Editor(doc) => doc.language,
             TabContent::Diff { path, .. } => LanguageId::from_path(path),
-            TabContent::Settings => LanguageId::Jsonc,
+            TabContent::Settings | TabContent::Shortcuts => LanguageId::Jsonc,
             TabContent::Welcome => LanguageId::PlainText,
         }
     }
@@ -187,7 +192,7 @@ impl EditorTab {
         match &self.content {
             TabContent::Editor(doc) => doc.path.as_deref(),
             TabContent::Diff { path, .. } => Some(path.as_path()),
-            TabContent::Settings | TabContent::Welcome => None,
+            TabContent::Settings | TabContent::Shortcuts | TabContent::Welcome => None,
         }
     }
 }
@@ -1799,6 +1804,20 @@ impl VsrAppState {
             self.tabs.push(EditorTab { id, content: TabContent::Welcome });
             id
         });
+        self.select_tab(id);
+    }
+
+    /// Opens one Keyboard Shortcuts tab per window.
+    pub(crate) fn open_shortcuts_tab(&mut self) {
+        let existing = self.tabs.iter().find(|t| matches!(t.content, TabContent::Shortcuts));
+        let id = if let Some(tab) = existing {
+            tab.id
+        } else {
+            let id = self.next_tab_id;
+            self.next_tab_id += 1;
+            self.tabs.push(EditorTab { id, content: TabContent::Shortcuts });
+            id
+        };
         self.select_tab(id);
     }
 
