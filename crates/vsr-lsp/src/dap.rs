@@ -130,6 +130,25 @@ pub enum DapState {
     Terminated,
 }
 
+/// Even two consecutive stops at the same breakpoint are distinct events.
+struct Lifecycle {
+    state: DapState,
+    revision: u64,
+}
+
+impl Lifecycle {
+    fn new(state: DapState) -> Self {
+        Self { state, revision: 0 }
+    }
+
+    fn transition(&mut self, state: DapState) {
+        if self.state != DapState::Terminated {
+            self.state = state;
+            self.revision += 1;
+        }
+    }
+}
+
 /// Source breakpoint specification.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DapBreakpoint {
@@ -229,7 +248,7 @@ type DapPendingMap = Arc<Mutex<HashMap<i64, oneshot::Sender<Result<Value, LspErr
 pub struct DapSession {
     adapter_cmd: String,
     seq: AtomicI64,
-    state: Arc<Mutex<DapState>>,
+    state: Arc<Mutex<Lifecycle>>,
     writer_tx: Mutex<Option<mpsc::Sender<DapWriterCmd>>>,
     pending: DapPendingMap,
     events_rx: Mutex<mpsc::Receiver<DapEvent>>,
@@ -262,7 +281,7 @@ impl DapSession {
             .take()
             .ok_or_else(|| LspError::Protocol("failed to capture DAP stdout pipe".into()))?;
 
-        let state = Arc::new(Mutex::new(DapState::Initializing));
+        let state = Arc::new(Mutex::new(Lifecycle::new(DapState::Initializing)));
         let pending: DapPendingMap = Arc::new(Mutex::new(HashMap::new()));
         let (writer_tx, mut writer_rx) = mpsc::channel::<DapWriterCmd>(32);
         let (events_tx, events_rx) = mpsc::channel::<DapEvent>(64);
@@ -304,7 +323,7 @@ impl DapSession {
                 while let Ok(Some(payload)) = frame_reader.read_frame(&mut stdout).await {
                     handle_dap_message(&payload, &reader_pending, &events_tx, &reader_state).await;
                 }
-                *reader_state.lock().await = DapState::Terminated;
+                reader_state.lock().await.transition(DapState::Terminated);
                 let entries: Vec<_> = reader_pending.lock().await.drain().collect();
                 for (_, tx) in entries {
                     let _ = tx.send(Err(LspError::Closed));
@@ -333,7 +352,7 @@ impl DapSession {
 
     /// Returns the current lifecycle state.
     pub async fn state(&self) -> DapState {
-        *self.state.lock().await
+        self.state.lock().await.state
     }
 
     /// Receives the next event emitted by the adapter, if still open.
@@ -356,16 +375,19 @@ impl DapSession {
                 }),
             )
             .await?;
-        *self.state.lock().await = DapState::Ready;
+        let mut lifecycle = self.state.lock().await;
+        if lifecycle.state == DapState::Initializing {
+            lifecycle.transition(DapState::Ready);
+        }
         Ok(body)
     }
 
     /// Sends DAP `launch`.
     pub async fn launch(&self, config: &DapLaunchConfig) -> Result<Value, LspError> {
         let body = self.request("launch", launch_arguments(config, &self.adapter_cmd)).await?;
-        let mut state = self.state.lock().await;
-        if *state == DapState::Ready {
-            *state = DapState::Running;
+        let mut lifecycle = self.state.lock().await;
+        if lifecycle.state == DapState::Ready {
+            lifecycle.transition(DapState::Running);
         }
         Ok(body)
     }
@@ -536,14 +558,24 @@ impl DapSession {
 
     /// Continues execution for `thread_id`.
     pub async fn continue_exec(&self, thread_id: i64) -> Result<Value, LspError> {
-        let body = self.request("continue", json!({ "threadId": thread_id })).await?;
-        *self.state.lock().await = DapState::Running;
+        self.resume("continue", thread_id).await
+    }
+
+    async fn resume(&self, command: &str, thread_id: i64) -> Result<Value, LspError> {
+        let revision = self.state.lock().await.revision;
+        let body = self.request(command, json!({ "threadId": thread_id })).await?;
+        // A successful request implies continued unless the reader has already
+        // observed a newer lifecycle event (including a stop before the reply).
+        let mut lifecycle = self.state.lock().await;
+        if lifecycle.revision == revision {
+            lifecycle.transition(DapState::Running);
+        }
         Ok(body)
     }
 
     /// Steps over (`next`) for `thread_id`.
     pub async fn step_over(&self, thread_id: i64) -> Result<Value, LspError> {
-        self.request("next", json!({ "threadId": thread_id })).await
+        self.resume("next", thread_id).await
     }
 
     /// Alias for [`DapSession::step_over`] (`next`).
@@ -553,12 +585,12 @@ impl DapSession {
 
     /// Steps into (`stepIn`) for `thread_id`.
     pub async fn step_in(&self, thread_id: i64) -> Result<Value, LspError> {
-        self.request("stepIn", json!({ "threadId": thread_id })).await
+        self.resume("stepIn", thread_id).await
     }
 
     /// Steps out (`stepOut`) for `thread_id`.
     pub async fn step_out(&self, thread_id: i64) -> Result<Value, LspError> {
-        self.request("stepOut", json!({ "threadId": thread_id })).await
+        self.resume("stepOut", thread_id).await
     }
 
     /// Pauses execution of `thread_id`; the adapter reports a `stopped` event.
@@ -625,7 +657,7 @@ impl DapSession {
         for task in tasks {
             let _ = tokio::time::timeout(Duration::from_secs(1), task).await;
         }
-        *self.state.lock().await = DapState::Terminated;
+        self.state.lock().await.transition(DapState::Terminated);
         Ok(())
     }
 }
@@ -701,7 +733,7 @@ async fn handle_dap_message(
     payload: &[u8],
     pending: &DapPendingMap,
     events_tx: &mpsc::Sender<DapEvent>,
-    state: &Arc<Mutex<DapState>>,
+    state: &Arc<Mutex<Lifecycle>>,
 ) {
     let Ok(msg) = serde_json::from_slice::<Value>(payload) else {
         return;
@@ -728,9 +760,9 @@ async fn handle_dap_message(
             let event = msg.get("event").and_then(Value::as_str).unwrap_or("").to_string();
             let body = msg.get("body").cloned().unwrap_or(Value::Null);
             match event.as_str() {
-                "stopped" => *state.lock().await = DapState::Stopped,
-                "continued" => *state.lock().await = DapState::Running,
-                "terminated" | "exited" => *state.lock().await = DapState::Terminated,
+                "stopped" => state.lock().await.transition(DapState::Stopped),
+                "continued" => state.lock().await.transition(DapState::Running),
+                "terminated" | "exited" => state.lock().await.transition(DapState::Terminated),
                 _ => {}
             }
             let event = DapEvent { event, body };
@@ -850,7 +882,7 @@ mod tests {
         let (tx, rx) = oneshot::channel();
         pending.lock().await.insert(9, tx);
         let (events_tx, _events_rx) = mpsc::channel(4);
-        let state = Arc::new(Mutex::new(DapState::Ready));
+        let state = Arc::new(Mutex::new(Lifecycle::new(DapState::Ready)));
 
         let payload = serde_json::to_vec(&json!({
             "seq": 1,
@@ -874,7 +906,7 @@ mod tests {
         let (tx, rx) = oneshot::channel();
         pending.lock().await.insert(3, tx);
         let (events_tx, _events_rx) = mpsc::channel(4);
-        let state = Arc::new(Mutex::new(DapState::Ready));
+        let state = Arc::new(Mutex::new(Lifecycle::new(DapState::Ready)));
 
         let payload = serde_json::to_vec(&json!({
             "seq": 1,
@@ -895,7 +927,7 @@ mod tests {
     async fn handle_message_updates_state_and_forwards_events() {
         let pending: DapPendingMap = Arc::new(Mutex::new(HashMap::new()));
         let (events_tx, mut events_rx) = mpsc::channel(4);
-        let state = Arc::new(Mutex::new(DapState::Running));
+        let state = Arc::new(Mutex::new(Lifecycle::new(DapState::Running)));
 
         let stopped = serde_json::to_vec(&json!({
             "seq": 1,
@@ -905,7 +937,7 @@ mod tests {
         }))
         .expect("serialize");
         handle_dap_message(&stopped, &pending, &events_tx, &state).await;
-        assert_eq!(*state.lock().await, DapState::Stopped);
+        assert_eq!(state.lock().await.state, DapState::Stopped);
         let event = events_rx.recv().await.expect("stopped event forwarded");
         assert_eq!(event.event, "stopped");
         assert_eq!(event.body["reason"], "pause");
@@ -918,17 +950,17 @@ mod tests {
         }))
         .expect("serialize");
         handle_dap_message(&terminated, &pending, &events_tx, &state).await;
-        assert_eq!(*state.lock().await, DapState::Terminated);
+        assert_eq!(state.lock().await.state, DapState::Terminated);
     }
 
     #[tokio::test]
     async fn handle_message_ignores_malformed_payloads() {
         let pending: DapPendingMap = Arc::new(Mutex::new(HashMap::new()));
         let (events_tx, mut events_rx) = mpsc::channel(4);
-        let state = Arc::new(Mutex::new(DapState::Ready));
+        let state = Arc::new(Mutex::new(Lifecycle::new(DapState::Ready)));
 
         handle_dap_message(b"not json", &pending, &events_tx, &state).await;
         assert!(events_rx.try_recv().is_err());
-        assert_eq!(*state.lock().await, DapState::Ready);
+        assert_eq!(state.lock().await.state, DapState::Ready);
     }
 }

@@ -15,6 +15,8 @@ use vsr_lsp::{
     LspStatus, ShutdownOutcome, TextDocumentSyncKind,
 };
 
+const PYTHON: &str = if cfg!(windows) { "python" } else { "python3" };
+
 const MOCK_LSP_PY: &str = r#"
 import json, sys
 
@@ -54,6 +56,15 @@ while True:
             'hoverProvider': True, 'textDocumentSync': 2,
             'signatureHelpProvider': {'triggerCharacters': ['(', 'λ', 'xy', None], 'retriggerCharacters': [',']}
         }}})
+    elif method == 'test/reverseRequests':
+        # The server's request ID may overlap a client request still in flight.
+        send_msg({'jsonrpc': '2.0', 'id': msg_id, 'method': 'workspace/configuration',
+                  'params': {'items': [{'section': 'a'}, {'section': 'b'}]}})
+        assert read_msg() == {'jsonrpc': '2.0', 'id': msg_id, 'result': [None, None]}
+        send_msg({'jsonrpc': '2.0', 'id': 'reverse', 'method': 'unknown/extension'})
+        reply = read_msg()
+        assert reply['id'] == 'reverse' and reply['error']['code'] == -32601
+        send_msg({'jsonrpc': '2.0', 'id': msg_id, 'result': True})
     elif method == 'textDocument/didChange':
         # Echo incremental edit count via publishDiagnostics message
         pass
@@ -158,9 +169,23 @@ while True:
 "#;
 
 #[tokio::test]
-async fn lsp_roundtrip_diagnostics_and_graceful_eof_shutdown() {
-    let client = LspClient::spawn("python3", &["-u", "-c", MOCK_LSP_PY, "normal"], "file:///tmp")
+async fn lsp_replies_to_server_requests_while_waiting_for_a_response() {
+    let client = LspClient::spawn(PYTHON, &["-I", "-S", "-u", "-c", MOCK_LSP_PY], "file:///tmp")
         .expect("spawn mock lsp");
+    client.initialize().await.expect("initialize");
+    let result = client
+        .request("test/reverseRequests", serde_json::Value::Null, Duration::from_secs(2))
+        .await
+        .expect("server received both replies");
+    assert_eq!(result, true);
+    client.shutdown().await.expect("shutdown");
+}
+
+#[tokio::test]
+async fn lsp_roundtrip_diagnostics_and_graceful_eof_shutdown() {
+    let client =
+        LspClient::spawn(PYTHON, &["-I", "-S", "-u", "-c", MOCK_LSP_PY, "normal"], "file:///tmp")
+            .expect("spawn mock lsp");
     let caps = client.initialize().await.expect("initialize");
     assert_eq!(caps["capabilities"]["hoverProvider"], true);
     assert_eq!(client.status(), LspStatus::Ready);
@@ -243,8 +268,9 @@ async fn lsp_roundtrip_diagnostics_and_graceful_eof_shutdown() {
 
 #[tokio::test]
 async fn lsp_shutdown_escalates_to_kill_and_reaps_hanging_child() {
-    let client = LspClient::spawn("python3", &["-u", "-c", MOCK_LSP_PY, "hang"], "file:///tmp")
-        .expect("spawn hanging mock lsp");
+    let client =
+        LspClient::spawn(PYTHON, &["-I", "-S", "-u", "-c", MOCK_LSP_PY, "hang"], "file:///tmp")
+            .expect("spawn hanging mock lsp");
     let _ = client.initialize().await.expect("initialize");
 
     let outcome = client
@@ -257,7 +283,8 @@ async fn lsp_shutdown_escalates_to_kill_and_reaps_hanging_child() {
 
 #[tokio::test]
 async fn dap_session_roundtrip_reuses_framing_codec() {
-    let session = DapSession::spawn("python3", &["-u", "-c", MOCK_DAP_PY]).expect("spawn mock dap");
+    let session =
+        DapSession::spawn(PYTHON, &["-I", "-S", "-u", "-c", MOCK_DAP_PY]).expect("spawn mock dap");
     session.initialize().await.expect("dap init");
     assert_eq!(session.state().await, DapState::Ready);
 

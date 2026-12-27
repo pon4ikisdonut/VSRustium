@@ -612,8 +612,10 @@ respond(read('disconnect'))
         let spec = DebugAdapterSpec {
             id: "mock",
             display_name: "Mock",
-            command: "python3",
-            args: &["-u", "-c", ADAPTER],
+            // Windows installations expose python.exe directly. Avoid the
+            // python3 Store alias and keep the mock independent of site packages.
+            command: if cfg!(windows) { "python" } else { "python3" },
+            args: &["-I", "-S", "-u", "-c", ADAPTER],
             languages: &[],
         };
         let (tx, mut rx) = mpsc::unbounded_channel();
@@ -632,10 +634,11 @@ respond(read('disconnect'))
             BTreeMap::from([(PathBuf::from("src.rs"), vec![7])]),
         );
         runtime.block_on(async {
-            tokio::time::timeout(std::time::Duration::from_secs(5), async {
-                let mut stopped = false;
-                let mut configured = false;
-                let mut launched = false;
+            let mut stopped = false;
+            let mut configured = false;
+            let mut launched = false;
+            // Allow the 10s DAP request timeout to report the actual failing command.
+            tokio::time::timeout(std::time::Duration::from_secs(15), async {
                 while let Some(message) = rx.recv().await {
                     match message {
                         DapHostMessage::BreakpointsSet { breakpoints, .. } => {
@@ -649,6 +652,7 @@ respond(read('disconnect'))
                             launched = true;
                         }
                         DapHostMessage::LaunchFailed { message, .. } => panic!("{message}"),
+                        DapHostMessage::Terminated { .. } => panic!("adapter exited before launch"),
                         _ => {}
                     }
                     if stopped && launched {
@@ -656,11 +660,16 @@ respond(read('disconnect'))
                     }
                 }
                 assert!(configured && stopped && launched);
-                let session = host.session().expect("session");
-                session.shutdown().await.expect("shutdown");
             })
             .await
-            .expect("mock DAP timeout");
+            .unwrap_or_else(|_| panic!(
+                "mock DAP launch timeout: configured={configured}, stopped={stopped}, launched={launched}"
+            ));
+            let session = host.session().expect("session");
+            tokio::time::timeout(std::time::Duration::from_secs(16), session.shutdown())
+                .await
+                .expect("mock DAP shutdown timeout")
+                .expect("shutdown");
         });
     }
 

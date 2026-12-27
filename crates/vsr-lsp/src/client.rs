@@ -177,6 +177,7 @@ impl LspClient {
             .instrument(writer_span),
         );
 
+        let replies = writer_tx.downgrade();
         let reader_pending = Arc::clone(&pending);
         let reader_status = Arc::clone(&status);
         let reader_span = tracing::debug_span!("lsp_reader", server = %server_cmd);
@@ -187,8 +188,13 @@ impl LspClient {
                 loop {
                     match frame_reader.read_frame(&mut stdout).await {
                         Ok(Some(payload)) => {
-                            handle_incoming_message(&payload, &reader_pending, &diagnostics_tx)
-                                .await;
+                            handle_incoming_message(
+                                &payload,
+                                &reader_pending,
+                                &diagnostics_tx,
+                                &replies,
+                            )
+                            .await;
                         }
                         Ok(None) => {
                             tracing::debug!("LSP stdout closed cleanly");
@@ -301,6 +307,7 @@ impl LspClient {
             "processId": std::process::id(),
             "rootUri": self.root_uri,
             "capabilities": {
+                "workspace": { "configuration": true },
                 "textDocument": {
                     "synchronization": {
                         "didSave": true,
@@ -858,6 +865,7 @@ async fn handle_incoming_message(
     payload: &[u8],
     pending: &PendingMap,
     diagnostics_tx: &watch::Sender<DiagnosticsMap>,
+    replies: &mpsc::WeakSender<WriterCmd>,
 ) {
     let msg: Value = match serde_json::from_slice(payload) {
         Ok(val) => val,
@@ -885,6 +893,29 @@ async fn handle_incoming_message(
                     let _ = tx.send(Ok(result));
                 }
             }
+        }
+        return;
+    }
+
+    // Server requests use an independent ID space. A server may wait for
+    // this reply before it can finish handling one of our pending requests.
+    if let Some(id) = msg.get("id") {
+        let response = match msg["method"].as_str() {
+            Some("workspace/configuration") => match msg["params"]["items"].as_array() {
+                // No per-section settings yet. Null asks the server to use its defaults.
+                Some(items) => {
+                    json!({"jsonrpc":"2.0", "id":id, "result":vec![Value::Null; items.len()]})
+                }
+                None => {
+                    json!({"jsonrpc":"2.0", "id":id, "error":{"code":-32602, "message":"Expected configuration items"}})
+                }
+            },
+            _ => {
+                json!({"jsonrpc":"2.0", "id":id, "error":{"code":-32601, "message":"Method not found"}})
+            }
+        };
+        if let (Some(writer), Ok(payload)) = (replies.upgrade(), serde_json::to_vec(&response)) {
+            let _ = writer.send(WriterCmd::Frame(payload)).await;
         }
         return;
     }

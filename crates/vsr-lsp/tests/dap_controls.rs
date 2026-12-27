@@ -7,6 +7,8 @@ use std::time::Duration;
 
 use vsr_lsp::{DapBreakpointSpec, DapLaunchConfig, DapSession, DapState};
 
+const PYTHON: &str = if cfg!(windows) { "python" } else { "python3" };
+
 const MOCK_DAP_PY: &str = r#"
 import json, sys
 
@@ -41,6 +43,10 @@ while True:
     req_seq = msg.get('seq')
     args = msg.get('arguments') or {}
     body = {}
+    if cmd in ('continue', 'next', 'stepIn', 'stepOut') and args.get('threadId') in (2, 3):
+        event = 'stopped' if args['threadId'] == 2 else 'terminated'
+        send_msg({'seq': seq, 'type': 'event', 'event': event, 'body': {'threadId': args['threadId']}})
+        seq += 1
     if cmd == 'setBreakpoints':
         bps = []
         for i, b in enumerate(args['breakpoints']):
@@ -58,7 +64,7 @@ while True:
     if cmd == 'launch':
         send_msg({'seq': seq, 'type': 'event', 'event': 'stopped', 'body': {'reason': 'entry'}})
         seq += 1
-    elif cmd == 'continue':
+    elif cmd == 'continue' and args.get('threadId') == 1:
         send_msg({'seq': seq, 'type': 'event', 'event': 'continued', 'body': {'allThreadsContinued': True}})
         seq += 1
     elif cmd == 'pause':
@@ -78,7 +84,8 @@ async fn next_event_of(session: &DapSession, expected: &str) {
 
 #[tokio::test]
 async fn dap_live_controls_and_conditional_breakpoints() {
-    let session = DapSession::spawn("python3", &["-u", "-c", MOCK_DAP_PY]).expect("spawn mock dap");
+    let session =
+        DapSession::spawn(PYTHON, &["-I", "-S", "-u", "-c", MOCK_DAP_PY]).expect("spawn mock dap");
     session.initialize().await.expect("initialize");
     assert_eq!(session.state().await, DapState::Ready);
 
@@ -146,4 +153,32 @@ async fn dap_live_controls_and_conditional_breakpoints() {
 
     session.shutdown().await.expect("shutdown");
     assert_eq!(session.state().await, DapState::Terminated);
+}
+
+#[tokio::test]
+async fn resume_responses_preserve_newer_events_and_handle_missing_continued() {
+    let session = DapSession::spawn(PYTHON, &["-I", "-S", "-u", "-c", MOCK_DAP_PY]).expect("spawn");
+    session.initialize().await.expect("initialize");
+    session.pause(1).await.expect("pause");
+    next_event_of(&session, "stopped").await;
+
+    // A second stop can arrive before the request returns. Its state equals
+    // the original state, so comparing only the enum would miss this change.
+    session.continue_exec(2).await.expect("continue");
+    next_event_of(&session, "stopped").await;
+    assert_eq!(session.state().await, DapState::Stopped);
+
+    // Some adapters omit continued when the request itself implies a resume.
+    session.step_over(1).await.expect("step over");
+    assert_eq!(session.state().await, DapState::Running);
+    session.step_in(2).await.expect("step in");
+    next_event_of(&session, "stopped").await;
+    assert_eq!(session.state().await, DapState::Stopped);
+    session.step_out(1).await.expect("step out");
+    assert_eq!(session.state().await, DapState::Running);
+
+    session.continue_exec(3).await.expect("continue");
+    next_event_of(&session, "terminated").await;
+    assert_eq!(session.state().await, DapState::Terminated);
+    session.shutdown().await.expect("shutdown");
 }
