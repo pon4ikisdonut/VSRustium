@@ -181,7 +181,7 @@ GitHub Actions (`.github/workflows/ci.yml`) runs on every push and pull request 
 
 ## License & Credits
 
-VSRustium is licensed under the [MIT License](LICENSE) © 2026 VSRustium contributors.
+VSRustium is licensed under the [MIT License](LICENSE) © 2026 pon4ikisdonut.
 
 Built on the Rust ecosystem, including `eframe`/`egui`, `ropey`, `tree-sitter`, `tokio`, `rayon`, `ignore`, `globset`, `notify`, `fs2`, `portable-pty`, `vt100`, `serde`, `thiserror`, `tracing`, `rfd`, and `arboard`.
 

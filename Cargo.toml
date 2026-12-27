@@ -6,7 +6,7 @@ resolver = "2"
 version = "0.1.0"
 edition = "2021"
 rust-version = "1.82"
-authors = ["VSRustium contributors"]
+authors = ["pon4ikisdonut"]
 license = "MIT"
 repository = "https://github.com/pon4ikisdonut/VSRustium"
 

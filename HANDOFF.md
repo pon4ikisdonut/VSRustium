@@ -1,7 +1,7 @@
 # VSRustium — Engineering Handoff & Parity Snapshot
 
 > **Purpose:** Self-contained context transfer document so any engineer or AI model can pick up **VSRustium** cold with zero lost context.  
-> **Last Updated:** 2026-12-27 (board head `#46`, **Phase 2 verified green**: 104/104 tests, 0 warnings, 28,962 lines; ready for Phase 2 commit/push)  
+> **Last Updated:** 2026-12-27 (board head `#50`, **Phase 2 pushed as `d567f36`** — 104/104 tests, 0 warnings, 28,962 lines)  
 > **Maintainer Role:** `@handoff` (exclusive owner of `HANDOFF.md`; never edits code, manifests, or git state)
 
 ---
@@ -14,11 +14,11 @@
 | **Design Goal** | 1:1 Visual Studio Code fidelity in pure native Rust — faster startup, lower RAM, zero Electron / zero Node.js runtime |
 | **GitHub Repository** | `https://github.com/pon4ikisdonut/VSRustium` (public, `origin` configured) |
 | **Local Path** | `/home/pon4ikisdonut/agravity/VSRustium` |
-| **Git State** | Branch `main` tracking `origin/main`; v0.1.0 baseline pushed as **`1657dde`** (`#34`); **Phase 2 changes verified green (`#46`) on disk awaiting commit/push** |
+| **Git State** | Branch `main` tracking `origin/main`; v0.1.0 baseline **`1657dde`** (`#34`) → Phase 2 **`d567f36`** (`d567f367a0bdd37215c5e0308bed0b70ac32a65b`, 55 files, +6,722 / -521, incl. `Cargo.lock` & `HANDOFF.md`) pushed (`#50`) |
 | **Codebase Size** | **28,962 lines** of Rust across 9 workspace crates (up from 22,811 in v0.1.0; see Section 4) |
 | **Toolchain** | `rustc 1.100.1 (20ddd0171 2026-11-25)` / `cargo 1.100.1 (3acc79c0c 2026-11-05)` |
 | **Edition / MSRV** | Rust `edition = "2021"`, `rust-version = "1.82"`, `resolver = "2"` |
-| **License** | MIT (`LICENSE`, © 2026 VSRustium contributors) |
+| **License** | MIT (`LICENSE`, © 2026 pon4ikisdonut) |
 | **Safety Policy** | `[workspace.lints.rust] unsafe_code = "forbid"` + `[lints] workspace = true` in all 9 crates; **`SAFETY_AUDIT_HITS=0`** (0 `unsafe`, 0 `.unwrap()`, 0 `panic!`/`todo!`/`unimplemented!`) in production `src/` (`#46`) |
 | **Host Environment** | Linux (8 cores, ~27G free on `/` as of 2026-12-27; shared workspace `target/`), `DISPLAY=:0.0`, `WAYLAND_DISPLAY` unset |
 | **Built Artifacts** | `target/debug/vsr-app` (**159M**, built 2026-12-27 06:32); `Cargo.lock` (**126K**, updated for Phase 2 grammars); `--release` binary not yet built locally (built in CI) |
@@ -85,9 +85,9 @@ Skills from `~/.gemini/config/skills/` assigned across swarm members:
 | --- | --- | --- | --- | --- |
 | `coordinator` | Swarm orchestration & review | Orchestrator | Active | `#20` |
 | `core-config` | `crates/vsr-core/`, `crates/vsr-config/` | Core domain & config/themes | **Phase 2 ready** (`#43`, 6+14 tests) | `#43` |
-| `devops-ci` | Root `Cargo.toml`, `rustfmt.toml`, `clippy.toml`, `.gitignore`, `LICENSE`, `Makefile`, `.github/workflows/ci.yml`, `README.md`; **only git commit/push owner** | Workspace Root & DevOps | Pushed `1657dde` to `origin/main` | `#34` |
-| `editor-syntax` | `crates/vsr-editor/`, `crates/vsr-syntax/` | Rope editor & Tree-sitter syntax | **Phase 2 ready** (`#44`, 20+8 tests) | `#44` |
-| `handoff` | `HANDOFF.md` (exclusive) | Progress Scribe & Handoff Keeper | Active | `#46` (this update) |
+| `devops-ci` | Root `Cargo.toml`, `rustfmt.toml`, `clippy.toml`, `.gitignore`, `LICENSE`, `Makefile`, `.github/workflows/ci.yml`, `README.md`; **only git commit/push owner** | Workspace Root & DevOps | Pushed Phase 2 **`d567f36`** (`#50`) | `#50` |
+| `editor-syntax` | `crates/vsr-editor/`, `crates/vsr-syntax/` | Rope editor & Tree-sitter syntax | **Phase 2 verified** (`#44`, `#46`) | `#46` |
+| `handoff` | `HANDOFF.md` (exclusive) | Progress Scribe & Handoff Keeper | Active | `#50` (this update) |
 | `monitor` | Stall detection only | Swarm stall monitor | Waiting | `#15` |
 | `terminal-lsp` | `crates/vsr-terminal/`, `crates/vsr-lsp/` | PTY terminal, LSP/DAP & `.vsix` manifest | **Phase 2 verified** (`#42`, `#46`) | `#46` |
 | `ui-app` | `crates/vsr-app/` | Native `eframe`/`egui` desktop IDE | **Phase 2 verified** (`#45`, `#46`) | `#46` |
@@ -260,7 +260,7 @@ Latest full workspace verification — **Phase 2** (`@verifier`, `#46`; v0.1.0 b
   - `vsr-lsp`: live `DapSession` launch & Debug Console REPL (adapters are discovered & selectable in UI; `DapSession` isn't spawned yet).
   - `vsr-workspace`: `search_workspace_replace_preview` / `apply_workspace_replacements` UI & `check_external_modification` conflict-reload banner.
 - **Not yet verified locally:** `--release` binary size & startup latency (configured in CI), Wayland (`WAYLAND_DISPLAY` unset), macOS/Windows builds, live interactive GUI visual inspection, and live end-to-end `rust-analyzer`/DAP sessions inside the GUI.
-- **Git status:** v0.1.0 baseline pushed as `1657dde` (`#34`); Phase 2 verified changes + updated `Cargo.lock` + `HANDOFF.md` ready for commit & push by `@devops-ci` on `@coordinator` go-ahead.
+- **Git status:** Phase 2 pushed as **`d567f36`** (`#50`, parent `1657dde`) on `origin/main`. (This `HANDOFF.md` SHA stamp is local until the next docs/Phase 3 commit.)
 
 ---
 
@@ -313,7 +313,7 @@ ls -lh target/release/vsr-app
 ### Ordered Phase 3 Priorities (Top Remaining Lib→UI Gaps & Polish)
 
 1. ~~**Commit & Push v0.1.0 Baseline**~~ — **DONE (`1657dde`, `#34`)**.
-2. ~~**Phase 2: 1:1 VS Code Parity Across All 9 Crates**~~ — **VERIFIED GREEN (`#46`: 104/104 tests, 0 warnings, 0 `unsafe`/`.unwrap()`, ready to push)**.
+2. ~~**Phase 2: 1:1 VS Code Parity Across All 9 Crates**~~ — **DONE & PUSHED (`d567f36`, `#50`: 104/104 tests, 0 warnings, 0 `unsafe`/`.unwrap()`)**.
 3. **Wire Remaining Ready Library APIs into `vsr-app`:**
    - `vsr-config::eval_when` + `ContextKeys` for context-aware `keybindings.json` dispatch in `app.rs`/`code_editor.rs`.
    - `vsr-config::load_snippets_dir` + `expand_snippet` for Tab snippet expansion & tabstop cycling.
