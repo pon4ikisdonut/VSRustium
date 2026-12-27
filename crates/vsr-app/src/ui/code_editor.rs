@@ -15,8 +15,8 @@ use egui::{
 use vsr_config::{LineNumbers, RenderWhitespace, WordWrap};
 use vsr_core::{DiagnosticSeverity, LanguageId, Position};
 use vsr_editor::{
-    colorize_brackets_in_lines, BracketColorSpan, Cursor, EditorDocument, GitDiffMarker,
-    JournalEntry,
+    colorize_brackets_in_lines, BracketColorSpan, Cursor, CursorBoundary, EditorDocument,
+    GitDiffMarker, JournalEntry,
 };
 use vsr_syntax::HighlightKind;
 
@@ -361,6 +361,13 @@ pub fn show(state: &mut VsrAppState, ui: &mut Ui, tab_idx: usize, is_primary: bo
         })
     {
         handle_keyboard_input(state, ui, &ctx, tab_idx, visible_lines);
+        if let Some(TabContent::Editor(doc)) = state.tabs.get_mut(tab_idx).map(|t| &mut t.content) {
+            if matches!(resource.editor_word_wrap, WordWrap::Off) {
+                reveal_column(doc, editor_rect.width() - gutter_w - 12., char_width, tab_size);
+            } else {
+                doc.scroll.offset_x = 0.;
+            }
+        }
     }
 
     // Apply replacements before draining the edit journal for syntax and LSP.
@@ -426,6 +433,7 @@ pub fn show(state: &mut VsrAppState, ui: &mut Ui, tab_idx: usize, is_primary: bo
         return;
     };
     let total_lines = doc.buffer.len_lines();
+    let scroll_x = doc.scroll.offset_x;
     let first_line = doc.scroll.first_visible_line.min(total_lines - 1);
     let last = (first_line + visible_lines).min(total_lines);
     // If the entire file fits the miniature, share one bounded token query
@@ -1399,17 +1407,18 @@ fn paint_highlighted_line(
     let mut job = egui::text::LayoutJob::default();
     let mut col = 0;
     let mut row = 0;
-    let draw = |job: egui::text::LayoutJob, row: usize| {
+    let mut skipped_columns = 0;
+    let draw = |job: egui::text::LayoutJob, row: usize, skipped: usize| {
         if job.text.is_empty() {
             return;
         }
         let galley = painter.layout_job(job);
         let y = top + row as f32 * line_height + (line_height - galley.size().y) * 0.5;
-        painter.galley(pos2(base_x, y), galley, p.editor_fg);
+        painter.galley(pos2(base_x + skipped as f32 * char_width, y), galley, p.editor_fg);
     };
     for (index, (byte, ch)) in line.char_indices().enumerate() {
         if col >= wrap_cols {
-            draw(std::mem::take(&mut job), row);
+            draw(std::mem::take(&mut job), row, skipped_columns);
             row += 1;
             if row >= remaining_rows {
                 return row;
@@ -1420,9 +1429,22 @@ fn paint_highlighted_line(
         {
             break;
         }
+        // End can put thousands of glyphs to the left of the viewport.
+        // Preserve logical columns and syntax offsets, skip offscreen layout.
+        let count = if ch == '\t' { tab_size - col % tab_size } else { 1 };
+        if wrap_cols == usize::MAX
+            && base_x + (col + count) as f32 * char_width < painter.clip_rect().left() - char_width
+        {
+            col += count;
+            skipped_columns = col;
+            continue;
+        }
         let absolute = line_byte_start + byte;
         while spans.peek().is_some_and(|s| s.byte_end <= absolute) {
             spans.next();
+        }
+        while brackets.peek().is_some_and(|b| b.character < index) {
+            brackets.next();
         }
         let color = if let Some(b) = brackets.next_if(|b| b.character == index) {
             if b.unmatched {
@@ -1436,7 +1458,6 @@ fn paint_highlighted_line(
                 .filter(|s| s.byte_start <= absolute)
                 .map_or(p.editor_fg, |s| token_color(p, lang, s.kind))
         };
-        let count = if ch == '\t' { tab_size - col % tab_size } else { 1 };
         let start = job.text.len();
         if ch == '\t' {
             job.text.extend(std::iter::repeat_n(' ', count));
@@ -1462,7 +1483,7 @@ fn paint_highlighted_line(
         }
         col += count;
     }
-    draw(job, row);
+    draw(job, row, skipped_columns);
     row + 1
 }
 
@@ -1653,6 +1674,8 @@ fn handle_keyboard_input(
                         match key {
                             Key::ArrowLeft => doc.move_left(shift, true),
                             Key::ArrowRight => doc.move_right(shift, true),
+                            Key::Home => doc.move_to_boundary(CursorBoundary::DocumentStart, shift),
+                            Key::End => doc.move_to_boundary(CursorBoundary::DocumentEnd, shift),
                             Key::Z if shift => {
                                 doc.redo();
                             }
@@ -1662,11 +1685,7 @@ fn handle_keyboard_input(
                             Key::Y => {
                                 doc.redo();
                             }
-                            Key::A => {
-                                let end = doc.buffer.len_chars();
-                                doc.cursors =
-                                    vec![Cursor { anchor: 0, head: end, preferred_col: None }];
-                            }
+                            Key::A => doc.select_all(),
                             Key::C if !has_copy => {
                                 if let Some(sel) = selected_text(doc) {
                                     copy_to_clipboard(ctx, &sel);
@@ -1735,23 +1754,8 @@ fn handle_keyboard_input(
                             Key::PageDown => {
                                 doc.move_vertical(visible_lines as isize, shift);
                             }
-                            Key::Home => {
-                                let line = doc.cursor_position().line;
-                                let target = doc.buffer.line_to_char(line);
-                                let anchor =
-                                    if shift { doc.primary_cursor().anchor } else { target };
-                                doc.cursors =
-                                    vec![Cursor { anchor, head: target, preferred_col: None }];
-                            }
-                            Key::End => {
-                                let line = doc.cursor_position().line;
-                                let line_len = doc.buffer.line_content(line).chars().count();
-                                let target = doc.buffer.line_to_char(line) + line_len;
-                                let anchor =
-                                    if shift { doc.primary_cursor().anchor } else { target };
-                                doc.cursors =
-                                    vec![Cursor { anchor, head: target, preferred_col: None }];
-                            }
+                            Key::Home => doc.move_to_boundary(CursorBoundary::LineStart, shift),
+                            Key::End => doc.move_to_boundary(CursorBoundary::LineEnd, shift),
                             _ => {}
                         }
                     }
@@ -1799,6 +1803,23 @@ fn ensure_cursor_visible(doc: &mut EditorDocument, visible_lines: usize) {
     } else if line >= doc.scroll.first_visible_line + visible_lines.saturating_sub(1) {
         doc.scroll.first_visible_line = line.saturating_sub(visible_lines.saturating_sub(2));
     }
+}
+
+/// Keep the primary caret inside the text viewport after keyboard input.
+fn reveal_column(doc: &mut EditorDocument, width: f32, cell: f32, tab_size: usize) {
+    let pos = doc.cursor_position();
+    let right = (width - cell).max(0.);
+    // Most keystrokes fit even if every character is a full-width tab.
+    if doc.scroll.offset_x == 0. && pos.character as f32 * tab_size as f32 * cell <= right {
+        return;
+    }
+    let Some(line) = doc.buffer.line_slice(pos.line) else { return };
+    let col = line
+        .chars()
+        .take(pos.character)
+        .fold(0, |col, ch| col + if ch == '\t' { tab_size - col % tab_size } else { 1 });
+    let x = col as f32 * cell;
+    doc.scroll.offset_x = doc.scroll.offset_x.clamp((x - right).max(0.), x);
 }
 
 fn visual_col_offset(line: &str, char_col: usize, tab_size: usize) -> f32 {
@@ -2015,6 +2036,49 @@ mod input_tests {
         state.new_untitled_tab();
         state.editor_focused = true;
         (ctx, state)
+    }
+
+    #[test]
+    fn modified_home_and_end_extend_selection_and_reveal_both_axes() {
+        let (ctx, mut state) = editor();
+        state.settings.editor_word_wrap = WordWrap::Off;
+        let doc = state.active_doc_mut().unwrap();
+        doc.replace_all_text(&format!("{}{}\t🌍", "line\n".repeat(90), "x".repeat(1_200)));
+        doc.cursors = vec![Cursor::collapsed(3)];
+        let end = doc.buffer.len_chars();
+        frame(&ctx, &mut state, vec![key(Key::End, Modifiers::CTRL | Modifiers::SHIFT)]);
+        let doc = state.active_doc().unwrap();
+        assert_eq!(doc.cursors, [Cursor::selection(3, end)]);
+        assert!(doc.scroll.first_visible_line > 0);
+        assert!(doc.scroll.offset_x > 0.);
+        frame(&ctx, &mut state, vec![key(Key::Home, Modifiers::COMMAND | Modifiers::SHIFT)]);
+        let doc = state.active_doc().unwrap();
+        assert_eq!(doc.cursors, [Cursor::selection(3, 0)]);
+        assert_eq!(doc.scroll.first_visible_line, 0);
+        assert_eq!(doc.scroll.offset_x, 0.);
+        frame(&ctx, &mut state, vec![key(Key::End, Modifiers::COMMAND)]);
+        assert_eq!(state.active_doc().unwrap().cursors, [Cursor::collapsed(end)]);
+        frame(
+            &ctx,
+            &mut state,
+            vec![key(Key::Home, Modifiers::CTRL), Event::Text("first ".into())],
+        );
+        assert!(state.active_doc().unwrap().buffer.text().starts_with("first line\n"));
+    }
+
+    #[test]
+    fn plain_home_and_end_do_not_discard_secondary_carets() {
+        let (ctx, mut state) = editor();
+        let doc = state.active_doc_mut().unwrap();
+        doc.replace_all_text("   a\n\tb");
+        doc.cursors = vec![Cursor::collapsed(4), Cursor::collapsed(7)];
+        frame(&ctx, &mut state, vec![key(Key::Home, Modifiers::NONE)]);
+        assert_eq!(
+            state.active_doc().unwrap().cursors,
+            [Cursor::collapsed(3), Cursor::collapsed(6)]
+        );
+        frame(&ctx, &mut state, vec![key(Key::End, Modifiers::SHIFT)]);
+        assert_eq!(selected_text(state.active_doc().unwrap()).unwrap(), "a\nb");
     }
 
     #[test]

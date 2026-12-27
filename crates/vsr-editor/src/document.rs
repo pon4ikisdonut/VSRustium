@@ -24,6 +24,15 @@ use crate::folding::{compute_folding_ranges, FoldRange};
 use crate::history::{EditGroup, EditOp, JournalEntry, PendingSyntaxEdit, UndoHistory};
 use crate::utf8_decoder::{decode_utf8_text, BomPolicy, UTF8_BOM};
 
+/// Logical destinations for Home and End, with or without the document modifier.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CursorBoundary {
+    LineStart,
+    LineEnd,
+    DocumentStart,
+    DocumentEnd,
+}
+
 /// Line-level Git gutter marker.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum GitDiffMarker {
@@ -1032,6 +1041,41 @@ impl EditorDocument {
             c.preferred_col = None;
         }
         normalize_cursors(&mut self.cursors, &self.buffer);
+        self.history.break_coalesce();
+    }
+
+    /// Move each caret to a logical boundary. Home alternates between the
+    /// indentation and column zero. The newline belongs to neither endpoint.
+    pub fn move_to_boundary(&mut self, boundary: CursorBoundary, extend: bool) {
+        let buffer = &self.buffer;
+        for cursor in &mut self.cursors {
+            let target = match boundary {
+                CursorBoundary::DocumentStart => 0,
+                CursorBoundary::DocumentEnd => buffer.len_chars(),
+                CursorBoundary::LineEnd => {
+                    let line = buffer.char_to_line(cursor.head);
+                    buffer.line_to_char(line) + buffer.line_len_chars(line)
+                }
+                CursorBoundary::LineStart => {
+                    let line = buffer.char_to_line(cursor.head);
+                    let start = buffer.line_to_char(line);
+                    let indent = buffer.line_slice(line).map_or(0, |slice| {
+                        slice.chars().take_while(|ch| matches!(ch, ' ' | '\t')).count()
+                    });
+                    if cursor.head == start + indent || indent == buffer.line_len_chars(line) {
+                        start
+                    } else {
+                        start + indent
+                    }
+                }
+            };
+            if !extend {
+                cursor.anchor = target;
+            }
+            cursor.head = target;
+            cursor.preferred_col = None;
+        }
+        normalize_cursors(&mut self.cursors, buffer);
         self.history.break_coalesce();
     }
 

@@ -11,6 +11,66 @@ use vsr_editor::{
 };
 
 #[test]
+fn line_boundaries_preserve_carets_indentation_and_crlf() {
+    use vsr_editor::CursorBoundary::*;
+    let mut doc = EditorDocument::from_text(
+        DocumentId::new(1),
+        None,
+        LanguageId::PlainText,
+        "\t  雪🌍\r\n  ab\r\n \t\r\n",
+    );
+    let second = doc.buffer.line_to_char(1);
+    let blank = doc.buffer.line_to_char(2);
+    doc.cursors =
+        vec![Cursor::collapsed(4), Cursor::collapsed(second + 3), Cursor::collapsed(blank + 1)];
+    doc.move_to_boundary(LineStart, false);
+    assert_eq!(
+        doc.cursors,
+        [Cursor::collapsed(3), Cursor::collapsed(second + 2), Cursor::collapsed(blank)]
+    );
+    doc.move_to_boundary(LineStart, true);
+    assert_eq!(
+        doc.cursors,
+        [Cursor::selection(3, 0), Cursor::selection(second + 2, second), Cursor::collapsed(blank)]
+    );
+    doc.move_to_boundary(LineEnd, true);
+    assert_eq!(
+        doc.cursors,
+        [
+            Cursor::selection(3, 5),
+            Cursor::selection(second + 2, second + 4),
+            Cursor::selection(blank, blank + 2)
+        ]
+    );
+    assert_eq!(doc.cursors[0].selected_text(&doc.buffer), "雪🌍");
+    doc.move_to_boundary(DocumentEnd, false);
+    assert_eq!(doc.cursors, [Cursor::collapsed(doc.buffer.len_chars())]);
+    assert_eq!(doc.cursor_position(), Position::new(3, 0));
+    doc.move_to_boundary(DocumentStart, true);
+    assert_eq!(doc.cursors, [Cursor::selection(doc.buffer.len_chars(), 0)]);
+    assert!(!doc.is_dirty());
+}
+
+#[test]
+fn document_boundaries_break_undo_groups_and_clear_preferred_column() {
+    use vsr_editor::CursorBoundary::*;
+    let mut doc = EditorDocument::from_text(DocumentId::new(1), None, LanguageId::PlainText, "");
+    doc.move_to_boundary(DocumentEnd, true);
+    assert_eq!(doc.cursors, [Cursor::collapsed(0)]);
+    doc.insert_text("a");
+    doc.move_to_boundary(DocumentEnd, false);
+    doc.insert_text("b");
+    assert!(doc.undo());
+    assert_eq!(doc.buffer.text(), "a");
+    doc.move_vertical(-1, false);
+    assert!(doc.primary_cursor().preferred_col.is_some());
+    doc.move_to_boundary(DocumentStart, false);
+    assert_eq!(doc.primary_cursor(), Cursor::collapsed(0));
+    assert!(doc.undo());
+    assert_eq!(doc.buffer.text(), "");
+}
+
+#[test]
 fn utf8_decoder_preserves_multibyte_across_every_chunk_size() {
     let sample = "Hello 🌍 café Привет 日本語 🚀\nLine 2: αβγδ";
     let bytes = sample.as_bytes();
