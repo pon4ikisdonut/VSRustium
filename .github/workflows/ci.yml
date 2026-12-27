@@ -210,6 +210,21 @@ jobs:
           ./target/release/vsr-app --smoke-test
           ls -lh ./target/release/vsr-app
 
+      - name: Package and verify Debian desktop app
+        run: |
+          python3 scripts/package-deb.py
+          package=(target/deb/vsrustium_${{ steps.bump.outputs.new_version }}_*.deb)
+          dpkg-deb --info "${package[0]}"
+          dpkg-deb --extract "${package[0]}" "$RUNNER_TEMP/vsr-package"
+          "$RUNNER_TEMP/vsr-package/usr/bin/vsr-app" --smoke-test
+
+      - name: Upload Debian package artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: vsrustium-debian-${{ steps.bump.outputs.new_version }}
+          path: ./target/deb/vsrustium_${{ steps.bump.outputs.new_version }}_*.deb
+          if-no-files-found: error
+
       - name: Upload release binary artifact
         uses: actions/upload-artifact@v4
         with:
