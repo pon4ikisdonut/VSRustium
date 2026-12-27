@@ -2,7 +2,7 @@
 //! one resolved command. Opening the picker never executes project code.
 
 mod picker;
-mod variables;
+pub(crate) mod variables;
 
 use std::collections::HashSet;
 use std::io::Read;

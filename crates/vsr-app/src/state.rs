@@ -85,6 +85,9 @@ pub enum Overlay {
     RenameEntry {
         path: PathBuf,
     },
+    RenameWorkspaceFolder {
+        path: PathBuf,
+    },
     ConfirmDelete {
         path: PathBuf,
         is_dir: bool,
@@ -642,6 +645,7 @@ pub struct VsrAppState {
     pub workspace_root: Option<PathBuf>,
     pub(crate) container_shell: Option<crate::containers::Route>,
     pub(crate) workspace_file: Option<PathBuf>,
+    pub(crate) saved_folders: Vec<(PathBuf, serde_json::Value)>,
     pub(crate) folders: Vec<(PathBuf, String)>,
     pub file_tree: Option<FileTree>,
     pub file_index: Vec<PathBuf>,
@@ -864,6 +868,7 @@ impl VsrAppState {
             workspace_root: None,
             container_shell: None,
             workspace_file: None,
+            saved_folders: Vec::new(),
             folders: Vec::new(),
             file_tree: None,
             file_index: Vec::new(),
@@ -1094,6 +1099,9 @@ impl VsrAppState {
             self.debug.launch = crate::launch::LaunchProfiles::default();
         }
         self.file_index.clear();
+        if self.workspace_file != file {
+            self.saved_folders.clear();
+        }
         self.workspace_file = file;
         self.container_shell = None;
         self.folders = folders;

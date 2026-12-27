@@ -87,7 +87,8 @@ pub fn show(state: &mut VsrAppState, ctx: &Context) {
         Overlay::CreateEntry { parent_dir, is_dir } => {
             show_create_entry(state, ctx, &parent_dir, is_dir);
         }
-        Overlay::RenameEntry { path } => show_rename_entry(state, ctx, &path),
+        Overlay::RenameEntry { path } => show_rename_entry(state, ctx, &path, false),
+        Overlay::RenameWorkspaceFolder { path } => show_rename_entry(state, ctx, &path, true),
         Overlay::ConfirmDelete { path, is_dir } => {
             show_confirm_delete(state, ctx, &path, is_dir);
         }
@@ -225,19 +226,33 @@ fn show_create_entry(
     }
 }
 
-fn show_rename_entry(state: &mut VsrAppState, ctx: &Context, path: &std::path::Path) {
+fn show_rename_entry(
+    state: &mut VsrAppState,
+    ctx: &Context,
+    path: &std::path::Path,
+    workspace_label: bool,
+) {
     let p = state.palette.clone();
     let mut rename = false;
     let mut cancel = false;
 
     if state.overlay_focus_requested && state.overlay_query.is_empty() {
-        if let Some(name) = path.file_name() {
+        if workspace_label {
+            if let Some((_, name)) = state.folders.iter().find(|(folder, _)| folder == path) {
+                state.overlay_query.clone_from(name);
+            }
+        } else if let Some(name) = path.file_name() {
             state.overlay_query = name.to_string_lossy().into_owned();
         }
     }
 
     palette_window(ctx, &p, "rename_entry", 380.0, |ui| {
-        ui.label(RichText::new("Rename").size(12.5).strong());
+        let title = if workspace_label { "Rename Workspace Folder" } else { "Rename" };
+        ui.label(RichText::new(title).size(12.5).strong());
+        if workspace_label {
+            ui.weak("Only the label changes. Use Save Workspace to keep it.");
+            ui.weak("Update named folder references in tasks and launch configurations manually.");
+        }
         let resp = ui
             .add(egui::TextEdit::singleline(&mut state.overlay_query).desired_width(f32::INFINITY));
         if state.overlay_focus_requested {
@@ -265,6 +280,12 @@ fn show_rename_entry(state: &mut VsrAppState, ctx: &Context, path: &std::path::P
     if rename {
         let new_name = state.overlay_query.trim().to_owned();
         state.overlay = Overlay::None;
+        if workspace_label {
+            if let Err(err) = state.rename_workspace_folder(path, &new_name) {
+                state.toast(NotificationLevel::Error, err.to_string());
+            }
+            return;
+        }
         if new_name.is_empty() {
             return;
         }

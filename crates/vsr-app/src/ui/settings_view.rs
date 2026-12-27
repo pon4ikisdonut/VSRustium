@@ -717,6 +717,9 @@ pub(crate) fn edit_folders(source: &str, folders: Value) -> anyhow::Result<Strin
         overrides: vsr_config::parse_jsonc_value(source)?,
         ..Default::default()
     };
+    if let Some(text) = document::edit_folder_entries(&doc, &folders)? {
+        return Ok(text);
+    }
     doc.edit("folders", Some(folders))
 }
 

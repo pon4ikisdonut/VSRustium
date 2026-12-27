@@ -204,6 +204,48 @@ fn member_range(text: &str, key: &str) -> Result<Option<Range<usize>>> {
     Ok(found)
 }
 
+/// Retain comments and custom keys inside an existing folders array when
+/// renaming labels or rebasing relative paths during Save Workspace As.
+pub(super) fn edit_folder_entries(doc: &Document, folders: &Value) -> Result<Option<String>> {
+    let Some(span) = member_range(&doc.source, "folders")? else { return Ok(None) };
+    let old = doc.overrides["folders"].as_array().context("Expected folders array")?;
+    let new = folders.as_array().context("Expected folders array")?;
+    if old.len() != new.len() {
+        return Ok(None);
+    }
+    let raw = &doc.source[span.clone()];
+    let entries: Vec<_> =
+        top_level_tokens(raw).filter(|r| raw[r.clone()].starts_with('{')).collect();
+    ensure!(entries.len() == old.len(), "Cannot safely edit workspace folders");
+    let mut result = doc.source.clone();
+    // Apply edits in reverse so a replacement cannot shift the following offsets.
+    for ((before, after), range) in old.iter().zip(new).zip(entries).rev() {
+        if before == after {
+            continue;
+        }
+        let mut entry = Document {
+            source: raw[range.clone()].into(),
+            overrides: before.clone(),
+            ..Default::default()
+        };
+        for key in ["name", "path"] {
+            if entry.overrides.get(key) != after.get(key) {
+                member_range(&entry.source, key)?;
+                entry.source = entry.edit(key, after.get(key).cloned())?;
+                entry.overrides = parse_jsonc_value(&entry.source)?;
+            }
+        }
+        if entry.overrides != *after {
+            return Ok(None);
+        }
+        result.replace_range(span.start + range.start..span.start + range.end, &entry.source);
+    }
+    let mut expected = doc.overrides.clone();
+    expected["folders"] = folders.clone();
+    ensure!(parse_jsonc_value(&result)? == expected, "Cannot safely edit workspace folders");
+    Ok(Some(result))
+}
+
 fn replace_settings(source: &str, text: &str, layer: &Value) -> Result<String> {
     let mut expected = parse_jsonc_value(source)?;
     let mut result = source.to_owned();
@@ -259,7 +301,7 @@ fn top_level_tokens(text: &str) -> impl Iterator<Item = std::ops::Range<usize>> 
                         }
                     }
                 }
-                b'{' if root => root = false,
+                b'{' | b'[' if root => root = false,
                 b'{' | b'[' => depth += 1,
                 b'}' | b']' if depth > 0 => depth -= 1,
                 c if c.is_ascii_whitespace() => continue,

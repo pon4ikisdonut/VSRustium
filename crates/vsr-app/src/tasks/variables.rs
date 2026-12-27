@@ -40,7 +40,7 @@ fn containing_folder<'a>(
 // The workspace and open documents have canonical absolute paths. For files in
 // a sibling folder we need e.g. ../client/app.js, not a path under the server.
 // A different Windows volume has no relative spelling.
-fn relative(base: &Path, file: &Path) -> PathBuf {
+pub(crate) fn relative(base: &Path, file: &Path) -> PathBuf {
     // Keep an existing relative spelling, including mixed separators in a
     // Windows document path. Only cross-folder paths need reconstruction.
     if let Ok(path) = file.strip_prefix(base) {
@@ -60,7 +60,7 @@ fn relative(base: &Path, file: &Path) -> PathBuf {
 
 // Windows canonicalization adds a device prefix that many command-line
 // programs and Windows PowerShell cannot combine with / or relative paths.
-pub(super) fn command_path(path: &Path) -> Result<Cow<'_, str>, String> {
+pub(crate) fn command_path(path: &Path) -> Result<Cow<'_, str>, String> {
     let text = path.to_str().ok_or("Expected a UTF-8 path")?;
     #[cfg(windows)]
     {

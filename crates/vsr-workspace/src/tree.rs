@@ -91,7 +91,12 @@ impl FileTree {
             node.name = name.clone();
             children.push(node);
         }
-        let root = FileNode {
+        let root = Self::workspace_node(children);
+        Ok(Self { root, exclude: GlobFilter::from_patterns(patterns, false)?, show_hidden: true })
+    }
+
+    fn workspace_node(children: Vec<FileNode>) -> FileNode {
+        FileNode {
             path: PathBuf::new(),
             name: "Workspace".into(),
             is_dir: true,
@@ -99,8 +104,27 @@ impl FileTree {
             children_loaded: true,
             expanded: true,
             children,
+        }
+    }
+
+    /// Expose the original root as a named workspace row without losing loaded children.
+    pub fn promote_to_workspace(&mut self) {
+        if !self.root.path.as_os_str().is_empty() {
+            let previous = std::mem::replace(&mut self.root, Self::workspace_node(Vec::new()));
+            self.root.children.push(previous);
+        }
+    }
+
+    /// Change only a workspace label. Never rename a directory on disk.
+    pub fn label_folder(&mut self, path: &Path, label: &str) -> bool {
+        if !self.root.path.as_os_str().is_empty() {
+            return false;
+        }
+        let Some(node) = self.root.children.iter_mut().find(|node| node.path == path) else {
+            return false;
         };
-        Ok(Self { root, exclude: GlobFilter::from_patterns(patterns, false)?, show_hidden: true })
+        node.name = label.to_owned();
+        true
     }
 
     fn folder_for(&self, path: &Path) -> PathBuf {

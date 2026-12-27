@@ -83,6 +83,7 @@ pub fn builtin_commands() -> Vec<CommandDescriptor> {
         // File operations
         cmd!("workbench.action.openWorkspace", "Open Workspace from File...", Some("File"), None),
         cmd!("workbench.action.addRootFolder", "Add Folder to Workspace...", Some("File"), None),
+        cmd!("workbench.action.saveWorkspace", "Save Workspace", Some("File"), None),
         cmd!("workbench.action.saveWorkspaceAs", "Save Workspace As...", Some("File"), None),
         cmd!(
             "workbench.action.files.newUntitledFile",

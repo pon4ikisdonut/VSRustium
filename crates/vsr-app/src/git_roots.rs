@@ -146,6 +146,18 @@ impl WorkspaceGit {
         }
     }
 
+    /// Use current workspace labels even if discovery started before a rename.
+    /// A shared repository keeps its own label.
+    pub(crate) fn update_labels(&mut self, folders: &[(PathBuf, String)]) {
+        for repo in std::iter::once(&mut self.current).chain(&mut self.others) {
+            let Some(root) = repo.root.as_ref() else { continue };
+            let mut found = folders.iter().filter(|(path, _)| path.starts_with(root));
+            if let (Some((_, label)), None) = (found.next(), found.next()) {
+                repo.label.clone_from(label);
+            }
+        }
+    }
+
     fn reconcile(&mut self, roots: Vec<(PathBuf, String)>) {
         let previous = self.current.root.clone();
         let mut old = std::mem::take(&mut self.others);
@@ -247,6 +259,7 @@ impl VsrAppState {
         }
         self.git.discovering = false;
         self.git.reconcile(roots);
+        self.git.update_labels(&self.folders);
         self.spawn_git_status();
         for path in self.tabs.iter().filter_map(|tab| tab.file_path()) {
             self.spawn_git_gutter(path);

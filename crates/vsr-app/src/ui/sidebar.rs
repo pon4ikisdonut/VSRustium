@@ -163,7 +163,7 @@ fn show_explorer(state: &mut VsrAppState, ui: &mut Ui) {
     });
 
     let root = state.workspace_root.clone();
-    let title = if let Some(file) = &state.workspace_file {
+    let mut title = if let Some(file) = &state.workspace_file {
         file.file_stem().unwrap_or_default().to_string_lossy().to_uppercase()
     } else if state.folders.len() > 1 {
         "UNTITLED (WORKSPACE)".into()
@@ -172,6 +172,9 @@ fn show_explorer(state: &mut VsrAppState, ui: &mut Ui) {
             .map(|dir| dir.file_name().unwrap_or(dir.as_os_str()).to_string_lossy().to_uppercase())
             .unwrap_or_else(|| "NO FOLDER OPENED".into())
     };
+    if state.workspace_folders_changed() {
+        title.push_str(" •");
+    }
     let active = state.active_tab_ref().and_then(|tab| tab.file_path());
     let changed = active != view.last_file.as_deref();
     if changed {
@@ -519,6 +522,11 @@ fn explorer_tree(
                     ui.separator();
                 }
                 if multi && depth == 0 {
+                    if ui.button("Rename Workspace Folder…").clicked() {
+                        next_overlay =
+                            Some(Overlay::RenameWorkspaceFolder { path: row.path.clone() });
+                        ui.close_menu();
+                    }
                     if state.folders.len() > 1
                         && ui.button("Remove Folder from Workspace").clicked()
                     {

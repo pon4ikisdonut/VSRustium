@@ -116,6 +116,7 @@ pub fn execute_command(state: &mut VsrAppState, ctx: &Context, command_id: &str)
         }
         "workbench.action.openWorkspace"
         | "workbench.action.addRootFolder"
+        | "workbench.action.saveWorkspace"
         | "workbench.action.saveWorkspaceAs" => crate::multi::command(state, command_id),
         "workbench.action.openRecent" => open_overlay(state, Overlay::RecentFolders),
         "workbench.action.reopenClosedEditor" => state.reopen_closed_file(),
