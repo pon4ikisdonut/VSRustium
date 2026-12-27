@@ -13,7 +13,7 @@ use vsr_core::{
     Range, TextEdit,
 };
 use vsr_editor::{EditorDocument, FindOptions, GitDiffMarker, TextBuffer};
-use vsr_git::{FileDiff, GitFileState, GitStatus, GutterMark, GutterMarkKind};
+use vsr_git::{FileDiff, GutterMark, GutterMarkKind};
 use vsr_lsp::{
     discover_available_servers, DapLaunchConfig, DapScope, DapStackFrame, DapState, DapThread,
     DapVariable, DiscoveredServer, ExtensionRegistry, LspCodeAction, LspDocumentSymbol,
@@ -289,24 +289,36 @@ pub enum AsyncMessage {
         generation: u64,
         result: Result<CheckedReplaceApplySummary, String>,
     },
-    GitRepoDiscovered(Option<PathBuf>),
-    GitStatusReady(Result<GitStatus, String>),
-    GitBranchesReady(Vec<vsr_git::BranchInfo>),
+    GitDiscovered {
+        session: Weak<()>,
+        roots: Vec<(PathBuf, String)>,
+    },
+    GitStatusReady {
+        session: Weak<()>,
+        root: PathBuf,
+        result: Result<Box<crate::git_roots::Snapshot>, String>,
+    },
     GitBlameReady {
+        session: Weak<()>,
         path: PathBuf,
         lines: Vec<vsr_git::BlameLine>,
     },
     GitDiffReady {
+        session: Weak<()>,
         path: PathBuf,
         rel_path: String,
         staged: bool,
         result: Result<FileDiff, String>,
     },
     GitGutterReady {
+        session: Weak<()>,
         path: PathBuf,
         marks: Vec<GutterMark>,
     },
     GitActionDone {
+        session: Weak<()>,
+        root: PathBuf,
+        submitted: Option<String>,
         ok: bool,
         message: String,
     },
@@ -685,17 +697,9 @@ pub struct VsrAppState {
     pub search: WorkspaceSearchState,
 
     // Source Control
-    pub git_repo_root: Option<PathBuf>,
-    pub git_status: GitStatus,
-    pub git_status_map: HashMap<String, GitFileState>,
-    pub git_dir_badges: std::collections::BTreeMap<PathBuf, String>,
-    pub git_branches: Vec<vsr_git::BranchInfo>,
-    pub git_commit_message: String,
-    pub git_amend: bool,
+    pub git: crate::git_roots::WorkspaceGit,
     pub git_blame_enabled: bool,
     pub git_blame_cache: HashMap<PathBuf, Vec<vsr_git::BlameLine>>,
-    pub git_busy: bool,
-    pub git_error: Option<String>,
 
     // Terminal
     pub terminal_manager: TerminalManager,
@@ -900,17 +904,9 @@ impl VsrAppState {
 
             search: WorkspaceSearchState::default(),
 
-            git_repo_root: None,
-            git_status: GitStatus::default(),
-            git_status_map: HashMap::new(),
-            git_dir_badges: std::collections::BTreeMap::new(),
-            git_branches: Vec::new(),
-            git_commit_message: String::new(),
-            git_amend: false,
+            git: Default::default(),
             git_blame_enabled: false,
             git_blame_cache: HashMap::new(),
-            git_busy: false,
-            git_error: None,
 
             terminal_manager: TerminalManager::new(),
             terminal_focused: false,
@@ -1102,7 +1098,7 @@ impl VsrAppState {
         self.log_buffer.push_info("workspace", format!("Opened folder {}", canonical.display()));
 
         self.start_watcher(&canonical);
-        self.spawn_git_discover(&canonical);
+        self.reset_git_workspace();
     }
 
     /// Starts or restarts the debounced filesystem watcher for `root`.
@@ -1193,45 +1189,13 @@ impl VsrAppState {
         });
     }
 
-    /// Discovers whether `root` belongs to a Git repository.
-    pub fn spawn_git_discover(&self, root: &Path) {
-        let root = root.to_path_buf();
-        let tx = self.async_tx.clone();
-        let repaint = self.repaint_cb.clone();
-        self.runtime.spawn(async move {
-            let repo = vsr_git::discover_repo(&root).await;
-            let _ = tx.send(AsyncMessage::GitRepoDiscovered(repo));
-            if let Some(cb) = &repaint {
-                cb();
-            }
-        });
-    }
-
-    /// Refreshes Git status for the active repository.
-    pub fn spawn_git_status(&mut self) {
-        let Some(repo) = self.git_repo_root.clone() else {
-            return;
-        };
-        self.git_busy = true;
-        let tx = self.async_tx.clone();
-        let repaint = self.repaint_cb.clone();
-        self.runtime.spawn(async move {
-            let result = vsr_git::status(&repo).await.map_err(|e| e.to_string());
-            let _ = tx.send(AsyncMessage::GitStatusReady(result));
-            if let Ok(list) = vsr_git::branches(&repo).await {
-                let _ = tx.send(AsyncMessage::GitBranchesReady(list));
-            }
-            if let Some(cb) = &repaint {
-                cb();
-            }
-        });
-    }
-
     /// Fetches `git blame --porcelain` for `file_path` asynchronously.
     pub fn spawn_git_blame(&self, file_path: &Path) {
-        let Some(repo) = self.git_repo_root.clone() else {
+        let Some((repo, _)) = self.git.for_path(file_path) else {
             return;
         };
+        let repo = repo.clone();
+        let session = self.git.session();
         let Ok(rel) = file_path.strip_prefix(&repo) else {
             return;
         };
@@ -1241,7 +1205,7 @@ impl VsrAppState {
         let repaint = self.repaint_cb.clone();
         self.runtime.spawn(async move {
             if let Ok(lines) = vsr_git::blame(&repo, &rel_str).await {
-                let _ = tx.send(AsyncMessage::GitBlameReady { path: full_path, lines });
+                let _ = tx.send(AsyncMessage::GitBlameReady { session, path: full_path, lines });
                 if let Some(cb) = &repaint {
                     cb();
                 }
@@ -1251,9 +1215,11 @@ impl VsrAppState {
 
     /// Fetches line gutter diff markers for an open file.
     pub fn spawn_git_gutter(&self, file_path: &Path) {
-        let Some(repo) = self.git_repo_root.clone() else {
+        let Some((repo, _)) = self.git.for_path(file_path) else {
             return;
         };
+        let repo = repo.clone();
+        let session = self.git.session();
         let Ok(rel) = file_path.strip_prefix(&repo) else {
             return;
         };
@@ -1263,7 +1229,7 @@ impl VsrAppState {
         let repaint = self.repaint_cb.clone();
         self.runtime.spawn(async move {
             if let Ok(marks) = vsr_git::line_gutter_diff(&repo, &rel_str).await {
-                let _ = tx.send(AsyncMessage::GitGutterReady { path: full_path, marks });
+                let _ = tx.send(AsyncMessage::GitGutterReady { session, path: full_path, marks });
                 if let Some(cb) = &repaint {
                     cb();
                 }
@@ -1836,7 +1802,7 @@ impl VsrAppState {
     pub fn open_diff_tab(&mut self, path: PathBuf, rel_path: String, staged: bool, diff: FileDiff) {
         self.invalidate_snippet_session();
         if let Some(existing) = self.tabs.iter_mut().find(|t| {
-            matches!(&t.content, TabContent::Diff { rel_path: r, staged: s, .. } if r == &rel_path && *s == staged)
+            matches!(&t.content, TabContent::Diff { path: p, staged: s, .. } if p == &path && *s == staged)
         }) {
             existing.content = TabContent::Diff { path, rel_path, staged, diff };
             self.active_tab = Some(existing.id);
@@ -2986,70 +2952,33 @@ impl VsrAppState {
                         }
                     }
                 }
-                AsyncMessage::GitRepoDiscovered(repo) => {
-                    self.git_repo_root = repo;
-                    if self.git_repo_root.is_some() {
-                        self.spawn_git_status();
-                        let paths: Vec<PathBuf> = self
-                            .tabs
-                            .iter()
-                            .filter_map(|t| t.file_path().map(Path::to_path_buf))
-                            .collect();
-                        for p in paths {
-                            self.spawn_git_gutter(&p);
-                        }
-                    } else {
-                        self.git_status = GitStatus::default();
-                        self.git_status_map.clear();
+                AsyncMessage::GitDiscovered { session, roots } => {
+                    self.git_discovered(session, roots)
+                }
+                AsyncMessage::GitStatusReady { session, root, result } => {
+                    self.git_status_ready(session, root, result)
+                }
+                AsyncMessage::GitBlameReady { session, path, lines } => {
+                    if !self.git.valid(&session) {
+                        continue;
                     }
-                }
-                AsyncMessage::GitStatusReady(result) => {
-                    self.git_busy = false;
-                    match result {
-                        Ok(status) => {
-                            self.git_status_map.clear();
-                            for item in &status.untracked {
-                                self.git_status_map.insert(item.path.clone(), item.state);
-                            }
-                            for item in &status.staged {
-                                self.git_status_map.insert(item.path.clone(), item.state);
-                            }
-                            for item in &status.unstaged {
-                                self.git_status_map.insert(item.path.clone(), item.state);
-                            }
-                            for item in &status.conflicted {
-                                self.git_status_map.insert(item.path.clone(), item.state);
-                            }
-                            if let Some(repo) = &self.git_repo_root {
-                                let pairs: Vec<(String, String)> = self
-                                    .git_status_map
-                                    .iter()
-                                    .map(|(k, v)| (k.clone(), v.short_label().to_owned()))
-                                    .collect();
-                                self.git_dir_badges =
-                                    vsr_workspace::propagate_git_status_dirs(repo, &pairs);
-                            } else {
-                                self.git_dir_badges.clear();
-                            }
-                            self.git_status = status;
-                            self.git_error = None;
-                        }
-                        Err(err) => {
-                            self.git_error = Some(err);
-                        }
-                    }
-                }
-                AsyncMessage::GitBranchesReady(branches) => {
-                    self.git_branches = branches;
-                }
-                AsyncMessage::GitBlameReady { path, lines } => {
                     self.git_blame_cache.insert(path, lines);
                 }
-                AsyncMessage::GitDiffReady { path, rel_path, staged, result } => match result {
-                    Ok(diff) => self.open_diff_tab(path, rel_path, staged, diff),
-                    Err(err) => self.toast(NotificationLevel::Error, format!("Diff error: {err}")),
-                },
-                AsyncMessage::GitGutterReady { path, marks } => {
+                AsyncMessage::GitDiffReady { session, path, rel_path, staged, result } => {
+                    if !self.git.valid(&session) {
+                        continue;
+                    }
+                    match result {
+                        Ok(diff) => self.open_diff_tab(path, rel_path, staged, diff),
+                        Err(err) => {
+                            self.toast(NotificationLevel::Error, format!("Diff error: {err}"))
+                        }
+                    }
+                }
+                AsyncMessage::GitGutterReady { session, path, marks } => {
+                    if !self.git.valid(&session) {
+                        continue;
+                    }
                     if let Some(TabContent::Editor(doc)) = self
                         .tabs
                         .iter_mut()
@@ -3072,14 +3001,33 @@ impl VsrAppState {
                         doc.set_git_markers(map);
                     }
                 }
-                AsyncMessage::GitActionDone { ok, message } => {
+                AsyncMessage::GitActionDone { session, root, ok, message, submitted } => {
+                    if !self.git.valid(&session) {
+                        continue;
+                    }
+                    if let Some(draft) = submitted.filter(|_| ok) {
+                        self.git.commit_completed(&root, &draft);
+                    }
                     self.toast(
                         if ok { NotificationLevel::Info } else { NotificationLevel::Error },
-                        message,
+                        if self.git.multiple() {
+                            let name = self
+                                .git
+                                .for_path(&root)
+                                .map(|(_, r)| r.label.as_str())
+                                .unwrap_or("Git");
+                            format!("{name}: {message}")
+                        } else {
+                            message
+                        },
                     );
-                    self.spawn_git_status();
-                    if let Some(doc_path) = self.active_doc().and_then(|d| d.path.clone()) {
-                        self.spawn_git_gutter(&doc_path);
+                    self.refresh_git(Some(&root));
+                    if let Some(doc_path) = self
+                        .active_doc()
+                        .and_then(|d| d.path.as_deref())
+                        .filter(|p| p.starts_with(&root))
+                    {
+                        self.spawn_git_gutter(doc_path);
                     }
                 }
                 AsyncMessage::WatcherReady { session, result } => {

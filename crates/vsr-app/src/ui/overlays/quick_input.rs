@@ -54,7 +54,7 @@ impl Item {
             Action::Folder(path) => state.open_folder(&path),
             Action::Command(id) => execute_command(state, ctx, &id),
             Action::Checkout => {
-                if state.git_status.branch.as_deref() != Some(&self.label) {
+                if state.git.current.snapshot.status.branch.as_deref() != Some(&self.label) {
                     crate::actions::spawn_git_op(
                         state,
                         crate::actions::GitOp::Checkout(self.label),
@@ -160,12 +160,12 @@ fn results<'a>(state: &VsrAppState, query: &'a str) -> Results<'a> {
             out.items.push(item);
         }
     } else if state.overlay == Overlay::BranchPicker {
-        out.empty = if state.git_repo_root.is_none() {
+        out.empty = if state.git.current.root.is_none() {
             "Open a Git repository to switch branches.".into()
         } else {
             "No matching local branches.".into()
         };
-        for branch in &state.git_branches {
+        for branch in &state.git.current.snapshot.branches {
             if branch.is_remote || matches(&branch.name, out.filter).is_none() {
                 continue;
             }
@@ -816,7 +816,7 @@ mod tests {
         execute_command(&mut state, &Context::default(), "git.checkout");
         assert_eq!(state.overlay, Overlay::BranchPicker);
         for (name, remote) in [("main", false), ("@docs", false), ("origin/main", true)] {
-            state.git_branches.push(vsr_git::BranchInfo {
+            state.git.current.snapshot.branches.push(vsr_git::BranchInfo {
                 name: name.into(),
                 is_current: name == "main",
                 is_remote: remote,

@@ -31,7 +31,7 @@ pub fn show(state: &mut VsrAppState, ui: &mut Ui) {
             ActivityView::SourceControl,
             '\u{ea68}',
             "Source Control (Ctrl+Shift+G)",
-            state.git_status.total_changes(),
+            state.git.changes(),
         ),
         (ActivityView::Debug, '\u{eb91}', "Run and Debug (Ctrl+Shift+D)", 0),
         (ActivityView::Extensions, '\u{eae6}', "Extensions (Ctrl+Shift+X)", 0),

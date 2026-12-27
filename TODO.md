@@ -55,7 +55,7 @@ The goal is a fast native Rust editor for everyday use with familiar VS Code wor
 
 | Area | Next deliverable | Acceptance check |
 | --- | --- | --- |
-| Multi-root | [ ] Per-root Git discovery, source control selector and settings | Two repositories with different remotes and formatting rules. Stage in the second without modifying the first. |
+| Multi-root | [x] Per-root Git discovery, source control selector and settings | Two repositories with different remotes and formatting rules. Stage in the second without modifying the first. |
 | Multi-root | [ ] Folder-specific launch/task variables, project switching and workspace edits | Reopen a named workspace, select a launch target, rename a root label and retain unrelated JSONC settings. |
 | Testing | [x] On dev, track Cargo packages, binary and test identity, hierarchy and source navigation | Two binaries with the same test name can run independently. |
 | Testing | [x] On dev, pytest, failed-test rerun and per-test diagnostics | Run parameterized tests, cancel a long run, rerun failures and navigate to the correct line. |

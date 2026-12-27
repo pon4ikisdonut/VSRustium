@@ -448,7 +448,7 @@ pub fn execute_command(state: &mut VsrAppState, ctx: &Context, command_id: &str)
             open_overlay(state, Overlay::BranchPicker);
         }
         "git.refresh" => {
-            state.spawn_git_status();
+            state.spawn_git_discover();
         }
         "git.stageAll" => {
             spawn_git_op(state, GitOp::StageAll);
@@ -457,15 +457,13 @@ pub fn execute_command(state: &mut VsrAppState, ctx: &Context, command_id: &str)
             spawn_git_op(state, GitOp::UnstageAll);
         }
         "git.commit" => {
-            let msg = state.git_commit_message.trim().to_owned();
-            if state.git_amend {
+            let msg = state.git.current.commit_message.trim().to_owned();
+            if state.git.current.amend {
                 let opt = if msg.is_empty() { None } else { Some(msg) };
-                state.git_commit_message.clear();
                 spawn_git_op(state, GitOp::Amend(opt));
             } else if msg.is_empty() {
                 state.toast(NotificationLevel::Warning, "Enter a commit message first");
             } else {
-                state.git_commit_message.clear();
                 spawn_git_op(state, GitOp::Commit(msg));
             }
         }
@@ -531,9 +529,15 @@ pub enum GitOp {
 
 /// Executes a Git mutation on the Tokio runtime and notifies the UI thread on completion.
 pub fn spawn_git_op(state: &VsrAppState, op: GitOp) {
-    let Some(repo) = state.git_repo_root.clone() else {
+    let Some(repo) = state.git.current.root.clone() else {
         return;
     };
+    let submitted = match &op {
+        GitOp::Commit(message) | GitOp::Amend(Some(message)) => Some(message.clone()),
+        GitOp::Amend(None) => Some(String::new()),
+        _ => None,
+    };
+    let session = state.git.session();
     let tx = state.async_tx.clone();
     let repaint = state.repaint_cb.clone();
     state.runtime.spawn(async move {
@@ -597,7 +601,8 @@ pub fn spawn_git_op(state: &VsrAppState, op: GitOp) {
                 Err(e) => (false, format!("Stash pop failed: {e}")),
             },
         };
-        let _ = tx.send(AsyncMessage::GitActionDone { ok, message });
+        let _ =
+            tx.send(AsyncMessage::GitActionDone { session, root: repo, ok, message, submitted });
         if let Some(cb) = &repaint {
             cb();
         }
@@ -606,15 +611,16 @@ pub fn spawn_git_op(state: &VsrAppState, op: GitOp) {
 
 /// Fetches a file diff asynchronously and opens it in a Diff preview tab.
 pub fn spawn_git_diff(state: &VsrAppState, rel_path: String, staged: bool) {
-    let Some(repo) = state.git_repo_root.clone() else {
+    let Some(repo) = state.git.current.root.clone() else {
         return;
     };
     let path: PathBuf = repo.join(&rel_path);
+    let session = state.git.session();
     let tx = state.async_tx.clone();
     let repaint = state.repaint_cb.clone();
     state.runtime.spawn(async move {
         let result = vsr_git::file_diff(&repo, &rel_path, staged).await.map_err(|e| e.to_string());
-        let _ = tx.send(AsyncMessage::GitDiffReady { path, rel_path, staged, result });
+        let _ = tx.send(AsyncMessage::GitDiffReady { session, path, rel_path, staged, result });
         if let Some(cb) = &repaint {
             cb();
         }

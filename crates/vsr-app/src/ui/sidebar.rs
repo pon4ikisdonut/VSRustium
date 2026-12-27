@@ -462,24 +462,8 @@ fn explorer_tree(
                 x + 28.0
             };
 
-            let git = if row.is_dir {
-                None
-            } else {
-                row.path.strip_prefix(state.git_repo_root.as_deref().unwrap_or(root)).ok().and_then(
-                    |path| {
-                        let key = path.to_string_lossy();
-                        #[cfg(windows)]
-                        let key = key.replace('\\', "/");
-                        state.git_status_map.get(&*key).copied()
-                    },
-                )
-            };
-            let badge = if row.is_dir {
-                state.git_dir_badges.get(&row.path).map(String::as_str)
-            } else {
-                git.map(|status| status.short_label())
-            }
-            .map(|label| decoration_color(p, label));
+            let git = state.git.badge(&row.path, row.is_dir);
+            let badge = git.map(|label| decoration_color(p, label));
             let text_color = if selected && !state.editor_focused {
                 p.list_active_selection_fg
             } else {
@@ -497,11 +481,11 @@ fn explorer_tree(
                 );
             }
             let center = pos2(rect.right() - 15.0, cy);
-            if let Some(status) = git {
+            if let Some(status) = git.filter(|_| !row.is_dir) {
                 painter.text(
                     center,
                     egui::Align2::CENTER_CENTER,
-                    status.short_label(),
+                    status,
                     egui::FontId::proportional(12.0),
                     badge.unwrap_or(p.side_bar_fg),
                 );
@@ -746,10 +730,10 @@ fn show_timeline(state: &VsrAppState, ui: &mut Ui) {
     let Some(path) = state.active_tab_ref().and_then(|tab| tab.file_path()) else {
         return panel_message(ui, "Open a file to see its history.");
     };
-    let Some(root) = state.git_repo_root.as_ref().filter(|dir| path.starts_with(dir)) else {
-        return panel_message(ui, "This file is outside the current Git repository.");
+    let Some((root, repository)) = state.git.for_path(path) else {
+        return panel_message(ui, "This file is outside the workspace repositories.");
     };
-    let key = egui::Id::new((path, &state.git_status.head_oid));
+    let key = egui::Id::new((path, &repository.snapshot.status.head_oid));
     let data = panel_data(state, ui, key, || {
         let relative = path.strip_prefix(root).unwrap_or(path).to_owned();
         let repo = root.clone();

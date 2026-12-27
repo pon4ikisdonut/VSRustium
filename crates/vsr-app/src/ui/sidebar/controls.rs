@@ -217,15 +217,15 @@ mod tests {
         crate::fonts::install_fonts(&ctx, None);
         let mut app = VsrAppState::new(None, crate::LogBuffer::default()).expect("app");
         app.active_view = ActivityView::SourceControl;
-        app.git_repo_root = Some("repo".into());
+        app.git.current.root = Some("repo".into());
         app.editor_focused = true;
-        app.git_amend = true;
+        app.git.current.amend = true;
         click(&ctx, &mut app, pos2(42.0, 96.0));
         assert!(!app.editor_focused);
         frame(&ctx, &mut app, vec![Event::Text("update".into())]);
-        assert_eq!(app.git_commit_message, "update");
+        assert_eq!(app.git.current.commit_message, "update");
         click(&ctx, &mut app, pos2(48.0, 130.0));
         assert!(ctx.memory(|m| m.top_modal_layer().is_some()));
-        assert_eq!(app.git_commit_message, "update");
+        assert_eq!(app.git.current.commit_message, "update");
     }
 }

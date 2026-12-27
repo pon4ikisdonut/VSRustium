@@ -92,6 +92,8 @@ These four workflows each earn half a point. Build the current branch to try the
 
 **Multi-root workspaces** — Open a folder, choose **File → Add Folder to Workspace** and then **Save Workspace As**. Save again after changing the folder list. Open the saved file with **File → Open Workspace from File** or `vsr-app project.code-workspace`. Right-click a root in Explorer to remove it without deleting files. Quick Open, search and replace span all folders. Only distinct, non-overlapping local folders are supported.
 
+**Source Control** — If the folders belong to different Git worktrees, choose a repository at the top of Source Control before staging, committing or switching branches. Each keeps its own draft message and amend option. The activity badge totals changes across repositories. Explorer badges, gutter markers, blame and Timeline follow each file. Use **Refresh** to discover repositories created after the folders were opened.
+
 **Test Explorer** — Use the activity bar or **Terminal → Test Explorer**. Choose Cargo, Python unittest or pytest, check the active folder and interpreter, and confirm trust before **Discover**. Discovery runs project code. Install pytest in the selected Python environment. Cargo package and target names distinguish identically named Rust tests. Expand the tree, filter, run a test or a group, or rerun failures even when hidden by the filter. Double-click to visit a source location. Failures with a location also appear in Problems. The last eight summaries are kept until the folder or provider changes.
 
 Generated tests, custom Rust harnesses, nonstandard module layouts and some doctest filters can limit discovery or navigation. Third-party adapters, coverage and test debugging are still unavailable.

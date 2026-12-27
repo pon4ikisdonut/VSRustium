@@ -8,6 +8,7 @@ pub mod dap_host;
 mod emmet;
 mod folder_settings;
 pub mod fonts;
+pub mod git_roots;
 mod history;
 mod host;
 mod install;

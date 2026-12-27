@@ -181,17 +181,17 @@ pub fn show(state: &mut VsrAppState, ui: &mut Ui) {
             .layout(egui::Layout::left_to_right(egui::Align::Center)),
     );
     left.spacing_mut().item_spacing.x = 0.;
-    if let Some(branch) = &state.git_status.branch {
+    if let Some(branch) = &state.git.current.snapshot.status.branch {
         let mut label: String = branch.chars().take(24).collect();
         if label.len() < branch.len() {
             label.push('…');
         }
-        if !state.git_status.is_clean() {
+        if !state.git.current.snapshot.status.is_clean() {
             label.push('*');
         }
         let response = item(&mut left, Some('\u{ea68}'), &label, fg);
         picker(&left, response, "Switch Branch", |ui| {
-            for b in state.git_branches.iter().filter(|b| !b.is_remote) {
+            for b in state.git.current.snapshot.branches.iter().filter(|b| !b.is_remote) {
                 if ui.selectable_label(b.is_current, &b.name).clicked() && !b.is_current {
                     spawn_git_op(state, GitOp::Checkout(b.name.clone()));
                 }
@@ -200,7 +200,7 @@ pub fn show(state: &mut VsrAppState, ui: &mut Ui) {
                 execute_command(state, ui.ctx(), "workbench.view.scm");
             }
         });
-        let git = &state.git_status;
+        let git = &state.git.current.snapshot.status;
         let counts = if git.ahead + git.behind > 0 {
             format!("{}↓ {}↑", git.behind, git.ahead)
         } else {
