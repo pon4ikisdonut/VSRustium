@@ -4,17 +4,48 @@
 
 VSRustium is an independent, native reimplementation of the VS Code workbench and editor. It opens straight into a familiar Dark Modern workspace with the Explorer on the left, tabs and breadcrumbs above your code, and a terminal one shortcut away. No Electron, no bundled Node.js, no AI chat or Copilot.
 
+[Read the illustrated guide on GitHub](https://github.com/pon4ikisdonut/VSRustium/blob/v0.2.1/README.md) if you opened this file from the portable ZIP.
+
 ![VSRustium editing its own Rust source on Windows with Sticky Scroll](docs/workbench.png)
 
 [Latest stable release](https://github.com/pon4ikisdonut/VSRustium/releases/latest) · [Changelog](CHANGELOG.md) · [Readiness and known gaps](#how-close-is-it-to-vs-code) · [Performance](docs/PERFORMANCE.md)
 
-## Downloads
+## Windows x64 portable builds
 
-The most recent stable download is [0.1.6](https://github.com/pon4ikisdonut/VSRustium/releases/tag/v0.1.6). Its Linux binary requires glibc 2.43. Avoid workspace-wide regular expression replacements in older builds. The 0.2.0 tag was withheld after a test exposed changes outside the preview. Use the corrected dev sources below for the new workflows.
+Download the [Windows x64 ZIP](https://github.com/pon4ikisdonut/VSRustium/releases/download/v0.2.1/vsrustium-0.2.1-windows-x86_64.zip) and its [SHA-256 checksum](https://github.com/pon4ikisdonut/VSRustium/releases/download/v0.2.1/vsrustium-0.2.1-windows-x86_64.zip.sha256). Extract the ZIP and launch `vsr-app.exe`. No installer is required. Settings and recovery files use your Windows user profile. Verify the download with `Get-FileHash .\vsrustium-0.2.1-windows-x86_64.zip -Algorithm SHA256` and compare the result with the checksum before extracting.
+
+For development snapshots, select a [packaging run on dev](https://github.com/pon4ikisdonut/VSRustium/actions/workflows/ci.yml?query=branch%3Adev) and look for the Windows x86_64 artifact with the version and commit in its name. Download the artifact while signed in to GitHub. Extract the artifact and then the portable ZIP inside it. Regular checks do not create an archive.
+
+## Install on Linux
+
+Choose a Linux file from [VSRustium 0.2.1](https://github.com/pon4ikisdonut/VSRustium/releases/tag/v0.2.1). These builds target x86-64 with glibc 2.36 or newer. Save `SHA256SUMS` in the same directory and run `sha256sum --ignore-missing --check SHA256SUMS`. Check that your chosen file reports `OK` before running it.
+
+**Arch Linux and Artix Linux**
+
+```sh
+sudo pacman -U ./vsrustium-0.2.1-1-x86_64.pkg.tar.zst
+```
+
+**Debian and Ubuntu**
+
+```sh
+sudo apt install ./vsrustium_0.2.1_amd64.deb
+```
+
+Run `vsr-app .` in your project directory. For the standalone binary, run `chmod +x vsr-app` once and launch it with `./vsr-app .`. To rebuild the Arch package, download `PKGBUILD` from the same release and run `makepkg` in a fresh directory as an ordinary user.
+
+**AppImage**
+
+```sh
+chmod +x vsrustium-0.2.1-x86_64.AppImage
+./vsrustium-0.2.1-x86_64.AppImage .
+```
+
+If FUSE is unavailable, use `./vsrustium-0.2.1-x86_64.AppImage --appimage-extract-and-run .`. The desktop still requires a graphical session and the system graphics libraries.
 
 ## Build on macOS
 
-These steps build the development desktop executable for Apple Silicon or Intel. Use a native Terminal session. On Apple Silicon, `uname -m` should print `arm64`. On Intel it should print `x86_64`.
+These steps build the v0.2.1 desktop executable for Apple Silicon or Intel. Use a native Terminal session. On Apple Silicon, `uname -m` should print `arm64`. On Intel it should print `x86_64`.
 
 **1. Install the build tools.** If the Xcode Command Line Tools are missing, run the following command and finish the installer before continuing.
 
@@ -29,18 +60,18 @@ curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh
 . "$HOME/.cargo/env"
 ```
 
-**3. Build and verify dev.** Run these commands in the same Terminal window.
+**3. Build and verify the release.** Run these commands in the same Terminal window. To build the latest development version instead, replace `--branch v0.2.1` with `--branch dev`.
 
 ```sh
 rustc --version
-git clone --branch dev https://github.com/pon4ikisdonut/VSRustium.git
+git clone --branch v0.2.1 https://github.com/pon4ikisdonut/VSRustium.git
 cd VSRustium
 cargo build --locked --release -p vsr-app
 ./target/release/vsr-app --version
 ./target/release/vsr-app --smoke-test
 ```
 
-Expect `VSRustium 0.2.0` and a line starting with `OK`. If you set `CARGO_TARGET_DIR`, use that directory in place of `target`.
+Expect `VSRustium 0.2.1` and a line starting with `OK`. If you set `CARGO_TARGET_DIR`, use that directory in place of `target`.
 
 **4. Launch the editor.** The build produces a native executable. It does not create a signed `.app` bundle or a `.dmg` installer. Run the following to open the cloned repository, or replace `.` with the path to another project.
 
@@ -52,16 +83,18 @@ Expect `VSRustium 0.2.0` and a line starting with `OK`. If you set `CARGO_TARGET
 
 The interface is drawn with Rust’s `egui` and `eframe`. The text editor uses a Ropey buffer and Tree-sitter syntax highlighting. Familiar shortcuts, JSONC configuration, local Git, terminals, language servers and debugging work today. Some language servers require their own runtimes.
 
-**Estimated non-AI workflow coverage is 67.5% on dev.** The [20-workflow checklist](docs/PARITY.md) gives one point for an everyday workflow, half a point for partial support and zero for a prototype or missing workflow. The total is 7 + 13 × 0.5 = 13.5 out of 20. The [main snapshot at 8cc3c02](https://github.com/pon4ikisdonut/VSRustium/tree/8cc3c0207b73d0568d621c034add1356ca54c346) scored 62.5% and release 0.1.6 scored 52.5%. The estimate measures breadth. It cannot predict extension compatibility, reliability or visual fidelity.
+**Estimated non-AI workflow coverage is 67.5% in 0.2.1.** The [20-workflow checklist](docs/PARITY.md) gives one point for an everyday workflow, half a point for partial support and zero for a prototype or missing workflow. The total is 7 + 13 × 0.5 = 13.5 out of 20. The [main snapshot at 8cc3c02](https://github.com/pon4ikisdonut/VSRustium/tree/8cc3c0207b73d0568d621c034add1356ca54c346) scored 62.5% and release 0.1.6 scored 52.5%. The estimate measures breadth. It cannot predict extension compatibility, reliability or visual fidelity.
 
 | Status | Workflows |
 | --- | --- |
 | Usable for everyday work · 7 | Single-folder navigation, text editing, workspace search and replace, local Git operations, integrated terminals, theme switching, settings and shortcuts |
 | Partial · 13 | Language intelligence, debugging, build tasks, conflict resolution, extension execution, notebooks, remote editing, multi-root workspaces, Test Explorer, Marketplace installation, Dev Containers, profiles, manual settings sync |
 
-Profiles and selective settings sync each account for half a point on dev. Cloud sync, remote extension execution, arbitrary editor groups, a full three-way merge editor, extension test adapters and webviews remain missing. See the [roadmap](TODO.md) for acceptance criteria.
+Profiles and selective settings sync each account for half a point in 0.2.1. Cloud sync, remote extension execution, arbitrary editor groups, a full three-way merge editor, extension test adapters and webviews remain missing. See the [roadmap](TODO.md) for acceptance criteria.
 
-### New on dev
+### New in 0.2.1
+
+Workspace Replace All now applies only the lines shown in its preview. Older versions could also replace across a line break. If you use regular expressions across a workspace, upgrade before applying changes.
 
 #### Two editor groups
 
@@ -130,7 +163,7 @@ To reconnect, start the stopped container and open a fresh terminal. **Use Local
 
 Choose **File → Preferences → Import Color Theme** or search for **Import Color Theme** in the Command Palette. Select a self-contained VS Code JSON or JSONC theme up to 4 MiB. VSRustium copies the theme to its local extension directory. Choose a unique name. For themes with relative includes, use a complete declarative extension folder instead.
 
-Try [Borealis](https://github.com/pon4ikisdonut/VSRustium/blob/dev/docs/themes/Borealis.json). Switch themes with **Ctrl+K Ctrl+T** or the Settings dropdown.
+Try [Borealis](https://github.com/pon4ikisdonut/VSRustium/blob/v0.2.1/docs/themes/Borealis.json). Switch themes with **Ctrl+K Ctrl+T** or the Settings dropdown.
 
 ![Borealis theme in VSRustium](docs/themes/Borealis.png)
 
@@ -153,7 +186,7 @@ Use the Settings JSON editor to override individual workbench colors. Global val
 - **Navigate a project.** Open a folder, reveal the active file in Explorer, browse symbols in Outline and see file history in Git Timeline. In Quick Open, type a filename followed by `:line:column` to jump to a location. Use `>` for commands, `@` for document symbols, `:` for a line number or `edt ` for open tabs.
 - **Edit code.** Use multiple cursors, folding, soft wrap, bracket matching, snippets and grouped undo. The minimap previews the document. The overview ruler marks search hits, changes and diagnostics. The status bar lets you change indentation, language mode, UTF-8 BOM and line endings.
 - **[Edit two files side by side](#two-editor-groups).** Use `Ctrl+1` and `Ctrl+2` to move between the two panes.
-- **Search and replace.** Search the current file or the workspace with case, whole-word and regular expression options. Workspace searches match one line at a time. Replace All writes only the reviewed rows, skips files changed after preview and preserves line endings. Narrow the search if the preview exceeds 5,000 matching lines or 32 MiB of text across all folders.
+- **Search and replace.** Press **Ctrl+Shift+F** to search one line at a time across the workspace. Expand Replace, enter a replacement and press Enter to review it. In a multi-root workspace the folder label distinguishes files with the same name. Previews show the first change on each line and mark spaces with · and tabs with →. **Replace All** writes only reviewed rows, skips files changed after preview and preserves line endings. Expand **Skipped files** to inspect conflicts and errors when applying the plan. The preview itself excludes files over 4 MiB, binary files, non-UTF-8 content and files the editor cannot read. Narrow the search if the preview exceeds 5,000 matching lines or 32 MiB of text across folders.
 - **Work with Git.** Review side-by-side diffs and inline blame, stage or discard changes, commit or amend, switch branches, stash, fetch, pull and push using the local Git CLI.
 - **Run commands.** Open multiple PTY terminals, split a terminal or maximize the panel. Filter Problems, Output and Debug Console entries.
 - **Recover edits.** Unsaved edits and local history are stored unencrypted in the app data directory. To disable them, set `"files.hotExit": "off"` and `"workbench.localHistory.enabled": false` in user settings. Changes apply to the open window. Existing backups remain on disk. When re-enabling recovery, earlier unclaimed drafts are preserved separately as a `.previous` file.
@@ -173,7 +206,7 @@ VSRustium discovers these optional language servers on `PATH` and communicates o
 | Go | `gopls` |
 | C and C++ | `clangd` |
 
-Depending on the server, the editor supports diagnostics, hover, completion, parameter hints, definitions, references, rename, quick fixes, document symbols and formatting. Tree-sitter highlighting works independently of language servers. Each folder can have its own language server session. After a disconnect, the replacement session receives the current open buffers, including unsaved text. Stale responses from older sessions are ignored.
+Depending on the server, the editor supports diagnostics, hover, completion, parameter hints, definitions, references, rename, quick fixes, document symbols and formatting. Tree-sitter highlighting works independently of language servers. Each window shares one session per language across folders. Servers receive the list of workspace folders, but some index only the first. After a disconnect, the replacement session receives the current open buffers, including unsaved text. Stale responses from older sessions are ignored.
 
 For debugging, install `lldb-dap` or `debugpy-adapter` on `PATH`. In Run and Debug, enter a program manually or select a profile. On `dev`, profiles come from each folder's `.vscode/launch.json` and the saved workspace's `launch` object. Press `F5`, review the resolved program, arguments, working directory and environment, then choose **Trust and Start**. A changed target needs a new review. Set breakpoints, step through code, inspect the stack and variables, or evaluate expressions in the Debug Console. Compound launches, attach and `preLaunchTask` remain unsupported.
 
@@ -199,7 +232,7 @@ Debugging supports local launch requests over stdio. Attach, TCP adapters, task 
 
 - **Rust toolchain:** stable `rustc`/`cargo` (minimum Rust 1.91)
 - **`git`:** required on `PATH` for Source Control features
-- **Python 3:** the LSP and DAP integration tests invoke `python3` for mock servers
+- **Python 3:** the LSP and DAP integration tests run mock servers with `python` on Windows and `python3` on other platforms.
 - **Linux system libraries** (Debian/Ubuntu):
 
 ```bash

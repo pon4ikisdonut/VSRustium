@@ -1,8 +1,10 @@
 # Changelog
 
-## [Unreleased](https://github.com/pon4ikisdonut/VSRustium/compare/v0.1.6...dev)
+## [Unreleased](https://github.com/pon4ikisdonut/VSRustium/compare/v0.2.1...dev)
 
-The [0.2.0 tag](https://github.com/pon4ikisdonut/VSRustium/tree/v0.2.0) was withheld from stable distribution. A regular expression could replace text across line boundaries that was absent from the preview. Use the corrected source on dev.
+## [0.2.1](https://github.com/pon4ikisdonut/VSRustium/compare/v0.1.6...v0.2.1) — 2026-12-27
+
+The [0.2.0 tag](https://github.com/pon4ikisdonut/VSRustium/tree/v0.2.0) was withheld from stable distribution. A regular expression could replace text across line breaks outside the preview. This release fixes that issue. Upgrade before using Replace All across a workspace.
 
 ### Project readiness
 
@@ -25,7 +27,7 @@ Estimated non-AI workflow coverage is **67.5%**, up **15 percentage points** fro
 - Search and replacement previews show the workspace folder beside each file. Long previews show the first change, including spaces and tabs. Expand **Skipped files** to inspect affected paths and reasons.
 - The profile picker uses the theme’s selected text color and keeps the reminder about unsaved edits visible at narrow widths.
 - Use Ctrl+1 and Ctrl+2 to focus the left or right editor. Ctrl+2 creates the second pane when needed. Choose View → Editor Layout → Join All Editor Groups to keep both tabs in a single view.
-- Pin enclosing scopes in the editor and parent folders in Explorer with Sticky Scroll. Click a pinned line to go to its declaration. Adjusted active-line contrast and profile selection at small window sizes.
+- Pin enclosing scopes in the editor and parent folders in Explorer with Sticky Scroll. Click a pinned line to go to its declaration. The active line has a clearer outline.
 - CommonJS extensions can register editor commands, read lines with UTF-16 positions, inspect workspace folders and receive changes between approved command snapshots.
 - The Linux SSHFS workflow restores a saved multi-root workspace on disconnect. If the mount disappears, save a local copy outside the mount.
 
@@ -39,7 +41,7 @@ Estimated non-AI workflow coverage is **67.5%**, up **15 percentage points** fro
 - Keep dynamic node:test results through delayed file events when the declaring file is unchanged. Drop cached results when the source changes or disappears.
 - Use Discover for saved JavaScript and TypeScript tests even with automatic refresh off. Static discovery executes no project code. Running tests still requires trust.
 - Run all matching descendants of a selected node:test suite. Keep sibling suites separate when a name contains the tree separator.
-- Apply only reviewed rows in workspace Replace All. Keep UTF-8 BOMs and mixed line endings. Capture each file once during preview, skip stale files and reject incomplete previews across folders.
+- Apply only reviewed rows in workspace Replace All. Keep UTF-8 BOMs and mixed line endings. Read each file once during preview, skip stale files and reject plans that exceed the shared line or byte limit. The preview covers readable UTF-8 text files up to 4 MiB each.
 - Restore `Ctrl+Home` and `Ctrl+End` navigation and Shift selection across documents. Keep secondary cursors on Home and End, toggle the indentation with Home and reveal the caret on long lines.
 - Guard saves against stale contents, concurrent writers and collisions with another open document. Preserve recovery drafts when disabling Hot Exit. Keep modified buffers available after a failed save.
 - Restart language server sessions after workspace changes, resend unsaved documents and ignore stale formatting replies. Reject outdated task and debug previews.
@@ -54,7 +56,7 @@ Estimated non-AI workflow coverage is **67.5%**, up **15 percentage points** fro
 ### Distribution
 
 - Build Windows and Linux from one checked-in version and revision. A marked build or version tag requests packaging. Ordinary pushes run verification. macOS source checks run independently of packaging.
-- Build Linux packages on Debian 12. Exercise keyboard edits and recovery after process interruption in a dedicated X11 window. Added a reproducible AppImage and clean, unprivileged launch checks on Debian 12, Ubuntu 24.04, Arch and Artix. The PKGBUILD pins the Debian asset.
+- Build the executable, Debian package and AppImage on Debian 12. Build the Arch/Artix package in an Arch container. Exercise keyboard edits and recovery after process interruption in a dedicated X11 window. Added a reproducible AppImage and clean, unprivileged launch checks on Debian 12, Ubuntu 24.04, Arch and Artix. The PKGBUILD pins the Debian asset.
 - Added an offline release audit and Ed25519 verification tools. The project public key has yet to be enrolled. Use the manual downloads and checksums. Automatic installation remains unavailable.
 
 ### Known limitations
@@ -68,6 +70,20 @@ Estimated non-AI workflow coverage is **67.5%**, up **15 percentage points** fro
 ### Still missing
 
 Account-based background sync, a remote extension host, webviews, extension test adapters, full three-way merge editing, arbitrary editor groups, rich notebook output and verified in-app installation remain open. See the [roadmap](TODO.md).
+
+### Downloads
+
+The [0.2.1 release](https://github.com/pon4ikisdonut/VSRustium/releases/tag/v0.2.1) targets Windows x64 and Linux x86_64 with glibc 2.36 or newer. macOS users can [build from source](README.md#build-on-macos).
+
+| Platform | Files |
+| --- | --- |
+| Windows | [Portable ZIP](https://github.com/pon4ikisdonut/VSRustium/releases/download/v0.2.1/vsrustium-0.2.1-windows-x86_64.zip) · [SHA-256](https://github.com/pon4ikisdonut/VSRustium/releases/download/v0.2.1/vsrustium-0.2.1-windows-x86_64.zip.sha256) |
+| Debian and Ubuntu | [amd64 package](https://github.com/pon4ikisdonut/VSRustium/releases/download/v0.2.1/vsrustium_0.2.1_amd64.deb) |
+| Arch and Artix | [x86_64 package](https://github.com/pon4ikisdonut/VSRustium/releases/download/v0.2.1/vsrustium-0.2.1-1-x86_64.pkg.tar.zst) · [PKGBUILD](https://github.com/pon4ikisdonut/VSRustium/releases/download/v0.2.1/PKGBUILD) |
+| Linux portable | [AppImage](https://github.com/pon4ikisdonut/VSRustium/releases/download/v0.2.1/vsrustium-0.2.1-x86_64.AppImage) · [Standalone executable](https://github.com/pon4ikisdonut/VSRustium/releases/download/v0.2.1/vsr-app) |
+| Linux checksums | [SHA256SUMS](https://github.com/pon4ikisdonut/VSRustium/releases/download/v0.2.1/SHA256SUMS) |
+
+See [usage and limitations](README.md#new-in-021) for steps and examples.
 
 ## [0.1.6](https://github.com/pon4ikisdonut/VSRustium/compare/v0.1.5...v0.1.6) — 2026-12-27
 
