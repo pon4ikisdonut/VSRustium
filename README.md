@@ -10,31 +10,31 @@ VSRustium is an independent, native reimplementation of the VS Code workbench an
 
 ## Windows x64 portable builds
 
-Open [Windows portable](https://github.com/pon4ikisdonut/VSRustium/actions/workflows/windows.yml), choose a successful run and download the **vsrustium-windows-x86_64** artifact while signed in to GitHub. Extract the artifact, then unzip the portable archive and launch `vsr-app.exe`. No installer is required. Settings and recovery files still use your Windows user profile.
+Download the [Windows x64 ZIP](https://github.com/pon4ikisdonut/VSRustium/releases/download/v0.1.6/vsrustium-0.1.6-windows-x86_64.zip) and its [SHA-256 checksum](https://github.com/pon4ikisdonut/VSRustium/releases/download/v0.1.6/vsrustium-0.1.6-windows-x86_64.zip.sha256). Extract the ZIP and launch `vsr-app.exe`. No installer is required. Settings and recovery files use your Windows user profile.
 
-The workflow builds on main pushes, version tags, manual dispatch and new release publications. It verifies the extracted executable and generates a SHA-256 file. Only a published release event attaches the ZIP and checksum to GitHub Releases. The original 0.1.5 release predates this workflow.
+For development snapshots, choose a successful [Windows portable build](https://github.com/pon4ikisdonut/VSRustium/actions/workflows/windows.yml) and download the **vsrustium-windows-x86_64** artifact while signed in to GitHub. Extract the artifact and then the portable ZIP inside it.
 
 ## Install on Linux
 
-Download a package from [GitHub Releases](https://github.com/pon4ikisdonut/VSRustium/releases/latest). These commands install version 0.1.5 on x86-64 with glibc 2.43 or newer.
+Download a package from [GitHub Releases](https://github.com/pon4ikisdonut/VSRustium/releases/latest). These commands install version 0.1.6 on x86-64 with glibc 2.43 or newer.
 
 **Arch Linux and Artix Linux**
 
 ```sh
-sudo pacman -U ./vsrustium-0.1.5-1-x86_64.pkg.tar.zst
+sudo pacman -U ./vsrustium-0.1.6-1-x86_64.pkg.tar.zst
 ```
 
 **Debian and Ubuntu**
 
 ```sh
-sudo apt install ./vsrustium_0.1.5_amd64.deb
+sudo apt install ./vsrustium_0.1.6_amd64.deb
 ```
 
 Run `vsr-app .` in your project directory. For the standalone binary, run `chmod +x vsr-app` once and launch it with `./vsr-app .`. To rebuild the Arch package from the release, run `makepkg` in [packaging/arch](packaging/arch).
 
 ## Build on macOS
 
-These steps build the v0.1.5 desktop executable for Apple Silicon or Intel. Use a native Terminal session. On Apple Silicon, `uname -m` should print `arm64`. On Intel it should print `x86_64`.
+These steps build the v0.1.6 desktop executable for Apple Silicon or Intel. Use a native Terminal session. On Apple Silicon, `uname -m` should print `arm64`. On Intel it should print `x86_64`.
 
 **1. Install the build tools.** If the Xcode Command Line Tools are missing, run the following command and finish the installer before continuing.
 
@@ -49,18 +49,18 @@ curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh
 . "$HOME/.cargo/env"
 ```
 
-**3. Build and verify the release.** Run these commands in the same Terminal window. To build the latest development version instead, omit `--branch v0.1.5`.
+**3. Build and verify the release.** Run these commands in the same Terminal window. To build the latest development version instead, omit `--branch v0.1.6`.
 
 ```sh
 rustc --version
-git clone --branch v0.1.5 https://github.com/pon4ikisdonut/VSRustium.git
+git clone --branch v0.1.6 https://github.com/pon4ikisdonut/VSRustium.git
 cd VSRustium
 cargo build --locked --release -p vsr-app
 ./target/release/vsr-app --version
 ./target/release/vsr-app --smoke-test
 ```
 
-Expect `VSRustium 0.1.5` and a line starting with `OK`. If you set `CARGO_TARGET_DIR`, use that directory in place of `target`.
+Expect `VSRustium 0.1.6` and a line starting with `OK`. If you set `CARGO_TARGET_DIR`, use that directory in place of `target`.
 
 **4. Launch the editor.** The build produces a native executable. It does not create a signed `.app` bundle or a `.dmg` installer. Run the following to open the cloned repository, or replace `.` with the path to another project.
 
@@ -72,17 +72,17 @@ Expect `VSRustium 0.1.5` and a line starting with `OK`. If you set `CARGO_TARGET
 
 The interface is drawn with Rust’s `egui` and `eframe`. The text editor uses a Ropey buffer and Tree-sitter syntax highlighting. Familiar shortcuts, JSONC configuration, local Git, terminals, language servers and debugging work today. Some language servers require their own runtimes.
 
-**Estimated readiness against our non-AI VS Code checklist is about 50%.** This is a maintainer estimate across 20 equally weighted workflows. A working everyday workflow earns one point, partial support earns half a point and missing support earns zero. The total is 6 + 8 × 0.5 = 10 out of 20. This score measures breadth. It does not measure reliability, visual fidelity or the percentage of compatible VS Code extensions.
+**Estimated readiness against our non-AI VS Code checklist is 52.5% for 0.1.6.** This is a maintainer estimate across 20 equally weighted workflows. A working everyday workflow earns one point, partial support earns half a point and missing support earns zero. The total is 7 + 7 × 0.5 = 10.5 out of 20. This score measures breadth. It does not measure reliability, visual fidelity or the percentage of compatible VS Code extensions.
 
 | Status | Workflows |
 | --- | --- |
-| Usable for everyday work · 6 | Single-folder navigation, text editing, workspace search and replace, local Git operations, integrated terminals, theme switching |
-| Partial · 8 | Settings and shortcuts, language intelligence, debugging, build tasks, conflict resolution, extension execution, notebooks, remote editing |
+| Usable for everyday work · 7 | Single-folder navigation, text editing, workspace search and replace, local Git operations, integrated terminals, theme switching, settings and shortcuts |
+| Partial · 7 | Language intelligence, debugging, build tasks, conflict resolution, extension execution, notebooks, remote editing |
 | Missing · 6 | Multi-root workspaces, Settings Sync, profiles, Test Explorer, Marketplace installation, Dev Containers |
 
-The score excludes AI features by design. A workflow can be useful while still missing advanced commands. For example, the debugger launches local programs but cannot attach to an existing process.
+The increase from 50% in 0.1.5 comes from moving settings and shortcuts into everyday use. You can now configure startup and per-theme colors alongside user and workspace settings, and reload custom JSONC keybindings on save. Shortcut editing still requires JSONC. The checklist excludes AI features by design. A workflow can be useful while still missing advanced commands. For example, the debugger launches local programs but cannot attach to an existing process.
 
-### Using the new features in 0.1.5
+### Editing and running projects
 
 - Click a conflict in **Source Control → Merge Changes**. Compare Current and Incoming, inspect Base for diff3 markers, edit Result and choose **Apply Resolution**. **Save and Finish** checks for remaining markers. Stage separately.
 - Open an `.ipynb` file and choose **File → Open Notebook Editor → Run Cell**. Confirm local execution only for trusted Python code. **Apply Cell** keeps the result in the document. Save with Ctrl+S after closing the editor. The Python kernel persists between cells until shutdown or close. Install `jupyter_client` and `ipykernel` in your Python environment and set `VSRUSTIUM_JUPYTER_PYTHON` to that interpreter if different from `python3`. Execution is limited to 120 seconds and 32 KiB of text output per cell.
@@ -91,7 +91,7 @@ The score excludes AI features by design. A workflow can be useful while still m
 
 **Trust warning** Both Node extensions and Python cells execute locally with your account permissions, including access to files and the network. Only open trusted remote projects.
 
-## Daily workflow on main
+## Daily workflow in 0.1.6
 
 - **Ctrl+R** filters recent workspace folders. **Ctrl+Shift+T** reopens the most recently closed file from disk at its previous cursor position. This history holds 32 paths and skips missing or already open files.
 - Set `"window.restoreWindows": "one"` in user settings to reopen your latest local folder on startup. A command-line path takes priority. Use `--new-window` to skip automatic folder selection.
@@ -101,7 +101,7 @@ The score excludes AI features by design. A workflow can be useful while still m
 
 Choose **File → Preferences → Import Color Theme** or search for **Import Color Theme** in the Command Palette. Select a self-contained VS Code JSON or JSONC theme up to 4 MiB. VSRustium copies the theme to its local extension directory. Choose a unique name. For themes with relative includes, use a complete declarative extension folder instead.
 
-Try [Borealis](docs/themes/Borealis.json). Switch themes with **Ctrl+K Ctrl+T** or the Settings dropdown.
+Try [Borealis](https://github.com/pon4ikisdonut/VSRustium/blob/v0.1.6/docs/themes/Borealis.json). Switch themes with **Ctrl+K Ctrl+T** or the Settings dropdown.
 
 ![Borealis theme in VSRustium](docs/themes/Borealis.png)
 

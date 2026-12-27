@@ -1,5 +1,29 @@
 # Changelog
 
+## [0.1.6](https://github.com/pon4ikisdonut/VSRustium/compare/v0.1.5...v0.1.6) — 2026-12-27
+
+### Daily editing
+
+- Press `Ctrl+R` to search recent projects. Enable `"window.restoreWindows": "one"` to reopen the last local folder at startup. Use `--new-window` to skip automatic folder selection.
+- Press `Ctrl+Shift+T` to reopen a closed file at its previous cursor position. The editor remembers up to 32 paths and reads the current contents from disk.
+- **Save All** now asks where to save each untitled file during quit. Cancelling or encountering a write error stops the exit.
+- Only one window can write a workspace recovery file. Other windows prompt before closing unsaved files. Reopen a second window to take over recovery after closing the first.
+
+### Themes
+
+- Select **File → Preferences → Import Color Theme** to import a self-contained VS Code JSON or JSONC theme up to 4 MiB. Imported themes appear in Settings and the theme picker.
+- Set global and theme-specific colors in `workbench.colorCustomizations`. Try the [Borealis theme](https://github.com/pon4ikisdonut/VSRustium/blob/v0.1.6/docs/themes/Borealis.json).
+- Invalid non-ASCII hex colors no longer crash the color parser.
+
+### Downloads
+
+- Windows x64 now has an automated portable ZIP build with a separate SHA-256 file. Extract the archive and run `vsr-app.exe`.
+- Linux x86-64 downloads include the standalone binary, Debian package, Arch/Artix package, PKGBUILD and SHA256SUMS. The Linux binaries require glibc 2.43 or newer.
+
+### Readiness
+
+Estimated non-AI workflow coverage is **52.5%**, up from 50%. Settings and shortcuts now qualify for everyday use with startup preferences, color overrides and editable JSONC keybindings. On the same 20-workflow checklist, seven workflows earn full credit, seven earn half credit and six remain missing. Multi-root workspaces, Settings Sync, profiles, Test Explorer, Marketplace installation and Dev Containers are still missing. Extension and remote support remain partial.
+
 ## [0.1.5](https://github.com/pon4ikisdonut/VSRustium/compare/v0.1.4...v0.1.5) — 2026-12-27
 
 ### Project readiness

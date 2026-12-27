@@ -1,7 +1,7 @@
 # VSRustium — Engineering Handoff & Parity Snapshot
 
 > **Purpose:** Self-contained context transfer document so any engineer or AI model can pick up **VSRustium** cold with zero lost context.  
-> **Last Updated:** 2026-12-27 (Phase 4 in progress, release `0.1.5`)
+> **Last Updated:** 2026-12-27 (Phase 4 in progress, release `0.1.6`)
 > **Maintainer Role:** `@handoff` (exclusive owner of `HANDOFF.md`; never edits code, manifests, or git state)
 
 ---
@@ -10,12 +10,12 @@
 
 This section supersedes older task lists and historic test counts below. The target is a lightweight native Rust workbench with VS Code Dark Modern appearance and editing workflows. Exclude AI features, assistants, chat, Copilot commands and related UI. Keep ordinary language servers, diagnostics, completions and debugging. Commit verified changes in small groups and keep this section current. Development commits are local until publication is requested.
 
-### Main after 0.1.5
+### Release 0.1.6
 
 - Windows portable workflow builds release x64 ZIP and SHA-256 on main, version tags, manual dispatch and published releases. Only release events upload assets to Releases. The script checks the extracted executable. This does not retrofit the published 0.1.5 binaries.
 - Custom JSON/JSONC themes import as local declarative packages. Settings and Quick Input include imported themes. Workbench color overrides accept global keys and exact bracketed names. Borealis example and screenshot live in docs/themes.
 - Recovery is locked per workspace. A second window uses save prompts and cannot take over until reopened or switched. Save All asks for paths for untitled editors and cancels exit if saving fails. Ctrl+R opens recent folders. Ctrl+Shift+T reopens closed files. User setting window.restoreWindows set to one opts into restoring the latest local folder.
-- Linux passed 364 tests with Node and Jupyter integration enabled, formatting and strict Clippy. Verify published Windows assets on the next release.
+- Linux passed 364 tests with Node and Jupyter integration enabled, formatting and strict Clippy. The 20-workflow assessment now scores 52.5% with settings and shortcuts in everyday use. Debian and Arch/Artix packages matched the standalone binary and passed smoke tests with 10 themes, 94 commands and 9 language server specifications. Verify Windows ZIP and its separate SHA-256 on each release.
 
 ### Release 0.1.5
 
