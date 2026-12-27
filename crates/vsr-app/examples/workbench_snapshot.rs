@@ -13,6 +13,13 @@ struct Snapshot {
 }
 
 impl eframe::App for Snapshot {
+    fn raw_input_hook(&mut self, _: &egui::Context, input: &mut egui::RawInput) {
+        // A preview should never take keystrokes or scroll events meant for the active window.
+        input.events.retain(|event| matches!(event, egui::Event::Screenshot { .. }));
+        input.dropped_files.clear();
+        input.hovered_files.clear();
+    }
+
     fn update(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
         self.app.update(ctx, frame);
         let image = ctx.input(|i| {
@@ -77,7 +84,9 @@ fn main() -> anyhow::Result<()> {
         _ => anyhow::bail!("Unknown view: {view}"),
     }
     let options = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default().with_inner_size([width, height]),
+        viewport: egui::ViewportBuilder::default()
+            .with_active(false)
+            .with_inner_size([width, height]),
         ..Default::default()
     };
     eframe::run_native(
