@@ -13,6 +13,7 @@
 - Search Open VSX and install extensions from the registry or local VSIX files in the background. Running extension code requires a separate action.
 - Check Open VSX package hashes, review newer versions, disable or enable local extensions, and uninstall with confirmation. A failed replacement attempts to restore the previous package.
 - Create a Dev Container configuration and use the CLI to start or rebuild containers, run lifecycle commands and open terminals. Test Explorer can run inside an existing container.
+- Inspect matching Docker containers and published ports, stop and restart a project container, and pin terminals and opted-in test runs to its ID. Changing the selection clears test results and trust.
 
 See [usage and limitations](README.md#new-on-dev-since-016) for the scope of each workflow.
 

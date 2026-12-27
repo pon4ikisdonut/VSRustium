@@ -627,7 +627,7 @@ pub struct VsrAppState {
 
     // Workspace
     pub workspace_root: Option<PathBuf>,
-    pub(crate) container_shell: Option<PathBuf>,
+    pub(crate) container_shell: Option<crate::containers::Route>,
     pub(crate) workspace_file: Option<PathBuf>,
     pub(crate) folders: Vec<(PathBuf, String)>,
     pub file_tree: Option<FileTree>,
@@ -3838,13 +3838,14 @@ impl VsrAppState {
 
     /// Spawns a new integrated terminal tab configured with the current workspace root and font/shell.
     pub fn spawn_terminal_tab(&mut self) {
-        if let Some(root) =
-            self.container_shell.as_ref().filter(|root| self.active_root() == Some(root))
+        if let Some(route) =
+            self.container_shell.as_ref().filter(|r| self.active_root() == Some(&r.root))
         {
-            if let Some(opts) = crate::containers::shell(root) {
-                self.start_terminal(opts, Some("Dev Container".into()));
-                return;
+            match route.shell() {
+                Ok(opts) => self.start_terminal(opts, Some("Dev Container".into())),
+                Err(err) => self.toast(NotificationLevel::Error, err),
             }
+            return;
         }
         let mut opts = vsr_terminal::TerminalSpawnOptions::default();
         if let Some(shell) = &self.settings.terminal_integrated_shell {

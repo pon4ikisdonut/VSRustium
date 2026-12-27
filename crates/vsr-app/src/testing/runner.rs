@@ -21,6 +21,7 @@ pub(super) struct Runner {
     pub root: PathBuf,
     pub provider: Provider,
     pub in_container: bool,
+    pub route: Option<crate::containers::Route>,
     pub python: String,
 }
 
@@ -66,9 +67,7 @@ impl Report {
 impl Runner {
     fn command(&self, program: &str) -> Command {
         let mut cmd = if self.in_container {
-            let mut cmd = Command::new("devcontainer");
-            cmd.arg("exec").arg("--workspace-folder").arg(&self.root).arg(program);
-            cmd
+            crate::containers::exec(&self.root, self.route.as_ref(), program)
         } else {
             Command::new(program)
         };
@@ -367,13 +366,16 @@ mod tests {
         let runner = Runner {
             root: PathBuf::from("a folder"),
             in_container: true,
+            route: None,
             provider: Provider::Pytest,
             python: "local-only-python".into(),
         };
         let cmd = runner.test_command(&None, false, &["file.py::test[spaces ; []]"]);
         let argv = cmd.as_std().get_args().collect::<Vec<_>>();
-        assert_eq!(cmd.as_std().get_program(), "devcontainer");
-        assert_eq!(&argv[..4], ["exec", "--workspace-folder", "a folder", "python3"]);
+        // A Windows npm installation can use node.exe followed by the CLI script.
+        let exec = argv.iter().position(|v| *v == "exec").expect("container exec");
+        assert!(exec <= 1);
+        assert_eq!(&argv[exec..exec + 4], ["exec", "--workspace-folder", "a folder", "python3"]);
         assert_eq!(argv.last().unwrap().to_string_lossy(), "file.py::test[spaces ; []]");
     }
 }

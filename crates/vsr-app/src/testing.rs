@@ -196,6 +196,7 @@ struct Explorer {
     provider: Provider,
     trusted: bool,
     in_container: bool,
+    route: Option<crate::containers::Route>,
     python: String,
     tests: Cases,
     tree: Tree,
@@ -223,11 +224,26 @@ impl Explorer {
         }
     }
 
+    fn route<'a>(&self, state: &'a VsrAppState) -> Option<&'a crate::containers::Route> {
+        state.container_shell.as_ref().filter(|r| self.in_container && r.root == self.root)
+    }
+
     fn reset_if_changed(&mut self, state: &mut VsrAppState) {
         if state.active_root().map_or(!self.root.as_os_str().is_empty(), |root| *root != self.root)
         {
             self.stop();
             *self = Self::new(state.active_root().cloned().unwrap_or_default());
+            publish_diagnostics(state, &self.tests);
+        } else if self.route.as_ref() != self.route(state) {
+            self.stop();
+            *self = Self {
+                root: self.root.clone(),
+                provider: self.provider,
+                in_container: self.in_container,
+                route: self.route(state).cloned(),
+                python: std::mem::take(&mut self.python),
+                ..Self::default()
+            };
             publish_diagnostics(state, &self.tests);
         }
     }
@@ -241,13 +257,17 @@ impl Explorer {
     }
 
     fn start(&mut self, app: &VsrAppState, ctx: &Context, action: Action) {
-        if !self.can_start() || app.active_root() != Some(&self.root) {
+        if !self.can_start()
+            || app.active_root() != Some(&self.root)
+            || self.route.as_ref() != self.route(app)
+        {
             return;
         }
         let runner = Runner {
             root: self.root.clone(),
             provider: self.provider,
             in_container: self.in_container,
+            route: self.route.clone(),
             python: self.python.clone(),
         };
         let (cancel, rx) = oneshot::channel();
@@ -403,10 +423,16 @@ fn settings(ui: &mut Ui, state: &mut VsrAppState, model: &mut Explorer) {
                 root: model.root.clone(),
                 provider,
                 in_container: model.in_container,
+                route: model.route(state).cloned(),
                 python: std::mem::take(&mut model.python),
                 ..Explorer::default()
             };
             publish_diagnostics(state, &model.tests);
+        }
+        if let Some(route) = &model.route {
+            ui.label(format!("Container {:.12}", route.id)).on_hover_text(&route.id);
+        } else if model.in_container {
+            ui.label("Use the existing Dev Container for this folder.");
         }
         ui.checkbox(
             &mut model.trusted,

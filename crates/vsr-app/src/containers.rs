@@ -1,11 +1,22 @@
-//! Explicit Dev Container CLI operations. Workspace files stay on the host.
-use std::fs;
-use std::io::{self, Write};
-use std::path::{Path, PathBuf};
-use std::sync::{Arc, OnceLock};
+//! Explicit project-scoped Dev Container operations. Workspace files stay on the host.
+mod commands;
+mod inventory;
+#[cfg(all(test, target_os = "linux"))]
+mod live;
+#[cfg(test)]
+mod tests;
 
 use crate::state::{Overlay, VsrAppState};
-use egui::{Context, Id};
+use commands::Cli;
+use egui::{Context, Id, Ui};
+use inventory::Container;
+use sha2::{Digest, Sha256};
+use std::fs;
+use std::io::{self, Read, Write};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use tokio::sync::oneshot;
+use vsr_core::NotificationLevel;
 use vsr_terminal::{TerminalId, TerminalSpawnOptions};
 
 const DEFAULT_CONFIG: &str = r#"{
@@ -14,15 +25,33 @@ const DEFAULT_CONFIG: &str = r#"{
 }
 "#;
 
+fn redirected(meta: &fs::Metadata) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        // Includes junctions as well as symlinks.
+        meta.file_attributes() & 0x400 != 0
+    }
+    #[cfg(not(windows))]
+    {
+        meta.is_symlink()
+    }
+}
+
 fn config(root: &Path, create: bool) -> io::Result<Option<PathBuf>> {
     let dir = root.join(".devcontainer");
-    if dir.is_symlink() {
-        return Err(io::Error::other("Refusing to follow a .devcontainer symlink"));
+    match fs::symlink_metadata(&dir) {
+        Ok(meta) if !meta.is_dir() || redirected(&meta) => {
+            return Err(io::Error::other("Expected a regular .devcontainer directory"))
+        }
+        Ok(_) => (),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => (),
+        Err(e) => return Err(e),
     }
     let nested = dir.join("devcontainer.json");
     for path in [&nested, &root.join(".devcontainer.json")] {
         match fs::symlink_metadata(path) {
-            Ok(meta) if meta.is_file() => return Ok(Some(path.clone())),
+            Ok(meta) if meta.is_file() && !redirected(&meta) => return Ok(Some(path.clone())),
             Ok(_) => return Err(io::Error::other("Expected a regular devcontainer.json file")),
             Err(e) if e.kind() == io::ErrorKind::NotFound => (),
             Err(e) => return Err(e),
@@ -38,15 +67,83 @@ fn config(root: &Path, create: bool) -> io::Result<Option<PathBuf>> {
     Ok(Some(nested))
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Config {
+    path: PathBuf,
+    hash: [u8; 32],
+    docker: Option<PathBuf>,
+    cli: Option<Cli>,
+}
+
+impl Config {
+    fn read(root: &Path, create: bool) -> io::Result<Option<Self>> {
+        let Some(path) = config(root, create)? else { return Ok(None) };
+        let mut bytes = Vec::new();
+        const LIMIT: u64 = 2 * 1024 * 1024;
+        fs::File::open(&path)?.take(LIMIT + 1).read_to_end(&mut bytes)?;
+        if bytes.len() as u64 > LIMIT {
+            return Err(io::Error::other("Container configuration exceeds 2 MiB"));
+        }
+        Ok(Some(Self {
+            path,
+            hash: Sha256::digest(&bytes).into(),
+            docker: commands::docker(),
+            cli: Cli::discover(),
+        }))
+    }
+
+    fn verify(&self, root: &Path) -> Result<(), String> {
+        if Self::read(root, false).map_err(|e| e.to_string())?.as_ref() != Some(self) {
+            return Err("The configuration or CLI path changed. Reload and review it again.".into());
+        }
+        Ok(())
+    }
+
+    fn docker(&self) -> Result<&Path, String> {
+        self.docker.as_deref().ok_or_else(|| "Docker CLI not found on PATH".into())
+    }
+}
+
+/// A chosen route never silently falls back to a host shell or another container.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Route {
+    pub root: PathBuf,
+    pub id: String,
+    cli: Cli,
+    docker: PathBuf,
+}
+
+impl Route {
+    pub(crate) fn shell(&self) -> Result<TerminalSpawnOptions, String> {
+        commands::terminal(Action::Shell, &self.root, &self.docker, Some(&self.cli), Some(&self.id))
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn fixture_route(root: &Path) -> Route {
+    Route {
+        root: root.to_owned(),
+        id: "a".repeat(64),
+        cli: Cli { program: "node".into(), script: Some("CLI with spaces/devcontainer.js".into()) },
+        docker: "Docker with spaces/docker".into(),
+    }
+}
+
+/// Only used after Test Explorer's independent trust and container opt-in.
+pub(crate) fn exec(root: &Path, route: Option<&Route>, program: &str) -> tokio::process::Command {
+    commands::command(root, route, program)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Action {
     Up,
     Rebuild,
     Shell,
     Lifecycle,
-    Status,
+    Route,
+    Start,
+    Stop,
 }
-
 impl Action {
     fn title(self) -> &'static str {
         match self {
@@ -54,227 +151,485 @@ impl Action {
             Self::Rebuild => "Rebuild Container",
             Self::Shell => "Open Container Terminal",
             Self::Lifecycle => "Run Lifecycle Commands",
-            Self::Status => "Docker Status",
+            Self::Route => "Use for New Terminals",
+            Self::Start => "Start Existing Container",
+            Self::Stop => "Stop Container",
         }
     }
-    fn options(self, root: &Path) -> Option<TerminalSpawnOptions> {
-        let folder = root.to_str()?;
-        let options = TerminalSpawnOptions::default().with_cwd(root);
-        let args = match self {
-            Self::Up => vec!["up", "--workspace-folder", folder],
-            Self::Rebuild => {
-                vec!["up", "--workspace-folder", folder, "--remove-existing-container"]
-            }
-            Self::Shell => vec!["exec", "--workspace-folder", folder, "/bin/sh"],
-            Self::Lifecycle => vec!["run-user-commands", "--workspace-folder", folder],
-            Self::Status => {
-                return Some(options.with_shell("docker").with_args([
-                    "ps",
-                    "--all",
-                    "--filter",
-                    &format!("label=devcontainer.local_folder={folder}"),
-                ]))
-            }
+    fn allowed(self, list: &[Container], selected: Option<&str>) -> bool {
+        if self == Self::Up {
+            return list.is_empty();
+        }
+        let Some(entry) = list.iter().find(|c| Some(c.id.as_str()) == selected) else {
+            return false;
         };
-        Some(options.with_shell("devcontainer").with_args(args))
+        let stopped = matches!(entry.state.as_str(), "exited" | "created");
+        let running = entry.state == "running";
+        match self {
+            Self::Rebuild => list.len() == 1 && (stopped || running),
+            Self::Start => stopped,
+            _ => running,
+        }
     }
 }
 
-#[derive(Clone, Default)]
+enum Reply {
+    Config(Option<Config>),
+    Listed(Vec<Container>, Option<Action>),
+}
+type ResultRx = oneshot::Receiver<Result<Reply, String>>;
+
+#[derive(Default)]
 struct Dialog {
-    discovery: Arc<OnceLock<Result<Option<PathBuf>, String>>>,
+    config: Option<Config>,
+    job: Option<ResultRx>,
     trust: bool,
-    rebuild: bool,
+    list: Option<Vec<Container>>,
+    selected: Option<String>,
+    confirm: Option<Action>,
+    error: Option<String>,
     last: Option<(Action, TerminalId)>,
 }
 
 impl Dialog {
-    fn scan(&mut self, state: &VsrAppState, ctx: &Context, root: PathBuf, create: bool) {
+    fn reset(&mut self) {
         self.trust = false;
-        self.rebuild = false;
-        self.discovery = Arc::default();
-        let reply = self.discovery.clone();
+        self.job = None;
+        self.list = None;
+        self.confirm = None;
+        self.error = None;
+    }
+
+    fn scan(&mut self, state: &VsrAppState, ctx: &Context, root: PathBuf, create: bool) {
+        self.reset();
+        self.config = None;
+        let (tx, rx) = oneshot::channel();
+        self.job = Some(rx);
         let ctx = ctx.clone();
         state.runtime.spawn_blocking(move || {
-            let _ = reply.set(config(&root, create).map_err(|e| e.to_string()));
-            ctx.request_repaint();
+            let result = Config::read(&root, create).map(Reply::Config).map_err(|e| e.to_string());
+            if tx.send(result).is_ok() {
+                ctx.request_repaint();
+            }
         });
+    }
+
+    fn inspect(&mut self, state: &VsrAppState, ctx: &Context, root: &Path, action: Option<Action>) {
+        if !self.trust || self.job.is_some() {
+            return;
+        }
+        let Some(config) = self.config.clone() else {
+            return;
+        };
+        self.confirm = None;
+        self.error = None;
+        let (mut tx, rx) = oneshot::channel();
+        self.job = Some(rx);
+        let root = root.to_owned();
+        let ctx = ctx.clone();
+        state.runtime.spawn(async move {
+            let check = async {
+                let list = inventory::list(config.docker()?, &root, &config.path).await?;
+                tokio::task::spawn_blocking(move || config.verify(&root))
+                    .await
+                    .map_err(|e| e.to_string())??;
+                Ok(Reply::Listed(list, action))
+            };
+            tokio::select! {
+                _ = tx.closed() => (),
+                result = check => if tx.send(result).is_ok() {ctx.request_repaint();},
+            }
+        });
+    }
+
+    fn set_list(&mut self, list: Vec<Container>, preferred: Option<&Route>) {
+        if self.selected.is_none() {
+            self.selected = preferred.map(|r| r.id.clone()).or_else(|| {
+                if list.len() == 1 {
+                    Some(list[0].id.clone())
+                } else {
+                    None
+                }
+            });
+        }
+        if self.selected.as_ref().is_some_and(|id| !list.iter().any(|c| c.id == *id)) {
+            self.error = Some(
+                "The previous container is no longer available. Review the refreshed list.".into(),
+            );
+            self.selected = None;
+        }
+        self.list = Some(list);
+    }
+
+    // Consume a result only after the current frame's close and trust controls.
+    // Dropping the receiver invalidates a late reply even for the same folder.
+    fn poll(&mut self, state: &mut VsrAppState, root: &Path) -> bool {
+        let Some(rx) = self.job.as_mut() else { return false };
+        let result = match rx.try_recv() {
+            Ok(result) => result,
+            Err(oneshot::error::TryRecvError::Empty) => return false,
+            Err(oneshot::error::TryRecvError::Closed) => Err("Container worker stopped".into()),
+        };
+        self.job = None;
+        match result {
+            Err(error) => {
+                self.reset();
+                self.error = Some(error);
+            }
+            Ok(Reply::Config(config)) => self.config = config,
+            Ok(Reply::Listed(list, action))
+                if self.trust && state.active_root().is_some_and(|r| r == root) =>
+            {
+                // Never retarget a user action to the new default after a refresh.
+                let allowed = action.is_some_and(|a| a.allowed(&list, self.selected.as_deref()));
+                self.set_list(list, state.container_shell.as_ref().filter(|r| r.root == root));
+                if let Some(action) = action {
+                    if !allowed {
+                        self.error =
+                            Some("Container selection or state changed. Review it again.".into());
+                    } else {
+                        match self.apply(state, root, action) {
+                            Ok(()) => return true,
+                            Err(error) => self.error = Some(error),
+                        }
+                    }
+                }
+            }
+            _ => self.reset(),
+        }
+        false
+    }
+
+    fn apply(
+        &mut self,
+        state: &mut VsrAppState,
+        root: &Path,
+        action: Action,
+    ) -> Result<(), String> {
+        let config = self.config.as_ref().ok_or("Missing container configuration")?;
+        let docker = config.docker()?;
+        if action == Action::Route {
+            let id = self.selected.clone().ok_or("Select a container")?;
+            state.container_shell = Some(Route {
+                root: root.to_owned(),
+                id: id.clone(),
+                docker: docker.to_owned(),
+                cli: config.cli.clone().ok_or("Missing Dev Container CLI")?,
+            });
+            state.toast(
+                NotificationLevel::Info,
+                format!("New terminals in this folder use container {}", &id[..12]),
+            );
+            return Ok(());
+        }
+        let opts = commands::terminal(
+            action,
+            root,
+            docker,
+            config.cli.as_ref(),
+            self.selected.as_deref(),
+        )?;
+        let old = state.terminal_manager.active_id();
+        state.start_terminal(opts, Some(format!("Dev Containers: {}", action.title())));
+        let id = state
+            .terminal_manager
+            .active_id()
+            .filter(|id| Some(*id) != old)
+            .ok_or("Could not start the terminal. Check the CLI and try again.")?;
+        self.last = Some((action, id));
+        if action == Action::Rebuild {
+            self.selected = None;
+        }
+        Ok(())
+    }
+
+    fn busy(&self, state: &VsrAppState, ui: &mut Ui) -> bool {
+        let Some((action, id)) = self.last else {
+            return false;
+        };
+        let Some(tab) = state.terminal_manager.get(id) else {
+            return false;
+        };
+        let status = tab.session.exit_status();
+        let text = match &status {
+            Some(exit) if exit.success() => "completed".into(),
+            Some(exit) => format!("failed (exit {})", exit.exit_code),
+            None => "running".into(),
+        };
+        ui.weak(format!("{} — {text}. See the terminal for output.", action.title()));
+        let busy = status.is_none() && action != Action::Shell;
+        if busy {
+            ui.ctx().request_repaint_after(std::time::Duration::from_secs(1));
+        }
+        busy
     }
 }
 
-pub(crate) fn shell(root: &Path) -> Option<TerminalSpawnOptions> {
-    Action::Shell.options(root)
+enum Intent {
+    None,
+    Close,
+    Create,
+    Edit(PathBuf),
+    Reload,
+    Refresh,
+    Local,
+    Run(Action),
+}
+
+impl Dialog {
+    fn controls(&mut self, ui: &mut Ui, state: &VsrAppState, root: &Path) -> Intent {
+        let mut intent = Intent::None;
+        let route = state.container_shell.as_ref().filter(|r| r.root == root);
+        let path = commands::native(root).display().to_string();
+        ui.add(egui::Label::new(&path).truncate()).on_hover_text(&path);
+        if let Some(route) = route {
+            ui.horizontal_wrapped(|ui| {
+                ui.weak(format!("New terminals → {}", &route.id[..12]));
+                if ui.button("Use Local Terminals").clicked() {
+                    intent = Intent::Local;
+                }
+            });
+            ui.weak("Test Explorer uses this choice only when Run in Dev Container is on.");
+        }
+        let busy = self.busy(state, ui);
+        ui.separator();
+        if let Some(error) = &self.error {
+            ui.colored_label(ui.visuals().error_fg_color, error);
+        }
+        if self.job.is_some() {
+            ui.horizontal(|ui| {
+                ui.spinner();
+                ui.label(if self.config.is_none() {
+                    "Reading configuration…"
+                } else {
+                    "Checking container status…"
+                });
+            });
+        }
+        let Some(config) = self.config.as_ref() else {
+            if self.job.is_none() {
+                if self.error.is_some() {
+                    if ui.button("Reload").clicked() {
+                        return Intent::Reload;
+                    }
+                } else {
+                    ui.label("Create .devcontainer/devcontainer.json with the Ubuntu base image.");
+                    if ui.button("Create Configuration").clicked() {
+                        return Intent::Create;
+                    }
+                }
+            }
+            return intent;
+        };
+        let cli_available = config.cli.is_some();
+        let docker_available = config.docker.is_some();
+        ui.horizontal_wrapped(|ui| {
+            let label =
+                config.path.strip_prefix(root).unwrap_or(&config.path).display().to_string();
+            if ui.link(label).on_hover_text("Review the configuration in the editor").clicked() {
+                intent = Intent::Edit(config.path.clone());
+            }
+            if ui.button("Reload").clicked() {
+                intent = Intent::Reload;
+            }
+        });
+        if !cli_available {
+            ui.label("Install @devcontainers/cli on PATH to build a container or open a shell.");
+        }
+        if !docker_available {
+            ui.label("Docker CLI not found. Add Docker to PATH and reload.");
+            return intent;
+        }
+        ui.label("Files stay local. Container configuration and lifecycle scripts can run code on this computer.");
+        if ui.checkbox(&mut self.trust, "I trust this folder and its configuration").changed() {
+            if self.trust {
+                return Intent::Refresh;
+            }
+            self.reset();
+            return Intent::None;
+        }
+        if !self.trust || !matches!(intent, Intent::None) {
+            return intent;
+        }
+        ui.separator();
+        self.choices(ui, route, cli_available, busy)
+    }
+
+    fn choices(
+        &mut self,
+        ui: &mut Ui,
+        route: Option<&Route>,
+        cli_available: bool,
+        busy: bool,
+    ) -> Intent {
+        let mut intent = Intent::None;
+        ui.add_enabled_ui(!busy && self.job.is_none(), |ui| {
+            ui.horizontal(|ui| {
+                ui.strong("Project containers");
+                if ui.button("Refresh").clicked() {
+                    intent = Intent::Refresh;
+                }
+            });
+            let Some(list) = self.list.as_ref() else {
+                return;
+            };
+            if list.is_empty() {
+                ui.weak("No container for this folder and configuration.");
+                if ui.add_enabled(cli_available, egui::Button::new(Action::Up.title())).clicked() {
+                    intent = Intent::Run(Action::Up);
+                }
+                return;
+            }
+            let selected = self.selected.as_deref().and_then(|id| list.iter().find(|c| c.id == id));
+            egui::ComboBox::from_id_salt("project-container")
+                .selected_text(
+                    selected.map(Container::label).unwrap_or_else(|| "Select a container".into()),
+                )
+                .width(ui.available_width())
+                .truncate()
+                .show_ui(ui, |ui| {
+                    for entry in list {
+                        let chosen = self.selected.as_ref() == Some(&entry.id);
+                        if ui
+                            .selectable_label(chosen, entry.label())
+                            .on_hover_text(&entry.id)
+                            .clicked()
+                        {
+                            self.selected = Some(entry.id.clone());
+                            self.confirm = None;
+                            self.error = None;
+                        }
+                    }
+                });
+            let Some(entry) = list.iter().find(|c| Some(&c.id) == self.selected.as_ref()) else {
+                return;
+            };
+            ui.label(format!("{} · {}", entry.image, entry.status));
+            if !entry.ports.is_empty() {
+                ui.weak(format!("Ports: {}", entry.ports));
+            }
+            if let Some(action) = self.confirm {
+                let warning = if action == Action::Stop {
+                    "Stopping interrupts processes and open terminals. The container is kept."
+                } else {
+                    "Rebuilding removes the previous container. Unsaved data inside it may be lost."
+                };
+                ui.label(format!("{} — {}", entry.label(), warning));
+                ui.horizontal_wrapped(|ui| {
+                    if ui.button(format!("Confirm {}", action.title())).clicked() {
+                        intent = Intent::Run(action);
+                    }
+                    if ui.button("Cancel").clicked() {
+                        self.confirm = None;
+                    }
+                });
+                return;
+            }
+            ui.horizontal_wrapped(|ui| {
+                for action in [
+                    Action::Shell,
+                    Action::Start,
+                    Action::Route,
+                    Action::Lifecycle,
+                    Action::Stop,
+                    Action::Rebuild,
+                ] {
+                    if !action.allowed(list, Some(&entry.id))
+                        || (action == Action::Route && route.is_some_and(|r| r.id == entry.id))
+                        || (!cli_available && !matches!(action, Action::Start | Action::Stop))
+                    {
+                        continue;
+                    }
+                    if matches!(action, Action::Stop | Action::Rebuild) {
+                        if ui.button(format!("{}…", action.title())).clicked() {
+                            self.confirm = Some(action);
+                        }
+                    } else if ui.button(action.title()).clicked() {
+                        intent = Intent::Run(action);
+                    }
+                }
+            });
+            if list.len() > 1 {
+                ui.weak("Rebuild is disabled when multiple containers share this configuration.");
+            }
+            if entry.state == "running" && cli_available {
+                ui.weak(
+                    "Open a new container terminal to reconnect. Existing terminals are unchanged.",
+                );
+            } else if Action::Start.allowed(list, Some(&entry.id)) {
+                ui.weak("Start this container, then reopen Dev Containers to connect.");
+            } else if entry.state != "running" {
+                ui.weak("The container is not ready. Check Docker and refresh.");
+            }
+        });
+        intent
+    }
 }
 
 pub(crate) fn show(state: &mut VsrAppState, ctx: &Context) {
     let root = state.active_root().cloned();
     let id = Id::new(("dev_container", &root));
-    let mut dialog = ctx.data(|d| d.get_temp::<Dialog>(id)).unwrap_or_default();
+    let stored = ctx.data_mut(|d| d.get_temp_mut_or_default::<Arc<Mutex<Dialog>>>(id).clone());
+    let mut dialog = stored.lock().unwrap_or_else(|e| e.into_inner());
     if std::mem::take(&mut state.overlay_focus_requested) {
         if let Some(path) = &root {
             dialog.scan(state, ctx, path.clone(), false);
         }
     }
-    let mut action = None;
-    let mut edit = None;
-    let mut create = false;
     let modal = egui::Modal::new(id).show(ctx, |ui| {
-        ui.set_width((ctx.screen_rect().width() - 70.).clamp(170., 460.));
+        ui.set_width((ctx.screen_rect().width() - 72.).clamp(200., 516.));
         ui.heading("Dev Containers");
-        let Some(root) = &root else {
-            ui.label("Open a local project folder first.");
-            return ui.button("Close").clicked();
-        };
-        ui.label(root.display().to_string());
-        ui.label("Requires the Dev Container CLI and Docker. Files stay local.");
-        if state.container_shell.as_ref() == Some(root)
-            && ui.button("Use local terminals again").clicked()
-        {
-            state.container_shell = None;
-        }
-        let mut busy = false;
-        if let Some((last, terminal)) = dialog.last {
-            if let Some(tab) = state.terminal_manager.get(terminal) {
-                let status = match tab.session.exit_status() {
-                    Some(exit) if exit.success() => "completed".to_string(),
-                    Some(exit) => format!("failed (exit {})", exit.exit_code),
-                    None => {
-                        busy = matches!(last, Action::Up | Action::Rebuild | Action::Lifecycle);
-                        ctx.request_repaint_after(std::time::Duration::from_secs(1));
-                        "running".into()
-                    }
-                };
-                ui.label(format!("{} — {status}. See the terminal for output.", last.title()));
-            }
-        }
-        ui.separator();
-        match dialog.discovery.get() {
-            None => {
-                ui.spinner();
-            }
-            Some(Err(error)) => {
-                ui.colored_label(ui.visuals().error_fg_color, error);
-            }
-            Some(Ok(None)) => {
-                ui.label("Create .devcontainer/devcontainer.json with the Ubuntu base image.");
-                create = ui.button("Create Configuration").clicked();
-            }
-            Some(Ok(Some(path))) => {
-                if ui.link(path.display().to_string()).clicked() {
-                    edit = Some(path.clone());
+        let intent = egui::ScrollArea::vertical()
+            .id_salt("container-actions")
+            .max_height((ctx.screen_rect().height() - 138.).max(112.))
+            .auto_shrink([false, true])
+            .show(ui, |ui| {
+                if let Some(path) = &root {
+                    dialog.controls(ui, state, path)
+                } else {
+                    ui.label("Open a local project folder first.");
+                    Intent::None
                 }
-                ui.label("Configuration and lifecycle scripts can execute code on this computer.");
-                ui.checkbox(
-                    &mut dialog.trust,
-                    "I trust this project and its container configuration",
-                );
-                ui.add_enabled_ui(dialog.trust && !busy && root.to_str().is_some(), |ui| {
-                    if state.container_shell.as_ref() != Some(root)
-                        && ui.button("Use container for new terminals in this folder").clicked()
-                    {
-                        state.container_shell = Some(root.clone());
-                    }
-                    ui.horizontal_wrapped(|ui| {
-                        for item in [Action::Up, Action::Shell, Action::Status, Action::Lifecycle] {
-                            if ui.button(item.title()).clicked() {
-                                action = Some(item);
-                            }
-                        }
-                    });
-                    ui.checkbox(
-                        &mut dialog.rebuild,
-                        "Allow removal of the existing container and its unsaved data",
-                    );
-                    if ui
-                        .add_enabled(dialog.rebuild, egui::Button::new(Action::Rebuild.title()))
-                        .clicked()
-                    {
-                        action = Some(Action::Rebuild);
-                    }
-                });
-            }
+            })
+            .inner;
+        ui.separator();
+        if ui.button("Close").clicked() {
+            Intent::Close
+        } else {
+            intent
         }
-        ui.button("Close").clicked()
     });
-    let close = modal.should_close() || modal.inner;
-    let mut dismiss = close;
+    let mut close = modal.should_close() || matches!(modal.inner, Intent::Close);
     if !close {
         if let Some(root) = root {
-            if create {
-                dialog.scan(state, ctx, root.clone(), true);
+            match modal.inner {
+                Intent::Local => {
+                    // Closing also cancels a pending check for "Use for New Terminals".
+                    state.container_shell = None;
+                    state.toast(NotificationLevel::Info, "New terminals use the local shell");
+                    close = true;
+                }
+                Intent::Create | Intent::Reload => {
+                    dialog.scan(state, ctx, root.clone(), matches!(modal.inner, Intent::Create))
+                }
+                Intent::Edit(path) => {
+                    state.open_file(&path);
+                    close = true;
+                }
+                Intent::Refresh => dialog.inspect(state, ctx, &root, None),
+                Intent::Run(action) => dialog.inspect(state, ctx, &root, Some(action)),
+                _ => (),
             }
-            if let Some(path) = edit {
-                state.open_file(&path);
-                dismiss = true;
-            }
-            if let Some(item) = action {
-                if let Some(opts) = item.options(&root) {
-                    let old = state.terminal_manager.active_id();
-                    state.start_terminal(opts, Some(format!("Dev Containers: {}", item.title())));
-                    if state.terminal_manager.active_id() != old {
-                        dialog.last = state.terminal_manager.active_id().map(|id| (item, id));
-                        dismiss = true;
-                    }
+            if !close && dialog.job.is_some() {
+                close = dialog.poll(state, &root);
+                if dialog.job.is_none() {
+                    ctx.request_repaint();
                 }
             }
         }
     }
-    if dismiss {
-        dialog.trust = false;
-        dialog.rebuild = false;
+    if close {
+        dialog.reset();
         state.overlay = Overlay::None;
-    }
-    ctx.data_mut(|d| d.insert_temp(id, dialog));
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    #[test]
-    fn config_creation_is_explicit_and_never_replaces_files() {
-        let dir = tempfile::tempdir().unwrap();
-        let root = dir.path();
-        assert_eq!(config(root, false).unwrap(), None);
-        assert!(!root.join(".devcontainer").exists());
-        let path = config(root, true).unwrap().unwrap();
-        assert_eq!(fs::read_to_string(&path).unwrap(), DEFAULT_CONFIG);
-        fs::write(&path, "custom").unwrap();
-        fs::write(root.join(".devcontainer.json"), "fallback").unwrap();
-        assert_eq!(config(root, true).unwrap().unwrap(), path);
-        assert_eq!(fs::read_to_string(&path).unwrap(), "custom");
-        fs::remove_file(path).unwrap();
-        assert_eq!(config(root, false).unwrap(), Some(root.join(".devcontainer.json")));
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn refuses_redirected_config_writes() {
-        let root = tempfile::tempdir().unwrap();
-        let outside = tempfile::tempdir().unwrap();
-        std::os::unix::fs::symlink(outside.path(), root.path().join(".devcontainer")).unwrap();
-        assert!(config(root.path(), true).is_err());
-        assert!(!outside.path().join("devcontainer.json").exists());
-    }
-
-    #[test]
-    fn cli_actions_use_literal_workspace_and_opt_in_rebuild() {
-        let dir = "/a folder; echo test";
-        let root = Path::new(dir);
-        let start = Action::Up.options(root).unwrap();
-        assert_eq!(start.shell.as_deref(), Some("devcontainer"));
-        assert_eq!(start.args, ["up", "--workspace-folder", dir]);
-        assert_eq!(
-            Action::Rebuild.options(root).unwrap().args,
-            ["up", "--workspace-folder", dir, "--remove-existing-container"]
-        );
-        assert_eq!(
-            Action::Shell.options(root).unwrap().args,
-            ["exec", "--workspace-folder", dir, "/bin/sh"]
-        );
-        assert_eq!(
-            Action::Lifecycle.options(root).unwrap().args,
-            ["run-user-commands", "--workspace-folder", dir]
-        );
-        assert_eq!(Action::Status.options(root).unwrap().shell.as_deref(), Some("docker"));
     }
 }

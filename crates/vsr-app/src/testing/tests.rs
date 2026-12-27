@@ -7,6 +7,7 @@ fn runner(root: &Path, provider: Provider) -> Runner {
         root: root.to_path_buf(),
         provider,
         in_container: false,
+        route: None,
         python: std::env::var("VSRUSTIUM_TEST_PYTHON")
             .unwrap_or_else(|_| if cfg!(windows) { "python" } else { "python3" }.into()),
     }
@@ -188,6 +189,42 @@ async fn cancellation_returns_before_natural_exit() {
     let report = tokio::time::timeout(Duration::from_secs(10), worker).await.unwrap().unwrap();
     assert_eq!(report.status, "Cancelled");
     assert!(report.tests.is_empty());
+}
+
+#[test]
+fn container_selection_requires_fresh_trust_and_discards_stale_results() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().canonicalize().unwrap();
+    let mut app = VsrAppState::new(None, crate::LogBuffer::default()).unwrap();
+    app.workspace_root = Some(root.clone());
+    let mut model = Explorer { in_container: true, trusted: true, ..Explorer::new(root.clone()) };
+    model.tests.insert(python_test("previous"), Case::default());
+    app.container_shell = Some(crate::containers::fixture_route(&root));
+    model.start(&app, &egui::Context::default(), Action::All);
+    assert!(model.pending.is_none());
+    model.poll(&mut app);
+    assert!(!model.trusted);
+    assert_eq!(model.route, app.container_shell);
+    assert!(model.tests.is_empty());
+    model.trusted = true;
+    let (cancel, mut rx) = oneshot::channel();
+    let (_sender, result) = oneshot::channel();
+    model.pending = Some(Pending { action: Action::All, result, cancel: Some(cancel) });
+    app.container_shell.as_mut().unwrap().id = "f".repeat(64);
+    model.poll(&mut app);
+    assert_eq!(rx.try_recv(), Ok(()));
+    assert!(!model.trusted);
+    model.trusted = true;
+    app.container_shell = None;
+    model.poll(&mut app);
+    assert!(!model.trusted);
+    assert!(model.in_container);
+    assert!(model.route.is_none());
+    model.in_container = false;
+    model.trusted = true;
+    app.container_shell = Some(crate::containers::fixture_route(&root));
+    model.poll(&mut app);
+    assert!(model.trusted, "local tests do not depend on container selection");
 }
 
 #[test]
