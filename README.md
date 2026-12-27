@@ -8,6 +8,12 @@ VSRustium is an independent, native reimplementation of the VS Code workbench an
 
 [Changelog](CHANGELOG.md) · [Readiness and known gaps](#how-close-is-it-to-vs-code)
 
+## Windows x64 portable builds
+
+Open [Windows portable](https://github.com/pon4ikisdonut/VSRustium/actions/workflows/windows.yml), choose a successful run and download the **vsrustium-windows-x86_64** artifact while signed in to GitHub. Extract the artifact, then unzip the portable archive and launch `vsr-app.exe`. No installer is required. Settings and recovery files still use your Windows user profile.
+
+The workflow builds on main pushes, version tags, manual dispatch and new release publications. It verifies the extracted executable and generates a SHA-256 file. Only a published release event attaches the ZIP and checksum to GitHub Releases. The original 0.1.5 release predates this workflow.
+
 ## Install on Linux
 
 Download a package from [GitHub Releases](https://github.com/pon4ikisdonut/VSRustium/releases/latest). These commands install version 0.1.5 on x86-64 with glibc 2.43 or newer.
@@ -84,6 +90,34 @@ The score excludes AI features by design. A workflow can be useful while still m
 - Use **Extensions → More Actions → Install from Folder** for declarative packages. For trusted unpacked CommonJS extensions, choose **Run Local Node Extension** and confirm the folder. Registered commands appear under **Extension** in the Command Palette. Use **Extensions: Stop Extension Host** to stop the process. Requires Node.js 20+ on PATH. The host supports one extension per window, command registration, messages, workspace folders, active editor snapshots up to 2 MiB and one edit transaction per command. Marketplace, webviews and full VS Code API compatibility remain unavailable.
 
 **Trust warning** Both Node extensions and Python cells execute locally with your account permissions, including access to files and the network. Only open trusted remote projects.
+
+## Daily workflow on main
+
+- **Ctrl+R** filters recent workspace folders. **Ctrl+Shift+T** reopens the most recently closed file from disk at its previous cursor position. This history holds 32 paths and skips missing or already open files.
+- Set `"window.restoreWindows": "one"` in user settings to reopen your latest local folder on startup. A command-line path takes priority. Use `--new-window` to skip automatic folder selection.
+- Only one window can own recovery for a workspace. A second window prompts before closing dirty files. Reopen that window after closing the first to take over recovery.
+
+### Custom themes
+
+Choose **File → Preferences → Import Color Theme** or search for **Import Color Theme** in the Command Palette. Select a self-contained VS Code JSON or JSONC theme up to 4 MiB. VSRustium copies the theme to its local extension directory. Choose a unique name. For themes with relative includes, use a complete declarative extension folder instead.
+
+Try [Borealis](docs/themes/Borealis.json). Switch themes with **Ctrl+K Ctrl+T** or the Settings dropdown.
+
+![Borealis theme in VSRustium](docs/themes/Borealis.png)
+
+Use the Settings JSON editor to override individual workbench colors. Global values apply first, then the active theme's exact name takes precedence.
+
+```json
+{
+  "workbench.colorCustomizations": {
+    "editorCursor.foreground": "#ffb454",
+    "[Borealis]": {
+      "editor.background": "#101d26",
+      "tab.activeBorderTop": "#68e5c4"
+    }
+  }
+}
+```
 
 ## What you can do
 
