@@ -1,5 +1,14 @@
 # Changelog
 
+## [Unreleased](https://github.com/pon4ikisdonut/VSRustium/compare/v0.1.6...main)
+
+- Open and save local JSONC `.code-workspace` files. Browse, watch, search and replace across named folders.
+- Discover, run, cancel and rerun Cargo and Python unittest tests from Test Explorer.
+- Search Open VSX and install extensions from the registry or local VSIX files in the background. Running extension code requires a separate action.
+- Create a Dev Container configuration and use the CLI to start or rebuild containers, run lifecycle commands and open terminals. Test Explorer can run inside an existing container.
+
+See [usage and limitations](README.md#new-on-main-since-016) for the scope of each workflow.
+
 ## [0.1.6](https://github.com/pon4ikisdonut/VSRustium/compare/v0.1.5...v0.1.6) — 2026-12-27
 
 ### Daily editing

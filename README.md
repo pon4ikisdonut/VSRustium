@@ -72,22 +72,32 @@ Expect `VSRustium 0.1.6` and a line starting with `OK`. If you set `CARGO_TARGET
 
 The interface is drawn with Rust’s `egui` and `eframe`. The text editor uses a Ropey buffer and Tree-sitter syntax highlighting. Familiar shortcuts, JSONC configuration, local Git, terminals, language servers and debugging work today. Some language servers require their own runtimes.
 
-**Estimated readiness against our non-AI VS Code checklist is 52.5% for 0.1.6.** This is a maintainer estimate across 20 equally weighted workflows. A working everyday workflow earns one point, partial support earns half a point and missing support earns zero. The total is 7 + 7 × 0.5 = 10.5 out of 20. This score measures breadth. It does not measure reliability, visual fidelity or the percentage of compatible VS Code extensions.
+**Estimated non-AI workflow coverage is 62.5% on main and 52.5% in release 0.1.6.** This is a maintainer estimate across 20 equally weighted workflows. A working everyday workflow earns one point, partial support earns half a point and missing support earns zero. On main the total is 7 + 11 × 0.5 = 12.5 out of 20. This score measures breadth. It does not measure reliability, visual fidelity or the percentage of compatible VS Code extensions.
 
 | Status | Workflows |
 | --- | --- |
 | Usable for everyday work · 7 | Single-folder navigation, text editing, workspace search and replace, local Git operations, integrated terminals, theme switching, settings and shortcuts |
-| Partial · 7 | Language intelligence, debugging, build tasks, conflict resolution, extension execution, notebooks, remote editing |
-| Missing · 6 | Multi-root workspaces, Settings Sync, profiles, Test Explorer, Marketplace installation, Dev Containers |
+| Partial · 11 | Language intelligence, debugging, build tasks, conflict resolution, extension execution, notebooks, remote editing, multi-root workspaces, Test Explorer, Marketplace installation, Dev Containers |
+| Missing · 2 | Settings Sync, profiles |
 
-The increase from 50% in 0.1.5 comes from moving settings and shortcuts into everyday use. You can now configure startup and per-theme colors alongside user and workspace settings, and reload custom JSONC keybindings on save. Shortcut editing still requires JSONC. The checklist excludes AI features by design. A workflow can be useful while still missing advanced commands. For example, the debugger launches local programs but cannot attach to an existing process.
+### New on main since 0.1.6
+
+These four workflows each earn half a point. Build the current branch to try them. The downloadable 0.1.6 packages predate these changes.
+
+**Multi-root workspaces** — Open a folder, choose **File → Add Folder to Workspace** and then **Save Workspace As**. Save again after changing the folder list. Open the saved file with **File → Open Workspace from File** or `vsr-app project.code-workspace`. Right-click a root in Explorer to remove it without deleting files. Quick Open, search and replace span all folders. Only distinct, non-overlapping local folders are supported. Git, debugging and folder settings use the first folder.
+
+**Test Explorer** — Use the activity bar or **Terminal → Test Explorer**. Choose Cargo or Python unittest, review the active folder and confirm trust before **Discover**. Filter the list, select a test and choose **Run Selected**, or use **Run All**. You can cancel, rerun and inspect output. Discovery executes project code. Identically named Rust tests in different binaries can share a row. Third-party testing adapters and pytest discovery are unavailable.
+
+**Extension installation** — Choose **Extensions → Browse Marketplace** to search Open VSX with system `curl` or choose **Install from VSIX** for a local archive. Online queries go to Open VSX. Microsoft Marketplace integration, signature verification and automatic updates are unavailable. Installation leaves executable extensions inactive. Start only trusted CommonJS extensions from the installed list. The Node host runs with your account permissions.
+
+**Dev Containers** — Install Docker and the Dev Container CLI (`npm install -g @devcontainers/cli`). Ensure both commands are on PATH and Docker is running. In **Terminal → Dev Containers**, create or review the configuration, confirm trust and choose **Start Container**. Check terminal output before opening a container shell or selecting container execution in Test Explorer. You can route new terminals for this folder to the container, rerun lifecycle commands or rebuild. Rebuilding can discard changes inside the container. Configuration scripts can run on the host. Editing uses local files. Git, tasks, debugging and language servers still run on the host.
 
 ### Editing and running projects
 
 - Click a conflict in **Source Control → Merge Changes**. Compare Current and Incoming, inspect Base for diff3 markers, edit Result and choose **Apply Resolution**. **Save and Finish** checks for remaining markers. Stage separately.
 - Open an `.ipynb` file and choose **File → Open Notebook Editor → Run Cell**. Confirm local execution only for trusted Python code. **Apply Cell** keeps the result in the document. Save with Ctrl+S after closing the editor. The Python kernel persists between cells until shutdown or close. Install `jupyter_client` and `ipykernel` in your Python environment and set `VSRUSTIUM_JUPYTER_PYTHON` to that interpreter if different from `python3`. Execution is limited to 120 seconds and 32 KiB of text output per cell.
 - On Linux, **File → Open Remote Folder** uses SSHFS. Enter `user@host` and an absolute remote path, then choose **Mount and open folder**. Requires FUSE, sshfs, fusermount3, a verified host key and noninteractive SSH authentication. Saves update remote files. Tools run locally. Hot exit stays disabled until disconnect. Save changes before switching. **Terminal → New SSH Terminal** also works independently.
-- Use **Extensions → More Actions → Install from Folder** for declarative packages. For trusted unpacked CommonJS extensions, choose **Run Local Node Extension** and confirm the folder. Registered commands appear under **Extension** in the Command Palette. Use **Extensions: Stop Extension Host** to stop the process. Requires Node.js 20+ on PATH. The host supports one extension per window, command registration, messages, workspace folders, active editor snapshots up to 2 MiB and one edit transaction per command. Marketplace, webviews and full VS Code API compatibility remain unavailable.
+- Use **Extensions → More Actions → Install from Folder** for declarative packages. For trusted unpacked CommonJS extensions, choose **Run Local Node Extension** and confirm the folder. Registered commands appear under **Extension** in the Command Palette. Use **Extensions: Stop Extension Host** to stop the process. Requires Node.js 20+ on PATH. The host supports one extension per window, command registration, messages, workspace folders, active editor snapshots up to 2 MiB and one edit transaction per command. Webviews and full VS Code API compatibility remain unavailable.
 
 **Trust warning** Both Node extensions and Python cells execute locally with your account permissions, including access to files and the network. Only open trusted remote projects.
 

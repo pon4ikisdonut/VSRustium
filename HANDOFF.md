@@ -10,6 +10,16 @@
 
 This section supersedes older task lists and historic test counts below. The target is a lightweight native Rust workbench with VS Code Dark Modern appearance and editing workflows. Exclude AI features, assistants, chat, Copilot commands and related UI. Keep ordinary language servers, diagnostics, completions and debugging. Commit verified changes in small groups and keep this section current. Development commits are local until publication is requested.
 
+### Main after 0.1.6 — unreleased
+
+The four additions count as partial workflows. The README checklist now gives main 12.5/20 (62.5%). Published 0.1.6 remains at 10.5/20 (52.5%).
+
+- `vsr-app/src/multi.rs` handles local JSONC workspaces. Save folder changes explicitly. Save As records the new session identity in Recent. Workspace settings override user settings and the first folder overrides both. Git/debug use that first root. Terminals, tasks, tests and containers use the active folder. Quick Open, search, replace, watchers, LSP initialization and Node workspace folders cover all roots. Reject nested, duplicate and URI roots.
+- `testing.rs` shares a runner between the dock and modal. Cargo and Python unittest discovery require trust. Output is capped at 512 KiB per stream. Follow up with test binary identity and adapter support.
+- `marketplace.rs` uses curl for Open VSX. `install.rs` validates VSIX paths and package identity, stages extraction using zip 4.6 and renames into the registry. Duplicates are rejected. No signatures, updates or automatic code activation. Keep explicit approval for Node execution.
+- `containers.rs` delegates to devcontainer and Docker via PTY. Optional container terminals and tests use the CLI. Files, tasks, Git, debug and language servers stay on the host. The generated Ubuntu configuration parsed with the CLI using a stub for Docker discovery. Docker socket unavailable locally. Verify start, shell, tests, lifecycle and rebuild on a Docker host.
+- Linux verification at cc38adf passed 377 tests with `cargo test --workspace --locked`, Clippy with warnings denied and the smoke test. Use isolated XDG config/data directories, `VSRUSTIUM_TEST_OPEN_VSX=1` for live download and `VSRUSTIUM_TEST_JUPYTER_PYTHON` pointing to an interpreter with jupyter_client and ipykernel. The live test installed a GitHub theme in temporary storage.
+
 ### Release 0.1.6
 
 - Windows portable workflow builds release x64 ZIP and SHA-256 on main, version tags, manual dispatch and published releases. Only release events upload assets to Releases. The script checks the extracted executable. This does not retrofit the published 0.1.5 binaries.
