@@ -108,6 +108,8 @@ Build `dev` from source to try these changes. The [stable downloads](https://git
 
 **Breakpoint conditions** — Right-click the breakpoint gutter or choose **Edit at Cursor** in Run and Debug. Pick a condition, hit count, log message or ordinary breakpoint. The debugger interprets expressions. Unsupported modes show a warning. F9 and a left click still toggle breakpoints. Markers belong to open documents and disappear when the file closes.
 
+**Semantic highlighting** — Compatible language servers can color symbols in the editor, Sticky Scroll and minimap. Choose `true`, `false` or `configuredByTheme` for `editor.semanticHighlighting.enabled`. Full UTF-16 token responses are supported for saved file paths with buffers up to 512 KiB. Syntax colors stay available while the server starts, for larger files and for unsupported servers.
+
 ### New in 0.2.1
 
 Workspace Replace All now applies only the lines shown in its preview. Older versions could also replace across a line break. If you use regular expressions across a workspace, upgrade before applying changes.

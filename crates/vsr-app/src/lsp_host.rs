@@ -8,7 +8,7 @@ use std::sync::{Arc, OnceLock, Weak};
 use tokio::runtime::Runtime;
 use tokio::sync::mpsc;
 use vsr_core::{Diagnostic, LanguageId, LspServerState, Position, Range, TextEdit};
-use vsr_editor::TextBuffer;
+use vsr_editor::{EditorDocument, TextBuffer};
 use vsr_lsp::client::normalize_extended_windows_path;
 use vsr_lsp::{
     default_server_for_language, extract_hover_text, find_in_path, path_to_file_uri, LspClient,
@@ -17,6 +17,7 @@ use vsr_lsp::{
 
 use crate::state::{AsyncMessage, TabContent, VsrAppState};
 
+pub(crate) mod semantic;
 #[cfg(test)]
 mod sessions;
 
@@ -70,6 +71,7 @@ pub struct LspHost {
     clients: HashMap<LanguageId, Arc<LspClient>>,
     sessions: HashMap<LanguageId, Arc<()>>,
     documents: HashMap<PathBuf, LanguageId>,
+    semantic: semantic::Cache,
     diagnostic_owners: HashMap<PathBuf, LanguageId>,
     root_path: Option<PathBuf>,
     folders: Vec<(String, String)>,
@@ -113,6 +115,7 @@ impl LspHost {
             clients: HashMap::new(),
             sessions: HashMap::new(),
             documents: HashMap::new(),
+            semantic: semantic::Cache::default(),
             diagnostic_owners: HashMap::new(),
             root_path: None,
             folders: Vec::new(),
@@ -197,6 +200,7 @@ impl LspHost {
 
     /// Marks an initialized client as ready for its open documents.
     pub(crate) fn register_client(&mut self, lang: LanguageId, client: Arc<LspClient>) {
+        self.semantic.remove_language(lang);
         self.clients.insert(lang, client);
     }
 
@@ -278,8 +282,20 @@ impl LspHost {
                 return;
             }
             let mut diagnostics = client.diagnostics_receiver();
+            let mut refresh = client.semantic_refresh_receiver();
             send(AsyncMessage::LspClientReady { session: session.clone(), server_name, client });
-            while diagnostics.changed().await.is_ok() {
+            loop {
+                tokio::select! {
+                    changed = diagnostics.changed() => {
+                        if changed.is_err() { break; }
+                    }
+                    changed = refresh.changed() => {
+                        if changed.is_err() { break; }
+                        if session.token.strong_count() == 0 { return; }
+                        if let Some(cb) = repaint.get() { cb(); }
+                        continue;
+                    }
+                }
                 if session.token.strong_count() == 0 {
                     return;
                 }
@@ -310,6 +326,17 @@ impl LspHost {
         self.did_open_lazy(path, lang, version, || text);
     }
 
+    /// A full didOpen already includes edits made before the server was ready,
+    /// Save As, or a language switch. Never replay them as incremental changes.
+    pub(crate) fn open_document(&mut self, doc: &mut EditorDocument) {
+        let Some(path) = doc.path.clone() else { return };
+        let version = i32::try_from(doc.version).unwrap_or(i32::MAX);
+        self.did_open_lazy(&path, doc.language, version, || {
+            doc.take_journal();
+            doc.buffer.text()
+        });
+    }
+
     pub(crate) fn did_open_lazy(
         &mut self,
         path: &Path,
@@ -317,6 +344,7 @@ impl LspHost {
         version: i32,
         content: impl FnOnce() -> String,
     ) {
+        self.semantic.remove_path(path);
         self.documents.insert(path.to_owned(), lang);
         let Some(client) = self.client(lang) else {
             return;
@@ -394,6 +422,7 @@ impl LspHost {
             return;
         }
         self.documents.remove(path);
+        self.semantic.remove_path(path);
         let Some(client) = self.client(lang) else {
             return;
         };
@@ -686,6 +715,7 @@ impl LspHost {
     pub fn shutdown_all(&mut self) {
         self.sessions.clear();
         self.documents.clear();
+        self.semantic = semantic::Cache::default();
         self.diagnostic_owners.clear();
         for (_, client) in std::mem::take(&mut self.clients) {
             self.stop_client(client);
@@ -725,6 +755,7 @@ impl VsrAppState {
     }
 
     pub(crate) fn lsp_server_failed(&mut self, lang: LanguageId) {
+        self.lsp_host.semantic.remove_language(lang);
         self.lsp_host.sessions.remove(&lang);
         self.pending_lsp_requests.retain(|_, request| !self.lsp_host.tracks(&request.path, lang));
         if let Some(client) = self.lsp_host.clients.remove(&lang) {

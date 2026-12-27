@@ -23,6 +23,8 @@ use crate::types::{
     TextDocumentSyncKind,
 };
 
+pub mod semantic;
+
 const DEFAULT_REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
 const DEFAULT_SHUTDOWN_GRACE: Duration = Duration::from_secs(2);
 const DEFAULT_KILL_WAIT: Duration = Duration::from_secs(2);
@@ -77,6 +79,8 @@ pub struct LspClient {
     status: Arc<AtomicU8>,
     sync_kind: AtomicU8,
     signature_triggers: OnceLock<SignatureTriggers>,
+    semantic_legend: OnceLock<semantic::Legend>,
+    semantic_refresh: watch::Receiver<u64>,
     writer_tx: Mutex<Option<mpsc::Sender<WriterCmd>>>,
     pending: PendingMap,
     diagnostics_rx: watch::Receiver<DiagnosticsMap>,
@@ -144,6 +148,7 @@ impl LspClient {
         let status = Arc::new(AtomicU8::new(STATUS_STARTING));
         let pending: PendingMap = Arc::new(Mutex::new(HashMap::new()));
         let (diagnostics_tx, diagnostics_rx) = watch::channel(DiagnosticsMap::new());
+        let (refresh_tx, semantic_refresh) = watch::channel(0);
         let (writer_tx, mut writer_rx) = mpsc::channel::<WriterCmd>(WRITER_QUEUE_DEPTH);
 
         let writer_span = tracing::debug_span!("lsp_writer", server = %server_cmd);
@@ -192,6 +197,7 @@ impl LspClient {
                                 &payload,
                                 &reader_pending,
                                 &diagnostics_tx,
+                                &refresh_tx,
                                 &replies,
                             )
                             .await;
@@ -238,6 +244,8 @@ impl LspClient {
             status,
             sync_kind: AtomicU8::new(TextDocumentSyncKind::Full as u8),
             signature_triggers: OnceLock::new(),
+            semantic_legend: OnceLock::new(),
+            semantic_refresh,
             writer_tx: Mutex::new(Some(writer_tx)),
             pending,
             diagnostics_rx,
@@ -315,8 +323,13 @@ impl LspClient {
             "processId": std::process::id(),
             "rootUri": self.root_uri,
             "capabilities": {
-                "workspace": { "configuration": true },
+                "general": { "positionEncodings": ["utf-16"] },
+                "workspace": {
+                    "configuration": true,
+                    "semanticTokens": { "refreshSupport": true }
+                },
                 "textDocument": {
+                    "semanticTokens": semantic::capabilities(),
                     "synchronization": {
                         "didSave": true,
                         "dynamicRegistration": false
@@ -338,6 +351,9 @@ impl LspClient {
         match result {
             Ok(caps) => {
                 let detected = TextDocumentSyncKind::from_initialize_result(&caps);
+                if let Some(legend) = semantic::Legend::from_initialize_result(&caps) {
+                    let _ = self.semantic_legend.set(legend);
+                }
                 let _ =
                     self.signature_triggers.set(SignatureTriggers::from_initialize_result(&caps));
                 self.sync_kind.store(detected as u8, Ordering::Release);
@@ -878,9 +894,10 @@ async fn handle_incoming_message(
     payload: &[u8],
     pending: &PendingMap,
     diagnostics_tx: &watch::Sender<DiagnosticsMap>,
+    refresh_tx: &watch::Sender<u64>,
     replies: &mpsc::WeakSender<WriterCmd>,
 ) {
-    let msg: Value = match serde_json::from_slice(payload) {
+    let mut msg: Value = match serde_json::from_slice(payload) {
         Ok(val) => val,
         Err(err) => {
             tracing::warn!(error = %err, "Failed to parse incoming LSP JSON message");
@@ -902,7 +919,7 @@ async fn handle_incoming_message(
                         .to_string();
                     let _ = tx.send(Err(LspError::Rpc { code, message }));
                 } else {
-                    let result = msg.get("result").cloned().unwrap_or(Value::Null);
+                    let result = msg.get_mut("result").map(Value::take).unwrap_or(Value::Null);
                     let _ = tx.send(Ok(result));
                 }
             }
@@ -914,6 +931,10 @@ async fn handle_incoming_message(
     // this reply before it can finish handling one of our pending requests.
     if let Some(id) = msg.get("id") {
         let response = match msg["method"].as_str() {
+            Some("workspace/semanticTokens/refresh") => {
+                refresh_tx.send_modify(|revision| *revision = revision.wrapping_add(1));
+                json!({"jsonrpc":"2.0", "id":id, "result":null})
+            }
             Some("workspace/configuration") => match msg["params"]["items"].as_array() {
                 // No per-section settings yet. Null asks the server to use its defaults.
                 Some(items) => {

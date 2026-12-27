@@ -17,6 +17,7 @@ use vsr_editor::EditorDocument;
 
 const FOLDER_FILE: &str = ".vscode/settings.json";
 const MAX_FOLDER_BYTES: u64 = 1024 * 1024;
+const SEMANTIC: &str = "editor.semanticHighlighting.enabled";
 
 #[cfg(test)]
 mod tests;
@@ -53,6 +54,7 @@ impl Scope {
                     | "editor.renderWhitespace"
                     | "editor.cursorBlinking"
                     | "editor.bracketPairColorization.enabled"
+                    | SEMANTIC
                     | "editor.formatOnSave"
                     | "files.trimTrailingWhitespace"
                     | "files.insertFinalNewline"
@@ -112,10 +114,19 @@ pub(crate) struct Options {
     pub editor_render_whitespace: RenderWhitespace,
     pub editor_cursor_blinking: CursorBlinking,
     pub editor_bracket_pair_colorization_enabled: bool,
+    pub semantic_highlighting: Option<bool>,
     insert_spaces: bool,
     close_brackets: bool,
     trim_trailing: bool,
     final_newline: bool,
+}
+
+fn semantic_setting(value: Option<&Value>, inherited: Option<bool>) -> Option<bool> {
+    match value {
+        Some(Value::Bool(enabled)) => Some(*enabled),
+        Some(Value::String(mode)) if mode == "configuredByTheme" => None,
+        _ => inherited,
+    }
 }
 
 impl Options {
@@ -140,6 +151,10 @@ impl Options {
             editor_cursor_blinking: field!(editor_cursor_blinking),
             editor_bracket_pair_colorization_enabled: field!(
                 editor_bracket_pair_colorization_enabled
+            ),
+            semantic_highlighting: semantic_setting(
+                patch.and_then(|p| p.extra.get(SEMANTIC)),
+                semantic_setting(base.extra.get(SEMANTIC), None),
             ),
             insert_spaces: field!(editor_insert_spaces),
             close_brackets: field!(editor_auto_closing_brackets) != AutoClosingBrackets::Never,
@@ -243,6 +258,13 @@ impl VsrAppState {
         };
         let patch = doc.path.as_deref().and_then(|path| self.folder_settings.get(path));
         let mut result = Options::resolve(&self.settings, patch);
+        if !self.settings.extra.is_empty() {
+            let language = crate::theme::language_id_str(doc.language);
+            result.semantic_highlighting = semantic_setting(
+                self.settings.language_override_map(language).and_then(|map| map.get(SEMANTIC)),
+                result.semantic_highlighting,
+            );
+        }
         // The status bar can change indentation for just one open document.
         result.editor_tab_size = doc.tab_size;
         result

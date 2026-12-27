@@ -46,25 +46,25 @@ fn picker(ui: &Ui, response: Response, title: &str, contents: impl FnOnce(&mut U
 }
 
 fn change_language(state: &mut VsrAppState, language: LanguageId) {
-    let Some(doc) = state.active_doc_mut() else { return };
+    let Some(active) = state.active_tab else { return };
+    let Some(tab) = state.tabs.iter_mut().find(|tab| tab.id == active) else { return };
+    let crate::state::TabContent::Editor(doc) = &mut tab.content else { return };
     if doc.language == language {
         return;
     }
     let old = doc.language;
     doc.language = language;
     doc.diagnostics.clear();
-    let id = doc.id;
-    let file = doc.path.clone().map(|p| (p, doc.version, doc.buffer.text()));
-    state.highlighter.remove_document(id);
+    if let Some(path) = &doc.path {
+        state.lsp_host.did_close(path, old);
+        state.lsp_host.ensure_started(language);
+        state.lsp_host.open_document(doc);
+    }
+    state.highlighter.remove_document(doc.id);
     state.invalidate_snippet_session();
     state.signature_help = None;
     state.completion_popup = Default::default();
     state.hover_popup = None;
-    if let Some((path, version, text)) = file {
-        state.lsp_host.did_close(&path, old);
-        state.lsp_host.ensure_started(language);
-        state.lsp_host.did_open(&path, language, version as i32, text);
-    }
 }
 
 fn editor_items(ui: &mut Ui, state: &mut VsrAppState, fg: Color32) {

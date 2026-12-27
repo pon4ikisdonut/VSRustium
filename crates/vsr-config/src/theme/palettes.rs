@@ -300,6 +300,7 @@ impl Palette {
             token_colors,
             raw_token_rules: Vec::new(),
             raw_semantic_token_colors: Default::default(),
+            semantic_highlighting: None,
         }
     }
 }

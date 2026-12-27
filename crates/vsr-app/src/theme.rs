@@ -1,17 +1,18 @@
 //! Maps `vsr-config::ColorTheme` into cached `egui::Color32` values, `egui::Visuals`,
 //! syntax token colors, and crisp language badges.
 //!
-//! Semantic token colors (`semanticTokenColors`) are resolved once per theme for
-//! every `(LanguageId, HighlightKind)` pair the syntax highlighter can actually
-//! emit. The highlighter's `HighlightSpan` carries only a normalized
-//! [`HighlightKind`] — no LSP token modifiers — so resolution always queries with
-//! an empty modifier list and modifier-qualified selectors (e.g.
-//! `variable.readonly`) intentionally never match. See [`semantic_token_type`].
+//! Syntax-only highlighting uses a modifier-free lookup. A server's semantic
+//! tokens use its actual legend and modifiers, including language-specific types.
 
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
 
 use egui::{Color32, Context, CornerRadius, Stroke, Visuals};
-use vsr_config::{parse_hex_color, ColorTheme, Rgba, SemanticTokenColor, ThemeKind};
+use vsr_config::theme::parse_semantic_token_color_value;
+use vsr_config::{
+    parse_hex_color, ColorTheme, Rgba, SemanticTokenColor, SemanticTokenSelector, ThemeKind,
+};
 use vsr_core::{DiagnosticSeverity, LanguageId};
 use vsr_git::GitFileState;
 use vsr_syntax::HighlightKind;
@@ -133,23 +134,71 @@ pub const fn semantic_token_type(kind: HighlightKind) -> Option<&'static str> {
     }
 }
 
-/// Resolves a single semantic color override for `(language, token type)` with an
-/// empty modifier list. Returns `None` when no rule matches, when the matching
-/// rule is `null` (VS Code "clear": fall back to TextMate coloring), when the
-/// rule only sets `fontStyle` (styles are not rendered), or when the value is
-/// malformed.
-fn resolve_semantic_color32(
-    theme: &ColorTheme,
-    lang: LanguageId,
-    token_type: &str,
-) -> Option<Color32> {
-    match theme.semantic_token_color(Some(language_id_str(lang)), token_type, &[]) {
-        Some(SemanticTokenColor::Foreground(hex))
-        | Some(SemanticTokenColor::Settings { foreground: Some(hex), .. }) => {
-            parse_hex_color(&hex).map(rgba_to_color32)
+#[derive(Debug)]
+struct SemanticRule {
+    selector: SemanticTokenSelector,
+    foreground: Option<Color32>,
+}
+
+impl SemanticRule {
+    fn compile(theme: &ColorTheme) -> Vec<Self> {
+        let mut rules = Vec::new();
+        for (key, value) in &theme.raw_semantic_token_colors {
+            let Some(selector) = SemanticTokenSelector::parse(key) else { continue };
+            let Some(value) = parse_semantic_token_color_value(value) else { continue };
+            let foreground = match value {
+                SemanticTokenColor::Foreground(hex)
+                | SemanticTokenColor::Settings { foreground: Some(hex), .. } => {
+                    parse_hex_color(&hex).map(rgba_to_color32)
+                }
+                _ => None,
+            };
+            // Also accept VS Code wildcard modifier rules alongside legacy
+            // dotted language selectors ("*.declaration" as a literal type).
+            if let Some(modifier) = key.strip_prefix("*.") {
+                if vsr_config::KNOWN_TOKEN_MODIFIERS.contains(&modifier) {
+                    if let Some(wildcard) = SemanticTokenSelector::parse(&format!("{key}:*")) {
+                        rules.push(Self { selector: wildcard, foreground });
+                    }
+                }
+            }
+            rules.push(Self { selector, foreground });
         }
-        _ => None,
+        // Stable sort retains the config resolver's lexical tie-break.
+        rules.sort_by_key(|rule| std::cmp::Reverse(rule.selector.specificity()));
+        rules
     }
+}
+
+/// Use the theme's ordinary syntax palette even when it has no explicit semantic rules.
+fn server_kind(name: &str, modifiers: &[&str]) -> Option<HighlightKind> {
+    use HighlightKind as K;
+    Some(match name {
+        "namespace" => K::Namespace,
+        "type" | "class" | "enum" | "struct" | "interface" | "typeParameter" | "builtinType"
+        | "typeAlias" | "union" | "selfTypeKeyword" => K::Type,
+        "enumMember" | "const" | "boolean" => K::Constant,
+        "variable" if modifiers.contains(&"readonly") || modifiers.contains(&"constant") => {
+            K::Constant
+        }
+        "variable" => K::Variable,
+        "parameter" => K::Parameter,
+        "property" | "event" => K::Property,
+        "function" => K::Function,
+        "method" => K::Method,
+        "keyword" if modifiers.contains(&"controlFlow") => K::ControlKeyword,
+        "keyword" | "modifier" | "selfKeyword" => K::Keyword,
+        "macro" => K::Macro,
+        "attribute" | "decorator" => K::Attribute,
+        "comment" => K::Comment,
+        "string" | "character" => K::String,
+        "number" => K::Number,
+        "regexp" => K::Regex,
+        "operator" => K::Operator,
+        "lifetime" => K::Lifetime,
+        "escapeSequence" => K::Escape,
+        _ => return None,
+    })
 }
 
 /// Converts a hex color string to `Color32`, falling back to `fallback`.
@@ -225,6 +274,7 @@ pub struct ThemePalette {
     pub editor_fg: Color32,
     pub editor_cursor: Color32,
     pub editor_selection_bg: Color32,
+    pub editor_selection_fg: Option<Color32>,
     pub editor_line_highlight_bg: Color32,
     pub editor_gutter_bg: Color32,
     pub editor_line_number_fg: Color32,
@@ -306,7 +356,10 @@ pub struct ThemePalette {
     /// [`ColorTheme::semantic_token_color`] with an empty modifier list (the
     /// highlighter supplies no modifiers). A missing entry means no rule
     /// matched, so rendering falls back to the regular TextMate token color.
-    semantic_colors: HashMap<(LanguageId, HighlightKind), Color32>,
+    semantic_colors: Arc<HashMap<(LanguageId, HighlightKind), Color32>>,
+    semantic_rules: Arc<Vec<SemanticRule>>,
+    pub(crate) semantic_enabled: bool,
+    pub(crate) revision: u64,
 }
 
 impl ThemePalette {
@@ -328,16 +381,20 @@ impl ThemePalette {
             Color32::from_rgba_unmultiplied(foreground.r(), foreground.g(), foreground.b(), 170)
         };
 
-        // Pre-resolve semantic token color overrides for every language/kind the
-        // highlighter can emit, so per-frame rendering does zero selector
-        // parsing. Modifiers are always empty (see module docs).
+        // Rebuilding a theme also changes its revision for same-name customizations.
+        static NEXT_REVISION: AtomicU64 = AtomicU64::new(1);
+        let semantic_rules = SemanticRule::compile(theme);
         let mut semantic_colors = HashMap::new();
         for &lang in ALL_LANGUAGES {
             for &kind in ALL_HIGHLIGHT_KINDS {
                 let Some(token_type) = semantic_token_type(kind) else {
                     continue;
                 };
-                if let Some(color) = resolve_semantic_color32(theme, lang, token_type) {
+                if let Some(color) = semantic_rules
+                    .iter()
+                    .find(|r| r.selector.matches(Some(language_id_str(lang)), token_type, &[]))
+                    .and_then(|r| r.foreground)
+                {
                     semantic_colors.insert((lang, kind), color);
                 }
             }
@@ -528,8 +585,37 @@ impl ThemePalette {
             tok_regex: hex_to_color32(&t.regex, foreground),
             tok_embedded: hex_to_color32(&t.embedded, foreground),
             tok_plain: hex_to_color32(&t.plain, foreground),
-            semantic_colors,
+            editor_selection_fg: theme
+                .raw_colors
+                .get("editor.selectionForeground")
+                .and_then(|hex| parse_hex_color(hex))
+                .map(rgba_to_color32),
+            semantic_colors: Arc::new(semantic_colors),
+            semantic_rules: Arc::new(semantic_rules),
+            semantic_enabled: theme.semantic_highlighting.unwrap_or(true),
+            revision: NEXT_REVISION.fetch_add(1, Ordering::Relaxed),
         }
+    }
+
+    /// Resolve one distinct server style. Explicit clears and style-only rules
+    /// keep the lexical foreground instead of introducing a synthetic color.
+    pub(crate) fn server_token_color(
+        &self,
+        lang: LanguageId,
+        name: &str,
+        modifiers: &[&str],
+    ) -> Option<Color32> {
+        if !self.semantic_enabled {
+            return None;
+        }
+        if let Some(rule) = self
+            .semantic_rules
+            .iter()
+            .find(|r| r.selector.matches(Some(language_id_str(lang)), name, modifiers))
+        {
+            return rule.foreground;
+        }
+        server_kind(name, modifiers).map(|kind| self.highlight_color(kind))
     }
 
     /// Returns the pre-resolved `semanticTokenColors` override for a syntax
@@ -537,15 +623,15 @@ impl ThemePalette {
     ///
     /// `None` means no `semanticTokenColors` rule matched (including explicit
     /// `null` clears and `fontStyle`-only rules); callers should then use
-    /// [`ThemePalette::highlight_color`]. Because the highlighter reports no
-    /// token modifiers, modifier-qualified selectors such as `variable.readonly`
-    /// never match — full LSP semantic-token parity is not possible with the
-    /// current highlighting data model.
+    /// [`ThemePalette::highlight_color`]. This fallback has no modifiers.
     pub fn semantic_highlight_color(
         &self,
         lang: LanguageId,
         kind: HighlightKind,
     ) -> Option<Color32> {
+        if !self.semantic_enabled {
+            return None;
+        }
         self.semantic_colors.get(&(lang, kind)).copied()
     }
 
@@ -661,6 +747,64 @@ mod tests {
         theme.raw_semantic_token_colors =
             rules.iter().map(|(selector, value)| ((*selector).to_owned(), value.clone())).collect();
         theme
+    }
+
+    #[test]
+    fn server_styles_follow_modifiers_language_and_explicit_clears() {
+        let theme = theme_with_semantic_rules(&[
+            ("variable", json!("#112233")),
+            ("variable.mutable:rust", json!({"foreground":"#FF0000"})),
+            ("variable.readonly", json!(null)),
+            ("*.declaration", json!("#0000FF")),
+            ("*.unsafe:rust", json!("#00FF00")),
+        ]);
+        let palette = ThemePalette::from_theme(&theme);
+        let rust = |name: &str, modifiers: &[&str]| {
+            palette.server_token_color(LanguageId::Rust, name, modifiers)
+        };
+        assert_eq!(rust("variable", &["mutable"]), Some(Color32::RED));
+        assert_eq!(rust("variable", &["readonly"]), None);
+        assert_eq!(rust("function", &["declaration"]), Some(Color32::BLUE));
+        assert_eq!(rust("method", &["unsafe"]), Some(Color32::GREEN));
+        assert_eq!(rust("struct", &[]), Some(palette.tok_type_name));
+        assert_eq!(rust("unsupportedType", &[]), None);
+        assert_eq!(
+            palette.server_token_color(LanguageId::Go, "variable", &["mutable"]),
+            Some(Color32::from_rgb(0x11, 0x22, 0x33))
+        );
+        assert_eq!(
+            palette.semantic_highlight_color(LanguageId::Rust, HighlightKind::Variable),
+            Some(Color32::from_rgb(0x11, 0x22, 0x33))
+        );
+    }
+
+    #[test]
+    fn semantic_theme_preferences_and_named_customizations_survive_rebuilds() {
+        let mut theme = vsr_config::load_theme_from_json(
+            r##"{"name":"Test","semanticHighlighting":false,"semanticTokenColors":{"variable":"#FF0000"}}"##,
+        ).unwrap();
+        let before = ThemePalette::from_theme(&theme);
+        assert!(!before.semantic_enabled);
+        assert_eq!(
+            before.semantic_highlight_color(LanguageId::Rust, HighlightKind::Variable),
+            None
+        );
+        let settings = json!({"editor.semanticTokenColorCustomizations": {
+            "enabled":false, "rules":{"variable":"#0000FF"},
+            "[Test]": {"enabled":true,"rules":{"variable":"#00FF00"}}
+        }});
+        theme.customize(settings.as_object().unwrap());
+        let after = ThemePalette::from_theme(&theme);
+        assert_ne!(before.revision, after.revision);
+        assert!(after.semantic_enabled);
+        assert_eq!(
+            after.server_token_color(LanguageId::Rust, "variable", &[]),
+            Some(Color32::GREEN)
+        );
+        assert_eq!(
+            after.semantic_highlight_color(LanguageId::Rust, HighlightKind::Variable),
+            Some(Color32::GREEN)
+        );
     }
 
     #[test]

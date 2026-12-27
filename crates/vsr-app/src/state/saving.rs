@@ -119,12 +119,7 @@ impl VsrAppState {
             options.apply(doc);
             doc.set_diagnostics(self.workspace_diagnostics.get(&path).cloned().unwrap_or_default());
             self.lsp_host.ensure_started(doc.language);
-            self.lsp_host.did_open_lazy(
-                &path,
-                doc.language,
-                Self::wire_version(doc.version),
-                || doc.buffer.text(),
-            );
+            self.lsp_host.open_document(doc);
         } else {
             self.lsp_host.did_save(&path, doc.language);
         }

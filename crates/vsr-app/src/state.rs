@@ -3010,16 +3010,11 @@ impl VsrAppState {
                         "lsp",
                         format!("{server_name} ready for {}", language.display_name()),
                     );
-                    for tab in &self.tabs {
-                        let TabContent::Editor(doc) = &tab.content else { continue };
+                    for tab in &mut self.tabs {
+                        let TabContent::Editor(doc) = &mut tab.content else { continue };
                         let Some(path) = &doc.path else { continue };
                         if doc.language == language && self.lsp_host.tracks(path, language) {
-                            self.lsp_host.did_open_lazy(
-                                path,
-                                language,
-                                Self::wire_version(doc.version),
-                                || doc.buffer.text(),
-                            );
+                            self.lsp_host.open_document(doc);
                         }
                     }
                 }

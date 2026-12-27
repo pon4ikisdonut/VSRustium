@@ -22,6 +22,7 @@ use vsr_editor::{
 use vsr_syntax::HighlightKind;
 
 use crate::actions::{copy_to_clipboard, read_from_clipboard};
+use crate::lsp_host::semantic::Highlights;
 use crate::state::{TabContent, VsrAppState};
 use crate::theme::ThemePalette;
 
@@ -203,8 +204,9 @@ fn active_line_border(
 
 /// Renders the custom code editor for `state.tabs[tab_idx]`.
 pub fn show(state: &mut VsrAppState, ui: &mut Ui, tab_idx: usize, is_primary: bool) {
-    let p = state.palette.clone();
+    let mut p = state.palette.clone();
     let resource = state.tab_options(tab_idx);
+    p.semantic_enabled = resource.semantic_highlighting.unwrap_or(p.semantic_enabled);
     let font_size = resource.editor_font_size.clamp(9.0, 36.0);
     let line_height = (font_size * 1.35).round();
     let font_id = FontId::monospace(font_size);
@@ -444,6 +446,7 @@ pub fn show(state: &mut VsrAppState, ui: &mut Ui, tab_idx: usize, is_primary: bo
     let version = egui::Id::new((doc_id, post_ver, doc_lang));
     let full = doc.buffer.len_bytes() <= FULL_SYNTAX_LIMIT;
     let offset = if full { 0 } else { start };
+    let semantic = state.lsp_host.semantic_tokens(doc, &p, &ctx);
     let spans = cached(ui, pane.with("syntax"), version.with((start, end)), || {
         if !full {
             let slice = doc.buffer.slice_bytes(start, (start + 128 * 1024).min(end));
@@ -686,6 +689,7 @@ pub fn show(state: &mut VsrAppState, ui: &mut Ui, tab_idx: usize, is_primary: bo
             let line_str = doc.buffer.slice_chars(line_char_start, line_char_start + line_char_len);
 
             // Selection highlights intersecting this line
+            let mut selected = Vec::new();
             for cur in &doc.cursors {
                 let (s_start, s_end) = cur.range();
                 if s_start == s_end {
@@ -700,6 +704,9 @@ pub fn show(state: &mut VsrAppState, ui: &mut Ui, tab_idx: usize, is_primary: bo
                 }
                 let col_a = s_start.saturating_sub(line_char_start).min(line_char_len);
                 let col_b = s_end.saturating_sub(line_char_start).min(line_char_len);
+                if p.editor_selection_fg.is_some() && col_a < col_b {
+                    selected.push(row.start + col_a..row.start + col_b);
+                }
                 let x_a = base_x + visual_col_offset(&line_str, col_a, tab_size) * char_width;
                 let x_b = if s_end > line_end_char && row.last {
                     base_x
@@ -802,6 +809,8 @@ pub fn show(state: &mut VsrAppState, ui: &mut Ui, tab_idx: usize, is_primary: bo
                 &line_str,
                 line_byte_start - offset,
                 &spans,
+                &semantic,
+                &selected,
                 &rainbow_spans[from..until],
                 base_x,
                 y_top,
@@ -919,6 +928,7 @@ pub fn show(state: &mut VsrAppState, ui: &mut Ui, tab_idx: usize, is_primary: bo
             doc,
             headers,
             &p,
+            &semantic,
             &resource,
             editor_rect,
             text_origin_x,
@@ -953,6 +963,7 @@ pub fn show(state: &mut VsrAppState, ui: &mut Ui, tab_idx: usize, is_primary: bo
             max_line_visual_w,
             find_matches,
             map_syntax.then_some(spans.as_slice()),
+            &semantic,
         );
     }
 
@@ -1345,9 +1356,19 @@ fn show_signature_help_popup(
     }
 }
 
-fn token_color(p: &ThemePalette, lang: LanguageId, kind: HighlightKind) -> Color32 {
-    if kind == HighlightKind::Plain {
+fn token_color(
+    p: &ThemePalette,
+    lang: LanguageId,
+    kind: HighlightKind,
+    semantic: Option<&Option<Color32>>,
+) -> Color32 {
+    if let Some(Some(color)) = semantic {
+        *color
+    } else if kind == HighlightKind::Plain {
         p.editor_fg
+    } else if semantic.is_some() {
+        // An explicit semantic clear falls all the way back to the syntax color.
+        p.highlight_color(kind)
     } else {
         p.semantic_highlight_color(lang, kind).unwrap_or_else(|| p.highlight_color(kind))
     }
@@ -1363,6 +1384,8 @@ fn paint_highlighted_row(
     line: &str,
     line_byte_start: usize,
     spans: &[vsr_syntax::HighlightSpan],
+    semantic: &Highlights,
+    selected: &[std::ops::Range<usize>],
     rainbow: &[BracketColorSpan],
     base_x: f32,
     top: f32,
@@ -1375,6 +1398,8 @@ fn paint_highlighted_row(
 ) {
     let first = spans.partition_point(|s| s.byte_end <= line_byte_start);
     let mut spans = spans[first..].iter().peekable();
+    let mut tokens = semantic.cursor(line_byte_start);
+    let mut selections = selected.iter().peekable();
     let mut brackets = rainbow.iter().peekable();
     let mut job = egui::text::LayoutJob::default();
     let mut col = 0;
@@ -1399,17 +1424,26 @@ fn paint_highlighted_row(
         while brackets.peek().is_some_and(|b| b.character < index) {
             brackets.next();
         }
-        let color = if let Some(b) = brackets.next_if(|b| b.character == index) {
+        while selections.peek().is_some_and(|s| s.end <= index) {
+            selections.next();
+        }
+        // Explicit selection foreground and bracket feedback outrank server colors.
+        let color = if let Some(fg) =
+            p.editor_selection_fg.filter(|_| selections.peek().is_some_and(|s| s.start <= index))
+        {
+            fg
+        } else if let Some(b) = brackets.next_if(|b| b.character == index) {
             if b.unmatched {
                 p.error_fg
             } else {
                 p.bracket_color(b.depth)
             }
         } else {
-            spans
+            let kind = spans
                 .peek()
                 .filter(|s| s.byte_start <= absolute)
-                .map_or(p.editor_fg, |s| token_color(p, lang, s.kind))
+                .map_or(HighlightKind::Plain, |s| s.kind);
+            token_color(p, lang, kind, tokens.at(absolute))
         };
         let start = job.text.len();
         if ch == '\t' {
@@ -1860,6 +1894,64 @@ mod tests {
 
     /// Monospace cell width of the default 14pt editor font (~8.4px).
     const DEFAULT_CHAR_WIDTH: f32 = 8.4;
+
+    #[test]
+    fn wrapped_row_layers_selection_and_brackets_above_semantic_and_lexical_colors() {
+        let buffer = vsr_editor::TextBuffer::from_text("head α()z");
+        let tokens =
+            [vsr_lsp::client::semantic::Token { line: 0, start: 5, end: 8, kind: 0, modifiers: 0 }];
+        let semantic = Highlights::fixture(&buffer, &tokens, &[Some(Color32::RED)]);
+        let brackets = colorize_brackets_in_lines(&buffer, 0, 1);
+        let mut theme = vsr_config::ColorTheme::dark_modern();
+        theme.raw_colors.insert("editor.selectionForeground".into(), "#00FF00".into());
+        let palette = ThemePalette::from_theme(&theme);
+        let syntax = [vsr_syntax::HighlightSpan::new(5, 10, HighlightKind::Comment)];
+        let output = egui::Context::default().run(Default::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                paint_highlighted_row(
+                    ui.painter(),
+                    &palette,
+                    LanguageId::Rust,
+                    "α()z",
+                    5,
+                    &syntax,
+                    &semantic,
+                    std::slice::from_ref(&(7..8)),
+                    &brackets,
+                    20.,
+                    20.,
+                    24.,
+                    9.,
+                    4,
+                    &FontId::monospace(14.),
+                    RenderWhitespace::None,
+                    5,
+                );
+            });
+        });
+        let job = output
+            .shapes
+            .iter()
+            .find_map(|shape| match &shape.shape {
+                Shape::Text(text) if text.galley.text() == "α()z" => Some(&text.galley.job),
+                _ => None,
+            })
+            .expect("painted row");
+        let sections: Vec<_> = job
+            .sections
+            .iter()
+            .map(|s| (&job.text[s.byte_range.clone()], s.format.color))
+            .collect();
+        assert_eq!(
+            sections,
+            [
+                ("α", Color32::RED),
+                ("(", palette.bracket_color(0)),
+                (")", Color32::GREEN),
+                ("z", palette.tok_comment),
+            ]
+        );
+    }
 
     #[test]
     fn signature_triggers_only_use_direct_entry() {

@@ -3,7 +3,7 @@ use egui::{pos2, vec2, Color32, ColorImage, FontId, Id, Painter, Rect, Sense, Te
 use vsr_editor::{EditorDocument, FindMatch, GitDiffMarker};
 use vsr_syntax::{lex_highlight_range, HighlightSpan};
 
-use super::{cached, token_color, MINIMAP_H_PADDING};
+use super::{cached, token_color, Highlights, MINIMAP_H_PADDING};
 use crate::theme::ThemePalette;
 
 const VERTICAL: f32 = 14.0;
@@ -134,6 +134,7 @@ impl Raster {
         p: &ThemePalette,
         masks: &[f32],
         syntax: Option<&[HighlightSpan]>,
+        semantic: &Highlights,
     ) -> ColorImage {
         let Self { cols, rows, scale, tab_size } = *self;
         let mut image = ColorImage::new([cols * scale, rows * 2 * scale], Color32::TRANSPARENT);
@@ -145,8 +146,9 @@ impl Raster {
             // Always cap the source slice, including minified files with a single huge line.
             line.extend(doc.buffer.rope().line(idx).chars().take(cols));
             let local;
+            let start = doc.buffer.line_to_byte(idx);
+            let mut server = semantic.cursor(start);
             let (offset, spans) = if let Some(spans) = syntax {
-                let start = doc.buffer.line_to_byte(idx);
                 (start, &spans[spans.partition_point(|s| s.byte_end <= start)..])
             } else {
                 local = lex_highlight_range(doc.language, &line, 0, line.len());
@@ -163,14 +165,16 @@ impl Raster {
                     continue;
                 }
                 if !ch.is_whitespace() {
+                    let semantic_color = server.at(start + byte);
                     let byte = offset + byte;
                     while tokens.peek().is_some_and(|s| s.byte_end <= byte) {
                         tokens.next();
                     }
-                    let color = tokens
+                    let kind = tokens
                         .peek()
                         .filter(|s| s.byte_start <= byte)
-                        .map_or(p.editor_fg, |s| token_color(p, doc.language, s.kind));
+                        .map_or(vsr_syntax::HighlightKind::Plain, |s| s.kind);
+                    let color = token_color(p, doc.language, kind, semantic_color);
                     let glyph = if ch.is_ascii_graphic() { ch } else { 'M' };
                     let start = glyph as usize * 2 * scale * scale;
                     for y in 0..scale * 2 {
@@ -201,6 +205,7 @@ fn paint_map(
     tab_size: usize,
     page: f32,
     syntax: Option<&[HighlightSpan]>,
+    semantic: &Highlights,
 ) -> Axis {
     let painter = ui.painter_at(rect);
     painter.rect_filled(rect, 0.0, p.editor_bg);
@@ -221,7 +226,7 @@ fn paint_map(
     let key = Id::new((
         (doc.id, doc.version, doc.language, syntax.is_some()),
         (cols, rows, scale, tab_size, ui.ctx().pixels_per_point().to_bits()),
-        (&p.name, p.editor_fg, p.tok_keyword, p.tok_comment, p.tok_string, p.tok_type_name),
+        (p.revision, p.semantic_enabled, semantic.request_id),
     ));
     let texture = cached(ui, id, key, || {
         let raster = Raster { cols, rows, scale, tab_size };
@@ -231,7 +236,7 @@ fn paint_map(
             Id::new((scale, ui.ctx().pixels_per_point().to_bits())),
             || glyph_masks(ui, scale),
         );
-        let image = raster.draw(doc, p, &masks, syntax);
+        let image = raster.draw(doc, p, &masks, syntax, semantic);
         ui.ctx().load_texture("editor-minimap", image, TextureOptions::LINEAR)
     });
     let target = Rect::from_min_size(
@@ -313,6 +318,7 @@ pub(super) fn paint(
     line_width: f32,
     matches: &[FindMatch],
     syntax: Option<&[HighlightSpan]>,
+    semantic: &Highlights,
 ) {
     let Layout { editor, map, ruler } = *layout;
     if ruler.height() <= 0.0 || ruler.width() <= 0.0 {
@@ -336,6 +342,7 @@ pub(super) fn paint(
             doc.tab_size.max(1),
             page,
             syntax,
+            semantic,
         );
         let resp = ui.interact(map, id.with("map"), Sense::click_and_drag());
         if resp.hovered() || resp.dragged() {
@@ -492,6 +499,7 @@ mod tests {
                         300.,
                         &[],
                         None,
+                        &Highlights::default(),
                     );
                 });
             });
@@ -536,6 +544,7 @@ mod tests {
                     &palette,
                     &masks,
                     Some(&syntax),
+                    &Highlights::default(),
                 );
                 assert_eq!(image.size, [12, 4]);
                 let ink = |x, y| {
