@@ -110,6 +110,8 @@ Build `dev` from source to try these changes. The [stable downloads](https://git
 
 **Semantic highlighting** — Compatible language servers can color symbols in the editor, Sticky Scroll and minimap. Choose `true`, `false` or `configuredByTheme` for `editor.semanticHighlighting.enabled`. Full UTF-16 token responses are supported for saved file paths with buffers up to 512 KiB. Syntax colors stay available while the server starts, for larger files and for unsupported servers.
 
+**Extension commands** — Open the Command Palette and look for the package name next to a command. Enabled VSRustium-managed CommonJS extensions can list commands from `contributes.commands` or `onCommand:<id>` before they start. Check the package, directory, editor and command before allowing a local Node process to run with your account permissions. One host runs per window. A new host replaces the previous one only after approval. Opening a folder never activates these commands.
+
 ### New in 0.2.1
 
 Workspace Replace All now applies only the lines shown in its preview. Older versions could also replace across a line break. If you use regular expressions across a workspace, upgrade before applying changes.

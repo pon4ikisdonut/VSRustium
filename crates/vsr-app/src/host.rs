@@ -1,4 +1,6 @@
 //! One explicitly trusted local Node extension per window.
+mod on_command;
+
 use crate::{
     install::{
         dependencies::{Snapshot, Status},
@@ -9,6 +11,8 @@ use crate::{
     VsrAppState,
 };
 use anyhow::{ensure, Result};
+use on_command::Selection;
+pub(crate) use on_command::{activate_command, offers};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::{
@@ -111,13 +115,27 @@ struct Checking {
     result: Receiver<Result<Launch>>,
 }
 
+#[derive(Debug, PartialEq, Eq)]
 struct EditTarget {
     tab: u64,
     id: DocumentId,
     version: u64,
     path: Option<PathBuf>,
+    selection: (usize, usize),
 }
 impl EditTarget {
+    fn capture(state: &VsrAppState) -> Option<Self> {
+        let doc = state.active_doc()?;
+        let cursor = doc.primary_cursor();
+        Some(Self {
+            tab: state.active_tab?,
+            id: doc.id,
+            version: doc.version,
+            path: doc.path.clone(),
+            selection: (cursor.anchor, cursor.head),
+        })
+    }
+
     fn matches(&self, state: &VsrAppState) -> bool {
         state.active_tab == Some(self.tab)
             && state.active_doc().is_some_and(|doc| {
@@ -130,6 +148,7 @@ struct Pending {
     started: Instant,
     activation: bool,
     target: Option<EditTarget>,
+    after_activation: Option<String>,
 }
 
 #[derive(Default)]
@@ -139,6 +158,8 @@ pub(crate) struct Host {
     package_locks: Vec<PackageLock>,
     workspace: Option<Workspace>,
     checking: Option<Checking>,
+    // The package that owns this host, never one of its dependencies.
+    pub owner: Option<String>,
     pub commands: Vec<(String, String)>,
     pending: Option<Pending>,
 }
@@ -183,14 +204,29 @@ struct Launch {
     request: Value,
     locks: Vec<PackageLock>,
     requires_code: bool,
+    owner: Option<String>,
+    selection: Option<Selection>,
 }
 
 impl Launch {
     // Re-read the local registry off the UI thread. Other windows can change
     // packages independently of the sidebar. Pack members never gate launch.
-    fn prepare(data: &Path, folder: PathBuf, scope: Option<&Scope>) -> Result<Self> {
+    fn prepare(
+        data: &Path,
+        folder: PathBuf,
+        scope: Option<&Scope>,
+        selection: Option<Selection>,
+    ) -> Result<Self> {
         let mut locks: Vec<_> = lock_for_host(data, &folder)?.into_iter().collect();
+        let owner = locks.first().map(|lock| lock.id.clone());
+        if let Some(selection) = &selection {
+            selection.verify(&folder, owner.as_deref())?;
+        }
         let (request, manifest) = activation(&folder)?;
+        ensure!(
+            selection.as_ref().is_none_or(|s| s.extension.manifest == manifest),
+            "Selected package changed during the check."
+        );
         let mut registry = ExtensionRegistry::new();
         if manifest.extra.contains_key("extensionDependencies") {
             registry.scan_dir(&data.join("extensions"), ExtensionSource::VsRustium)?;
@@ -201,34 +237,59 @@ impl Launch {
             scope.check_host(data, &mut locks)?;
         }
         let requires_code = report.required.iter().any(|entry| entry.status == Status::Code);
-        Ok(Self { folder, request, locks, requires_code })
+        Ok(Self { folder, request, locks, requires_code, owner, selection })
     }
 
-    fn confirm(self, state: &mut VsrAppState) -> Result<()> {
+    fn description(&self, state: &VsrAppState) -> String {
+        let selected = self.selection.as_ref().map(Selection::description).unwrap_or_default();
+        let replace = match (&state.host.owner, &state.host.process) {
+            (Some(id), _) => format!("\n\nThis will stop the running extension {id}."),
+            (None, Some(_)) => "\n\nThis will stop the running local extension.".to_owned(),
+            _ => String::new(),
+        };
         let note = if self.requires_code {
             "\n\nOnly the selected extension will run. Required extensions stay inactive. Commands using their APIs may fail."
         } else {
             ""
         };
+        format!(
+            "{selected}Folder: {}\n\nThis runs unsandboxed JavaScript with your permissions, including file and network access. The active editor (up to 2 MiB, including unsaved text) is shared now and when you run its commands. Only continue if you trust this folder.{replace}{note}",
+            self.folder.display()
+        )
+    }
+
+    fn confirm(self, state: &mut VsrAppState) -> Result<()> {
+        let title = if let Some(selection) = &self.selection {
+            selection.check_current(state)?;
+            "Trust this extension and run the selected command?"
+        } else {
+            "Trust and run this extension?"
+        };
         if rfd::MessageDialog::new()
-            .set_title("Trust and run this extension?")
-            .set_description(format!(
-                "{}\n\nThis runs unsandboxed JavaScript with your permissions, including file and network access. The active editor (up to 2 MiB, including unsaved text) is shared now and when you run its commands. Only continue if you trust this folder. This replaces any running extension.{note}",
-                self.folder.display()
-            ))
+            .set_title(title)
+            .set_description(self.description(state))
             .set_level(rfd::MessageLevel::Warning)
             .set_buttons(rfd::MessageButtons::YesNo)
-            .show() != rfd::MessageDialogResult::Yes
+            .show()
+            != rfd::MessageDialogResult::Yes
         {
             return Ok(());
         }
+        self.start_approved(state)
+    }
+
+    fn start_approved(self, state: &mut VsrAppState) -> Result<()> {
+        let command = self.selection.map(|selection| selection.command);
+        // Validate and capture the exact editor input before replacing an existing host.
+        let (request, pending) = payload(state, self.request, command)?;
         state.host = Host {
             process: Some(Process::spawn()?),
             package_locks: self.locks,
+            owner: self.owner,
             workspace: Some(Workspace::capture(state)),
             ..Host::default()
         };
-        if let Err(error) = submit(state, self.request) {
+        if let Err(error) = state.host.send(request, pending) {
             state.host = Host::default();
             return Err(error);
         }
@@ -244,18 +305,20 @@ pub(crate) fn pick(state: &mut VsrAppState) {
     run_folder(state, &folder);
 }
 pub(crate) fn run_folder(state: &mut VsrAppState, folder: &Path) {
-    if state.host.checking.is_some() {
-        state.toast(NotificationLevel::Warning, "Checking another extension. Try again shortly.");
+    begin(state, folder.to_path_buf(), None);
+}
+fn begin(state: &mut VsrAppState, folder: PathBuf, selection: Option<Selection>) {
+    if state.host.checking.is_some() || state.host.pending.is_some() {
+        state.toast(NotificationLevel::Warning, "Extension host is busy. Try again shortly.");
         return;
     }
     let (tx, rx) = mpsc::channel();
-    let folder = folder.to_path_buf();
     let data = state.paths.data_dir.clone();
     let scope = Scope::capture(state).ok();
     let repaint = state.repaint_cb.clone();
     state.host.checking = Some(Checking { workspace: Workspace::capture(state), result: rx });
     state.runtime.spawn_blocking(move || {
-        if tx.send(Launch::prepare(&data, folder, scope.as_ref())).is_ok() {
+        if tx.send(Launch::prepare(&data, folder, scope.as_ref(), selection)).is_ok() {
             if let Some(wake) = repaint {
                 wake();
             }
@@ -320,10 +383,18 @@ pub(crate) fn refresh_workspace(state: &mut VsrAppState) {
     }
 }
 
-fn submit(state: &mut VsrAppState, mut request: Value) -> Result<()> {
-    ensure!(state.host.pending.is_none(), "Extension is busy");
+fn payload(
+    state: &VsrAppState,
+    mut request: Value,
+    after_activation: Option<String>,
+) -> Result<(Value, Pending)> {
     let activation = request.get("entry").is_some();
-    let target = if let (Some(tab), Some(doc)) = (state.active_tab, state.active_doc()) {
+    // The requested command stays in Rust until registration is verified.
+    if after_activation.is_some() {
+        request["activateOnly"] = Value::Bool(true);
+    }
+    let target = EditTarget::capture(state);
+    if let Some(doc) = state.active_doc() {
         ensure!(doc.buffer.len_bytes() <= 2 * 1024 * 1024, "Extension input exceeds 2 MiB");
         let cursor = doc.primary_cursor();
         let path = doc.path.as_deref().map(node_path).transpose()?;
@@ -332,10 +403,7 @@ fn submit(state: &mut VsrAppState, mut request: Value) -> Result<()> {
             "anchor":cursor.anchor,"head":cursor.head,"language":doc.language.as_str(),
             "path":path,"dirty":doc.is_dirty(),"eol":doc.line_ending().as_str()
         });
-        Some(EditTarget { tab, id: doc.id, version: doc.version, path: doc.path.clone() })
-    } else {
-        None
-    };
+    }
     request["root"] = json!(state.workspace_root.as_deref().map(node_path).transpose()?);
     let folders = state
         .folders
@@ -343,22 +411,48 @@ fn submit(state: &mut VsrAppState, mut request: Value) -> Result<()> {
         .map(|(folder, name)| Ok((node_path(folder)?, name)))
         .collect::<Result<Vec<_>>>()?;
     request["folders"] = json!(folders);
-    let process =
-        state.host.process.as_ref().ok_or_else(|| anyhow::anyhow!("Extension stopped"))?;
-    process.input.try_send(request).map_err(|_| anyhow::anyhow!("Host unavailable"))?;
-    state.host.pending = Some(Pending { started: Instant::now(), activation, target });
+    let pending = Pending { started: Instant::now(), activation, target, after_activation };
+    Ok((request, pending))
+}
+impl Host {
+    fn send(&mut self, request: Value, pending: Pending) -> Result<()> {
+        let process = self.process.as_ref().ok_or_else(|| anyhow::anyhow!("Extension stopped"))?;
+        process.input.try_send(request).map_err(|_| anyhow::anyhow!("Host unavailable"))?;
+        self.pending = Some(pending);
+        Ok(())
+    }
+}
+fn submit(state: &mut VsrAppState, request: Value) -> Result<()> {
+    ensure!(state.host.pending.is_none() && state.host.checking.is_none(), "Extension is busy");
+    let (request, pending) = payload(state, request, None)?;
+    state.host.send(request, pending)
+}
+fn registered(state: &mut VsrAppState, id: &str) -> Result<()> {
+    ensure!(
+        state.host.commands.iter().any(|(name, _)| name == id),
+        "Extension did not register command {id:?}"
+    );
+    submit(state, json!({"command":id}))?;
+    state.request_repaint();
     Ok(())
 }
 pub(crate) fn execute(state: &mut VsrAppState, id: &str) {
     if stop_if_workspace_changed(state) {
         return;
     }
-    if let Err(e) = submit(state, json!({"command":id})) {
+    if let Err(e) = registered(state, id) {
         state.toast(NotificationLevel::Error, e.to_string());
     }
 }
 pub(crate) fn poll(state: &mut VsrAppState, ctx: &egui::Context) {
     stop_if_workspace_changed(state);
+    if state.should_quit || ctx.input(|input| input.viewport().close_requested()) {
+        state.host.checking = None;
+        if state.host.pending.as_ref().is_some_and(|pending| pending.after_activation.is_some()) {
+            state.host = Host::default();
+        }
+        return;
+    }
     poll_launch(state, ctx);
     let Some(pending) = &state.host.pending else { return };
     let Some(process) = &state.host.process else { return };
@@ -387,7 +481,7 @@ pub(crate) fn poll(state: &mut VsrAppState, ctx: &egui::Context) {
                 state.toast(NotificationLevel::Error, e);
                 return;
             }
-            if pending.activation {
+            if pending.activation && pending.after_activation.is_none() {
                 state.toast(
                     NotificationLevel::Info,
                     format!("Extension registered {} commands", reply.commands.len()),
@@ -396,6 +490,21 @@ pub(crate) fn poll(state: &mut VsrAppState, ctx: &egui::Context) {
             state.host.commands = reply.commands;
             for msg in reply.messages.into_iter().take(8) {
                 state.toast(NotificationLevel::Info, msg);
+            }
+            if let Some(command) = pending.after_activation {
+                let result =
+                    if pending.target != EditTarget::capture(state) || reply.edited.is_some() {
+                        Err(anyhow::anyhow!(
+                            "Editor or selection changed. Extension command cancelled."
+                        ))
+                    } else {
+                        registered(state, &command)
+                    };
+                if let Err(error) = result {
+                    state.host = Host::default();
+                    state.toast(NotificationLevel::Error, error.to_string());
+                }
+                return;
             }
             if let Some(text) = reply.edited {
                 if pending.target.is_some_and(|target| target.matches(state)) {
@@ -443,7 +552,7 @@ mod tests {
         };
         prepare(main.path(), "main", &["Demo.CHILD"])?;
         let parent = install_folder(main.path(), root, None, None)?.package.unwrap();
-        let check = || Launch::prepare(root, parent.path.clone(), None);
+        let check = || Launch::prepare(root, parent.path.clone(), None, None);
         assert!(check().unwrap_err().to_string().contains("Missing"));
         prepare(child.path(), "child", &[])?;
         let dependency = install_folder(child.path(), root, None, None)?.package.unwrap();

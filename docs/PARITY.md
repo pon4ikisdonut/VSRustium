@@ -35,7 +35,7 @@ Use an isolated profile and disposable projects for these checks. [HANDOFF.md](.
 | Debugging | 0.5 | Choose a folder-specific debugpy launch, review its arguments, break and continue. | Local launches only. Attach, compound launches and persistent breakpoints remain open. |
 | Build tasks | 0.5 | Resolve a named folder, review a process task and rerun it after editing tasks.json. | Dependencies require the same file and sequence order. Parallel tasks, problem matchers and custom shells remain incomplete. |
 | Conflict resolution | 0.5 | Edit a merge result, inspect diff3 base text when present and check for remaining markers. | Staging is separate. No complete three-way merge editor. |
-| Extension execution | 0.5 | Approve a local CommonJS extension, run an editor command and dispose its subscriptions. | One host and a limited API. Events are delivered at command boundaries. No webviews. |
+| Extension execution | 0.5 | Approve a local CommonJS extension, run an editor command and dispose its subscriptions. | One host and a limited API. Only explicit command activation and snapshot events. No webviews. |
 | Notebooks | 0.5 | Run two Python cells in the same kernel and apply text output to a notebook. | Text output is bounded. Rich renderers and kernel management are incomplete. |
 | Remote editing | 0.5 | Mount a trusted SSHFS folder on Linux, save a file and disconnect. | Local tools, SSHFS and a preconfigured SSH identity are required. No remote extension host. |
 | Multi-root workspaces | 0.5 | Name two roots, edit their settings, choose one repository and save the workspace in another directory. | Local non-overlapping roots. Updating a label does not rewrite named variables in tasks. |

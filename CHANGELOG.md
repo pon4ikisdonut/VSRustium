@@ -15,6 +15,7 @@ The [20-workflow estimate](docs/PARITY.md) remains **67.5%**. The updates below 
 - Resolve sequential task dependencies by label, preview the entire plan and stop before the next step on failure, cancellation or a changed definition.
 - Edit DAP conditional breakpoints, hit counts and logpoints while debugging. Keep markers with edited lines through Undo and Redo and report unsupported modes.
 - Request semantic tokens from compatible language servers. Reject stale replies, preserve selection contrast and prevent duplicate edits after language server restarts.
+- List commands from enabled managed CommonJS packages before activation. Confirm the exact source, check dependencies and recheck the editor before dispatch.
 
 ## [0.2.1](https://github.com/pon4ikisdonut/VSRustium/compare/v0.1.6...v0.2.1) — 2026-12-27
 

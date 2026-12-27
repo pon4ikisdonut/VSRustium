@@ -28,6 +28,7 @@ fn resolve_theme(label: &str, path: Option<&Path>) -> anyhow::Result<vsr_config:
 
 enum Action {
     Command(String),
+    Activate { package: String, command: String },
     Folder(PathBuf),
     Checkout,
     Theme(Option<PathBuf>),
@@ -53,6 +54,9 @@ impl Item {
         match self.action {
             Action::Folder(path) => state.open_folder(&path),
             Action::Command(id) => execute_command(state, ctx, &id),
+            Action::Activate { package, command } => {
+                crate::host::activate_command(state, &package, &command)
+            }
             Action::Checkout => {
                 if state.git.current.snapshot.status.branch.as_deref() != Some(&self.label) {
                     crate::actions::spawn_git_op(
@@ -200,11 +204,27 @@ fn results<'a>(state: &VsrAppState, query: &'a str) -> Results<'a> {
         let needle = out.filter.to_lowercase();
         let mut ranked = Vec::new();
         for (id, title) in &state.host.commands {
-            let label = format!("Extension: {title}");
+            let label = match &state.host.owner {
+                Some(owner) => format!("Extension {owner}: {title}"),
+                None => format!("Extension: {title}"),
+            };
             if matches(&label, out.filter).is_some() || id.to_lowercase().contains(&needle) {
                 let mut item = Item::new(label, Action::Command(format!("vsrustium.host:{id}")));
                 item.detail = id.clone();
                 ranked.push((1, item));
+            }
+        }
+        for offer in crate::host::offers(state) {
+            let package = &offer.extension.id;
+            let label = format!("Activate {package}: {}…", offer.title);
+            if matches(&label, out.filter).is_some() || offer.id.to_lowercase().contains(&needle) {
+                let mut item = Item::new(
+                    label,
+                    Action::Activate { package: package.clone(), command: offer.id.to_owned() },
+                );
+                item.detail = offer.id.to_owned();
+                // A declaration must never displace a matching built-in or live command.
+                ranked.push((4, item));
             }
         }
         for cmd in builtin_commands() {
@@ -716,6 +736,46 @@ fn paint_item(
 mod tests {
     use super::*;
     use egui::{Event, RawInput};
+
+    #[test]
+    fn deferred_commands_keep_their_source_without_claiming_builtins() -> anyhow::Result<()> {
+        let temp = tempfile::tempdir()?;
+        let paths = vsr_core::AppPaths::from_root_dirs(
+            temp.path().join("config"),
+            temp.path().join("data"),
+            temp.path().join("cache"),
+        );
+        let mut state = VsrAppState::new_with_paths(None, crate::LogBuffer::default(), paths)?;
+        let id = "workbench.action.files.newUntitledFile";
+        for name in ["one", "two"] {
+            let manifest = vsr_lsp::ExtensionManifest::parse_str(
+                &serde_json::json!({
+                    "publisher":"demo","name":name,"version":"1.0.0","main":"index.js",
+                    "contributes":{"commands":[{"command":id,"title":"Create document"}]}
+                })
+                .to_string(),
+            )?;
+            let package = manifest.id();
+            let ext = vsr_lsp::InstalledExtension {
+                id: package.clone(),
+                manifest,
+                enabled: true,
+                source: vsr_lsp::ExtensionSource::VsRustium,
+                path: state.paths.data_dir.join("extensions").join(&package),
+            };
+            state.extensions.update_local(&package, Some(ext));
+        }
+        let query = format!(">{id}");
+        let items = results(&state, &query).items;
+        assert!(matches!(&items[0].action, Action::Command(builtin) if builtin == id));
+        for name in ["demo.one", "demo.two"] {
+            let matches = results(&state, &format!(">{name}")).items;
+            assert!(matches.iter().any(|item| item.label.contains(name) && item.detail == id &&
+                matches!(&item.action, Action::Activate { package, command } if package == name && command == id)));
+        }
+        assert!(state.host.commands.is_empty());
+        Ok(())
+    }
 
     #[test]
     fn file_locations_allow_drive_letters_and_unicode() {

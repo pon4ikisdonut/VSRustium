@@ -67,7 +67,8 @@ The goal is a fast native Rust editor for everyday use with familiar VS Code wor
 | Extensions | [x] On dev, disable, enable, uninstall and update managed extensions with rollback | Keep external installations read-only and preserve the enabled state. Continue testing locked files and concurrent windows. |
 | Extensions | [x] Recommendations, dependency checks and editor snapshot events | Distinguish required packages from packs and reject missing or disabled requirements. Dispose commands on shutdown. |
 | Extensions | [x] Workspace-specific enablement | Verify two folders, profile-wide restrictions, the active host and its required packages. |
-| Extensions | [ ] Activation events, multiple hosts and more APIs | Run a documented fixture set with independent activation, crash recovery and explicit trust. |
+| Extensions | [x] Explicit command activation for managed CommonJS packages | Review the exact command source, cancel host replacement and check command disposal. |
+| Extensions | [ ] More activation events, multiple hosts and more APIs | Run a documented fixture set with independent activation, crash recovery and explicit trust. |
 | Containers | [x] Verified Docker lifecycle and container tasks | Exercise shell, task, test selection, stop, start, reconnect and rebuild with a disposable project. |
 | Containers | [ ] Process transport for LSP, Git, debug and extensions | A tool installed only inside the container works there. Host fallback always requires an explicit choice. |
 

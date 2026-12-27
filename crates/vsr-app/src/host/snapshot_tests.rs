@@ -136,13 +136,13 @@ fn command_scoped_events_lines_workspace_and_disposal() -> Result<()> {
     Ok(())
 }
 
-fn isolated(dir: &Path) -> Result<VsrAppState> {
+pub(super) fn isolated(dir: &Path) -> Result<VsrAppState> {
     let paths =
         vsr_core::AppPaths::from_root_dirs(dir.join("config"), dir.join("data"), dir.join("cache"));
     VsrAppState::new_with_paths(None, crate::LogBuffer::default(), paths)
 }
 
-fn wait(state: &mut VsrAppState, ctx: &egui::Context) {
+pub(super) fn wait(state: &mut VsrAppState, ctx: &egui::Context) {
     let start = Instant::now();
     while state.host.pending.is_some() {
         poll(state, ctx);
@@ -275,7 +275,7 @@ fn workspace_locks_protect_the_entire_required_graph_without_blocking_other_proj
     };
     let b = project(&mut state, "B")?;
     let a = project(&mut state, "A")?;
-    let prepare = |scope: &Scope| Launch::prepare(&data, parent.path.clone(), Some(scope));
+    let prepare = |scope: &Scope| Launch::prepare(&data, parent.path.clone(), Some(scope), None);
     let checking = prepare(&a)?;
     assert_eq!(checking.locks.len(), 3);
     assert!(a.toggle(&data, &leaf, false).is_err());
@@ -320,7 +320,7 @@ fn disabling_a_workspace_dependency_revokes_running_commands_and_pending_edits()
     state.active_doc_mut().unwrap().insert_text("unchanged");
     let scope = Scope::capture(&state).unwrap();
     let ctx = egui::Context::default();
-    let launch = Launch::prepare(&state.paths.data_dir, parent.path, Some(&scope))?;
+    let launch = Launch::prepare(&state.paths.data_dir, parent.path, Some(&scope), None)?;
     state.host = Host {
         process: Some(Process::spawn()?),
         package_locks: launch.locks,

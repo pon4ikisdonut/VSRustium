@@ -223,7 +223,8 @@ async function handle(request) {
   const roots = request.folders?.length ? request.folders :
     request.root ? [[request.root, path.basename(request.root)]] : undefined;
   const call = {
-    editor:snapshot(request.doc), messages:[], canEdit:true,
+    // A deferred command has its own edit transaction after registration.
+    editor:snapshot(request.doc), messages:[], canEdit:!request.activateOnly,
     folders:roots?.map(([file,name],index) => ({uri:Uri.file(file), name, index}))
   };
   calls.run({...call, canEdit:false}, () => observe(request.doc, call));
