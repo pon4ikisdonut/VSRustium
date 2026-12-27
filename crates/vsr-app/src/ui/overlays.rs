@@ -43,7 +43,9 @@ pub fn show(state: &mut VsrAppState, ctx: &Context) {
         return;
     }
 
-    if ctx.input(|i| i.key_pressed(Key::Escape)) {
+    if !matches!(overlay, Overlay::Notebook | Overlay::RemoteSsh | Overlay::Tasks)
+        && ctx.input(|i| i.key_pressed(Key::Escape))
+    {
         cancel_theme_preview(state);
         quick_input::release_focus(ctx);
         state.overlay = Overlay::None;
@@ -53,6 +55,7 @@ pub fn show(state: &mut VsrAppState, ctx: &Context) {
     match overlay {
         Overlay::None => {}
         Overlay::MarkdownPreview => crate::preview::show(state, ctx),
+        Overlay::Notebook => crate::notebook::show(state, ctx),
         Overlay::RemoteSsh => crate::remote::show(state, ctx),
         Overlay::MergeEditor => crate::merge::show(state, ctx),
         Overlay::LocalHistory => crate::history::show(state, ctx),
@@ -491,7 +494,9 @@ fn show_references_picker(state: &mut VsrAppState, ctx: &Context) {
         return;
     };
 
-    if ctx.input(|i| i.key_pressed(Key::Escape)) {
+    if !matches!(overlay, Overlay::Notebook | Overlay::RemoteSsh | Overlay::Tasks)
+        && ctx.input(|i| i.key_pressed(Key::Escape))
+    {
         state.references_picker = None;
         return;
     }
@@ -634,7 +639,9 @@ fn show_rename_picker(state: &mut VsrAppState, ctx: &Context) {
         return;
     };
 
-    if ctx.input(|i| i.key_pressed(Key::Escape)) {
+    if !matches!(overlay, Overlay::Notebook | Overlay::RemoteSsh | Overlay::Tasks)
+        && ctx.input(|i| i.key_pressed(Key::Escape))
+    {
         state.rename_picker = None;
         return;
     }
@@ -799,7 +806,9 @@ fn show_code_action_picker(state: &mut VsrAppState, ctx: &Context) {
         return;
     };
 
-    if ctx.input(|i| i.key_pressed(Key::Escape)) {
+    if !matches!(overlay, Overlay::Notebook | Overlay::RemoteSsh | Overlay::Tasks)
+        && ctx.input(|i| i.key_pressed(Key::Escape))
+    {
         state.code_action_picker = None;
         return;
     }

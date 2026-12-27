@@ -107,6 +107,7 @@ const MENUS: &[(&str, Key, &[Item])] = &[
             Command("New Text File", "workbench.action.files.newUntitledFile", "Ctrl+N"),
             Separator,
             Command("Open File...", "workbench.action.files.openFile", "Ctrl+O"),
+            Command("Open Notebook Editor", "jupyter.openNotebook", ""),
             Command("Open Folder...", "workbench.action.files.openFolder", "Ctrl+K Ctrl+O"),
             Separator,
             Command("Save", "workbench.action.files.save", "Ctrl+S"),

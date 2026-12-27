@@ -11,6 +11,7 @@ mod launch;
 pub mod log_buffer;
 pub mod lsp_host;
 mod merge;
+mod notebook;
 mod preview;
 mod remote;
 mod session;
