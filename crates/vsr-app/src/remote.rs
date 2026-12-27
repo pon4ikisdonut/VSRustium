@@ -147,12 +147,14 @@ impl Mount {
             std::process::id(),
             chrono::Utc::now().timestamp_micros()
         ));
-        let mut builder = std::fs::DirBuilder::new();
+        let builder = std::fs::DirBuilder::new();
         #[cfg(unix)]
-        {
+        let builder = {
             use std::os::unix::fs::DirBuilderExt;
+            let mut builder = builder;
             builder.mode(0o700);
-        }
+            builder
+        };
         builder.create(&local).map_err(|e| e.to_string())?;
         let mut mount = Self { local, previous, hot_exit, attached: false };
         let output=Command::new("sshfs").args(["-o","BatchMode=yes,StrictHostKeyChecking=yes,ConnectTimeout=12,transform_symlinks,noexec,nosuid,nodev"]).arg(source).arg(&mount.local).output().map_err(|e|format!("Cannot run sshfs: {e}"))?;

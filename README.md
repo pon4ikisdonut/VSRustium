@@ -238,6 +238,8 @@ The optional width and height default to 1360 × 840. Available views include `e
 
 ### Developer Checks (`Makefile`)
 
+Use a fresh absolute directory in `VSRUSTIUM_USER_DATA_DIR` to keep test settings, extensions, recovery files and caches separate from your everyday profile. For example, in PowerShell run `$env:VSRUSTIUM_USER_DATA_DIR = Join-Path $env:TEMP ([guid]::NewGuid().ToString())` before testing. Relative paths are ignored.
+
 ```bash
 make fmt             # cargo fmt --all -- --check
 make lint            # cargo clippy --workspace --all-targets -- -D warnings

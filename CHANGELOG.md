@@ -2,6 +2,7 @@
 
 ## [Unreleased](https://github.com/pon4ikisdonut/VSRustium/compare/v0.1.6...main)
 
+- Set an absolute `VSRUSTIUM_USER_DATA_DIR` to run a separate test or portable profile. Rust sources now check out with the line endings required by rustfmt on Windows.
 - Open and save local JSONC `.code-workspace` files. Browse, watch, search and replace across named folders.
 - Discover, run, cancel and rerun Cargo and Python unittest tests from Test Explorer.
 - Search Open VSX and install extensions from the registry or local VSIX files in the background. Running extension code requires a separate action.
