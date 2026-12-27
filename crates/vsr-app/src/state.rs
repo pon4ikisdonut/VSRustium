@@ -1575,6 +1575,14 @@ impl VsrAppState {
         }
     }
 
+    pub(crate) fn hide_panel(&mut self) {
+        self.panel_visible = false;
+        self.terminal_focused = false;
+        self.debug_console_focused = false;
+        self.debug_console_repl_id = None;
+        self.editor_focused = self.active_doc().is_some();
+    }
+
     /// Creates a new untitled editor tab and activates it.
     pub fn new_untitled_tab(&mut self) -> u64 {
         self.invalidate_snippet_session();
@@ -1594,6 +1602,7 @@ impl VsrAppState {
         self.next_tab_id += 1;
         self.tabs.push(EditorTab { id: tab_id, content: TabContent::Editor(Box::new(doc)) });
         self.active_tab = Some(tab_id);
+        self.terminal_focused = false;
         self.editor_focused = true;
         tab_id
     }
@@ -1643,6 +1652,7 @@ impl VsrAppState {
         self.invalidate_snippet_session();
         self.tabs.push(EditorTab { id: tab_id, content: TabContent::Editor(Box::new(doc)) });
         self.active_tab = Some(tab_id);
+        self.terminal_focused = false;
         self.editor_focused = true;
         self.capture_file_snapshot(&canonical);
         self.spawn_git_gutter(&canonical);

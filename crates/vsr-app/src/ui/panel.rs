@@ -107,11 +107,7 @@ fn toolbar(state: &mut VsrAppState, ui: &mut Ui, rect: Rect, options: &mut Panel
     let compact = rect.width() < 510.0;
     let narrow = rect.width() < 310.0;
     if action(ui, p, &mut right, y, '\u{ea76}', "Close Panel (Ctrl+J)").clicked() {
-        state.panel_visible = false;
-        state.terminal_focused = false;
-        state.debug_console_focused = false;
-        state.debug_console_repl_id = None;
-        state.editor_focused = state.active_doc().is_some();
+        state.hide_panel();
         return;
     }
     if !narrow {

@@ -11,6 +11,7 @@ use crate::state::{ActivityView, AsyncMessage, Overlay, PanelTab, VsrAppState};
 pub fn execute_command(state: &mut VsrAppState, ctx: &Context, command_id: &str) {
     match command_id {
         "workbench.action.files.newUntitledFile" => {
+            ctx.memory_mut(|m| m.stop_text_input());
             state.new_untitled_tab();
         }
         "workbench.action.files.openFile" => {
@@ -93,13 +94,21 @@ pub fn execute_command(state: &mut VsrAppState, ctx: &Context, command_id: &str)
         }
         "workbench.action.toggleSidebarVisibility" => {
             state.sidebar_visible = !state.sidebar_visible;
+            if !state.sidebar_visible && !state.terminal_focused && !state.debug_console_focused {
+                ctx.memory_mut(|m| m.stop_text_input());
+                state.editor_focused = state.active_doc().is_some();
+            }
         }
         "workbench.action.togglePanel" => {
-            state.panel_visible = !state.panel_visible;
+            if state.panel_visible {
+                state.hide_panel();
+            } else {
+                state.panel_visible = true;
+            }
         }
         "workbench.action.terminal.toggleTerminal" => {
             if state.panel_visible && state.active_panel_tab == PanelTab::Terminal {
-                state.panel_visible = false;
+                state.hide_panel();
             } else {
                 state.panel_visible = true;
                 state.active_panel_tab = PanelTab::Terminal;
@@ -440,6 +449,9 @@ pub fn execute_command(state: &mut VsrAppState, ctx: &Context, command_id: &str)
 pub fn toggle_activity_view(state: &mut VsrAppState, view: ActivityView) {
     if state.sidebar_visible && state.active_view == view {
         state.sidebar_visible = false;
+        if !state.terminal_focused && !state.debug_console_focused {
+            state.editor_focused = state.active_doc().is_some();
+        }
     } else {
         state.sidebar_visible = true;
         state.active_view = view;

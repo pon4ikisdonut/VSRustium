@@ -188,8 +188,16 @@ impl KeybindingMatcher {
             ("ctrl+shift+g", "workbench.view.scm", None),
             ("ctrl+shift+d", "workbench.view.debug", None),
             ("ctrl+shift+x", "workbench.view.extensions", None),
-            ("ctrl+f", "actions.find", Some("editorTextFocus")),
-            ("ctrl+h", "editor.action.startFindReplaceAction", Some("editorTextFocus")),
+            (
+                "ctrl+f",
+                "actions.find",
+                Some("editorTextFocus || (findWidgetVisible && !terminalFocus && !overlayVisible)"),
+            ),
+            (
+                "ctrl+h",
+                "editor.action.startFindReplaceAction",
+                Some("editorTextFocus || (findWidgetVisible && !terminalFocus && !overlayVisible)"),
+            ),
             ("ctrl+/", "editor.action.commentLine", Some("editorTextFocus")),
             ("ctrl+shift+a", "editor.action.blockComment", Some("editorTextFocus")),
             ("ctrl+shift+k", "editor.action.deleteLines", Some("editorTextFocus")),
