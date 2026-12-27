@@ -156,3 +156,31 @@ jobs:
           path: ${{ runner.temp }}/release/
           if-no-files-found: error
           compression-level: 0
+
+  linux-install:
+    name: Install and smoke-test on ${{ matrix.image }}
+    needs: [check, release-build]
+    if: needs.check.outputs.package_version != ''
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        image: ['debian:bookworm-slim', 'ubuntu:24.04', 'archlinux:base', 'artixlinux/artixlinux:base']
+    env:
+      VERSION: ${{ needs.check.outputs.package_version }}
+      DISTRO_IMAGE: ${{ matrix.image }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v8
+        with:
+          name: vsrustium-${{ env.VERSION }}-linux-x86_64-${{ github.sha }}
+          path: ${{ runner.temp }}/install-input/
+      - name: Install in a fresh distribution and check the installed binary
+        run: |
+          docker run --rm --env VERSION --env VSRUSTIUM_DISPOSABLE_BUILDER=1 \
+            --volume "$RUNNER_TEMP/install-input:/release:ro" \
+            --volume "$GITHUB_WORKSPACE/scripts/check-linux-install.sh:/check-install.sh:ro" \
+            "$DISTRO_IMAGE" bash /check-install.sh
