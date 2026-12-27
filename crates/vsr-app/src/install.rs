@@ -1,6 +1,7 @@
 //! Stage validated packages. Never invoke package scripts or extension code.
 pub(crate) mod dependencies;
 mod lifecycle;
+pub(crate) mod workspace;
 pub(crate) use lifecycle::{lock_for_host, managed, newer, toggle, uninstall, Change, PackageLock};
 
 use crate::VsrAppState;

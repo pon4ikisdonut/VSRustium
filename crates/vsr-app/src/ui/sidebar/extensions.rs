@@ -10,6 +10,7 @@ use super::{
 };
 use crate::{
     install::dependencies::{Declarations, Report, Snapshot, Status},
+    install::workspace::{disabled_label, Scope},
     marketplace::{self, Action},
     theme::ThemePalette,
 };
@@ -100,7 +101,7 @@ pub(super) fn show_extensions(state: &mut VsrAppState, ui: &mut Ui) {
         .data_mut(|d| d.remove_temp::<bool>(egui::Id::new("jump_to_extension")))
         .unwrap_or_default();
     let changed = search.changed() || focus || refresh || jump;
-    search.on_hover_text("Filter installed and recommended extensions. Try @recommended, @installed or @id:publisher.name.");
+    search.on_hover_text("Filter extensions with @recommended, @installed, @enabled, @disabled or @id:publisher.name.");
     ui.add_space(6.);
     egui::Frame::new().inner_margin(egui::Margin::symmetric(12, 0)).show(ui, |ui| {
         let label = RichText::new("Browse Marketplace…").color(p.accent_foreground).size(13.);
@@ -170,14 +171,14 @@ fn installed(state: &mut VsrAppState, ui: &mut Ui, p: &ThemePalette, refresh: bo
             if selected {
                 source = Some(ext.source);
             }
-            let card = extension_row(ui, p, ext, selected);
+            let card = extension_row(ui, p, ext, selected, disabled_label(&state.extensions, ext));
             if card.clicked() {
                 selected_id = (!selected).then(|| ext.id.clone());
                 source = Some(ext.source);
             }
             card.context_menu(|ui| {
                 if ext.source == ExtensionSource::VsRustium
-                    && ext.enabled
+                    && state.extensions.is_enabled(ext)
                     && ext.manifest.extra.contains_key("main")
                     && ui.button("Run Extension...").clicked()
                 {
@@ -185,7 +186,7 @@ fn installed(state: &mut VsrAppState, ui: &mut Ui, p: &ThemePalette, refresh: bo
                     ui.close_menu();
                 }
                 if owned {
-                    if let Some(action) = management_buttons(ui, ext) {
+                    if let Some(action) = management_buttons(state, ui, ext) {
                         manage = Some((ext.clone(), action));
                         ui.close_menu();
                     }
@@ -249,6 +250,7 @@ fn extension_row(
     p: &ThemePalette,
     ext: &InstalledExtension,
     selected: bool,
+    disabled: Option<&str>,
 ) -> egui::Response {
     let (rect, response) = ui.allocate_exact_size(vec2(ui.available_width(), 70.0), Sense::click());
     if !ui.is_rect_visible(rect) {
@@ -267,12 +269,14 @@ fn extension_row(
     icons::codicon(ui.painter(), rect.left_center() + vec2(30.0, 0.0), '\u{eae6}', 34.0, secondary);
     let text = rect.with_min_x(rect.left() + 57.0).with_max_x(rect.right() - 10.0);
     let painter = ui.painter_at(text);
-    let status = match (ext.source, ext.enabled) {
-        (ExtensionSource::VsCodeReadOnly, _) => "VS Code · ",
-        (_, false) => "Disabled · ",
-        _ => "",
+    let status = match ext.source {
+        ExtensionSource::VsCodeReadOnly => Some("VS Code"),
+        ExtensionSource::VsRustium => disabled,
     };
-    let version = format!("{status}{} · {}", ext.manifest.version, ext.manifest.publisher);
+    let mut version = format!("{} · {}", ext.manifest.version, ext.manifest.publisher);
+    if let Some(status) = status {
+        version = format!("{status} · {version}");
+    }
     for (offset, line, color, size) in [
         (16.0, ext.manifest.title(), foreground, 14.0),
         (35.0, ext.manifest.description.as_str(), foreground, 12.0),
@@ -291,11 +295,34 @@ fn extension_row(
         .on_hover_text(format!("{} {}\n{}", ext.id, ext.manifest.version, ext.manifest.description))
 }
 
-fn management_buttons(ui: &mut Ui, ext: &InstalledExtension) -> Option<Action> {
+fn management_buttons(
+    state: &VsrAppState,
+    ui: &mut Ui,
+    ext: &InstalledExtension,
+) -> Option<Action> {
     let mut action = None;
     ui.add_enabled_ui(!marketplace::busy(ui.ctx()), |ui| {
-        if ui.button(if ext.enabled { "Disable" } else { "Enable" }).clicked() {
+        if ui.button(if ext.enabled { "Disable" } else { "Enable" })
+            .on_hover_text("Change this package for the entire profile. Workspace exclusions still apply.")
+            .clicked() {
             action = Some(Action::Toggle);
+        }
+        let local = state.extensions.workspace_disabled(ext);
+        let label = if local { "Enable (Workspace)" } else { "Disable (Workspace)" };
+        let target = Scope::target(state);
+        let reason = state.extension_scope_error.as_deref().or_else(|| target.err());
+        let button = ui.add_enabled(reason.is_none(), egui::Button::new(label));
+        if let Some(reason) = reason {
+            button.on_disabled_hover_text(reason);
+        } else if let Ok(path) = target {
+            let help = if local {
+                "Remove only this workspace's exclusion. Profile restrictions remain. No code will run."
+            } else {
+                "Disable here and stop the current host if it uses this package."
+            };
+            if button.on_hover_text(format!("{help}\n{}", path.display())).clicked() {
+                action = Some(Action::ToggleWorkspace);
+            }
         }
         if ui.button("Uninstall…").clicked() {
             action = Some(Action::Uninstall);
@@ -335,6 +362,9 @@ fn dependencies(
         &ext.id,
         &ext.manifest.version,
         marketplace::registry_revision(ui.ctx()),
+        &state.workspace_file,
+        &state.workspace_root,
+        state.folders.len(),
     ));
     let pass = ui.ctx().cumulative_pass_nr();
     let previous = ui.data(|d| d.get_temp::<(egui::Id, u64, Inspection)>(slot));
@@ -462,9 +492,14 @@ fn details(
             let mut action = None;
             if owned {
                 ui.add_space(4.);
+                if let Some(error) = &state.extension_scope_error {
+                    ui.colored_label(ui.visuals().warn_fg_color, error);
+                } else if let Some(status) = disabled_label(&state.extensions, ext) {
+                    ui.weak(status);
+                }
                 ui.horizontal_wrapped(|ui| {
                     ui.spacing_mut().item_spacing.y = 4.;
-                    action = management_buttons(ui, ext);
+                    action = management_buttons(state, ui, ext);
                 });
                 ui.add_space(4.);
             }
@@ -633,7 +668,7 @@ mod tests {
         assert_eq!(app.extensions_selected_id.as_deref(), Some("demo.tools"));
         click(&ctx, &mut app, "Disable");
         wait_for_change(&ctx, &mut app);
-        inspect(&mut app, "Disabled");
+        inspect(&mut app, "Disabled (Profile)");
         click(&ctx, &mut app, "Show Extension");
         click(&ctx, &mut app, "Uninstall…");
         click(&ctx, &mut app, "Uninstall");
@@ -690,6 +725,73 @@ mod tests {
         }
         assert!(!app.paths.extensions_dir().exists());
         assert!(app.extensions.extensions().is_empty());
+    }
+
+    #[test]
+    fn workspace_buttons_keep_global_state_and_ignore_completion_after_a_folder_switch(
+    ) -> anyhow::Result<()> {
+        let ctx = Context::default();
+        crate::fonts::install_fonts(&ctx, None);
+        let temp = tempfile::tempdir()?;
+        let root = temp.path().canonicalize()?;
+        let paths = vsr_core::AppPaths::from_root_dirs(
+            root.join("config"),
+            root.join("data"),
+            root.join("cache"),
+        );
+        let a = root.join("a");
+        let b = root.join("b");
+        let source = root.join("source");
+        for folder in [&a, &b, &source] {
+            fs::create_dir(folder)?;
+        }
+        fs::write(
+            source.join("package.json"),
+            serde_json::json!({
+                "publisher":"demo","name":"blue","version":"1.0.0",
+                "contributes":{"themes":[{"label":"Demo Blue","path":"theme.json"}]}
+            })
+            .to_string(),
+        )?;
+        fs::write(source.join("theme.json"), r##"{"colors":{"editor.background":"#010203"}}"##)?;
+        let ext =
+            crate::install::install_folder(&source, &paths.data_dir, None, None)?.package.unwrap();
+        let mut app =
+            VsrAppState::new_with_paths(Some(a.clone()), crate::LogBuffer::default(), paths)?;
+        app.active_view = ActivityView::Extensions;
+        app.extensions_selected_id = Some(ext.id.clone());
+        app.set_theme("Demo Blue");
+        app.raw_settings_draft = "unsaved".into();
+        click(&ctx, &mut app, "Disable (Workspace)");
+        wait_for_change(&ctx, &mut app);
+        assert!(app.extensions.workspace_disabled(&ext));
+        assert!(app.extensions.local(&ext.id).unwrap().enabled);
+        assert_ne!(app.theme.name, "Demo Blue");
+        assert_eq!(app.raw_settings_draft, "unsaved");
+        wait_for_text(&ctx, &mut app, "Disabled (Workspace)");
+        click(&ctx, &mut app, "Disable");
+        wait_for_change(&ctx, &mut app);
+        wait_for_text(&ctx, &mut app, "Disabled (Profile and Workspace)");
+        click(&ctx, &mut app, "Enable (Workspace)");
+        wait_for_change(&ctx, &mut app);
+        wait_for_text(&ctx, &mut app, "Disabled (Profile)");
+        assert!(!app.extensions.workspace_disabled(&ext));
+        assert!(app.extensions.all_themes().is_empty());
+        click(&ctx, &mut app, "Enable");
+        wait_for_change(&ctx, &mut app);
+        assert_eq!(app.extensions.all_themes().len(), 1);
+        click(&ctx, &mut app, "Disable (Workspace)");
+        app.open_folder(&b);
+        wait_for_change(&ctx, &mut app);
+        assert!(!app.extensions.workspace_disabled(&ext));
+        assert!(app.status_toast.as_ref().unwrap().message.contains("previous workspace"));
+        app.open_folder(&a);
+        assert!(app.extensions.workspace_disabled(&ext));
+        app.activate_folders(vec![(a, "A".into()), (b, "B".into())], None);
+        marketplace::manage(&mut app, &ctx, ext, Action::ToggleWorkspace);
+        assert!(!marketplace::busy(&ctx));
+        assert!(app.status_toast.as_ref().unwrap().message.contains("Save this workspace"));
+        Ok(())
     }
 
     #[test]

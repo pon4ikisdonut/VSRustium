@@ -1,5 +1,5 @@
 //! Serialize package mutations with explicitly trusted Node sessions, including other windows.
-use super::{read_manifest, regular_dir, valid_id};
+use super::{read_manifest, regular_dir, valid_id, workspace, workspace::Scope};
 use anyhow::{bail, ensure, Context, Result};
 use semver::Version;
 use std::{
@@ -40,14 +40,19 @@ pub(crate) fn newer(candidate: &str, current: &str) -> bool {
     }
 }
 
-fn lock_file(data: &Path, id: &str) -> Result<File> {
+fn lock_file(data: &Path, id: &str, scope: Option<&Scope>) -> Result<File> {
     ensure!(valid_id(id), "Invalid package identifier");
     let locks = data.join(".extension-locks");
     fs::create_dir_all(&locks)?;
     regular_dir(&locks)?;
-    let path = locks.join(format!("{}.lock", id.to_ascii_lowercase()));
-    if let Ok(meta) = path.symlink_metadata() {
-        ensure!(meta.is_file(), "Invalid extension lock");
+    let path = locks.join(match scope {
+        Some(scope) => scope.lock_name(id),
+        None => format!("{}.lock", id.to_ascii_lowercase()),
+    });
+    match path.symlink_metadata() {
+        Ok(meta) => ensure!(meta.is_file(), "Invalid extension lock"),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => (),
+        Err(err) => return Err(err.into()),
     }
     Ok(File::options().read(true).write(true).create(true).truncate(false).open(path)?)
 }
@@ -56,9 +61,9 @@ fn lock_file(data: &Path, id: &str) -> Result<File> {
 /// is spawning a child with a duplicate descriptor. End the critical section
 /// explicitly, including on early returns from package validation.
 #[derive(Debug)]
-pub(crate) struct PackageLock(File);
+struct Guard(File);
 
-impl Drop for PackageLock {
+impl Drop for Guard {
     fn drop(&mut self) {
         if let Err(error) = self.0.unlock() {
             tracing::warn!(%error, "Could not unlock extension package");
@@ -66,12 +71,34 @@ impl Drop for PackageLock {
     }
 }
 
-fn exclusive(data: &Path, id: &str) -> Result<PackageLock> {
-    let file = lock_file(data, id)?;
+fn exclusive(data: &Path, id: &str) -> Result<Guard> {
+    let file = lock_file(data, id, None)?;
     file.try_lock().with_context(|| {
         format!("{id} is busy. Stop its extension host in all windows and try again.")
     })?;
-    Ok(PackageLock(file))
+    Ok(Guard(file))
+}
+
+fn shared(data: &Path, id: &str) -> Result<Guard> {
+    let file = lock_file(data, id, None)?;
+    file.try_lock_shared().context("Extension is being changed. Try again shortly.")?;
+    Ok(Guard(file))
+}
+
+#[derive(Debug)]
+pub(crate) struct PackageLock {
+    pub(crate) id: String,
+    workspace: Option<Guard>,
+    _package: Guard,
+}
+
+impl PackageLock {
+    pub(super) fn bind_workspace(&mut self, data: &Path, scope: &Scope) -> Result<()> {
+        let file = lock_file(data, &self.id, Some(scope))?;
+        file.try_lock_shared().context("Workspace enablement is changing. Try again shortly.")?;
+        self.workspace = Some(Guard(file));
+        Ok(())
+    }
 }
 
 pub(crate) fn lock_for_host(data: &Path, folder: &Path) -> Result<Option<PackageLock>> {
@@ -86,24 +113,40 @@ pub(crate) fn lock_for_host(data: &Path, folder: &Path) -> Result<Option<Package
         return Ok(None);
     };
     regular_dir(&registry)?;
-    let file = lock_file(data, id)?;
-    file.try_lock_shared().context("Extension is being changed. Try again shortly.")?;
-    let guard = PackageLock(file);
+    let guard = shared(data, id)?;
     let package = root.join(id);
     regular_dir(&package)?;
     ensure!(
         matches!(package.join(DISABLED_MARKER).symlink_metadata(), Err(err) if err.kind() == io::ErrorKind::NotFound),
         "Enable {id} in Extensions before running it"
     );
-    Ok(Some(guard))
+    Ok(Some(PackageLock { id: id.to_ascii_lowercase(), workspace: None, _package: guard }))
 }
 
 /// Recheck both the selected version and its enablement after acquiring the
 /// lock. The user may have spent some time reviewing the confirmation dialog.
-fn selected(data: &Path, current: &InstalledExtension) -> Result<PackageLock> {
+pub(super) fn selected(
+    data: &Path,
+    current: &InstalledExtension,
+    scope: Option<&Scope>,
+) -> Result<PackageLock> {
     ensure!(managed(data, current), "Only installed VSRustium packages can be changed");
     regular_dir(&data.join("extensions"))?;
-    let guard = exclusive(data, &current.id)?;
+    // Workspace edits can coexist with a host in another workspace. A package
+    // replacement, uninstall or profile-wide change still excludes every host.
+    let (package, workspace) = if let Some(scope) = scope {
+        let guard = shared(data, &current.id)?;
+        let file = lock_file(data, &current.id, Some(scope))?;
+        file.try_lock().with_context(|| {
+            format!(
+                "{} is busy in this workspace. Stop its extension host in other windows and retry.",
+                current.id
+            )
+        })?;
+        (guard, Some(Guard(file)))
+    } else {
+        (exclusive(data, &current.id)?, None)
+    };
     regular_dir(&current.path)?;
     let actual = read_manifest(&current.path)?;
     let enabled = match current.path.join(DISABLED_MARKER).symlink_metadata() {
@@ -118,11 +161,11 @@ fn selected(data: &Path, current: &InstalledExtension) -> Result<PackageLock> {
         actual.id() == current.id && actual == current.manifest && enabled == current.enabled,
         "Extension changed on disk. Refresh Extensions and try again."
     );
-    Ok(guard)
+    Ok(PackageLock { id: current.id.to_ascii_lowercase(), workspace, _package: package })
 }
 
 pub(crate) fn toggle(data: &Path, mut current: InstalledExtension) -> Result<Change> {
-    let _guard = selected(data, &current)?;
+    let _guard = selected(data, &current, None)?;
     let marker = current.path.join(DISABLED_MARKER);
     let verb = if current.enabled {
         File::create_new(marker)?;
@@ -141,7 +184,7 @@ pub(crate) fn toggle(data: &Path, mut current: InstalledExtension) -> Result<Cha
 }
 
 pub(crate) fn uninstall(data: &Path, current: &InstalledExtension) -> Result<Change> {
-    let _guard = selected(data, current)?;
+    let _guard = selected(data, current, None)?;
     let cleanup_warning = replace(data, &current.path, None)?;
     Ok(Change {
         id: current.id.clone(),
@@ -165,19 +208,22 @@ fn replace(data: &Path, dest: &Path, replacement: Option<&Path>) -> Result<Optio
         let _ = fs::remove_dir(&backup);
         return Err(error).context("Cannot move existing package to backup");
     }
-    if let Some(stage) = replacement {
-        if let Err(error) = fs::rename(stage, dest) {
-            if !matches!(dest.symlink_metadata(), Err(e) if e.kind() == io::ErrorKind::NotFound)
-                || fs::rename(&previous, dest).is_err()
-            {
-                bail!(
-                    "Update failed ({error}). Restore the previous package from {}",
-                    previous.display()
-                );
-            }
-            let _ = fs::remove_dir(&backup);
-            return Err(error).context("Update failed. Previous version restored");
+    let commit = match replacement {
+        Some(stage) => fs::rename(stage, dest).map_err(anyhow::Error::from),
+        None => workspace::forget(data, dest),
+    };
+    if let Err(error) = commit {
+        let action = if replacement.is_some() { "Update" } else { "Uninstall" };
+        if !matches!(dest.symlink_metadata(), Err(e) if e.kind() == io::ErrorKind::NotFound)
+            || fs::rename(&previous, dest).is_err()
+        {
+            bail!(
+                "{action} failed ({error}). Restore the previous package from {}",
+                previous.display()
+            );
         }
+        let _ = fs::remove_dir(&backup);
+        return Err(error).with_context(|| format!("{action} failed. Previous version restored"));
     }
     // A locked file may prevent cleanup even after a successful swap. Report
     // that separately so the UI reflects what is actually installed.
@@ -196,7 +242,7 @@ pub(super) fn commit(
     let (path, enabled, message, cleanup_warning) = if let Some(old) = current {
         ensure!(old.id.eq_ignore_ascii_case(&id), "Selected extension does not match package");
         ensure!(newer(&manifest.version, &old.manifest.version), "Choose a newer version of {id}");
-        let _guard = selected(data, old)?;
+        let _guard = selected(data, old, None)?;
         if !old.enabled {
             File::create_new(stage.join(DISABLED_MARKER))?;
         }
@@ -248,7 +294,7 @@ mod tests {
         assert!(lock_for_host(data.path(), &path).is_err());
         drop(writer);
         let reader = lock_for_host(data.path(), &path).unwrap().unwrap();
-        let open_reader = reader.0.try_clone().unwrap();
+        let open_reader = reader._package.0.try_clone().unwrap();
         let another = lock_for_host(data.path(), &path).unwrap().unwrap();
         drop(reader);
         assert!(exclusive(data.path(), "demo.node").is_err());

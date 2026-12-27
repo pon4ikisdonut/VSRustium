@@ -100,6 +100,8 @@ Build `dev` from source to try these changes. The [stable downloads](https://git
 
 **Python test coverage** — With `coverage.py` supporting LCOV installed in the chosen Python environment, select a saved local unittest or pytest case or a filtered group. **Run with Coverage** displays measured project files, including imports and tests, even after an assertion failure. Unvisited modules have no data. A normal rerun runs the same IDs without coverage. The isolated interpreter ignores `PYTHONPATH` and user site packages. Put pytest in that environment as well for pytest projects.
 
+**Workspace extensions** — In Extensions, choose a managed package and select **Disable (Workspace)**. The command, language and theme lists respect this choice. **Enable (Workspace)** leaves any profile-wide block in place. Other windows pick up changes on **Refresh Extensions** or reopen. Stop a host in another window of the same project before changing its active dependencies. Save an unnamed multi-folder workspace first. Save As creates a separate scope.
+
 ### New in 0.2.1
 
 Workspace Replace All now applies only the lines shown in its preview. Older versions could also replace across a line break. If you use regular expressions across a workspace, upgrade before applying changes.

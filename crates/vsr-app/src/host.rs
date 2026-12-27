@@ -2,7 +2,9 @@
 use crate::{
     install::{
         dependencies::{Snapshot, Status},
-        lock_for_host, PackageLock,
+        lock_for_host,
+        workspace::Scope,
+        PackageLock,
     },
     VsrAppState,
 };
@@ -134,7 +136,7 @@ struct Pending {
 pub(crate) struct Host {
     process: Option<Process>,
     // Drop the child before releasing its installed packages for replacement.
-    _package_locks: Vec<PackageLock>,
+    package_locks: Vec<PackageLock>,
     workspace: Option<Workspace>,
     checking: Option<Checking>,
     pub commands: Vec<(String, String)>,
@@ -186,7 +188,7 @@ struct Launch {
 impl Launch {
     // Re-read the local registry off the UI thread. Other windows can change
     // packages independently of the sidebar. Pack members never gate launch.
-    fn prepare(data: &Path, folder: PathBuf) -> Result<Self> {
+    fn prepare(data: &Path, folder: PathBuf, scope: Option<&Scope>) -> Result<Self> {
         let mut locks: Vec<_> = lock_for_host(data, &folder)?.into_iter().collect();
         let (request, manifest) = activation(&folder)?;
         let mut registry = ExtensionRegistry::new();
@@ -195,6 +197,9 @@ impl Launch {
         }
         let report = Snapshot::capture(data, &registry, &manifest).resolve()?;
         locks.extend(report.lock_required(data, &registry)?);
+        if let Some(scope) = scope {
+            scope.check_host(data, &mut locks)?;
+        }
         let requires_code = report.required.iter().any(|entry| entry.status == Status::Code);
         Ok(Self { folder, request, locks, requires_code })
     }
@@ -219,7 +224,7 @@ impl Launch {
         }
         state.host = Host {
             process: Some(Process::spawn()?),
-            _package_locks: self.locks,
+            package_locks: self.locks,
             workspace: Some(Workspace::capture(state)),
             ..Host::default()
         };
@@ -246,10 +251,11 @@ pub(crate) fn run_folder(state: &mut VsrAppState, folder: &Path) {
     let (tx, rx) = mpsc::channel();
     let folder = folder.to_path_buf();
     let data = state.paths.data_dir.clone();
+    let scope = Scope::capture(state).ok();
     let repaint = state.repaint_cb.clone();
     state.host.checking = Some(Checking { workspace: Workspace::capture(state), result: rx });
     state.runtime.spawn_blocking(move || {
-        if tx.send(Launch::prepare(&data, folder)).is_ok() {
+        if tx.send(Launch::prepare(&data, folder, scope.as_ref())).is_ok() {
             if let Some(wake) = repaint {
                 wake();
             }
@@ -285,6 +291,33 @@ fn stop_if_workspace_changed(state: &mut VsrAppState) -> bool {
     state.host = Host { checking: state.host.checking.take(), ..Host::default() };
     state.toast(NotificationLevel::Warning, "Workspace changed. Extension host stopped.");
     true
+}
+
+/// Revoke the active process, registered commands and any pending editor edit together.
+/// The set of locks includes required dependencies, never optional pack members.
+pub(crate) fn before_disable(state: &mut VsrAppState, id: &str) {
+    // A pending dependency walk may still be discovering the package being disabled.
+    let checking = state.host.checking.take().is_some();
+    if state.host.package_locks.iter().any(|lock| lock.id.eq_ignore_ascii_case(id)) {
+        state.host = Host::default();
+        state.toast(NotificationLevel::Info, format!("Stopped extension host using {id}"));
+    } else if checking {
+        state.toast(NotificationLevel::Info, "Extension check cancelled.");
+    }
+}
+
+pub(crate) fn refresh_workspace(state: &mut VsrAppState) {
+    if state.host.checking.as_ref().is_some_and(|check| !check.workspace.matches(state)) {
+        state.host.checking = None;
+    }
+    if !stop_if_workspace_changed(state)
+        && state.host.package_locks.iter().any(|lock| {
+            state.extensions.local(&lock.id).is_some_and(|ext| !state.extensions.is_enabled(ext))
+        })
+    {
+        state.host = Host::default();
+        state.toast(NotificationLevel::Warning, "Extension disabled. Extension host stopped.");
+    }
 }
 
 fn submit(state: &mut VsrAppState, mut request: Value) -> Result<()> {
@@ -410,7 +443,7 @@ mod tests {
         };
         prepare(main.path(), "main", &["Demo.CHILD"])?;
         let parent = install_folder(main.path(), root, None, None)?.package.unwrap();
-        let check = || Launch::prepare(root, parent.path.clone());
+        let check = || Launch::prepare(root, parent.path.clone(), None);
         assert!(check().unwrap_err().to_string().contains("Missing"));
         prepare(child.path(), "child", &[])?;
         let dependency = install_folder(child.path(), root, None, None)?.package.unwrap();

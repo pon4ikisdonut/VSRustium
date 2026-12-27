@@ -756,6 +756,7 @@ pub struct VsrAppState {
     pub lsp_states: HashMap<LanguageId, LspServerState>,
     pub debug: DebugPanelState,
     pub extensions: ExtensionRegistry,
+    pub(crate) extension_scope_error: Option<String>,
     pub extensions_query: String,
     pub extensions_selected_id: Option<String>,
     pub include_vscode_extensions: bool,
@@ -964,6 +965,7 @@ impl VsrAppState {
             lsp_states,
             debug,
             extensions,
+            extension_scope_error: None,
             extensions_query: String::new(),
             extensions_selected_id: None,
             include_vscode_extensions: false,
@@ -993,8 +995,6 @@ impl VsrAppState {
             ),
         );
 
-        let configured = state.settings.workbench_color_theme.clone();
-        state.set_theme(&configured);
         if let Some(path) = initial_path {
             if path.is_file() && path.extension().is_some_and(|ext| ext == "code-workspace") {
                 state.open_workspace(&path);
@@ -1008,6 +1008,11 @@ impl VsrAppState {
             }
         }
 
+        // A workspace loads its theme after applying its extension exclusions.
+        if state.workspace_root.is_none() {
+            let configured = state.settings.workbench_color_theme.clone();
+            state.set_theme(&configured);
+        }
         Ok(state)
     }
 
@@ -1126,6 +1131,7 @@ impl VsrAppState {
         self.container_shell = None;
         self.folders = folders;
         self.workspace_root = Some(canonical.clone());
+        self.reload_extension_scope();
         self.reload_launch_profiles();
         self.reset_lsp_folders();
 
@@ -3700,13 +3706,27 @@ impl VsrAppState {
 
     /// Refreshes the extension registry, optionally including `~/.vscode/extensions` read-only.
     pub fn refresh_extensions(&mut self) {
+        let active_theme =
+            self.extensions.all_themes().iter().any(|(_, t)| t.label == self.theme.name);
         let mut registry = ExtensionRegistry::new();
         registry.scan_default_dirs(&self.paths.extensions_dir(), self.include_vscode_extensions);
         self.extensions = registry;
+        self.reload_extension_scope();
+        if active_theme {
+            self.refresh_extension_theme();
+        }
         self.log_buffer.push_info(
             "extensions",
             format!("Scanned {} extension(s)", self.extensions.extensions().len()),
         );
+    }
+
+    pub(crate) fn refresh_extension_theme(&mut self) {
+        // Keep an unsaved settings draft intact when reloading or falling back from a theme.
+        let draft = std::mem::take(&mut self.raw_settings_draft);
+        let name = self.theme.name.clone();
+        self.set_theme(&name);
+        self.raw_settings_draft = draft;
     }
 
     /// Spawns a new integrated terminal tab configured with the current workspace root and font/shell.

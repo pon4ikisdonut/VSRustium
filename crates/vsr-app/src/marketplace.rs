@@ -2,7 +2,11 @@
 mod registry;
 
 use crate::{
-    install::{self, dependencies::Declarations},
+    install::{
+        self,
+        dependencies::Declarations,
+        workspace::{disabled_label, Scope},
+    },
     state::Overlay,
     VsrAppState,
 };
@@ -76,7 +80,7 @@ impl Review {
         }
     }
 
-    fn show(&self, ui: &mut egui::Ui) -> bool {
+    fn show(&self, ui: &mut egui::Ui, registry: &ExtensionRegistry) -> bool {
         let verb = match self {
             Self::Install(candidate, current) => {
                 let verb = if current.is_some() { "Update" } else { "Install" };
@@ -84,8 +88,8 @@ impl Review {
                 if let Some(old) = current {
                     ui.label(format!("{} → {}", old.manifest.version, candidate.version));
                     ui.label("The new package replaces the installed folder, including any local changes.");
-                    if !old.enabled {
-                        ui.weak("This extension will remain disabled.");
+                    if let Some(status) = disabled_label(registry, old) {
+                        ui.weak(format!("After update · {status}"));
                     }
                 } else {
                     ui.label(format!("Version {}", candidate.version));
@@ -123,6 +127,7 @@ impl Review {
             Self::Uninstall(current) => {
                 ui.heading(format!("Uninstall {} {}?", current.id, current.manifest.version));
                 ui.label("This removes the installed folder and any local changes inside it.");
+                ui.weak("This also clears this package's workspace exclusions in this profile.");
                 ui.label(current.path.display().to_string());
                 "Uninstall"
             }
@@ -136,6 +141,7 @@ enum Outcome {
     Found(Vec<Item>),
     Local(Candidate),
     Changed(Box<install::Change>),
+    Workspace { scope: Scope, id: String, message: String },
 }
 type Task = Arc<Mutex<mpsc::Receiver<Result<Outcome>>>>;
 
@@ -155,6 +161,22 @@ fn id() -> egui::Id {
 
 pub(crate) fn registry_revision(ctx: &egui::Context) -> u64 {
     ctx.data(|d| d.get_temp(id().with("registry_revision")).unwrap_or_default())
+}
+
+fn contributes_active_theme(state: &VsrAppState, id: &str) -> bool {
+    state.extensions.local(id).is_some_and(|ext| {
+        state.extensions.is_enabled(ext)
+            && ext.manifest.contributes.themes.iter().any(|t| t.label == state.theme.name)
+    })
+}
+
+fn registry_changed(state: &mut VsrAppState, ctx: &egui::Context, active_theme: bool) {
+    state.reload_extension_scope();
+    let revision = registry_revision(ctx).wrapping_add(1);
+    ctx.data_mut(|d| d.insert_temp(id().with("registry_revision"), revision));
+    if active_theme {
+        state.refresh_extension_theme();
+    }
 }
 
 impl Browser {
@@ -215,10 +237,7 @@ impl Browser {
 
     fn finish(&mut self, state: &mut VsrAppState, ctx: &egui::Context, change: install::Change) {
         let install::Change { id, package, message, cleanup_warning } = change;
-        let active_theme = state.extensions.local(&id).is_some_and(|ext| {
-            ext.enabled
-                && ext.manifest.contributes.themes.iter().any(|t| t.label == state.theme.name)
-        });
+        let active_theme = contributes_active_theme(state, &id);
         if let Some(ext) = &package {
             ctx.data_mut(|d| {
                 d.insert_temp(
@@ -233,16 +252,11 @@ impl Browser {
             state.extensions_selected_id = None;
         }
         state.extensions.update_local(&id, package);
-        let revision = registry_revision(ctx).wrapping_add(1);
-        ctx.data_mut(|d| d.insert_temp(self::id().with("registry_revision"), revision));
-        if active_theme {
-            // Keep an unsaved settings draft intact when reloading or falling back from a theme.
-            let draft = std::mem::take(&mut state.raw_settings_draft);
-            let name = state.theme.name.clone();
-            state.set_theme(&name);
-            state.raw_settings_draft = draft;
-        }
+        registry_changed(state, ctx, active_theme);
         self.message = message;
+        if state.extensions.local(&id).is_some_and(|ext| state.extensions.workspace_disabled(ext)) {
+            self.message.push_str(". Disabled in this workspace.");
+        }
         if let Some(path) = cleanup_warning {
             self.level = Some(NotificationLevel::Warning);
             self.message.push_str(&format!(". Could not remove the backup at {}", path.display()));
@@ -265,6 +279,15 @@ impl Browser {
             }
             Ok(Ok(Outcome::Local(candidate))) => self.review(state, candidate),
             Ok(Ok(Outcome::Changed(change))) => self.finish(state, ctx, *change),
+            Ok(Ok(Outcome::Workspace { scope, id, message })) => {
+                if Scope::capture(state).as_ref() == Ok(&scope) {
+                    let active_theme = contributes_active_theme(state, &id);
+                    registry_changed(state, ctx, active_theme);
+                    self.message = message;
+                } else {
+                    self.message = format!("Updated {id} in the previous workspace.");
+                }
+            }
         }
         self.task = None;
     }
@@ -288,6 +311,7 @@ pub(crate) fn poll_background(state: &mut VsrAppState, ctx: &egui::Context) {
 
 pub(crate) enum Action {
     Toggle,
+    ToggleWorkspace,
     Check,
     Uninstall,
 }
@@ -322,8 +346,36 @@ pub(crate) fn manage(
     let Some(mut browser) = available(state, ctx) else { return };
     match action {
         Action::Toggle => {
+            if ext.enabled && install::managed(&state.paths.data_dir, &ext) {
+                crate::host::before_disable(state, &ext.id);
+            }
             let data = state.paths.data_dir.clone();
             browser.change(move || install::toggle(&data, ext));
+        }
+        Action::ToggleWorkspace => {
+            let data = state.paths.data_dir.clone();
+            let target = Scope::capture(state).and_then(|scope| {
+                if !install::managed(&data, &ext) {
+                    Err("Only installed VSRustium packages can be changed")
+                } else if state.extension_scope_error.is_some() {
+                    Err("Cannot read workspace extension settings. Refresh Extensions and try again.")
+                } else {
+                    Ok(scope)
+                }
+            });
+            match target {
+                Err(reason) => state.toast(NotificationLevel::Warning, reason),
+                Ok(scope) => {
+                    let was_disabled = state.extensions.workspace_disabled(&ext);
+                    if !was_disabled {
+                        crate::host::before_disable(state, &ext.id);
+                    }
+                    browser.start("Changing workspace enablement…", move || {
+                        let message = scope.toggle(&data, &ext, was_disabled)?;
+                        Ok(Outcome::Workspace { scope, id: ext.id, message })
+                    });
+                }
+            }
         }
         Action::Check => {
             browser.lookup(&ext.id);
@@ -353,7 +405,7 @@ fn result_row(ui: &mut egui::Ui, state: &VsrAppState, item: &Item) -> bool {
         ui.strong(&item.id);
         ui.weak(&item.version);
         let verb = if let Some(current) = state.extensions.local(&item.id) {
-            let status = if current.enabled { "Installed" } else { "Disabled" };
+            let status = disabled_label(&state.extensions, current).unwrap_or("Installed");
             ui.label(format!("{status} {}", current.manifest.version));
             if !install::managed(&state.paths.data_dir, current)
                 || !install::newer(&item.version, &current.manifest.version)
@@ -428,7 +480,7 @@ pub(crate) fn show(state: &mut VsrAppState, ctx: &egui::Context) {
     let dialog = egui::Modal::new(id()).show(ctx, |ui| {
         ui.set_width((ctx.screen_rect().width() - 72.).clamp(240., 680.));
         if let Some(review) = browser.review.take() {
-            if review.show(ui) {
+            if review.show(ui, &state.extensions) {
                 let data = state.paths.data_dir.clone();
                 browser.change(move || review.apply(&data));
             } else if ui.button("Cancel").clicked() {

@@ -1,6 +1,8 @@
 //! Inspect package relationships without fetching or activating anything.
 //! Only required dependencies participate in the graph. Pack members are suggestions.
-use super::{lock_for_host, managed, read_manifest, valid_id, PackageLock};
+use super::{
+    lock_for_host, managed, read_manifest, valid_id, workspace::disabled_label, PackageLock,
+};
 use anyhow::{ensure, Context, Result};
 use serde_json::Value;
 use std::{
@@ -56,7 +58,7 @@ impl Declarations {
 pub(crate) enum Status {
     Installed,
     Code,
-    Disabled,
+    Disabled(&'static str),
     Missing,
     External,
     Unmanaged,
@@ -67,7 +69,7 @@ impl Status {
     pub fn label(self) -> &'static str {
         match self {
             Self::Installed | Self::Code => "Installed",
-            Self::Disabled => "Disabled",
+            Self::Disabled(label) => label,
             Self::Missing => "Missing",
             Self::External => "VS Code only",
             Self::Unmanaged => "Unmanaged or ambiguous",
@@ -117,7 +119,11 @@ impl Report {
         for entry in &self.required {
             let ext =
                 registry.local(&entry.id).context("Refresh Extensions to check dependencies")?;
-            ensure!(ext.enabled && managed(data, ext), "Unavailable dependency {}", entry.id);
+            ensure!(
+                registry.is_enabled(ext) && managed(data, ext),
+                "Unavailable dependency {}",
+                entry.id
+            );
             locks.push(
                 lock_for_host(data, &ext.path)?.context("Dependency is outside the registry")?,
             );
@@ -166,8 +172,8 @@ impl Snapshot {
                     || packages.get(&key).is_some_and(|p| p.status != Status::External)
                 {
                     Status::Unmanaged
-                } else if !ext.enabled {
-                    Status::Disabled
+                } else if let Some(label) = disabled_label(registry, ext) {
+                    Status::Disabled(label)
                 } else if ext.manifest.extra.contains_key("main")
                     || ext.manifest.extra.contains_key("browser")
                 {
@@ -302,7 +308,7 @@ mod tests {
         add(&mut registry, "common", &[], false);
         let view = report(&registry, &root).unwrap();
         assert!(view.check().is_err());
-        assert_eq!(view.required[1].status, Status::Disabled);
+        assert_eq!(view.required[1].status, Status::Disabled("Disabled (Profile)"));
         registry.update_local("test.common", None);
         assert_eq!(report(&registry, &root).unwrap().required[1].status, Status::Missing);
     }

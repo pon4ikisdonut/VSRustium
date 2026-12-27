@@ -89,6 +89,7 @@ impl VsrAppState {
         if let Some(tree) = &mut self.file_tree {
             tree.promote_to_workspace();
         }
+        self.reload_extension_scope();
         self.reload_workspace_settings();
         self.reload_launch_profiles();
         self.record_workspace();

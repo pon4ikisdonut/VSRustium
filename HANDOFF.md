@@ -38,6 +38,7 @@ These changes are on `dev`. No new Cargo dependencies are required. See the [cha
 
 - **Workspace files** — `multi/file.rs` binds each folder object to its canonical directory. `multi/layout.rs` patches spans from the shared `jsonc.rs` scanner. A workspace save rechecks source and destination under the destination lock. Keep the BOM, mixed comments, vanished roots, link retargeting and open-editor tests in `multi/tests/metadata.rs`. Changes outside `folders` carry over from disk. A comment inside a deleted object leaves with it.
 - **Python test coverage** — `testing/coverage/selection.rs` captures the provider, local root and exact test locations. `testing/runner/measured.rs` uses an isolated Python driver with a 120-second timeout and private results outside the project. It disables pytest addopts, cov, cacheprovider and xdist. Use `VSRUSTIUM_TEST_COVERAGE_PYTHON` with pytest and coverage.py to test a single parameter, a failing group and stale results.
+- **Workspace extensions** — `install/workspace.rs` stores exclusions by canonical local folder or workspace file in the profile’s `data/extension-workspaces-v1.json` (1 MiB limit). Package and scope locks protect required dependencies. An unreadable file blocks managed packages for the selected project. Updates preserve exclusions, uninstall clears the package ID. Recheck `install::workspace`, `host::snapshot_tests` and the sidebar with Node enabled. Extension code still runs with user permissions.
 
 ## First ten minutes in a new checkout
 

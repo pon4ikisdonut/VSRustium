@@ -236,3 +236,116 @@ fn crossing_workspaces_aborts_preflight_and_oversized_input_is_not_sent() -> Res
     assert!(state.host.pending.is_none());
     Ok(())
 }
+
+fn managed(
+    state: &VsrAppState,
+    name: &str,
+    required: &[&str],
+) -> Result<vsr_lsp::InstalledExtension> {
+    let source = tempfile::tempdir()?;
+    fs::write(
+        source.path().join("package.json"),
+        json!({
+            "name":name, "publisher":"demo", "version":"1.0.0", "main":"./index.js",
+            "extensionDependencies":required, "extensionPack":["demo.optional"]
+        })
+        .to_string(),
+    )?;
+    fs::write(source.path().join("index.js"), FIXTURE)?;
+    Ok(crate::install::install_folder(source.path(), &state.paths.data_dir, None, None)?
+        .package
+        .unwrap())
+}
+
+#[test]
+fn workspace_locks_protect_the_entire_required_graph_without_blocking_other_projects() -> Result<()>
+{
+    let temp = tempfile::tempdir()?;
+    let mut state = isolated(temp.path())?;
+    let data = state.paths.data_dir.clone();
+    let leaf = managed(&state, "leaf", &[])?;
+    managed(&state, "middle", &["Demo.LEAF"])?;
+    let parent = managed(&state, "parent", &["demo.middle"])?;
+    let optional = managed(&state, "optional", &[])?;
+    let project = |state: &mut VsrAppState, name: &str| -> Result<Scope> {
+        let root = temp.path().join(name);
+        fs::create_dir(&root)?;
+        state.open_folder(&root);
+        Ok(Scope::capture(state).unwrap())
+    };
+    let b = project(&mut state, "B")?;
+    let a = project(&mut state, "A")?;
+    let prepare = |scope: &Scope| Launch::prepare(&data, parent.path.clone(), Some(scope));
+    let checking = prepare(&a)?;
+    assert_eq!(checking.locks.len(), 3);
+    assert!(a.toggle(&data, &leaf, false).is_err());
+    assert!(a.toggle(&data, &parent, false).is_err());
+    b.toggle(&data, &leaf, false)?;
+    a.toggle(&data, &optional, false)?;
+    assert!(prepare(&b).unwrap_err().to_string().contains("demo.leaf"));
+    assert!(prepare(&a).is_ok());
+    drop(checking);
+    a.toggle(&data, &leaf, false)?;
+    state.refresh_extensions();
+    let report = Snapshot::capture(&data, &state.extensions, &parent.manifest).resolve()?;
+    assert!(report.check().unwrap_err().to_string().contains("Disabled (Workspace)"));
+    assert_eq!(report.pack[0].status.label(), "Disabled (Workspace)");
+    assert!(prepare(&a).unwrap_err().to_string().contains("demo.leaf"));
+    a.toggle(&data, &leaf, true)?;
+    a.toggle(&data, &parent, false)?;
+    assert!(prepare(&a).unwrap_err().to_string().contains("demo.parent"));
+    // Selecting the package folder directly follows the same check as the installed card.
+    run_folder(&mut state, &parent.path);
+    let result = state.host.checking.take().unwrap().result.recv_timeout(Duration::from_secs(8))?;
+    assert!(result.unwrap_err().to_string().contains("disabled in this workspace"));
+    assert!(state.host.process.is_none());
+    Ok(())
+}
+
+#[test]
+fn disabling_a_workspace_dependency_revokes_running_commands_and_pending_edits() -> Result<()> {
+    use crate::marketplace::{self, Action};
+    if !with_node() {
+        return Ok(());
+    }
+    let temp = tempfile::tempdir()?;
+    let mut state = isolated(temp.path())?;
+    let root = temp.path().join("project");
+    fs::create_dir(&root)?;
+    state.open_folder(&root);
+    let dependency = managed(&state, "child", &[])?;
+    let parent = managed(&state, "parent", &["demo.child"])?;
+    state.refresh_extensions();
+    state.new_untitled_tab();
+    state.active_doc_mut().unwrap().insert_text("unchanged");
+    let scope = Scope::capture(&state).unwrap();
+    let ctx = egui::Context::default();
+    let launch = Launch::prepare(&state.paths.data_dir, parent.path, Some(&scope))?;
+    state.host = Host {
+        process: Some(Process::spawn()?),
+        package_locks: launch.locks,
+        workspace: Some(Workspace::capture(&state)),
+        ..Host::default()
+    };
+    submit(&mut state, launch.request)?;
+    wait(&mut state, &ctx);
+    assert!(state.host.commands.iter().any(|(id, _)| id == "prefix"));
+    execute(&mut state, "prefix");
+    assert!(state.host.pending.is_some());
+    for disabled in [true, false] {
+        marketplace::manage(&mut state, &ctx, dependency.clone(), Action::ToggleWorkspace);
+        assert!(state.host.process.is_none() && state.host.pending.is_none());
+        assert!(state.host.commands.is_empty() && state.host.checking.is_none());
+        let start = Instant::now();
+        while marketplace::busy(&ctx) {
+            marketplace::poll_background(&mut state, &ctx);
+            assert!(start.elapsed() < Duration::from_secs(10));
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(state.extensions.workspace_disabled(&dependency), disabled);
+        poll(&mut state, &ctx);
+        assert!(state.host.process.is_none() && state.host.checking.is_none());
+        assert_eq!(state.active_doc().unwrap().buffer.text(), "unchanged");
+    }
+    Ok(())
+}
