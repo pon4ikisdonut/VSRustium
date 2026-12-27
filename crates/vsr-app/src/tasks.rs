@@ -19,6 +19,7 @@ struct Picker {
     root: PathBuf,
     file: Option<PathBuf>,
     tasks: Arc<[Value]>,
+    defaults: Arc<Value>,
     selected: usize,
     preview: Result<Arc<Task>, String>,
     build_only: bool,
@@ -32,7 +33,46 @@ struct Task {
     env: Vec<(String, String)>,
 }
 
-fn read_tasks(root: &Path) -> Result<Vec<Value>, String> {
+const PLATFORM: &str = if cfg!(windows) {
+    "windows"
+} else if cfg!(target_os = "macos") {
+    "osx"
+} else {
+    "linux"
+};
+
+// Resolve only the selected entry. Duplicating global options for every task
+// could turn a small tasks.json into a very large allocation.
+fn task_config(defaults: &Value, task: &Value, platform: &str) -> Result<Value, String> {
+    let mut result = serde_json::json!({});
+    for source in [defaults, task] {
+        for layer in std::iter::once(source).chain(source.get(platform)) {
+            if !layer.is_object() {
+                return Err(format!("Expected task and {platform} settings to be objects"));
+            }
+            for key in ["type", "command", "args", "dependsOn"] {
+                if let Some(value) = layer.get(key) {
+                    result[key] = value.clone();
+                }
+            }
+            if let Some(options) = layer.get("options") {
+                for (key, value) in options.as_object().ok_or("Expected an options object")? {
+                    if key == "env" {
+                        for (name, entry) in value.as_object().ok_or("Expected an env object")? {
+                            result["options"]["env"][name] = entry.clone();
+                        }
+                    } else {
+                        result["options"][key] = value.clone();
+                    }
+                }
+            }
+        }
+    }
+    result["label"] = task["label"].clone();
+    Ok(result)
+}
+
+fn read_tasks(root: &Path) -> Result<(Value, Vec<Value>), String> {
     let path = root.join(".vscode/tasks.json");
     let metadata = path.metadata().map_err(|error| format!("{}: {error}", path.display()))?;
     if !metadata.is_file() {
@@ -61,12 +101,12 @@ fn read_tasks(root: &Path) -> Result<Vec<Value>, String> {
             return Err(format!("Duplicate task label {label:?}"));
         }
     }
-    Ok(tasks)
+    Ok((document, tasks))
 }
 
 impl Picker {
     fn load(root: PathBuf, file: Option<PathBuf>, build_only: bool) -> Result<Self, String> {
-        let mut tasks = read_tasks(&root)?;
+        let (defaults, mut tasks) = read_tasks(&root)?;
         if build_only {
             tasks.retain(|task| task["group"] == "build" || task["group"]["kind"] == "build");
         }
@@ -80,23 +120,37 @@ impl Picker {
         }
         let selected =
             tasks.iter().position(|task| task["group"]["isDefault"] == true).unwrap_or(0);
-        let preview = Task::resolve(&tasks[selected], &root, file.as_deref()).map(Arc::new);
-        Ok(Self { root, file, tasks: tasks.into(), selected, preview, build_only })
+        let preview =
+            Task::resolve(&defaults, &tasks[selected], &root, file.as_deref()).map(Arc::new);
+        Ok(Self {
+            root,
+            file,
+            defaults: Arc::new(defaults),
+            tasks: tasks.into(),
+            selected,
+            preview,
+            build_only,
+        })
     }
 
     fn select(&mut self, index: usize) {
         self.selected = index;
         self.preview =
-            Task::resolve(&self.tasks[index], &self.root, self.file.as_deref()).map(Arc::new);
+            Task::resolve(&self.defaults, &self.tasks[index], &self.root, self.file.as_deref())
+                .map(Arc::new);
     }
 }
 
 impl Task {
-    fn resolve(task: &Value, root: &Path, file: Option<&Path>) -> Result<Self, String> {
-        for field in ["dependsOn", "linux", "windows", "osx"] {
-            if task.get(field).is_some() {
-                return Err(format!("Unsupported task option {field:?}"));
-            }
+    fn resolve(
+        defaults: &Value,
+        task: &Value,
+        root: &Path,
+        file: Option<&Path>,
+    ) -> Result<Self, String> {
+        let task = task_config(defaults, task, PLATFORM)?;
+        if task.get("dependsOn").is_some() {
+            return Err("Unsupported task option dependsOn".into());
         }
         let mut remaining = MAX_BYTES as usize;
         let mut expand = |value: &Value| {
@@ -142,6 +196,15 @@ impl Task {
         }
         let (executable, args) = match task["type"].as_str() {
             Some("process") => (command, args),
+            Some("shell") if cfg!(windows) => {
+                let mut script = command;
+                for arg in args {
+                    script.push_str(" '");
+                    script.push_str(&arg.replace('\'', "''"));
+                    script.push('\'');
+                }
+                ("powershell.exe".into(), vec!["-NoProfile".into(), "-Command".into(), script])
+            }
             Some("shell") => {
                 let mut script = command;
                 for arg in args {
@@ -311,6 +374,45 @@ mod tests {
     }
 
     #[test]
+    fn resolves_platform_defaults_and_task_overrides_for_all_hosts() {
+        let defaults = json!({
+            "type":"process","command":"default","args":["one"],
+            "options":{"cwd":".vscode","env":{"A":"keep","B":"replace"}},
+            "linux":{"command":"linux","options":{"env":{"B":"linux"}}},
+            "windows":{"command":"windows"},
+            "osx":{"command":"osx"}
+        });
+        let task = json!({"label":"Build","args":["two"],"options":{"env":{"C":"task"}},
+            "windows":{"args":[],"command":"custom.exe","options":{"env":{"B":"win"}}}});
+        let linux = task_config(&defaults, &task, "linux").unwrap();
+        assert_eq!(linux["options"]["env"], json!({"A":"keep","B":"linux","C":"task"}));
+        assert_eq!(linux["args"], json!(["two"]));
+        assert_eq!(linux["command"], "linux");
+        let windows = task_config(&defaults, &task, "windows").unwrap();
+        assert_eq!(windows["args"], json!([]));
+        assert_eq!(windows["command"], "custom.exe");
+        assert_eq!(windows["options"]["cwd"], ".vscode");
+        assert_eq!(windows["options"]["env"]["B"], "win");
+        assert_eq!(task_config(&defaults, &task, "osx").unwrap()["command"], "osx");
+        assert!(task_config(&defaults, &json!({"linux":true}), "linux").is_err());
+    }
+
+    #[test]
+    fn picker_expands_inherited_command_environment_and_cwd() {
+        let root = workspace(
+            r#"{"version":"2.0.0","type":"process","command":"cargo",
+            "options":{"cwd":".vscode","env":{"ROOT":"${workspaceFolder}"}},
+            "tasks":[{"label":"Check","args":["check"]}]}"#,
+        );
+        let picker = Picker::load(root.path().to_owned(), None, false).unwrap();
+        let task = picker.preview.unwrap();
+        assert_eq!(task.executable, "cargo");
+        assert_eq!(task.args, ["check"]);
+        assert_eq!(task.cwd, root.path().join(".vscode"));
+        assert_eq!(task.env[0].1, root.path().to_str().unwrap());
+    }
+
+    #[test]
     fn rejects_invalid_and_unsupported_tasks() {
         let root = workspace(r#"{"version":"2.0.0","tasks":[{"label":"A"},{"label":"A"}]}"#);
         assert!(read_tasks(root.path()).is_err());
@@ -320,7 +422,7 @@ mod tests {
             json!({"label":"A","type":"shell","command":"${file}"}),
             json!({"label":"A","type":"shell","command":"${command:other}"}),
         ] {
-            assert!(Task::resolve(&task, root.path(), None).is_err());
+            assert!(Task::resolve(&json!({}), &task, root.path(), None).is_err());
         }
     }
 
@@ -350,6 +452,7 @@ mod tests {
         for kind in ["shell", "process"] {
             let argument = "a b'$(echo unsafe)";
             let task = Task::resolve(
+                &json!({}),
                 &json!({
                     "label": "Print", "type": kind, "command": "/usr/bin/printf",
                     "args": ["%s", argument]
