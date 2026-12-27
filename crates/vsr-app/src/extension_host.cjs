@@ -2,95 +2,251 @@
 const Module = require('node:module');
 const path = require('node:path');
 const {pathToFileURL} = require('node:url');
+const {AsyncLocalStorage} = require('node:async_hooks');
 const send = process.stdout.write.bind(process.stdout);
 process.stdout.write = process.stderr.write.bind(process.stderr);
 const commands = new Map(), subscriptions = [];
-let extension, messages, editor, edited, titles;
+// A callback can outlive its command. Keep each snapshot and edit state separate.
+const calls = new AsyncLocalStorage();
+let extension, titles, previous;
+
 class Position {
-  constructor(line, character) { Object.assign(this,{line,character}); }
+  constructor(line, character) { Object.assign(this, {line, character}); }
+  isBefore(p) { return this.line < p.line || (this.line === p.line && this.character < p.character); }
+  isEqual(p) { return this.line === p.line && this.character === p.character; }
 }
 class Range {
-  constructor(a,b,c,d) {
-    this.start = typeof a === 'number' ? new Position(a,b) : a;
-    this.end = typeof a === 'number' ? new Position(c,d) : b;
+  constructor(a, b, c, d) {
+    const start = typeof a === 'number' ? new Position(a, b) : a;
+    const end = typeof a === 'number' ? new Position(c, d) : b;
+    const reverse = Position.prototype.isBefore.call(end, start);
+    this.start = reverse ? end : start;
+    this.end = reverse ? start : end;
   }
+  get isEmpty() { return Position.prototype.isEqual.call(this.start, this.end); }
+  get isSingleLine() { return this.start.line === this.end.line; }
 }
 class Selection extends Range {
-  constructor(anchor,active) {
-    const forward = anchor.line < active.line || (anchor.line===active.line && anchor.character<=active.character);
-    super(forward ? anchor : active, forward ? active : anchor);
-    Object.assign(this,{anchor,active,isEmpty:anchor.line===active.line && anchor.character===active.character});
+  constructor(a, b, c, d) {
+    const anchor = typeof a === 'number' ? new Position(a, b) : a;
+    const active = typeof a === 'number' ? new Position(c, d) : b;
+    super(anchor, active);
+    Object.assign(this, {anchor, active});
   }
 }
-const Uri = {file:fsPath=>({fsPath,scheme:'file',path:fsPath,toString:()=>pathToFileURL(fsPath).href})};
-const notify = async text => {messages.push(String(text).slice(0,4096));};
-const api = {
-  Position,Range,Selection,Uri,
-  window:{get activeTextEditor(){return editor;},showInformationMessage:notify,showWarningMessage:notify,showErrorMessage:notify},
-  workspace:{},
-  commands:{
-    registerCommand(id,fn,receiver){
-      if(typeof id!=='string'||typeof fn!=='function'||commands.has(id)) throw Error('Invalid or duplicate command');
-      commands.set(id,fn.bind(receiver));
-      return {dispose:()=>commands.delete(id)};
+class Disposable {
+  constructor(release) { this.release = release; }
+  dispose() {
+    const release = this.release;
+    this.release = undefined;
+    release?.();
+  }
+}
+const Uri = {file:fsPath => ({fsPath, scheme:'file', path:fsPath, toString:() => pathToFileURL(fsPath).href})};
+const EndOfLine = {LF:1, CRLF:2};
+// Unicode-mode regexes match unpaired surrogates only. Rust strings require
+// valid UTF-8. Clean display text, but reject any edit that would lose data.
+const display = text => String(text).replace(/[\ud800-\udfff]/gu, '\ufffd');
+async function notify(text) {
+  const messages = calls.getStore()?.messages;
+  if (messages && messages.length < 8) messages.push(display(String(text).slice(0, 4096)));
+}
+function channel() {
+  const listeners = new Set();
+  const report = error => notify('Extension listener failed: ' + error);
+  return {
+    subscribe(fn, receiver, disposables) {
+      const bound = fn.bind(receiver);
+      const item = new Disposable(() => listeners.delete(bound));
+      disposables?.push(item);
+      listeners.add(bound);
+      return item;
     },
-    async executeCommand(id,...args){
-      if(!commands.has(id)) throw Error('Unknown extension command '+id);
+    fire(event) {
+      for (const listener of [...listeners]) {
+        if (!listeners.has(listener)) continue;
+        try { Promise.resolve(listener(event)).catch(report); }
+        catch (error) { report(error); }
+      }
+    }
+  };
+}
+const active = channel(), changed = channel();
+const api = {
+  Position, Range, Selection, Uri, EndOfLine, Disposable,
+  window: {
+    get activeTextEditor() { return calls.getStore()?.editor; },
+    onDidChangeActiveTextEditor:active.subscribe,
+    showInformationMessage:notify, showWarningMessage:notify, showErrorMessage:notify
+  },
+  workspace: {
+    get workspaceFolders() { return calls.getStore()?.folders; },
+    onDidChangeTextDocument:changed.subscribe,
+    getWorkspaceFolder(uri) {
+      if (uri?.scheme !== 'file' || !path.isAbsolute(uri.fsPath)) return;
+      let best;
+      for (const folder of api.workspace.workspaceFolders || []) {
+        const rel = path.relative(folder.uri.fsPath, uri.fsPath);
+        if (rel === '..' || rel.startsWith('..' + path.sep) || path.isAbsolute(rel)) continue;
+        if (!best || folder.uri.fsPath.length > best.uri.fsPath.length) best = folder;
+      }
+      return best;
+    }
+  },
+  commands: {
+    registerCommand(id, fn, receiver) {
+      if (typeof id !== 'string' || display(id) !== id || typeof fn !== 'function' || commands.has(id)) throw Error('Invalid or duplicate command');
+      const bound = fn.bind(receiver);
+      commands.set(id, bound);
+      return new Disposable(() => { if (commands.get(id) === bound) commands.delete(id); });
+    },
+    registerTextEditorCommand(id, fn, receiver) {
+      if (typeof fn !== 'function') throw Error('Invalid editor command');
+      return api.commands.registerCommand(id, async (...args) => {
+        const editor = api.window.activeTextEditor;
+        if (editor) await editor.edit(edit => fn.call(receiver, editor, edit, ...args));
+      });
+    },
+    async executeCommand(id, ...args) {
+      if (!commands.has(id)) throw Error('Unknown extension command ' + id);
       return commands.get(id)(...args);
     },
-    async getCommands(){return [...commands.keys()];}
+    async getCommands() { return [...commands.keys()]; }
   }
 };
 const load = Module._load;
-Module._load = function(id,...args){return id==='vscode'?api:load.call(this,id,...args);};
-function snapshot(doc){
-  if(!doc) return;
-  const text=doc.text, lines=text.split('\n'), offsets=[0];
-  for(let i=0;i<lines.length-1;i++) offsets.push(offsets[i]+lines[i].length+1);
-  function offsetAt(p){
-    if(!Number.isInteger(p.line)||!Number.isInteger(p.character)||p.line<0||p.line>=lines.length||p.character<0) throw Error('Invalid position');
-    return offsets[p.line]+Math.min(p.character,lines[p.line].replace(/\r$/,'').length);
+Module._load = function(id, ...args) { return id === 'vscode' ? api : load.call(this, id, ...args); };
+
+function snapshot(doc) {
+  if (!doc) return;
+  // JS indices count UTF-16 code units. Ranges exclude the complete CRLF.
+  const text = doc.text, starts = [0];
+  for (let i = 0; i < text.length; ++i) {
+    if (text[i] === '\n' || (text[i] === '\r' && text[i + 1] !== '\n')) starts.push(i + 1);
   }
-  function positionAt(n){
-    n=Math.max(0,Math.min(text.length,n));
-    const line=offsets.findLastIndex(x=>x<=n);
-    return new Position(line,n-offsets[line]);
+  function lineEnd(line) {
+    if (line + 1 === starts.length) return text.length;
+    const end = starts[line + 1] - 1;
+    return text[end] === '\n' && text[end - 1] === '\r' ? end - 1 : end;
   }
-  const pos=i=>positionAt(Array.from(text).slice(0,i).join('').length);
-  const selection=new Selection(pos(doc.anchor),pos(doc.head));
-  return {selection,selections:[selection],document:{
-    fileName:doc.path||'',uri:doc.path?Uri.file(doc.path):undefined,isUntitled:!doc.path,
-    languageId:doc.language,version:doc.version,lineCount:lines.length,offsetAt,positionAt,
-    getText:r=>r?text.slice(offsetAt(r.start),offsetAt(r.end)):text
-  },async edit(fn){
-    if(edited!==undefined) throw Error('Only one edit transaction per command is supported');
-    const edits=[];
-    const replace=(range,str)=>edits.push([offsetAt(range.start),offsetAt(range.end),String(str)]);
-    fn({replace,delete:r=>replace(r,''),insert:(p,s)=>replace(new Range(p,p),s)});
-    let end=text.length,result=text;
-    for(const [a,b,s] of edits.sort((x,y)=>y[0]-x[0])){
-      if(b>end||a>b) throw Error('Overlapping edits');
-      result=result.slice(0,a)+s+result.slice(b); end=a;
+  function offsetAt(p) {
+    if (!Number.isInteger(p.line) || !Number.isInteger(p.character) || p.line < 0 || p.line >= starts.length || p.character < 0) throw Error('Invalid position');
+    return Math.min(starts[p.line] + p.character, lineEnd(p.line));
+  }
+  function positionAt(n) {
+    n = Math.max(0, Math.min(text.length, Math.floor(n)));
+    let low = 0, high = starts.length;
+    while (high - low > 1) {
+      const mid = (low + high) >>> 1;
+      if (starts[mid] <= n) low = mid;
+      else high = mid;
     }
-    edited=result; return true;
-  }};
+    return new Position(low, Math.min(n, lineEnd(low)) - starts[low]);
+  }
+  function lineAt(value) {
+    const line = typeof value === 'number' ? value : value.line;
+    if (!Number.isInteger(line) || line < 0 || line >= starts.length) throw RangeError('Invalid line');
+    const content = text.slice(starts[line], lineEnd(line));
+    const first = content.search(/\S|$/);
+    const range = new Range(line, 0, line, content.length);
+    return {
+      lineNumber:line, text:content, range, firstNonWhitespaceCharacterIndex:first,
+      isEmptyOrWhitespace:first === content.length,
+      rangeIncludingLineBreak:line + 1 < starts.length ? new Range(line, 0, line + 1, 0) : range
+    };
+  }
+  // Rust cursor indices count Unicode scalar values, including both CR and LF.
+  function cursor(chars) {
+    let i = 0;
+    while (chars-- > 0 && i < text.length) i += text.codePointAt(i) > 65535 ? 2 : 1;
+    return positionAt(i);
+  }
+  const selection = new Selection(cursor(doc.anchor), cursor(doc.head));
+  const document = {
+    fileName:doc.path || '', uri:doc.path ? Uri.file(doc.path) : undefined, isUntitled:!doc.path,
+    languageId:doc.language, version:doc.version, isDirty:!!doc.dirty,
+    eol:doc.eol === '\r\n' ? EndOfLine.CRLF : EndOfLine.LF,
+    lineCount:starts.length, lineAt, offsetAt, positionAt,
+    getText:r => r ? text.slice(offsetAt(r.start), offsetAt(r.end)) : text
+  };
+  return {
+    selection, selections:[selection], document,
+    async edit(fn) {
+      const call = calls.getStore();
+      if (!call?.canEdit || call.editor !== this) return false;
+      if (call.edited !== undefined) throw Error('Only one edit transaction per command is supported');
+      const edits = [];
+      let open = true, result;
+      const replace = (target, value) => {
+        if (!open) throw Error('Edit builder expired');
+        const range = target.start ? target : new Range(target, target);
+        edits.push([offsetAt(range.start), offsetAt(range.end), String(value)]);
+      };
+      try { result = fn({replace, delete:r => replace(r, ''), insert:(p,s) => replace(new Range(p,p), s)}); }
+      finally { open = false; }
+      if (result?.then) await result;
+      if (!edits.length) return true;
+      if (call.edited !== undefined) throw Error('Only one edit transaction per command is supported');
+      const parts = [];
+      let end = 0;
+      for (const [a, b, s] of edits.sort((x,y) => x[0] - y[0] || x[1] - y[1])) {
+        if (a < end || a > b) throw Error('Overlapping edits');
+        parts.push(text.slice(end, a), s);
+        end = b;
+      }
+      parts.push(text.slice(end));
+      const updated = parts.join('');
+      if (/[\ud800-\udfff]/u.test(updated)) throw Error('Edit produces invalid UTF-16');
+      call.edited = updated;
+      return true;
+    }
+  };
 }
-async function handle(request){
-  messages=[]; edited=undefined; editor=snapshot(request.doc);
-  api.workspace.workspaceFolders=request.folders?.length ? request.folders.map(([file,name],index)=>({uri:Uri.file(file), name, index})) : undefined;
-  if(!extension){
-    const folder=path.dirname(request.manifest),pkg=require(request.manifest);
-    titles=new Map((pkg.contributes?.commands||[]).map(c=>[c.command,c.title]));
-    extension=require(request.entry);
-    await extension.activate({subscriptions,extensionPath:folder,extensionUri:Uri.file(folder),asAbsolutePath:p=>path.resolve(folder,p)});
-  }else await api.commands.executeCommand(request.command);
-  return {messages,edited,commands:[...commands.keys()].map(id=>[id,String(titles.get(id)||id)])};
+
+// No background document stream. Report at most one complete change between
+// consecutive command snapshots, and never diff two different editors.
+function observe(doc, call) {
+  const old = previous;
+  previous = doc && {...doc, end:call.editor.document.positionAt(doc.text.length)};
+  if (!extension) return;
+  if (!!doc !== !!old || doc?.id !== old?.id || doc?.path !== old?.path) {
+    active.fire(call.editor);
+  } else if (doc && (doc.version !== old.version || doc.text !== old.text || doc.dirty !== old.dirty)) {
+    const contentChanges = doc.text === old.text ? [] : [{
+      range:new Range(new Position(0, 0), old.end), rangeOffset:0,
+      rangeLength:old.text.length, text:doc.text
+    }];
+    changed.fire({document:call.editor.document, contentChanges});
+  }
 }
-(async()=>{
-  for await (const line of require('node:readline').createInterface({input:process.stdin})){
-    try {send(JSON.stringify(await handle(JSON.parse(line)))+'\n');}
-    catch(e){send(JSON.stringify({error:String(e)})+'\n');}
+async function handle(request) {
+  const roots = request.folders?.length ? request.folders :
+    request.root ? [[request.root, path.basename(request.root)]] : undefined;
+  const call = {
+    editor:snapshot(request.doc), messages:[], canEdit:true,
+    folders:roots?.map(([file,name],index) => ({uri:Uri.file(file), name, index}))
+  };
+  calls.run({...call, canEdit:false}, () => observe(request.doc, call));
+  try {
+    await calls.run(call, async () => {
+      if (!extension) {
+        const folder = path.dirname(request.manifest), pkg = require(request.manifest);
+        titles = new Map((pkg.contributes?.commands || []).map(c => [c.command,c.title]));
+        extension = require(request.entry);
+        await extension.activate({subscriptions, extensionPath:folder, extensionUri:Uri.file(folder), asAbsolutePath:p => path.resolve(folder,p)});
+      } else await api.commands.executeCommand(request.command);
+    });
+  } finally { call.canEdit = false; }
+  return {messages:call.messages, edited:call.edited};
+}
+(async () => {
+  for await (const line of require('node:readline').createInterface({input:process.stdin})) {
+    let reply;
+    try { reply = await handle(JSON.parse(line)); }
+    catch (error) { reply = {error:display(error)}; }
+    reply.commands = [...commands.keys()].map(id => [id, display(titles?.get(id) || id)]);
+    send(JSON.stringify(reply) + '\n');
   }
   await extension?.deactivate?.();
-  for(const item of subscriptions.reverse()) item.dispose?.();
-})()
+  for (const item of subscriptions.reverse()) item.dispose?.();
+})();

@@ -16,7 +16,7 @@ use std::{
     sync::mpsc::{self, Receiver, SyncSender},
     time::Instant,
 };
-use vsr_core::NotificationLevel;
+use vsr_core::{DocumentId, NotificationLevel};
 use vsr_lsp::{ExtensionManifest, ExtensionRegistry, ExtensionSource};
 
 #[derive(Default, Deserialize)]
@@ -70,14 +70,75 @@ impl Process {
         Ok(Self { child, input, output })
     }
 }
+/// The user's approval covers the current workspace. Keep the paths (without
+/// aliases) so a label change doesn't stop the host. Comparing raw paths does
+/// no filesystem work or allocation on the UI thread.
+struct Workspace {
+    file: Option<PathBuf>,
+    root: Option<PathBuf>,
+    folders: Vec<PathBuf>,
+    remote: bool,
+}
+impl Workspace {
+    fn capture(state: &VsrAppState) -> Self {
+        Self {
+            file: state.workspace_file.clone(),
+            root: state.workspace_root.clone(),
+            folders: state.folders.iter().map(|(path, _)| path.clone()).collect(),
+            remote: state.remote.is_mounted(),
+        }
+    }
+
+    fn matches(&self, state: &VsrAppState) -> bool {
+        self.remote == state.remote.is_mounted()
+            && self.file.as_deref().map(Path::as_os_str)
+                == state.workspace_file.as_deref().map(Path::as_os_str)
+            && self.root.as_deref().map(Path::as_os_str)
+                == state.workspace_root.as_deref().map(Path::as_os_str)
+            && self.folders.len() == state.folders.len()
+            && self
+                .folders
+                .iter()
+                .zip(&state.folders)
+                .all(|(path, (other, _))| path.as_os_str() == other.as_os_str())
+    }
+}
+
+struct Checking {
+    workspace: Workspace,
+    result: Receiver<Result<Launch>>,
+}
+
+struct EditTarget {
+    tab: u64,
+    id: DocumentId,
+    version: u64,
+    path: Option<PathBuf>,
+}
+impl EditTarget {
+    fn matches(&self, state: &VsrAppState) -> bool {
+        state.active_tab == Some(self.tab)
+            && state.active_doc().is_some_and(|doc| {
+                self.id == doc.id && self.version == doc.version && self.path == doc.path
+            })
+    }
+}
+
+struct Pending {
+    started: Instant,
+    activation: bool,
+    target: Option<EditTarget>,
+}
+
 #[derive(Default)]
 pub(crate) struct Host {
     process: Option<Process>,
     // Drop the child before releasing its installed packages for replacement.
     _package_locks: Vec<PackageLock>,
-    checking: Option<Receiver<Result<Launch>>>,
+    workspace: Option<Workspace>,
+    checking: Option<Checking>,
     pub commands: Vec<(String, String)>,
-    pending: Option<(Instant, Option<u64>, Option<u64>)>,
+    pending: Option<Pending>,
 }
 // Rust canonicalization returns extended-length Windows paths. CommonJS
 // module resolution expects ordinary drive or UNC paths instead.
@@ -147,7 +208,7 @@ impl Launch {
         if rfd::MessageDialog::new()
             .set_title("Trust and run this extension?")
             .set_description(format!(
-                "{}\n\nThis runs unsandboxed JavaScript with your permissions, including file and network access. Only continue if you trust this folder. This replaces any running extension.{note}",
+                "{}\n\nThis runs unsandboxed JavaScript with your permissions, including file and network access. The active editor (up to 2 MiB, including unsaved text) is shared now and when you run its commands. Only continue if you trust this folder. This replaces any running extension.{note}",
                 self.folder.display()
             ))
             .set_level(rfd::MessageLevel::Warning)
@@ -159,6 +220,7 @@ impl Launch {
         state.host = Host {
             process: Some(Process::spawn()?),
             _package_locks: self.locks,
+            workspace: Some(Workspace::capture(state)),
             ..Host::default()
         };
         if let Err(error) = submit(state, self.request) {
@@ -185,7 +247,7 @@ pub(crate) fn run_folder(state: &mut VsrAppState, folder: &Path) {
     let folder = folder.to_path_buf();
     let data = state.paths.data_dir.clone();
     let repaint = state.repaint_cb.clone();
-    state.host.checking = Some(rx);
+    state.host.checking = Some(Checking { workspace: Workspace::capture(state), result: rx });
     state.runtime.spawn_blocking(move || {
         if tx.send(Launch::prepare(&data, folder)).is_ok() {
             if let Some(wake) = repaint {
@@ -196,8 +258,13 @@ pub(crate) fn run_folder(state: &mut VsrAppState, folder: &Path) {
 }
 
 fn poll_launch(state: &mut VsrAppState, ctx: &egui::Context) {
-    let Some(rx) = &state.host.checking else { return };
-    let ready = match rx.try_recv() {
+    let Some(check) = &state.host.checking else { return };
+    if !check.workspace.matches(state) {
+        state.host.checking = None;
+        state.toast(NotificationLevel::Warning, "Workspace changed. Extension check cancelled.");
+        return;
+    }
+    let ready = match check.result.try_recv() {
         Ok(ready) => ready,
         Err(mpsc::TryRecvError::Empty) => {
             ctx.request_repaint_after(std::time::Duration::from_millis(100));
@@ -210,41 +277,67 @@ fn poll_launch(state: &mut VsrAppState, ctx: &egui::Context) {
         state.toast(NotificationLevel::Error, format!("Cannot start Node extension: {error:#}"));
     }
 }
+fn stop_if_workspace_changed(state: &mut VsrAppState) -> bool {
+    if state.host.workspace.as_ref().is_none_or(|scope| scope.matches(state)) {
+        return false;
+    }
+    // A new, independent check may already be pending in the new workspace.
+    state.host = Host { checking: state.host.checking.take(), ..Host::default() };
+    state.toast(NotificationLevel::Warning, "Workspace changed. Extension host stopped.");
+    true
+}
+
 fn submit(state: &mut VsrAppState, mut request: Value) -> Result<()> {
     ensure!(state.host.pending.is_none(), "Extension is busy");
-    let doc = state.active_doc();
-    let version = doc.map(|d| d.version);
-    if let Some(doc) = doc {
+    let activation = request.get("entry").is_some();
+    let target = if let (Some(tab), Some(doc)) = (state.active_tab, state.active_doc()) {
         ensure!(doc.buffer.len_bytes() <= 2 * 1024 * 1024, "Extension input exceeds 2 MiB");
         let cursor = doc.primary_cursor();
-        request["doc"] = json!({"text":doc.buffer.text(),"version":doc.version,"anchor":cursor.anchor,"head":cursor.head,"language":doc.language.as_str(),"path":doc.path});
-    }
-    request["root"] = json!(state.workspace_root);
-    request["folders"] = json!(state.folders);
+        let path = doc.path.as_deref().map(node_path).transpose()?;
+        request["doc"] = json!({
+            "id":doc.id.to_string(),"text":doc.buffer.text(),"version":doc.version,
+            "anchor":cursor.anchor,"head":cursor.head,"language":doc.language.as_str(),
+            "path":path,"dirty":doc.is_dirty(),"eol":doc.line_ending().as_str()
+        });
+        Some(EditTarget { tab, id: doc.id, version: doc.version, path: doc.path.clone() })
+    } else {
+        None
+    };
+    request["root"] = json!(state.workspace_root.as_deref().map(node_path).transpose()?);
+    let folders = state
+        .folders
+        .iter()
+        .map(|(folder, name)| Ok((node_path(folder)?, name)))
+        .collect::<Result<Vec<_>>>()?;
+    request["folders"] = json!(folders);
     let process =
         state.host.process.as_ref().ok_or_else(|| anyhow::anyhow!("Extension stopped"))?;
     process.input.try_send(request).map_err(|_| anyhow::anyhow!("Host unavailable"))?;
-    state.host.pending = Some((Instant::now(), state.active_tab, version));
+    state.host.pending = Some(Pending { started: Instant::now(), activation, target });
     Ok(())
 }
 pub(crate) fn execute(state: &mut VsrAppState, id: &str) {
+    if stop_if_workspace_changed(state) {
+        return;
+    }
     if let Err(e) = submit(state, json!({"command":id})) {
         state.toast(NotificationLevel::Error, e.to_string());
     }
 }
 pub(crate) fn poll(state: &mut VsrAppState, ctx: &egui::Context) {
+    stop_if_workspace_changed(state);
     poll_launch(state, ctx);
-    let Some((started, tab, version)) = state.host.pending else { return };
+    let Some(pending) = &state.host.pending else { return };
     let Some(process) = &state.host.process else { return };
     let result = match process.output.try_recv() {
         Ok(reply) => reply,
-        Err(mpsc::TryRecvError::Empty) if started.elapsed().as_secs() < 20 => {
+        Err(mpsc::TryRecvError::Empty) if pending.started.elapsed().as_secs() < 20 => {
             ctx.request_repaint_after(std::time::Duration::from_millis(32));
             return;
         }
         _ => Err(anyhow::anyhow!("Extension disconnected or timed out")),
     };
-    state.host.pending = None;
+    let Some(pending) = state.host.pending.take() else { return };
     match result {
         Err(e) => {
             state.host = Host::default();
@@ -252,13 +345,16 @@ pub(crate) fn poll(state: &mut VsrAppState, ctx: &egui::Context) {
         }
         Ok(reply) => {
             if let Some(e) = reply.error {
-                if state.host.commands.is_empty() {
+                if pending.activation {
                     state.host = Host::default();
+                } else {
+                    // A command can dispose a registration before throwing.
+                    state.host.commands = reply.commands;
                 }
                 state.toast(NotificationLevel::Error, e);
                 return;
             }
-            if state.host.commands.is_empty() {
+            if pending.activation {
                 state.toast(
                     NotificationLevel::Info,
                     format!("Extension registered {} commands", reply.commands.len()),
@@ -269,7 +365,7 @@ pub(crate) fn poll(state: &mut VsrAppState, ctx: &egui::Context) {
                 state.toast(NotificationLevel::Info, msg);
             }
             if let Some(text) = reply.edited {
-                if tab == state.active_tab && version == state.active_doc().map(|d| d.version) {
+                if pending.target.is_some_and(|target| target.matches(state)) {
                     if let Some(doc) = state.active_doc_mut() {
                         doc.replace_all_text(&text);
                         state.invalidate_snippet_session();
@@ -284,6 +380,9 @@ pub(crate) fn poll(state: &mut VsrAppState, ctx: &egui::Context) {
         }
     }
 }
+
+#[cfg(test)]
+mod snapshot_tests;
 
 #[cfg(test)]
 mod tests {
@@ -368,8 +467,13 @@ mod tests {
         std::fs::write(source.join("index.js"), "throw Error('never execute');")?;
         state.host.commands.push(("existing".into(), "Existing".into()));
         run_folder(&mut state, &source);
-        let result =
-            state.host.checking.take().unwrap().recv_timeout(std::time::Duration::from_secs(8))?;
+        let result = state
+            .host
+            .checking
+            .take()
+            .unwrap()
+            .result
+            .recv_timeout(std::time::Duration::from_secs(8))?;
         assert!(result.unwrap_err().to_string().contains("demo.missing"));
         assert!(state.host.process.is_none());
         assert_eq!(state.host.commands[0].0, "existing");
