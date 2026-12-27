@@ -53,6 +53,7 @@ pub fn show(state: &mut VsrAppState, ctx: &Context) {
     match overlay {
         Overlay::None => {}
         Overlay::MarkdownPreview => crate::preview::show(state, ctx),
+        Overlay::MergeEditor => crate::merge::show(state, ctx),
         Overlay::LocalHistory => crate::history::show(state, ctx),
         Overlay::Tasks => {
             crate::tasks::show(state, ctx);

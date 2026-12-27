@@ -113,7 +113,7 @@ impl VsrApp {
     }
 
     fn handle_global_shortcuts(&mut self, ctx: &Context) {
-        if matches!(self.state.overlay, Overlay::Tasks) {
+        if matches!(self.state.overlay, Overlay::MergeEditor | Overlay::Tasks) {
             return;
         }
         if self.pending_chord_since.is_some_and(|since| since.elapsed() > KEY_CHORD_TIMEOUT) {

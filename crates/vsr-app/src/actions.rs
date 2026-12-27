@@ -11,6 +11,7 @@ use crate::state::{ActivityView, AsyncMessage, Overlay, PanelTab, VsrAppState};
 pub fn execute_command(state: &mut VsrAppState, ctx: &Context, command_id: &str) {
     match command_id {
         "markdown.showPreview" => open_overlay(state, Overlay::MarkdownPreview),
+        "git.openMergeEditor" => open_overlay(state, Overlay::MergeEditor),
         "editor.emmet.action.expandAbbreviation" => crate::emmet::expand(state),
         "workbench.action.localHistory.restoreViaPicker" => {
             open_overlay(state, Overlay::LocalHistory)

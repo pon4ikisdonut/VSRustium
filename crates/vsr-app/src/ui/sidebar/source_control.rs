@@ -130,10 +130,14 @@ pub(super) fn show_source_control(state: &mut VsrAppState, ui: &mut Ui) {
             }
         }
         if let Some((path, staged)) = open {
-            if let Some(staged) = staged {
+            if let OpenChange::Diff(staged) = staged {
                 spawn_git_diff(state, path, staged);
             } else {
-                state.open_file(&repo.join(path));
+                if state.open_file(&repo.join(path)).is_some()
+                    && matches!(staged, OpenChange::Merge)
+                {
+                    crate::actions::open_overlay(state, crate::state::Overlay::MergeEditor);
+                }
             }
         }
     }
@@ -424,13 +428,18 @@ fn group_header(
     all
 }
 
+enum OpenChange {
+    File,
+    Diff(bool),
+    Merge,
+}
 fn change_row(
     ui: &mut Ui,
     p: &ThemePalette,
     entry: &GitFileChange,
     staged: bool,
     pending: &mut Option<GitOp>,
-    open: &mut Option<(String, Option<bool>)>,
+    open: &mut Option<(String, OpenChange)>,
 ) {
     let (_, rect) = ui.allocate_space(vec2(ui.available_width(), ROW));
     if !ui.is_rect_visible(rect) {
@@ -461,7 +470,7 @@ fn change_row(
         }
         if !untracked && entry.state != GitFileState::Deleted && label.width() > 115.0 {
             if explorer_button(&mut bar, p, '\u{eb28}', "Open File").clicked() {
-                *open = Some((entry.path.clone(), None));
+                *open = Some((entry.path.clone(), OpenChange::File));
             }
             label.max.x -= ROW;
         }
@@ -481,11 +490,24 @@ fn change_row(
     label.min.x += 32.0;
     controls::file_label(ui, p, label, Path::new(&entry.path), color);
     if response.clicked() {
-        *open = Some((entry.path.clone(), (!untracked).then_some(staged)));
+        *open = Some((
+            entry.path.clone(),
+            if entry.state == GitFileState::Conflicted {
+                OpenChange::Merge
+            } else if untracked {
+                OpenChange::File
+            } else {
+                OpenChange::Diff(staged)
+            },
+        ));
     }
     response.context_menu(|ui| {
+        if entry.state == GitFileState::Conflicted && ui.button("Open Merge Editor").clicked() {
+            *open = Some((entry.path.clone(), OpenChange::Merge));
+            ui.close_menu();
+        }
         if entry.state != GitFileState::Deleted && ui.button("Open File").clicked() {
-            *open = Some((entry.path.clone(), None));
+            *open = Some((entry.path.clone(), OpenChange::File));
             ui.close_menu();
         }
         if ui.button(if staged { "Unstage Changes" } else { "Stage Changes" }).clicked() {

@@ -10,6 +10,7 @@ mod keybindings;
 mod launch;
 pub mod log_buffer;
 pub mod lsp_host;
+mod merge;
 mod preview;
 mod session;
 pub mod snippets;
