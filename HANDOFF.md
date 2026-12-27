@@ -83,6 +83,8 @@ The desktop shell owns startup scheduling and cancellation. The settings editor 
 5. **Restart and recovery.** Trace `app.rs`, `session.rs`, `app/autosave.rs` and the Save All handlers before touching restart. Check dirty untitled documents, conflicting changes, multiple windows, project locks and failed writes. Test interruption and rollback in disposable installations.
 6. **Parallel work.** One developer can own model and transport, another release artifacts and a third platform fixtures. Reserve shared UI registration, Cargo manifests and final integration for one owner. Use targeted crate tests during edits and run one full suite after integration. Avoid competing version bumps.
 
+**Debug on dev.** Multi-root launch discovery runs in the background. `launch.rs` and `ui/sidebar/debug.rs` distinguish profiles by source path and name. The resolved launch must still match its review on approval. Set `VSRUSTIUM_TEST_DEBUGPY=1` with `debugpy-adapter` on PATH for the opt-in second-root DAP test.
+
 ## Repository map
 
 Paths below are relative to `crates/`. Start with `vsr-app/src/main.rs` for CLI and desktop startup, `lib.rs` for module registration and `app.rs` for the event loop.

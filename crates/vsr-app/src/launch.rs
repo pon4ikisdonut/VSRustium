@@ -1,111 +1,391 @@
-//! Local, single-folder launch configurations. Only explicit starts resolve variables.
+//! Folder and workspace launch configurations. Discovery never runs code.
+//! F5 reviews the selected profile, then a single explicit approval can run it.
 
 use std::io::Read;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 
 use serde_json::{Map, Value};
+use tokio::sync::oneshot;
 use vsr_lsp::{DapLaunchConfig, DebugAdapterSpec, DEFAULT_DEBUG_ADAPTERS};
 
+use crate::tasks::expand_variables;
+use crate::VsrAppState;
+
 const MAX_LAUNCH_BYTES: u64 = 1024 * 1024;
+const PLATFORM: &str = if cfg!(windows) {
+    "windows"
+} else if cfg!(target_os = "macos") {
+    "osx"
+} else {
+    "linux"
+};
+type Launch = (&'static DebugAdapterSpec, DapLaunchConfig);
+
+// Identity is the file and unqualified name, never a UI label or list index.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Target {
+    path: Arc<PathBuf>,
+    name: String,
+}
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) enum Selection {
     #[default]
     Automatic,
     Manual,
-    Named(String),
+    Named(Target),
 }
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+struct Project {
+    folders: Vec<(PathBuf, String)>,
+    workspace_file: Option<PathBuf>,
+}
+
+#[derive(Debug, Clone)]
+struct Source {
+    path: Arc<PathBuf>,
+    folder: Option<usize>,
+    names: Vec<String>,
+    error: Option<String>,
+}
+
+impl Source {
+    fn read(&mut self, budget: &mut u64) -> Vec<Value> {
+        self.names.clear();
+        self.error = None;
+        match read_configs(&self.path, self.folder.is_none(), budget) {
+            Ok(configs) => {
+                self.names = configs
+                    .iter()
+                    .filter_map(|config| config["name"].as_str().map(str::to_owned))
+                    .collect();
+                configs
+            }
+            Err(error) => {
+                self.error = Some(format!("{}: {error}", self.path.display()));
+                Vec::new()
+            }
+        }
+    }
+}
+
+impl Project {
+    fn discover(&self, cancelled: impl Fn() -> bool) -> Vec<Source> {
+        let folders = self
+            .folders
+            .iter()
+            .enumerate()
+            .map(|(i, (root, _))| (Some(i), root.join(".vscode/launch.json")));
+        let file = self.workspace_file.iter().map(|path| (None, path.clone()));
+        let mut budget = 8 * MAX_LAUNCH_BYTES;
+        let mut sources = Vec::new();
+        for (folder, path) in folders.chain(file) {
+            if cancelled() {
+                break;
+            }
+            let mut source =
+                Source { path: Arc::new(path), folder, names: Vec::new(), error: None };
+            source.read(&mut budget);
+            sources.push(source);
+        }
+        sources
+    }
+
+    fn suffix(&self, folder: Option<usize>) -> String {
+        if self.folders.len() == 1 && self.workspace_file.is_none() {
+            return String::new();
+        }
+        let Some(index) = folder else { return " (Workspace)".into() };
+        let name = &self.folders[index].1;
+        // Each profile copies its suffix. An oversized workspace alias must
+        // not multiply by the number of short profiles in a launch file.
+        if name.len() > 128 || name.contains(char::is_control) {
+            return format!(" (Folder {})", index + 1);
+        }
+        if name == "Workspace" || self.folders.iter().filter(|(_, other)| other == name).count() > 1
+        {
+            format!(" ({name} · folder {})", index + 1)
+        } else {
+            format!(" ({name})")
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+struct Review {
+    target: Target,
+    file: Option<PathBuf>,
+    launch: Launch,
+    approved: bool,
+}
+
+type Discovery = Arc<Mutex<oneshot::Receiver<Vec<Source>>>>;
 
 #[derive(Debug, Clone, Default)]
 pub(crate) struct LaunchProfiles {
     pub names: Vec<String>,
     pub selection: Selection,
     pub error: Option<String>,
+    project: Arc<Project>,
+    sources: Vec<Source>,
+    pending: Option<Discovery>,
+    review: Option<Review>,
+}
+
+impl VsrAppState {
+    pub(crate) fn reload_launch_profiles(&mut self) {
+        let project = Arc::new(Project {
+            folders: self.folders.clone(),
+            workspace_file: self.workspace_file.clone(),
+        });
+        let profiles = &mut self.debug.launch;
+        let selection = if profiles.project.workspace_file == project.workspace_file
+            && profiles
+                .project
+                .folders
+                .iter()
+                .map(|p| &p.0)
+                .eq(project.folders.iter().map(|p| &p.0))
+        {
+            profiles.selection.clone()
+        } else {
+            Selection::Automatic
+        };
+        *profiles = LaunchProfiles { project: project.clone(), selection, ..Default::default() };
+        if project.folders.len() <= 1 && project.workspace_file.is_none() {
+            // Keep the existing single-folder, immediate F5 path.
+            profiles.install(project.discover(|| false));
+            return;
+        }
+        let (tx, rx) = oneshot::channel();
+        profiles.pending = Some(Arc::new(Mutex::new(rx)));
+        let repaint = self.repaint_cb.clone();
+        self.runtime.spawn_blocking(move || {
+            let sources = project.discover(|| tx.is_closed());
+            if tx.send(sources).is_ok() {
+                if let Some(repaint) = repaint {
+                    repaint();
+                }
+            }
+        });
+    }
+
+    pub(crate) fn resolve_launch_profile(&mut self) -> Result<Option<Launch>, String> {
+        let file = self.active_doc().and_then(|doc| doc.path.clone());
+        let profiles = &mut self.debug.launch;
+        if profiles.project.folders != self.folders
+            || profiles.project.workspace_file != self.workspace_file
+        {
+            self.reload_launch_profiles();
+            return Err("Workspace changed. Select a configuration again.".into());
+        }
+        profiles.request(file.as_deref())
+    }
 }
 
 impl LaunchProfiles {
-    pub fn reload(&mut self, workspace: Option<&Path>) {
-        let _ = self.read(workspace);
+    pub fn loading(&self) -> bool {
+        self.pending.is_some()
     }
 
-    fn read(&mut self, workspace: Option<&Path>) -> Result<Vec<Value>, String> {
+    pub fn poll(&mut self) {
+        let Some(pending) = &self.pending else { return };
+        let result = pending.lock().unwrap_or_else(|e| e.into_inner()).try_recv();
+        match result {
+            Ok(sources) => self.install(sources),
+            Err(oneshot::error::TryRecvError::Empty) => {}
+            Err(oneshot::error::TryRecvError::Closed) => {
+                self.pending = None;
+                self.error = Some("Could not load debug configurations".into());
+            }
+        }
+    }
+
+    fn install(&mut self, sources: Vec<Source>) {
+        self.pending = None;
+        self.sources = sources;
+        self.refresh_names();
+    }
+
+    fn refresh_names(&mut self) {
         self.names.clear();
         self.error = None;
-        let configs = match read_configs(workspace) {
-            Ok(configs) => configs,
-            Err(error) => {
-                self.error = Some(error.clone());
-                return Err(error);
+        for source in &self.sources {
+            if self.error.is_none() {
+                self.error.clone_from(&source.error);
             }
-        };
-        self.names = configs
-            .iter()
-            .filter_map(|config| config["name"].as_str().map(str::to_owned))
-            .collect();
-        if self.selection == Selection::Automatic {
-            if let Some(first) = self.names.first() {
-                self.selection = Selection::Named(first.clone());
+            if source.names.is_empty() {
+                continue;
+            }
+            let suffix = self.project.suffix(source.folder);
+            for name in &source.names {
+                if self.selection == Selection::Automatic {
+                    self.selection =
+                        Selection::Named(Target { path: source.path.clone(), name: name.clone() });
+                }
+                self.names.push(format!("{name}{suffix}"));
             }
         }
-        Ok(configs)
     }
 
-    /// Re-read before starting so a deleted or renamed profile cannot run stale data.
-    pub fn resolve(
-        &mut self,
-        workspace: Option<&Path>,
-        file: Option<&Path>,
-    ) -> Result<Option<(&'static DebugAdapterSpec, DapLaunchConfig)>, String> {
-        if self.selection == Selection::Manual {
-            return Ok(None);
+    pub fn choices(&self) -> impl Iterator<Item = (Selection, &str)> {
+        self.sources
+            .iter()
+            .flat_map(|source| {
+                source.names.iter().map(move |name| {
+                    Selection::Named(Target { path: source.path.clone(), name: name.clone() })
+                })
+            })
+            .zip(self.names.iter().map(String::as_str))
+    }
+
+    pub fn selected_name(&self) -> String {
+        if self.loading() {
+            return "Loading…".into();
         }
-        let configs = self.read(workspace)?;
-        let Selection::Named(name) = &self.selection else {
+        let Selection::Named(target) = &self.selection else { return "Manual".into() };
+        self.sources
+            .iter()
+            .find(|source| source.path == target.path && source.names.contains(&target.name))
+            .map(|source| format!("{}{}", target.name, self.project.suffix(source.folder)))
+            .unwrap_or_else(|| format!("{} (missing)", target.name))
+    }
+
+    pub fn reviewing(&self) -> bool {
+        self.review.is_some()
+    }
+
+    pub fn review(&self) -> Option<(&Path, &DebugAdapterSpec, &DapLaunchConfig)> {
+        self.review
+            .as_ref()
+            .map(|review| (review.target.path.as_path(), review.launch.0, &review.launch.1))
+    }
+
+    pub fn approve(&mut self) {
+        if let Some(review) = &mut self.review {
+            review.approved = true;
+        }
+    }
+
+    pub fn cancel_review(&mut self) {
+        self.review = None;
+    }
+
+    fn request(&mut self, file: Option<&Path>) -> Result<Option<Launch>, String> {
+        let previous = self.review.take();
+        self.poll();
+        if self.loading() {
+            return Err("Loading debug configurations. Try again when the list is ready.".into());
+        }
+        let Some(launch) = self.resolve(file)? else {
+            if previous.is_some_and(|review| review.approved) {
+                return Err("Launch selection changed. Review it again.".into());
+            }
             return Ok(None);
         };
+        let Selection::Named(target) = &self.selection else {
+            return Err("Choose a configuration".into());
+        };
+        if let Some(old) = previous.filter(|review| review.approved) {
+            if old.target == *target && old.file.as_deref() == file && old.launch == launch {
+                return Ok(Some(launch));
+            }
+            return Err("Debug configuration or active file changed. Review it again.".into());
+        }
+        self.review = Some(Review {
+            target: target.clone(),
+            file: file.map(Path::to_owned),
+            launch,
+            approved: false,
+        });
+        Ok(None)
+    }
+
+    // Re-read just the selected source. Never fall back to a differently scoped
+    // profile with an identical name if the selected entry has disappeared.
+    fn resolve(&mut self, file: Option<&Path>) -> Result<Option<Launch>, String> {
+        if self.selection == Selection::Automatic
+            && self.project.folders.len() == 1
+            && self.project.workspace_file.is_none()
+        {
+            self.install(self.project.discover(|| false));
+        }
+        let target = match self.selection.clone() {
+            Selection::Manual => return Ok(None),
+            Selection::Automatic => return self.error.clone().map_or(Ok(None), Err),
+            Selection::Named(target) => target,
+        };
+        let source = self
+            .sources
+            .iter_mut()
+            .find(|source| source.path == target.path)
+            .ok_or("Launch source is missing. Reload configurations.")?;
+        let mut budget = MAX_LAUNCH_BYTES;
+        let configs = source.read(&mut budget);
+        let folder = source.folder;
+        let error = source.error.clone();
+        self.refresh_names();
+        if let Some(error) = error {
+            return Err(error);
+        }
         let config = configs
             .iter()
-            .find(|config| config["name"].as_str() == Some(name))
+            .find(|config| config["name"].as_str() == Some(&target.name))
             .ok_or_else(|| {
-                format!("Launch configuration '{name}' is missing. Select another configuration.")
+                format!(
+                    "Launch configuration '{}' is missing. Select another configuration.",
+                    target.name
+                )
             })?;
-        let root = workspace.ok_or("Open a workspace to use launch.json")?;
-        resolve_config(config, root, file).map(Some).map_err(|error| format!("{name}: {error}"))
+        let folders = &self.project.folders;
+        let (root, _) =
+            folders.get(folder.unwrap_or(0)).ok_or("Open a folder to launch a program")?;
+        let name = self.selected_name();
+        let (spec, mut config) = resolve_config(config, root, file, folders, folder.is_none())
+            .map_err(|error| format!("{name}: {error}"))?;
+        config.name = name;
+        Ok(Some((spec, config)))
     }
 }
 
-fn read_configs(workspace: Option<&Path>) -> Result<Vec<Value>, String> {
-    let Some(root) = workspace else { return Ok(Vec::new()) };
-    let path = root.join(".vscode/launch.json");
-    let metadata = match std::fs::metadata(&path) {
+fn read_configs(path: &Path, workspace: bool, budget: &mut u64) -> Result<Vec<Value>, String> {
+    let metadata = match path.metadata() {
         Ok(metadata) => metadata,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
-        Err(error) => return Err(format!("launch.json: {error}")),
+        Err(error) if !workspace && error.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(Vec::new())
+        }
+        Err(error) => return Err(error.to_string()),
     };
     if !metadata.is_file() {
-        return Err("launch.json must be a regular file".to_owned());
+        return Err("Expected a regular launch configuration file".into());
     }
-    let file = std::fs::File::open(&path).map_err(|error| format!("launch.json: {error}"))?;
+    let file = std::fs::File::open(path).map_err(|error| error.to_string())?;
     let mut text = String::new();
-    file.take(MAX_LAUNCH_BYTES + 1)
-        .read_to_string(&mut text)
-        .map_err(|error| format!("launch.json: {error}"))?;
-    if text.len() as u64 > MAX_LAUNCH_BYTES {
-        return Err("launch.json exceeds 1 MiB".to_owned());
+    file.take(MAX_LAUNCH_BYTES + 1).read_to_string(&mut text).map_err(|error| error.to_string())?;
+    let size = text.len() as u64;
+    if size > MAX_LAUNCH_BYTES {
+        return Err("Launch configuration exceeds 1 MiB".into());
     }
-    let document =
-        vsr_config::parse_jsonc_value(&text).map_err(|error| format!("launch.json: {error}"))?;
-    let Value::Array(configs) = document["configurations"].clone() else {
-        return Err("launch.json: expected a configurations array".to_owned());
+    *budget = budget.checked_sub(size).ok_or("Launch configurations exceed 8 MiB")?;
+    let mut document = vsr_config::parse_jsonc_value(text.trim_start_matches('\u{feff}'))
+        .map_err(|e| e.to_string())?;
+    if workspace {
+        let Some(launch) = document.get_mut("launch") else { return Ok(Vec::new()) };
+        document = launch.take();
+    }
+    let Some(Value::Array(configs)) = document.get_mut("configurations").map(Value::take) else {
+        return Err("Expected a configurations array".into());
     };
     let mut names = std::collections::HashSet::new();
     for (index, config) in configs.iter().enumerate() {
         let name = config["name"]
             .as_str()
-            .filter(|name| !name.trim().is_empty())
-            .ok_or_else(|| format!("launch.json: configuration {} needs a name", index + 1))?;
+            .filter(|name| !name.trim().is_empty() && !name.contains(char::is_control))
+            .ok_or_else(|| format!("Configuration {} needs a name", index + 1))?;
         if !names.insert(name) {
-            return Err(format!("launch.json: duplicate name '{name}'"));
+            return Err(format!("Duplicate configuration name '{name}'"));
         }
     }
     Ok(configs)
@@ -139,12 +419,44 @@ fn required<'a>(fields: &'a Map<String, Value>, key: &str) -> Result<&'a str, St
         .ok_or_else(|| format!("Expected a non-empty '{key}' string"))
 }
 
+// An OS layer may specialize the program and arguments but must never
+// silently select a different adapter or launch a different kind of request.
+fn platform_fields(value: &Value, platform: &str) -> Result<Map<String, Value>, String> {
+    let mut fields = value.as_object().ok_or("Expected a launch configuration object")?.clone();
+    for host in ["windows", "linux", "osx"] {
+        let Some(layer) = fields.remove(host) else { continue };
+        let Value::Object(layer) = layer else {
+            return Err(format!("Expected an object for '{host}'"));
+        };
+        if layer.keys().any(|key| matches!(key.as_str(), "name" | "type" | "request")) {
+            return Err(format!("'{host}' cannot override name, type or request"));
+        }
+        if host != platform {
+            continue;
+        }
+        for (key, value) in layer {
+            if key == "env" {
+                let Value::Object(overrides) = value else {
+                    return Err("Expected an object for 'env'".into());
+                };
+                let base = fields.entry(key).or_insert_with(|| Value::Object(Map::new()));
+                base.as_object_mut().ok_or("Expected an object for 'env'")?.extend(overrides);
+            } else {
+                fields.insert(key, value);
+            }
+        }
+    }
+    Ok(fields)
+}
+
 fn resolve_config(
     value: &Value,
     root: &Path,
     file: Option<&Path>,
-) -> Result<(&'static DebugAdapterSpec, DapLaunchConfig), String> {
-    let fields = value.as_object().ok_or("Expected a launch configuration object")?;
+    folders: &[(PathBuf, String)],
+    workspace_level: bool,
+) -> Result<Launch, String> {
+    let fields = &platform_fields(value, PLATFORM)?;
     let request = required(fields, "request")?;
     if request != "launch" {
         return Err(format!("Unsupported request '{request}'. Use 'launch'."));
@@ -169,22 +481,56 @@ fn resolve_config(
     if fields.get("console").is_some_and(|console| console != "internalConsole") {
         return Err("Only 'internalConsole' is supported".to_owned());
     }
-    let expand = |text: &str| expand_variables(text, root, file);
-    let path = |text: &str| -> Result<PathBuf, String> {
-        let value = expand(text)?;
+    let scoped = workspace_level && folders.len() > 1;
+    let mut remaining = MAX_LAUNCH_BYTES as usize;
+    let mut expand = |text: &str| -> Result<String, String> {
+        if scoped
+            && [
+                "${workspaceFolder}",
+                "${workspaceRoot}",
+                "${workspaceFolderBasename}",
+                "${relativeFile}",
+                "${relativeFileDirname}",
+                "${cwd}",
+            ]
+            .iter()
+            .any(|token| text.contains(token))
+        {
+            return Err("Use a named folder such as ${workspaceFolder:Client} in a workspace launch configuration".into());
+        }
+        let value = expand_variables(text, root, file, folders)?;
+        remaining =
+            remaining.checked_sub(value.len()).ok_or("Expanded configuration exceeds 1 MiB")?;
+        Ok(value)
+    };
+    let tool_root =
+        |root: &Path| expand_variables("${workspaceFolder}", root, None, &[]).map(PathBuf::from);
+    let base = tool_root(root)?;
+    let path = |value: String| -> Result<PathBuf, String> {
         if value.trim().is_empty() {
             return Err("Empty launch path".to_owned());
         }
-        let path = root.join(value);
-        if !path.is_absolute() || path.to_str().is_none() {
+        if scoped && !Path::new(&value).is_absolute() {
+            return Err(
+                "Workspace launch paths need an absolute path or a named workspace folder".into()
+            );
+        }
+        let path = base.join(value);
+        if !path.is_absolute() {
             return Err("Expected an absolute UTF-8 launch path".to_owned());
         }
         Ok(path)
     };
-    let program = path(required(fields, "program")?)?;
+    let program = path(expand(required(fields, "program")?)?)?;
     let cwd = match fields.get("cwd") {
-        Some(_) => path(required(fields, "cwd")?)?,
-        None => root.to_path_buf(),
+        Some(_) => path(expand(required(fields, "cwd")?)?)?,
+        None if scoped => folders
+            .iter()
+            .filter_map(|(folder, _)| tool_root(folder).ok())
+            .find(|folder| program.starts_with(folder))
+            .or_else(|| program.parent().map(Path::to_owned))
+            .ok_or("Provide a working directory for this launch")?,
+        None => base,
     };
     let mut args = Vec::new();
     if let Some(values) = fields.get("args") {
@@ -218,64 +564,6 @@ fn resolve_config(
     ))
 }
 
-pub(crate) fn expand_variables(
-    text: &str,
-    root: &Path,
-    file: Option<&Path>,
-) -> Result<String, String> {
-    let mut output = String::new();
-    let mut rest = text;
-    while let Some((prefix, tail)) = rest.split_once("${") {
-        output.push_str(prefix);
-        let (key, next) = tail.split_once('}').ok_or("Unterminated launch variable")?;
-        rest = next;
-        let active_file = || {
-            file.filter(|path| path.is_absolute())
-                .ok_or_else(|| format!("'${{{key}}}' requires an active file with a path"))
-        };
-        let path = match key {
-            "workspaceFolder" => root,
-            "workspaceFolderBasename" => {
-                Path::new(root.file_name().ok_or("Workspace has no basename")?)
-            }
-            "file" => active_file()?,
-            "fileDirname" => active_file()?.parent().ok_or("File has no parent directory")?,
-            "fileBasename" => Path::new(active_file()?.file_name().ok_or("File has no basename")?),
-            "fileBasenameNoExtension" => {
-                Path::new(active_file()?.file_stem().ok_or("File has no stem")?)
-            }
-            "fileExtname" => {
-                if let Some(ext) = active_file()?.extension() {
-                    output.push('.');
-                    output.push_str(ext.to_str().ok_or("Expected a UTF-8 file extension")?);
-                }
-                continue;
-            }
-            "relativeFile" | "relativeFileDirname" => {
-                let relative = active_file()?
-                    .strip_prefix(root)
-                    .map_err(|_| "Active file is outside the workspace")?;
-                if key == "relativeFileDirname" {
-                    relative.parent().ok_or("File has no parent directory")?
-                } else {
-                    relative
-                }
-            }
-            "pathSeparator" | "/" => {
-                output.push(std::path::MAIN_SEPARATOR);
-                continue;
-            }
-            _ => return Err(format!("Unsupported launch variable '${{{key}}}'")),
-        };
-        output.push_str(path.to_str().ok_or("Expected a UTF-8 path")?);
-    }
-    output.push_str(rest);
-    if output.contains('\0') {
-        return Err("Launch strings cannot contain NUL".to_owned());
-    }
-    Ok(output)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -286,6 +574,20 @@ mod tests {
         std::fs::create_dir(root.path().join(".vscode")).expect("settings folder");
         std::fs::write(root.path().join(".vscode/launch.json"), contents).expect("launch settings");
         root
+    }
+
+    fn load_project(project: Project) -> LaunchProfiles {
+        let sources = project.discover(|| false);
+        let mut profiles = LaunchProfiles { project: Arc::new(project), ..Default::default() };
+        profiles.install(sources);
+        profiles
+    }
+
+    fn single(root: &Path) -> LaunchProfiles {
+        load_project(Project {
+            folders: vec![(root.to_owned(), "Root".into())],
+            workspace_file: None,
+        })
     }
 
     #[test]
@@ -306,13 +608,12 @@ mod tests {
         );
         let root = dir.path();
         let file = root.join("src/main.rs");
-        let mut profiles = LaunchProfiles::default();
-        profiles.reload(Some(root));
+        let mut profiles = single(root);
         assert_eq!(profiles.names, ["Attach", "Run"]);
-        assert!(profiles.resolve(Some(root), Some(&file)).expect_err("attach").contains("attach"));
-        profiles.selection = Selection::Named("Run".into());
-        let (adapter, config) =
-            profiles.resolve(Some(root), Some(&file)).expect("resolve").expect("profile");
+        assert!(profiles.resolve(Some(&file)).expect_err("attach").contains("attach"));
+        let (run, _) = profiles.choices().nth(1).expect("run entry");
+        profiles.selection = run;
+        let (adapter, config) = profiles.resolve(Some(&file)).expect("resolve").expect("profile");
         assert_eq!(adapter.command, "lldb-dap");
         assert_eq!(config.program, root.join("target/my app"));
         assert_eq!(config.cwd, Some(root.join("src")));
@@ -326,8 +627,8 @@ mod tests {
         assert!(config.env.contains(&("VALUE".into(), "a=b".into())));
         assert!(config.stop_on_entry);
         profiles.selection = Selection::Manual;
-        profiles.reload(Some(root));
-        assert!(profiles.resolve(Some(root), None).expect("manual").is_none());
+        profiles.install(profiles.project.discover(|| false));
+        assert!(profiles.resolve(None).expect("manual").is_none());
     }
 
     #[test]
@@ -337,24 +638,22 @@ mod tests {
         );
         let root = dir.path();
         let path = root.join(".vscode/launch.json");
-        let mut profiles = LaunchProfiles::default();
-        profiles.reload(Some(root));
-        let (adapter, config) =
-            profiles.resolve(Some(root), None).expect("resolve").expect("profile");
+        let mut profiles = single(root);
+        let (adapter, config) = profiles.resolve(None).expect("resolve").expect("profile");
         assert_eq!(adapter.command, "debugpy-adapter");
         assert_eq!(config.program, root.join("main.py"));
         assert_eq!(config.cwd, Some(root.to_path_buf()));
         std::fs::write(&path, r#"{"configurations":[{"name":"Next"}]}"#).expect("update");
-        assert!(profiles.resolve(Some(root), None).expect_err("stale").contains("First"));
+        assert!(profiles.resolve(None).expect_err("stale").contains("First"));
         assert_eq!(profiles.names, ["Next"]);
         for invalid in ["{", "{}", r#"{"configurations":[{"name":"x"},{"name":"x"}]}"#] {
             std::fs::write(&path, invalid).expect("update");
-            assert!(profiles.resolve(Some(root), None).is_err());
+            assert!(profiles.resolve(None).is_err());
             assert!(profiles.names.is_empty());
             assert!(profiles.error.is_some());
         }
         std::fs::remove_file(&path).expect("delete");
-        assert!(profiles.resolve(Some(root), None).is_err());
+        assert!(profiles.resolve(None).is_err());
     }
 
     #[test]
@@ -376,11 +675,15 @@ mod tests {
             ("console", json!("integratedTerminal")),
             ("preLaunchTask", json!("build")),
             ("debugServer", json!(1234)),
-            ("windows", json!({})),
+            ("windows", json!({"type":"debugpy"})),
+            ("linux", json!(false)),
         ] {
             let mut invalid_config = config.clone();
             invalid_config[field] = invalid;
-            assert!(resolve_config(&invalid_config, dir.path(), None).is_err(), "{field}");
+            assert!(
+                resolve_config(&invalid_config, dir.path(), None, &[], false).is_err(),
+                "{field}"
+            );
         }
     }
 
@@ -390,7 +693,7 @@ mod tests {
         let root = dir.path();
         let file = root.join("${command:bad}.rs");
         assert_eq!(
-            expand_variables("${fileBasename}", root, Some(&file)).expect("literal"),
+            expand_variables("${fileBasename}", root, Some(&file), &[]).expect("literal"),
             "${command:bad}.rs"
         );
         for text in [
@@ -402,11 +705,235 @@ mod tests {
             "${",
             "bad\0arg",
         ] {
-            assert!(expand_variables(text, root, None).is_err(), "{text}");
+            assert!(expand_variables(text, root, None, &[]).is_err(), "{text}");
         }
         let other = tempfile::tempdir().expect("other workspace");
-        assert!(
-            expand_variables("${relativeFile}", root, Some(&other.path().join("main.rs"))).is_err()
+        assert!(expand_variables(
+            "${relativeFile}",
+            root,
+            Some(&other.path().join("main.rs")),
+            &[]
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn multi_root_qualified_launch_and_workspace_scoping() {
+        let base = tempfile::tempdir().unwrap();
+        let server = base.path().join("server side");
+        let client = base.path().join("client");
+        let workspace = base.path().join("team.code-workspace");
+        for (root, program) in [(&server, "server.py"), (&client, "browser.py")] {
+            std::fs::create_dir_all(root.join(".vscode")).unwrap();
+            std::fs::write(
+                root.join(".vscode/launch.json"),
+                json!({"configurations":[{
+                    "name":"Run","type":"debugpy","request":"launch","program":program,
+                    "args":["${workspaceFolder}", "${workspaceFolder:Server}", "${relativeFile}"],
+                    "env":{"FILE_PROJECT":"${fileWorkspaceFolder}"}
+                }]})
+                .to_string(),
+            )
+            .unwrap();
+        }
+        std::fs::write(
+            &workspace,
+            r#"{
+            // A workspace-level profile may point into any named folder.
+            "launch":{"configurations":[
+                {"name":"Run","type":"debugpy","request":"launch",
+                 "program":"${workspaceFolder:Client}/src/test.py",
+                 "args":["${relativeFile:Client}"]},
+                {"name":"Ambiguous","type":"debugpy","request":"launch",
+                 "program":"${workspaceFolder}/test.py"},
+            ]}
+        }"#,
+        )
+        .unwrap();
+        let mut profiles = load_project(Project {
+            folders: vec![(server.clone(), "Server".into()), (client.clone(), "Client".into())],
+            workspace_file: Some(workspace),
+        });
+        let file = client.join("src/main.py");
+        assert_eq!(
+            profiles.names,
+            ["Run (Server)", "Run (Client)", "Run (Workspace)", "Ambiguous (Workspace)"]
         );
+        let first = profiles.resolve(Some(&file)).unwrap().unwrap().1;
+        assert_eq!(first.cwd, Some(server.clone()));
+        assert_eq!(first.program, server.join("server.py"));
+        assert_eq!(Path::new(&first.args[2]), Path::new("../client/src/main.py"));
+        assert_eq!(first.env[0].1, client.to_str().unwrap());
+        let choices = profiles.choices().map(|(choice, _)| choice).collect::<Vec<_>>();
+        profiles.selection = choices[1].clone();
+        let second = profiles.resolve(Some(&file)).unwrap().unwrap().1;
+        assert_eq!(second.program, client.join("browser.py"));
+        assert_eq!(second.args[0], client.to_str().unwrap());
+        assert_eq!(second.args[1], server.to_str().unwrap());
+        assert_eq!(Path::new(&second.args[2]), Path::new("src/main.py"));
+        profiles.selection = choices[2].clone();
+        let shared = profiles.resolve(Some(&file)).unwrap().unwrap().1;
+        assert_eq!(shared.cwd.as_deref(), Some(client.as_path()));
+        assert_eq!(shared.program, client.join("src/test.py"));
+        assert_eq!(Path::new(&shared.args[0]), Path::new("src/main.py"));
+        profiles.selection = choices[3].clone();
+        assert!(profiles.resolve(Some(&file)).unwrap_err().contains("named folder"));
+        profiles.selection = choices[1].clone();
+        std::fs::remove_file(client.join(".vscode/launch.json")).unwrap();
+        assert!(profiles.resolve(Some(&file)).unwrap_err().contains("missing"));
+    }
+
+    #[test]
+    fn launch_review_is_explicit_one_shot_and_rechecks_inputs() {
+        let root = workspace(
+            r#"{"configurations":[{"name":"Run","type":"debugpy","request":"launch","program":"${file}"}]}"#,
+        );
+        let mut profiles = single(root.path());
+        let file = root.path().join("entry.py");
+        assert!(profiles.request(Some(&file)).unwrap().is_none());
+        assert!(profiles.reviewing());
+        assert_eq!(profiles.review().unwrap().2.program, file);
+        // F5 while reviewing cannot act as confirmation.
+        assert!(profiles.request(Some(&file)).unwrap().is_none());
+        profiles.approve();
+        let (_, launch) = profiles.request(Some(&file)).unwrap().unwrap();
+        assert_eq!(launch.program, file);
+        assert!(!profiles.reviewing());
+        assert!(profiles.request(Some(&file)).unwrap().is_none());
+        profiles.approve();
+        assert!(profiles.request(Some(&root.path().join("new.py"))).is_err());
+        assert!(!profiles.reviewing());
+        profiles.request(Some(&file)).unwrap();
+        profiles.approve();
+        std::fs::write(root.path().join(".vscode/launch.json"), r#"{"configurations":[{"name":"Run","type":"debugpy","request":"launch","program":"different.py"}]}"#).unwrap();
+        assert!(profiles.request(Some(&file)).unwrap_err().contains("changed"));
+        assert!(!profiles.reviewing());
+        profiles.request(Some(&file)).unwrap();
+        profiles.cancel_review();
+        assert!(!profiles.reviewing());
+    }
+
+    #[test]
+    fn platform_commands_merge_environment_but_never_override_adapter() {
+        let data = json!({
+            "name":"Run","type":"debugpy","request":"launch","program":"app.py",
+            "args":["default"],"env":{"SHARED":"keep","A":"default"},
+            "windows":{"args":["windows"],"env":{"A":"win"}},
+            "osx":{"program":"mac.py"},"linux":{"args":[]}
+        });
+        let win = platform_fields(&data, "windows").unwrap();
+        assert_eq!(win["args"], json!(["windows"]));
+        assert_eq!(win["env"], json!({"SHARED":"keep","A":"win"}));
+        assert_eq!(platform_fields(&data, "linux").unwrap()["args"], json!([]));
+        assert_eq!(platform_fields(&data, "osx").unwrap()["program"], "mac.py");
+        let mut invalid = data;
+        invalid["windows"]["type"] = json!("lldb-dap");
+        assert!(platform_fields(&invalid, "windows").is_err());
+    }
+
+    #[test]
+    fn reloading_discards_pending_workspace_discovery_and_resets_approval() {
+        let first = workspace(
+            r#"{"configurations":[{"name":"Old","type":"debugpy","request":"launch","program":"old.py"}]}"#,
+        );
+        let second = workspace(
+            r#"{"configurations":[{"name":"New","type":"debugpy","request":"launch","program":"new.py"}]}"#,
+        );
+        let mut state = VsrAppState::new(None, crate::LogBuffer::default()).unwrap();
+        state.folders =
+            vec![(first.path().to_owned(), "Old".into()), (second.path().to_owned(), "New".into())];
+        state.reload_launch_profiles();
+        assert!(state.debug.launch.loading());
+        state.folders.remove(0);
+        state.reload_launch_profiles();
+        state.debug.launch.poll();
+        assert_eq!(state.debug.launch.names, ["New"]);
+        assert!(state.resolve_launch_profile().unwrap().is_none());
+        assert!(state.debug.launch.reviewing());
+        state.folders[0].1 = "Renamed".into();
+        assert!(state.resolve_launch_profile().is_err());
+        assert!(!state.debug.launch.reviewing());
+        assert!(state.terminal_manager.is_empty());
+    }
+
+    #[test]
+    fn live_debugpy_launches_the_selected_folder_when_requested() {
+        use crate::dap_host::{DapHost, DapHostMessage};
+        use std::time::Duration;
+
+        if std::env::var("VSRUSTIUM_TEST_DEBUGPY").as_deref() != Ok("1") {
+            return;
+        }
+        let temp = tempfile::tempdir().unwrap();
+        let server = temp.path().join("server");
+        let client = temp.path().join("client app");
+        for folder in [&server, &client] {
+            std::fs::create_dir_all(folder.join(".vscode")).unwrap();
+            std::fs::write(
+                folder.join(".vscode/launch.json"),
+                r#"{"configurations":[{
+                "name":"Run","type":"debugpy","request":"launch","program":"main.py",
+                "args":["hello world","${workspaceFolder:Server}"],
+                "env":{"PROJECT":"${workspaceFolder}"},"stopOnEntry":true
+            }]}"#,
+            )
+            .unwrap();
+        }
+        std::fs::write(
+            client.join("main.py"),
+            r#"import os, sys
+from pathlib import Path
+assert Path.cwd() == Path(os.environ["PROJECT"]) == Path(__file__).parent
+assert sys.argv[1] == "hello world" and Path(sys.argv[2]) == Path.cwd().parent / "server"
+Path("finished.txt").write_text("client", encoding="utf-8")
+"#,
+        )
+        .unwrap();
+        let mut profiles = load_project(Project {
+            folders: vec![(server.clone(), "Server".into()), (client.clone(), "Client".into())],
+            workspace_file: None,
+        });
+        let (choice, _) = profiles.choices().find(|(_, name)| *name == "Run (Client)").unwrap();
+        profiles.selection = choice;
+        assert!(profiles.request(None).unwrap().is_none());
+        profiles.approve();
+        let (spec, config) = profiles.request(None).unwrap().unwrap();
+        let runtime =
+            Arc::new(tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap());
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut host = DapHost::new(runtime.clone(), tx);
+        host.start_session(spec, config);
+        runtime.block_on(async {
+            let session = host.session().expect("debugpy-adapter must be on PATH");
+            let mut resumed = false;
+            tokio::time::timeout(Duration::from_secs(30), async {
+                while let Some(message) = rx.recv().await {
+                    match message {
+                        DapHostMessage::Event { event, .. } if event.event == "stopped" => {
+                            host.request_stack_trace(event.body["threadId"].as_i64().unwrap());
+                        }
+                        DapHostMessage::StackTraceReady { frames, thread_id, .. } => {
+                            let path = frames[0].source_path.as_ref().unwrap();
+                            assert_eq!(
+                                path.canonicalize().unwrap(),
+                                client.join("main.py").canonicalize().unwrap()
+                            );
+                            host.continue_exec(thread_id);
+                            resumed = true;
+                        }
+                        DapHostMessage::LaunchFailed { message, .. }
+                        | DapHostMessage::Error { message, .. } => panic!("{message}"),
+                        DapHostMessage::Terminated { .. } => break,
+                        _ => {}
+                    }
+                }
+            })
+            .await
+            .expect("debugpy timeout");
+            assert!(resumed);
+            session.shutdown().await.expect("debugpy shutdown");
+        });
+        assert_eq!(std::fs::read_to_string(client.join("finished.txt")).unwrap(), "client");
+        assert!(!server.join("finished.txt").exists());
     }
 }

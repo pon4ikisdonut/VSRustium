@@ -1090,8 +1090,8 @@ impl VsrAppState {
         self.workspace_file = file;
         self.container_shell = None;
         self.folders = folders;
-        self.debug.launch.reload(Some(&canonical));
         self.workspace_root = Some(canonical.clone());
+        self.reload_launch_profiles();
         self.lsp_host.set_workspace_root(canonical.clone());
         self.lsp_host.set_folders(&self.folders);
 
@@ -2917,6 +2917,7 @@ impl VsrAppState {
 
     /// Drains all completed background messages from Tokio tasks.
     pub fn drain_async_messages(&mut self) {
+        self.debug.launch.poll();
         self.validate_active_snippet_session();
         let now = std::time::Instant::now();
         if let Some(toast) = &self.status_toast {
@@ -3705,14 +3706,14 @@ impl VsrAppState {
         if self.dap_host.has_session() {
             return;
         }
-        let file = self.active_doc().and_then(|doc| doc.path.clone());
-        let result =
-            self.debug.launch.resolve(self.workspace_root.as_deref(), file.as_deref()).and_then(
-                |profile| match profile {
-                    Some(config) => Ok(config),
-                    None => self.debug.manual_config(self.workspace_root.as_deref()),
-                },
-            );
+        let profile = self.resolve_launch_profile();
+        if self.debug.launch.reviewing() {
+            return;
+        }
+        let result = profile.and_then(|profile| match profile {
+            Some(config) => Ok(config),
+            None => self.debug.manual_config(self.active_root().map(PathBuf::as_path)),
+        });
         let (spec, config) = match result {
             Ok(config) => config,
             Err(error) => {

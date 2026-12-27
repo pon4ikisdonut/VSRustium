@@ -41,6 +41,11 @@ fn containing_folder<'a>(
 // a sibling folder we need e.g. ../client/app.js, not a path under the server.
 // A different Windows volume has no relative spelling.
 fn relative(base: &Path, file: &Path) -> PathBuf {
+    // Keep an existing relative spelling, including mixed separators in a
+    // Windows document path. Only cross-folder paths need reconstruction.
+    if let Ok(path) = file.strip_prefix(base) {
+        return if path.as_os_str().is_empty() { PathBuf::from(".") } else { path.to_owned() };
+    }
     let shared = base.components().zip(file.components()).take_while(|(a, b)| a == b).count();
     if shared == 0 {
         return file.to_owned();
@@ -50,9 +55,6 @@ fn relative(base: &Path, file: &Path) -> PathBuf {
         result.push("..");
     }
     result.extend(file.components().skip(shared));
-    if result.as_os_str().is_empty() {
-        result.push(".");
-    }
     result
 }
 

@@ -41,6 +41,11 @@ pub(super) fn show_debug(state: &mut VsrAppState, ui: &mut Ui) {
             if section(ui, &p, "CALL STACK", 0.0).0 {
                 call_stack(state, ui, &p);
             }
+        } else if state.debug.launch.loading() {
+            ui.spinner();
+            super::panel_message(ui, "Loading launch configurations…");
+        } else if state.debug.launch.reviewing() {
+            launch_review(state, ui, &p);
         } else {
             let manual = !matches!(state.debug.launch.selection, Selection::Named(_));
             if section(ui, &p, "CONFIGURATION", 0.0).0 {
@@ -81,24 +86,74 @@ fn launch_picker(state: &mut VsrAppState, ui: &mut Ui, p: &ThemePalette) {
     let start =
         start.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text("Start Debugging (F5)");
     let launch = &mut state.debug.launch;
-    let selected = match &launch.selection {
-        Selection::Named(name) => name,
-        Selection::Automatic | Selection::Manual => "Manual",
-    };
-    ComboBox::from_id_salt("debug_launch_profile")
-        .selected_text(selected)
-        .truncate()
-        .width(bar.available_width() - 24.0)
-        .show_ui(&mut bar, |ui| {
-            ui.selectable_value(&mut launch.selection, Selection::Manual, "Manual");
-            for name in &launch.names {
-                ui.selectable_value(&mut launch.selection, Selection::Named(name.clone()), name);
-            }
-        });
-    if explorer_button(&mut bar, p, '\u{eb37}', "Reload .vscode/launch.json").clicked() {
-        launch.reload(state.workspace_root.as_deref());
+    let mut selection = launch.selection.clone();
+    bar.add_enabled_ui(!launch.loading(), |bar| {
+        ComboBox::from_id_salt("debug_launch_profile")
+            .selected_text(launch.selected_name())
+            .truncate()
+            .width((bar.available_width() - 24.0).max(24.0))
+            .show_ui(bar, |ui| {
+                ui.selectable_value(&mut selection, Selection::Manual, "Manual");
+                for (choice, name) in launch.choices() {
+                    ui.selectable_value(&mut selection, choice, name);
+                }
+            });
+    });
+    if selection != launch.selection {
+        launch.cancel_review();
+        launch.selection = selection;
+        state.debug.status_message.clear();
+    }
+    if explorer_button(&mut bar, p, '\u{eb37}', "Reload Launch Configurations").clicked() {
+        state.reload_launch_profiles();
     }
     if start.clicked() {
+        state.start_debug_session();
+    }
+}
+
+fn launch_review(state: &mut VsrAppState, ui: &mut Ui, p: &ThemePalette) {
+    let Some((source, adapter, config)) = state.debug.launch.review() else { return };
+    let (run, cancel) = egui::Frame::new()
+        .inner_margin(egui::Margin::symmetric(12, 6))
+        .show(ui, |ui| {
+            ui.spacing_mut().item_spacing.y = 5.0;
+            ui.strong("Review launch");
+            ui.label(RichText::new(&config.name).color(p.side_bar_fg));
+            ui.label(RichText::new(source.display().to_string()).size(12.0).color(p.muted_fg));
+            for (label, value) in [
+                ("Adapter", adapter.command.to_owned()),
+                ("Program", format!("{:?}", config.program)),
+                (
+                    "Working directory",
+                    config.cwd.as_ref().map(|path| format!("{path:?}")).unwrap_or_default(),
+                ),
+                ("Arguments", format!("{:?}", config.args)),
+            ] {
+                ui.label(RichText::new(label).size(12.0).color(p.muted_fg));
+                ui.monospace(value);
+            }
+            if !config.env.is_empty() {
+                ui.collapsing(format!("Environment ({})", config.env.len()), |ui| {
+                    for (key, value) in &config.env {
+                        ui.monospace(format!("{key:?} = {value:?}"));
+                    }
+                });
+            }
+            if config.stop_on_entry {
+                ui.label("Stop on entry");
+            }
+            ui.label("Only launch a trusted program. It runs locally with your permissions.");
+            ui.horizontal_wrapped(|ui| {
+                (ui.button("Trust and Start").clicked(), ui.button("Cancel").clicked())
+            })
+            .inner
+        })
+        .inner;
+    if cancel {
+        state.debug.launch.cancel_review();
+    } else if run {
+        state.debug.launch.approve();
         state.start_debug_session();
     }
 }

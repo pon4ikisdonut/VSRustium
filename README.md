@@ -163,7 +163,7 @@ VSRustium discovers these optional language servers on `PATH` and communicates o
 
 Depending on the server, the editor supports diagnostics, hover, completion, parameter hints, definitions, references, rename, quick fixes, document symbols and formatting. Tree-sitter highlighting works independently of language servers.
 
-For debugging, install `lldb-dap` or `debugpy-adapter` on `PATH`. In Run and Debug, enter a program manually or choose a profile from the workspace’s `.vscode/launch.json`. Press `F5` to launch. You can set breakpoints, step through code, inspect the call stack and variables, and evaluate expressions in the Debug Console.
+For debugging, install `lldb-dap` or `debugpy-adapter` on `PATH`. In Run and Debug, enter a program manually or select a profile. On `dev`, profiles come from each folder's `.vscode/launch.json` and the saved workspace's `launch` object. Press `F5`, review the resolved program, arguments, working directory and environment, then choose **Trust and Start**. A changed target needs a new review. Set breakpoints, step through code, inspect the stack and variables, or evaluate expressions in the Debug Console. Compound launches, attach and `preLaunchTask` remain unsupported.
 
 For example, this JSONC profile launches the current Python file and pauses at entry.
 

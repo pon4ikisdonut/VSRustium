@@ -5,6 +5,7 @@
 - Check for stable VSRustium releases in the background or from Help. Review notes, defer or skip a release, or open its official page. The editor does not replace binaries.
 - Set an absolute `VSRUSTIUM_USER_DATA_DIR` to run a separate test or portable profile. Rust sources now check out with the line endings required by rustfmt on Windows.
 - Pick tasks from every folder or the saved workspace. Resolve named variables, check the preview and authorize an individual run. Reopen the picker if its input changes.
+- Select folder-qualified launch configurations, including those in a saved workspace. Review and approve the resolved program before launching it.
 - Open and save local JSONC `.code-workspace` files. Browse, watch, search and replace across named folders.
 - Discover, run, cancel and rerun Cargo and Python unittest tests from Test Explorer.
 - Search Open VSX and install extensions from the registry or local VSIX files in the background. Running extension code requires a separate action.

@@ -102,6 +102,7 @@ impl VsrAppState {
             Ok(text.as_bytes().to_vec())
         })?;
         self.workspace_file = Some(path.canonicalize()?);
+        self.reload_launch_profiles();
         self.record_workspace();
         self.toast(NotificationLevel::Info, format!("Saved {}", path.display()));
         Ok(())
