@@ -17,11 +17,38 @@ use vsr_lsp::{
 
 use crate::state::AsyncMessage;
 
-enum DidChangeNotification {
+enum DocumentNotification {
+    Open {
+        client: Arc<LspClient>,
+        uri: String,
+        lang: LanguageId,
+        version: i32,
+        text: String,
+    },
+    Save {
+        client: Arc<LspClient>,
+        uri: String,
+    },
+    Close {
+        client: Arc<LspClient>,
+        uri: String,
+    },
+    /// Release dependent requests after previous notifications reached the client writer.
+    Flush(tokio::sync::oneshot::Sender<()>),
     /// Full-document sync: send entire text.
-    Full { client: Arc<LspClient>, uri: String, version: i32, text: String },
+    Full {
+        client: Arc<LspClient>,
+        uri: String,
+        version: i32,
+        text: String,
+    },
     /// Incremental sync: send ranged UTF-16 edits.
-    Incremental { client: Arc<LspClient>, uri: String, version: i32, changes: Vec<LspTextEdit> },
+    Incremental {
+        client: Arc<LspClient>,
+        uri: String,
+        version: i32,
+        changes: Vec<LspTextEdit>,
+    },
 }
 
 /// Tracks spawned language server clients per language and dispatches async LSP requests.
@@ -33,22 +60,33 @@ pub struct LspHost {
     tx: mpsc::UnboundedSender<AsyncMessage>,
     repaint_cb: Option<Arc<dyn Fn() + Send + Sync>>,
     next_request_id: AtomicU64,
-    // A single ordered queue keeps full-document didChange notifications from
-    // overtaking one another when callers edit a document in quick succession.
-    did_change_tx: mpsc::UnboundedSender<DidChangeNotification>,
+    // Keep didOpen, edits, saves and close in wire order, even during rapid typing.
+    document_tx: mpsc::UnboundedSender<DocumentNotification>,
 }
 
 impl LspHost {
     /// Creates an empty LSP host bound to the application Tokio runtime.
     pub fn new(runtime: Arc<Runtime>, tx: mpsc::UnboundedSender<AsyncMessage>) -> Self {
-        let (did_change_tx, mut did_change_rx) = mpsc::unbounded_channel::<DidChangeNotification>();
+        let (document_tx, mut document_rx) = mpsc::unbounded_channel::<DocumentNotification>();
         runtime.spawn(async move {
-            while let Some(notification) = did_change_rx.recv().await {
+            while let Some(notification) = document_rx.recv().await {
                 match notification {
-                    DidChangeNotification::Full { client, uri, version, text } => {
+                    DocumentNotification::Open { client, uri, lang, version, text } => {
+                        let _ = client.did_open(&uri, lang, version, &text).await;
+                    }
+                    DocumentNotification::Save { client, uri } => {
+                        let _ = client.did_save(&uri, None).await;
+                    }
+                    DocumentNotification::Close { client, uri } => {
+                        let _ = client.did_close(&uri).await;
+                    }
+                    DocumentNotification::Flush(ready) => {
+                        let _ = ready.send(());
+                    }
+                    DocumentNotification::Full { client, uri, version, text } => {
                         let _ = client.did_change(&uri, version, &text).await;
                     }
-                    DidChangeNotification::Incremental { client, uri, version, changes } => {
+                    DocumentNotification::Incremental { client, uri, version, changes } => {
                         let _ = client.did_change_incremental_utf16(&uri, version, &changes).await;
                     }
                 }
@@ -62,7 +100,7 @@ impl LspHost {
             tx,
             repaint_cb: None,
             next_request_id: AtomicU64::new(1),
-            did_change_tx,
+            document_tx,
         }
     }
 
@@ -183,9 +221,8 @@ impl LspHost {
             return;
         };
         let uri = path_to_file_uri(path);
-        self.runtime.spawn(async move {
-            let _ = client.did_open(&uri, lang, version, &text).await;
-        });
+        let _ =
+            self.document_tx.send(DocumentNotification::Open { client, uri, lang, version, text });
     }
 
     /// Sends `textDocument/didChange` (full sync) asynchronously if a server is running.
@@ -198,8 +235,8 @@ impl LspHost {
             return;
         };
         let notification =
-            DidChangeNotification::Full { client, uri: path_to_file_uri(path), version, text };
-        let _ = self.did_change_tx.send(notification);
+            DocumentNotification::Full { client, uri: path_to_file_uri(path), version, text };
+        let _ = self.document_tx.send(notification);
     }
 
     /// Sends `textDocument/didChange` with incremental ranged edits (UTF-16 positions)
@@ -216,16 +253,28 @@ impl LspHost {
         changes: Vec<LspTextEdit>,
         full_text: String,
     ) {
+        self.did_change_lazy(path, lang, version, changes, || full_text);
+    }
+
+    /// Avoid flattening a rope when the server accepts the journal directly.
+    pub(crate) fn did_change_lazy(
+        &self,
+        path: &Path,
+        lang: LanguageId,
+        version: i32,
+        changes: Vec<LspTextEdit>,
+        full_text: impl FnOnce() -> String,
+    ) {
         let Some(client) = self.client(lang) else {
             return;
         };
         let uri = path_to_file_uri(path);
         let notification = if should_use_incremental_sync(client.sync_kind(), &changes) {
-            DidChangeNotification::Incremental { client, uri, version, changes }
+            DocumentNotification::Incremental { client, uri, version, changes }
         } else {
-            DidChangeNotification::Full { client, uri, version, text: full_text }
+            DocumentNotification::Full { client, uri, version, text: full_text() }
         };
-        let _ = self.did_change_tx.send(notification);
+        let _ = self.document_tx.send(notification);
     }
 
     /// Sends `textDocument/didSave` asynchronously if a server is running.
@@ -234,9 +283,7 @@ impl LspHost {
             return;
         };
         let uri = path_to_file_uri(path);
-        self.runtime.spawn(async move {
-            let _ = client.did_save(&uri, None).await;
-        });
+        let _ = self.document_tx.send(DocumentNotification::Save { client, uri });
     }
 
     /// Sends `textDocument/didClose` asynchronously if a server is running.
@@ -245,9 +292,7 @@ impl LspHost {
             return;
         };
         let uri = path_to_file_uri(path);
-        self.runtime.spawn(async move {
-            let _ = client.did_close(&uri).await;
-        });
+        let _ = self.document_tx.send(DocumentNotification::Close { client, uri });
     }
 
     /// Requests hover text at `pos` for `path`.
@@ -368,8 +413,13 @@ impl LspHost {
         let path_owned = path.to_path_buf();
         let tx = self.tx.clone();
         let repaint = self.repaint_cb.clone();
+        let (ready, synced) = tokio::sync::oneshot::channel();
+        let _ = self.document_tx.send(DocumentNotification::Flush(ready));
         self.runtime.spawn(async move {
-            let result = client.signature_help(&uri, pos).await.map_err(|err| err.to_string());
+            let result = match synced.await {
+                Ok(()) => client.signature_help(&uri, pos).await.map_err(|err| err.to_string()),
+                Err(_) => Err("Document synchronization stopped".to_owned()),
+            };
             let _ = tx.send(AsyncMessage::LspSignatureHelpReady {
                 request_id,
                 path: path_owned,

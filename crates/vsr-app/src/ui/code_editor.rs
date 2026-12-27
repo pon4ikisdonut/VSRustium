@@ -115,10 +115,6 @@ struct PlannedLspChange {
     version: u64,
     /// Incremental UTF-16 ranged edits rebuilt from the drained journal.
     changes: Vec<vsr_lsp::LspTextEdit>,
-    /// Full document text, used by the full-sync fallback in
-    /// [`crate::lsp_host::LspHost::did_change_incremental`] when the server does
-    /// not advertise incremental sync or the journal is empty.
-    full_text: String,
 }
 
 /// Plans the LSP `didChange` notification for one editor frame.
@@ -138,12 +134,10 @@ fn plan_lsp_did_change(
     version_before: u64,
     post_ver: u64,
     journal_entries: &[JournalEntry],
-    full_text: Option<&str>,
 ) -> Option<PlannedLspChange> {
     if post_ver == version_before && journal_entries.is_empty() {
         return None;
     }
-    let full_text = full_text?.to_owned();
     let changes = journal_entries
         .iter()
         .map(|entry| {
@@ -162,7 +156,7 @@ fn plan_lsp_did_change(
             )
         })
         .collect();
-    Some(PlannedLspChange { version: post_ver, changes, full_text })
+    Some(PlannedLspChange { version: post_ver, changes })
 }
 
 /// Renders the custom code editor for `state.tabs[tab_idx]`.
@@ -189,7 +183,7 @@ pub fn show(state: &mut VsrAppState, ui: &mut Ui, tab_idx: usize, is_primary: bo
 
     let avail_rect = ui.available_rect_before_wrap();
     // Minimap geometry derives from `editor.minimap.maxColumn`/`scale` (defaults
-    // 120 and 1); the minimap never takes more than half the available width.
+    // 120 and 1); cap the map on narrow panes to keep the code readable.
     let minimap_cell_w = minimap_column_width(char_width, state.settings.editor_minimap_scale);
     let minimap_w = if show_minimap && avail_rect.width() > 300.0 {
         minimap_width(
@@ -197,7 +191,7 @@ pub fn show(state: &mut VsrAppState, ui: &mut Ui, tab_idx: usize, is_primary: bo
             state.settings.editor_minimap_max_column,
             state.settings.editor_minimap_scale,
         )
-        .min(avail_rect.width() * 0.5)
+        .min(avail_rect.width() * 0.20)
     } else {
         0.0
     };
@@ -222,6 +216,7 @@ pub fn show(state: &mut VsrAppState, ui: &mut Ui, tab_idx: usize, is_primary: bo
 
     let has_focus = is_primary
         && state.editor_focused
+        && !crate::app::editing_text_field(&ctx)
         && !state.terminal_focused
         && !state.debug_console_focused
         && !state.lsp_picker_open()
@@ -323,40 +318,24 @@ pub fn show(state: &mut VsrAppState, ui: &mut Ui, tab_idx: usize, is_primary: bo
     }
 
     // Drain pending syntax edits for true incremental Tree-sitter reparse & send LSP didChange
-    let (pending_syntax_edits, journal_entries, post_ver, doc_path_opt, updated_text_opt) = {
-        if let Some(TabContent::Editor(doc)) = state.tabs.get_mut(tab_idx).map(|t| &mut t.content) {
-            let edits = doc.take_pending_syntax_edits();
-            let journal = doc.take_journal();
-            let v = doc.version;
-            let p_opt = doc.path.clone();
-            let t_opt = if v != version_before || !edits.is_empty() || !journal.is_empty() {
-                Some(doc.buffer.text())
-            } else {
-                None
-            };
-            (edits, journal, v, p_opt, t_opt)
-        } else {
-            (Vec::new(), Vec::new(), doc_ver, None, None)
-        }
+    let Some(TabContent::Editor(doc)) = state.tabs.get_mut(tab_idx).map(|t| &mut t.content) else {
+        return;
     };
-
-    // Send LSP didChange whenever the drained journal is nonempty or the
-    // version actually changed; `plan_lsp_did_change` returns `None` otherwise,
-    // so no duplicate notification is ever sent.
-    if let Some(path) = &doc_path_opt {
-        if let Some(plan) = plan_lsp_did_change(
-            version_before,
-            post_ver,
-            &journal_entries,
-            updated_text_opt.as_deref(),
-        ) {
-            state.lsp_host.did_change_incremental(
-                path,
-                doc_lang,
-                plan.version as i32,
-                plan.changes,
-                plan.full_text,
-            );
+    let pending_syntax_edits = doc.take_pending_syntax_edits();
+    let journal = doc.take_journal();
+    let post_ver = doc.version;
+    // The journal may also contain commands handled before this frame's keyboard input.
+    if let Some(path) = doc.path.as_deref() {
+        if state.lsp_host.client(doc_lang).is_some() {
+            if let Some(plan) = plan_lsp_did_change(version_before, post_ver, &journal) {
+                state.lsp_host.did_change_lazy(
+                    path,
+                    doc_lang,
+                    plan.version as i32,
+                    plan.changes,
+                    || doc.buffer.text(),
+                );
+            }
         }
     }
 
@@ -386,9 +365,7 @@ pub fn show(state: &mut VsrAppState, ui: &mut Ui, tab_idx: usize, is_primary: bo
             let slice = doc.buffer.slice_bytes(start, (start + 128 * 1024).min(end));
             return state.highlighter.highlight_range(doc_lang, &slice, 0, slice.len());
         }
-        let text = cached(ui, pane.with("text"), version, || {
-            updated_text_opt.unwrap_or_else(|| doc.buffer.text())
-        });
+        let text = cached(ui, pane.with("text"), version, || doc.buffer.text());
         if !pending_syntax_edits.is_empty() {
             let syntax_edits: Vec<vsr_syntax::SyntaxEdit> = pending_syntax_edits
                 .into_iter()
@@ -1947,16 +1924,10 @@ mod tests {
         assert!(!journal.is_empty(), "command edit must journal");
         assert_eq!(post_ver, version_before, "no keyboard input this frame");
         // ...and a nonempty journal must still produce a notification.
-        let plan = plan_lsp_did_change(
-            version_before,
-            post_ver,
-            &journal,
-            Some(doc.buffer.text().as_str()),
-        )
-        .expect("nonempty journal must be sent even without a version delta");
+        let plan = plan_lsp_did_change(version_before, post_ver, &journal)
+            .expect("nonempty journal must be sent even without a version delta");
         assert_eq!(plan.version, post_ver);
         assert_eq!(plan.changes.len(), journal.len());
-        assert_eq!(plan.full_text, doc.buffer.text());
     }
 
     #[test]
@@ -1969,9 +1940,7 @@ mod tests {
             vsr_core::LanguageId::Rust,
             "fn main() {}\n",
         );
-        assert!(
-            plan_lsp_did_change(doc.version, doc.version, &[], Some("fn main() {}\n")).is_none()
-        );
+        assert!(plan_lsp_did_change(doc.version, doc.version, &[]).is_none());
     }
 
     #[test]
@@ -1992,15 +1961,9 @@ mod tests {
         let post_ver = doc.version;
         assert!(post_ver > version_before);
         assert_eq!(journal.len(), 2, "both edits must be journaled");
-        let plan = plan_lsp_did_change(
-            version_before,
-            post_ver,
-            &journal,
-            Some(doc.buffer.text().as_str()),
-        )
-        .expect("version delta must send");
+        let plan = plan_lsp_did_change(version_before, post_ver, &journal)
+            .expect("version delta must send");
         assert_eq!(plan.version, post_ver);
         assert_eq!(plan.changes.len(), 2, "one plan, both edits, in order");
-        assert_eq!(plan.full_text, doc.buffer.text());
     }
 }

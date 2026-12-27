@@ -416,7 +416,10 @@ fn grid(state: &mut VsrAppState, ui: &Ui, grid_rect: Rect, id: TerminalId) {
         }
 
         // Forward keyboard events to live PTY when focused
-        if active && state.terminal_focused && matches!(state.overlay, crate::state::Overlay::None)
+        if active
+            && state.terminal_focused
+            && !crate::app::editing_text_field(ui.ctx())
+            && matches!(state.overlay, crate::state::Overlay::None)
         {
             let events = ui.input(|i| i.events.clone());
             for ev in events {

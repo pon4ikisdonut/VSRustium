@@ -82,7 +82,11 @@ impl VsrApp {
             };
 
             let candidates = key_event_specs(*key, *modifiers);
-            let context = context_keys(&self.state);
+            let mut context = context_keys(&self.state);
+            if editing_text_field(ctx) {
+                context =
+                    context.with_bool("editorTextFocus", false).with_bool("terminalFocus", false);
+            }
             let pending = self.pending_chords.clone();
             let Some(dispatch) =
                 find_dispatch(&self.state.keybindings, &pending, &candidates, &context)
@@ -296,6 +300,11 @@ fn keybinding_key(key: Key) -> String {
         _ => return key.name().to_ascii_lowercase(),
     };
     name.to_owned()
+}
+
+/// A sidebar or popup field may have claimed focus since the last editor click.
+pub(crate) fn editing_text_field(ctx: &Context) -> bool {
+    ctx.memory(|m| m.focused()).is_some_and(|id| egui::TextEdit::load_state(ctx, id).is_some())
 }
 
 /// Builds the context keys understood by VS Code-style `when` expressions.
@@ -540,7 +549,7 @@ impl eframe::App for VsrApp {
 
         // Floating overlays (Command Palette, Quick Open, Theme Picker, Modals)
         overlays::show(&mut self.state, ctx);
-        if !cfg!(target_os = "macos") {
+        if cfg!(any(target_os = "windows", target_os = "linux")) {
             resize_window_at_edge(ctx);
         }
 
@@ -754,6 +763,20 @@ mod tests {
         let mut remaining = events;
         retain_unconsumed_events(&mut remaining, &consumed);
         assert_eq!(remaining, vec![key_event(Key::A, false), Event::Text("b".to_owned())]);
+    }
+
+    #[test]
+    fn focused_input_has_priority_over_the_custom_editor() {
+        let ctx = Context::default();
+        let _ = ctx.run(Default::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                let response = ui.text_edit_singleline(&mut String::new());
+                response.request_focus();
+                assert!(editing_text_field(ctx));
+                response.surrender_focus();
+                assert!(!editing_text_field(ctx));
+            });
+        });
     }
 
     fn state_with_open_editor() -> VsrAppState {
