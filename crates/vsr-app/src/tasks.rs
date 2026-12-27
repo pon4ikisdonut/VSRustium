@@ -271,6 +271,7 @@ pub(crate) fn show(state: &mut VsrAppState, ctx: &Context) {
 mod tests {
     use super::*;
     use serde_json::json;
+    #[cfg(unix)]
     use std::time::{Duration, Instant};
 
     fn workspace(contents: &str) -> tempfile::TempDir {
@@ -301,7 +302,10 @@ mod tests {
         assert_eq!(picker.tasks.len(), 2);
         let task = picker.preview.unwrap();
         assert_eq!(task.label, "Build");
-        assert_eq!(task.args, ["build", "src/my file.rs", ""]);
+        assert_eq!(task.args.len(), 3);
+        assert_eq!(task.args[0], "build");
+        assert_eq!(std::path::Path::new(&task.args[1]), std::path::Path::new("src/my file.rs"));
+        assert!(task.args[2].is_empty());
         assert_eq!(task.cwd, root.path().join(".vscode"));
         assert_eq!(task.env[0].1, root.path().to_str().unwrap());
     }
@@ -339,6 +343,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(unix)]
     fn terminal_runs_shell_and_process_with_literal_arguments() {
         let root = tempfile::tempdir().unwrap();
         let mut state = VsrAppState::new(None, crate::LogBuffer::default()).unwrap();
