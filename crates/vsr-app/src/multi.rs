@@ -102,6 +102,7 @@ impl VsrAppState {
             Ok(text.as_bytes().to_vec())
         })?;
         self.workspace_file = Some(path.canonicalize()?);
+        self.record_workspace();
         self.toast(NotificationLevel::Info, format!("Saved {}", path.display()));
         Ok(())
     }
@@ -208,6 +209,9 @@ mod tests {
         let text = std::fs::read_to_string(&file)?;
         assert!(text.contains("keep this comment") && text.contains("editor.fontSize"));
         assert!(base.join("frontend/main.txt").exists());
+        let copy = base.join("copy.code-workspace");
+        state.save_workspace(&copy)?;
+        assert_eq!(state.recent_workspaces.entries()[0].path, copy.canonicalize()?);
         Ok(())
     }
 }

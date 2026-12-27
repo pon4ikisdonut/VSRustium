@@ -1085,7 +1085,6 @@ impl VsrAppState {
 
         if self.workspace_root.as_deref() != Some(&canonical) {
             self.debug.launch = crate::launch::LaunchProfiles::default();
-            self.file_index.clear();
         }
         self.file_index.clear();
         self.workspace_file = file;
@@ -1096,19 +1095,18 @@ impl VsrAppState {
         self.lsp_host.set_workspace_root(canonical.clone());
         self.lsp_host.set_folders(&self.folders);
 
-        // Merge workspace `.vscode/settings.json` on top of user settings
-        if let Ok(merged) = self.workspace_settings() {
-            let theme_name = merged.workbench_color_theme.clone();
-            self.settings = merged;
-            self.set_theme(&theme_name);
-            self.apply_settings_to_open_docs();
-        } else {
-            self.spawn_file_index(&canonical);
-        }
-
-        self.recent_workspaces
-            .record_open(self.workspace_id().unwrap().clone(), DEFAULT_MAX_RECENT_WORKSPACES);
-        let _ = self.recent_workspaces.save_to_app_paths(&self.paths);
+        let merged = self.workspace_settings().unwrap_or_else(|err| {
+            self.toast(
+                NotificationLevel::Warning,
+                format!("Could not load workspace settings: {err}"),
+            );
+            vsr_config::Settings::load_from_file(&self.paths.settings_path()).unwrap_or_default()
+        });
+        let theme_name = merged.workbench_color_theme.clone();
+        self.settings = merged;
+        self.set_theme(&theme_name);
+        self.apply_settings_to_open_docs();
+        self.record_workspace();
         self.log_buffer.push_info("workspace", format!("Opened folder {}", canonical.display()));
 
         self.start_watcher(&canonical);
@@ -1163,6 +1161,13 @@ impl VsrAppState {
                 }
             }
         });
+    }
+
+    pub(crate) fn record_workspace(&mut self) {
+        if let Some(path) = self.workspace_id().cloned() {
+            self.recent_workspaces.record_open(path, DEFAULT_MAX_RECENT_WORKSPACES);
+            let _ = self.recent_workspaces.save_to_app_paths(&self.paths);
+        }
     }
 
     /// Cancel the previous scan and publish only the newest Quick Open index.
