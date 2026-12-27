@@ -1,6 +1,8 @@
 # VSRustium engineering handoff
 
-Updated **2026-12-27**. Repository [pon4ikisdonut/VSRustium](https://github.com/pon4ikisdonut/VSRustium). Development branch `main`. This is the starting point for the next contributor. Read [TODO.md](TODO.md) for acceptance criteria, [README.md](README.md) for end-user controls and [CHANGELOG.md](CHANGELOG.md) for release history.
+Updated **2026-12-27**. Repository [pon4ikisdonut/VSRustium](https://github.com/pon4ikisdonut/VSRustium). Work on the `dev` branch and track `origin/dev`. Read [TODO.md](TODO.md) for acceptance criteria, [README.md](README.md) for end-user controls and [CHANGELOG.md](CHANGELOG.md) for release history.
+
+On dev, set an absolute `VSRUSTIUM_USER_DATA_DIR` for isolated GUI and test runs on every platform. Commit `4f3ac59` passed 365 Windows GNU tests, formatting, strict Clippy, workspace checks and smoke with the live Open VSX and Jupyter options enabled. Tasks now use an asynchronous, folder-qualified picker and a shared single-pass variable resolver in `tasks/variables.rs`. Check the definition and working directory again after trust is granted.
 
 ## Start here
 

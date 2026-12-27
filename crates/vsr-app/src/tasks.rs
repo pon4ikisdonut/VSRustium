@@ -1,28 +1,110 @@
-//! Explicit, single-folder tasks. The preview and terminal share one resolved command.
+//! Explicit, folder-qualified workspace tasks. The preview and terminal share
+//! one resolved command. Opening the picker never executes project code.
+
+mod picker;
+mod variables;
 
 use std::collections::HashSet;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use egui::{Context, Id};
 use serde_json::Value;
-use vsr_core::NotificationLevel;
 use vsr_terminal::TerminalSpawnOptions;
 
-use crate::state::{Overlay, VsrAppState};
+use crate::state::VsrAppState;
+
+pub(crate) use picker::{is_open, open, show};
+pub(crate) use variables::expand_variables;
 
 const MAX_BYTES: u64 = 1024 * 1024;
+const MAX_CATALOG_BYTES: usize = 8 * MAX_BYTES as usize;
 
-#[derive(Clone)]
-struct Picker {
-    root: PathBuf,
+struct Workspace {
+    folders: Vec<(PathBuf, String)>,
+    workspace_file: Option<PathBuf>,
     file: Option<PathBuf>,
-    tasks: Arc<[Value]>,
-    defaults: Arc<Value>,
+}
+
+impl Workspace {
+    fn snapshot(state: &VsrAppState) -> Option<Self> {
+        let root = state.workspace_root.as_ref()?;
+        let folders = if state.folders.is_empty() {
+            let name = root.file_name().unwrap_or(root.as_os_str()).to_string_lossy();
+            vec![(root.clone(), name.into_owned())]
+        } else {
+            state.folders.clone()
+        };
+        Some(Self {
+            folders,
+            workspace_file: state.workspace_file.clone(),
+            file: state.active_doc().and_then(|doc| doc.path.clone()),
+        })
+    }
+
+    fn is_current(&self, state: &VsrAppState) -> bool {
+        state.workspace_root.as_ref() == Some(&self.folders[0].0)
+            && state.workspace_file == self.workspace_file
+            && (state.folders == self.folders
+                || (state.folders.is_empty() && self.folders.len() == 1))
+            && state.active_doc().and_then(|doc| doc.path.as_ref()) == self.file.as_ref()
+    }
+}
+
+// One copy of the input and defaults per source. Recheck the input before
+// starting a command so an edited/deleted definition invalidates the preview.
+struct Source {
+    path: PathBuf,
+    text: String,
+    folder: Option<usize>,
+    name: String,
+    defaults: Value,
+}
+
+struct Entry {
+    source: Arc<Source>,
+    task: Value,
+}
+
+impl Entry {
+    fn label(&self) -> &str {
+        self.task["label"].as_str().unwrap_or_default()
+    }
+
+    fn title(&self) -> String {
+        if self.source.name.is_empty() {
+            self.label().to_owned()
+        } else {
+            format!("{} ({})", self.label(), self.source.name)
+        }
+    }
+
+    fn resolve(&self, workspace: &Workspace) -> Result<Arc<Task>, String> {
+        // Workspace-level tasks default to the first folder, never the active
+        // editor or the directory containing the .code-workspace file.
+        let root = &workspace.folders[self.source.folder.unwrap_or(0)].0;
+        let mut task = Task::resolve(
+            &self.source.defaults,
+            &self.task,
+            root,
+            workspace.file.as_deref(),
+            &workspace.folders,
+        )?;
+        task.label = self.title();
+        Ok(Arc::new(task))
+    }
+}
+
+struct Picker {
+    tasks: Vec<Entry>,
+    warnings: Vec<String>,
     selected: usize,
     preview: Result<Arc<Task>, String>,
-    build_only: bool,
+    visible: Vec<usize>,
+    filter: String,
+    trusted: bool,
+    focus_filter: bool,
+    reveal: bool,
 }
 
 struct Task {
@@ -72,23 +154,37 @@ fn task_config(defaults: &Value, task: &Value, platform: &str) -> Result<Value, 
     Ok(result)
 }
 
-fn read_tasks(root: &Path) -> Result<(Value, Vec<Value>), String> {
-    let path = root.join(".vscode/tasks.json");
-    let metadata = path.metadata().map_err(|error| format!("{}: {error}", path.display()))?;
+fn read_text(path: &Path) -> Result<Option<String>, String> {
+    let metadata = match path.metadata() {
+        Ok(value) => value,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error.to_string()),
+    };
     if !metadata.is_file() {
-        return Err("tasks.json must be a regular file".into());
+        return Err("Expected a regular file".into());
     }
     let file = std::fs::File::open(path).map_err(|error| error.to_string())?;
     let mut text = String::new();
     file.take(MAX_BYTES + 1).read_to_string(&mut text).map_err(|error| error.to_string())?;
     if text.len() as u64 > MAX_BYTES {
-        return Err("tasks.json exceeds 1 MiB".into());
+        return Err("Task configuration exceeds 1 MiB".into());
     }
-    let mut document = vsr_config::parse_jsonc_value(&text).map_err(|error| error.to_string())?;
-    if document["version"] != "2.0.0" {
-        return Err("Expected tasks.json version 2.0.0".into());
+    Ok(Some(text))
+}
+
+fn read_tasks(text: &str, workspace: bool) -> Result<(Value, Vec<Value>), String> {
+    let mut document = vsr_config::parse_jsonc_value(text.trim_start_matches('\u{feff}'))
+        .map_err(|error| error.to_string())?;
+    if workspace {
+        let Some(section) = document.get_mut("tasks") else {
+            return Ok((Value::Null, Vec::new()));
+        };
+        document = section.take();
     }
-    let Value::Array(tasks) = document["tasks"].take() else {
+    if (!workspace || document.get("version").is_some()) && document["version"] != "2.0.0" {
+        return Err("Expected task configuration version 2.0.0".into());
+    }
+    let Some(Value::Array(tasks)) = document.get_mut("tasks").map(Value::take) else {
         return Err("Expected a tasks array".into());
     };
     let mut labels = HashSet::new();
@@ -104,40 +200,149 @@ fn read_tasks(root: &Path) -> Result<(Value, Vec<Value>), String> {
     Ok((document, tasks))
 }
 
-impl Picker {
-    fn load(root: PathBuf, file: Option<PathBuf>, build_only: bool) -> Result<Self, String> {
-        let (defaults, mut tasks) = read_tasks(&root)?;
-        if build_only {
-            tasks.retain(|task| task["group"] == "build" || task["group"]["kind"] == "build");
+fn group(task: &Value) -> &Value {
+    task[PLATFORM].get("group").unwrap_or(&task["group"])
+}
+
+fn load_source(
+    path: &Path,
+    folder: Option<usize>,
+    workspace: &Workspace,
+    build_only: bool,
+    remaining: &mut usize,
+    entries: &mut Vec<Entry>,
+) -> Result<(), String> {
+    let Some(text) = read_text(path)? else {
+        if folder.is_none() {
+            return Err("Workspace file is missing".into());
         }
-        if tasks.is_empty() {
-            return Err(if build_only {
-                "No build tasks in tasks.json"
+        return Ok(());
+    };
+    *remaining = remaining.checked_sub(text.len()).ok_or("Task catalog exceeds 8 MiB")?;
+    let (defaults, mut tasks) = read_tasks(&text, folder.is_none())?;
+    if build_only {
+        tasks.retain(|task| group(task) == "build" || group(task)["kind"] == "build");
+    }
+    if tasks.is_empty() {
+        return Ok(());
+    }
+    let name = match folder {
+        None => "Workspace".into(),
+        Some(_) if workspace.workspace_file.is_none() && workspace.folders.len() == 1 => {
+            String::new()
+        }
+        Some(i) => {
+            let (root, name) = &workspace.folders[i];
+            if name == "Workspace"
+                || workspace.folders.iter().filter(|(_, other)| other == name).count() > 1
+            {
+                format!("{} · {}", name, root.display())
             } else {
-                "No tasks in tasks.json"
+                name.clone()
             }
-            .into());
         }
-        let selected =
-            tasks.iter().position(|task| task["group"]["isDefault"] == true).unwrap_or(0);
-        let preview =
-            Task::resolve(&defaults, &tasks[selected], &root, file.as_deref()).map(Arc::new);
+    };
+    let source = Arc::new(Source { path: path.to_owned(), folder, name, defaults, text });
+    entries.extend(tasks.into_iter().map(|task| Entry { source: source.clone(), task }));
+    Ok(())
+}
+
+impl Picker {
+    fn load(
+        workspace: &Workspace,
+        build_only: bool,
+        cancelled: impl Fn() -> bool,
+    ) -> Result<Self, String> {
+        let folders = workspace
+            .folders
+            .iter()
+            .enumerate()
+            .map(|(i, (root, _))| (Some(i), root.join(".vscode/tasks.json")));
+        let file = workspace.workspace_file.iter().map(|path| (None, path.clone()));
+        let mut tasks = Vec::new();
+        let mut warnings = Vec::new();
+        let mut remaining = MAX_CATALOG_BYTES;
+        for (folder, path) in folders.chain(file) {
+            if cancelled() {
+                return Err("Cancelled".into());
+            }
+            if let Err(error) =
+                load_source(&path, folder, workspace, build_only, &mut remaining, &mut tasks)
+            {
+                warnings.push(format!("{}: {error}", path.display()));
+            }
+        }
+        let active = workspace
+            .file
+            .as_ref()
+            .and_then(|file| workspace.folders.iter().position(|(root, _)| file.starts_with(root)))
+            .unwrap_or(0);
+        let selected = tasks
+            .iter()
+            .enumerate()
+            .min_by_key(|(_, entry)| {
+                (group(&entry.task)["isDefault"] != true, entry.source.folder != Some(active))
+            })
+            .map(|(i, _)| i)
+            .ok_or_else(|| {
+                warnings.first().cloned().unwrap_or_else(|| {
+                    if build_only {
+                        "No build tasks in this workspace"
+                    } else {
+                        "No tasks in this workspace"
+                    }
+                    .into()
+                })
+            })?;
+        let preview = tasks[selected].resolve(workspace);
         Ok(Self {
-            root,
-            file,
-            defaults: Arc::new(defaults),
-            tasks: tasks.into(),
+            visible: (0..tasks.len()).collect(),
+            tasks,
+            warnings,
             selected,
             preview,
-            build_only,
+            filter: String::new(),
+            trusted: false,
+            focus_filter: true,
+            reveal: true,
         })
     }
 
-    fn select(&mut self, index: usize) {
-        self.selected = index;
-        self.preview =
-            Task::resolve(&self.defaults, &self.tasks[index], &self.root, self.file.as_deref())
-                .map(Arc::new);
+    fn select(&mut self, workspace: &Workspace, index: usize) {
+        if index != self.selected {
+            self.trusted = false;
+            self.selected = index;
+            self.preview = self.tasks[index].resolve(workspace);
+        }
+    }
+
+    fn filter_tasks(&mut self, workspace: &Workspace) {
+        self.trusted = false;
+        self.reveal = true;
+        let needle = self.filter.trim().to_lowercase();
+        self.visible = self
+            .tasks
+            .iter()
+            .enumerate()
+            .filter_map(|(i, entry)| {
+                (needle.is_empty()
+                    || entry.label().to_lowercase().contains(&needle)
+                    || entry.source.name.to_lowercase().contains(&needle))
+                .then_some(i)
+            })
+            .collect();
+        if let Some(first) = self.visible.first().copied() {
+            if !self.visible.contains(&self.selected) {
+                self.select(workspace, first);
+            }
+        }
+    }
+
+    fn approved(&self) -> Option<(Arc<Source>, Arc<Task>)> {
+        if !self.trusted || self.visible.is_empty() {
+            return None;
+        }
+        Some((self.tasks[self.selected].source.clone(), self.preview.as_ref().ok()?.clone()))
     }
 }
 
@@ -147,6 +352,7 @@ impl Task {
         task: &Value,
         root: &Path,
         file: Option<&Path>,
+        folders: &[(PathBuf, String)],
     ) -> Result<Self, String> {
         let task = task_config(defaults, task, PLATFORM)?;
         if task.get("dependsOn").is_some() {
@@ -155,7 +361,7 @@ impl Task {
         let mut remaining = MAX_BYTES as usize;
         let mut expand = |value: &Value| {
             let text = value.as_str().ok_or("Expected a string")?;
-            let expanded = crate::launch::expand_variables(text, root, file)?;
+            let expanded = expand_variables(text, root, file, folders)?;
             remaining =
                 remaining.checked_sub(expanded.len()).ok_or("Expanded task exceeds 1 MiB")?;
             Ok::<_, String>(expanded)
@@ -178,17 +384,18 @@ impl Task {
         if options.get("shell").is_some() {
             return Err("Custom task shells are unsupported".into());
         }
+        let base = PathBuf::from(variables::command_path(root)?.as_ref());
         let cwd = match options.get("cwd") {
-            Some(value) => root.join(expand(value)?),
-            None => root.to_owned(),
+            Some(value) => base.join(expand(value)?),
+            None => base,
         };
-        if !cwd.is_dir() {
-            return Err(format!("Task directory does not exist: {}", cwd.display()));
+        if !cwd.is_absolute() {
+            return Err("Task directory must resolve to an absolute path".into());
         }
         let mut env = Vec::new();
         if let Some(value) = options.get("env") {
             for (key, value) in value.as_object().ok_or("Expected an env object")? {
-                if key.is_empty() || key.contains(['=', '\0']) {
+                if key.is_empty() || key.contains(['=', '\0']) || key.contains("${") {
                     return Err("Invalid task environment variable name".into());
                 }
                 env.push((key.clone(), expand(value)?));
@@ -225,6 +432,19 @@ impl Task {
         })
     }
 
+    fn validate(&self, source: &Source) -> Result<(), String> {
+        if read_text(&source.path)?.as_ref() != Some(&source.text) {
+            return Err(format!(
+                "{} changed. Reopen Run Task to review it.",
+                source.path.display()
+            ));
+        }
+        if !self.cwd.is_dir() {
+            return Err(format!("Task directory does not exist: {}", self.cwd.display()));
+        }
+        Ok(())
+    }
+
     fn run(&self, state: &mut VsrAppState) {
         let mut options = TerminalSpawnOptions::default()
             .with_shell(self.executable.clone())
@@ -235,85 +455,10 @@ impl Task {
     }
 }
 
-fn id() -> Id {
-    Id::new("workspace_task_picker")
-}
-
-pub(crate) fn is_open(ctx: &Context) -> bool {
-    ctx.data(|data| data.get_temp::<Picker>(id()).is_some())
-}
-
-pub(crate) fn open(state: &mut VsrAppState, ctx: &Context, build_only: bool) {
-    ctx.data_mut(|data| data.remove::<Picker>(id()));
-    state.overlay = Overlay::None;
-    ctx.memory_mut(|memory| memory.stop_text_input());
-    let result = state
-        .active_root()
-        .cloned()
-        .ok_or_else(|| "Open a folder to run tasks".to_owned())
-        .and_then(|root| {
-            Picker::load(root, state.active_doc().and_then(|doc| doc.path.clone()), build_only)
-        });
-    match result {
-        Ok(picker) => ctx.data_mut(|data| data.insert_temp(id(), picker)),
-        Err(error) => state.toast(NotificationLevel::Error, error),
-    }
-}
-
-pub(crate) fn show(state: &mut VsrAppState, ctx: &Context) {
-    let Some(mut picker) = ctx.data(|data| data.get_temp::<Picker>(id())) else { return };
-    let dialog = egui::Modal::new(id()).show(ctx, |ui| {
-        ui.set_width((ctx.screen_rect().width() - 70.0).clamp(170.0, 480.0));
-        ui.heading(if picker.build_only { "Run Build Task" } else { "Run Task" });
-        ui.label(picker.root.join(".vscode/tasks.json").display().to_string());
-        ui.separator();
-        let height = (ctx.screen_rect().height() - 180.0).max(80.0);
-        egui::ScrollArea::vertical().id_salt("tasks").max_height(height * 0.35).show(ui, |ui| {
-            for index in 0..picker.tasks.len() {
-                let label = picker.tasks[index]["label"].as_str().unwrap_or_default();
-                if ui.selectable_label(index == picker.selected, label).clicked() {
-                    picker.select(index);
-                }
-            }
-        });
-        ui.separator();
-        egui::ScrollArea::vertical().id_salt("preview").max_height(height * 0.65).show(ui, |ui| {
-            match &picker.preview {
-                Ok(task) => {
-                    ui.monospace(format!("{:?} {:?}", task.executable, task.args));
-                    ui.label(format!("Working directory  {:?}", task.cwd));
-                    for (key, value) in &task.env {
-                        ui.monospace(format!("{key:?} = {value:?}"));
-                    }
-                }
-                Err(error) => {
-                    ui.colored_label(ui.visuals().error_fg_color, error);
-                }
-            }
-        });
-        ui.separator();
-        ui.horizontal(|ui| {
-            let run = ui.add_enabled(picker.preview.is_ok(), egui::Button::new("Run")).clicked();
-            (run, ui.button("Cancel").clicked())
-        })
-        .inner
-    });
-    let (run, cancel) = dialog.inner;
-    if run || cancel || dialog.should_close() || state.active_root() != Some(&picker.root) {
-        ctx.data_mut(|data| data.remove::<Picker>(id()));
-        if run && state.active_root() == Some(&picker.root) {
-            if let Ok(task) = picker.preview {
-                task.run(state);
-            }
-        }
-    } else {
-        ctx.data_mut(|data| data.insert_temp(id(), picker));
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use egui::Context;
     use serde_json::json;
     #[cfg(unix)]
     use std::time::{Duration, Instant};
@@ -324,6 +469,10 @@ mod tests {
         std::fs::create_dir(&settings).unwrap();
         std::fs::write(settings.join("tasks.json"), contents).unwrap();
         root
+    }
+
+    fn single(root: &Path, file: Option<PathBuf>) -> Workspace {
+        Workspace { folders: vec![(root.to_owned(), "Root".into())], workspace_file: None, file }
     }
 
     #[test]
@@ -342,7 +491,7 @@ mod tests {
         }"#,
         );
         let file = root.path().join("src/my file.rs");
-        let picker = Picker::load(root.path().to_owned(), Some(file), true).unwrap();
+        let picker = Picker::load(&single(root.path(), Some(file)), true, || false).unwrap();
         assert_eq!(picker.tasks.len(), 2);
         let task = picker.preview.unwrap();
         assert_eq!(task.label, "Build");
@@ -385,7 +534,7 @@ mod tests {
             "options":{"cwd":".vscode","env":{"ROOT":"${workspaceFolder}"}},
             "tasks":[{"label":"Check","args":["check"]}]}"#,
         );
-        let picker = Picker::load(root.path().to_owned(), None, false).unwrap();
+        let picker = Picker::load(&single(root.path(), None), false, || false).unwrap();
         let task = picker.preview.unwrap();
         assert_eq!(task.executable, "cargo");
         assert_eq!(task.args, ["check"]);
@@ -396,14 +545,17 @@ mod tests {
     #[test]
     fn rejects_invalid_and_unsupported_tasks() {
         let root = workspace(r#"{"version":"2.0.0","tasks":[{"label":"A"},{"label":"A"}]}"#);
-        assert!(read_tasks(root.path()).is_err());
+        assert!(Picker::load(&single(root.path(), None), false, || false).is_err());
+        for malformed in [r#"{"tasks":"x"}"#, r#"{"tasks":true}"#, r#"{"tasks":{"version":"1"}}"#] {
+            assert!(read_tasks(malformed, true).is_err());
+        }
         for task in [
             json!({"label":"A","type":"process","command":"echo","args":[false]}),
             json!({"label":"A","type":"shell","command":"echo","dependsOn":"B"}),
             json!({"label":"A","type":"shell","command":"${file}"}),
             json!({"label":"A","type":"shell","command":"${command:other}"}),
         ] {
-            assert!(Task::resolve(&json!({}), &task, root.path(), None).is_err());
+            assert!(Task::resolve(&json!({}), &task, root.path(), None, &[]).is_err());
         }
     }
 
@@ -440,6 +592,7 @@ mod tests {
                 }),
                 root.path(),
                 None,
+                &[],
             )
             .unwrap();
             task.run(&mut state);
@@ -451,5 +604,153 @@ mod tests {
             assert!(session.plain_text().contains(argument));
         }
         state.terminal_manager.close_all();
+    }
+
+    #[test]
+    fn named_folders_and_workspace_tasks_have_separate_settings_and_trust() {
+        let temp = tempfile::tempdir().unwrap();
+        let base = temp.path();
+        let api = base.join("api backend");
+        let web = base.join("web");
+        let config = base.join("team.code-workspace");
+        for (root, command) in [(&api, "server"), (&web, "client")] {
+            std::fs::create_dir_all(root.join(".vscode")).unwrap();
+            std::fs::write(root.join(".vscode/tasks.json"), json!({
+                "version":"2.0.0", "type":"process", "command":command,
+                "options":{"env":{"PROJECT":"${workspaceFolder}"}},
+                "tasks":[{"label":"Build","group":{"kind":"build","isDefault":true},
+                    "args":["${workspaceFolder:API}", "${relativeFile}", "${fileWorkspaceFolder}"]},
+                    {"label":"Test","group":"test"}]
+            }).to_string()).unwrap();
+        }
+        std::fs::write(&config, r#"{
+            // The workspace file lives outside both folders.
+            "folders":[{"path":"api backend","name":"API"},{"path":"web","name":"Client"}],
+            "tasks":{"version":"2.0.0","tasks":[
+                {"label":"Build","type":"process","command":"bundle","group":"build",
+                 "args":["${workspaceFolder}", "${relativeFile:Client}", "${file}"],
+                 "options":{"cwd":"${workspaceFolder:Client}","env":{"API":"${workspaceFolder:API}"}}},
+                {"label":"Root","type":"process","command":"verify","group":"build"},
+            ]}
+        }"#).unwrap();
+        let file = web.join("main.ts");
+        let workspace = Workspace {
+            folders: vec![(api.clone(), "API".into()), (web.clone(), "Client".into())],
+            workspace_file: Some(config),
+            file: Some(file.clone()),
+        };
+        let mut picker = Picker::load(&workspace, true, || false).unwrap();
+        assert_eq!(picker.tasks.len(), 4);
+        assert!(picker.warnings.is_empty());
+        assert_eq!(picker.selected, 1);
+        assert!(picker.approved().is_none());
+        let client = picker.preview.as_ref().unwrap();
+        assert_eq!(client.label, "Build (Client)");
+        assert_eq!(client.executable, "client");
+        assert_eq!(client.cwd, web);
+        assert_eq!(client.args[1], "main.ts");
+        assert_eq!(client.env[0].1, web.to_str().unwrap());
+        picker.trusted = true;
+        let (source, task) = picker.approved().unwrap();
+        task.validate(&source).unwrap();
+        picker.select(&workspace, 0);
+        assert!(picker.approved().is_none());
+        let server = picker.preview.as_ref().unwrap();
+        assert_eq!(server.label, "Build (API)");
+        assert_eq!(server.executable, "server");
+        assert_eq!(server.cwd, api);
+        assert_eq!(Path::new(&server.args[1]), Path::new("../web/main.ts"));
+        assert_eq!(server.args[2], web.to_str().unwrap());
+        picker.filter = "WORKSPACE".into();
+        picker.filter_tasks(&workspace);
+        assert_eq!(picker.visible, [2, 3]);
+        let bundle = picker.preview.as_ref().unwrap();
+        assert_eq!(bundle.label, "Build (Workspace)");
+        assert_eq!(bundle.executable, "bundle");
+        assert_eq!(bundle.cwd, web);
+        assert_eq!(bundle.args, [api.to_str().unwrap(), "main.ts", file.to_str().unwrap()]);
+        assert_eq!(bundle.env[0].1, api.to_str().unwrap());
+        picker.select(&workspace, 3);
+        assert_eq!(picker.preview.as_ref().unwrap().cwd, api);
+        picker.trusted = true;
+        picker.filter = "nothing".into();
+        picker.filter_tasks(&workspace);
+        assert!(picker.visible.is_empty());
+        assert!(!picker.trusted);
+        std::fs::write(&source.path, "{}").unwrap();
+        assert!(task.validate(&source).is_err());
+        std::fs::remove_file(&source.path).unwrap();
+        assert!(task.validate(&source).is_err());
+    }
+
+    #[test]
+    fn invalid_source_does_not_hide_sibling_and_missing_cwd_cannot_start() {
+        let temp = tempfile::tempdir().unwrap();
+        let mut folders = Vec::new();
+        for name in ["empty", "broken", "tools"] {
+            let path = temp.path().join(name);
+            std::fs::create_dir_all(path.join(".vscode")).unwrap();
+            folders.push((path, name.to_owned()));
+        }
+        std::fs::write(folders[1].0.join(".vscode/tasks.json"), "invalid json").unwrap();
+        std::fs::write(
+            folders[2].0.join(".vscode/tasks.json"),
+            r#"{
+            "version":"2.0.0","tasks":[{"label":"Run","type":"process",
+            "command":"tool","options":{"cwd":"missing"}}]
+        }"#,
+        )
+        .unwrap();
+        let scope = Workspace { folders, workspace_file: None, file: None };
+        let picker = Picker::load(&scope, false, || false).unwrap();
+        assert_eq!(picker.tasks.len(), 1);
+        assert_eq!(picker.warnings.len(), 1);
+        assert!(picker.warnings[0].contains("broken"));
+        assert!(picker.preview.unwrap().validate(&picker.tasks[0].source).is_err());
+        assert!(Picker::load(&scope, false, || true).is_err());
+    }
+
+    #[test]
+    fn changed_alias_or_workspace_file_invalidates_the_snapshot() {
+        let root = tempfile::tempdir().unwrap();
+        let mut state = VsrAppState::new(None, crate::LogBuffer::default()).unwrap();
+        state.workspace_root = Some(root.path().to_owned());
+        state.folders = vec![(root.path().to_owned(), "API".into())];
+        let snapshot = Workspace::snapshot(&state).unwrap();
+        assert!(snapshot.is_current(&state));
+        state.folders[0].1 = "Backend".into();
+        assert!(!snapshot.is_current(&state));
+        let renamed = Workspace::snapshot(&state).unwrap();
+        state.workspace_file = Some(root.path().join("other.code-workspace"));
+        assert!(!renamed.is_current(&state));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn powershell_runs_with_literal_arguments_and_named_working_directory() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().join("server app");
+        std::fs::create_dir(&dir).unwrap();
+        let folders = [(dir.canonicalize().unwrap(), "Server".into())];
+        let literal = "a b'$(Get-Date)";
+        let task = Task::resolve(
+            &json!({}),
+            &json!({
+                "label":"Print","type":"shell","command":"Write-Output",
+                "args":[literal], "options":{"cwd":"${workspaceFolder:Server}"}
+            }),
+            root.path(),
+            None,
+            &folders,
+        )
+        .unwrap();
+        assert_eq!(task.cwd, dir);
+        let result = std::process::Command::new(task.executable)
+            .args(task.args)
+            .current_dir(task.cwd)
+            .output()
+            .unwrap();
+        assert!(result.status.success(), "{}", String::from_utf8_lossy(&result.stderr));
+        assert_eq!(String::from_utf8_lossy(&result.stdout).trim_end(), literal);
     }
 }

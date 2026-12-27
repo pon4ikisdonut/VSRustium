@@ -80,7 +80,9 @@ The interface is drawn with Rust’s `egui` and `eframe`. The text editor uses a
 | Partial · 11 | Language intelligence, debugging, build tasks, conflict resolution, extension execution, notebooks, remote editing, multi-root workspaces, Test Explorer, Marketplace installation, Dev Containers |
 | Missing · 2 | Settings Sync, profiles |
 
-### New on main since 0.1.6
+### New on dev since 0.1.6
+
+**Run tasks from different folders** — On `dev`, choose **Terminal → Run Task** or press **Ctrl+Shift+B** for build tasks. Filter by folder or label, check the exact command, working directory and environment, then authorize that run. Each folder contributes `.vscode/tasks.json`. Saved workspaces also contribute their `tasks` object. A workspace-level task defaults to the first folder. Use `${workspaceFolder:API}` for the folder named API or `${fileWorkspaceFolder}` for the active document’s folder. A changed definition requires a new preview. Process and shell tasks support platform overrides. Custom shells and task dependencies remain unsupported.
 
 These four workflows each earn half a point. Build the current branch to try them. The downloadable 0.1.6 packages predate these changes.
 

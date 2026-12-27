@@ -3,12 +3,13 @@
 ## [Unreleased](https://github.com/pon4ikisdonut/VSRustium/compare/v0.1.6...main)
 
 - Set an absolute `VSRUSTIUM_USER_DATA_DIR` to run a separate test or portable profile. Rust sources now check out with the line endings required by rustfmt on Windows.
+- Pick tasks from every folder or the saved workspace. Resolve named variables, check the preview and authorize an individual run. Reopen the picker if its input changes.
 - Open and save local JSONC `.code-workspace` files. Browse, watch, search and replace across named folders.
 - Discover, run, cancel and rerun Cargo and Python unittest tests from Test Explorer.
 - Search Open VSX and install extensions from the registry or local VSIX files in the background. Running extension code requires a separate action.
 - Create a Dev Container configuration and use the CLI to start or rebuild containers, run lifecycle commands and open terminals. Test Explorer can run inside an existing container.
 
-See [usage and limitations](README.md#new-on-main-since-016) for the scope of each workflow.
+See [usage and limitations](README.md#new-on-dev-since-016) for the scope of each workflow.
 
 ## [0.1.6](https://github.com/pon4ikisdonut/VSRustium/compare/v0.1.5...v0.1.6) — 2026-12-27
 

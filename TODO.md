@@ -51,6 +51,8 @@ The goal is a fast native Rust editor for everyday use with familiar VS Code wor
 
 ## P1 — Finish the four recently added workflows
 
+- [x] On dev, collect folder and workspace tasks in the background, resolve named folders and revalidate each authorized run. Track debug targets and folder labels separately below.
+
 | Area | Next deliverable | Acceptance check |
 | --- | --- | --- |
 | Multi-root | [ ] Per-root Git discovery, source control selector and settings | Two repositories with different remotes and formatting rules. Stage in the second without modifying the first. |
