@@ -161,6 +161,7 @@ struct Explorer {
     root: PathBuf,
     provider: Provider,
     trusted: bool,
+    in_container: bool,
     filter: String,
     tests: BTreeMap<String, &'static str>,
     selected: Option<String>,
@@ -177,6 +178,17 @@ impl Explorer {
             return;
         }
         let cmd = self.provider.command(&action);
+        let cmd = if self.in_container {
+            let mut inside = Command::new("devcontainer");
+            inside.arg("exec").arg("--workspace-folder").arg(&self.root);
+            let cli = cmd.as_std();
+            inside
+                .arg(if matches!(self.provider, Provider::Python) { "python3" } else { "cargo" })
+                .args(cli.get_args());
+            inside
+        } else {
+            cmd
+        };
         match &action {
             Action::Discover => {
                 self.selected = None;
@@ -242,7 +254,15 @@ impl Explorer {
     }
 }
 
+pub(crate) fn sidebar(state: &mut VsrAppState, ui: &mut egui::Ui) {
+    let ctx = ui.ctx().clone();
+    render(state, &ctx, Some(ui));
+}
+
 pub(crate) fn show(state: &mut VsrAppState, ctx: &egui::Context) {
+    render(state, ctx, None);
+}
+fn render(state: &mut VsrAppState, ctx: &egui::Context, panel: Option<&mut egui::Ui>) {
     let id = egui::Id::new("test-explorer");
     let stored = ctx.data_mut(|d| d.get_temp_mut_or_default::<Arc<Mutex<Explorer>>>(id).clone());
     let mut model = stored.lock().unwrap_or_else(|e| e.into_inner());
@@ -254,7 +274,27 @@ pub(crate) fn show(state: &mut VsrAppState, ctx: &egui::Context) {
         };
     }
     model.poll();
-    let dialog = egui::Modal::new(id).show(ctx, |ui| draw(ui, state, ctx, &mut model));
+    if let Some(ui) = panel {
+        let close = egui::ScrollArea::vertical()
+            .id_salt("testing-side")
+            .show(ui, |ui| {
+                egui::Frame::new()
+                    .inner_margin(8.)
+                    .show(ui, |ui| draw(ui, state, ctx, &mut model))
+                    .inner
+            })
+            .inner;
+        if close {
+            model.stop();
+            model.trusted = false;
+            state.sidebar_visible = false;
+        }
+        return;
+    }
+    let dialog = egui::Modal::new(id).show(ctx, |ui| {
+        ui.set_width((ctx.screen_rect().width() - 70.).clamp(240., 960.));
+        draw(ui, state, ctx, &mut model)
+    });
     if dialog.inner || dialog.should_close() {
         model.stop();
         model.trusted = false;
@@ -263,7 +303,6 @@ pub(crate) fn show(state: &mut VsrAppState, ctx: &egui::Context) {
 }
 
 fn draw(ui: &mut egui::Ui, state: &VsrAppState, ctx: &egui::Context, model: &mut Explorer) -> bool {
-    ui.set_width((ctx.screen_rect().width() - 70.).clamp(240., 960.));
     let close = ui
         .horizontal(|ui| {
             ui.heading("Test Explorer");
@@ -284,6 +323,13 @@ fn draw(ui: &mut egui::Ui, state: &VsrAppState, ctx: &egui::Context, model: &mut
         });
         if provider != model.provider {
             *model = Explorer { root: model.root.clone(), provider, ..Explorer::default() };
+        }
+        if ui.checkbox(&mut model.in_container, "Run in Dev Container").changed() {
+            model.trusted = false;
+            model.selected = None;
+            model.tests.clear();
+            model.output.clear();
+            model.last = None;
         }
         ui.checkbox(
             &mut model.trusted,

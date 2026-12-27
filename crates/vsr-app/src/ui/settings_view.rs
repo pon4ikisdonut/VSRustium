@@ -90,6 +90,7 @@ pub fn show(state: &mut VsrAppState, ui: &mut Ui) {
     if let Some(result) = next {
         match result.and_then(|text| page.doc.save(&user, workspace.as_deref(), text)) {
             Ok(settings) => {
+                let settings = state.workspace_settings().unwrap_or(settings);
                 let theme = settings.workbench_color_theme.clone();
                 state.settings = settings;
                 state.set_theme(&theme);

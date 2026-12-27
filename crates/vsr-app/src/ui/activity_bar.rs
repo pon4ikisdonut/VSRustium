@@ -35,6 +35,7 @@ pub fn show(state: &mut VsrAppState, ui: &mut Ui) {
         ),
         (ActivityView::Debug, '\u{eb91}', "Run and Debug (Ctrl+Shift+D)", 0),
         (ActivityView::Extensions, '\u{eae6}', "Extensions (Ctrl+Shift+X)", 0),
+        (ActivityView::Testing, '\u{ea79}', "Test Explorer", 0),
     ];
     for (i, (view, glyph, tip, count)) in views.into_iter().enumerate() {
         let rect =
@@ -71,18 +72,7 @@ pub fn show(state: &mut VsrAppState, ui: &mut Ui) {
             pending = Some(view);
         }
     }
-    let test_rect = Rect::from_min_size(bar.min + vec2(0., slot * 5.), vec2(bar.width(), slot));
-    let test = ui
-        .interact(test_rect, ui.id().with("testing"), Sense::click())
-        .on_hover_text("Test Explorer");
-    icons::codicon(
-        &painter,
-        test_rect.center(),
-        '\u{ea79}',
-        24.,
-        if test.hovered() { p.activity_bar_fg } else { p.activity_bar_inactive_fg },
-    );
-    let mut command = test.clicked().then_some("workbench.view.testing");
+    let mut command = None;
     for (index, glyph, tip, items) in [
         (
             2.,

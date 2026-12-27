@@ -32,6 +32,7 @@ pub fn show(state: &mut VsrAppState, ui: &mut Ui) {
         ActivityView::Search => show_search(state, &mut body),
         ActivityView::SourceControl => show_source_control(state, &mut body),
         ActivityView::Debug => show_debug(state, &mut body),
+        ActivityView::Testing => crate::testing::sidebar(state, &mut body),
         ActivityView::Extensions => show_extensions(state, &mut body),
     }
 }

@@ -57,6 +57,7 @@ pub struct LspHost {
     clients: HashMap<LanguageId, Arc<LspClient>>,
     starting: HashMap<LanguageId, bool>,
     root_path: Option<PathBuf>,
+    folders: Vec<(String, String)>,
     tx: mpsc::UnboundedSender<AsyncMessage>,
     repaint_cb: Option<Arc<dyn Fn() + Send + Sync>>,
     next_request_id: AtomicU64,
@@ -97,6 +98,7 @@ impl LspHost {
             clients: HashMap::new(),
             starting: HashMap::new(),
             root_path: None,
+            folders: Vec::new(),
             tx,
             repaint_cb: None,
             next_request_id: AtomicU64::new(1),
@@ -114,6 +116,15 @@ impl LspHost {
         if self.root_path.as_deref() != Some(root.as_path()) {
             self.shutdown_all();
             self.root_path = Some(root);
+        }
+    }
+
+    pub(crate) fn set_folders(&mut self, folders: &[(PathBuf, String)]) {
+        let next: Vec<_> =
+            folders.iter().map(|(path, name)| (path_to_file_uri(path), name.clone())).collect();
+        if self.folders != next {
+            self.shutdown_all();
+            self.folders = next;
         }
     }
 
@@ -151,6 +162,7 @@ impl LspHost {
 
         self.starting.insert(lang, true);
         let root_uri = path_to_file_uri(&root);
+        let folders = self.folders.clone();
         let tx = self.tx.clone();
         let repaint = self.repaint_cb.clone();
         let server_name = spec.display_name.to_owned();
@@ -164,7 +176,7 @@ impl LspHost {
             match LspClient::spawn_for_language(lang, &root_uri) {
                 Ok(client) => {
                     let client = Arc::new(client);
-                    match client.initialize().await {
+                    match client.initialize_with_folders(&folders).await {
                         Ok(_) => {
                             let mut diag_rx = client.diagnostics_receiver();
                             let diag_tx = tx.clone();

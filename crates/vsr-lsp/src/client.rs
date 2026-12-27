@@ -302,8 +302,16 @@ impl LspClient {
 
     /// Sends `initialize` followed by `initialized`.
     pub async fn initialize(&self) -> Result<Value, LspError> {
+        self.initialize_with_folders(&[]).await
+    }
+
+    /// Initialize with the complete list of named workspace folders.
+    pub async fn initialize_with_folders(
+        &self,
+        folders: &[(String, String)],
+    ) -> Result<Value, LspError> {
         let span = tracing::info_span!("lsp_initialize", server = %self.server_cmd);
-        let params = json!({
+        let mut params = json!({
             "processId": std::process::id(),
             "rootUri": self.root_uri,
             "capabilities": {
@@ -320,6 +328,11 @@ impl LspClient {
                 }
             }
         });
+        if !folders.is_empty() {
+            params["workspaceFolders"] = Value::Array(
+                folders.iter().map(|(uri, name)| json!({"uri":uri,"name":name})).collect(),
+            );
+        }
         let result =
             self.request("initialize", params, DEFAULT_REQUEST_TIMEOUT).instrument(span).await;
         match result {

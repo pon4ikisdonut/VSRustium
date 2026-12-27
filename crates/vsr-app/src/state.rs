@@ -42,6 +42,7 @@ pub enum ActivityView {
     Search,
     SourceControl,
     Debug,
+    Testing,
     Extensions,
 }
 
@@ -1090,11 +1091,10 @@ impl VsrAppState {
         self.debug.launch.reload(Some(&canonical));
         self.workspace_root = Some(canonical.clone());
         self.lsp_host.set_workspace_root(canonical.clone());
+        self.lsp_host.set_folders(&self.folders);
 
         // Merge workspace `.vscode/settings.json` on top of user settings
-        if let Ok(merged) =
-            vsr_config::load_merged_settings(&self.paths.settings_path(), Some(&canonical))
-        {
+        if let Ok(merged) = self.workspace_settings() {
             let theme_name = merged.workbench_color_theme.clone();
             self.settings = merged;
             self.set_theme(&theme_name);

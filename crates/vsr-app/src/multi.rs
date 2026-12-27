@@ -42,6 +42,20 @@ fn read(path: &Path) -> Result<Folders> {
 }
 
 impl VsrAppState {
+    pub(crate) fn workspace_settings(&self) -> Result<vsr_config::Settings> {
+        let mut settings = vsr_config::Settings::load_from_file(&self.paths.settings_path())?;
+        if let Some(file) = &self.workspace_file {
+            let value = vsr_config::parse_jsonc_value(&std::fs::read_to_string(file)?)?;
+            if let Some(layer) = value.get("settings").filter(|v| v.is_object()) {
+                settings.apply_patch(vsr_config::SettingsPatch::from_jsonc(&layer.to_string())?)?;
+            }
+        }
+        if let Some(root) = &self.workspace_root {
+            settings.merge_from_file(&root.join(".vscode/settings.json"))?;
+        }
+        Ok(settings)
+    }
+
     pub(crate) fn roots(&self) -> Vec<PathBuf> {
         if self.folders.is_empty() {
             return self.workspace_root.iter().cloned().collect();
@@ -158,6 +172,7 @@ mod tests {
         );
         state.open_workspace(&file);
         assert_eq!(state.folders.len(), 2);
+        assert_eq!(state.settings.editor_font_size as u32, 17);
         assert_eq!(state.file_tree.as_ref().unwrap().root().children[0].name, "Web");
         state.open_file(&base.join("api/main.txt"));
         assert_eq!(state.active_root(), Some(&base.join("api")));
