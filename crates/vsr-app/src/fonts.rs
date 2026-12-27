@@ -75,6 +75,19 @@ pub fn find_ui_font() -> Option<PathBuf> {
     UI_CANDIDATES.iter().find(|p| Path::new(p).is_file()).map(PathBuf::from)
 }
 
+static UI_BOLD: std::sync::LazyLock<FontFamily> =
+    std::sync::LazyLock::new(|| FontFamily::Name("vsr_ui_bold".into()));
+
+/// egui's strong style changes the foreground color. Use an actual bold
+/// typeface for section headings where the system provides one.
+pub fn ui_bold(ui: &egui::Ui, size: f32) -> egui::FontId {
+    if ui.fonts(|f| f.families().contains(&*UI_BOLD)) {
+        egui::FontId::new(size, UI_BOLD.clone())
+    } else {
+        egui::FontId::proportional(size)
+    }
+}
+
 /// Configures `egui` fonts using discovered system fonts, falling back safely to defaults.
 pub fn install_fonts(ctx: &Context, preferred_mono: Option<&str>) -> LoadedFonts {
     let mut defs = FontDefinitions::default();
@@ -110,6 +123,22 @@ pub fn install_fonts(ctx: &Context, preferred_mono: Option<&str>) -> LoadedFonts
         }
     }
 
+    if let Some(path) = &ui_path {
+        let name = path.file_name().unwrap_or_default().to_string_lossy();
+        let bold = match name.as_ref() {
+            "segoeui.ttf" => "segoeuib.ttf".to_owned(),
+            "DejaVuSans.ttf" => "DejaVuSans-Bold.ttf".to_owned(),
+            _ => name.replace("-Regular.", "-Bold."),
+        };
+        if bold != name {
+            if let Ok(bytes) = std::fs::read(path.with_file_name(bold)) {
+                let mut family = defs.families[&FontFamily::Proportional].clone();
+                defs.font_data.insert("ui-bold".into(), Arc::new(FontData::from_owned(bytes)));
+                family.insert(0, "ui-bold".into());
+                defs.families.insert(UI_BOLD.clone(), family);
+            }
+        }
+    }
     ctx.set_fonts(defs);
     LoadedFonts { mono_path, ui_path }
 }

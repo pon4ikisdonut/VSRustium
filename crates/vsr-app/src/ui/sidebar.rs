@@ -119,10 +119,12 @@ fn section_header(
         egui::UiBuilder::new().max_rect(label).layout(Layout::left_to_right(Align::Center)),
     );
     text.add(
-        egui::Label::new(RichText::new(title).size(11.0).strong().color(p.side_bar_fg))
-            .truncate()
-            .sense(Sense::hover())
-            .selectable(false),
+        egui::Label::new(
+            RichText::new(title).font(crate::fonts::ui_bold(ui, 11.0)).color(p.side_bar_fg),
+        )
+        .truncate()
+        .sense(Sense::hover())
+        .selectable(false),
     );
     (rect, resp.clicked())
 }

@@ -651,30 +651,6 @@ pub fn apply_egui_visuals(ctx: &Context, p: &ThemePalette) {
     ctx.set_visuals(visuals);
 }
 
-/// Returns a crisp 2-char badge label and accent color for a language icon.
-pub const fn language_badge(lang: LanguageId) -> (&'static str, Color32) {
-    match lang {
-        LanguageId::Rust => ("RS", Color32::from_rgb(0xDE, 0xA5, 0x84)),
-        LanguageId::TypeScript => ("TS", Color32::from_rgb(0x31, 0x78, 0xC6)),
-        LanguageId::JavaScript => ("JS", Color32::from_rgb(0xF1, 0xE0, 0x5A)),
-        LanguageId::Tsx => ("TX", Color32::from_rgb(0x31, 0x78, 0xC6)),
-        LanguageId::Jsx => ("JX", Color32::from_rgb(0x61, 0xDA, 0xFB)),
-        LanguageId::Json | LanguageId::Jsonc => ("{}", Color32::from_rgb(0xCB, 0xCB, 0x41)),
-        LanguageId::Toml => ("TM", Color32::from_rgb(0x9C, 0x42, 0x21)),
-        LanguageId::Yaml => ("YM", Color32::from_rgb(0xCB, 0x17, 0x1E)),
-        LanguageId::Python => ("PY", Color32::from_rgb(0x37, 0x76, 0xAB)),
-        LanguageId::Go => ("GO", Color32::from_rgb(0x00, 0xAD, 0xD8)),
-        LanguageId::C => ("C", Color32::from_rgb(0x55, 0x55, 0xFF)),
-        LanguageId::Cpp => ("C+", Color32::from_rgb(0xF3, 0x4B, 0x7D)),
-        LanguageId::Html => ("HT", Color32::from_rgb(0xE3, 0x4C, 0x26)),
-        LanguageId::Css => ("CS", Color32::from_rgb(0x56, 0x3D, 0x7C)),
-        LanguageId::Markdown => ("MD", Color32::from_rgb(0x51, 0x9A, 0xBA)),
-        LanguageId::Shell => ("SH", Color32::from_rgb(0x89, 0xE0, 0x51)),
-        LanguageId::Sql => ("SQ", Color32::from_rgb(0xE3, 0x8C, 0x00)),
-        LanguageId::PlainText => ("TX", Color32::from_rgb(0x8C, 0x8C, 0x8C)),
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -1,5 +1,5 @@
 //! Built-in VS Code Codicons and Seti file icons. See assets/NOTICE.md.
-use egui::{Align2, Color32, FontFamily, FontId, Painter, Pos2, Rect};
+use egui::{Align2, Color32, FontFamily, FontId, Painter, Pos2};
 use std::path::Path;
 use std::sync::LazyLock;
 
@@ -54,55 +54,8 @@ pub fn file_icon(painter: &Painter, center: Pos2, path: &Path, size: f32, color:
     glyph(painter, center, ch, FontId::new(size * 1.5, SETI.clone()), fg);
 }
 
-pub fn draw_sidebar_toggle_icon(p: &Painter, r: Rect, c: Color32, filled: bool) {
-    codicon(p, r.center(), if filled { '\u{ebf3}' } else { '\u{ec02}' }, 16., c);
-}
-
-pub fn draw_panel_toggle_icon(p: &Painter, r: Rect, c: Color32, filled: bool) {
-    codicon(p, r.center(), if filled { '\u{ebf2}' } else { '\u{ec01}' }, 16., c);
-}
-
 pub fn draw_chevron(p: &Painter, center: Pos2, size: f32, expanded: bool, color: Color32) {
     codicon(p, center, if expanded { '\u{eab4}' } else { '\u{eab6}' }, size, color);
-}
-
-pub fn draw_close_x(p: &Painter, center: Pos2, half: f32, color: Color32) {
-    codicon(p, center, '\u{ea76}', 4.0 * half, color);
-}
-
-pub fn draw_folder_icon(p: &Painter, rect: Rect, open: bool, color: Color32) {
-    codicon(p, rect.center(), if open { '\u{eaf7}' } else { '\u{ea83}' }, 16., color);
-}
-
-pub fn draw_file_badge(p: &Painter, rect: Rect, _label: &str, color: Color32) {
-    codicon(p, rect.center(), '\u{ea7b}', 16., color);
-}
-pub fn draw_explorer_icon(p: &Painter, rect: Rect, color: Color32) {
-    codicon(p, rect.center(), '\u{eaf0}', rect.size().min_elem(), color);
-}
-
-pub fn draw_search_icon(p: &Painter, rect: Rect, color: Color32) {
-    codicon(p, rect.center(), '\u{ea6d}', rect.size().min_elem(), color);
-}
-
-pub fn draw_git_icon(p: &Painter, rect: Rect, color: Color32) {
-    codicon(p, rect.center(), '\u{ea68}', rect.size().min_elem(), color);
-}
-
-pub fn draw_debug_icon(p: &Painter, rect: Rect, color: Color32) {
-    codicon(p, rect.center(), '\u{eb91}', rect.size().min_elem(), color);
-}
-
-pub fn draw_extensions_icon(p: &Painter, rect: Rect, color: Color32) {
-    codicon(p, rect.center(), '\u{eae6}', rect.size().min_elem(), color);
-}
-
-pub fn draw_gear_icon(p: &Painter, rect: Rect, color: Color32) {
-    codicon(p, rect.center(), '\u{eb51}', rect.size().min_elem(), color);
-}
-
-pub fn draw_split_editor_icon(p: &Painter, rect: Rect, color: Color32) {
-    codicon(p, rect.center(), '\u{eb56}', rect.size().min_elem(), color);
 }
 
 #[cfg(test)]

@@ -64,6 +64,10 @@ fn main() -> anyhow::Result<()> {
         "debug" => state.active_view = ActivityView::Debug,
         "extensions" => state.active_view = ActivityView::Extensions,
         "panel" => state.panel_visible = true,
+        "find" => {
+            state.find_bar.open = true;
+            state.find_bar.query = "state".into();
+        }
         "settings" => state.open_settings_tab(),
         "palette" => {
             vsr_app::actions::open_overlay(&mut state, vsr_app::state::Overlay::CommandPalette)
