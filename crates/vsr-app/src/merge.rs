@@ -65,117 +65,220 @@ fn conflicts(text: &str) -> Option<Vec<Conflict<'_>>> {
     Some(result)
 }
 
-enum Choice {
-    Current,
-    Incoming,
-    Both,
+#[derive(Clone, Default)]
+struct Session {
+    index: usize,
+    version: u64,
+    undo: Vec<usize>,
+    draft: Option<String>,
 }
 
-fn accept(doc: &mut EditorDocument, text: &str, conflict: &Conflict<'_>, choice: Choice) {
-    let start = text[..conflict.start].chars().count();
-    let replacement = match choice {
-        Choice::Current => conflict.current.to_owned(),
-        Choice::Incoming => conflict.incoming.to_owned(),
-        Choice::Both => format!("{}{}", conflict.current, conflict.incoming),
-    };
+fn has_marker(text: &str) -> bool {
+    text.lines().any(|line| {
+        let line = line.trim();
+        ["<<<<<<<", "|||||||", "=======", ">>>>>>>"].iter().any(|m| line.starts_with(m))
+    })
+}
+
+/// Keep manual edits within the selected hunk, preserving the following line boundary.
+fn apply(doc: &mut EditorDocument, text: &str, item: &Conflict<'_>, result: &str) -> bool {
+    if has_marker(result) || doc.buffer.text() != text {
+        return false;
+    }
+    let mut replacement = result.replace("\r\n", "\n");
+    if item.original.ends_with('\n') && !replacement.is_empty() && !replacement.ends_with('\n') {
+        replacement.push('\n');
+    }
+    if item.original.contains("\r\n") {
+        replacement = replacement.replace('\n', "\r\n");
+    }
+    let start = text[..item.start].chars().count();
     doc.apply_ops(
-        vec![EditOp::new(start, conflict.original.to_owned(), replacement)],
+        vec![EditOp::new(start, item.original.to_owned(), replacement)],
         vec![Cursor::collapsed(start)],
         EditGroup::Command,
     );
+    true
 }
 
-fn code(ui: &mut egui::Ui, source: &str) {
-    if source.is_empty() {
-        ui.weak("(empty)");
-    } else {
-        ui.add(egui::Label::new(egui::RichText::new(source).monospace()).wrap());
-    }
+fn pane(ui: &mut egui::Ui, title: &str, label: &str, source: &str, height: f32) {
+    egui::Frame::group(ui.style()).show(ui, |ui| {
+        ui.set_min_width(ui.available_width());
+        ui.strong(title);
+        if !label.is_empty() {
+            ui.weak(label);
+        }
+        egui::ScrollArea::vertical().id_salt(title).max_height(height).show(ui, |ui| {
+            ui.set_min_height(height);
+            if source.is_empty() {
+                ui.weak("(empty)");
+            } else {
+                ui.add(egui::Label::new(egui::RichText::new(source).monospace()).wrap());
+            }
+        });
+    });
 }
 
 pub(crate) fn show(state: &mut VsrAppState, ctx: &egui::Context) {
     let id = egui::Id::new(("merge-editor", state.active_tab));
-    let mut index = ctx.data(|d| d.get_temp::<usize>(id)).unwrap_or_default();
-    let mut resolved = false;
+    let mut session = ctx.data(|d| d.get_temp::<Session>(id)).unwrap_or_default();
+    let mut changed = false;
+    let mut finish = false;
     let dialog = egui::Modal::new(id).show(ctx, |ui| {
-        ui.set_width((ctx.screen_rect().width() - 70.).clamp(240., 1120.));
-        ui.heading("Merge Editor");
-        let done = ui.button("Close").clicked();
+        ui.set_width((ctx.screen_rect().width() - 70.).clamp(240., 1240.));
+        let close = ui
+            .horizontal(|ui| {
+                ui.heading("Merge Editor");
+                ui.button("Close").clicked()
+            })
+            .inner;
         let Some(doc) = state.active_doc_mut() else {
             ui.label("Open a file containing Git conflicts.");
-            return done;
+            return close;
         };
+        if session.version != doc.version {
+            session = Session { version: doc.version, ..Default::default() };
+        }
         let source = doc.buffer.text();
         let Some(items) = conflicts(&source) else {
             ui.label(
                 "Incomplete or nested conflict markers. Edit them manually before continuing.",
             );
-            return done;
+            return close;
         };
-        if items.is_empty() {
-            ui.label("No remaining conflicts. Save the file to keep your changes.");
-            return done;
-        }
-        index = index.min(items.len() - 1);
-        ui.horizontal(|ui| {
-            if ui.add_enabled(index > 0, egui::Button::new("Previous")).clicked() {
-                index -= 1;
+        let mut undo = false;
+        ui.horizontal_wrapped(|ui| {
+            ui.label(format!("{} unresolved", items.len()));
+            undo = ui
+                .add_enabled(
+                    !session.undo.is_empty() && session.draft.is_none(),
+                    egui::Button::new("Undo Resolution"),
+                )
+                .clicked();
+            finish = ui
+                .add_enabled(
+                    items.is_empty() && !has_marker(&source) && doc.path.is_some(),
+                    egui::Button::new("Save and Finish"),
+                )
+                .on_hover_text("Save the resolved file without staging it")
+                .clicked();
+        });
+        if undo {
+            if doc.undo() {
+                session.index = session.undo.pop().unwrap_or_default();
+                session.version = doc.version;
+                changed = true;
             }
-            if ui.add_enabled(index + 1 < items.len(), egui::Button::new("Next")).clicked() {
-                index += 1;
+            return close;
+        }
+        if items.is_empty() {
+            if has_marker(&source) {
+                ui.label(
+                    "Possible conflict markers remain. Check the file manually before saving.",
+                );
+            } else {
+                ui.label("No remaining conflicts. Review the result before saving.");
+            }
+            let height = (ctx.screen_rect().height() - 190.).max(60.);
+            pane(ui, "Result", "", &source, height);
+            return close;
+        }
+        session.index = session.index.min(items.len() - 1);
+        ui.horizontal_wrapped(|ui| {
+            let navigate = session.draft.is_none();
+            if ui
+                .add_enabled(navigate && session.index > 0, egui::Button::new("Previous"))
+                .clicked()
+            {
+                session.index -= 1;
+            }
+            if ui
+                .add_enabled(navigate && session.index + 1 < items.len(), egui::Button::new("Next"))
+                .clicked()
+            {
+                session.index += 1;
             }
             ui.label(format!(
                 "Conflict {} of {} · Line {}",
-                index + 1,
+                session.index + 1,
                 items.len(),
-                items[index].line
+                items[session.index].line
             ));
         });
-        let item = &items[index];
-        ui.separator();
-        let mut choice = None;
+        let item = &items[session.index];
+        let height = ((ctx.screen_rect().height() - 340.) / 2.).clamp(52., 350.);
+        let key = (id, session.index, doc.version);
+        ui.push_id(key, |ui| {
+            ui.columns(if item.base.is_some() { 3 } else { 2 }, |cols| {
+                pane(&mut cols[0], "Current", item.left, item.current, height);
+                if let Some(base) = item.base {
+                    pane(&mut cols[2], "Base", "Common ancestor", base, height);
+                }
+                pane(&mut cols[1], "Incoming", item.right, item.incoming, height);
+            });
+        });
+        let mut result = session.draft.take().unwrap_or_else(|| item.current.to_owned());
         ui.horizontal_wrapped(|ui| {
-            for (name, action) in [
-                ("Accept Current", Choice::Current),
-                ("Accept Incoming", Choice::Incoming),
-                ("Accept Both", Choice::Both),
-            ] {
-                if ui.button(name).clicked() {
-                    choice = Some(action);
+            if ui.button("Use Current").clicked() {
+                result = item.current.to_owned();
+            }
+            if ui.button("Use Incoming").clicked() {
+                result = item.incoming.to_owned();
+            }
+            if ui.button("Use Both").clicked() {
+                result = format!("{}{}", item.current, item.incoming);
+            }
+            if let Some(base) = item.base {
+                if ui.button("Use Base").clicked() {
+                    result = base.to_owned();
                 }
             }
         });
-        egui::ScrollArea::vertical()
-            .id_salt((id, index, doc.version))
-            .max_height((ctx.screen_rect().height() - 225.).max(60.))
-            .show(ui, |ui| {
-                ui.columns(2, |cols| {
-                    cols[0].strong(format!("Current · {}", item.left));
-                    cols[1].strong(format!("Incoming · {}", item.right));
-                    code(&mut cols[0], item.current);
-                    code(&mut cols[1], item.incoming);
-                });
-                if let Some(base) = item.base {
-                    ui.collapsing("Common ancestor", |ui| code(ui, base));
+        ui.strong("Result · edit this conflict");
+        egui::ScrollArea::vertical().id_salt(("result", key)).max_height(height).show(ui, |ui| {
+            ui.add(
+                egui::TextEdit::multiline(&mut result)
+                    .id_salt(key)
+                    .code_editor()
+                    .desired_rows(5)
+                    .desired_width(f32::INFINITY),
+            );
+        });
+        let safe = !has_marker(&result);
+        ui.horizontal_wrapped(|ui| {
+            if ui.add_enabled(safe, egui::Button::new("Apply Resolution")).clicked()
+                && apply(doc, &source, item, &result)
+            {
+                session.undo.push(session.index);
+                session.version = doc.version;
+                changed = true;
+            }
+            if !safe {
+                ui.label("Remove conflict markers before applying.");
+            } else if !changed && result != item.current {
+                ui.weak("Apply or reset before navigating.");
+                if ui.button("Reset").clicked() {
+                    result = item.current.to_owned();
                 }
-            });
-        if let Some(action) = choice {
-            accept(doc, &source, item, action);
-            resolved = true;
-        }
-        done
+                if result != item.current {
+                    session.draft = Some(result);
+                }
+            }
+        });
+        close
     });
-    if resolved {
+    if changed {
         state.invalidate_snippet_session();
+        ctx.request_repaint();
     }
-    if dialog.inner || dialog.should_close() {
+    let saved = finish && state.active_tab.is_some_and(|tab| state.save_tab(tab));
+    if saved || dialog.inner || dialog.should_close() {
         state.overlay = Overlay::None;
-        ctx.data_mut(|d| d.remove::<usize>(id));
+        ctx.data_mut(|d| d.remove::<Session>(id));
     } else {
-        ctx.data_mut(|d| d.insert_temp(id, index));
+        ctx.data_mut(|d| d.insert_temp(id, session));
     }
 }
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -190,13 +293,9 @@ mod tests {
         let items = conflicts(&src).unwrap();
         assert_eq!(items.len(), 2);
         assert_eq!(items[1].base, Some("base\n"));
-        for (choice, expected) in [
-            (Choice::Both, "ours\ntheirs\n"),
-            (Choice::Current, "ours\n"),
-            (Choice::Incoming, "theirs\n"),
-        ] {
+        for expected in ["ours\ntheirs\n", "ours\n", "theirs\n"] {
             let mut doc = EditorDocument::from_text(DocumentId(1), None, LanguageId::Rust, &src);
-            accept(&mut doc, &src, &items[1], choice);
+            assert!(apply(&mut doc, &src, &items[1], expected));
             assert_eq!(doc.buffer.text(), format!("{first}{expected}"));
             doc.undo();
             assert_eq!(doc.buffer.text(), src);
@@ -211,5 +310,36 @@ mod tests {
         assert!(conflicts("<<<<<<<\n<<<<<<<\n=======\n>>>>>>>").is_none());
         assert!(conflicts("<<<<<<<\n=======\n").is_none());
         assert!(conflicts("<<<<<<<\n>>>>>>>").is_none());
+    }
+
+    #[test]
+    fn rejects_stale_and_unresolved_results_and_preserves_surrounding_lines() {
+        let src = "<<<<<<< HEAD\na\n=======\nb\n>>>>>>> branch\nafter";
+        let items = conflicts(src).unwrap();
+        let mut doc = EditorDocument::from_text(DocumentId(1), None, LanguageId::Rust, src);
+        assert!(!apply(&mut doc, src, &items[0], "<<<<<<< left"));
+        assert!(!apply(&mut doc, src, &items[0], "x\n=======\ny"));
+        assert!(!apply(&mut doc, "stale", &items[0], "ok"));
+        assert_eq!(doc.buffer.text(), src);
+        assert!(apply(&mut doc, src, &items[0], "custom"));
+        assert_eq!(doc.buffer.text(), "custom\nafter");
+        assert!(doc.undo());
+        assert!(apply(&mut doc, src, &items[0], ""));
+        assert_eq!(doc.buffer.text(), "after");
+    }
+
+    #[test]
+    fn successive_resolutions_are_independently_undoable() {
+        let src = "<<<<<<<\na\n=======\nb\n>>>>>>>\n".repeat(2);
+        let mut doc = EditorDocument::from_text(DocumentId(1), None, LanguageId::Rust, &src);
+        for chosen in ["first", "second"] {
+            let text = doc.buffer.text();
+            assert!(apply(&mut doc, &text, &conflicts(&text).unwrap()[0], chosen));
+        }
+        assert_eq!(doc.buffer.text(), "first\nsecond\n");
+        assert!(doc.undo());
+        assert_eq!(conflicts(&doc.buffer.text()).unwrap().len(), 1);
+        assert!(doc.undo());
+        assert_eq!(doc.buffer.text(), src);
     }
 }
