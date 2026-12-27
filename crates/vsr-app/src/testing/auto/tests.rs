@@ -1,6 +1,6 @@
 use super::*;
 use crate::testing::tests::{click, frame};
-use crate::testing::{poll, Case, Pending, Report, Status, TestId};
+use crate::testing::{poll, Case, Pending, Report, Source, Status, Target, TestId};
 use std::fs;
 
 const JS: &str = r#"const test = require("node:test");
@@ -187,8 +187,7 @@ fn late_events_preserve_results_only_for_the_same_source_bytes() {
     let cancel = Arc::new(AtomicBool::new(false));
     let mut model = stored.lock().unwrap();
     let refresh = |model: &mut Explorer, app: &mut VsrAppState| {
-        let (tests, skipped) = scan(&root, &cancel).unwrap();
-        model.accept_scan(app, tests, skipped);
+        model.accept_scan(app, scan(&root, &cancel).unwrap());
     };
     refresh(&mut model, &mut app);
     model.tests.values_mut().next().unwrap().status = Status::Passed;
@@ -202,6 +201,60 @@ fn late_events_preserve_results_only_for_the_same_source_bytes() {
     model.files_changed(&[other], Instant::now());
     refresh(&mut model, &mut app);
     assert_eq!(model.tests.values().next().unwrap().status, Status::Ready);
+    assert!(!root.join("executed").exists());
+}
+
+#[test]
+fn dynamic_results_follow_only_the_same_file_and_match_its_bytes() {
+    let temp = tempfile::tempdir().unwrap();
+    let (_, mut app, stored) = setup(temp.path());
+    let root = app.workspace_root.clone().unwrap();
+    let file = root.join("one.test.cjs");
+    let other = root.join("other.test.cjs");
+    let contents = JS.replace(r#""first""#, r#""value" + 1"#);
+    fs::write(&file, &contents).unwrap();
+    let cancel = Arc::new(AtomicBool::new(false));
+    let mut model = stored.lock().unwrap();
+    let index = scan(&root, &cancel).unwrap();
+    assert!(index.tests.is_empty());
+    let revision = index.files["one.test.cjs"].clone();
+    let id = TestId {
+        target: Target::Node { file: "one.test.cjs".into(), suite: Arc::default() },
+        name: "value1".into(),
+    };
+    let failed = || Case {
+        node_revision: Some(revision.clone()),
+        source: Some(Source { path: file.clone(), line: 3 }),
+        status: Status::Failed,
+        ..Case::default()
+    };
+    model.tests.insert(id.clone(), failed());
+    let helper = TestId { name: "from helper".into(), target: id.target.clone() };
+    let mut elsewhere = failed();
+    elsewhere.source.as_mut().unwrap().path = root.join("helper.cjs");
+    model.tests.insert(helper, elsewhere);
+    model.last = Some(Action::Selected(vec![id.clone()]));
+    // A queued notification from a prior save must not drop the failure.
+    model.files_changed(std::slice::from_ref(&file), Instant::now());
+    model.accept_scan(&mut app, index);
+    assert_eq!(model.tree.failed, std::slice::from_ref(&id));
+    assert!(model.last.is_some() && app.workspace_diagnostics.contains_key(&file));
+    fs::write(&other, &contents).unwrap();
+    model.files_changed(std::slice::from_ref(&other), Instant::now());
+    model.accept_scan(&mut app, scan(&root, &cancel).unwrap());
+    assert_eq!(model.tree.failed, std::slice::from_ref(&id));
+    // A coalesced event can name only a sibling. The path still exists but
+    // changed bytes invalidate both diagnostics and the selected rerun.
+    fs::write(&file, format!("{contents}\n// new body")).unwrap();
+    model.files_changed(&[other], Instant::now());
+    model.accept_scan(&mut app, scan(&root, &cancel).unwrap());
+    assert!(model.tests.is_empty() && model.last.is_none());
+    assert!(!app.workspace_diagnostics.contains_key(&file));
+    // A different path with identical bytes cannot take over the old result.
+    model.tests.insert(id, failed());
+    fs::remove_file(&file).unwrap();
+    model.accept_scan(&mut app, scan(&root, &cancel).unwrap());
+    assert!(model.tests.is_empty() && model.tree.failed.is_empty());
     assert!(!root.join("executed").exists());
 }
 
@@ -233,7 +286,9 @@ fn bursts_supersede_old_replies_and_a_hidden_view_does_no_scanning() {
             now,
         );
         assert!(!old.load(Ordering::Relaxed));
-        tx.send(Ok((Cases::new(), 33))).unwrap();
+        let mut delayed = scan(&root, &old).unwrap();
+        delayed.skipped = 33;
+        assert!(tx.send(Ok(delayed)).is_ok());
         model.files_changed(std::slice::from_ref(&file), now);
         assert!(old.load(Ordering::Relaxed));
         model.files_changed(&[file], now + DEBOUNCE / 2);

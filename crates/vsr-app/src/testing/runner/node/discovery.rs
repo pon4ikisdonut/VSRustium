@@ -1,9 +1,9 @@
 //! Static discovery never imports project modules. Scan only test-like files
 //! with an explicit node:test import and keep the work off the UI thread.
 use super::{Case, Cases, Target, TestId, MAX_CASES, RESULT_BUDGET};
-use crate::testing::Source;
+use crate::testing::{Source, Status};
 use sha2::{Digest, Sha256};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::{self, Read};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -17,9 +17,50 @@ const TOTAL_LIMIT: u64 = 16 * SOURCE_LIMIT;
 
 #[derive(Default)]
 pub(in crate::testing) struct Inventory {
-    pub files: BTreeSet<Arc<str>>,
+    // A file may register only runtime-generated tests, with no static IDs.
+    pub files: BTreeMap<Arc<str>, Arc<[u8; 32]>>,
     pub tests: Cases,
     pub skipped: usize,
+    remaining: usize,
+}
+
+impl Inventory {
+    // Retain the last run only for a matching entry file and identical bytes.
+    // Static cases take precedence over cached runtime cases within both caps.
+    pub(in crate::testing) fn carry_results(&mut self, root: &Path, previous: Cases) -> usize {
+        let mut omitted = 0;
+        for (id, old) in previous {
+            let Target::Node { file, suite } = &id.target else { continue };
+            let Some(revision) = &old.node_revision else { continue };
+            if self.files.get(file) != Some(revision) {
+                continue;
+            }
+            if let Some(case) = self.tests.get_mut(&id) {
+                case.status = old.status;
+                case.failure = old.failure;
+                continue;
+            }
+            // A helper imported by the entry file may change independently.
+            let Some(source) = &old.source else { continue };
+            if !matches!(old.status, Status::Passed | Status::Failed | Status::Skipped)
+                || source.path.strip_prefix(root).ok() != Some(Path::new(file.as_ref()))
+            {
+                continue;
+            }
+            let size = identity_bytes(file, suite, &id.name);
+            if self.tests.len() >= MAX_CASES || size > self.remaining {
+                omitted += 1;
+                continue;
+            }
+            self.remaining -= size;
+            self.tests.insert(id, old);
+        }
+        omitted
+    }
+}
+
+fn identity_bytes(file: &str, suite: &[String], name: &str) -> usize {
+    file.len() + name.len() + suite.iter().map(String::len).sum::<usize>()
 }
 
 pub(in crate::testing) fn language(path: &Path) -> Option<LanguageId> {
@@ -147,7 +188,6 @@ fn scan_file(
     parser: &mut Parser,
     file: Arc<str>,
     bytes: &[u8],
-    budget: &mut usize,
     cancel: &AtomicBool,
 ) -> io::Result<()> {
     if !bytes.windows(9).any(|w| w == b"node:test") {
@@ -175,9 +215,8 @@ fn scan_file(
         if declaration(node, bytes) == Some(false) {
             if let Some(id) = identity(&file, node, bytes) {
                 let Target::Node { suite, .. } = &id.target else { unreachable!() };
-                let size =
-                    file.len() + id.name.len() + suite.iter().map(String::len).sum::<usize>();
-                *budget = budget.checked_sub(size).ok_or_else(|| {
+                let size = identity_bytes(&file, suite, &id.name);
+                index.remaining = index.remaining.checked_sub(size).ok_or_else(|| {
                     io::Error::other("Node test index exceeds its memory budget.")
                 })?;
                 if cases.len() + index.tests.len() >= MAX_CASES {
@@ -198,7 +237,7 @@ fn scan_file(
                     for (_, case) in &mut cases {
                         case.node_revision = Some(Arc::clone(&revision));
                     }
-                    index.files.insert(file);
+                    index.files.insert(file, revision);
                     index.tests.extend(cases);
                 }
                 return Ok(());
@@ -212,7 +251,7 @@ pub(in crate::testing) fn scan(
     cancel: &Arc<AtomicBool>,
     selected: &BTreeSet<Arc<str>>,
 ) -> io::Result<Inventory> {
-    let mut index = Inventory::default();
+    let mut index = Inventory { remaining: RESULT_BUDGET, ..Inventory::default() };
     let paths = vsr_workspace::index_workspace_files(root, &[], FILE_LIMIT + 1, Some(cancel))
         .map_err(io::Error::other)?;
     if paths.len() > FILE_LIMIT {
@@ -222,7 +261,6 @@ pub(in crate::testing) fn scan(
     }
     let mut parser = Parser::new();
     let mut budget = TOTAL_LIMIT;
-    let mut result_budget = RESULT_BUDGET;
     for path in paths {
         if cancel.load(Ordering::Relaxed) {
             return Err(super::cancelled());
@@ -257,7 +295,7 @@ pub(in crate::testing) fn scan(
         let (grammar, _) = vsr_syntax::grammar_spec(lang)
             .ok_or_else(|| io::Error::other("Missing Node source grammar."))?;
         parser.set_language(&grammar).map_err(io::Error::other)?;
-        scan_file(&mut index, &mut parser, file, &bytes, &mut result_budget, cancel)?;
+        scan_file(&mut index, &mut parser, file, &bytes, cancel)?;
     }
     Ok(index)
 }

@@ -4,7 +4,7 @@
 mod tests;
 
 use super::runner::node::discovery;
-use super::{publish_diagnostics, Action, Cases, Explorer, Provider, Target, VsrAppState};
+use super::{publish_diagnostics, Action, Explorer, Provider, VsrAppState};
 use crate::state::{ActivityView, Overlay};
 use crate::tasks::variables::command_path;
 use egui::{Context, Ui};
@@ -63,7 +63,7 @@ fn relevant(provider: Provider, path: &Path) -> bool {
 
 struct Scan {
     cancel: Arc<AtomicBool>,
-    result: oneshot::Receiver<io::Result<(Cases, usize)>>,
+    result: oneshot::Receiver<io::Result<discovery::Inventory>>,
 }
 
 impl Drop for Scan {
@@ -72,7 +72,7 @@ impl Drop for Scan {
     }
 }
 
-fn scan(root: &Path, cancel: &Arc<AtomicBool>) -> io::Result<(Cases, usize)> {
+fn scan(root: &Path, cancel: &Arc<AtomicBool>) -> io::Result<discovery::Inventory> {
     if root.canonicalize()? != root {
         return Err(io::Error::other("Workspace folder changed. Reopen it to discover tests."));
     }
@@ -84,7 +84,7 @@ fn scan(root: &Path, cancel: &Arc<AtomicBool>) -> io::Result<(Cases, usize)> {
         }
         case.validate_sources(root, &mut cache);
     }
-    Ok((index.tests, index.skipped))
+    Ok(index)
 }
 
 pub(super) struct Auto {
@@ -151,20 +151,19 @@ impl Explorer {
         self.auto.notice = None;
     }
 
-    fn accept_scan(&mut self, state: &mut VsrAppState, mut tests: Cases, skipped: usize) {
-        // File events can arrive late or be coalesced with other writes (e.g.
-        // FSEvents). Only the exact test identity and bytes establish freshness.
-        for (id, case) in &mut tests {
-            let Target::Node { .. } = &id.target else { continue };
-            let Some(previous) = self.tests.get_mut(id) else { continue };
-            if case.node_revision.is_some() && case.node_revision == previous.node_revision {
-                case.status = previous.status;
-                case.failure = previous.failure.take();
-            }
-        }
+    fn accept_scan(&mut self, state: &mut VsrAppState, mut index: discovery::Inventory) {
+        let omitted = index.carry_results(&self.root, std::mem::take(&mut self.tests));
+        let discovery::Inventory { tests, skipped, .. } = index;
         self.auto.fresh();
         if skipped > 0 {
             self.auto.notice = Some(format!("Skipped {skipped} oversized or unsupported files."));
+        }
+        if omitted > 0 {
+            let notice = self.auto.notice.get_or_insert_default();
+            if !notice.is_empty() {
+                notice.push(' ');
+            }
+            notice.push_str(&format!("Omitted {omitted} cached results due to index limits."));
         }
         self.status = if tests.is_empty() { "No static tests found" } else { "Discovered" };
         self.tests = tests;
@@ -200,7 +199,7 @@ impl Explorer {
             };
             self.auto.scan = None;
             match result {
-                Ok((tests, skipped)) => self.accept_scan(state, tests, skipped),
+                Ok(index) => self.accept_scan(state, index),
                 Err(error) => self.auto.notice = Some(format!("Static discovery failed. {error}")),
             }
             return;

@@ -50,7 +50,7 @@ fn selection(action: &Action) -> io::Result<Selection> {
 // choice before executing any files.
 fn validate(action: &Action, plan: &Selection, index: &discovery::Inventory) -> io::Result<()> {
     let Action::Selected(ids) = action else { return Ok(()) };
-    if plan.keys().any(|file| !index.files.contains(file)) {
+    if plan.keys().any(|file| !index.files.contains_key(file)) {
         return Err(io::Error::other("A selected Node test file changed. Discover again."));
     }
     let selected = ids.iter().collect::<BTreeSet<_>>();
@@ -81,13 +81,13 @@ struct Event {
     case: Case,
 }
 
-fn parse(file: &Arc<str>, stdout: &str, report: &mut Report) {
+fn parse(file: &Arc<str>, revision: &Arc<[u8; 32]>, stdout: &str, report: &mut Report) {
     for line in stdout.lines() {
         if report.tests.len() >= MAX_CASES {
             report.incomplete = true;
             return;
         }
-        let Ok(event) = serde_json::from_str::<Event>(line) else {
+        let Ok(mut event) = serde_json::from_str::<Event>(line) else {
             report.append(line);
             report.append("\n");
             continue;
@@ -106,6 +106,7 @@ fn parse(file: &Arc<str>, stdout: &str, report: &mut Report) {
                 continue;
             }
         }
+        event.case.node_revision = Some(revision.clone());
         report.tests.insert(id, event.case);
     }
 }
@@ -152,7 +153,7 @@ pub(super) async fn run(
         return Ok(());
     }
     let mut budget = RESULT_BUDGET;
-    for file in index.files {
+    for (file, revision) in index.files {
         report.append(&format!("\n── {file} ──\n"));
         let names = plan.get(&file).into_iter().flatten().collect::<Vec<_>>();
         let mut remaining = names.as_slice();
@@ -179,17 +180,12 @@ pub(super) async fn run(
             }
             report.incomplete |= result.truncated;
             budget = budget.saturating_sub(result.stdout.len());
-            parse(&file, &result.stdout, report);
+            parse(&file, &revision, &result.stdout, report);
             report.append(&result.stderr);
             if rest.is_empty() {
                 break;
             }
             remaining = rest;
-        }
-    }
-    for (id, case) in &mut report.tests {
-        if let Some(discovered) = index.tests.get(id) {
-            case.node_revision.clone_from(&discovered.node_revision);
         }
     }
     if matches!(action, Action::All)

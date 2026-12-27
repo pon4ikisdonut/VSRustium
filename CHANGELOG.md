@@ -28,6 +28,7 @@ Estimated non-AI workflow coverage is **67.5%**, up **15 percentage points** fro
 
 ### Fixed
 
+- Keep dynamic node:test results through delayed file events when the declaring file is unchanged. Drop cached results when the source changes or disappears.
 - Use Discover for saved JavaScript and TypeScript tests even with automatic refresh off. Static discovery executes no project code. Running tests still requires trust.
 - Run all matching descendants of a selected node:test suite. Keep sibling suites separate when a name contains the tree separator.
 - Apply only reviewed rows in workspace Replace All. Keep UTF-8 BOMs and mixed line endings. Capture each file once during preview, skip stale files and reject incomplete previews across folders.

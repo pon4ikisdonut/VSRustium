@@ -199,6 +199,44 @@ describe('parent', () => {
     assert!(stale.tests.is_empty());
 }
 
+#[tokio::test]
+async fn dynamically_generated_node_failures_survive_a_static_scan_and_rerun() {
+    if !available() {
+        return;
+    }
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().canonicalize().unwrap();
+    let file = "generated.test.cjs";
+    fs::write(
+        root.join(file),
+        r#"const test = require('node:test');
+const fs = require('node:fs');
+for (const n of [1, 2]) test('case ' + n, () => {
+    if (n === 2 && !fs.existsSync('fixed')) throw new Error('generated failure');
+});
+"#,
+    )
+    .unwrap();
+    let first = id(file, &[], "case 1");
+    let second = id(file, &[], "case 2");
+    let report = execute(&root, Action::All).await;
+    assert_eq!(report.status, "Failed", "{}", report.output);
+    let mut index =
+        discovery::scan(&root, &Arc::new(AtomicBool::new(false)), &BTreeSet::new()).unwrap();
+    assert!(index.tests.is_empty());
+    assert_eq!(index.carry_results(&root, report.tests), 0);
+    assert_eq!(index.tests[&first].status, Status::Passed);
+    assert_eq!(index.tests[&second].status, Status::Failed);
+    assert_eq!(index.tests[&second].failure.as_ref().unwrap().message, "generated failure");
+    assert_eq!(index.tests[&second].failed_at().unwrap().line, 4);
+    fs::write(root.join("fixed"), "").unwrap();
+    let rerun = execute(&root, Action::Selected(vec![second.clone()])).await;
+    assert_eq!(rerun.status, "Finished", "{}", rerun.output);
+    assert_eq!(rerun.tests.len(), 1);
+    assert_eq!(rerun.tests[&second].status, Status::Passed);
+    assert_eq!(rerun.tests[&second].node_revision.as_ref(), index.files.get(file));
+}
+
 #[test]
 fn sidebar_runs_direct_and_nested_children_of_the_selected_node_suite() {
     use crate::testing::{poll, tests::click, Action, Explorer, VsrAppState};
