@@ -118,6 +118,7 @@ pub fn builtin_commands() -> Vec<CommandDescriptor> {
             Some("View"),
             Some("Ctrl+Shift+P")
         ),
+        cmd!("workbench.action.showWelcomePage", "Welcome", Some("Help"), None),
         cmd!("workbench.action.quickOpen", "Go to File...", Some("Go"), Some("Ctrl+P")),
         cmd!("workbench.action.gotoLine", "Go to Line/Column...", Some("Go"), Some("Ctrl+G")),
         cmd!(

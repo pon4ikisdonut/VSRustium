@@ -1,14 +1,16 @@
 //! Editor group area: tab bar, split pane, breadcrumbs, Welcome screen, Diff viewer, Settings.
 
+use std::path::Path;
+
 use egui::{
-    pos2, vec2, Align, Align2, Color32, CornerRadius, FontId, Layout, Rect, RichText, ScrollArea,
-    Sense, Stroke, Ui,
+    pos2, vec2, Align, Align2, Color32, FontId, Layout, Rect, RichText, ScrollArea, Sense, Stroke,
+    Ui,
 };
 use vsr_git::{DiffLineKind, FileDiff};
 
 use crate::actions::execute_command;
-use crate::state::{TabContent, VsrAppState};
-use crate::theme::language_badge;
+use crate::state::{EditorTab, TabContent, VsrAppState};
+use crate::theme::ThemePalette;
 use crate::ui::{code_editor, icons, settings_view};
 
 /// Minimum width of an editor tab in logical pixels (fit/shrink floor).
@@ -40,6 +42,10 @@ fn fit_tab_width(title: &str) -> f32 {
 /// is handled by the horizontal scroll area.
 pub fn editor_tab_widths<S: AsRef<str>>(titles: &[S], available_width: f32) -> Vec<f32> {
     let fit: Vec<f32> = titles.iter().map(|t| fit_tab_width(t.as_ref())).collect();
+    shrink_tab_widths(fit, available_width)
+}
+
+fn shrink_tab_widths(fit: Vec<f32>, available_width: f32) -> Vec<f32> {
     if fit.is_empty() {
         return fit;
     }
@@ -64,271 +70,362 @@ pub fn editor_tab_widths<S: AsRef<str>>(titles: &[S], available_width: f32) -> V
 
 /// Renders the central editor area (tabs, breadcrumbs, active view or Welcome tab).
 pub fn show(state: &mut VsrAppState, ui: &mut Ui) {
-    let p = state.palette.clone();
+    if !state.tabs.is_empty() {
+        show_tab_bar(state, ui);
+    }
+    let area = ui.available_rect_before_wrap();
+    if !area.is_positive() {
+        return;
+    }
     if state.tabs.is_empty() {
-        show_welcome(state, ui);
+        show_empty(state, ui, area);
         return;
     }
 
-    show_tab_bar(state, ui);
-
-    if state.split_editor && state.tabs.len() >= 2 {
-        let avail = ui.available_width();
-        let half = (avail * 0.5).max(160.0);
-        ui.horizontal(|ui| {
-            ui.spacing_mut().item_spacing.x = 0.0;
-            ui.allocate_ui_with_layout(
-                vec2(half, ui.available_height()),
-                Layout::top_down(Align::LEFT),
-                |ui| {
-                    show_active_content(state, ui, state.active_tab, true);
-                },
+    if state.split_editor && area.width() >= 320.0 {
+        let middle = area.center().x.floor();
+        let mut left = area;
+        left.max.x = middle;
+        let mut right = area;
+        right.min.x = middle + 1.0;
+        let secondary = state
+            .secondary_tab
+            .or_else(|| state.tabs.iter().find(|t| Some(t.id) != state.active_tab).map(|t| t.id))
+            .or(state.active_tab);
+        for (rect, id, primary) in [(left, state.active_tab, true), (right, secondary, false)] {
+            let mut child = ui.new_child(
+                egui::UiBuilder::new()
+                    .id_salt(("editor_pane", primary))
+                    .max_rect(rect)
+                    .layout(Layout::top_down(Align::LEFT)),
             );
-            let (sep_rect, _) =
-                ui.allocate_exact_size(vec2(1.0, ui.available_height()), Sense::hover());
-            ui.painter().rect_filled(sep_rect, CornerRadius::ZERO, p.border);
-            ui.allocate_ui_with_layout(
-                vec2((avail - half - 1.0).max(120.0), ui.available_height()),
-                Layout::top_down(Align::LEFT),
-                |ui| {
-                    let sec_id = state.secondary_tab.or_else(|| {
-                        state.tabs.iter().find(|t| Some(t.id) != state.active_tab).map(|t| t.id)
-                    });
-                    show_active_content(state, ui, sec_id, false);
-                },
-            );
-        });
+            child.shrink_clip_rect(rect);
+            show_active_content(state, &mut child, id, primary);
+        }
+        let separator = Rect::from_min_max(left.right_top(), right.left_bottom());
+        ui.painter().rect_filled(separator, 0, state.palette.border);
     } else {
         show_active_content(state, ui, state.active_tab, true);
     }
 }
 
+/// Reserve a fixed-height strip without inheriting egui's vertical widget spacing.
+fn strip(ui: &mut Ui, height: f32) -> Rect {
+    let spacing = ui.spacing().item_spacing.y;
+    ui.spacing_mut().item_spacing.y = 0.0;
+    let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), height), Sense::hover());
+    ui.spacing_mut().item_spacing.y = spacing;
+    rect
+}
+
+#[derive(Clone, Copy)]
+enum TabAction {
+    Select(u64),
+    Close(u64),
+    CloseOthers(u64),
+    Reorder(u64, u64),
+    Command(&'static str),
+}
+
+fn tab_menu(ui: &mut Ui, state: &VsrAppState, tab: &EditorTab, action: &mut Option<TabAction>) {
+    ui.set_min_width(180.0);
+    for (name, event) in [
+        ("Close", TabAction::Close(tab.id)),
+        ("Close Others", TabAction::CloseOthers(tab.id)),
+        ("Close Saved", TabAction::Command("workbench.action.closeSavedEditors")),
+        ("Close All", TabAction::Command("workbench.action.closeAllEditors")),
+    ] {
+        if ui.button(name).clicked() {
+            *action = Some(event);
+            ui.close_menu();
+        }
+    }
+    if let Some(path) = tab.file_path() {
+        ui.separator();
+        if ui.button("Copy Path").clicked() {
+            crate::actions::copy_to_clipboard(ui.ctx(), &path.to_string_lossy());
+            ui.close_menu();
+        }
+        if let Some(rel) =
+            state.workspace_root.as_ref().and_then(|root| path.strip_prefix(root).ok())
+        {
+            if ui.button("Copy Relative Path").clicked() {
+                crate::actions::copy_to_clipboard(ui.ctx(), &rel.to_string_lossy());
+                ui.close_menu();
+            }
+        }
+    }
+}
+
 fn show_tab_bar(state: &mut VsrAppState, ui: &mut Ui) {
-    let p = state.palette.clone();
-    let ctx = ui.ctx().clone();
-    let mut select_id: Option<u64> = None;
-    let mut close_id: Option<u64> = None;
-    let mut close_others_id: Option<u64> = None;
-    let mut close_saved = false;
-    let mut close_all = false;
-    let mut reorder_req: Option<(u64, u64)> = None;
-    let mut toggle_split = false;
-    let root_path = state.workspace_root.clone();
+    let p = &state.palette;
+    let bar = strip(ui, 35.0);
+    let mut action = None;
+    let painter = ui.painter_at(bar);
+    painter.rect_filled(bar, 0, p.tab_bar_bg);
+    painter.rect_filled(
+        Rect::from_min_size(bar.left_bottom() - vec2(0.0, 1.0), vec2(bar.width(), 1.0)),
+        0,
+        p.tab_border,
+    );
+    let mut strip = bar;
+    let show_split = bar.width() >= 140.0;
+    strip.max.x -= if show_split { 56.0 } else { 30.0 };
+    let titles: Vec<_> = state
+        .tabs
+        .iter()
+        .map(|tab| painter.layout_no_wrap(tab.title(), FontId::proportional(13.0), p.foreground))
+        .collect();
+    let widths = shrink_tab_widths(
+        titles
+            .iter()
+            .map(|title| (title.size().x.ceil() + 62.0).clamp(MIN_TAB_WIDTH, MAX_TAB_WIDTH))
+            .collect(),
+        strip.width(),
+    );
+    let total: f32 = widths.iter().sum();
+    let scroll_id = ui.id().with("editor_tabs_scroll");
+    let (mut offset, last_active, last_width) =
+        ui.data(|d| d.get_temp::<(f32, Option<u64>, f32)>(scroll_id).unwrap_or_default());
+    let (pointer, released) =
+        ui.input(|i| (i.pointer.interact_pos(), i.pointer.primary_released()));
+    if strip.width() > 0.0 && total > strip.width() {
+        if state.active_tab != last_active || last_width != strip.width() {
+            if let Some(idx) = state.tabs.iter().position(|tab| Some(tab.id) == state.active_tab) {
+                let left: f32 = widths[..idx].iter().sum();
+                offset = offset.max(left + widths[idx] - strip.width()).min(left);
+            }
+        }
+        if ui.rect_contains_pointer(strip) {
+            let scroll = ui.input(|i| i.smooth_scroll_delta);
+            offset -= scroll.x + scroll.y;
+        }
+    }
+    offset = offset.clamp(0.0, (total - strip.width()).max(0.0));
+    ui.data_mut(|d| d.insert_temp(scroll_id, (offset, state.active_tab, strip.width())));
 
-    egui::Frame::new()
-        .fill(p.tab_bar_bg)
-        .stroke(Stroke::new(1.0_f32, p.tab_border))
-        .inner_margin(egui::Margin::ZERO)
-        .show(ui, |ui| {
-            ui.set_height(35.0);
-            ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = 0.0;
-
-                // Right-aligned split editor toggle
-                let bar_rect = ui.max_rect();
-                let split_rect = Rect::from_min_max(
-                    pos2(bar_rect.right() - 32.0, bar_rect.top()),
-                    bar_rect.right_bottom(),
+    let mut x = strip.left() - offset.round();
+    let painter = painter.with_clip_rect(strip);
+    for ((tab, title), width) in state.tabs.iter().zip(titles).zip(widths) {
+        let rect = Rect::from_min_max(
+            pos2(x.round(), strip.top()),
+            pos2((x + width).round(), strip.bottom()),
+        );
+        x += width;
+        let visible = rect.intersect(strip);
+        if !visible.is_positive() {
+            continue;
+        }
+        let y = rect.center().y;
+        let id = ui.id().with(("editor_tab", tab.id));
+        let resp = ui.interact(visible, id, Sense::click_and_drag());
+        let close = Rect::from_center_size(pos2(rect.right() - 15.0, y), vec2(20.0, 20.0));
+        let close_resp = ui.interact(close.intersect(strip), id.with("close"), Sense::click());
+        let active = state.active_tab == Some(tab.id);
+        let hovered = resp.hovered() || close_resp.hovered();
+        let bg = if active {
+            p.tab_active_bg
+        } else if hovered {
+            p.list_hover_bg
+        } else {
+            p.tab_inactive_bg
+        };
+        let fg = if active { p.tab_active_fg } else { p.tab_inactive_fg };
+        let mut fill = rect;
+        fill.max.x -= 1.0;
+        if !active {
+            fill.max.y -= 1.0;
+        }
+        painter.rect_filled(fill, 0, bg);
+        painter.rect_filled(
+            Rect::from_min_size(fill.right_top(), vec2(1.0, rect.height())),
+            0,
+            p.tab_border,
+        );
+        if active {
+            painter.rect_filled(
+                Rect::from_min_size(fill.left_top(), vec2(fill.width(), 1.0)),
+                0,
+                p.tab_active_border_top,
+            );
+        }
+        let icon = pos2(rect.left() + 18.0, y);
+        match tab.content {
+            TabContent::Welcome => icons::codicon(&painter, icon, '\u{ec29}', 16.0, p.info_fg),
+            TabContent::Settings => icons::codicon(&painter, icon, '\u{eb51}', 16.0, fg),
+            _ => icons::file_icon(
+                &painter,
+                icon,
+                tab.file_path().unwrap_or_else(|| Path::new("")),
+                16.0,
+                fg,
+            ),
+        }
+        let text_rect = Rect::from_min_max(
+            rect.left_top() + vec2(31.0, 0.0),
+            pos2(close.left() - 3.0, rect.bottom()),
+        );
+        let origin = pos2(text_rect.left(), y - title.size().y * 0.5);
+        painter.with_clip_rect(text_rect).galley_with_override_text_color(origin, title, fg);
+        if close_resp.hovered() {
+            painter.rect_filled(close, 4, p.input_border);
+        }
+        if tab.is_dirty() && !close_resp.hovered() {
+            painter.circle_filled(close.center(), 4.0, p.tab_modified_dot);
+        } else if active || hovered {
+            icons::codicon(&painter, close.center(), '\u{ea76}', 16.0, p.foreground);
+        }
+        if close_resp.clicked() || close_resp.middle_clicked() || resp.middle_clicked() {
+            action = Some(TabAction::Close(tab.id));
+        } else if resp.clicked() {
+            action = Some(TabAction::Select(tab.id));
+        }
+        close_resp.on_hover_text("Close (Ctrl+W)");
+        resp.context_menu(|ui| tab_menu(ui, state, tab, &mut action));
+        if resp.drag_started() {
+            state.dragged_tab_id = Some(tab.id);
+        }
+        if let Some(dragged) = state.dragged_tab_id {
+            if dragged != tab.id && pointer.is_some_and(|pos| visible.contains(pos)) {
+                let edge =
+                    if state.tabs.iter().take_while(|t| t.id != tab.id).any(|t| t.id == dragged) {
+                        rect.right_top() - vec2(2.0, 0.0)
+                    } else {
+                        rect.left_top()
+                    };
+                painter.rect_filled(
+                    Rect::from_min_size(edge, vec2(2.0, rect.height())),
+                    0,
+                    p.accent,
                 );
-
-                ScrollArea::horizontal()
-                    .id_salt("editor_tabs_scroll")
-                    .max_width((bar_rect.width() - 36.0).max(80.0))
-                    .show(ui, |ui| {
-                        ui.horizontal(|ui| {
-                            ui.spacing_mut().item_spacing.x = 0.0;
-                            let ptr_pos = ui.input(|i| i.pointer.interact_pos());
-                            let ptr_released = ui.input(|i| i.pointer.primary_released());
-                            let titles: Vec<String> =
-                                state.tabs.iter().map(|t| t.title()).collect();
-                            let tab_widths =
-                                editor_tab_widths(&titles, (bar_rect.width() - 36.0).max(80.0));
-                            for (tab_idx, tab) in state.tabs.iter().enumerate() {
-                                let active = state.active_tab == Some(tab.id);
-                                let title = &titles[tab_idx];
-                                let tab_w = tab_widths[tab_idx];
-                                let dirty = tab.is_dirty();
-                                let file_path = tab.file_path().map(|p| p.to_path_buf());
-                                let (badge, badge_col) = language_badge(tab.language());
-                                let (rect, resp) = ui.allocate_exact_size(
-                                    vec2(tab_w, 35.0),
-                                    Sense::click_and_drag(),
-                                );
-
-                                if resp.drag_started() {
-                                    state.dragged_tab_id = Some(tab.id);
-                                }
-                                if let (Some(drag_id), Some(pos)) = (state.dragged_tab_id, ptr_pos)
-                                {
-                                    if drag_id != tab.id && rect.contains(pos) {
-                                        ui.painter().rect_filled(
-                                            Rect::from_min_max(
-                                                rect.left_top(),
-                                                pos2(rect.left() + 2.5, rect.bottom()),
-                                            ),
-                                            CornerRadius::ZERO,
-                                            p.accent,
-                                        );
-                                        if ptr_released {
-                                            reorder_req = Some((drag_id, tab.id));
-                                        }
-                                    }
-                                }
-
-                                let bg = if active { p.tab_active_bg } else { p.tab_inactive_bg };
-                                let fg = if active { p.tab_active_fg } else { p.tab_inactive_fg };
-                                ui.painter().rect_filled(rect, CornerRadius::ZERO, bg);
-                                if active {
-                                    let top_accent = Rect::from_min_max(
-                                        rect.left_top(),
-                                        pos2(rect.right(), rect.top() + 1.0),
-                                    );
-                                    ui.painter().rect_filled(
-                                        top_accent,
-                                        CornerRadius::ZERO,
-                                        p.tab_active_border_top,
-                                    );
-                                }
-                                ui.painter().line_segment(
-                                    [rect.right_top(), rect.right_bottom()],
-                                    Stroke::new(1.0_f32, p.tab_border),
-                                );
-
-                                let icon_rect = Rect::from_center_size(
-                                    pos2(rect.left() + 16.0, rect.center().y),
-                                    vec2(16.0, 14.0),
-                                );
-                                icons::draw_file_badge(ui.painter(), icon_rect, badge, badge_col);
-
-                                let text_clip = Rect::from_min_max(
-                                    pos2(rect.left() + 30.0, rect.top()),
-                                    pos2(rect.right() - 26.0, rect.bottom()),
-                                );
-                                ui.painter().with_clip_rect(text_clip).text(
-                                    pos2(rect.left() + 30.0, rect.center().y),
-                                    Align2::LEFT_CENTER,
-                                    title,
-                                    FontId::proportional(12.5),
-                                    fg,
-                                );
-
-                                let close_rect = Rect::from_center_size(
-                                    pos2(rect.right() - 14.0, rect.center().y),
-                                    vec2(18.0, 18.0),
-                                );
-                                let close_resp = ui.interact(
-                                    close_rect,
-                                    ui.id().with(("tab_close", tab.id)),
-                                    Sense::click(),
-                                );
-
-                                if close_resp.hovered() {
-                                    ui.painter().rect_filled(
-                                        close_rect,
-                                        CornerRadius::same(3),
-                                        p.list_hover_bg,
-                                    );
-                                    icons::draw_close_x(ui.painter(), close_rect.center(), 4.0, fg);
-                                } else if dirty {
-                                    ui.painter().circle_filled(
-                                        close_rect.center(),
-                                        3.5,
-                                        p.tab_modified_dot,
-                                    );
-                                } else if active || resp.hovered() {
-                                    icons::draw_close_x(ui.painter(), close_rect.center(), 3.8, fg);
-                                }
-
-                                if close_resp.clicked() || resp.middle_clicked() {
-                                    close_id = Some(tab.id);
-                                } else if resp.clicked() {
-                                    select_id = Some(tab.id);
-                                }
-
-                                resp.context_menu(|ui| {
-                                    if ui.button("Close                    Ctrl+W").clicked() {
-                                        close_id = Some(tab.id);
-                                        ui.close_menu();
-                                    }
-                                    if ui.button("Close Others").clicked() {
-                                        close_others_id = Some(tab.id);
-                                        ui.close_menu();
-                                    }
-                                    if ui.button("Close Saved").clicked() {
-                                        close_saved = true;
-                                        ui.close_menu();
-                                    }
-                                    if ui.button("Close All").clicked() {
-                                        close_all = true;
-                                        ui.close_menu();
-                                    }
-                                    if let Some(path) = &file_path {
-                                        ui.separator();
-                                        if ui.button("Copy Path").clicked() {
-                                            crate::actions::copy_to_clipboard(
-                                                &ctx,
-                                                &path.to_string_lossy(),
-                                            );
-                                            ui.close_menu();
-                                        }
-                                        if let Some(root) = &root_path {
-                                            if let Ok(rel) = path.strip_prefix(root) {
-                                                if ui.button("Copy Relative Path").clicked() {
-                                                    crate::actions::copy_to_clipboard(
-                                                        &ctx,
-                                                        &rel.to_string_lossy(),
-                                                    );
-                                                    ui.close_menu();
-                                                }
-                                            }
-                                        }
-                                    }
-                                });
-                            }
-                            if ptr_released && reorder_req.is_none() {
-                                state.dragged_tab_id = None;
-                            }
-                        });
-                    });
-
-                let split_resp =
-                    ui.interact(split_rect, ui.id().with("split_editor_btn"), Sense::click());
-                if split_resp.hovered() {
-                    ui.painter().rect_filled(
-                        split_rect.shrink(4.0),
-                        CornerRadius::same(3),
-                        p.list_hover_bg,
-                    );
+                if released {
+                    action = Some(TabAction::Reorder(dragged, tab.id));
                 }
-                icons::draw_split_editor_icon(ui.painter(), split_rect.shrink(6.0), p.foreground);
-                if split_resp.on_hover_text("Split Editor Right (Ctrl+\\)").clicked() {
-                    toggle_split = true;
-                }
+            }
+        } else if let Some(path) = tab.file_path() {
+            resp.on_hover_ui(|ui| {
+                ui.label(path.to_string_lossy());
             });
-        });
-
-    if let Some((from, to)) = reorder_req {
-        state.reorder_tab(from, to);
+        }
+    }
+    if released {
         state.dragged_tab_id = None;
     }
-    if let Some(id) = select_id {
-        state.active_tab = Some(id);
-        state.editor_focused = true;
+
+    let tool = |x: f32, glyph: char| {
+        let r = Rect::from_center_size(pos2(bar.right() - x, bar.center().y), vec2(22.0, 22.0));
+        let resp = ui.interact(r.intersect(bar), ui.id().with(glyph), Sense::click());
+        let painter = ui.painter_at(bar);
+        if resp.hovered() {
+            painter.rect_filled(r, 4, p.list_hover_bg);
+        }
+        icons::codicon(&painter, r.center(), glyph, 16.0, p.foreground);
+        resp
+    };
+    if show_split {
+        let tip = if state.split_editor { "Join Editors" } else { "Split Editor Right (Ctrl+\\)" };
+        if tool(42.0, '\u{eb56}').on_hover_text(tip).clicked() {
+            action = Some(TabAction::Command("workbench.action.splitEditor"));
+        }
     }
-    if let Some(id) = close_id {
-        state.request_close_tab(id);
+    let more = tool(17.0, '\u{ea7c}').on_hover_text("More Actions...");
+    let popup = more.id.with("menu");
+    if more.clicked() {
+        ui.memory_mut(|m| m.toggle_popup(popup));
     }
-    if let Some(id) = close_others_id {
-        state.close_other_tabs(id);
+    egui::popup_below_widget(ui, popup, &more, egui::PopupCloseBehavior::CloseOnClick, |ui| {
+        if total > strip.width() {
+            ScrollArea::vertical().max_height(240.0).show(ui, |ui| {
+                for tab in &state.tabs {
+                    if ui.selectable_label(Some(tab.id) == state.active_tab, tab.title()).clicked()
+                    {
+                        action = Some(TabAction::Select(tab.id));
+                    }
+                }
+            });
+            ui.separator();
+        }
+        if let Some(tab) = state.active_tab_ref() {
+            tab_menu(ui, state, tab, &mut action);
+        }
+    });
+
+    match action {
+        Some(TabAction::Select(id)) => {
+            if state.active_tab != Some(id) {
+                state.invalidate_snippet_session();
+            }
+            state.active_tab = Some(id);
+            state.editor_focused = state.active_doc().is_some();
+            state.terminal_focused = false;
+        }
+        Some(TabAction::Close(id)) => state.request_close_tab(id),
+        Some(TabAction::CloseOthers(id)) => state.close_other_tabs(id),
+        Some(TabAction::Reorder(from, to)) => state.reorder_tab(from, to),
+        Some(TabAction::Command(command)) => execute_command(state, ui.ctx(), command),
+        None => {}
     }
-    if close_saved {
-        state.close_saved_tabs();
+}
+
+/// Lay out the path from the leaf backwards so narrow panes keep the file visible.
+fn breadcrumbs(state: &mut VsrAppState, ui: &mut Ui, index: usize) {
+    let Some(path) = state.tabs[index].file_path() else { return };
+    let p = &state.palette;
+    let bar = strip(ui, 22.0);
+    let painter = ui.painter_at(bar);
+    let workspace = state.workspace_root.as_deref().filter(|root| path.starts_with(root));
+    let mut parts = Vec::new();
+    let mut width = 0.0;
+    for part in path.ancestors().take_while(|part| Some(*part) != workspace) {
+        let Some(name) = part.file_name() else { break };
+        let label = painter.layout_no_wrap(
+            name.to_string_lossy().into_owned(),
+            FontId::proportional(13.0),
+            p.breadcrumb_fg,
+        );
+        let w = label.size().x.ceil() + if part == path { 22.0 } else { 16.0 };
+        if !parts.is_empty() && width + w > bar.width() - 20.0 {
+            break;
+        }
+        parts.push((part, label, w));
+        width += w;
     }
-    if close_all {
-        execute_command(state, &ctx, "workbench.action.closeAllEditors");
+    let mut x = bar.left() + 14.0;
+    let y = bar.center().y;
+    let mut folder = None;
+    for (part, label, w) in parts.into_iter().rev() {
+        let hit = Rect::from_min_size(pos2(x, bar.top()), vec2(w, bar.height())).intersect(bar);
+        let resp = ui.interact(hit, ui.id().with(("breadcrumb", part)), Sense::click());
+        let fg = if resp.hovered() { p.foreground } else { p.breadcrumb_fg };
+        let leaf = part == path;
+        let text_x = if leaf {
+            icons::file_icon(&painter, pos2(x + 8.0, y), path, 16.0, fg);
+            x + 20.0
+        } else {
+            icons::codicon(&painter, pos2(x + w - 8.0, y), '\u{eab6}', 16.0, fg);
+            x
+        };
+        painter.galley_with_override_text_color(pos2(text_x, y - label.size().y * 0.5), label, fg);
+        if resp.clicked() {
+            folder = if leaf { path.parent() } else { Some(part) };
+        }
+        resp.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_ui(|ui| {
+            ui.label(part.to_string_lossy());
+        });
+        x += w;
     }
-    if toggle_split {
-        execute_command(state, &ctx, "workbench.action.splitEditor");
+
+    if let Some(dir) = folder {
+        if let Some(rel) = workspace.and_then(|root| dir.strip_prefix(root).ok()) {
+            let mut query = rel.to_string_lossy().replace('\\', "/");
+            if !query.is_empty() {
+                query.push('/');
+            }
+            execute_command(state, ui.ctx(), "workbench.action.quickOpen");
+            state.overlay_query = query;
+        } else if let Some(file) = rfd::FileDialog::new().set_directory(dir).pick_file() {
+            state.open_file(&file);
+        }
     }
 }
 
@@ -338,48 +435,22 @@ fn show_active_content(
     tab_id_opt: Option<u64>,
     is_primary: bool,
 ) {
-    let Some(tab_id) = tab_id_opt else {
-        show_welcome(state, ui);
-        return;
-    };
+    let Some(tab_id) = tab_id_opt else { return };
 
     let Some(tab_idx) = state.tabs.iter().position(|t| t.id == tab_id) else {
         return;
     };
 
-    // Breadcrumbs bar (22px)
+    if !matches!(
+        state.settings.extra.get("breadcrumbs.enabled"),
+        Some(serde_json::Value::Bool(false))
+    ) {
+        breadcrumbs(state, ui, tab_idx);
+    }
+    if ui.available_height() <= 0.0 {
+        return;
+    }
     let p = state.palette.clone();
-    let breadcrumb_text = {
-        let tab = &state.tabs[tab_idx];
-        match tab.file_path() {
-            Some(path) => {
-                if let Some(root) = &state.workspace_root {
-                    if let Ok(rel) = path.strip_prefix(root) {
-                        rel.to_string_lossy().replace('/', "  ›  ")
-                    } else {
-                        path.to_string_lossy().into_owned()
-                    }
-                } else {
-                    path.to_string_lossy().into_owned()
-                }
-            }
-            None => tab.title(),
-        }
-    };
-    let lang_label = state.tabs[tab_idx].language().display_name();
-
-    egui::Frame::new().fill(p.editor_bg).inner_margin(egui::Margin::symmetric(14, 0)).show(
-        ui,
-        |ui| {
-            ui.set_height(22.0);
-            ui.horizontal_centered(|ui| {
-                ui.label(RichText::new(breadcrumb_text).size(11.5).color(p.breadcrumb_fg));
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    ui.label(RichText::new(lang_label).size(11.0).color(p.muted_fg));
-                });
-            });
-        },
-    );
 
     // External modification conflict banner
     if let Some(path) = state.tabs[tab_idx].file_path().map(std::path::Path::to_path_buf) {
@@ -469,6 +540,7 @@ fn show_active_content(
             KindTag::Diff(diff.clone(), rel_path.clone(), *staged)
         }
         TabContent::Settings => KindTag::Settings,
+        TabContent::Welcome => return show_welcome(state, ui),
     };
 
     match tag {
@@ -642,115 +714,511 @@ fn show_diff_view(
     });
 }
 
-fn show_welcome(state: &mut VsrAppState, ui: &mut Ui) {
-    let p = state.palette.clone();
-    let ctx = ui.ctx().clone();
-    let mut pending_cmd: Option<&'static str> = None;
-    let mut open_recent: Option<std::path::PathBuf> = None;
+fn link_color(p: &ThemePalette) -> Color32 {
+    if p.is_dark {
+        Color32::from_rgb(0x4d, 0xaa, 0xfc)
+    } else {
+        p.accent
+    }
+}
 
-    egui::Frame::new().fill(p.editor_bg).inner_margin(egui::Margin::symmetric(48, 40)).show(
-        ui,
-        |ui| {
-            ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
-                ui.label(RichText::new("VSRustium").size(34.0).strong().color(p.foreground));
-                ui.label(
-                    RichText::new("Native Rust Edition — Zero Electron, GPU-accelerated")
-                        .size(15.0)
-                        .color(p.muted_fg),
+fn welcome_link(
+    ui: &mut Ui,
+    p: &ThemePalette,
+    row: Rect,
+    glyph: Option<char>,
+    text: &str,
+) -> egui::Response {
+    let painter = ui.painter_at(row);
+    let color = link_color(p);
+    let mut origin = row.left_center();
+    if let Some(icon) = glyph {
+        icons::codicon(&painter, origin + vec2(10.0, 0.0), icon, 20.0, color);
+        origin.x += 26.0;
+    }
+    let label = painter.text(origin, Align2::LEFT_CENTER, text, FontId::proportional(14.0), color);
+    let mut hit = row;
+    hit.max.x = hit.max.x.min(label.right() + 2.0);
+    let resp = ui
+        .interact(hit, ui.next_auto_id(), Sense::click())
+        .on_hover_cursor(egui::CursorIcon::PointingHand);
+    ui.skip_ahead_auto_ids(1);
+    if resp.hovered() || resp.has_focus() {
+        painter
+            .line_segment([label.left_bottom(), label.right_bottom()], Stroke::new(1.0_f32, color));
+    }
+    resp
+}
+
+fn welcome_actions(ui: &mut Ui, state: &mut VsrAppState) {
+    let p = &state.palette;
+    let mut command = None;
+    let mut folder = None;
+    ui.label(RichText::new("Start").size(18.0).color(p.foreground));
+    ui.add_space(8.0);
+    for (icon, label, cmd) in [
+        ('\u{ea7f}', "New File...", "workbench.action.files.newUntitledFile"),
+        ('\u{ea94}', "Open File...", "workbench.action.files.openFile"),
+        ('\u{eaf7}', "Open Folder...", "workbench.action.files.openFolder"),
+        ('\u{eb85}', "Show All Commands", "workbench.action.showCommands"),
+    ] {
+        let row = strip(ui, 26.0);
+        if welcome_link(ui, p, row, Some(icon), label).clicked() {
+            command = Some(cmd);
+        }
+    }
+
+    ui.add_space(28.0);
+    ui.label(RichText::new("Recent").size(18.0).color(p.foreground));
+    ui.add_space(8.0);
+    let recent = state.recent_workspaces.entries();
+    if recent.is_empty() {
+        let row = strip(ui, 24.0);
+        let text = ui.painter_at(row).text(
+            row.left_center(),
+            Align2::LEFT_CENTER,
+            "No recent folders.",
+            FontId::proportional(14.0),
+            p.foreground,
+        );
+        let mut link = row;
+        link.min.x = text.right() + 5.0;
+        if link.width() < 112.0 {
+            link = strip(ui, 24.0);
+        }
+        if welcome_link(ui, p, link, None, "Open a folder...").clicked() {
+            command = Some("workbench.action.files.openFolder");
+        }
+    } else {
+        let home = dirs::home_dir();
+        for entry in recent.iter().take(5) {
+            let row = strip(ui, 24.0);
+            let name = welcome_link(ui, p, row, None, &entry.name);
+            if let Some(parent) = entry.path.parent() {
+                let display = home
+                    .as_deref()
+                    .and_then(|h| parent.strip_prefix(h).ok())
+                    .map(|rel| Path::new("~").join(rel))
+                    .unwrap_or_else(|| parent.to_owned());
+                ui.painter_at(row).text(
+                    pos2(name.rect.right() + 6.0, row.center().y),
+                    Align2::LEFT_CENTER,
+                    display.to_string_lossy(),
+                    FontId::proportional(13.0),
+                    p.muted_fg,
                 );
-                ui.add_space(28.0);
-
-                ui.columns(2, |cols| {
-                    cols[0].label(RichText::new("Start").size(16.0).color(p.foreground));
-                    cols[0].add_space(8.0);
-                    let start_items = [
-                        ("New File...            Ctrl+N", "workbench.action.files.newUntitledFile"),
-                        ("Open File...           Ctrl+O", "workbench.action.files.openFile"),
-                        ("Open Folder...", "workbench.action.files.openFolder"),
-                        ("Switch Color Theme...", "workbench.action.selectTheme"),
-                        ("Open Settings...       Ctrl+,", "workbench.action.openSettings"),
-                    ];
-                    for (label, cmd) in start_items {
-                        if cols[0]
-                            .add(
-                                egui::Label::new(RichText::new(label).size(13.5).color(p.accent))
-                                    .sense(Sense::click()),
-                            )
-                            .clicked()
-                        {
-                            pending_cmd = Some(cmd);
+            }
+            if name
+                .on_hover_ui(|ui| {
+                    ui.label(entry.path.to_string_lossy());
+                })
+                .clicked()
+            {
+                folder = Some(entry.path.clone());
+            }
+        }
+        if recent.len() > 5 {
+            let row = strip(ui, 24.0);
+            let more = welcome_link(ui, p, row, None, "More...");
+            let id = more.id.with("recent");
+            if more.clicked() {
+                ui.memory_mut(|m| m.toggle_popup(id));
+            }
+            egui::popup_below_widget(ui, id, &more, egui::PopupCloseBehavior::CloseOnClick, |ui| {
+                ui.set_min_width(240.0);
+                ScrollArea::vertical().max_height(240.0).show(ui, |ui| {
+                    for entry in recent {
+                        if ui.button(entry.path.to_string_lossy()).clicked() {
+                            folder = Some(entry.path.clone());
                         }
-                        cols[0].add_space(4.0);
-                    }
-
-                    cols[0].add_space(20.0);
-                    cols[0].label(RichText::new("Recent Folders").size(16.0).color(p.foreground));
-                    cols[0].add_space(6.0);
-                    let recents = state.recent_workspaces.entries().to_vec();
-                    if recents.is_empty() {
-                        cols[0].label(
-                            RichText::new("No recent folders yet.").size(12.5).color(p.muted_fg),
-                        );
-                    } else {
-                        for entry in recents.iter().take(6) {
-                            if cols[0]
-                                .add(
-                                    egui::Label::new(
-                                        RichText::new(&entry.name).size(13.0).color(p.accent),
-                                    )
-                                    .sense(Sense::click()),
-                                )
-                                .on_hover_text(entry.path.to_string_lossy())
-                                .clicked()
-                            {
-                                open_recent = Some(entry.path.clone());
-                            }
-                        }
-                    }
-
-                    // Right column: Keyboard shortcuts cheat-sheet
-                    cols[1]
-                        .label(RichText::new("Keyboard Shortcuts").size(16.0).color(p.foreground));
-                    cols[1].add_space(8.0);
-                    let shortcuts = [
-                        ("Command Palette", "Ctrl+Shift+P / F1"),
-                        ("Quick Open File", "Ctrl+P"),
-                        ("Toggle Side Bar", "Ctrl+B"),
-                        ("Toggle Terminal", "Ctrl+`"),
-                        ("Toggle Panel", "Ctrl+J"),
-                        ("Find / Replace", "Ctrl+F / Ctrl+H"),
-                        ("Toggle Comment", "Ctrl+/"),
-                        ("Save File", "Ctrl+S"),
-                        ("Split Editor", "Ctrl+\\"),
-                        ("Settings", "Ctrl+,"),
-                    ];
-                    for (action, keys) in shortcuts {
-                        cols[1].horizontal(|ui| {
-                            ui.label(
-                                RichText::new(format!("{action:<20}"))
-                                    .size(12.5)
-                                    .color(p.foreground),
-                            );
-                            ui.label(RichText::new(keys).size(11.5).monospace().color(p.accent));
-                        });
-                        cols[1].add_space(3.0);
                     }
                 });
             });
-        },
-    );
-
-    if let Some(cmd) = pending_cmd {
-        execute_command(state, &ctx, cmd);
+        }
     }
-    if let Some(folder) = open_recent {
-        state.open_folder(&folder);
+    if let Some(cmd) = command {
+        execute_command(state, ui.ctx(), cmd);
+    }
+    if let Some(path) = folder {
+        state.open_folder(&path);
+    }
+}
+
+fn walkthroughs(ui: &mut Ui, state: &mut VsrAppState) {
+    let p = &state.palette;
+    let mut command = None;
+    ui.label(RichText::new("Walkthroughs").size(18.0).color(p.foreground));
+    ui.add_space(10.0);
+    let id = ui.id().with("walkthrough");
+    let mut open = ui.data(|d| d.get_temp::<usize>(id));
+    for (idx, (icon, title, description, steps)) in [
+        (
+            '\u{ea61}',
+            "Get Started with VSRustium",
+            "Customize your editor and start coding.",
+            [
+                ("Choose a Color Theme", "workbench.action.selectTheme"),
+                ("Create a New File", "workbench.action.files.newUntitledFile"),
+            ],
+        ),
+        (
+            '\u{eaa4}',
+            "Learn the Fundamentals",
+            "Open a project, then search across its files.",
+            [
+                ("Open a Folder", "workbench.action.files.openFolder"),
+                ("Search Across Files", "workbench.view.search"),
+            ],
+        ),
+        (
+            '\u{eb44}',
+            "Boost Your Productivity",
+            "Run commands without leaving the editor.",
+            [
+                ("Open the Command Palette", "workbench.action.showCommands"),
+                ("Create a Terminal", "workbench.action.terminal.new"),
+            ],
+        ),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let expanded = open == Some(idx);
+        let show_description = expanded || idx == 0;
+        let width = ui.available_width();
+        let description = ui.painter().layout(
+            description.to_owned(),
+            FontId::proportional(13.0),
+            p.foreground,
+            (width - 30.0).max(1.0),
+        );
+        let header_height = if show_description { 48.0 + description.size().y } else { 42.0 };
+        let rect = strip(ui, header_height + if expanded { 62.0 } else { 0.0 });
+        let mut header = rect;
+        header.max.y = rect.top() + header_height;
+        let resp = ui
+            .interact(header, id.with(idx), Sense::click())
+            .on_hover_cursor(egui::CursorIcon::PointingHand);
+        let painter = ui.painter_at(rect);
+        let highlighted = resp.hovered() || resp.has_focus();
+        let bg = if highlighted {
+            p.input_border
+        } else if p.is_dark {
+            Color32::from_gray(43)
+        } else {
+            p.side_bar_bg
+        };
+        painter.rect_filled(rect, 5, bg);
+        let origin = rect.left_top();
+        icons::codicon(&painter, origin + vec2(25.0, 21.0), icon, 20.0, link_color(p));
+        painter.text(
+            origin + vec2(44.0, 21.0),
+            Align2::LEFT_CENTER,
+            title,
+            FontId::proportional(14.0),
+            p.foreground,
+        );
+        if show_description {
+            painter.galley(origin + vec2(15.0, 37.0), description, p.foreground);
+        }
+        if expanded {
+            for (step, (label, cmd)) in steps.into_iter().enumerate() {
+                let row = Rect::from_min_size(
+                    header.left_bottom() + vec2(15.0, step as f32 * 25.0),
+                    vec2((width - 30.0).max(0.0), 25.0),
+                );
+                if welcome_link(ui, p, row, None, label).clicked() {
+                    command = Some(cmd);
+                }
+            }
+        }
+        if resp.clicked() {
+            open = (!expanded).then_some(idx);
+            ui.data_mut(|d| {
+                if let Some(idx) = open {
+                    d.insert_temp(id, idx);
+                } else {
+                    d.remove::<usize>(id);
+                }
+            });
+        }
+        ui.add_space(8.0);
+    }
+    if let Some(cmd) = command {
+        execute_command(state, ui.ctx(), cmd);
+    }
+}
+
+fn startup_checkbox(ui: &mut Ui, state: &mut VsrAppState) {
+    const KEY: &str = "workbench.startupEditor";
+    let p = &state.palette;
+    let checked = !matches!(
+        state.settings.extra.get(KEY).and_then(|v| v.as_str()),
+        Some("none" | "newUntitledFile")
+    );
+    let row = strip(ui, 32.0);
+    let label = ui.painter().layout_no_wrap(
+        "Show welcome page on startup".into(),
+        FontId::proportional(13.0),
+        p.foreground,
+    );
+    let mut bounds = Rect::from_center_size(row.center(), vec2(label.size().x + 23.0, 20.0));
+    if bounds.left() < row.left() {
+        bounds = bounds.translate(vec2(row.left() - bounds.left(), 0.0));
+    }
+    let resp = ui.interact(bounds.intersect(row), ui.id().with("welcome_startup"), Sense::click());
+    let check = Rect::from_center_size(bounds.left_center() + vec2(8.0, 0.0), vec2(16.0, 16.0));
+    let painter = ui.painter_at(row);
+    painter.rect_filled(check, 3, p.input_bg);
+    let border = if resp.hovered() || resp.has_focus() { p.focus_border } else { p.input_border };
+    painter.rect_stroke(check, 3, Stroke::new(1.0_f32, border), egui::StrokeKind::Inside);
+    if checked {
+        icons::codicon(&painter, check.center(), '\u{eab2}', 16.0, p.foreground);
+    }
+    painter.galley(bounds.left_center() + vec2(23.0, -label.size().y * 0.5), label, p.foreground);
+    if resp.clicked() {
+        let value = serde_json::Value::from(if checked { "none" } else { "welcomePage" });
+        // Write the user setting only, never the active workspace's merged values.
+        let path = state.paths.settings_path();
+        let saved = vsr_config::Settings::load_from_file(&path).and_then(|mut settings| {
+            settings.extra.insert(KEY.into(), value.clone());
+            settings.save_to_file(&path)
+        });
+        match saved {
+            Ok(()) => {
+                state.settings.extra.insert(KEY.into(), value);
+            }
+            Err(err) => state.toast(
+                vsr_core::NotificationLevel::Error,
+                format!("Could not save startup setting: {err}"),
+            ),
+        }
+    }
+}
+
+fn show_welcome(state: &mut VsrAppState, ui: &mut Ui) {
+    let area = ui.available_rect_before_wrap();
+    let mut content = area;
+    if area.height() > 120.0 {
+        content.max.y -= 46.0;
+        let footer = Rect::from_min_max(content.left_bottom(), area.right_bottom());
+        let mut bottom = ui.new_child(egui::UiBuilder::new().max_rect(footer));
+        startup_checkbox(&mut bottom, state);
+    }
+    let mut pane = ui.new_child(egui::UiBuilder::new().max_rect(content));
+    pane.shrink_clip_rect(content);
+    ScrollArea::vertical().id_salt("welcome").auto_shrink([false, false]).show(&mut pane, |ui| {
+        ui.spacing_mut().item_spacing.y = 0.0;
+        let pad = (ui.available_width() * 0.07).clamp(6.0, 56.0);
+        let width = (ui.available_width() - 2.0 * pad).clamp(1.0, 800.0);
+        let columns = width >= 600.0;
+        let left = ((ui.available_width() - width) / 2.0).max(0.0);
+        ui.add_space(((content.height() - 470.0) * 0.38).clamp(22.0, 144.0));
+        let rect = Rect::from_min_size(
+            ui.next_widget_position() + vec2(left, 0.0),
+            vec2(width, content.height()),
+        );
+        ui.scope_builder(egui::UiBuilder::new().max_rect(rect), |ui| {
+            ui.shrink_clip_rect(Rect::from_x_y_ranges(rect.x_range(), ui.clip_rect().y_range()));
+            let p = &state.palette;
+            let scale = (width / 320.0).clamp(0.65, 1.0);
+            ui.label(RichText::new("VSRustium").size(40.0 * scale).color(p.foreground));
+            ui.label(RichText::new("Editing evolved").size(26.0 * scale).color(p.muted_fg));
+            ui.add_space(31.0);
+            if columns {
+                ui.spacing_mut().item_spacing.x = 40.0;
+                ui.columns(2, |cols| {
+                    welcome_actions(&mut cols[0], state);
+                    walkthroughs(&mut cols[1], state);
+                });
+            } else {
+                welcome_actions(ui, state);
+                ui.add_space(26.0);
+                walkthroughs(ui, state);
+            }
+            ui.add_space(24.0);
+        });
+    });
+}
+
+fn show_empty(state: &mut VsrAppState, ui: &mut Ui, area: Rect) {
+    let p = &state.palette;
+    let rows = [
+        ("Show All Commands", &["Ctrl", "Shift", "P"][..], "workbench.action.showCommands"),
+        ("Go to File", &["Ctrl", "P"], "workbench.action.quickOpen"),
+        ("Find in Files", &["Ctrl", "Shift", "F"], "workbench.view.search"),
+        ("Toggle Terminal", &["Ctrl", "`"], "workbench.action.terminal.toggleTerminal"),
+        ("Open Settings", &["Ctrl", ","], "workbench.action.openSettings"),
+    ];
+    let painter = ui.painter_at(area);
+    let logo = (area.height() - 225.0).clamp(0.0, 256.0).min(area.width() * 0.75);
+    let height = logo + if logo > 0.0 { 32.0 } else { 0.0 } + rows.len() as f32 * 29.0;
+    let top = (area.center().y - height * 0.5).max(area.top());
+    if logo > 0.0 {
+        let color =
+            if p.is_dark { Color32::from_black_alpha(65) } else { Color32::from_black_alpha(16) };
+        icons::codicon(&painter, pos2(area.center().x, top + logo * 0.5), '\u{ec29}', logo, color);
+    }
+    let mut command = None;
+    for (index, (action, keys, cmd)) in rows.into_iter().enumerate() {
+        let y = top + height - (rows.len() - index) as f32 * 29.0 + 14.0;
+        if y + 10.0 > area.bottom() {
+            break;
+        }
+        let center = pos2(area.center().x, y);
+        let hit = Rect::from_center_size(center, vec2(290.0, 26.0)).intersect(area);
+        let resp = ui
+            .interact(hit, ui.id().with(("empty", index)), Sense::click())
+            .on_hover_cursor(egui::CursorIcon::PointingHand);
+        let color = if resp.hovered() { p.foreground } else { p.muted_fg };
+        if area.width() < 280.0 {
+            painter.text(center, Align2::CENTER_CENTER, action, FontId::proportional(13.0), color);
+        } else {
+            painter.text(
+                center - vec2(7.0, 0.0),
+                Align2::RIGHT_CENTER,
+                action,
+                FontId::proportional(13.0),
+                color,
+            );
+            let mut x = center.x + 7.0;
+            for (i, key) in keys.iter().enumerate() {
+                if i > 0 {
+                    painter.text(
+                        pos2(x + 5.0, y),
+                        Align2::CENTER_CENTER,
+                        "+",
+                        FontId::proportional(12.0),
+                        color,
+                    );
+                    x += 10.0;
+                }
+                let key =
+                    painter.layout_no_wrap(key.to_string(), FontId::proportional(11.0), color);
+                let width = key.size().x.ceil() + 9.0;
+                let rect = Rect::from_center_size(pos2(x + width * 0.5, y), vec2(width, 19.0));
+                painter.rect_filled(rect, 3, p.input_bg);
+                painter.rect_stroke(
+                    rect,
+                    3,
+                    Stroke::new(1.0_f32, p.input_border),
+                    egui::StrokeKind::Inside,
+                );
+                painter.galley(rect.center() - key.size() * 0.5, key, color);
+                x += width;
+            }
+        }
+        if resp.clicked() {
+            command = Some(cmd);
+        }
+    }
+    if let Some(cmd) = command {
+        execute_command(state, ui.ctx(), cmd);
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::state::Overlay;
+
+    #[test]
+    fn welcome_is_singleton_and_respects_startup_and_open_files() {
+        let mut state = VsrAppState::new(None, crate::LogBuffer::default()).expect("state");
+        let ctx = egui::Context::default();
+        state.settings.extra.remove("workbench.startupEditor");
+        state.open_startup_editor();
+        let welcome = state.active_tab;
+        assert!(matches!(state.active_tab_ref().map(|t| &t.content), Some(TabContent::Welcome)));
+        execute_command(&mut state, &ctx, "workbench.action.showWelcomePage");
+        assert_eq!(state.active_tab, welcome);
+        assert_eq!(state.tabs.len(), 1);
+        execute_command(&mut state, &ctx, "workbench.action.closeActiveEditor");
+        assert!(state.tabs.is_empty());
+        state.settings.extra.insert("workbench.startupEditor".into(), "none".into());
+        state.open_startup_editor();
+        assert!(state.tabs.is_empty());
+        let file = state.new_untitled_tab();
+        state.settings.extra.remove("workbench.startupEditor");
+        state.open_startup_editor();
+        assert_eq!(state.active_tab, Some(file));
+    }
+
+    #[test]
+    fn close_all_confirms_every_unsaved_editor() {
+        let mut state = VsrAppState::new(None, crate::LogBuffer::default()).expect("state");
+        state.open_welcome_tab();
+        let a = state.new_untitled_tab();
+        state.active_doc_mut().expect("a").insert_text("first");
+        let b = state.new_untitled_tab();
+        state.active_doc_mut().expect("b").insert_text("second");
+        execute_command(&mut state, &egui::Context::default(), "workbench.action.closeAllEditors");
+        assert_eq!(state.tabs.len(), 2);
+        let Overlay::ConfirmCloseTab { tab_id, remaining } = state.overlay.clone() else {
+            panic!("expected confirmation");
+        };
+        assert_eq!(tab_id, a);
+        state.close_tab(tab_id);
+        state.request_close_tabs(remaining);
+        assert!(matches!(state.overlay, Overlay::ConfirmCloseTab { tab_id, .. } if tab_id == b));
+        assert!(state.has_dirty_tabs());
+    }
+
+    #[test]
+    fn welcome_layout_and_new_file_action_work_in_narrow_and_wide_panes() {
+        let ctx = egui::Context::default();
+        crate::fonts::install_fonts(&ctx, None);
+        let mut state = VsrAppState::new(None, crate::LogBuffer::default()).expect("state");
+        state.open_welcome_tab();
+        let mut frame = |width, events| {
+            let input = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(width, 740.0))),
+                events,
+                ..Default::default()
+            };
+            ctx.run(input, |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| show(&mut state, ui));
+            })
+        };
+        for width in [340.0, 1000.0] {
+            let output = frame(width, Vec::new());
+            let position = |label| {
+                output
+                    .shapes
+                    .iter()
+                    .find_map(|s| match &s.shape {
+                        egui::Shape::Text(t) if t.galley.text() == label => {
+                            Some(t.visual_bounding_rect().center())
+                        }
+                        _ => None,
+                    })
+                    .expect("visible label")
+            };
+            let start = position("Start");
+            let walkthroughs = position("Walkthroughs");
+            if width < 600.0 {
+                assert!(walkthroughs.y > start.y + 100.0);
+            } else {
+                assert!((walkthroughs.y - start.y).abs() < 5.0);
+                let pos = position("New File...");
+                for pressed in [true, false] {
+                    frame(
+                        width,
+                        vec![
+                            egui::Event::PointerMoved(pos),
+                            egui::Event::PointerButton {
+                                pos,
+                                button: egui::PointerButton::Primary,
+                                pressed,
+                                modifiers: egui::Modifiers::NONE,
+                            },
+                        ],
+                    );
+                }
+            }
+        }
+        assert!(state.active_doc().is_some());
+    }
 
     #[test]
     fn short_titles_fit_near_minimum_width() {

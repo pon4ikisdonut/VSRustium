@@ -78,6 +78,7 @@ pub enum Overlay {
     },
     ConfirmCloseTab {
         tab_id: u64,
+        remaining: Vec<u64>,
     },
     ConfirmQuit,
 }
@@ -113,6 +114,7 @@ pub enum TabContent {
     Editor(Box<EditorDocument>),
     Diff { path: PathBuf, rel_path: String, staged: bool, diff: FileDiff },
     Settings,
+    Welcome,
 }
 
 /// Tab metadata + content.
@@ -139,6 +141,7 @@ impl EditorTab {
                 }
             }
             TabContent::Settings => "Settings".to_owned(),
+            TabContent::Welcome => "Welcome".to_owned(),
         }
     }
 
@@ -146,7 +149,7 @@ impl EditorTab {
     pub fn is_dirty(&self) -> bool {
         match &self.content {
             TabContent::Editor(doc) => doc.is_dirty(),
-            TabContent::Diff { .. } | TabContent::Settings => false,
+            TabContent::Diff { .. } | TabContent::Settings | TabContent::Welcome => false,
         }
     }
 
@@ -156,6 +159,7 @@ impl EditorTab {
             TabContent::Editor(doc) => doc.language,
             TabContent::Diff { path, .. } => LanguageId::from_path(path),
             TabContent::Settings => LanguageId::Jsonc,
+            TabContent::Welcome => LanguageId::PlainText,
         }
     }
 
@@ -164,7 +168,7 @@ impl EditorTab {
         match &self.content {
             TabContent::Editor(doc) => doc.path.as_deref(),
             TabContent::Diff { path, .. } => Some(path.as_path()),
-            TabContent::Settings => None,
+            TabContent::Settings | TabContent::Welcome => None,
         }
     }
 }
@@ -1613,6 +1617,35 @@ impl VsrAppState {
         }
     }
 
+    /// Called once by the desktop shell, after opening any command-line file.
+    pub fn open_startup_editor(&mut self) {
+        if !self.tabs.is_empty() {
+            return;
+        }
+        match self.settings.extra.get("workbench.startupEditor").and_then(|v| v.as_str()) {
+            Some("none") => {}
+            Some("newUntitledFile") => {
+                self.new_untitled_tab();
+            }
+            Some("welcomePageInEmptyWorkbench") if self.workspace_root.is_some() => {}
+            _ => self.open_welcome_tab(),
+        }
+    }
+
+    /// Opens the Welcome editor or focuses the existing instance.
+    pub fn open_welcome_tab(&mut self) {
+        self.invalidate_snippet_session();
+        let id = self.tabs.iter().find(|t| matches!(t.content, TabContent::Welcome)).map(|t| t.id);
+        self.active_tab = Some(id.unwrap_or_else(|| {
+            let id = self.next_tab_id;
+            self.next_tab_id += 1;
+            self.tabs.push(EditorTab { id, content: TabContent::Welcome });
+            id
+        }));
+        self.terminal_focused = false;
+        self.editor_focused = false;
+    }
+
     /// Opens or focuses the interactive Settings tab.
     pub fn open_settings_tab(&mut self) {
         self.invalidate_snippet_session();
@@ -1669,31 +1702,40 @@ impl VsrAppState {
                 let next_idx = pos.min(self.tabs.len() - 1);
                 Some(self.tabs[next_idx].id)
             };
+            self.editor_focused = self.active_doc().is_some();
         }
         if self.secondary_tab == Some(tab_id) {
             self.secondary_tab = None;
+        }
+        if self.tabs.is_empty() {
+            self.split_editor = false;
         }
     }
 
     /// Requests closing a tab, prompting for confirmation if it has unsaved changes.
     pub fn request_close_tab(&mut self, tab_id: u64) {
-        let is_dirty = self.tabs.iter().any(|t| t.id == tab_id && t.is_dirty());
-        if is_dirty {
-            self.overlay = Overlay::ConfirmCloseTab { tab_id };
-        } else {
+        self.request_close_tabs(vec![tab_id]);
+    }
+
+    /// Process a stack of tab IDs, pausing at each unsaved editor. Cancelling
+    /// the confirmation drops the rest of the stack without closing anything else.
+    pub fn request_close_tabs(&mut self, mut remaining: Vec<u64>) {
+        while let Some(tab_id) = remaining.pop() {
+            if self.tabs.iter().any(|t| t.id == tab_id && t.is_dirty()) {
+                self.overlay = Overlay::ConfirmCloseTab { tab_id, remaining };
+                break;
+            }
             self.close_tab(tab_id);
         }
     }
 
-    /// Closes all tabs except `keep_id` (skipping dirty tabs by prompting only if needed).
+    /// Closes all tabs except `keep_id`, confirming unsaved edits individually.
     pub fn close_other_tabs(&mut self, keep_id: u64) {
         self.invalidate_snippet_session();
-        let ids: Vec<u64> =
-            self.tabs.iter().filter(|t| t.id != keep_id && !t.is_dirty()).map(|t| t.id).collect();
-        for id in ids {
-            self.close_tab(id);
-        }
+        let ids = self.tabs.iter().rev().filter(|t| t.id != keep_id).map(|t| t.id).collect();
         self.active_tab = Some(keep_id);
+        self.editor_focused = self.active_doc().is_some();
+        self.request_close_tabs(ids);
     }
 
     /// Closes all saved (non-dirty) tabs.
@@ -3331,13 +3373,9 @@ impl VsrAppState {
                             self.debug.running = false;
                             self.debug.status_message = "Debug session terminated".to_owned();
                         }
-                        "output" => {
-                            if event.body["category"] != "telemetry" {
-                                if let Some(output) = event.body["output"].as_str() {
-                                    self.debug
-                                        .console_lines
-                                        .extend(output.lines().map(str::to_owned));
-                                }
+                        "output" if event.body["category"] != "telemetry" => {
+                            if let Some(output) = event.body["output"].as_str() {
+                                self.debug.console_lines.extend(output.lines().map(str::to_owned));
                             }
                         }
                         _ => {}

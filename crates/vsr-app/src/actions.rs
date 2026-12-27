@@ -24,6 +24,9 @@ pub fn execute_command(state: &mut VsrAppState, ctx: &Context, command_id: &str)
             }
         }
         "workbench.action.files.save" => {
+            if state.active_doc().is_none() {
+                return;
+            }
             if let Some(id) = state.active_tab {
                 let has_path = state.active_tab_ref().and_then(|t| t.file_path()).is_some();
                 if has_path {
@@ -34,6 +37,9 @@ pub fn execute_command(state: &mut VsrAppState, ctx: &Context, command_id: &str)
             }
         }
         "workbench.action.files.saveAs" => {
+            if state.active_doc().is_none() {
+                return;
+            }
             if let Some(id) = state.active_tab {
                 if let Some(dest) = rfd::FileDialog::new().save_file() {
                     state.save_tab_as(id, dest);
@@ -65,11 +71,10 @@ pub fn execute_command(state: &mut VsrAppState, ctx: &Context, command_id: &str)
             state.close_saved_tabs();
         }
         "workbench.action.closeAllEditors" => {
-            let ids: Vec<u64> = state.tabs.iter().map(|t| t.id).collect();
-            for id in ids {
-                state.close_tab(id);
-            }
+            let ids = state.tabs.iter().rev().map(|t| t.id).collect();
+            state.request_close_tabs(ids);
         }
+        "workbench.action.showWelcomePage" => state.open_welcome_tab(),
         "workbench.action.showCommands" => {
             open_overlay(state, Overlay::CommandPalette);
         }

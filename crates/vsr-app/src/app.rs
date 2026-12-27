@@ -42,6 +42,7 @@ pub struct VsrApp {
 impl VsrApp {
     /// Creates a new `VsrApp`, installing system fonts, theme visuals, and repaint hook.
     pub fn new(cc: &eframe::CreationContext<'_>, mut state: VsrAppState) -> Self {
+        state.open_startup_editor();
         let preferred_mono = state.settings.editor_font_family.as_deref();
         let loaded = install_fonts(&cc.egui_ctx, preferred_mono);
         if let Some(mono) = loaded.mono_path {

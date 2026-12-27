@@ -54,8 +54,8 @@ pub fn show(state: &mut VsrAppState, ctx: &Context) {
         Overlay::ConfirmDelete { path, is_dir } => {
             show_confirm_delete(state, ctx, &path, is_dir);
         }
-        Overlay::ConfirmCloseTab { tab_id } => {
-            show_confirm_close_tab(state, ctx, tab_id);
+        Overlay::ConfirmCloseTab { tab_id, remaining } => {
+            show_confirm_close_tab(state, ctx, tab_id, remaining);
         }
         Overlay::ConfirmQuit => {
             show_confirm_quit(state, ctx);
@@ -523,7 +523,12 @@ fn show_confirm_delete(
     }
 }
 
-fn show_confirm_close_tab(state: &mut VsrAppState, ctx: &Context, tab_id: u64) {
+fn show_confirm_close_tab(
+    state: &mut VsrAppState,
+    ctx: &Context,
+    tab_id: u64,
+    remaining: Vec<u64>,
+) {
     let p = state.palette.clone();
     let title = state
         .tabs
@@ -581,11 +586,13 @@ fn show_confirm_close_tab(state: &mut VsrAppState, ctx: &Context, tab_id: u64) {
             };
             if saved {
                 state.close_tab(tab_id);
+                state.request_close_tabs(remaining);
             }
         }
         Decision::DontSave => {
             state.overlay = Overlay::None;
             state.close_tab(tab_id);
+            state.request_close_tabs(remaining);
         }
         Decision::Cancel => {
             state.overlay = Overlay::None;
