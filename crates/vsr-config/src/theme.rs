@@ -543,6 +543,26 @@ pub struct ColorTheme {
 }
 
 impl ColorTheme {
+    /// Apply global workbench colors, then the active theme's named overrides.
+    pub fn customize(&mut self, settings: &serde_json::Map<String, Value>) {
+        let Some(colors) = settings.get("workbench.colorCustomizations").and_then(Value::as_object)
+        else {
+            return;
+        };
+        let selector = format!("[{}]", self.name);
+        for entries in
+            [Some(colors), colors.get(&selector).and_then(Value::as_object)].into_iter().flatten()
+        {
+            for (key, value) in entries {
+                let Some(hex) = value.as_str().filter(|v| parse_hex_color(v).is_some()) else {
+                    continue;
+                };
+                self.raw_colors.insert(key.clone(), hex.to_owned());
+                apply_vscode_color(&mut self.colors, key, hex);
+            }
+        }
+    }
+
     /// Default Dark Modern (VS Code's current default theme).
     #[must_use]
     pub fn dark_modern() -> Self {

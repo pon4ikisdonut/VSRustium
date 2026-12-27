@@ -85,16 +85,15 @@ pub fn show(state: &mut VsrAppState, ui: &mut Ui) {
     let next = if page.doc.raw {
         page.raw_editor(ui, p, state.vscode_settings_detected.as_deref(), save)
     } else {
-        page.list(ui, p).map(|(key, value)| page.doc.edit(key, value))
+        page.list(ui, p, &state.extensions).map(|(key, value)| page.doc.edit(key, value))
     };
     if let Some(result) = next {
         match result.and_then(|text| page.doc.save(&user, workspace.as_deref(), text)) {
             Ok(settings) => {
                 let theme = settings.workbench_color_theme.clone();
                 state.settings = settings;
-                if state.theme.name != theme {
-                    state.set_theme(&theme);
-                }
+                state.set_theme(&theme);
+                crate::theme::apply_egui_visuals(ui.ctx(), &state.palette);
                 state.apply_settings_to_open_docs();
                 page.doc.raw = false;
             }
@@ -310,7 +309,12 @@ impl Page {
         save.then(|| Ok(self.doc.draft.clone()))
     }
 
-    fn list(&mut self, ui: &mut Ui, p: &ThemePalette) -> Option<(&'static str, Option<Value>)> {
+    fn list(
+        &mut self,
+        ui: &mut Ui,
+        p: &ThemePalette,
+        extensions: &vsr_lsp::ExtensionRegistry,
+    ) -> Option<(&'static str, Option<Value>)> {
         let mut body = ui.available_rect_before_wrap();
         let query = self.query.trim().to_lowercase();
         let searching = !query.is_empty();
@@ -388,7 +392,7 @@ impl Page {
                 let value = &self.doc.values[setting.key];
                 let result = ui
                     .push_id((&self.doc.path, setting.key), |ui| {
-                        row(ui, p, setting, value, modified)
+                        row(ui, p, setting, value, modified, extensions)
                     })
                     .inner;
                 if let Some(updated) = result {
@@ -414,6 +418,7 @@ fn row(
     s: &Setting,
     value: &Value,
     modified: bool,
+    extensions: &vsr_lsp::ExtensionRegistry,
 ) -> Option<Option<Value>> {
     let bg = ui.painter().add(egui::Shape::Noop);
     let mut result = None;
@@ -449,7 +454,7 @@ fn row(
                 }
             } else {
                 ui.label(RichText::new(s.description).size(13.).color(p.foreground));
-                if let Some(new) = control(ui, p, s, value) {
+                if let Some(new) = control(ui, p, s, value, extensions) {
                     result = Some(Some(new));
                 }
             }
@@ -469,7 +474,13 @@ fn row(
     result
 }
 
-fn control(ui: &mut Ui, p: &ThemePalette, s: &Setting, value: &Value) -> Option<Value> {
+fn control(
+    ui: &mut Ui,
+    p: &ThemePalette,
+    s: &Setting,
+    value: &Value,
+    extensions: &vsr_lsp::ExtensionRegistry,
+) -> Option<Value> {
     let mut change = None;
     match s.kind {
         Kind::Text | Kind::Number => {
@@ -530,6 +541,9 @@ fn control(ui: &mut Ui, p: &ThemePalette, s: &Setting, value: &Value) -> Option<
                     } else {
                         for theme in builtin_themes() {
                             option(&theme.name);
+                        }
+                        for (_, theme) in extensions.all_themes() {
+                            option(&theme.label);
                         }
                     }
                 });

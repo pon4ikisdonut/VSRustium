@@ -996,10 +996,13 @@ impl VsrAppState {
             .and_then(|(ext, entry)| {
                 vsr_config::load_theme_from_file(&ext.path.join(&entry.path)).ok()
             });
-        let mut theme = external.unwrap_or_else(|| find_theme(name_or_id));
-        if self.extensions.all_themes().iter().any(|(_, entry)| entry.label == name_or_id) {
-            theme.name = name_or_id.to_owned();
-        }
+        let mut theme = if let Some(mut loaded) = external {
+            loaded.name = name_or_id.to_owned();
+            loaded
+        } else {
+            find_theme(name_or_id)
+        };
+        theme.customize(&self.settings.extra);
         self.settings.workbench_color_theme = theme.name.clone();
         self.palette = ThemePalette::from_theme(&theme);
         self.theme = theme;

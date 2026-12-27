@@ -78,7 +78,8 @@ impl Item {
                     crate::ui::settings_view::save_theme(state, ctx, &self.label)?;
                     Ok(theme)
                 }) {
-                    Ok(theme) => {
+                    Ok(mut theme) => {
+                        theme.customize(&state.settings.extra);
                         state.settings.workbench_color_theme = self.label;
                         state.palette = ThemePalette::from_theme(&theme);
                         state.theme = theme;
@@ -614,7 +615,8 @@ pub(super) fn show(state: &mut VsrAppState, ctx: &Context) {
                 && i.pointer.interact_pos().is_some_and(|pos| !area.response.rect.contains(pos))
         });
     if !cancel && chosen.is_none() {
-        if let Some(theme) = preview {
+        if let Some(mut theme) = preview {
+            theme.customize(&state.settings.extra);
             state.theme_before_preview.get_or_insert_with(|| state.theme.clone());
             state.palette = ThemePalette::from_theme(&theme);
             state.theme = theme;

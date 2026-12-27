@@ -1101,3 +1101,17 @@ fn resolve_semantic_token_color_free_function_matches_method() {
     );
     assert_eq!(resolve_semantic_token_color(&BTreeMap::new(), None, "variable", &[]), None);
 }
+
+#[test]
+fn workbench_color_overrides_use_active_theme_and_ignore_invalid_values() {
+    let mut theme = vsr_config::find_theme("Orchid");
+    let settings = serde_json::json!({"workbench.colorCustomizations":{
+    "editor.background":"#202020","editor.foreground":"#eeeeee",
+    "[Orchid]":{"editor.background":"#123456","editor.foreground":"#猫"},
+    "[Glacier]":{"editor.background":"#ffffff"}
+    }});
+    theme.customize(settings.as_object().unwrap());
+    assert_eq!(theme.colors.editor_bg, "#123456");
+    assert_eq!(theme.raw_color("editor.background"), Some("#123456"));
+    assert_eq!(theme.raw_color("editor.foreground"), Some("#eeeeee"));
+}
