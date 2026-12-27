@@ -4,6 +4,7 @@ use std::time::{Duration, Instant};
 
 use crate::buffer::{LineEnding, TextBuffer};
 use crate::cursor::Cursor;
+use crate::document::{breakpoints::RowChange, Breakpoints};
 
 /// Maximum number of undo transactions retained by default.
 pub const DEFAULT_MAX_HISTORY: usize = 1000;
@@ -110,6 +111,7 @@ pub struct Transaction {
     pub revision_after: u64,
     /// Wall-clock monotonic instant when recorded.
     pub timestamp: Instant,
+    row_changes: Vec<RowChange>,
 }
 
 impl Transaction {
@@ -308,7 +310,44 @@ impl UndoHistory {
             revision_before,
             revision_after,
             timestamp: now,
+            row_changes: Vec::new(),
         });
+    }
+
+    pub(crate) fn record_rows(&mut self, points: &mut Breakpoints, mut rows: Vec<RowChange>) {
+        if rows.is_empty() {
+            return;
+        }
+        if let Some(tx) = self.undo_stack.last_mut() {
+            for change in &mut rows {
+                change.apply(points, false);
+            }
+            tx.row_changes.append(&mut rows);
+        }
+    }
+
+    pub(crate) fn replay_rows(&mut self, points: &mut Breakpoints, reverse: bool) {
+        if reverse {
+            if let Some(tx) = self.redo_stack.last_mut() {
+                for change in tx.row_changes.iter_mut().rev() {
+                    change.apply(points, true);
+                }
+            }
+        } else if let Some(tx) = self.undo_stack.last_mut() {
+            for change in &mut tx.row_changes {
+                change.apply(points, false);
+            }
+        }
+    }
+
+    pub(crate) fn clear_hidden_breakpoints(&mut self) {
+        for tx in self.undo_stack.iter_mut().chain(&mut self.redo_stack) {
+            for change in &mut tx.row_changes {
+                if let RowChange::Shift { hidden, .. } = change {
+                    hidden.clear();
+                }
+            }
+        }
     }
 
     /// Undoes the most recent transaction, restoring buffer text and returning the

@@ -106,6 +106,8 @@ Build `dev` from source to try these changes. The [stable downloads](https://git
 
 **Sequential tasks** — Use `dependsOn` to reference a label in the same task file. For multiple prerequisites, set `dependsOrder` to `sequence`. A group may omit its own command. Review the complete plan and execution target before starting. Each successful step advances the queue in a separate terminal. **Terminate Task** stops the plan. **Rerun Last Task** rereads the file for a fresh review.
 
+**Breakpoint conditions** — Right-click the breakpoint gutter or choose **Edit at Cursor** in Run and Debug. Pick a condition, hit count, log message or ordinary breakpoint. The debugger interprets expressions. Unsupported modes show a warning. F9 and a left click still toggle breakpoints. Markers belong to open documents and disappear when the file closes.
+
 ### New in 0.2.1
 
 Workspace Replace All now applies only the lines shown in its preview. Older versions could also replace across a line break. If you use regular expressions across a workspace, upgrade before applying changes.

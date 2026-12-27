@@ -1,3 +1,5 @@
+mod breakpoints;
+
 use egui::{Align2, ComboBox, FontId, Response, TextEdit, UiBuilder};
 use vsr_lsp::{DapState, DiscoveredDebugAdapter};
 
@@ -6,7 +8,7 @@ use super::{
     Sense, Ui, VsrAppState, INDENT, ROW,
 };
 use crate::launch::Selection;
-use crate::state::{PanelTab, TabContent};
+use crate::state::PanelTab;
 use crate::theme::ThemePalette;
 
 pub(super) fn show_debug(state: &mut VsrAppState, ui: &mut Ui) {
@@ -21,6 +23,13 @@ pub(super) fn show_debug(state: &mut VsrAppState, ui: &mut Ui) {
         }
     });
     ui.add_space(5.0);
+    if state.debug.breakpoints.draft.is_some() {
+        ScrollArea::vertical()
+            .id_salt("breakpoint-form")
+            .max_height(ui.available_height().min(194.))
+            .show(ui, |ui| breakpoints::editor(state, ui, &p));
+        ui.add_space(5.0);
+    }
     let active = state.dap_host.has_session();
     if active {
         toolbar(state, ui, &p);
@@ -55,7 +64,7 @@ pub(super) fn show_debug(state: &mut VsrAppState, ui: &mut Ui) {
                 adapters(state, ui, &p);
             }
         }
-        breakpoints(state, ui, &p);
+        breakpoints::list(state, ui, &p);
     });
 }
 
@@ -388,68 +397,6 @@ fn children(ui: &mut Ui, state: &VsrAppState, p: &ThemePalette, reference: i64, 
                 p.side_bar_fg,
             );
             response.on_hover_text(text);
-        }
-    }
-}
-
-fn breakpoints(state: &mut VsrAppState, ui: &mut Ui, p: &ThemePalette) {
-    let (open, actions) = section(ui, p, "BREAKPOINTS", 50.0);
-    let mut bar = ui.new_child(
-        UiBuilder::new().max_rect(actions).layout(egui::Layout::left_to_right(egui::Align::Center)),
-    );
-    bar.spacing_mut().item_spacing.x = 0.0;
-    bar.spacing_mut().interact_size.y = ROW;
-    if explorer_button(&mut bar, p, '\u{ea97}', "Toggle Breakpoint (F9)").clicked() {
-        super::execute_command(state, ui.ctx(), "editor.debug.action.toggleBreakpoint");
-    }
-    let remove_all = explorer_button(&mut bar, p, '\u{eac1}', "Remove All Breakpoints").clicked();
-    let mut target = None;
-    let mut empty = true;
-    let mut changed = Vec::new();
-    for tab in &mut state.tabs {
-        let TabContent::Editor(doc) = &mut tab.content else { continue };
-        if doc.breakpoints.is_empty() {
-            continue;
-        }
-        let mut remove = Vec::new();
-        if remove_all {
-            doc.breakpoints.clear();
-        } else if open {
-            for &line in &doc.breakpoints {
-                let title = format!("{}  {}", doc.display_name(), line + 1);
-                let row = item(ui, p, 0, '\u{ea71}', &title, false, 28.0);
-                let close = row.rect.with_min_x(row.rect.right() - 28.0);
-                let button = ui.interact(close, row.id.with("remove"), Sense::click());
-                if row.hovered() || button.hovered() {
-                    icons::codicon(ui.painter(), close.center(), '\u{ea76}', 16.0, p.side_bar_fg);
-                }
-                if button.on_hover_text("Remove Breakpoint").clicked() {
-                    remove.push(line);
-                } else if row.clicked() {
-                    target = Some((tab.id, line));
-                }
-            }
-        }
-        for line in &remove {
-            doc.toggle_breakpoint(*line);
-        }
-        if remove_all || !remove.is_empty() {
-            changed.extend(doc.path.clone());
-        }
-        empty &= doc.breakpoints.is_empty();
-    }
-    for path in changed {
-        state.sync_breakpoints_for_file(&path);
-    }
-    if empty && open {
-        super::panel_message(ui, "Click the editor gutter to toggle breakpoints.");
-    }
-    if let Some((id, line)) = target {
-        state.invalidate_snippet_session();
-        state.select_tab(id);
-        if let Some(doc) = state.active_doc_mut() {
-            doc.set_cursor_position(vsr_core::Position { line, character: 0 });
-            doc.scroll.first_visible_line = line.saturating_sub(5);
         }
     }
 }

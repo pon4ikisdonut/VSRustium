@@ -314,11 +314,12 @@ pub fn show(state: &mut VsrAppState, ui: &mut Ui, tab_idx: usize, is_primary: bo
 
     // Handle pointer clicks, double-clicks, drags, and gutter breakpoint clicks
     let drag_end = response.drag_stopped_by(egui::PointerButton::Primary);
-    if is_primary
-        && (response.is_pointer_button_down_on()
-            || response.clicked()
-            || response.dragged()
-            || drag_end)
+    if response.secondary_clicked()
+        || is_primary
+            && (response.is_pointer_button_down_on()
+                || response.clicked()
+                || response.dragged()
+                || drag_end)
     {
         let TabContent::Editor(doc) = &mut state.tabs[tab_idx].content else { return };
         // Input precedes edits. Resolve the hit against that geometry, then
@@ -602,13 +603,24 @@ pub fn show(state: &mut VsrAppState, ui: &mut Ui, tab_idx: usize, is_primary: bo
                 }
             }
 
-            // Breakpoint indicator dot
-            if row.start == 0 && doc.breakpoints.contains(&line_idx) {
-                painter.circle_filled(
-                    pos2(editor_rect.left() + 9.0, y_top + line_height * 0.5),
-                    4.5,
-                    Color32::from_rgb(0xE5, 0x14, 0x00),
-                );
+            if row.start == 0 {
+                if let Some(point) = doc.breakpoints.get(line_idx) {
+                    let center = pos2(editor_rect.left() + 9.0, y_top + line_height * 0.5);
+                    let issue = doc
+                        .path
+                        .as_ref()
+                        .and_then(|path| state.debug.breakpoints.issues.get(path))
+                        .and_then(|issues| issues.get(&line_idx));
+                    paint_breakpoint(&painter, center, point, issue.is_some(), &p);
+                    let hit = Rect::from_center_size(center, egui::vec2(15., line_height));
+                    if pointer_pos.is_some_and(|pos| hit.contains(pos)) {
+                        let tip = crate::state::breakpoints::description(point);
+                        response.clone().on_hover_text(format!(
+                            "{tip}\n{}",
+                            issue.map(String::as_str).unwrap_or("Right-click to edit")
+                        ));
+                    }
+                }
             }
 
             // Diagnostic dot in gutter
@@ -1448,6 +1460,34 @@ fn paint_squiggle(painter: &Painter, x_start: f32, x_end: f32, y_base: f32, colo
     }
 }
 
+fn paint_breakpoint(
+    painter: &Painter,
+    center: egui::Pos2,
+    point: &vsr_editor::document::Breakpoint,
+    unverified: bool,
+    p: &ThemePalette,
+) {
+    use vsr_editor::document::Breakpoint;
+    let red = Color32::from_rgb(0xE5, 0x14, 0x00);
+    if unverified {
+        painter.circle_stroke(center, 4.5, Stroke::new(1.75_f32, p.warning_fg));
+    } else if matches!(point, Breakpoint::Log(_)) {
+        let vertices =
+            [(0., -5.), (5., 0.), (0., 5.), (-5., 0.)].map(|(x, y)| center + egui::vec2(x, y));
+        painter.add(Shape::convex_polygon(vertices.to_vec(), red, Stroke::NONE));
+    } else {
+        painter.circle_filled(center, 4.5, red);
+        if matches!(point, Breakpoint::Condition(_)) {
+            painter.circle_filled(center, 2., p.editor_bg);
+        } else if matches!(point, Breakpoint::HitCount(_)) {
+            painter.line_segment(
+                [center - egui::vec2(0., 2.5), center + egui::vec2(0., 2.5)],
+                Stroke::new(1.75_f32, p.editor_bg),
+            );
+        }
+    }
+}
+
 fn handle_pointer_interaction(
     state: &mut VsrAppState,
     ui: &Ui,
@@ -1487,6 +1527,12 @@ fn handle_pointer_interaction(
         return;
     }
     let row = view.rows.get(line_offset).copied();
+    if ui.input(|i| i.pointer.secondary_clicked()) {
+        if let Some(row) = row.filter(|_| pos.x < editor_rect.left() + gutter_w - 16.) {
+            state.edit_breakpoint(tab_idx, row.line);
+        }
+        return;
+    }
     if pos.x < editor_rect.left() + gutter_w {
         let Some(row) = row.filter(|_| primary_clicked) else { return };
         ui.data_mut(|data| data.remove::<egui::Id>(click_id));
@@ -1996,6 +2042,37 @@ mod input_tests {
         for pressed in [true, false] {
             frame(ctx, state, vec![pointer(pos, pressed)]);
         }
+    }
+
+    #[test]
+    fn secondary_gutter_click_edits_the_painted_line_without_toggling() {
+        let (ctx, mut state) = editor();
+        state.settings.editor_font_size = 14.;
+        state.settings.editor_sticky_scroll_enabled = false;
+        state.settings.editor_word_wrap = WordWrap::Off;
+        state.settings.editor_line_numbers = LineNumbers::Off;
+        let doc = state.active_doc_mut().unwrap();
+        doc.language = LanguageId::Rust;
+        doc.replace_all_text("prefix\nfn f() {\n    hidden();\n}\nvisible\nlast");
+        doc.scroll.first_visible_line = 1;
+        doc.folded_lines.insert(1);
+        let pos = pos2(22., 36.);
+        frame(&ctx, &mut state, vec![Event::PointerMoved(pos)]);
+        for pressed in [true, false] {
+            frame(
+                &ctx,
+                &mut state,
+                vec![Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Secondary,
+                    pressed,
+                    modifiers: Modifiers::NONE,
+                }],
+            );
+        }
+        assert_eq!(state.debug.breakpoints.draft.as_ref().unwrap().line, 4);
+        assert!(state.active_doc().unwrap().breakpoints.is_empty());
+        assert_eq!(state.active_view, crate::state::ActivityView::Debug);
     }
 
     #[test]

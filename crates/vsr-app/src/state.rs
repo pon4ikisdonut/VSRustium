@@ -34,6 +34,7 @@ use crate::snippets::{
 };
 use crate::theme::ThemePalette;
 
+pub(crate) mod breakpoints;
 mod saving;
 mod split;
 
@@ -570,7 +571,7 @@ pub struct HoverPopupState {
 #[derive(Debug, Clone, Default)]
 pub struct DebugPanelState {
     pub(crate) launch: crate::launch::LaunchProfiles,
-    pending_breakpoints: BTreeMap<PathBuf, Vec<usize>>,
+    pub(crate) breakpoints: breakpoints::State,
     pub selected_adapter: String,
     pub program_path: String,
     pub args_text: String,
@@ -639,7 +640,7 @@ impl DebugPanelState {
         self.dap_state = Some(DapState::Terminated);
         self.threads.clear();
         self.selected_thread = None;
-        self.pending_breakpoints.clear();
+        self.breakpoints.reset_session();
         self.clear_frames();
     }
 }
@@ -1612,6 +1613,8 @@ impl VsrAppState {
             new_doc.tab_size = doc.tab_size;
             new_doc.insert_spaces = doc.insert_spaces;
             new_doc.auto_closing_brackets = doc.auto_closing_brackets;
+            new_doc.breakpoints = std::mem::take(&mut doc.breakpoints);
+            new_doc.breakpoints.truncate(new_doc.buffer.len_lines());
             // LSP versions must stay monotonic across the reload: the server has
             // already seen `doc.version`, so the reloaded buffer continues at
             // `doc.version + 1` instead of restarting at 1 (which would regress
@@ -1865,7 +1868,13 @@ impl VsrAppState {
         };
         let removed = self.tabs.remove(pos);
         if let TabContent::Editor(doc) = removed.content {
+            if self.debug.breakpoints.draft.as_ref().is_some_and(|draft| draft.id == doc.id) {
+                self.debug.breakpoints.draft = None;
+            }
             if let Some(path) = &doc.path {
+                if !doc.breakpoints.is_empty() {
+                    self.sync_breakpoints_for_file(path);
+                }
                 self.closed_files.retain(|(file, _)| file != path);
                 if self.closed_files.len() >= 32 {
                     self.closed_files.remove(0);
@@ -3423,6 +3432,7 @@ impl VsrAppState {
     /// Drains all DAP host messages from background tasks into DebugPanelState.
     /// Messages carry a generation ID; stale messages are discarded.
     pub fn drain_dap_messages(&mut self) {
+        self.sync_all_breakpoints();
         while let Ok(msg) = self.dap_rx.try_recv() {
             let generation = match &msg {
                 crate::dap_host::DapHostMessage::StateChanged { generation, .. }
@@ -3451,9 +3461,6 @@ impl VsrAppState {
                     self.debug.status_message = format!("DAP state: {state:?}");
                     if state == DapState::Running {
                         self.dap_host.request_threads();
-                    }
-                    for (path, lines) in std::mem::take(&mut self.debug.pending_breakpoints) {
-                        self.dap_host.set_breakpoints(&path, &lines);
                     }
                 }
                 crate::dap_host::DapHostMessage::Event { event, .. } => {
@@ -3494,14 +3501,11 @@ impl VsrAppState {
                 }
                 crate::dap_host::DapHostMessage::BreakpointsSet {
                     source_path,
+                    requested,
                     breakpoints,
                     ..
                 } => {
-                    self.debug.console_lines.push(format!(
-                        "Breakpoints set in {}: {} verified",
-                        source_path.display(),
-                        breakpoints.iter().filter(|b| b.verified).count()
-                    ));
+                    self.record_breakpoints(source_path, requested, breakpoints);
                 }
                 crate::dap_host::DapHostMessage::ThreadsReady { threads, .. } => {
                     self.debug.threads = threads;
@@ -3616,8 +3620,8 @@ impl VsrAppState {
         if self.dap_host.has_session() {
             return;
         }
-        let breakpoints = self.debug_breakpoints();
         self.debug.reset_session();
+        let breakpoints = self.debug_breakpoints();
         self.debug.dap_state = Some(DapState::Initializing);
         self.debug.status_message = format!("Starting {}...", spec.command);
         self.debug.console_lines.push(format!("Starting {} with {}", config.name, spec.command));
@@ -3650,6 +3654,7 @@ impl VsrAppState {
 
     /// Sends a debug control command (continue, next, stepIn, stepOut, pause).
     pub fn debug_control(&mut self, command: &str) {
+        self.sync_all_breakpoints();
         let Some(tid) = self.debug.selected_thread else {
             self.debug.console_lines.push(format!("[error] No thread selected for {command}"));
             return;
@@ -3662,51 +3667,6 @@ impl VsrAppState {
             "pause" => self.dap_host.pause(tid),
             _ => {
                 self.debug.console_lines.push(format!("[error] Unknown command: {command}"));
-            }
-        }
-    }
-
-    /// Editor lines are zero-based; DAP lines are one-based.
-    fn debug_breakpoints(&self) -> BTreeMap<PathBuf, Vec<usize>> {
-        let mut breakpoints: BTreeMap<PathBuf, Vec<usize>> = BTreeMap::new();
-        for tab in &self.tabs {
-            if let TabContent::Editor(doc) = &tab.content {
-                if let Some(path) = doc.path.as_ref().filter(|_| !doc.breakpoints.is_empty()) {
-                    breakpoints
-                        .entry(path.clone())
-                        .or_default()
-                        .extend(doc.breakpoints.iter().map(|line| line + 1));
-                }
-            }
-        }
-        for lines in breakpoints.values_mut() {
-            lines.sort_unstable();
-            lines.dedup();
-        }
-        breakpoints
-    }
-
-    fn send_debug_breakpoints(&mut self, path: PathBuf, lines: Vec<usize>) {
-        if self.debug.dap_state == Some(DapState::Initializing) {
-            self.debug.pending_breakpoints.insert(path, lines);
-        } else {
-            self.dap_host.set_breakpoints(&path, &lines);
-        }
-    }
-
-    /// Sends an empty list when the last breakpoint is removed.
-    pub fn sync_breakpoints_for_file(&mut self, path: &Path) {
-        if self.dap_host.has_session() {
-            let lines = self.debug_breakpoints().remove(path).unwrap_or_default();
-            self.send_debug_breakpoints(path.to_path_buf(), lines);
-        }
-    }
-
-    /// Synchronizes all open editor breakpoints to the DAP session.
-    pub fn sync_all_breakpoints(&mut self) {
-        if self.dap_host.has_session() {
-            for (path, lines) in self.debug_breakpoints() {
-                self.send_debug_breakpoints(path, lines);
             }
         }
     }
