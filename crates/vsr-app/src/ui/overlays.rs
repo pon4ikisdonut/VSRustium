@@ -785,7 +785,7 @@ fn show_code_action_picker(state: &mut VsrAppState, ctx: &Context) {
         picker_selection(ctx, "actions", picker.request_id, picker.actions.len());
     let mut apply_idx =
         (!picker.loading && !picker.actions.is_empty() && ctx.input(|i| i.key_pressed(Key::Enter)))
-            .then(|| selected_idx);
+            .then_some(selected_idx);
 
     palette_window(ctx, &p, "code_action_picker", 600.0, |ui| {
         ui.horizontal(|ui| {
