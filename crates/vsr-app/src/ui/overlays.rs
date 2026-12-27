@@ -376,16 +376,7 @@ fn show_confirm_close_tab(
     match decision {
         Decision::Save => {
             state.overlay = Overlay::None;
-            let has_path =
-                state.tabs.iter().find(|t| t.id == tab_id).and_then(|t| t.file_path()).is_some();
-            let saved = if has_path {
-                state.save_tab(tab_id)
-            } else if let Some(dest) = rfd::FileDialog::new().save_file() {
-                state.save_tab_as(tab_id, dest)
-            } else {
-                false
-            };
-            if saved {
+            if save_before_close(state, tab_id, choose_destination) {
                 state.close_tab(tab_id);
                 state.request_close_tabs(remaining);
             }
@@ -400,6 +391,49 @@ fn show_confirm_close_tab(
         }
         Decision::None => {}
     }
+}
+
+fn choose_destination(title: &str) -> Option<std::path::PathBuf> {
+    rfd::FileDialog::new().set_file_name(title).save_file()
+}
+
+fn save_before_close(
+    state: &mut VsrAppState,
+    id: u64,
+    choose: impl FnOnce(&str) -> Option<std::path::PathBuf>,
+) -> bool {
+    let Some(tab) = state.tabs.iter().find(|t| t.id == id) else {
+        return false;
+    };
+    if tab.file_path().is_some() {
+        return state.save_tab(id);
+    }
+    let Some(dest) = choose(&tab.title()) else {
+        return false;
+    };
+    // A second Save As must not overwrite an earlier tab in this batch.
+    let canonical = dest.canonicalize().ok();
+    if state.tabs.iter().filter_map(|tab| tab.file_path()).any(|path| {
+        path == dest
+            || canonical
+                .as_ref()
+                .is_some_and(|target| path.canonicalize().ok().as_ref() == Some(target))
+    }) {
+        state.toast(
+            NotificationLevel::Error,
+            "That file is already open. Choose a different destination.",
+        );
+        return false;
+    }
+    state.save_tab_as(id, dest)
+}
+
+fn save_all_before_quit(
+    state: &mut VsrAppState,
+    mut choose: impl FnMut(&str) -> Option<std::path::PathBuf>,
+) -> bool {
+    let ids: Vec<_> = state.tabs.iter().filter(|tab| tab.is_dirty()).map(|tab| tab.id).collect();
+    ids.into_iter().all(|id| save_before_close(state, id, &mut choose)) && !state.has_dirty_tabs()
 }
 
 fn show_confirm_quit(state: &mut VsrAppState, ctx: &Context) {
@@ -437,16 +471,7 @@ fn show_confirm_quit(state: &mut VsrAppState, ctx: &Context) {
     match decision {
         Decision::SaveAll => {
             state.overlay = Overlay::None;
-            let ids: Vec<u64> = state
-                .tabs
-                .iter()
-                .filter(|t| t.is_dirty() && t.file_path().is_some())
-                .map(|t| t.id)
-                .collect();
-            for id in ids {
-                state.save_tab(id);
-            }
-            if !state.has_dirty_tabs() {
+            if save_all_before_quit(state, choose_destination) {
                 state.should_quit = true;
                 ctx.send_viewport_cmd(egui::ViewportCommand::Close);
             }
@@ -916,6 +941,30 @@ mod tests {
     use super::*;
     use vsr_core::{Position, Range};
     use vsr_lsp::LspDocumentSymbol;
+
+    #[test]
+    fn quit_save_all_preserves_untitled_tabs_on_cancel_error_and_collision() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut state = VsrAppState::new(None, crate::LogBuffer::default()).unwrap();
+        state.paths.data_dir = dir.path().join("data");
+        for text in ["first", "second"] {
+            state.new_untitled_tab();
+            state.active_doc_mut().unwrap().paste_text(text);
+        }
+        let first = dir.path().join("first.txt");
+        let second = dir.path().join("second.txt");
+        let mut picks = [Some(first.clone()), None].into_iter();
+        assert!(!save_all_before_quit(&mut state, |_| picks.next().unwrap()));
+        assert!(picks.next().is_none());
+        assert!(!save_all_before_quit(&mut state, |_| Some(first.clone())));
+        assert!(!save_all_before_quit(&mut state, |_| Some(dir.path().to_owned())));
+        assert!(state.has_dirty_tabs());
+        assert_eq!(state.tabs.len(), 2);
+        assert!(save_all_before_quit(&mut state, |_| Some(second.clone())));
+        assert_eq!(std::fs::read_to_string(first).unwrap(), "first");
+        assert_eq!(std::fs::read_to_string(second).unwrap(), "second");
+        assert!(!state.has_dirty_tabs());
+    }
 
     #[test]
     fn symbol_kind_label_maps_known_kinds() {
