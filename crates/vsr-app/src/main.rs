@@ -29,7 +29,29 @@ fn main() -> anyhow::Result<()> {
         .with(OutputLogLayer::new(log_buffer.clone()))
         .try_init();
 
-    let state = VsrAppState::new(initial_path, log_buffer)?;
+    let restore_folder =
+        initial_path.is_none() && !args.iter().any(|arg| arg == "--new-window" || arg == "-n");
+    let mut state = VsrAppState::new(initial_path, log_buffer)?;
+    if restore_folder
+        && state.settings.extra.get("window.restoreWindows").and_then(|v| v.as_str()) == Some("one")
+    {
+        if let Some(path) = state
+            .recent_workspaces
+            .entries()
+            .iter()
+            .filter(|entry| {
+                !entry
+                    .path
+                    .components()
+                    .any(|part| part.as_os_str().to_string_lossy().starts_with("vsrustium-sshfs-"))
+            })
+            .max_by_key(|entry| entry.last_opened_unix)
+            .map(|entry| entry.path.clone())
+            .filter(|p| p.is_dir())
+        {
+            state.open_folder(&path);
+        }
+    }
     let native_options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title("VSRustium")

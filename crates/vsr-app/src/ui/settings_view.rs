@@ -515,7 +515,9 @@ fn control(
             }
         }
         Kind::Theme | Kind::Choice(_) => {
-            let selected = value.as_str().unwrap_or(if s.key == "files.hotExit" {
+            let selected = value.as_str().unwrap_or(if s.key == "window.restoreWindows" {
+                "none"
+            } else if s.key == "files.hotExit" {
                 "onExit"
             } else {
                 "welcomePage"

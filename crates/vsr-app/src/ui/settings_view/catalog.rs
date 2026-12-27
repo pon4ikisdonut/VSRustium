@@ -25,7 +25,7 @@ pub(super) struct Setting {
 impl Setting {
     pub fn group(&self) -> usize {
         match self.key.split('.').next() {
-            Some("workbench") => 2,
+            Some("workbench" | "window") => 2,
             Some("files") => 3,
             Some("terminal") => 4,
             _ => 1,
@@ -197,6 +197,13 @@ pub(super) const SETTINGS: &[Setting] = &[
         "Restore open tabs and unsaved edits from local disk on restart.",
         Choice(&["onExit", "off"]),
         false,
+    ),
+    item(
+        "window.restoreWindows",
+        "Window: Restore Windows",
+        "Choose one to reopen your latest local folder on startup. Use --new-window to skip it.",
+        Choice(&["none", "one"]),
+        true,
     ),
     item(
         "workbench.startupEditor",
