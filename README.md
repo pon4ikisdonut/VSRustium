@@ -63,6 +63,14 @@ Profiles and selective settings sync each account for half a point on dev. Cloud
 
 ### New on dev
 
+#### Two editor groups
+
+Press `Ctrl+2` for a second view, then use `Ctrl+P` to open a different document there. Click a pane or press `Ctrl+1` or `Ctrl+2` before editing. `Ctrl+S` saves the selected file. `Ctrl+K S` saves both and asks for a destination for each untitled draft. **View → Editor Layout → Join All Editor Groups** keeps both tabs. The two panes share a tab bar. Two views of the same file share the cursor and scrolling.
+
+![Two Rust source files open side by side with Sticky Scroll](docs/split.png)
+
+#### Other changes
+
 **Check for application updates** — Use **Help → Check for Updates** or the Command Palette. On desktop the default is a background check five seconds after startup, then daily, shared by windows in the same profile. The only endpoint is this project's public GitHub Releases API. The request uses system curl and sends the installed version and an optional cache validator. No project files, paths or credentials are required.
 
 Set `"update.mode": "manual"` in **User** settings for on-demand checks or `"none"` to disable them. Workspace settings cannot change this policy. The notification shows the stable release, platform download size when known and plain-text notes. **Remind Me Later** waits a day. **Skip This Version** applies only to that version and can be undone through a manual check. Missing platform files and network failures are retried after 15 minutes. GitHub rate limits can extend the wait. **View Release** opens the official page. Downloading, verifying, installing and restarting are still manual. [Release verification](docs/update-signing.md) describes the offline checks. This build has no enrolled project signing key, so it cannot authenticate a signed bundle.
@@ -144,7 +152,7 @@ Use the Settings JSON editor to override individual workbench colors. Global val
 
 - **Navigate a project.** Open a folder, reveal the active file in Explorer, browse symbols in Outline and see file history in Git Timeline. In Quick Open, type a filename followed by `:line:column` to jump to a location. Use `>` for commands, `@` for document symbols, `:` for a line number or `edt ` for open tabs.
 - **Edit code.** Use multiple cursors, folding, soft wrap, bracket matching, snippets and grouped undo. The minimap previews the document. The overview ruler marks search hits, changes and diagnostics. The status bar lets you change indentation, language mode, UTF-8 BOM and line endings.
-- **Edit two files side by side.** Press `Ctrl+2` for a second view, then use `Ctrl+P` to open a different document there. Click a pane or press `Ctrl+1` or `Ctrl+2` before editing. `Ctrl+S` saves the selected file. `Ctrl+K S` saves both and asks for a destination for each untitled draft. **View → Editor Layout → Join All Editor Groups** keeps both tabs. The two panes share a tab bar. Two views of the same file share the cursor and scrolling.
+- **[Edit two files side by side](#two-editor-groups).** Use `Ctrl+1` and `Ctrl+2` to move between the two panes.
 - **Search and replace.** Search the current file or the workspace with case, whole-word and regular expression options. Workspace searches match one line at a time. Replace All writes only the reviewed rows, skips files changed after preview and preserves line endings. Narrow the search if the preview exceeds 5,000 matching lines or 32 MiB of text across all folders.
 - **Work with Git.** Review side-by-side diffs and inline blame, stage or discard changes, commit or amend, switch branches, stash, fetch, pull and push using the local Git CLI.
 - **Run commands.** Open multiple PTY terminals, split a terminal or maximize the panel. Filter Problems, Output and Debug Console entries.

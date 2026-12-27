@@ -198,6 +198,10 @@ impl Dialog {
                     let active = self.draft.is_empty() && *name == self.selected;
                     let label =
                         if name == current { format!("{name}  (current)") } else { name.clone() };
+                    let mut label = egui::RichText::new(label);
+                    if active {
+                        label = label.color(ui.visuals().selection.stroke.color);
+                    }
                     if ui
                         .add_enabled_ui(idle, |ui| {
                             ui.with_layout(
@@ -238,14 +242,14 @@ impl Dialog {
                     .on_hover_text(path.display().to_string());
             }
             Workspace::Mounted => {
-                ui.weak("This mount belongs to the current window. The new window opens without a folder.");
+                ui.label("This mount belongs to the current window. The new window opens without a folder.");
             }
             Workspace::Unsaved => {
-                ui.weak("Save the workspace first to reopen all folders together. The new window opens without a folder.");
+                ui.label("Save the workspace first to reopen all folders together. The new window opens without a folder.");
             }
             Workspace::Empty => {}
         }
-        ui.weak("Unsaved edits stay in this window.");
+        ui.label("Unsaved edits stay in this window.");
         let selection = self.selection(workspace);
         let invalid =
             selection.as_ref().err().filter(|_| !self.draft.is_empty()).map(ToString::to_string);

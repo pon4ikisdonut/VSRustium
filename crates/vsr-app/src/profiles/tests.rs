@@ -146,6 +146,43 @@ fn unsaved_changes_to_a_named_workspace_do_not_reopen_stale_folders() -> Result<
 }
 
 #[test]
+fn selected_profile_uses_the_theme_foreground_and_keeps_the_draft_notice_legible() {
+    for mut visuals in [egui::Visuals::dark(), egui::Visuals::light()] {
+        let selected = egui::Color32::from_rgb(231, 194, 123);
+        let normal = egui::Color32::from_rgb(157, 171, 187);
+        visuals.selection.stroke.color = selected;
+        visuals.override_text_color = Some(normal);
+        let ctx = Context::default();
+        ctx.set_visuals(visuals);
+        let mut dialog = picker();
+        let output = ctx.run(Default::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                dialog.draw(ui, "Default", Workspace::Unsaved);
+            });
+        });
+        let color = |label: &str| {
+            output.shapes.iter().find_map(|item| {
+                let egui::Shape::Text(shape) = &item.shape else { return None };
+                if shape.galley.text() != label {
+                    return None;
+                }
+                let formatted = shape.galley.job.sections[0].format.color;
+                Some(shape.override_text_color.unwrap_or(
+                    if formatted == egui::Color32::PLACEHOLDER {
+                        shape.fallback_color
+                    } else {
+                        formatted
+                    },
+                ))
+            })
+        };
+        assert_eq!(color("Default  (current)"), Some(selected));
+        assert_eq!(color("Backend"), Some(normal));
+        assert_eq!(color("Unsaved edits stay in this window."), Some(normal));
+    }
+}
+
+#[test]
 fn narrow_dialog_selects_existing_profile_and_can_omit_the_workspace() {
     let ctx = Context::default();
     let mut dialog = picker();

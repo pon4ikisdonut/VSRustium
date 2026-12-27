@@ -86,6 +86,25 @@ fn main() -> anyhow::Result<()> {
         "extensions" => state.active_view = ActivityView::Extensions,
         "testing" => state.active_view = ActivityView::Testing,
         "profiles" => vsr_app::actions::open_overlay(&mut state, vsr_app::state::Overlay::Profiles),
+        "split" => {
+            // Give both source files room on a laptop-sized display.
+            state.sidebar_visible = false;
+            state.settings.editor_word_wrap = vsr_config::WordWrap::On;
+            state.settings.editor_minimap_enabled = false;
+            let main = root.join("crates/vsr-app/src/main.rs");
+            let groups = root.join("crates/vsr-app/src/state/split.rs");
+            anyhow::ensure!(
+                main.is_file() && groups.is_file(),
+                "Run the split view from the VSRustium checkout"
+            );
+            state.open_file_at(&main, 43, 21);
+            vsr_app::actions::execute_command(
+                &mut state,
+                &egui::Context::default(),
+                "workbench.action.focusSecondEditorGroup",
+            );
+            state.open_file_at(&groups, 25, 9);
+        }
         "sticky" => {
             let main = root.join("crates/vsr-app/src/main.rs");
             anyhow::ensure!(main.is_file(), "Run the sticky view from the VSRustium checkout");
