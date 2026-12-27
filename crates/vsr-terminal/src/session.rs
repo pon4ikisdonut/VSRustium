@@ -15,6 +15,9 @@ use tokio::sync::Notify;
 use crate::color::TerminalColor;
 use crate::error::TerminalError;
 
+#[cfg(windows)]
+mod conpty;
+
 const DEFAULT_ROWS: u16 = 24;
 const DEFAULT_COLS: u16 = 80;
 const DEFAULT_SCROLLBACK: usize = 1000;
@@ -297,6 +300,9 @@ pub fn default_shell() -> String {
 
 struct PtyHandles {
     master: Option<Box<dyn MasterPty + Send>>,
+    #[cfg(windows)]
+    writer: Option<conpty::Writer>,
+    #[cfg(not(windows))]
     writer: Option<Box<dyn Write + Send>>,
     child: Option<Box<dyn Child + Send + Sync>>,
     reader_thread: Option<JoinHandle<()>>,
@@ -351,6 +357,10 @@ impl TerminalSession {
         let mut reader =
             pair.master.try_clone_reader().map_err(|e| TerminalError::PtyIo(e.to_string()))?;
         let writer = pair.master.take_writer().map_err(|e| TerminalError::PtyIo(e.to_string()))?;
+        #[cfg(windows)]
+        let writer = Arc::new(Mutex::new(writer));
+        #[cfg(windows)]
+        let mut initial_cursor = conpty::initial_cursor(&writer);
 
         let parser = Arc::new(Mutex::new(vt100::Parser::new(rows, cols, scrollback)));
         let alive = Arc::new(AtomicBool::new(true));
@@ -373,6 +383,8 @@ impl TerminalSession {
                         Ok(0) => break,
                         Ok(_) if reader_stop.load(Ordering::Acquire) => break,
                         Ok(n) => {
+                            #[cfg(windows)]
+                            initial_cursor(&buf[..n]);
                             {
                                 let mut guard = lock_unpoisoned(&reader_parser);
                                 guard.process(&buf[..n]);
@@ -463,6 +475,8 @@ impl TerminalSession {
         let Some(writer) = handles.writer.as_mut() else {
             return Err(TerminalError::Closed);
         };
+        #[cfg(windows)]
+        let mut writer = lock_unpoisoned(writer);
         writer.write_all(bytes).map_err(TerminalError::Write)?;
         writer.flush().map_err(TerminalError::Write)?;
         Ok(())
