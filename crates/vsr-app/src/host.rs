@@ -69,6 +69,22 @@ pub(crate) struct Host {
     pub commands: Vec<(String, String)>,
     pending: Option<(Instant, Option<u64>, Option<u64>)>,
 }
+// Rust canonicalization returns extended-length Windows paths. CommonJS
+// module resolution expects ordinary drive or UNC paths instead.
+fn node_path(path: &Path) -> Result<String> {
+    let path = path.to_str().ok_or_else(|| anyhow::anyhow!("Node requires Unicode paths"))?;
+    #[cfg(windows)]
+    {
+        if let Some(share) = path.strip_prefix(r"\\?\UNC\") {
+            return Ok(format!(r"\\{share}"));
+        }
+        if let Some(drive) = path.strip_prefix(r"\\?\") {
+            ensure!(drive.as_bytes().get(1) == Some(&b':'), "Unsupported Windows device path");
+            return Ok(drive.to_owned());
+        }
+    }
+    Ok(path.to_owned())
+}
 fn activation(folder: &Path) -> Result<Value> {
     let folder = folder.canonicalize()?;
     let manifest = folder.join("package.json").canonicalize()?;
@@ -83,7 +99,7 @@ fn activation(folder: &Path) -> Result<Value> {
     let entry =
         if path.extension().is_none() { path.with_extension("js") } else { path }.canonicalize()?;
     ensure!(entry.starts_with(&folder) && entry.is_file(), "Invalid entry point");
-    Ok(json!({"manifest":manifest,"entry":entry}))
+    Ok(json!({"manifest":node_path(&manifest)?,"entry":node_path(&entry)?}))
 }
 pub(crate) fn pick(state: &mut VsrAppState) {
     let Some(folder) =
