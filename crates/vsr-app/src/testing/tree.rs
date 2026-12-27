@@ -3,11 +3,47 @@ use super::{Cases, Provider, Source, Status, Target, TestId};
 use crate::theme::ThemePalette;
 use crate::ui::icons;
 use egui::{Align, Button, Layout, RichText, ScrollArea, Ui};
+use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
+
+// Ancestors share the leaf's names. Identify them by the prefix alone, so
+// filtering out the first child cannot change the selection or collapse state.
+#[derive(Clone, Default)]
+struct Suite {
+    names: Arc<[String]>,
+    depth: usize,
+}
+
+impl Suite {
+    fn path(&self) -> &[String] {
+        &self.names[..self.depth]
+    }
+}
+
+impl PartialEq for Suite {
+    fn eq(&self, other: &Self) -> bool {
+        self.path() == other.path()
+    }
+}
+
+impl Eq for Suite {}
+
+impl PartialOrd for Suite {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for Suite {
+    fn cmp(&self, other: &Self) -> Ordering {
+        self.path().cmp(other.path())
+    }
+}
 
 #[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
 enum Key {
-    Group(String, Option<String>),
+    Group(Arc<str>, Suite),
     Test(TestId),
 }
 
@@ -28,13 +64,18 @@ pub(super) struct Tree {
     selected: Option<usize>,
 }
 
-type Groups = BTreeMap<String, BTreeMap<Option<String>, Vec<(TestId, String)>>>;
+type Groups = BTreeMap<Arc<str>, BTreeMap<Arc<[String]>, Vec<(TestId, String)>>>;
 
-fn path(provider: Provider, id: &TestId) -> (String, Option<String>, String) {
-    let name = id.name.as_ref();
+fn path(provider: Provider, id: &TestId) -> (Arc<str>, Arc<[String]>, String) {
     if let Target::Node { file, suite } = &id.target {
-        return (file.to_string(), (!suite.is_empty()).then(|| suite.join(" › ")), name.into());
+        return (file.clone(), suite.clone(), id.name.to_string());
     }
+    let (group, class, name) = module_path(provider, id);
+    (group.into(), class.into_iter().collect(), name)
+}
+
+fn module_path(provider: Provider, id: &TestId) -> (String, Option<String>, String) {
+    let name = id.name.as_ref();
     if let Target::Cargo(target) = &id.target {
         let group = target.label();
         if !target.is_doc() {
@@ -73,38 +114,50 @@ impl Tree {
             if case.status == Status::Failed {
                 self.failed.push(id.clone());
             }
-            let (group, class, label) = path(provider, id);
+            let (group, suite, label) = path(provider, id);
             if !filter.is_empty()
                 && !id.name.to_lowercase().contains(&filter)
                 && !group.to_lowercase().contains(&filter)
-                && !class.as_deref().is_some_and(|s| s.to_lowercase().contains(&filter))
+                && !suite.join(" › ").to_lowercase().contains(&filter)
             {
                 continue;
             }
             self.matched += 1;
-            groups.entry(group).or_default().entry(class).or_default().push((id.clone(), label));
+            groups.entry(group).or_default().entry(suite).or_default().push((id.clone(), label));
         }
-        for (group, classes) in groups {
-            let count: usize = classes.values().map(Vec::len).sum();
+        // Ordered suite paths place each parent before its descendants.
+        // Keep one open row per common prefix, even for suites with no direct tests.
+        for (group, suites) in groups {
+            let count: usize = suites.values().map(Vec::len).sum();
             self.rows.push(Row {
-                key: Key::Group(group.clone(), None),
+                key: Key::Group(group.clone(), Suite::default()),
                 depth: 0,
                 label: format!("{group} ({count})"),
             });
-            for (class, tests) in classes {
-                let depth = if let Some(class) = class {
-                    self.rows.push(Row {
-                        key: Key::Group(group.clone(), Some(class.clone())),
-                        depth: 1,
-                        label: format!("{class} ({})", tests.len()),
-                    });
-                    2
-                } else {
-                    1
-                };
+            let mut open: Vec<(usize, usize)> = Vec::new();
+            let mut previous: Arc<[String]> = Arc::default();
+            for (suite, tests) in suites {
+                let shared = previous.iter().zip(suite.iter()).take_while(|(a, b)| a == b).count();
+                for (index, count) in open.drain(shared..) {
+                    self.rows[index].label.push_str(&format!(" ({count})"));
+                }
+                for (i, name) in suite.iter().enumerate().skip(shared) {
+                    let depth = i + 1;
+                    let key = Key::Group(group.clone(), Suite { names: suite.clone(), depth });
+                    open.push((self.rows.len(), 0));
+                    self.rows.push(Row { key, depth, label: name.clone() });
+                }
+                for (_, count) in &mut open {
+                    *count += tests.len();
+                }
+                let depth = suite.len() + 1;
                 for (id, label) in tests {
                     self.rows.push(Row { key: Key::Test(id), depth, label });
                 }
+                previous = suite;
+            }
+            for (index, count) in open {
+                self.rows[index].label.push_str(&format!(" ({count})"));
             }
         }
         self.selected = selection.and_then(|key| self.rows.iter().position(|row| row.key == key));
@@ -176,7 +229,8 @@ impl Tree {
                             egui::vec2(ui.available_width(), 22.),
                             Layout::left_to_right(Align::Center),
                             |ui| {
-                                ui.add_space(row.depth as f32 * 10.);
+                                let indent = (ui.available_width() - 128.).max(0.);
+                                ui.add_space((row.depth as f32 * 10.).min(indent));
                                 let response = match &row.key {
                                     Key::Group(..) => {
                                         let closed = self.collapsed.contains(&row.key);
@@ -267,12 +321,70 @@ mod tests {
         let mut tree = Tree { filter: "nEstEd".into(), ..Tree::default() };
         tree.rebuild(Provider::Node, &cases);
         assert_eq!(tree.matched, 3);
-        tree.selected = tree.rows.iter().position(|r| r.label == "outer › nested (2)");
+        tree.selected = tree.rows.iter().position(|r| r.label == "nested (2)");
+        assert_eq!(tree.rows[tree.selected.unwrap()].depth, 2);
         assert_eq!(tree.selected_ids(), [first.clone(), second]);
         tree.filter = "[a]".into();
         tree.rebuild(Provider::Node, &cases);
         assert_eq!(tree.selected_ids(), [first]);
         assert_eq!(tree.failed, [other]);
+    }
+
+    #[test]
+    fn parent_owns_descendants_and_literal_separators_do_not_merge_groups() {
+        let test = |suite: &[&str], name: &str| TestId {
+            target: Target::Node {
+                file: "services.test.ts".into(),
+                suite: suite.iter().map(|s| s.to_string()).collect(),
+            },
+            name: name.into(),
+        };
+        let ping = test(&["api"], "ping");
+        let add = test(&["api", "users"], "create");
+        let del = test(&["api", "users", "admin"], "delete");
+        let literal = test(&["api › users"], "create");
+        let cases: Cases = [&ping, &add, &del, &literal]
+            .into_iter()
+            .map(|id| (id.clone(), Case::default()))
+            .collect();
+        let mut tree = Tree::default();
+        tree.rebuild(Provider::Node, &cases);
+        let rows: Vec<_> = tree.rows.iter().map(|r| (r.depth, r.label.as_str())).collect();
+        assert_eq!(
+            rows,
+            [
+                (0, "services.test.ts (4)"),
+                (1, "api (3)"),
+                (2, "ping"),
+                (2, "users (2)"),
+                (3, "create"),
+                (3, "admin (1)"),
+                (4, "delete"),
+                (1, "api › users (1)"),
+                (2, "create"),
+            ]
+        );
+        tree.selected = Some(1);
+        assert_eq!(tree.selected_ids(), [ping, add.clone(), del.clone()]);
+        tree.selected = Some(7);
+        assert_eq!(tree.selected_ids(), [literal]);
+        tree.selected = Some(3);
+        tree.collapsed.insert(tree.rows[3].key.clone());
+        tree.update_visible();
+        assert_eq!(tree.visible, [0, 1, 2, 3, 7, 8]);
+        assert_eq!(tree.selected_ids(), [add, del.clone()]);
+        // Hide the direct children so both ancestor keys now come from a
+        // different leaf. Selection and collapse must survive that change.
+        tree.filter = "delete".into();
+        tree.rebuild(Provider::Node, &cases);
+        assert_eq!(tree.visible, [0, 1, 2]);
+        assert_eq!(tree.rows[1].label, "api (1)");
+        assert_eq!(tree.rows[2].label, "users (1)");
+        assert_eq!(tree.selected_ids(), [del]);
+        tree.collapsed.insert(tree.rows[1].key.clone());
+        tree.update_visible();
+        assert_eq!(tree.visible, [0, 1]);
+        assert!(!tree.has_selection());
     }
 
     #[test]

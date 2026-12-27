@@ -199,6 +199,62 @@ describe('parent', () => {
     assert!(stale.tests.is_empty());
 }
 
+#[test]
+fn sidebar_runs_direct_and_nested_children_of_the_selected_node_suite() {
+    use crate::testing::{poll, tests::click, Action, Explorer, VsrAppState};
+    use std::sync::Mutex;
+    if !available() {
+        return;
+    }
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().canonicalize().unwrap();
+    let file = "services.test.cjs";
+    fs::write(
+        root.join(file),
+        r#"const {describe, it} = require('node:test');
+const fs = require('node:fs');
+describe('api', () => {
+    it('ping', () => fs.writeFileSync('ping', ''));
+    describe('users', () => it('create', () => fs.writeFileSync('create', '')));
+});
+describe('api › users', () => it('create', () => fs.writeFileSync('sibling', '')));
+"#,
+    )
+    .unwrap();
+    let paths = vsr_core::AppPaths::from_root_dirs(
+        root.join("config"),
+        root.join("data"),
+        root.join("cache"),
+    );
+    let mut app = VsrAppState::new_with_paths(None, crate::LogBuffer::default(), paths).unwrap();
+    app.workspace_root = Some(root.clone());
+    let report = app.runtime.block_on(execute(&root, Action::Discover));
+    assert_eq!(report.tests.len(), 3, "{}", report.output);
+    let mut model =
+        Explorer { provider: Provider::Node, trusted: true, ..Explorer::new(root.clone()) };
+    model.auto.enabled = false;
+    model.receive(Action::Discover, report);
+    let ctx = egui::Context::default();
+    crate::fonts::install_fonts(&ctx, None);
+    let stored = Arc::new(Mutex::new(model));
+    ctx.data_mut(|d| d.insert_temp(egui::Id::new("test-explorer"), stored.clone()));
+    click(&ctx, &mut app, "api (2)");
+    click(&ctx, &mut app, "Run Group");
+    let start = std::time::Instant::now();
+    while stored.lock().unwrap().pending.is_some() {
+        assert!(start.elapsed() < Duration::from_secs(15));
+        poll(&mut app, &ctx);
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let model = stored.lock().unwrap();
+    assert_eq!(model.status, "Finished", "{}", model.output);
+    assert_eq!(model.tests[&id(file, &["api"], "ping")].status, Status::Passed);
+    assert_eq!(model.tests[&id(file, &["api", "users"], "create")].status, Status::Passed);
+    assert_eq!(model.tests[&id(file, &["api › users"], "create")].status, Status::Ready);
+    assert!(root.join("ping").is_file() && root.join("create").is_file());
+    assert!(!root.join("sibling").exists());
+}
+
 #[tokio::test]
 async fn cancellation_interrupts_node_tests() {
     if !available() {

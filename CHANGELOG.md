@@ -28,6 +28,7 @@ Estimated non-AI workflow coverage is **67.5%**, up **15 percentage points** fro
 
 ### Fixed
 
+- Run all matching descendants of a selected node:test suite. Keep sibling suites separate when a name contains the tree separator.
 - Apply only reviewed rows in workspace Replace All. Keep UTF-8 BOMs and mixed line endings. Capture each file once during preview, skip stale files and reject incomplete previews across folders.
 - Restore `Ctrl+Home` and `Ctrl+End` navigation and Shift selection across documents. Keep secondary cursors on Home and End, toggle the indentation with Home and reveal the caret on long lines.
 - Guard saves against stale contents, concurrent writers and collisions with another open document. Preserve recovery drafts when disabling Hot Exit. Keep modified buffers available after a failed save.
