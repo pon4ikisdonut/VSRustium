@@ -153,10 +153,29 @@ impl Browser {
                 state.extensions_selected_id = Some(id.clone());
                 state.extensions_query.clear();
                 self.message = format!("Installed {id}");
-                state.toast(NotificationLevel::Info, self.message.clone());
             }
         }
         self.task = None;
+    }
+}
+
+pub(crate) fn poll_background(state: &mut VsrAppState, ctx: &egui::Context) {
+    let id = egui::Id::new("open-vsx");
+    let pending = id.with("background");
+    if !ctx.data(|d| d.get_temp::<bool>(pending).unwrap_or_default()) {
+        return;
+    }
+    if let Some(mut browser) = ctx.data(|d| d.get_temp::<Browser>(id)) {
+        browser.poll(state, ctx);
+        if browser.task.is_none() {
+            if !matches!(state.overlay, Overlay::Marketplace) {
+                state.toast(NotificationLevel::Info, browser.message.clone());
+            }
+            ctx.data_mut(|d| {
+                d.insert_temp(pending, false);
+                d.insert_temp(id, browser);
+            });
+        }
     }
 }
 
@@ -165,7 +184,6 @@ pub(crate) fn show(state: &mut VsrAppState, ctx: &egui::Context) {
     let mut browser = ctx
         .data(|d| d.get_temp::<Browser>(id))
         .unwrap_or_else(|| Browser { query: state.extensions_query.clone(), ..Browser::default() });
-    browser.poll(state, ctx);
     let dialog = egui::Modal::new(id).show(ctx, |ui| {
         ui.set_width((ctx.screen_rect().width() - 72.).clamp(240., 680.));
         ui.heading("Extensions · Open VSX");
@@ -243,12 +261,15 @@ pub(crate) fn show(state: &mut VsrAppState, ctx: &egui::Context) {
         if !browser.message.is_empty() {
             ui.label(&browser.message);
         }
-        ui.add_enabled(browser.task.is_none(), egui::Button::new("Close")).clicked()
+        ui.button(if browser.task.is_some() { "Continue in Background" } else { "Close" }).clicked()
     });
-    if browser.task.is_none() && (dialog.inner || dialog.should_close()) {
+    if dialog.inner || dialog.should_close() {
         state.overlay = Overlay::None;
     }
-    ctx.data_mut(|d| d.insert_temp(id, browser));
+    ctx.data_mut(|d| {
+        d.insert_temp(id.with("background"), browser.task.is_some());
+        d.insert_temp(id, browser);
+    });
 }
 
 #[cfg(test)]
