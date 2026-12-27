@@ -65,6 +65,7 @@ pub enum Overlay {
     ThemePicker,
     BranchPicker,
     Tasks,
+    LocalHistory,
     GoToLine,
     About,
     CreateEntry {
@@ -2096,6 +2097,7 @@ impl VsrAppState {
             self.toast(NotificationLevel::Error, conflict_msg);
             return false;
         }
+        crate::history::record(self, &path);
 
         let Some(tab) = self.tabs.iter_mut().find(|t| t.id == tab_id) else {
             return false;
@@ -2132,6 +2134,7 @@ impl VsrAppState {
 
     /// Saves the active tab to a specific path (Save As).
     pub fn save_tab_as(&mut self, tab_id: u64, dest: PathBuf) -> bool {
+        crate::history::record(self, &dest);
         let Some(tab) = self.tabs.iter_mut().find(|t| t.id == tab_id) else {
             return false;
         };

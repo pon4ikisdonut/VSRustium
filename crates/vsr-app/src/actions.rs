@@ -10,6 +10,9 @@ use crate::state::{ActivityView, AsyncMessage, Overlay, PanelTab, VsrAppState};
 /// Executes a VS Code-style command ID against [`VsrAppState`].
 pub fn execute_command(state: &mut VsrAppState, ctx: &Context, command_id: &str) {
     match command_id {
+        "workbench.action.localHistory.restoreViaPicker" => {
+            open_overlay(state, Overlay::LocalHistory)
+        }
         "workbench.action.tasks.runTask" | "workbench.action.tasks.build" => {
             crate::tasks::open(state, ctx, command_id == "workbench.action.tasks.build");
             if crate::tasks::is_open(ctx) {

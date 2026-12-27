@@ -52,6 +52,7 @@ pub fn show(state: &mut VsrAppState, ctx: &Context) {
 
     match overlay {
         Overlay::None => {}
+        Overlay::LocalHistory => crate::history::show(state, ctx),
         Overlay::Tasks => {
             crate::tasks::show(state, ctx);
             if !crate::tasks::is_open(ctx) {
