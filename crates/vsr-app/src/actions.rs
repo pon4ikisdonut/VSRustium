@@ -133,6 +133,47 @@ pub fn execute_command(state: &mut VsrAppState, ctx: &Context, command_id: &str)
         "workbench.view.debug" => {
             toggle_activity_view(state, ActivityView::Debug);
         }
+        "workbench.action.debug.start" => {
+            state.sidebar_visible = true;
+            state.active_view = ActivityView::Debug;
+            if !state.dap_host.has_session() {
+                state.start_debug_session();
+            } else {
+                state.toast(NotificationLevel::Info, "A debug session is already active");
+            }
+        }
+        "workbench.action.debug.stop" => {
+            if state.dap_host.has_session() {
+                state.stop_debug_session();
+            } else {
+                state.toast(NotificationLevel::Info, "No active debug session");
+            }
+        }
+        "workbench.action.debug.continue"
+        | "workbench.action.debug.stepOver"
+        | "workbench.action.debug.stepInto"
+        | "workbench.action.debug.stepOut" => {
+            if state.dap_host.has_session()
+                && state.debug.dap_state == Some(vsr_lsp::DapState::Stopped)
+            {
+                state.debug_control(match command_id {
+                    "workbench.action.debug.continue" => "continue",
+                    "workbench.action.debug.stepOver" => "next",
+                    "workbench.action.debug.stepInto" => "stepIn",
+                    _ => "stepOut",
+                });
+            } else {
+                state.toast(NotificationLevel::Info, "Pause the debugger first");
+            }
+        }
+        "editor.debug.action.toggleBreakpoint" => {
+            if let Some(doc) = state.active_doc_mut() {
+                doc.toggle_breakpoint(doc.cursor_position().line);
+                if let Some(path) = doc.path.clone() {
+                    state.sync_breakpoints_for_file(&path);
+                }
+            }
+        }
         "workbench.view.extensions" => {
             toggle_activity_view(state, ActivityView::Extensions);
         }

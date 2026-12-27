@@ -216,6 +216,12 @@ pub fn builtin_commands() -> Vec<CommandDescriptor> {
         cmd!("editor.action.transformToUppercase", "Transform to Uppercase", None, None),
         cmd!("editor.action.transformToLowercase", "Transform to Lowercase", None, None),
         cmd!("editor.action.triggerSuggest", "Trigger Suggest", None, Some("Ctrl+Space")),
+        cmd!(
+            "editor.action.triggerSignatureHelp",
+            "Trigger Parameter Hints",
+            None,
+            Some("Ctrl+Shift+Space")
+        ),
         cmd!("editor.action.quickFix", "Quick Fix...", None, Some("Ctrl+.")),
         cmd!("editor.action.findReferences", "Go to References", Some("Go"), Some("Shift+F12")),
         cmd!("editor.action.rename", "Rename Symbol", None, Some("F2")),
@@ -230,6 +236,19 @@ pub fn builtin_commands() -> Vec<CommandDescriptor> {
         cmd!("editor.action.moveLinesDownAction", "Move Line Down", None, Some("Alt+Down")),
         cmd!("editor.action.copyLinesDownAction", "Copy Line Down", None, Some("Shift+Alt+Down")),
         cmd!("editor.action.revealDefinition", "Go to Definition", Some("Go"), Some("F12")),
+        // Run and Debug
+        cmd!("workbench.action.debug.start", "Start Debugging", Some("Debug"), Some("F5")),
+        cmd!("workbench.action.debug.continue", "Continue", Some("Debug"), Some("F5")),
+        cmd!("workbench.action.debug.stop", "Stop", Some("Debug"), Some("Shift+F5")),
+        cmd!(
+            "editor.debug.action.toggleBreakpoint",
+            "Toggle Breakpoint",
+            Some("Debug"),
+            Some("F9")
+        ),
+        cmd!("workbench.action.debug.stepOver", "Step Over", Some("Debug"), Some("F10")),
+        cmd!("workbench.action.debug.stepInto", "Step Into", Some("Debug"), Some("F11")),
+        cmd!("workbench.action.debug.stepOut", "Step Out", Some("Debug"), Some("Shift+F11")),
         // Git / SCM
         cmd!("git.refresh", "Refresh", Some("Git"), None),
         cmd!("git.stageAll", "Stage All Changes", Some("Git"), None),

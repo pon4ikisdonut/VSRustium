@@ -872,36 +872,64 @@ fn show_debug(state: &mut VsrAppState, ui: &mut Ui) {
         ui.label(RichText::new(&state.debug.status_message).size(11.5).color(p.muted_fg));
         ui.add_space(8.0);
 
-        ui.label(RichText::new("Adapter command").size(11.0).color(p.muted_fg));
-        ui.add(
-            egui::TextEdit::singleline(&mut state.debug.selected_adapter)
-                .desired_width(f32::INFINITY),
-        );
+        use crate::launch::Selection;
+        let active = state.dap_host.has_session();
+        let launch = &mut state.debug.launch;
+        ui.horizontal(|ui| {
+            let selected = match &launch.selection {
+                Selection::Named(name) => name,
+                Selection::Automatic | Selection::Manual => "Manual",
+            };
+            egui::ComboBox::from_id_salt("debug_launch_profile")
+                .selected_text(selected)
+                .width((ui.available_width() - 38.0).max(64.0))
+                .show_ui(ui, |ui| {
+                    ui.selectable_value(&mut launch.selection, Selection::Manual, "Manual");
+                    for name in &launch.names {
+                        ui.selectable_value(
+                            &mut launch.selection,
+                            Selection::Named(name.clone()),
+                            name,
+                        );
+                    }
+                });
+            if ui.small_button("↻").on_hover_text("Reload .vscode/launch.json").clicked() {
+                launch.reload(state.workspace_root.as_deref());
+            }
+        });
+        if let Some(error) = &launch.error {
+            ui.label(RichText::new(error).size(11.5).color(p.git_deleted));
+        }
+        let manual = !matches!(launch.selection, Selection::Named(_));
+        if manual {
+            ui.label(RichText::new("Adapter command").size(11.0).color(p.muted_fg));
+            ui.add(
+                egui::TextEdit::singleline(&mut state.debug.selected_adapter)
+                    .desired_width(f32::INFINITY),
+            );
 
-        ui.add_space(4.0);
-        ui.label(RichText::new("Program path").size(11.0).color(p.muted_fg));
-        ui.add(
-            egui::TextEdit::singleline(&mut state.debug.program_path)
-                .hint_text("./target/debug/my-app")
-                .desired_width(f32::INFINITY),
-        );
+            ui.add_space(4.0);
+            ui.label(RichText::new("Program path").size(11.0).color(p.muted_fg));
+            ui.add(
+                egui::TextEdit::singleline(&mut state.debug.program_path)
+                    .hint_text("./target/debug/my-app")
+                    .desired_width(f32::INFINITY),
+            );
 
-        ui.add_space(4.0);
-        ui.label(RichText::new("Arguments").size(11.0).color(p.muted_fg));
-        ui.add(
-            egui::TextEdit::singleline(&mut state.debug.args_text)
-                .hint_text("arg1 arg2 --flag")
-                .desired_width(f32::INFINITY),
-        );
-
+            ui.add_space(4.0);
+            ui.label(RichText::new("Arguments").size(11.0).color(p.muted_fg));
+            ui.add(
+                egui::TextEdit::singleline(&mut state.debug.args_text)
+                    .hint_text("arg1 arg2 --flag")
+                    .desired_width(f32::INFINITY),
+            );
+        }
         ui.add_space(6.0);
         ui.horizontal(|ui| {
-            let adapter_found = vsr_lsp::find_in_path(&state.debug.selected_adapter).is_some();
-            let can_start = adapter_found && !state.debug.program_path.trim().is_empty();
-            if ui.add_enabled(can_start, egui::Button::new("▶ Start")).clicked() {
+            if ui.add_enabled(!active, egui::Button::new("▶ Start")).clicked() {
                 state.start_debug_session();
             }
-            if ui.button("■ Stop").clicked() {
+            if ui.add_enabled(active, egui::Button::new("■ Stop")).clicked() {
                 state.stop_debug_session();
             }
         });
@@ -930,24 +958,33 @@ fn show_debug(state: &mut VsrAppState, ui: &mut Ui) {
             });
         }
 
-        ui.add_space(10.0);
-        ui.label(RichText::new("DETECTED ADAPTERS").size(10.5).strong().color(p.muted_fg));
-        for entry in vsr_lsp::discover_debug_adapters() {
-            let ok = entry.is_available();
-            let color = if ok { p.git_added } else { p.muted_fg };
-            let label = if ok { "found" } else { "missing" };
-            ui.horizontal(|ui| {
-                if ui
-                    .selectable_label(
-                        state.debug.selected_adapter == entry.spec.command,
-                        RichText::new(entry.spec.command).size(12.0).monospace(),
-                    )
-                    .clicked()
-                {
-                    state.debug.selected_adapter = entry.spec.command.to_owned();
-                }
-                ui.label(RichText::new(format!("({label})")).size(11.0).color(color));
-            });
+        if manual {
+            ui.add_space(10.0);
+            ui.label(RichText::new("DETECTED ADAPTERS").size(10.5).strong().color(p.muted_fg));
+            for entry in vsr_lsp::discover_debug_adapters() {
+                let ok = entry.is_available() && entry.spec.uses_stdio();
+                let color = if ok { p.git_added } else { p.muted_fg };
+                let label = if !entry.spec.uses_stdio() {
+                    "TCP unsupported"
+                } else if ok {
+                    "found"
+                } else {
+                    "missing"
+                };
+                ui.horizontal(|ui| {
+                    if ui
+                        .selectable_label(
+                            state.debug.selected_adapter == entry.spec.command,
+                            RichText::new(entry.spec.command).size(12.0).monospace(),
+                        )
+                        .clicked()
+                        && entry.spec.uses_stdio()
+                    {
+                        state.debug.selected_adapter = entry.spec.command.to_owned();
+                    }
+                    ui.label(RichText::new(format!("({label})")).size(11.0).color(color));
+                });
+            }
         }
 
         // Threads / Stack / Variables display

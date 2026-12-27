@@ -508,6 +508,8 @@ pub struct HoverPopupState {
 /// Persistent Run & Debug panel state (wired to live `DapHost` session).
 #[derive(Debug, Clone, Default)]
 pub struct DebugPanelState {
+    pub(crate) launch: crate::launch::LaunchProfiles,
+    pending_breakpoints: BTreeMap<PathBuf, Vec<usize>>,
     pub selected_adapter: String,
     pub program_path: String,
     pub args_text: String,
@@ -532,6 +534,53 @@ pub struct DebugPanelState {
     pub variables: HashMap<i64, Vec<DapVariable>>,
     /// Expanded variable references (for nested display).
     pub expanded_vars: std::collections::BTreeSet<i64>,
+}
+
+impl DebugPanelState {
+    fn manual_config(
+        &self,
+        workspace: Option<&Path>,
+    ) -> Result<(&'static vsr_lsp::DebugAdapterSpec, DapLaunchConfig), String> {
+        let program = self.program_path.trim();
+        if program.is_empty() {
+            return Err("Program path is required".to_owned());
+        }
+        let adapter = crate::launch::adapter(self.selected_adapter.trim())?;
+        let program = workspace.map_or_else(|| PathBuf::from(program), |root| root.join(program));
+        Ok((
+            adapter,
+            DapLaunchConfig {
+                name: format!("Debug {}", program.display()),
+                program,
+                args: self.args_text.split_whitespace().map(ToOwned::to_owned).collect(),
+                cwd: workspace.map(Path::to_path_buf),
+                stop_on_entry: false,
+                env: Vec::new(),
+            },
+        ))
+    }
+
+    fn report_error(&mut self, message: String) {
+        self.console_lines.push(format!("[error] {message}"));
+        self.status_message = message;
+    }
+
+    fn clear_frames(&mut self) {
+        self.selected_frame = None;
+        self.stack_frames.clear();
+        self.scopes.clear();
+        self.variables.clear();
+        self.expanded_vars.clear();
+    }
+
+    fn reset_session(&mut self) {
+        self.running = false;
+        self.dap_state = Some(DapState::Terminated);
+        self.threads.clear();
+        self.selected_thread = None;
+        self.pending_breakpoints.clear();
+        self.clear_frames();
+    }
 }
 
 /// Full application state — decoupled from `eframe::App` so it can be constructed headlessly.
@@ -732,7 +781,8 @@ impl VsrAppState {
             status_message: "Idle — DAP session ready".to_owned(),
             console_lines: vec![
                 "VSRustium Debug Console (live DAP)".to_owned(),
-                "Configure a program path in Run & Debug and click Start.".to_owned(),
+                "Select a launch configuration or enter a program path in Run and Debug."
+                    .to_owned(),
             ],
             ..DebugPanelState::default()
         };
@@ -930,6 +980,10 @@ impl VsrAppState {
             }
         }
 
+        if self.workspace_root.as_deref() != Some(&canonical) {
+            self.debug.launch = crate::launch::LaunchProfiles::default();
+        }
+        self.debug.launch.reload(Some(&canonical));
         self.workspace_root = Some(canonical.clone());
         self.lsp_host.set_workspace_root(canonical.clone());
 
@@ -2024,6 +2078,14 @@ impl VsrAppState {
             }
             self.spawn_file_index(&root);
         }
+    }
+
+    /// Signature help is non-modal. The other pickers own keyboard input while visible.
+    pub fn lsp_picker_open(&self) -> bool {
+        self.references_picker.is_some()
+            || self.rename_picker.is_some()
+            || self.code_action_picker.is_some()
+            || self.document_symbol_picker.is_some()
     }
 
     fn active_lsp_context(&self) -> Option<ActiveLspContext> {
@@ -3208,7 +3270,6 @@ impl VsrAppState {
     /// Drains all DAP host messages from background tasks into DebugPanelState.
     /// Messages carry a generation ID; stale messages are discarded.
     pub fn drain_dap_messages(&mut self) {
-        let current_gen = self.dap_host.generation();
         while let Ok(msg) = self.dap_rx.try_recv() {
             let generation = match &msg {
                 crate::dap_host::DapHostMessage::StateChanged { generation, .. }
@@ -3221,12 +3282,13 @@ impl VsrAppState {
                 | crate::dap_host::DapHostMessage::EvaluateReady { generation, .. }
                 | crate::dap_host::DapHostMessage::ControlResult { generation, .. }
                 | crate::dap_host::DapHostMessage::Error { generation, .. }
+                | crate::dap_host::DapHostMessage::LaunchFailed { generation, .. }
                 | crate::dap_host::DapHostMessage::Terminated { generation } => *generation,
             };
             // Discard stale messages from previous sessions. All message types,
             // including Terminated, are generation-checked so an old session
             // cannot clobber a newer session's state.
-            if generation != current_gen {
+            if generation != self.dap_host.generation() {
                 continue;
             }
             match msg {
@@ -3234,21 +3296,26 @@ impl VsrAppState {
                     self.debug.dap_state = Some(state);
                     self.debug.running = matches!(state, DapState::Running | DapState::Stopped);
                     self.debug.status_message = format!("DAP state: {state:?}");
-                    if state == DapState::Ready {
-                        // Session is initialized; sync editor breakpoints now.
-                        self.sync_all_breakpoints();
+                    if state == DapState::Running {
                         self.dap_host.request_threads();
+                    }
+                    for (path, lines) in std::mem::take(&mut self.debug.pending_breakpoints) {
+                        self.dap_host.set_breakpoints(&path, &lines);
                     }
                 }
                 crate::dap_host::DapHostMessage::Event { event, .. } => {
-                    self.debug
-                        .console_lines
-                        .push(format!("[event] {}: {}", event.event, event.body));
+                    if event.event != "output" {
+                        self.debug
+                            .console_lines
+                            .push(format!("[event] {}: {}", event.event, event.body));
+                    }
                     match event.event.as_str() {
                         "stopped" => {
                             self.debug.dap_state = Some(DapState::Stopped);
                             self.debug.running = true;
-                            // Request threads and stack trace when stopped.
+                            self.debug.status_message = "DAP state: Stopped".to_owned();
+                            self.debug.selected_thread = event.body["threadId"].as_i64();
+                            self.debug.clear_frames();
                             self.dap_host.request_threads();
                             if let Some(tid) = self.debug.selected_thread {
                                 self.dap_host.request_stack_trace(tid);
@@ -3256,9 +3323,8 @@ impl VsrAppState {
                         }
                         "continued" => {
                             self.debug.dap_state = Some(DapState::Running);
-                            self.debug.stack_frames.clear();
-                            self.debug.scopes.clear();
-                            self.debug.variables.clear();
+                            self.debug.status_message = "DAP state: Running".to_owned();
+                            self.debug.clear_frames();
                         }
                         "terminated" | "exited" => {
                             self.debug.dap_state = Some(DapState::Terminated);
@@ -3266,9 +3332,12 @@ impl VsrAppState {
                             self.debug.status_message = "Debug session terminated".to_owned();
                         }
                         "output" => {
-                            if let Some(output) = event.body.get("output").and_then(|v| v.as_str())
-                            {
-                                self.debug.console_lines.push(output.trim_end().to_owned());
+                            if event.body["category"] != "telemetry" {
+                                if let Some(output) = event.body["output"].as_str() {
+                                    self.debug
+                                        .console_lines
+                                        .extend(output.lines().map(str::to_owned));
+                                }
                             }
                         }
                         _ => {}
@@ -3290,12 +3359,16 @@ impl VsrAppState {
                     if self.debug.selected_thread.is_none() {
                         if let Some(t) = self.debug.threads.first() {
                             self.debug.selected_thread = Some(t.id);
-                            self.dap_host.request_stack_trace(t.id);
+                            if self.debug.dap_state == Some(DapState::Stopped) {
+                                self.dap_host.request_stack_trace(t.id);
+                            }
                         }
                     }
                 }
                 crate::dap_host::DapHostMessage::StackTraceReady { thread_id, frames, .. } => {
-                    if self.debug.selected_thread == Some(thread_id) {
+                    if self.debug.dap_state == Some(DapState::Stopped)
+                        && self.debug.selected_thread == Some(thread_id)
+                    {
                         self.debug.stack_frames = frames;
                         if let Some(frame) = self.debug.stack_frames.first() {
                             self.debug.selected_frame = Some(frame.id);
@@ -3319,7 +3392,9 @@ impl VsrAppState {
                     variables,
                     ..
                 } => {
-                    self.debug.variables.insert(variables_reference, variables);
+                    if self.debug.dap_state == Some(DapState::Stopped) {
+                        self.debug.variables.insert(variables_reference, variables);
+                    }
                 }
                 crate::dap_host::DapHostMessage::EvaluateReady { expression, result, .. } => {
                     let result_str = match &result.kind {
@@ -3342,71 +3417,59 @@ impl VsrAppState {
                     self.debug.console_lines.push(format!("[error] {message}"));
                     self.debug.status_message = message;
                 }
+                crate::dap_host::DapHostMessage::LaunchFailed { message, .. } => {
+                    self.dap_host.shutdown_session();
+                    self.debug.reset_session();
+                    self.debug.report_error(message);
+                }
                 crate::dap_host::DapHostMessage::Terminated { .. } => {
-                    self.debug.dap_state = Some(DapState::Terminated);
-                    self.debug.running = false;
+                    self.dap_host.shutdown_session();
+                    self.debug.reset_session();
                     self.debug.status_message = "Debug session ended".to_owned();
-                    self.debug.threads.clear();
-                    self.debug.stack_frames.clear();
-                    self.debug.scopes.clear();
-                    self.debug.variables.clear();
                 }
             }
         }
     }
 
-    /// Starts a DAP debug session using the configured adapter and program.
+    /// Starts a DAP debug session using the selected profile or the manual fields.
     pub fn start_debug_session(&mut self) {
-        let adapter_name = self.debug.selected_adapter.clone();
-        let program = self.debug.program_path.trim().to_owned();
-        if program.is_empty() {
-            self.debug.status_message = "Program path is required".to_owned();
-            self.debug.console_lines.push("[error] Program path is required".to_owned());
+        if self.dap_host.has_session() {
             return;
         }
-
-        // Find the adapter spec.
-        let adapters = vsr_lsp::discover_debug_adapters();
-        let spec = adapters.iter().find(|a| a.spec.command == adapter_name);
-        let Some(discovered) = spec else {
-            self.debug.status_message = format!("Adapter '{adapter_name}' not found");
-            self.debug.console_lines.push(format!("[error] Adapter '{adapter_name}' not found"));
-            return;
+        let file = self.active_doc().and_then(|doc| doc.path.clone());
+        let result =
+            self.debug.launch.resolve(self.workspace_root.as_deref(), file.as_deref()).and_then(
+                |profile| match profile {
+                    Some(config) => Ok(config),
+                    None => self.debug.manual_config(self.workspace_root.as_deref()),
+                },
+            );
+        let (spec, config) = match result {
+            Ok(config) => config,
+            Err(error) => {
+                self.debug.report_error(error);
+                return;
+            }
         };
-        if !discovered.is_available() {
-            self.debug.status_message = format!("Adapter '{adapter_name}' not available on PATH");
-            self.debug
-                .console_lines
-                .push(format!("[error] Adapter '{adapter_name}' not available on PATH"));
+        if vsr_lsp::find_in_path(spec.command).is_none() {
+            self.debug.report_error(format!("Adapter '{}' not available on PATH", spec.command));
             return;
         }
-
-        let args: Vec<String> =
-            self.debug.args_text.split_whitespace().map(ToOwned::to_owned).collect();
-        let cwd = self.workspace_root.clone();
-        let config = DapLaunchConfig {
-            name: format!("Debug {}", program),
-            program: PathBuf::from(&program),
-            args,
-            cwd,
-            stop_on_entry: false,
-            env: Vec::new(),
-        };
-
-        self.debug.status_message = format!("Starting {adapter_name}...");
-        self.debug.console_lines.push(format!("Starting debug session with {adapter_name}"));
-        self.debug.console_lines.push(format!("Program: {program}"));
+        let breakpoints = self.debug_breakpoints();
+        self.debug.reset_session();
+        self.debug.dap_state = Some(DapState::Initializing);
+        self.debug.status_message = format!("Starting {}...", spec.command);
+        self.debug.console_lines.push(format!("Starting {} with {}", config.name, spec.command));
+        self.debug.console_lines.push(format!("Program: {}", config.program.display()));
         self.panel_visible = true;
         self.active_panel_tab = PanelTab::DebugConsole;
-        self.dap_host.start_session(&discovered.spec, config);
-        // Sync existing editor breakpoints once the session is established.
-        // They will be re-synced when the session reaches Ready state.
-        self.sync_all_breakpoints();
+        self.dap_host.start_session_with_breakpoints(spec, config, breakpoints);
     }
 
     /// Stops the current DAP debug session.
     pub fn stop_debug_session(&mut self) {
         self.dap_host.shutdown_session();
+        self.debug.reset_session();
         self.debug.status_message = "Stopping...".to_owned();
         self.debug.console_lines.push("[info] Stopping debug session".to_owned());
     }
@@ -3441,49 +3504,48 @@ impl VsrAppState {
         }
     }
 
-    /// Synchronizes editor breakpoints to the DAP session for a given file.
     /// Editor lines are zero-based; DAP lines are one-based.
-    pub fn sync_breakpoints_for_file(&mut self, path: &Path) {
-        if !self.dap_host.has_session() {
-            return;
-        }
-        let mut lines: Vec<usize> = self
-            .tabs
-            .iter()
-            .filter_map(|tab| match &tab.content {
-                TabContent::Editor(doc) if doc.path.as_deref() == Some(path) => {
-                    Some(doc.breakpoints.iter().map(|l| l + 1).collect::<Vec<usize>>())
+    fn debug_breakpoints(&self) -> BTreeMap<PathBuf, Vec<usize>> {
+        let mut breakpoints: BTreeMap<PathBuf, Vec<usize>> = BTreeMap::new();
+        for tab in &self.tabs {
+            if let TabContent::Editor(doc) = &tab.content {
+                if let Some(path) = doc.path.as_ref().filter(|_| !doc.breakpoints.is_empty()) {
+                    breakpoints
+                        .entry(path.clone())
+                        .or_default()
+                        .extend(doc.breakpoints.iter().map(|line| line + 1));
                 }
-                _ => None,
-            })
-            .flatten()
-            .collect();
-        lines.sort_unstable();
-        lines.dedup();
-        self.dap_host.set_breakpoints(path, &lines);
+            }
+        }
+        for lines in breakpoints.values_mut() {
+            lines.sort_unstable();
+            lines.dedup();
+        }
+        breakpoints
+    }
+
+    fn send_debug_breakpoints(&mut self, path: PathBuf, lines: Vec<usize>) {
+        if self.debug.dap_state == Some(DapState::Initializing) {
+            self.debug.pending_breakpoints.insert(path, lines);
+        } else {
+            self.dap_host.set_breakpoints(&path, &lines);
+        }
+    }
+
+    /// Sends an empty list when the last breakpoint is removed.
+    pub fn sync_breakpoints_for_file(&mut self, path: &Path) {
+        if self.dap_host.has_session() {
+            let lines = self.debug_breakpoints().remove(path).unwrap_or_default();
+            self.send_debug_breakpoints(path.to_path_buf(), lines);
+        }
     }
 
     /// Synchronizes all open editor breakpoints to the DAP session.
     pub fn sync_all_breakpoints(&mut self) {
-        if !self.dap_host.has_session() {
-            return;
-        }
-        let paths: Vec<PathBuf> = self
-            .tabs
-            .iter()
-            .filter_map(|tab| match &tab.content {
-                TabContent::Editor(doc) => {
-                    if doc.breakpoints.is_empty() {
-                        None
-                    } else {
-                        doc.path.clone()
-                    }
-                }
-                _ => None,
-            })
-            .collect();
-        for path in paths {
-            self.sync_breakpoints_for_file(&path);
+        if self.dap_host.has_session() {
+            for (path, lines) in self.debug_breakpoints() {
+                self.send_debug_breakpoints(path, lines);
+            }
         }
     }
 
@@ -3610,12 +3672,10 @@ fn split_globs(input: &str) -> Vec<String> {
 }
 
 fn detect_default_dap_adapter() -> String {
-    for candidate in ["lldb-dap", "codelldb", "gdb", "debugpy"] {
-        if vsr_lsp::find_in_path(candidate).is_some() {
-            return candidate.to_owned();
-        }
-    }
-    "lldb-dap".to_owned()
+    vsr_lsp::discover_debug_adapters()
+        .into_iter()
+        .find(|entry| entry.spec.uses_stdio() && entry.is_available())
+        .map_or_else(|| "lldb-dap".to_owned(), |entry| entry.spec.command.to_owned())
 }
 
 #[cfg(test)]
@@ -4214,6 +4274,76 @@ mod tests {
         assert!(state.debug.stack_frames.is_empty());
         assert!(state.debug.console_input.is_empty());
         assert!(!state.dap_host.has_session());
+    }
+
+    #[test]
+    fn debug_profiles_follow_workspace_and_never_autostart() {
+        let mut state = VsrAppState::new(None, LogBuffer::default()).expect("state init");
+        let first = tempfile::tempdir().expect("first workspace");
+        let second = tempfile::tempdir().expect("second workspace");
+        let settings = first.path().join(".vscode");
+        std::fs::create_dir(&settings).expect("settings folder");
+        std::fs::write(
+            settings.join("launch.json"),
+            r#"{"configurations":[{"name":"Current","type":"debugpy","request":"launch","program":"${file}"}]}"#,
+        ).expect("launch settings");
+        state.open_folder(first.path());
+        assert_eq!(state.debug.launch.names, ["Current"]);
+        assert!(!state.dap_host.has_session());
+        state.new_untitled_tab();
+        state.start_debug_session();
+        assert!(state.debug.status_message.contains("active file"));
+        assert!(!state.dap_host.has_session());
+        state.open_folder(second.path());
+        assert!(state.debug.launch.names.is_empty());
+        assert_eq!(state.debug.launch.selection, crate::launch::Selection::Automatic);
+        assert!(!state.dap_host.has_session());
+    }
+
+    #[test]
+    fn debug_stop_selects_the_event_thread_and_releases_the_session_on_failure() {
+        let mut state = VsrAppState::new(None, LogBuffer::default()).expect("state init");
+        let generation = state.dap_host.generation();
+        state
+            .dap_tx
+            .send(crate::dap_host::DapHostMessage::Event {
+                generation,
+                event: vsr_lsp::DapEvent {
+                    event: "stopped".to_owned(),
+                    body: serde_json::json!({"threadId": 9}),
+                },
+            })
+            .expect("stopped");
+        state
+            .dap_tx
+            .send(crate::dap_host::DapHostMessage::ThreadsReady {
+                generation,
+                threads: vec![
+                    DapThread { id: 1, name: "main".to_owned() },
+                    DapThread { id: 9, name: "worker".to_owned() },
+                ],
+            })
+            .expect("threads");
+        state.drain_dap_messages();
+        assert_eq!(state.debug.selected_thread, Some(9));
+        state
+            .dap_tx
+            .send(crate::dap_host::DapHostMessage::LaunchFailed {
+                generation,
+                message: "Invalid target".to_owned(),
+            })
+            .expect("launch failure");
+        state
+            .dap_tx
+            .send(crate::dap_host::DapHostMessage::StateChanged {
+                generation,
+                state: DapState::Running,
+            })
+            .expect("stale message");
+        state.drain_dap_messages();
+        assert_eq!(state.debug.status_message, "Invalid target");
+        assert_eq!(state.debug.selected_thread, None);
+        assert!(!state.debug.running);
     }
 
     #[test]

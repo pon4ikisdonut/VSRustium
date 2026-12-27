@@ -61,7 +61,7 @@ pub const DEFAULT_DEBUG_ADAPTERS: &[DebugAdapterSpec] = &[
     DebugAdapterSpec {
         id: "debugpy",
         display_name: "debugpy",
-        command: "debugpy",
+        command: "debugpy-adapter",
         args: &[],
         languages: &["python"],
     },
@@ -73,6 +73,14 @@ pub const DEFAULT_DEBUG_ADAPTERS: &[DebugAdapterSpec] = &[
         languages: &["go"],
     },
 ];
+
+impl DebugAdapterSpec {
+    /// The app's DAP transport uses the adapter's stdin/stdout pipes.
+    #[must_use]
+    pub fn uses_stdio(&self) -> bool {
+        !matches!(self.id, "codelldb" | "dlv")
+    }
+}
 
 /// Checks `PATH` for known debug adapters (`codelldb`, `lldb-dap`, `debugpy`, `dlv`).
 #[must_use]
@@ -230,7 +238,7 @@ pub struct DapSession {
 }
 
 impl DapSession {
-    /// Spawns a debug adapter subprocess (e.g. `lldb-dap`, `codelldb`, `debugpy`).
+    /// Spawns a stdio debug adapter subprocess (e.g. `lldb-dap`, `debugpy-adapter`).
     pub fn spawn(adapter_cmd: impl Into<String>, args: &[&str]) -> Result<Self, LspError> {
         let adapter_cmd = adapter_cmd.into();
         let mut command = Command::new(&adapter_cmd);
@@ -354,23 +362,17 @@ impl DapSession {
 
     /// Sends DAP `launch`.
     pub async fn launch(&self, config: &DapLaunchConfig) -> Result<Value, LspError> {
-        let env_map: serde_json::Map<String, Value> =
-            config.env.iter().map(|(k, v)| (k.clone(), Value::String(v.clone()))).collect();
-        let body = self
-            .request(
-                "launch",
-                json!({
-                    "name": config.name,
-                    "program": config.program.to_string_lossy(),
-                    "args": config.args,
-                    "cwd": config.cwd.as_ref().map(|p| p.to_string_lossy().to_string()),
-                    "stopOnEntry": config.stop_on_entry,
-                    "env": env_map
-                }),
-            )
-            .await?;
-        *self.state.lock().await = DapState::Running;
+        let body = self.request("launch", launch_arguments(config, &self.adapter_cmd)).await?;
+        let mut state = self.state.lock().await;
+        if *state == DapState::Ready {
+            *state = DapState::Running;
+        }
         Ok(body)
+    }
+
+    /// Signals that the client has finished sending its initial breakpoints.
+    pub async fn configuration_done(&self) -> Result<Value, LspError> {
+        self.request("configurationDone", json!({})).await
     }
 
     /// Sends DAP `setBreakpoints` for a single source file (plain line breakpoints).
@@ -628,6 +630,25 @@ impl DapSession {
     }
 }
 
+fn launch_arguments(config: &DapLaunchConfig, adapter: &str) -> Value {
+    let env: serde_json::Map<String, Value> =
+        config.env.iter().map(|(k, v)| (k.clone(), Value::String(v.clone()))).collect();
+    let mut args = json!({
+        "name": config.name,
+        "program": config.program.to_string_lossy(),
+        "args": config.args,
+        "stopOnEntry": config.stop_on_entry,
+        "env": env
+    });
+    if let Some(cwd) = &config.cwd {
+        args["cwd"] = json!(cwd.to_string_lossy());
+    }
+    if adapter == "debugpy-adapter" {
+        args["console"] = json!("internalConsole");
+    }
+    args
+}
+
 /// Serializes a DAP request envelope (`seq`, `type`, `command`, `arguments`).
 fn encode_dap_request(seq: i64, command: &str, arguments: Value) -> Result<Vec<u8>, LspError> {
     Ok(serde_json::to_vec(&json!({
@@ -712,7 +733,12 @@ async fn handle_dap_message(
                 "terminated" | "exited" => *state.lock().await = DapState::Terminated,
                 _ => {}
             }
-            let _ = events_tx.try_send(DapEvent { event, body });
+            let event = DapEvent { event, body };
+            if event.event == "output" {
+                let _ = events_tx.try_send(event);
+            } else {
+                let _ = events_tx.send(event).await;
+            }
         }
         _ => {}
     }
@@ -721,6 +747,29 @@ async fn handle_dap_message(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn launch_arguments_preserve_strings_and_omit_missing_cwd() {
+        let config = DapLaunchConfig {
+            name: "Run".into(),
+            program: PathBuf::from("script.py"),
+            args: vec!["a b".into(), "".into()],
+            cwd: None,
+            stop_on_entry: true,
+            env: vec![("KEY".into(), "x=y".into())],
+        };
+        assert_eq!(
+            launch_arguments(&config, "debugpy-adapter"),
+            json!({
+                "name":"Run", "program":"script.py", "args":["a b",""],
+                "stopOnEntry":true, "env":{"KEY":"x=y"}, "console":"internalConsole"
+            })
+        );
+        let config = DapLaunchConfig { cwd: Some(PathBuf::from("project")), ..config };
+        let args = launch_arguments(&config, "lldb-dap");
+        assert_eq!(args["cwd"], "project");
+        assert!(args.get("console").is_none());
+    }
 
     #[test]
     fn breakpoint_spec_json_omits_unset_optional_fields() {

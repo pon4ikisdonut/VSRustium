@@ -168,6 +168,7 @@ pub fn show(state: &mut VsrAppState, ui: &mut Ui, tab_idx: usize, is_primary: bo
         && state.editor_focused
         && !state.terminal_focused
         && !state.debug_console_focused
+        && !state.lsp_picker_open()
         && !state.find_bar.open
         && matches!(state.overlay, crate::state::Overlay::None);
 
@@ -1567,6 +1568,9 @@ fn handle_pointer_interaction(
             doc.toggle_fold(target_line);
         } else {
             doc.toggle_breakpoint(target_line);
+            if let Some(path) = doc.path.clone() {
+                state.sync_breakpoints_for_file(&path);
+            }
         }
         return;
     }

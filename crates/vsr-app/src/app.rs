@@ -299,11 +299,7 @@ fn keybinding_key(key: Key) -> String {
 
 /// Builds the context keys understood by VS Code-style `when` expressions.
 fn context_keys(state: &VsrAppState) -> ContextKeys {
-    let lsp_picker_open = state.signature_help.as_ref().is_some_and(|state| state.open)
-        || state.references_picker.is_some()
-        || state.rename_picker.is_some()
-        || state.code_action_picker.is_some()
-        || state.document_symbol_picker.is_some();
+    let lsp_picker_open = state.lsp_picker_open();
     let overlay_open = !matches!(state.overlay, Overlay::None) || lsp_picker_open;
     let terminal_focus = state.terminal_focused
         && state.panel_visible
@@ -322,6 +318,17 @@ fn context_keys(state: &VsrAppState) -> ContextKeys {
     let in_quick_open = matches!(state.overlay, Overlay::QuickOpen | Overlay::CommandPalette);
 
     let mut keys = ContextKeys::new()
+        .with_bool("inDebugMode", state.dap_host.has_session())
+        .with_str(
+            "debugState",
+            match (state.dap_host.has_session(), state.debug.dap_state) {
+                (false, _) => "inactive",
+                (true, Some(vsr_lsp::DapState::Stopped)) => "stopped",
+                (true, Some(vsr_lsp::DapState::Running)) => "running",
+                _ => "initializing",
+            },
+        )
+        .with_bool("parameterHintsVisible", state.signature_help.as_ref().is_some_and(|s| s.open))
         .with_bool("editorTextFocus", editor_focus)
         .with_bool("terminalFocus", terminal_focus)
         .with_bool("debugConsoleFocus", debug_console_focus)
@@ -698,6 +705,63 @@ mod tests {
         });
         state.active_tab = Some(1);
         state
+    }
+
+    #[test]
+    fn debug_keys_respect_session_state_terminal_and_custom_bindings() {
+        let state = state_with_open_editor();
+        let mut matcher = KeybindingMatcher::with_defaults();
+        let idle = context_keys(&state).with_bool("editorTextFocus", true);
+        let running = idle.clone().with_bool("inDebugMode", true).with_str("debugState", "running");
+        let stopped = running.clone().with_str("debugState", "stopped");
+        let dispatch = |matcher: &KeybindingMatcher, key, mods, context: &ContextKeys| {
+            find_dispatch(matcher, &[], &key_event_specs(key, mods), context)
+        };
+        let none = egui::Modifiers::NONE;
+        let shift = egui::Modifiers::SHIFT;
+        for (keys, key, mods, command) in [
+            (&idle, Key::F5, none, "workbench.action.debug.start"),
+            (&idle, Key::F11, none, "workbench.action.toggleFullScreen"),
+            (&idle, Key::F9, none, "editor.debug.action.toggleBreakpoint"),
+            (&stopped, Key::F5, none, "workbench.action.debug.continue"),
+            (&running, Key::F5, shift, "workbench.action.debug.stop"),
+            (&stopped, Key::F10, none, "workbench.action.debug.stepOver"),
+            (&stopped, Key::F11, none, "workbench.action.debug.stepInto"),
+            (&stopped, Key::F11, shift, "workbench.action.debug.stepOut"),
+            (
+                &idle,
+                Key::Space,
+                shift | egui::Modifiers::CTRL,
+                "editor.action.triggerSignatureHelp",
+            ),
+        ] {
+            assert!(vsr_core::find_command(command).is_some());
+            assert_eq!(
+                dispatch(&matcher, key, mods, keys),
+                Some(Dispatch::Command(command.to_owned()))
+            );
+            let terminal =
+                keys.clone().with_bool("terminalFocus", true).with_bool("editorTextFocus", false);
+            assert_eq!(dispatch(&matcher, key, mods, &terminal), None);
+        }
+        for key in [Key::F5, Key::F10, Key::F11] {
+            assert_eq!(dispatch(&matcher, key, none, &running), None);
+        }
+        matcher
+            .extend_from_jsonc(r#"[{"key":"f5","command":"-workbench.action.debug.start"}]"#)
+            .expect("custom keybinding");
+        assert_eq!(dispatch(&matcher, Key::F5, none, &idle), None);
+        assert!(dispatch(&matcher, Key::F5, none, &stopped).is_some());
+    }
+
+    #[test]
+    fn breakpoint_command_toggles_the_current_line() {
+        let mut state = state_with_open_editor();
+        let ctx = egui::Context::default();
+        for expected in [true, false] {
+            execute_command(&mut state, &ctx, "editor.debug.action.toggleBreakpoint");
+            assert_eq!(state.active_doc().expect("editor").breakpoints.contains(&0), expected);
+        }
     }
 
     #[test]

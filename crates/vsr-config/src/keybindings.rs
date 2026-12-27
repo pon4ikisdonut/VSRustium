@@ -163,7 +163,8 @@ impl KeybindingMatcher {
     /// Returns the default VS Code-compatible keybindings for VSRustium.
     #[must_use]
     pub fn with_defaults() -> Self {
-        let defaults: [(&str, &str, Option<&str>); 43] = [
+        let debug_stopped = Some("debugState == 'stopped' && !terminalFocus && !overlayVisible");
+        let defaults = [
             ("ctrl+shift+p", "workbench.action.showCommands", None),
             ("f1", "workbench.action.showCommands", None),
             ("ctrl+p", "workbench.action.quickOpen", None),
@@ -196,6 +197,7 @@ impl KeybindingMatcher {
             ("ctrl+shift+enter", "editor.action.insertLineBefore", Some("editorTextFocus")),
             ("ctrl+d", "editor.action.addSelectionToNextFindMatch", Some("editorTextFocus")),
             ("ctrl+space", "editor.action.triggerSuggest", Some("editorTextFocus")),
+            ("ctrl+shift+space", "editor.action.triggerSignatureHelp", Some("editorTextFocus")),
             ("ctrl+.", "editor.action.quickFix", Some("editorTextFocus")),
             ("f12", "editor.action.revealDefinition", Some("editorTextFocus")),
             ("f2", "editor.action.rename", Some("editorTextFocus")),
@@ -206,7 +208,26 @@ impl KeybindingMatcher {
             ("ctrl+shift+z", "redo", Some("editorTextFocus")),
             ("ctrl+a", "editor.action.selectAll", Some("editorTextFocus")),
             ("ctrl+k ctrl+t", "workbench.action.selectTheme", None),
-            ("f11", "workbench.action.toggleFullScreen", None),
+            (
+                "f5",
+                "workbench.action.debug.start",
+                Some("!inDebugMode && !terminalFocus && !overlayVisible"),
+            ),
+            ("f5", "workbench.action.debug.continue", debug_stopped),
+            (
+                "shift+f5",
+                "workbench.action.debug.stop",
+                Some("inDebugMode && !terminalFocus && !overlayVisible"),
+            ),
+            ("f9", "editor.debug.action.toggleBreakpoint", Some("editorTextFocus")),
+            ("f10", "workbench.action.debug.stepOver", debug_stopped),
+            ("f11", "workbench.action.debug.stepInto", debug_stopped),
+            ("shift+f11", "workbench.action.debug.stepOut", debug_stopped),
+            (
+                "f11",
+                "workbench.action.toggleFullScreen",
+                Some("!inDebugMode && !terminalFocus && !overlayVisible"),
+            ),
         ];
 
         let mut bindings: Vec<Keybinding> = defaults

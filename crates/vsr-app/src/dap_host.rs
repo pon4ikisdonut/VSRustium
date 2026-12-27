@@ -5,11 +5,12 @@
 //! dedicated mpsc channel tagged with a session generation ID so stale
 //! sessions are discarded by the consumer.
 
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use tokio::runtime::Runtime;
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, oneshot};
 use vsr_lsp::{
     DapBreakpoint, DapBreakpointSpec, DapEvaluateResult, DapEvent, DapLaunchConfig, DapScope,
     DapSession, DapStackFrame, DapState, DapThread, DapVariable, DebugAdapterSpec, LspError,
@@ -41,6 +42,8 @@ pub enum DapHostMessage {
     ControlResult { generation: u64, command: String, result: Result<(), String> },
     /// An error occurred during session setup or a request.
     Error { generation: u64, message: String },
+    /// Startup failed and the adapter must be released.
+    LaunchFailed { generation: u64, message: String },
     /// The session terminated (adapter exited or was shut down).
     Terminated { generation: u64 },
 }
@@ -53,6 +56,7 @@ pub enum DapHostMessage {
 pub struct DapHost {
     runtime: Arc<Runtime>,
     session: Option<Arc<DapSession>>,
+    session_task: Option<tokio::task::JoinHandle<()>>,
     generation: u64,
     tx: mpsc::UnboundedSender<DapHostMessage>,
     repaint_cb: Option<Arc<dyn Fn() + Send + Sync>>,
@@ -61,7 +65,7 @@ pub struct DapHost {
 impl DapHost {
     /// Creates an empty DAP host bound to the application Tokio runtime.
     pub fn new(runtime: Arc<Runtime>, tx: mpsc::UnboundedSender<DapHostMessage>) -> Self {
-        Self { runtime, session: None, generation: 0, tx, repaint_cb: None }
+        Self { runtime, session: None, session_task: None, generation: 0, tx, repaint_cb: None }
     }
 
     /// Updates the repaint callback invoked when DAP messages arrive.
@@ -88,24 +92,35 @@ impl DapHost {
     }
 
     /// Starts a new debug session with the given adapter spec and launch config.
-    ///
-    /// Spawns the adapter subprocess synchronously, stores the session, then
-    /// starts the event pump **before** `initialize`/`launch` so early events
-    /// are not missed. All subsequent messages carry the new generation ID;
-    /// any prior session is shut down first.
     pub fn start_session(&mut self, spec: &DebugAdapterSpec, config: DapLaunchConfig) {
-        // Shut down any existing session first (increments generation).
+        self.start_session_with_breakpoints(spec, config, BTreeMap::new());
+    }
+
+    /// The event pump must run during launch. Some adapters defer their launch
+    /// response until the client sends configurationDone.
+    pub fn start_session_with_breakpoints(
+        &mut self,
+        spec: &DebugAdapterSpec,
+        config: DapLaunchConfig,
+        breakpoints: BTreeMap<PathBuf, Vec<usize>>,
+    ) {
         self.shutdown_session();
-
-        self.generation += 1;
         let generation = self.generation;
-
-        // Spawn the adapter synchronously so we can store the session.
-        let adapter_args: Vec<&str> = spec.args.to_vec();
-        let session = match DapSession::spawn(spec.command, &adapter_args) {
-            Ok(s) => Arc::new(s),
+        if !spec.uses_stdio() {
+            let _ = self.tx.send(DapHostMessage::LaunchFailed {
+                generation,
+                message: format!("{} requires a TCP connection", spec.display_name),
+            });
+            if let Some(cb) = &self.repaint_cb {
+                cb();
+            }
+            return;
+        }
+        let _guard = self.runtime.enter();
+        let session = match DapSession::spawn(spec.command, spec.args) {
+            Ok(session) => Arc::new(session),
             Err(err) => {
-                let _ = self.tx.send(DapHostMessage::Error {
+                let _ = self.tx.send(DapHostMessage::LaunchFailed {
                     generation,
                     message: format!("failed to spawn adapter '{}': {err}", spec.command),
                 });
@@ -116,62 +131,60 @@ impl DapHost {
             }
         };
         self.session = Some(Arc::clone(&session));
-
         let tx = self.tx.clone();
         let repaint = self.repaint_cb.clone();
-        let runtime = Arc::clone(&self.runtime);
-
-        // Start the event pump BEFORE initialize/launch so early events
-        // (e.g. `initialized`, `output`) are captured. The pump is the sole
-        // caller of `next_event`.
-        let pump_session = Arc::clone(&session);
-        let pump_tx = tx.clone();
-        let pump_repaint = repaint.clone();
-        runtime.spawn(async move {
-            while let Some(event) = pump_session.next_event().await {
-                let is_term = matches!(event.event.as_str(), "terminated" | "exited");
-                let _ = pump_tx.send(DapHostMessage::Event { generation, event });
-                if is_term {
-                    let _ = pump_tx.send(DapHostMessage::Terminated { generation });
-                    break;
+        self.session_task = Some(self.runtime.spawn(async move {
+            let (initialized_tx, initialized_rx) = oneshot::channel();
+            let mut initialized_tx = Some(initialized_tx);
+            let startup =
+                configure_session(&session, &config, breakpoints, initialized_rx, &tx, generation);
+            tokio::pin!(startup);
+            let mut starting = true;
+            loop {
+                tokio::select! {
+                    result = &mut startup, if starting => {
+                        starting = false;
+                        if let Err(message) = result {
+                            let _ = tx.send(DapHostMessage::LaunchFailed { generation, message });
+                            break;
+                        }
+                        let state = session.state().await;
+                        let _ = tx.send(DapHostMessage::StateChanged { generation, state });
+                    }
+                    event = session.next_event() => {
+                        let Some(event) = event else {
+                            let message = if starting {
+                                DapHostMessage::LaunchFailed {
+                                    generation,
+                                    message: "Adapter disconnected during launch".to_owned(),
+                                }
+                            } else {
+                                DapHostMessage::Terminated { generation }
+                            };
+                            let _ = tx.send(message);
+                            break;
+                        };
+                        if event.event == "initialized" {
+                            if let Some(sender) = initialized_tx.take() {
+                                let _ = sender.send(());
+                            }
+                        }
+                        let terminated = matches!(event.event.as_str(), "terminated" | "exited");
+                        let _ = tx.send(DapHostMessage::Event { generation, event });
+                        if terminated {
+                            let _ = tx.send(DapHostMessage::Terminated { generation });
+                            break;
+                        }
+                    }
                 }
-                if let Some(cb) = &pump_repaint {
-                    cb();
-                }
-            }
-        });
-
-        // Now initialize and launch asynchronously.
-        runtime.spawn(async move {
-            if let Err(err) = session.initialize().await {
-                let _ = tx.send(DapHostMessage::Error {
-                    generation,
-                    message: format!("initialize failed: {err}"),
-                });
-                let _ = session.shutdown().await;
                 if let Some(cb) = &repaint {
                     cb();
                 }
-                return;
             }
-            let _ = tx.send(DapHostMessage::StateChanged { generation, state: DapState::Ready });
-
-            if let Err(err) = session.launch(&config).await {
-                let _ = tx.send(DapHostMessage::Error {
-                    generation,
-                    message: format!("launch failed: {err}"),
-                });
-                let _ = session.shutdown().await;
-                if let Some(cb) = &repaint {
-                    cb();
-                }
-                return;
-            }
-            let _ = tx.send(DapHostMessage::StateChanged { generation, state: DapState::Running });
             if let Some(cb) = &repaint {
                 cb();
             }
-        });
+        }));
     }
 
     /// Shuts down the current session, if any, and clears it.
@@ -179,6 +192,9 @@ impl DapHost {
     /// Increments the generation so any in-flight messages from the old
     /// session are treated as stale by the consumer.
     pub fn shutdown_session(&mut self) {
+        if let Some(task) = self.session_task.take() {
+            task.abort();
+        }
         if let Some(session) = self.session.take() {
             let old_gen = self.generation;
             self.generation += 1;
@@ -314,6 +330,7 @@ impl DapHost {
                     let _ =
                         tx.send(DapHostMessage::StackTraceReady { generation, thread_id, frames });
                 }
+                Err(_) if session.state().await != DapState::Stopped => {}
                 Err(err) => {
                     let _ = tx.send(DapHostMessage::Error {
                         generation,
@@ -344,6 +361,7 @@ impl DapHost {
                 Ok(scopes) => {
                     let _ = tx.send(DapHostMessage::ScopesReady { generation, frame_id, scopes });
                 }
+                Err(_) if session.state().await != DapState::Stopped => {}
                 Err(err) => {
                     let _ = tx.send(DapHostMessage::Error {
                         generation,
@@ -378,6 +396,7 @@ impl DapHost {
                         variables: vars,
                     });
                 }
+                Err(_) if session.state().await != DapState::Stopped => {}
                 Err(err) => {
                     let _ = tx.send(DapHostMessage::Error {
                         generation,
@@ -503,6 +522,47 @@ impl DapHost {
     }
 }
 
+async fn configure_session(
+    session: &DapSession,
+    config: &DapLaunchConfig,
+    breakpoints: BTreeMap<PathBuf, Vec<usize>>,
+    initialized: oneshot::Receiver<()>,
+    tx: &mpsc::UnboundedSender<DapHostMessage>,
+    generation: u64,
+) -> Result<(), String> {
+    let capabilities =
+        session.initialize().await.map_err(|err| format!("initialize failed: {err}"))?;
+    let supports_done = capabilities["supportsConfigurationDoneRequest"].as_bool() == Some(true);
+    let launch =
+        async { session.launch(config).await.map_err(|err| format!("launch failed: {err}")) };
+    let configure = async {
+        if !supports_done && breakpoints.is_empty() {
+            return Ok(());
+        }
+        tokio::time::timeout(std::time::Duration::from_secs(10), initialized)
+            .await
+            .map_err(|_| "Timed out waiting for the adapter's initialized event".to_owned())?
+            .map_err(|_| "Adapter disconnected during initialization".to_owned())?;
+        for (source_path, lines) in breakpoints {
+            let breakpoints = session
+                .set_breakpoints(&source_path, &lines)
+                .await
+                .map_err(|err| format!("setBreakpoints failed: {err}"))?;
+            let _ =
+                tx.send(DapHostMessage::BreakpointsSet { generation, source_path, breakpoints });
+        }
+        if supports_done {
+            session
+                .configuration_done()
+                .await
+                .map_err(|err| format!("configurationDone failed: {err}"))?;
+        }
+        Ok(())
+    };
+    tokio::try_join!(launch, configure)?;
+    Ok(())
+}
+
 impl Drop for DapHost {
     fn drop(&mut self) {
         self.shutdown();
@@ -517,6 +577,91 @@ mod tests {
         Arc::new(
             tokio::runtime::Builder::new_current_thread().enable_all().build().expect("runtime"),
         )
+    }
+
+    #[test]
+    fn launch_waits_for_configuration_done_and_preserves_early_stop() {
+        const ADAPTER: &str = r#"
+import json, sys
+def read(command):
+    length = int(sys.stdin.buffer.readline().split(b':')[1])
+    assert not sys.stdin.buffer.readline().strip()
+    request = json.loads(sys.stdin.buffer.read(length))
+    assert request['command'] == command
+    return request
+def send(**msg):
+    data = json.dumps(msg).encode()
+    sys.stdout.buffer.write(b'Content-Length: %d\r\n\r\n' % len(data) + data)
+    sys.stdout.buffer.flush()
+def respond(req, body={}):
+    send(type='response', success=True, request_seq=req['seq'], body=body)
+respond(read('initialize'), {'supportsConfigurationDoneRequest': True})
+launch = read('launch')
+assert launch['arguments']['args'] == ['a b']
+assert launch['arguments']['env'] == {'K': 'V'}
+assert launch['arguments']['stopOnEntry']
+send(type='event', event='initialized')
+bp = read('setBreakpoints')
+assert bp['arguments']['breakpoints'] == [{'line': 7}]
+respond(bp, {'breakpoints':[{'line': 7, 'verified': True}]})
+respond(read('configurationDone'))
+send(type='event', event='stopped', body={'threadId': 9})
+respond(launch)
+respond(read('disconnect'))
+"#;
+        let spec = DebugAdapterSpec {
+            id: "mock",
+            display_name: "Mock",
+            command: "python3",
+            args: &["-u", "-c", ADAPTER],
+            languages: &[],
+        };
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let runtime = make_runtime();
+        let mut host = DapHost::new(runtime.clone(), tx);
+        host.start_session_with_breakpoints(
+            &spec,
+            DapLaunchConfig {
+                name: "Run".into(),
+                program: "app".into(),
+                cwd: None,
+                args: vec!["a b".into()],
+                env: vec![("K".into(), "V".into())],
+                stop_on_entry: true,
+            },
+            BTreeMap::from([(PathBuf::from("src.rs"), vec![7])]),
+        );
+        runtime.block_on(async {
+            tokio::time::timeout(std::time::Duration::from_secs(5), async {
+                let mut stopped = false;
+                let mut configured = false;
+                let mut launched = false;
+                while let Some(message) = rx.recv().await {
+                    match message {
+                        DapHostMessage::BreakpointsSet { breakpoints, .. } => {
+                            configured = breakpoints[0].verified;
+                        }
+                        DapHostMessage::Event { event, .. } if event.event == "stopped" => {
+                            stopped = event.body["threadId"] == 9;
+                        }
+                        DapHostMessage::StateChanged { state, .. } => {
+                            assert_eq!(state, DapState::Stopped);
+                            launched = true;
+                        }
+                        DapHostMessage::LaunchFailed { message, .. } => panic!("{message}"),
+                        _ => {}
+                    }
+                    if stopped && launched {
+                        break;
+                    }
+                }
+                assert!(configured && stopped && launched);
+                let session = host.session().expect("session");
+                session.shutdown().await.expect("shutdown");
+            })
+            .await
+            .expect("mock DAP timeout");
+        });
     }
 
     #[test]
