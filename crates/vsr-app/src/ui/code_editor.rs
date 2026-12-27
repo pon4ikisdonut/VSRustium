@@ -299,6 +299,14 @@ pub fn show(state: &mut VsrAppState, ui: &mut Ui, tab_idx: usize, is_primary: bo
 
     // Handle keyboard editing when focused (and track edits for LSP didChange + incremental syntax)
     let version_before = doc_ver;
+    if is_primary {
+        if !has_focus {
+            state.signature_help = None;
+            state.completion_popup.open = false;
+        } else {
+            handle_hint_keys(state, ui);
+        }
+    }
     // Pointer movement after scrolling must not reveal the caret and undo the scroll.
     if has_focus
         && ui.input(|i| {
@@ -337,6 +345,32 @@ pub fn show(state: &mut VsrAppState, ui: &mut Ui, tab_idx: usize, is_primary: bo
                 );
             }
         }
+    }
+
+    // Queue the trigger after didChange so the server sees the inserted text.
+    if has_focus && doc.cursors.len() == 1 && doc.path.is_some() {
+        let typed = ui.input(|i| typed_character(&i.events));
+        let active = state.signature_help.as_ref().is_some_and(|s| s.open);
+        if let Some(ch) = typed {
+            if post_ver != version_before
+                && state
+                    .settings
+                    .extra
+                    .get("editor.parameterHints.enabled")
+                    .and_then(serde_json::Value::as_bool)
+                    != Some(false)
+                && state
+                    .lsp_host
+                    .client(doc_lang)
+                    .is_some_and(|client| client.triggers_signature_help(ch, active))
+            {
+                state.request_signature_help();
+            } else if matches!(ch, ')' | ']' | '}' | ';') {
+                state.signature_help = None;
+            }
+        }
+    } else if is_primary {
+        state.signature_help = None;
     }
 
     // Compute byte offsets after input. For large files the highlighter sees
@@ -1041,6 +1075,58 @@ fn show_hover_popup(state: &mut VsrAppState, ui: &mut Ui, editor_rect: Rect) {
     }
 }
 
+/// Only direct text entry triggers parameter hints. Paste and IME batches
+/// can contain arbitrary code and must not trigger on an internal delimiter.
+fn typed_character(events: &[Event]) -> Option<char> {
+    for event in events.iter().rev() {
+        match event {
+            Event::Text(text) => {
+                let mut chars = text.chars();
+                let ch = chars.next()?;
+                return chars.next().is_none().then_some(ch);
+            }
+            Event::Paste(_) | Event::Cut => return None,
+            _ => {}
+        }
+    }
+    None
+}
+
+fn handle_hint_keys(state: &mut VsrAppState, ui: &Ui) {
+    let Some(hint) = state.signature_help.as_ref() else { return };
+    let current = state.active_doc().and_then(|d| d.path.as_ref()) == Some(&hint.path);
+    if !current
+        || !hint.open
+        || ui.input(|i| i.key_pressed(Key::Escape) || i.pointer.primary_clicked())
+    {
+        state.signature_help = None;
+        return;
+    }
+    if state.completion_popup.open {
+        return;
+    }
+    if let Some(help) = state.signature_help.as_mut().and_then(|hint| hint.help.as_mut()) {
+        let count = help.signatures.len();
+        if count > 1 {
+            ui.input_mut(|input| {
+                let index = help.active_signature.min(count - 1);
+                if input.consume_key(Modifiers::NONE, Key::ArrowDown) {
+                    help.active_signature = (index + 1) % count;
+                } else if input.consume_key(Modifiers::NONE, Key::ArrowUp) {
+                    help.active_signature = (index + count - 1) % count;
+                }
+            });
+        }
+    }
+    if ui.input(|i| {
+        [Key::ArrowUp, Key::ArrowDown, Key::Home, Key::End, Key::PageUp, Key::PageDown]
+            .iter()
+            .any(|key| i.key_pressed(*key))
+    }) {
+        state.signature_help = None;
+    }
+}
+
 fn show_signature_help_popup(
     state: &mut VsrAppState,
     ui: &mut Ui,
@@ -1051,7 +1137,7 @@ fn show_signature_help_popup(
     first_line: usize,
 ) {
     let p = state.palette.clone();
-    let Some(mut sig_state) = state.signature_help.clone() else {
+    let Some(sig_state) = state.signature_help.as_ref() else {
         return;
     };
     if sig_state.loading {
@@ -1066,7 +1152,10 @@ fn show_signature_help_popup(
             .unwrap_or(first_line);
         let y = (editor_rect.top()
             + ((cursor_line.saturating_sub(first_line) + 1) as f32) * line_height)
-            .clamp(editor_rect.top() + 8.0, editor_rect.bottom() - 40.0);
+            .clamp(
+                editor_rect.top() + 8.0,
+                (editor_rect.bottom() - 40.0).max(editor_rect.top() + 8.0),
+            );
         let pos = pos2(editor_rect.left() + gutter_w + 24.0, y);
         egui::Area::new(ui.id().with("lsp_signature_help_loading"))
             .fixed_pos(pos)
@@ -1087,31 +1176,17 @@ fn show_signature_help_popup(
             });
         return;
     }
-    let Some(help) = sig_state.help.clone() else {
-        if sig_state.error.is_some() || !sig_state.open {
-            state.signature_help = None;
-        }
-        return;
-    };
-    if help.signatures.is_empty() {
+    let Some(help) = sig_state.help.as_ref().filter(|h| !h.signatures.is_empty()) else {
         state.signature_help = None;
         return;
-    }
-
-    // Keyboard handling: Escape dismisses, arrows navigate signatures
-    let mut close = ui.input(|i| i.key_pressed(Key::Escape));
-    if ui.input(|i| i.key_pressed(Key::ArrowDown)) && help.signatures.len() > 1 {
-        sig_state.help.as_mut().unwrap().active_signature =
-            (help.active_signature + 1) % help.signatures.len();
-    }
-    if ui.input(|i| i.key_pressed(Key::ArrowUp)) && help.signatures.len() > 1 {
-        let len = help.signatures.len();
-        sig_state.help.as_mut().unwrap().active_signature = (help.active_signature + len - 1) % len;
-    }
-
+    };
+    let mut close = false;
     let active_sig_idx = help.active_signature.min(help.signatures.len() - 1);
     let active_sig = &help.signatures[active_sig_idx];
-    let active_param = help.active_parameter.min(active_sig.parameters.len().saturating_sub(1));
+    let active_param = active_sig
+        .active_parameter
+        .unwrap_or(help.active_parameter)
+        .min(active_sig.parameters.len().saturating_sub(1));
 
     // Position near the editor cursor (below the current line)
     let cursor_line = state
@@ -1234,8 +1309,6 @@ fn show_signature_help_popup(
 
     if close {
         state.signature_help = None;
-    } else {
-        state.signature_help = Some(sig_state);
     }
 }
 
@@ -1445,6 +1518,21 @@ fn handle_keyboard_input(
     for event in events {
         state.validate_snippet_session(tab_idx);
 
+        // Completion navigation belongs to the popup. Do not move the cursor
+        // or insert a newline before applying the selected completion.
+        if state.completion_popup.open
+            && !state.completion_popup.items.is_empty()
+            && matches!(
+                &event,
+                Event::Key {
+                    key: Key::ArrowUp | Key::ArrowDown | Key::Enter | Key::Escape,
+                    pressed: true,
+                    ..
+                }
+            )
+        {
+            continue;
+        }
         // The completion popup is painted after keyboard editing. Leave its
         // Tab event untouched so it can accept the selected completion instead
         // of indenting or expanding a snippet.
@@ -1836,6 +1924,14 @@ mod tests {
 
     /// Monospace cell width of the default 14pt editor font (~8.4px).
     const DEFAULT_CHAR_WIDTH: f32 = 8.4;
+
+    #[test]
+    fn signature_triggers_only_use_direct_entry() {
+        assert_eq!(typed_character(&[Event::Text("(".into())]), Some('('));
+        assert_eq!(typed_character(&[Event::Text("a(".into())]), None);
+        assert_eq!(typed_character(&[Event::Text("(".into()), Event::Paste(",".into())]), None);
+        assert_eq!(typed_character(&[Event::Text("🔥".into())]), Some('🔥'));
+    }
 
     #[test]
     fn minimap_column_width_scales_with_cell_width_and_scale() {
