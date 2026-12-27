@@ -118,6 +118,8 @@ Build `dev` from source to try these changes. The [stable downloads](https://git
 
 **Folder exclusions** — In a saved or multi-folder workspace, set `"files.exclude": {"src/generated": true}` in one folder’s `.vscode/settings.json` to hide the directory in Explorer, Quick Open, search and replace previews. Set an inherited pattern to `false` to reveal it in just that folder. Search panel exclusions still apply. Project scans continue to skip `.git`, `target` and `node_modules` and respect ignore files.
 
+**Watch expressions** — During a debugging session, expand **Watch** in Run and Debug. Add an expression while stopped, select another stack frame, then step to see its new value. Use **Apply** to confirm edits. Expressions can call functions or change program state. A failed expression shows its own error. The list clears when the session ends.
+
 ### New in 0.2.1
 
 Workspace Replace All now applies only the lines shown in its preview. Older versions could also replace across a line break. If you use regular expressions across a workspace, upgrade before applying changes.

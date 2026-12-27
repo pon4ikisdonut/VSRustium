@@ -14,7 +14,7 @@ type Sources = BTreeMap<PathBuf, Vec<DapBreakpointSpec>>;
 
 pub(super) enum Request {
     Replace(PathBuf, Vec<DapBreakpointSpec>),
-    Control(&'static str, i64),
+    Control(&'static str, i64, u64),
 }
 
 pub(super) struct Requests {
@@ -126,7 +126,7 @@ impl Request {
             Self::Replace(path, specs) => install(session, generation, capabilities, path, specs)
                 .await
                 .unwrap_or_else(|message| DapHostMessage::Error { generation, message }),
-            Self::Control(command, thread) => {
+            Self::Control(command, thread, revision) => {
                 let result = match command {
                     "continue" => session.continue_exec(thread).await,
                     "next" => session.step_over(thread).await,
@@ -142,6 +142,7 @@ impl Request {
                 };
                 DapHostMessage::ControlResult {
                     generation,
+                    revision,
                     command: command.into(),
                     result: result.map(|_| ()).map_err(|e| e.to_string()),
                 }

@@ -37,6 +37,7 @@ use crate::theme::ThemePalette;
 pub(crate) mod breakpoints;
 mod saving;
 mod split;
+pub(crate) mod watches;
 
 /// Active view shown in the Primary Side Bar.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -573,6 +574,9 @@ pub struct HoverPopupState {
 pub struct DebugPanelState {
     pub(crate) launch: crate::launch::LaunchProfiles,
     pub(crate) breakpoints: breakpoints::State,
+    pub(crate) watches: watches::Watches,
+    revision: u64,
+    resume_pending: bool,
     pub selected_adapter: String,
     pub program_path: String,
     pub args_text: String,
@@ -629,6 +633,7 @@ impl DebugPanelState {
     }
 
     fn clear_frames(&mut self) {
+        self.watches.invalidate();
         self.selected_frame = None;
         self.stack_frames.clear();
         self.scopes.clear();
@@ -636,7 +641,18 @@ impl DebugPanelState {
         self.expanded_vars.clear();
     }
 
+    fn resumed(&mut self) {
+        self.resume_pending = false;
+        self.running = true;
+        self.dap_state = Some(DapState::Running);
+        self.status_message = "DAP state: Running".to_owned();
+        self.clear_frames();
+    }
+
     fn reset_session(&mut self) {
+        self.watches = watches::Watches::default();
+        self.revision = 0;
+        self.resume_pending = false;
         self.running = false;
         self.dap_state = Some(DapState::Terminated);
         self.threads.clear();
@@ -3472,6 +3488,7 @@ impl VsrAppState {
                 | crate::dap_host::DapHostMessage::ScopesReady { generation, .. }
                 | crate::dap_host::DapHostMessage::VariablesReady { generation, .. }
                 | crate::dap_host::DapHostMessage::EvaluateReady { generation, .. }
+                | crate::dap_host::DapHostMessage::WatchReady { generation, .. }
                 | crate::dap_host::DapHostMessage::ControlResult { generation, .. }
                 | crate::dap_host::DapHostMessage::Error { generation, .. }
                 | crate::dap_host::DapHostMessage::LaunchFailed { generation, .. }
@@ -3483,6 +3500,21 @@ impl VsrAppState {
             if generation != self.dap_host.generation() {
                 continue;
             }
+            // A thread, frame or variablesReference can be reused at the very
+            // next stop, including a stop before the adapter replies to step.
+            match &msg {
+                crate::dap_host::DapHostMessage::ThreadsReady { revision, .. }
+                | crate::dap_host::DapHostMessage::StackTraceReady { revision, .. }
+                | crate::dap_host::DapHostMessage::ScopesReady { revision, .. }
+                | crate::dap_host::DapHostMessage::VariablesReady { revision, .. }
+                | crate::dap_host::DapHostMessage::WatchReady { revision, .. }
+                    if *revision != self.debug.revision
+                        || *revision != self.dap_host.revision() =>
+                {
+                    continue;
+                }
+                _ => {}
+            }
             match msg {
                 crate::dap_host::DapHostMessage::StateChanged { state, .. } => {
                     self.debug.dap_state = Some(state);
@@ -3492,7 +3524,7 @@ impl VsrAppState {
                         self.dap_host.request_threads();
                     }
                 }
-                crate::dap_host::DapHostMessage::Event { event, .. } => {
+                crate::dap_host::DapHostMessage::Event { event, revision, .. } => {
                     if event.event != "output" {
                         self.debug
                             .console_lines
@@ -3500,24 +3532,27 @@ impl VsrAppState {
                     }
                     match event.event.as_str() {
                         "stopped" => {
+                            self.debug.revision = revision;
+                            self.debug.resume_pending = false;
                             self.debug.dap_state = Some(DapState::Stopped);
                             self.debug.running = true;
                             self.debug.status_message = "DAP state: Stopped".to_owned();
                             self.debug.selected_thread = event.body["threadId"].as_i64();
+                            self.debug.threads.clear();
                             self.debug.clear_frames();
-                            self.dap_host.request_threads();
-                            if let Some(tid) = self.debug.selected_thread {
-                                self.dap_host.request_stack_trace(tid);
+                            if self.debug_paused() {
+                                self.dap_host.request_threads();
+                                if let Some(tid) = self.debug.selected_thread {
+                                    self.dap_host.request_stack_trace(tid);
+                                }
                             }
                         }
                         "continued" => {
-                            self.debug.dap_state = Some(DapState::Running);
-                            self.debug.status_message = "DAP state: Running".to_owned();
-                            self.debug.clear_frames();
+                            self.debug.revision = revision;
+                            self.debug.resumed();
                         }
                         "terminated" | "exited" => {
-                            self.debug.dap_state = Some(DapState::Terminated);
-                            self.debug.running = false;
+                            self.debug.reset_session();
                             self.debug.status_message = "Debug session terminated".to_owned();
                         }
                         "output" if event.body["category"] != "telemetry" => {
@@ -3541,20 +3576,20 @@ impl VsrAppState {
                     if self.debug.selected_thread.is_none() {
                         if let Some(t) = self.debug.threads.first() {
                             self.debug.selected_thread = Some(t.id);
-                            if self.debug.dap_state == Some(DapState::Stopped) {
+                            if self.debug_paused() {
                                 self.dap_host.request_stack_trace(t.id);
                             }
                         }
                     }
                 }
                 crate::dap_host::DapHostMessage::StackTraceReady { thread_id, frames, .. } => {
-                    if self.debug.dap_state == Some(DapState::Stopped)
+                    if self.debug_paused()
                         && self.debug.selected_thread == Some(thread_id)
+                        && self.debug.selected_frame.is_none()
                     {
                         self.debug.stack_frames = frames;
                         if let Some(frame) = self.debug.stack_frames.first() {
-                            self.debug.selected_frame = Some(frame.id);
-                            self.dap_host.request_scopes(frame.id);
+                            self.select_debug_frame(frame.id);
                         }
                     }
                 }
@@ -3585,7 +3620,33 @@ impl VsrAppState {
                     };
                     self.debug.console_lines.push(result_str);
                 }
-                crate::dap_host::DapHostMessage::ControlResult { command, result, .. } => {
+                crate::dap_host::DapHostMessage::WatchReady { ticket, result, .. } => {
+                    if self.debug_paused() && self.debug.selected_frame.is_some() {
+                        self.debug.watches.receive(&ticket, result);
+                    }
+                }
+                crate::dap_host::DapHostMessage::ControlResult {
+                    command,
+                    revision,
+                    result,
+                    ..
+                } => {
+                    // A successful resume need not emit a continued event.
+                    // A newer stop always takes precedence over a late reply.
+                    if command != "pause"
+                        && self.debug.resume_pending
+                        && revision == self.debug.revision
+                        && revision == self.dap_host.revision()
+                    {
+                        self.debug.resume_pending = false;
+                        if result.is_ok() {
+                            self.debug.resumed();
+                        } else if self.debug.selected_frame.is_none() {
+                            if let Some(thread) = self.debug.selected_thread {
+                                self.dap_host.request_stack_trace(thread);
+                            }
+                        }
+                    }
                     match result {
                         Ok(()) => {
                             self.debug.console_lines.push(format!("[{command}] OK"));
@@ -3611,6 +3672,7 @@ impl VsrAppState {
                 }
             }
         }
+        self.dispatch_watch();
     }
 
     /// Starts a DAP debug session using the selected profile or the manual fields.
@@ -3688,16 +3750,19 @@ impl VsrAppState {
             self.debug.console_lines.push(format!("[error] No thread selected for {command}"));
             return;
         };
-        match command {
-            "continue" => self.dap_host.continue_exec(tid),
-            "next" => self.dap_host.step_over(tid),
-            "stepIn" => self.dap_host.step_in(tid),
-            "stepOut" => self.dap_host.step_out(tid),
-            "pause" => self.dap_host.pause(tid),
-            _ => {
-                self.debug.console_lines.push(format!("[error] Unknown command: {command}"));
+        let commands = ["continue", "next", "stepIn", "stepOut", "pause"];
+        let Some(command) = commands.into_iter().find(|name| *name == command) else {
+            self.debug.console_lines.push(format!("[error] Unknown command: {command}"));
+            return;
+        };
+        if command != "pause" {
+            if !self.debug_paused() || !self.dap_host.has_session() {
+                return;
             }
+            self.debug.resume_pending = true;
+            self.debug.watches.invalidate();
         }
+        self.dap_host.control_at(command, tid, self.debug.revision);
     }
 
     /// Computes total `(errors, warnings)` across open documents and workspace diagnostics.
@@ -4572,6 +4637,7 @@ mod tests {
             .dap_tx
             .send(crate::dap_host::DapHostMessage::Event {
                 generation,
+                revision: 0,
                 event: vsr_lsp::DapEvent {
                     event: "stopped".to_owned(),
                     body: serde_json::json!({"threadId": 9}),
@@ -4582,6 +4648,7 @@ mod tests {
             .dap_tx
             .send(crate::dap_host::DapHostMessage::ThreadsReady {
                 generation,
+                revision: 0,
                 threads: vec![
                     DapThread { id: 1, name: "main".to_owned() },
                     DapThread { id: 9, name: "worker".to_owned() },

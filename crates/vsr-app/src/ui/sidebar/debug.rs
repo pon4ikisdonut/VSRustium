@@ -1,4 +1,5 @@
 mod breakpoints;
+mod watches;
 
 use egui::{Align2, ComboBox, FontId, Response, TextEdit, UiBuilder};
 use vsr_lsp::{DapState, DiscoveredDebugAdapter};
@@ -40,6 +41,7 @@ pub(super) fn show_debug(state: &mut VsrAppState, ui: &mut Ui) {
     ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
         if active {
             super::panel_message(ui, &state.debug.status_message);
+            watches::list(state, ui, &p);
             if section(ui, &p, "VARIABLES", 0.0).0 {
                 for scope in &state.debug.scopes {
                     if variable(ui, state, &p, 0, &scope.name, scope.variables_reference) {
@@ -253,7 +255,7 @@ fn adapters(state: &mut VsrAppState, ui: &mut Ui, p: &ThemePalette) {
 
 fn toolbar(state: &mut VsrAppState, ui: &mut Ui, p: &ThemePalette) {
     let stopped = state.debug.dap_state == Some(DapState::Stopped);
-    let ready = state.debug.selected_thread.is_some();
+    let ready = state.debug.selected_thread.is_some() && (!stopped || state.debug_paused());
     let (_, rect) = ui.allocate_space(vec2(ui.available_width(), 26.0));
     let mut bar = ui.new_child(
         UiBuilder::new().max_rect(rect).layout(egui::Layout::left_to_right(egui::Align::Center)),
@@ -315,22 +317,22 @@ fn item(
 }
 
 fn call_stack(state: &mut VsrAppState, ui: &mut Ui, p: &ThemePalette) {
-    let debug = &mut state.debug;
+    let debug = &state.debug;
+    let mut choice = None;
     for thread in &debug.threads {
         let selected = debug.selected_thread == Some(thread.id);
         if item(ui, p, 0, '\u{ea7a}', &thread.name, selected, 0.0).clicked()
             && !selected
             && debug.dap_state == Some(DapState::Stopped)
         {
-            debug.selected_thread = Some(thread.id);
-            debug.stack_frames.clear();
-            debug.selected_frame = None;
-            debug.scopes.clear();
-            debug.variables.clear();
-            debug.expanded_vars.clear();
-            state.dap_host.request_stack_trace(thread.id);
+            choice = Some(thread.id);
         }
     }
+    if let Some(thread) = choice {
+        state.select_debug_thread(thread);
+        return;
+    }
+    let mut frame_id = None;
     let mut location = None;
     for frame in &debug.stack_frames {
         let name = frame
@@ -341,14 +343,13 @@ fn call_stack(state: &mut VsrAppState, ui: &mut Ui, p: &ThemePalette) {
             .unwrap_or_else(|| frame.name.clone());
         if item(ui, p, 1, '\u{eb8b}', &name, debug.selected_frame == Some(frame.id), 0.0).clicked()
         {
-            debug.selected_frame = Some(frame.id);
-            debug.scopes.clear();
-            debug.variables.clear();
-            debug.expanded_vars.clear();
-            state.dap_host.request_scopes(frame.id);
+            frame_id = Some(frame.id);
             location =
                 frame.source_path.as_ref().map(|path| (path.clone(), frame.line, frame.column));
         }
+    }
+    if let Some(frame) = frame_id {
+        state.select_debug_frame(frame);
     }
     if let Some((path, line, column)) = location {
         state.open_file_at(&path, line, column);

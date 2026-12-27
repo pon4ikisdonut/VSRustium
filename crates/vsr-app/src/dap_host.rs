@@ -10,7 +10,8 @@ use breakpoints::{Request, Requests};
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Weak};
 
 use tokio::runtime::Runtime;
 use tokio::sync::{mpsc, oneshot};
@@ -34,7 +35,7 @@ pub enum DapHostMessage {
     /// Session lifecycle state changed.
     StateChanged { generation: u64, state: DapState },
     /// A debug adapter event was received (e.g. `stopped`, `continued`).
-    Event { generation: u64, event: DapEvent },
+    Event { generation: u64, revision: u64, event: DapEvent },
     /// Result of `setBreakpoints`.
     BreakpointsSet {
         generation: u64,
@@ -43,17 +44,29 @@ pub enum DapHostMessage {
         breakpoints: Vec<DapBreakpoint>,
     },
     /// Result of `threads`.
-    ThreadsReady { generation: u64, threads: Vec<DapThread> },
+    ThreadsReady { generation: u64, revision: u64, threads: Vec<DapThread> },
     /// Result of `stackTrace`.
-    StackTraceReady { generation: u64, thread_id: i64, frames: Vec<DapStackFrame> },
+    StackTraceReady { generation: u64, revision: u64, thread_id: i64, frames: Vec<DapStackFrame> },
     /// Result of `scopes`.
-    ScopesReady { generation: u64, frame_id: i64, scopes: Vec<DapScope> },
+    ScopesReady { generation: u64, revision: u64, frame_id: i64, scopes: Vec<DapScope> },
     /// Result of `variables`.
-    VariablesReady { generation: u64, variables_reference: i64, variables: Vec<DapVariable> },
+    VariablesReady {
+        generation: u64,
+        revision: u64,
+        variables_reference: i64,
+        variables: Vec<DapVariable>,
+    },
     /// Result of `evaluate` (Debug Console REPL).
     EvaluateReady { generation: u64, expression: String, result: DapEvaluateResult },
+    /// One watch row owns the ticket, even for errors. Never echo it to the REPL.
+    WatchReady {
+        generation: u64,
+        revision: u64,
+        ticket: Weak<()>,
+        result: Result<DapEvaluateResult, String>,
+    },
     /// Result of a control request (`continue`, `stepOver`, `stepIn`, `stepOut`, `pause`).
-    ControlResult { generation: u64, command: String, result: Result<(), String> },
+    ControlResult { generation: u64, revision: u64, command: String, result: Result<(), String> },
     /// An error occurred during session setup or a request.
     Error { generation: u64, message: String },
     /// Startup failed and the adapter must be released.
@@ -73,6 +86,10 @@ pub struct DapHost {
     session_task: Option<tokio::task::JoinHandle<()>>,
     requests: Option<mpsc::UnboundedSender<Request>>,
     generation: u64,
+    // Adapters can reuse thread and frame IDs at consecutive stops. The event
+    // pump invalidates prior work even while the UI has yet to drain its queue.
+    revision: Arc<AtomicU64>,
+    watch_gate: Arc<tokio::sync::Mutex<()>>,
     tx: mpsc::UnboundedSender<DapHostMessage>,
     repaint_cb: Option<Arc<dyn Fn() + Send + Sync>>,
 }
@@ -86,6 +103,8 @@ impl DapHost {
             session_task: None,
             requests: None,
             generation: 0,
+            revision: Arc::default(),
+            watch_gate: Arc::default(),
             tx,
             repaint_cb: None,
         }
@@ -100,6 +119,10 @@ impl DapHost {
     #[must_use]
     pub fn generation(&self) -> u64 {
         self.generation
+    }
+
+    pub(crate) fn revision(&self) -> u64 {
+        self.revision.load(Ordering::Acquire)
     }
 
     /// Returns whether an active session exists.
@@ -171,12 +194,12 @@ impl DapHost {
         self.session = Some(Arc::clone(&session));
         let (requests, mut queue) = Requests::new(breakpoints);
         self.requests = Some(requests);
+        let lifecycle = self.revision.clone();
         let tx = self.tx.clone();
         let repaint = self.repaint_cb.clone();
         self.session_task = Some(self.runtime.spawn(async move {
             let (initialized_tx, initialized_rx) = oneshot::channel();
             let mut initialized_tx = Some(initialized_tx);
-            use std::sync::atomic::{AtomicBool, Ordering};
             let starting = AtomicBool::new(true);
             let controller = async {
                 let capabilities = configure_session(
@@ -196,6 +219,10 @@ impl DapHost {
                     cb();
                 }
                 while let Some(request) = queue.recv().await {
+                    if matches!(&request, Request::Control(_, _, issued) if *issued != lifecycle.load(Ordering::Acquire)) {
+                        // Never run a queued step or continue against a later stop.
+                        continue;
+                    }
                     let reply = request.execute(&session, generation, &capabilities).await;
                     let _ = tx.send(reply);
                     if let Some(cb) = &repaint {
@@ -232,7 +259,11 @@ impl DapHost {
                             }
                         }
                         let terminated = matches!(event.event.as_str(), "terminated" | "exited");
-                        let _ = tx.send(DapHostMessage::Event { generation, event });
+                        if terminated || matches!(event.event.as_str(), "stopped" | "continued") {
+                            lifecycle.fetch_add(1, Ordering::AcqRel);
+                        }
+                        let revision = lifecycle.load(Ordering::Acquire);
+                        let _ = tx.send(DapHostMessage::Event { generation, revision, event });
                         if terminated {
                             let _ = tx.send(DapHostMessage::Terminated { generation });
                             break;
@@ -254,6 +285,9 @@ impl DapHost {
     /// Increments the generation so any in-flight messages from the old
     /// session are treated as stale by the consumer.
     pub fn shutdown_session(&mut self) {
+        self.revision.fetch_add(1, Ordering::AcqRel);
+        self.revision = Arc::default();
+        self.watch_gate = Arc::default();
         self.requests = None;
         if let Some(task) = self.session_task.take() {
             task.abort();
@@ -301,12 +335,13 @@ impl DapHost {
             return;
         };
         let generation = self.generation;
+        let revision = self.revision();
         let tx = self.tx.clone();
         let repaint = self.repaint_cb.clone();
         self.runtime.spawn(async move {
             match session.threads().await {
                 Ok(threads) => {
-                    let _ = tx.send(DapHostMessage::ThreadsReady { generation, threads });
+                    let _ = tx.send(DapHostMessage::ThreadsReady { generation, revision, threads });
                 }
                 Err(err) => {
                     let _ = tx.send(DapHostMessage::Error {
@@ -331,13 +366,18 @@ impl DapHost {
             return;
         };
         let generation = self.generation;
+        let revision = self.revision();
         let tx = self.tx.clone();
         let repaint = self.repaint_cb.clone();
         self.runtime.spawn(async move {
             match session.stack_trace(thread_id).await {
                 Ok(frames) => {
-                    let _ =
-                        tx.send(DapHostMessage::StackTraceReady { generation, thread_id, frames });
+                    let _ = tx.send(DapHostMessage::StackTraceReady {
+                        generation,
+                        revision,
+                        thread_id,
+                        frames,
+                    });
                 }
                 Err(_) if session.state().await != DapState::Stopped => {}
                 Err(err) => {
@@ -363,12 +403,18 @@ impl DapHost {
             return;
         };
         let generation = self.generation;
+        let revision = self.revision();
         let tx = self.tx.clone();
         let repaint = self.repaint_cb.clone();
         self.runtime.spawn(async move {
             match session.scopes(frame_id).await {
                 Ok(scopes) => {
-                    let _ = tx.send(DapHostMessage::ScopesReady { generation, frame_id, scopes });
+                    let _ = tx.send(DapHostMessage::ScopesReady {
+                        generation,
+                        revision,
+                        frame_id,
+                        scopes,
+                    });
                 }
                 Err(_) if session.state().await != DapState::Stopped => {}
                 Err(err) => {
@@ -394,6 +440,7 @@ impl DapHost {
             return;
         };
         let generation = self.generation;
+        let revision = self.revision();
         let tx = self.tx.clone();
         let repaint = self.repaint_cb.clone();
         self.runtime.spawn(async move {
@@ -401,6 +448,7 @@ impl DapHost {
                 Ok(vars) => {
                     let _ = tx.send(DapHostMessage::VariablesReady {
                         generation,
+                        revision,
                         variables_reference,
                         variables: vars,
                     });
@@ -455,25 +503,71 @@ impl DapHost {
         });
     }
 
+    /// Serialize watch evaluations separately from execution controls. A slow
+    /// watch must not leave a continue or step waiting in the same queue.
+    pub(crate) fn evaluate_watch(
+        &self,
+        expression: String,
+        frame_id: i64,
+        revision: u64,
+        ticket: Weak<()>,
+    ) {
+        let Some(session) = self.session.clone() else { return };
+        let generation = self.generation;
+        let lifecycle = self.revision.clone();
+        let gate = self.watch_gate.clone();
+        let tx = self.tx.clone();
+        let repaint = self.repaint_cb.clone();
+        self.runtime.spawn(async move {
+            let _guard = gate.lock().await;
+            let current =
+                || lifecycle.load(Ordering::Acquire) == revision && ticket.strong_count() != 0;
+            if !current() {
+                return;
+            }
+            let result = if session.state().await == DapState::Stopped && current() {
+                session
+                    .evaluate(&expression, Some(frame_id), Some("watch"))
+                    .await
+                    .map_err(|error| error.to_string())
+            } else {
+                Err("The debugger is no longer paused.".to_owned())
+            };
+            if current() {
+                let _ =
+                    tx.send(DapHostMessage::WatchReady { generation, revision, ticket, result });
+                if let Some(cb) = &repaint {
+                    cb();
+                }
+            }
+        });
+    }
+
+    /// The UI must use the revision it displayed even if a new stop arrives
+    /// between handling a click and putting the command on the queue.
+    pub(crate) fn control_at(&self, command: &'static str, thread_id: i64, revision: u64) {
+        self.enqueue(Request::Control(command, thread_id, revision));
+    }
+
     /// Continues execution after all preceding breakpoint updates.
     pub fn continue_exec(&self, thread_id: i64) {
-        self.enqueue(Request::Control("continue", thread_id));
+        self.control_at("continue", thread_id, self.revision());
     }
 
     pub fn step_over(&self, thread_id: i64) {
-        self.enqueue(Request::Control("next", thread_id));
+        self.control_at("next", thread_id, self.revision());
     }
 
     pub fn step_in(&self, thread_id: i64) {
-        self.enqueue(Request::Control("stepIn", thread_id));
+        self.control_at("stepIn", thread_id, self.revision());
     }
 
     pub fn step_out(&self, thread_id: i64) {
-        self.enqueue(Request::Control("stepOut", thread_id));
+        self.control_at("stepOut", thread_id, self.revision());
     }
 
     pub fn pause(&self, thread_id: i64) {
-        self.enqueue(Request::Control("pause", thread_id));
+        self.control_at("pause", thread_id, self.revision());
     }
 
     /// Cleanly shuts down the active session and releases all resources.
@@ -685,10 +779,12 @@ respond(read('disconnect'))
         let (tx, mut rx) = mpsc::unbounded_channel();
         let _ = tx.send(DapHostMessage::Event {
             generation: 1,
+            revision: 1,
             event: DapEvent { event: "stopped".to_string(), body: serde_json::json!({}) },
         });
         let _ = tx.send(DapHostMessage::Event {
             generation: 2,
+            revision: 1,
             event: DapEvent { event: "stopped".to_string(), body: serde_json::json!({}) },
         });
 
