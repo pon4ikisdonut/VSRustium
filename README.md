@@ -10,31 +10,40 @@ VSRustium is an independent, native reimplementation of the VS Code workbench an
 
 ## Windows x64 portable builds
 
-Download the [Windows x64 ZIP](https://github.com/pon4ikisdonut/VSRustium/releases/download/v0.1.6/vsrustium-0.1.6-windows-x86_64.zip) and its [SHA-256 checksum](https://github.com/pon4ikisdonut/VSRustium/releases/download/v0.1.6/vsrustium-0.1.6-windows-x86_64.zip.sha256). Extract the ZIP and launch `vsr-app.exe`. No installer is required. Settings and recovery files use your Windows user profile.
+Download the [Windows x64 ZIP](https://github.com/pon4ikisdonut/VSRustium/releases/download/v0.2.0/vsrustium-0.2.0-windows-x86_64.zip) and its [SHA-256 checksum](https://github.com/pon4ikisdonut/VSRustium/releases/download/v0.2.0/vsrustium-0.2.0-windows-x86_64.zip.sha256). Extract the ZIP and launch `vsr-app.exe`. No installer is required. Settings and recovery files use your Windows user profile. Verify the download with `Get-FileHash .\vsrustium-0.2.0-windows-x86_64.zip -Algorithm SHA256` and compare the result with the checksum before extracting.
 
 For development snapshots, select a [packaging run on dev](https://github.com/pon4ikisdonut/VSRustium/actions/workflows/ci.yml?query=branch%3Adev) and look for the Windows x86_64 artifact with the version and commit in its name. Download the artifact while signed in to GitHub. Extract the artifact and then the portable ZIP inside it. Regular checks do not create an archive.
 
 ## Install on Linux
 
-Download a package from [GitHub Releases](https://github.com/pon4ikisdonut/VSRustium/releases/latest). These commands install version 0.1.6 on x86-64 with glibc 2.43 or newer.
+Choose a Linux file from [VSRustium 0.2.0](https://github.com/pon4ikisdonut/VSRustium/releases/tag/v0.2.0). These builds target x86-64 with glibc 2.36 or newer. Save `SHA256SUMS` in the same directory and run `sha256sum --ignore-missing --check SHA256SUMS`. Check that your chosen file reports `OK` before running it.
 
 **Arch Linux and Artix Linux**
 
 ```sh
-sudo pacman -U ./vsrustium-0.1.6-1-x86_64.pkg.tar.zst
+sudo pacman -U ./vsrustium-0.2.0-1-x86_64.pkg.tar.zst
 ```
 
 **Debian and Ubuntu**
 
 ```sh
-sudo apt install ./vsrustium_0.1.6_amd64.deb
+sudo apt install ./vsrustium_0.2.0_amd64.deb
 ```
 
-Run `vsr-app .` in your project directory. For the standalone binary, run `chmod +x vsr-app` once and launch it with `./vsr-app .`. To rebuild the Arch package from the release, run `makepkg` in [packaging/arch](packaging/arch).
+Run `vsr-app .` in your project directory. For the standalone binary, run `chmod +x vsr-app` once and launch it with `./vsr-app .`. To rebuild the Arch package, download `PKGBUILD` from the same release and run `makepkg` in a fresh directory as an ordinary user.
+
+**AppImage**
+
+```sh
+chmod +x vsrustium-0.2.0-x86_64.AppImage
+./vsrustium-0.2.0-x86_64.AppImage .
+```
+
+If FUSE is unavailable, use `./vsrustium-0.2.0-x86_64.AppImage --appimage-extract-and-run .`. The desktop still requires a graphical session and the system graphics libraries.
 
 ## Build on macOS
 
-These steps build the v0.1.6 desktop executable for Apple Silicon or Intel. Use a native Terminal session. On Apple Silicon, `uname -m` should print `arm64`. On Intel it should print `x86_64`.
+These steps build the v0.2.0 desktop executable for Apple Silicon or Intel. Use a native Terminal session. On Apple Silicon, `uname -m` should print `arm64`. On Intel it should print `x86_64`.
 
 **1. Install the build tools.** If the Xcode Command Line Tools are missing, run the following command and finish the installer before continuing.
 
@@ -49,18 +58,18 @@ curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh
 . "$HOME/.cargo/env"
 ```
 
-**3. Build and verify the release.** Run these commands in the same Terminal window. To build the latest development version instead, replace `--branch v0.1.6` with `--branch dev`.
+**3. Build and verify the release.** Run these commands in the same Terminal window. To build the latest development version instead, replace `--branch v0.2.0` with `--branch dev`.
 
 ```sh
 rustc --version
-git clone --branch v0.1.6 https://github.com/pon4ikisdonut/VSRustium.git
+git clone --branch v0.2.0 https://github.com/pon4ikisdonut/VSRustium.git
 cd VSRustium
 cargo build --locked --release -p vsr-app
 ./target/release/vsr-app --version
 ./target/release/vsr-app --smoke-test
 ```
 
-Expect `VSRustium 0.1.6` and a line starting with `OK`. If you set `CARGO_TARGET_DIR`, use that directory in place of `target`.
+Expect `VSRustium 0.2.0` and a line starting with `OK`. If you set `CARGO_TARGET_DIR`, use that directory in place of `target`.
 
 **4. Launch the editor.** The build produces a native executable. It does not create a signed `.app` bundle or a `.dmg` installer. Run the following to open the cloned repository, or replace `.` with the path to another project.
 
@@ -72,22 +81,22 @@ Expect `VSRustium 0.1.6` and a line starting with `OK`. If you set `CARGO_TARGET
 
 The interface is drawn with Rust’s `egui` and `eframe`. The text editor uses a Ropey buffer and Tree-sitter syntax highlighting. Familiar shortcuts, JSONC configuration, local Git, terminals, language servers and debugging work today. Some language servers require their own runtimes.
 
-**Estimated non-AI workflow coverage is 67.5% on dev.** The [20-workflow checklist](docs/PARITY.md) gives one point for an everyday workflow, half a point for partial support and zero for a prototype or missing workflow. The total is 7 + 13 × 0.5 = 13.5 out of 20. The [main snapshot at 8cc3c02](https://github.com/pon4ikisdonut/VSRustium/tree/8cc3c0207b73d0568d621c034add1356ca54c346) scored 62.5% and release 0.1.6 scored 52.5%. The estimate measures breadth. It cannot predict extension compatibility, reliability or visual fidelity.
+**Estimated non-AI workflow coverage is 67.5% for 0.2.0 on dev.** The [20-workflow checklist](docs/PARITY.md) gives one point for an everyday workflow, half a point for partial support and zero for a prototype or missing workflow. The total is 7 + 13 × 0.5 = 13.5 out of 20. The [main snapshot at 8cc3c02](https://github.com/pon4ikisdonut/VSRustium/tree/8cc3c0207b73d0568d621c034add1356ca54c346) scored 62.5% and release 0.1.6 scored 52.5%. The estimate measures breadth. It cannot predict extension compatibility, reliability or visual fidelity.
 
 | Status | Workflows |
 | --- | --- |
 | Usable for everyday work · 7 | Single-folder navigation, text editing, workspace search and replace, local Git operations, integrated terminals, theme switching, settings and shortcuts |
 | Partial · 13 | Language intelligence, debugging, build tasks, conflict resolution, extension execution, notebooks, remote editing, multi-root workspaces, Test Explorer, Marketplace installation, Dev Containers, profiles, manual settings sync |
 
-Profiles and selective settings sync each account for half a point on dev. Cloud sync, remote extension execution, arbitrary editor groups, a full three-way merge editor, extension test adapters and webviews remain missing. See the [roadmap](TODO.md) for acceptance criteria.
+Profiles and selective settings sync each account for half a point in 0.2.0. Cloud sync, remote extension execution, arbitrary editor groups, a full three-way merge editor, extension test adapters and webviews remain missing. See the [roadmap](TODO.md) for acceptance criteria.
 
-### New on dev since 0.1.6
+### New in 0.2.0
 
 **Check for application updates** — Use **Help → Check for Updates** or the Command Palette. On desktop the default is a background check five seconds after startup, then daily, shared by windows in the same profile. The only endpoint is this project's public GitHub Releases API. The request uses system curl and sends the installed version and an optional cache validator. No project files, paths or credentials are required.
 
 Set `"update.mode": "manual"` in **User** settings for on-demand checks or `"none"` to disable them. Workspace settings cannot change this policy. The notification shows the stable release, platform download size when known and plain-text notes. **Remind Me Later** waits a day. **Skip This Version** applies only to that version and can be undone through a manual check. Missing platform files and network failures are retried after 15 minutes. GitHub rate limits can extend the wait. **View Release** opens the official page. Downloading, verifying, installing and restarting are still manual. [Release verification](docs/update-signing.md) describes the offline checks. This build has no enrolled project signing key, so it cannot authenticate a signed bundle.
 
-**Run tasks from different folders** — On `dev`, choose **Terminal → Run Task** or press **Ctrl+Shift+B** for build tasks. Filter by folder or label, check the exact command, working directory and environment, then authorize that run. Each folder contributes `.vscode/tasks.json`. Saved workspaces also contribute their `tasks` object. A workspace-level task defaults to the first folder. Use `${workspaceFolder:API}` for the folder named API or `${fileWorkspaceFolder}` for the active document’s folder. A changed definition requires a new preview. Process and shell tasks support platform overrides. Custom shells and task dependencies remain unsupported.
+**Run tasks from different folders** — Choose **Terminal → Run Task** or press **Ctrl+Shift+B** for build tasks. Filter by folder or label, check the exact command, working directory and environment, then authorize that run. Each folder contributes `.vscode/tasks.json`. Saved workspaces also contribute their `tasks` object. A workspace-level task defaults to the first folder. Use `${workspaceFolder:API}` for the folder named API or `${fileWorkspaceFolder}` for the active document’s folder. A changed definition requires a new preview. Process and shell tasks support platform overrides. Custom shells and task dependencies remain unsupported.
 
 **Profiles** — Use **File → Preferences → Profiles** or the Accounts menu to open a separate window. Each profile has its own settings, shortcuts, snippets, managed extensions, history and recovery data. `vsr-app --profile "Work" .` opens the profile or creates it if missing. Profiles share your OS permissions and files on disk.
 
@@ -115,7 +124,7 @@ For **JS / TS · node:test**, install Node.js 22.18+ with built-in TypeScript su
 
 **Extension installation and updates** — Choose **Extensions → Browse Marketplace** to search Open VSX with system `curl` or choose **Install from VSIX** for a local archive. Online searches and explicit update checks send the query or extension ID to Open VSX. Registry downloads require a matching SHA-256 checksum. This detects a corrupted download but cannot authenticate a publisher. Signature verification and automatic updates are unavailable.
 
-On `dev`, select a VSRustium-managed extension to **Disable**, **Enable**, **Uninstall** or **Check for Updates**. Review replacements before applying. Stop an active extension host in every window before changing its package. An update keeps a disabled package disabled. The original directory is restored if the replacement cannot be moved into place, with a recovery path reported if restoration itself fails. External VS Code installations are read-only. Running CommonJS code always requires separate approval and uses your account permissions. Review required dependencies separately from optional extension packs. Missing, disabled or cyclic requirements can block activation. Look up each package separately before installation.
+Select a VSRustium-managed extension to **Disable**, **Enable**, **Uninstall** or **Check for Updates**. Review replacements before applying. Stop an active extension host in every window before changing its package. An update keeps a disabled package disabled. The original directory is restored if the replacement cannot be moved into place, with a recovery path reported if restoration itself fails. External VS Code installations are read-only. Running CommonJS code always requires separate approval and uses your account permissions. Review required dependencies separately from optional extension packs. Missing, disabled or cyclic requirements can block activation. Look up each package separately before installation.
 
 **Dev Containers** — Install Docker and the Dev Container CLI (`npm install -g @devcontainers/cli`). Put both on PATH and start Docker. In **Terminal → Dev Containers**, review the folder configuration before confirming trust. Configuration scripts can run on the host. Choose **Start Container** and check terminal output. Reopen the panel to inspect matching containers, status and published ports. Select a running container and choose **Open Container Terminal** for a single shell or **Use for New Terminals** for this folder. Test Explorer requires a separate **Run in Dev Container** choice and trust confirmation. Changing the selected container resets the test session.
 
@@ -142,7 +151,7 @@ To reconnect, start the stopped container and open a fresh terminal. **Use Local
 
 Choose **File → Preferences → Import Color Theme** or search for **Import Color Theme** in the Command Palette. Select a self-contained VS Code JSON or JSONC theme up to 4 MiB. VSRustium copies the theme to its local extension directory. Choose a unique name. For themes with relative includes, use a complete declarative extension folder instead.
 
-Try [Borealis](https://github.com/pon4ikisdonut/VSRustium/blob/v0.1.6/docs/themes/Borealis.json). Switch themes with **Ctrl+K Ctrl+T** or the Settings dropdown.
+Try [Borealis](https://github.com/pon4ikisdonut/VSRustium/blob/v0.2.0/docs/themes/Borealis.json). Switch themes with **Ctrl+K Ctrl+T** or the Settings dropdown.
 
 ![Borealis theme in VSRustium](docs/themes/Borealis.png)
 
@@ -326,6 +335,8 @@ Place `.json` or `.code-snippets` files in the snippets directory before startin
 | Save / save all | `Ctrl+S` / `Ctrl+K S` |
 | Find / replace in editor | `Ctrl+F` / `Ctrl+H` |
 | Toggle line / block comment | `Ctrl+/` / `Ctrl+Shift+A` |
+| Go to the beginning or end of the document | `Ctrl+Home` / `Ctrl+End`, add `Shift` to select |
+| Toggle indentation or column zero / move to the end of each line | `Home` / `End` |
 | Delete / select line | `Ctrl+Shift+K` / `Ctrl+L` |
 | Insert line below / above | `Ctrl+Enter` / `Ctrl+Shift+Enter` |
 | Undo / redo | `Ctrl+Z` / `Ctrl+Y` |
@@ -343,7 +354,7 @@ Place `.json` or `.code-snippets` files in the snippets directory before startin
 
 [GitHub Actions](.github/workflows/ci.yml) checks pushes and pull requests to `dev` and `main`. Linux checks formatting, Clippy, workspace tests, each crate independently, packaging fixtures and the headless CLI. A separate Linux job checks the minimum Rust version. macOS and Windows check all targets, run tests and exercise the CLI.
 
-A `[BUILD]` marker in the head commit of a branch push, a version tag or a manual CI run requests packages. Both build jobs use the same checked-in Cargo version and Git commit. Neither waits for macOS. The Windows job checks the portable ZIP and its SHA-256. Linux builds on Debian 12, compares the Debian executable, builds and checks a reproducible AppImage, then builds the Arch/Artix package in a disposable Arch container. The PKGBUILD pins the Debian package checksum. Clean Debian 12, Ubuntu 24.04, Arch and Artix containers install the packages and run the installed binary and AppImage as an ordinary user. Release artifacts include the commit in their names. Publishing a stable release is a separate maintainer action.
+A `[BUILD]` marker in the head commit of a branch push, a version tag or a manual CI run requests packages. Both build jobs use the same checked-in Cargo version and Git commit. Neither waits for macOS. The Windows job checks the portable ZIP and its SHA-256. Linux builds on Debian 12, exercises keyboard edits and interrupted-session recovery under Xvfb, compares the Debian executable, builds and checks a reproducible AppImage, then builds the Arch/Artix package in a disposable Arch container. The PKGBUILD pins the Debian package checksum. Clean Debian 12, Ubuntu 24.04, Arch and Artix containers install the packages and run the installed binary and AppImage as an ordinary user. Release artifacts include the commit in their names. Publishing a stable release is a separate maintainer action.
 
 ## Architecture
 

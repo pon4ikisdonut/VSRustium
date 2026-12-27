@@ -13,7 +13,7 @@ Multiply total points by five to obtain a percentage. Test counts, release forma
 | [v0.1.6](https://github.com/pon4ikisdonut/VSRustium/releases/tag/v0.1.6) | 7 | 7 | 6 | 10.5 | 52.5% |
 | [main at 8cc3c02](https://github.com/pon4ikisdonut/VSRustium/tree/8cc3c0207b73d0568d621c034add1356ca54c346) | 7 | 11 | 2 | 12.5 | 62.5% |
 | [dev after local profiles](https://github.com/pon4ikisdonut/VSRustium/commit/15883a9) | 7 | 12 | 1 | 13 | 65% |
-| [dev with manual settings sync](https://github.com/pon4ikisdonut/VSRustium/commit/25d875d) | 7 | 13 | 0 | 13.5 | **67.5%** |
+| [0.2.0 · manual settings sync on dev](https://github.com/pon4ikisdonut/VSRustium/commit/25d875d) | 7 | 13 | 0 | 13.5 | **67.5%** |
 
 Multi-root workspaces, Test Explorer, Marketplace installation and Dev Containers each moved from missing to partial on main. Local profiles and selective sync through a user-managed file each add another half point on dev. The latter score requires a working two-profile round trip and a refusal to overwrite a change made after preview. A user who requires an integrated cloud service should count sync as missing for their own assessment.
 

@@ -1,6 +1,8 @@
 # Changelog
 
-## [Unreleased](https://github.com/pon4ikisdonut/VSRustium/compare/v0.1.6...dev)
+## [Unreleased](https://github.com/pon4ikisdonut/VSRustium/compare/v0.2.0...dev)
+
+## [0.2.0](https://github.com/pon4ikisdonut/VSRustium/compare/v0.1.6...v0.2.0) — 2026-12-27
 
 ### Project readiness
 
@@ -26,6 +28,8 @@ Estimated non-AI workflow coverage is **67.5%**, up **15 percentage points** fro
 
 ### Fixed
 
+- Restore `Ctrl+Home` and `Ctrl+End` navigation and Shift selection across documents. Keep secondary cursors on Home and End, toggle the indentation with Home and reveal the caret on long lines.
+
 - Guard saves against stale contents, concurrent writers and collisions with another open document. Preserve recovery drafts when disabling Hot Exit. Keep modified buffers available after a failed save.
 - Restart language server sessions after workspace changes, resend unsaved documents and ignore stale formatting replies. Reject outdated task and debug previews.
 - Keep same-named files in different repositories separate. Retain commit drafts on failure. Avoid reopening an outdated folder list from the profile picker.
@@ -39,7 +43,7 @@ Estimated non-AI workflow coverage is **67.5%**, up **15 percentage points** fro
 ### Distribution
 
 - Build Windows and Linux from one checked-in version and revision. A marked build or version tag requests packaging. Ordinary pushes run verification. macOS source checks run independently of packaging.
-- Build Linux packages on Debian 12. Added a reproducible AppImage and clean, unprivileged launch checks on Debian 12, Ubuntu 24.04, Arch and Artix. The PKGBUILD pins the Debian asset.
+- Build Linux packages on Debian 12. Exercise keyboard edits and recovery after process interruption in a dedicated X11 window. Added a reproducible AppImage and clean, unprivileged launch checks on Debian 12, Ubuntu 24.04, Arch and Artix. The PKGBUILD pins the Debian asset.
 - Added an offline release audit and Ed25519 verification tools. The project public key has yet to be enrolled. Use the manual downloads and checksums. Automatic installation remains unavailable.
 
 ### Known limitations
@@ -54,7 +58,19 @@ Estimated non-AI workflow coverage is **67.5%**, up **15 percentage points** fro
 
 Account-based background sync, a remote extension host, webviews, extension test adapters, full three-way merge editing, arbitrary editor groups, rich notebook output and verified in-app installation remain open. See the [roadmap](TODO.md).
 
-See [usage and limitations](README.md#new-on-dev-since-016) for steps and examples.
+### Downloads
+
+The [0.2.0 release](https://github.com/pon4ikisdonut/VSRustium/releases/tag/v0.2.0) targets Windows x64 and Linux x86_64 with glibc 2.36 or newer. macOS users can [build from source](README.md#build-on-macos).
+
+| Platform | Files |
+| --- | --- |
+| Windows | [Portable ZIP](https://github.com/pon4ikisdonut/VSRustium/releases/download/v0.2.0/vsrustium-0.2.0-windows-x86_64.zip) · [SHA-256](https://github.com/pon4ikisdonut/VSRustium/releases/download/v0.2.0/vsrustium-0.2.0-windows-x86_64.zip.sha256) |
+| Debian and Ubuntu | [amd64 package](https://github.com/pon4ikisdonut/VSRustium/releases/download/v0.2.0/vsrustium_0.2.0_amd64.deb) |
+| Arch and Artix | [x86_64 package](https://github.com/pon4ikisdonut/VSRustium/releases/download/v0.2.0/vsrustium-0.2.0-1-x86_64.pkg.tar.zst) · [PKGBUILD](https://github.com/pon4ikisdonut/VSRustium/releases/download/v0.2.0/PKGBUILD) |
+| Linux portable | [AppImage](https://github.com/pon4ikisdonut/VSRustium/releases/download/v0.2.0/vsrustium-0.2.0-x86_64.AppImage) · [Standalone executable](https://github.com/pon4ikisdonut/VSRustium/releases/download/v0.2.0/vsr-app) |
+| Linux checksums | [SHA256SUMS](https://github.com/pon4ikisdonut/VSRustium/releases/download/v0.2.0/SHA256SUMS) |
+
+See [usage and limitations](README.md#new-in-020) for steps and examples.
 
 ## [0.1.6](https://github.com/pon4ikisdonut/VSRustium/compare/v0.1.5...v0.1.6) — 2026-12-27
 
