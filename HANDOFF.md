@@ -12,15 +12,17 @@ The product is a native Rust workbench inspired by VS Code, designed for respons
 
 | Baseline | Verified state |
 | --- | --- |
-| Previous stable release | [v0.1.6](https://github.com/pon4ikisdonut/VSRustium/releases/tag/v0.1.6) at `a195b8a`. Windows x64 portable and Linux x86_64 including Debian and Arch/Artix. |
-| Release candidate | `0.2.0` on `dev`. Use [the release checklist](#stable-release-checklist), verify the tagged packages, compare hashes and record the published release before updating the checked-in Arch recipe. |
+| Latest stable release | [v0.1.6](https://github.com/pon4ikisdonut/VSRustium/releases/tag/v0.1.6) at `a195b8a`. Windows x64 portable and Linux x86_64 including Debian and Arch/Artix. |
+| Release hold | Preserve the [v0.2.0 tag](https://github.com/pon4ikisdonut/VSRustium/tree/v0.2.0) at 718b766. No GitHub Release was published. A post-tag regex test reproduced an unreviewed cross-line replacement. The fix on dev applies the exact preview. Recheck, package and tag a fresh 0.2.1 using [the release checklist](#stable-release-checklist). |
 | Workbench | [4bdb234](https://github.com/pon4ikisdonut/VSRustium/commit/4bdb234) handles Ctrl+Home, Ctrl+End, extended selections and multiple carets. [6bd0c29](https://github.com/pon4ikisdonut/VSRustium/commit/6bd0c29) fixed profile selection and stale folders. [7324047](https://github.com/pon4ikisdonut/VSRustium/commit/7324047) synchronizes a Windows mock-mount test with Git and the watcher. [99a13de](https://github.com/pon4ikisdonut/VSRustium/commit/99a13de) adds Linux startup measurements. |
-| CI | [99a13de](https://github.com/pon4ikisdonut/VSRustium/actions/runs/52162411838) and [7324047](https://github.com/pon4ikisdonut/VSRustium/actions/runs/52162259693) passed Linux, Windows, macOS and Rust 1.91. Some macOS arm64 jobs waited for capacity. Check each job before reporting a green run. |
-| Local verification | The first 0.2.0 preflight passed 529 Windows GNU and 539 Linux tests with opt-in integrations. Both smoke checks found 10 themes, 9 LSP specs and zero installed extensions, with 102 Windows and 103 Linux commands. After the keyboard fix, 27 focused tests passed per OS and the new GUI test passed three consecutive times under Xvfb. |
+| CI | The [0.2.0 candidate](https://github.com/pon4ikisdonut/VSRustium/actions/runs/52164903059) passed ten jobs. The new regression was outside that suite. Re-run it on Windows and Linux before release. |
+| Local verification | Candidate 718b766 passed 533 Windows GNU and 543 Linux tests with opt-in integrations, before the new regex regression. Both smoke checks found 10 themes, 9 LSP specs and zero installed extensions, with 102 Windows and 103 Linux commands. The Linux desktop check restored independent drafts in two profile windows. |
 | Environments | Windows x64 GNU, Debian 12 under WSL2 with Xvfb, Docker and FUSE. Visual comparison against VS Code 1.144.1 on Windows included title and tab height, breadcrumb spacing, the active line and editor density. Checked the new profile dialog at 1360×840 and 640×420, including 125% at the narrow size. |
 | Open validation gaps | Native Wayland and macOS visual review, package upgrades on an existing installation, signed public updates, lossy network reconnects and full extension compatibility. Container install tests run the CLI and smoke mode. They do not validate every desktop compositor. |
 
 The old Phase 2/3 ownership lists, stale task numbers and old test counts have been retired. The [complete historical handoff](https://github.com/pon4ikisdonut/VSRustium/blob/425a6e563267d2bf02c9207663e77bd6caf411e6/HANDOFF.md) remains available for archaeology. There are no standing agent assignments from that snapshot.
+
+Workspace replacement uses a single line-based preview across all roots. Keep the snapshots from the same reads, the global line and memory limits and the under-lock check at apply. Verify mixed line endings, zero-width matches, captures and a changed second root when modifying this code.
 
 ## First ten minutes in a new checkout
 

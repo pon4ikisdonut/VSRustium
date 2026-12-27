@@ -355,6 +355,109 @@ fn watcher_ignores_git_objects_target_and_node_modules() {
 }
 
 #[test]
+fn replace_plan_preserves_bom_line_endings_captures_and_zero_width_matches() {
+    let dir = TempDir::new().unwrap();
+    let file = dir.path().join("example.txt");
+    let roots = [dir.path().to_owned()];
+    for (query, replacement, expected, count) in [
+        (r"^(foo)$", "${1}☀", "\u{feff}foo☀\r\nfoo☀\n\r\n雪", 2),
+        (r"^", "+", "\u{feff}+foo\r\n+foo\n+\r\n+雪", 4),
+        (r"$", "!", "\u{feff}foo!\r\nfoo!\n!\r\n雪!", 4),
+        (r"^(?P<first>f)oo", "$$${first}", "\u{feff}$f\r\n$f\n\r\n雪", 2),
+    ] {
+        fs::write(&file, "\u{feff}foo\r\nfoo\n\r\n雪").unwrap();
+        let options = SearchOptions { is_regex: true, ..SearchOptions::literal(query) };
+        let search = search_workspace(dir.path(), &options).unwrap();
+        let plan = vsr_workspace::preview_replacements(&roots, &options, replacement).unwrap();
+        assert_eq!(plan.snapshots.len(), 1);
+        assert_eq!(plan.changes.len(), count);
+        assert_eq!(search.results.len(), count);
+        for (hit, change) in search.results.iter().zip(&plan.changes) {
+            assert_eq!((hit.line, &hit.line_text), (change.line, &change.old_line));
+        }
+        assert_eq!(plan.apply(None).unwrap().replacements_applied, count);
+        assert_eq!(fs::read_to_string(&file).unwrap(), expected);
+    }
+}
+
+#[test]
+fn replace_plan_has_one_budget_and_one_baseline_per_file_across_roots() {
+    let dir = TempDir::new().unwrap();
+    let roots = [dir.path().join("one"), dir.path().join("two")];
+    for root in &roots {
+        fs::create_dir(root).unwrap();
+        fs::write(root.join("same.txt"), "abc abc\nabc\n").unwrap();
+    }
+    let (one, two) = (roots[0].join("same.txt"), roots[1].join("same.txt"));
+    let mut options = SearchOptions { max_results: 3, ..SearchOptions::literal("abc") };
+    let err = vsr_workspace::preview_replacements(&roots, &options, "$1").unwrap_err();
+    assert!(err.to_string().contains("More than 3 matching lines"));
+    options.max_results = 4;
+    let plan = vsr_workspace::preview_replacements(&roots, &options, "$1").unwrap();
+    assert_eq!(plan.snapshots.len(), 2);
+    assert_eq!(plan.changes.len(), 4);
+    let first = plan.snapshots[&one];
+    assert_eq!(first, FileSnapshot::from_bytes(b"abc abc\nabc\n", first.mtime_unix_nanos));
+    fs::write(&one, "new abc\nabc\n").unwrap();
+    let added = roots[0].join("after.txt");
+    fs::write(&added, "abc").unwrap();
+    let summary = plan.apply(None).unwrap();
+    assert_eq!(summary.files_modified, 1);
+    assert_eq!(summary.replacements_applied, 3);
+    assert!(matches!(summary.results[0].outcome, ReplaceFileOutcome::Modified(_)));
+    assert_eq!(fs::read_to_string(&one).unwrap(), "new abc\nabc\n");
+    assert_eq!(fs::read_to_string(&two).unwrap(), "$1 $1\n$1\n");
+    assert_eq!(fs::read_to_string(&added).unwrap(), "abc");
+}
+
+#[test]
+fn only_the_reviewed_lines_can_be_written_and_a_bad_preview_fails_closed() {
+    let dir = TempDir::new().unwrap();
+    let path = dir.path().join("list.txt");
+    let roots = [dir.path().to_owned()];
+    let options = SearchOptions::literal("abc");
+    fs::write(&path, "abc\r\nabc\r\n").unwrap();
+    let mut plan = vsr_workspace::preview_replacements(&roots, &options, "X").unwrap();
+    let cancel = AtomicBool::new(true);
+    assert!(plan.clone().apply(Some(&cancel)).unwrap().cancelled);
+    let mut mismatch = plan.clone();
+    mismatch.changes[1].old_line = "invalid".into();
+    assert!(matches!(
+        mismatch.apply(None).unwrap().results[0].outcome,
+        ReplaceFileOutcome::Error(_)
+    ));
+    assert_eq!(fs::read_to_string(&path).unwrap(), "abc\r\nabc\r\n");
+    plan.changes.remove(0);
+    assert_eq!(plan.apply(None).unwrap().replacements_applied, 1);
+    assert_eq!(fs::read_to_string(&path).unwrap(), "abc\r\nX\r\n");
+}
+
+#[test]
+fn replacement_never_consumes_unpreviewed_line_breaks() {
+    let dir = TempDir::new().unwrap();
+    let path = dir.path().join("пример.txt");
+    let input = "foo bar\r\nfoo\r\nbar\r\n";
+    let options = SearchOptions { is_regex: true, ..SearchOptions::literal(r"foo\s+bar") };
+    for checked in [true, false] {
+        fs::write(&path, input).unwrap();
+        let previews = search_workspace_replace_preview(dir.path(), &options, "X").unwrap();
+        assert_eq!(previews.len(), 1);
+        assert_eq!(previews[0].replacement_count, 1);
+        assert_eq!(previews[0].new_line, "X");
+        let count = if checked {
+            let snapshots = BTreeMap::from([(path.clone(), FileSnapshot::capture(&path).unwrap())]);
+            apply_workspace_replacements_checked(dir.path(), &options, "X", &snapshots)
+                .unwrap()
+                .replacements_applied
+        } else {
+            apply_workspace_replacements(dir.path(), &options, "X").unwrap().replacements_applied
+        };
+        assert_eq!(fs::read_to_string(&path).unwrap(), "X\r\nfoo\r\nbar\r\n");
+        assert_eq!(count, 1);
+    }
+}
+
+#[test]
 fn workspace_replace_preview_and_apply_preserve_literal_and_regex_semantics() {
     let dir = TempDir::new().expect("tempdir");
     let root = dir.path();

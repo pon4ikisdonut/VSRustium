@@ -197,7 +197,6 @@ pub(super) fn show_search(state: &mut VsrAppState, ui: &mut Ui) {
         state.trigger_workspace_search();
     }
     if preview && !state.search.replace_running && !state.search.query.is_empty() {
-        state.invalidate_replace_preview();
         state.trigger_replace_preview();
     }
 
@@ -207,15 +206,10 @@ pub(super) fn show_search(state: &mut VsrAppState, ui: &mut Ui) {
             view.confirm_generation = None;
         } else {
             let count: usize = search.replace_preview.iter().map(|r| r.replacement_count).sum();
-            let mut message = format!(
-                "Replace all matches of “{}” in the previewed files? The preview shows {count} occurrence(s). Changes will be written to disk.",
+            let message = format!(
+                "Write the {count} previewed replacement(s) for “{}” to disk? Files changed since preview will be skipped.",
                 search.query
             );
-            if search.replace_preview.len() >= vsr_workspace::DEFAULT_MAX_SEARCH_RESULTS {
-                message.push_str(
-                    " The preview reached its limit. Files shown may contain additional matches.",
-                );
-            }
             if let Some(confirmed) = controls::confirmation(ui, &p, "Replace All", &message) {
                 view.confirm_generation = None;
                 if confirmed {

@@ -25,10 +25,11 @@ pub use lock::{
 pub use recent::{RecentEntry, RecentWorkspaces, DEFAULT_MAX_RECENT_WORKSPACES};
 pub use search::{
     apply_workspace_replacements, apply_workspace_replacements_checked, fuzzy_filter_files,
-    index_workspace_files, search_workspace, search_workspace_replace_preview,
-    CheckedReplaceApplySummary, FuzzyFileMatch, ReplaceApplySummary, ReplaceFileOutcome,
-    ReplaceFileResult, ReplacePreview, SearchOptions, SearchResult, SearchSummary,
-    DEFAULT_MAX_FILE_SIZE_BYTES, DEFAULT_MAX_SEARCH_RESULTS,
+    index_workspace_files, preview_replacements, search_workspace,
+    search_workspace_replace_preview, CheckedReplaceApplySummary, FuzzyFileMatch,
+    ReplaceApplySummary, ReplaceFileOutcome, ReplaceFileResult, ReplacePlan, ReplacePreview,
+    SearchOptions, SearchResult, SearchSummary, DEFAULT_MAX_FILE_SIZE_BYTES,
+    DEFAULT_MAX_SEARCH_RESULTS,
 };
 pub use snapshot::{check_external_modification, ExternalChangeStatus, FileSnapshot};
 pub use tree::{compare_nodes, propagate_git_status_dirs, FileNode, FileTree, VisibleTreeRow};

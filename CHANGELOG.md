@@ -1,8 +1,8 @@
 # Changelog
 
-## [Unreleased](https://github.com/pon4ikisdonut/VSRustium/compare/v0.2.0...dev)
+## [Unreleased](https://github.com/pon4ikisdonut/VSRustium/compare/v0.1.6...dev)
 
-## [0.2.0](https://github.com/pon4ikisdonut/VSRustium/compare/v0.1.6...v0.2.0) — 2026-12-27
+The [0.2.0 tag](https://github.com/pon4ikisdonut/VSRustium/tree/v0.2.0) was withheld from stable distribution. A regular expression could replace text across line boundaries that was absent from the preview. Use the corrected source on dev.
 
 ### Project readiness
 
@@ -28,8 +28,8 @@ Estimated non-AI workflow coverage is **67.5%**, up **15 percentage points** fro
 
 ### Fixed
 
+- Apply only reviewed rows in workspace Replace All. Keep UTF-8 BOMs and mixed line endings. Capture each file once during preview, skip stale files and reject incomplete previews across folders.
 - Restore `Ctrl+Home` and `Ctrl+End` navigation and Shift selection across documents. Keep secondary cursors on Home and End, toggle the indentation with Home and reveal the caret on long lines.
-
 - Guard saves against stale contents, concurrent writers and collisions with another open document. Preserve recovery drafts when disabling Hot Exit. Keep modified buffers available after a failed save.
 - Restart language server sessions after workspace changes, resend unsaved documents and ignore stale formatting replies. Reject outdated task and debug previews.
 - Keep same-named files in different repositories separate. Retain commit drafts on failure. Avoid reopening an outdated folder list from the profile picker.
@@ -57,20 +57,6 @@ Estimated non-AI workflow coverage is **67.5%**, up **15 percentage points** fro
 ### Still missing
 
 Account-based background sync, a remote extension host, webviews, extension test adapters, full three-way merge editing, arbitrary editor groups, rich notebook output and verified in-app installation remain open. See the [roadmap](TODO.md).
-
-### Downloads
-
-The [0.2.0 release](https://github.com/pon4ikisdonut/VSRustium/releases/tag/v0.2.0) targets Windows x64 and Linux x86_64 with glibc 2.36 or newer. macOS users can [build from source](README.md#build-on-macos).
-
-| Platform | Files |
-| --- | --- |
-| Windows | [Portable ZIP](https://github.com/pon4ikisdonut/VSRustium/releases/download/v0.2.0/vsrustium-0.2.0-windows-x86_64.zip) · [SHA-256](https://github.com/pon4ikisdonut/VSRustium/releases/download/v0.2.0/vsrustium-0.2.0-windows-x86_64.zip.sha256) |
-| Debian and Ubuntu | [amd64 package](https://github.com/pon4ikisdonut/VSRustium/releases/download/v0.2.0/vsrustium_0.2.0_amd64.deb) |
-| Arch and Artix | [x86_64 package](https://github.com/pon4ikisdonut/VSRustium/releases/download/v0.2.0/vsrustium-0.2.0-1-x86_64.pkg.tar.zst) · [PKGBUILD](https://github.com/pon4ikisdonut/VSRustium/releases/download/v0.2.0/PKGBUILD) |
-| Linux portable | [AppImage](https://github.com/pon4ikisdonut/VSRustium/releases/download/v0.2.0/vsrustium-0.2.0-x86_64.AppImage) · [Standalone executable](https://github.com/pon4ikisdonut/VSRustium/releases/download/v0.2.0/vsr-app) |
-| Linux checksums | [SHA256SUMS](https://github.com/pon4ikisdonut/VSRustium/releases/download/v0.2.0/SHA256SUMS) |
-
-See [usage and limitations](README.md#new-in-020) for steps and examples.
 
 ## [0.1.6](https://github.com/pon4ikisdonut/VSRustium/compare/v0.1.5...v0.1.6) — 2026-12-27
 

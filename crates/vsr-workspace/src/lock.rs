@@ -168,7 +168,7 @@ impl<'a> EditorWrite<'a> {
 }
 
 /// Atomically write `content` to `path`, assuming the caller already holds the appropriate lock.
-fn atomic_write_while_locked(path: &Path, content: &[u8]) -> Result<()> {
+pub(crate) fn atomic_write_while_locked(path: &Path, content: &[u8]) -> Result<()> {
     let parent =
         path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or_else(|| Path::new("."));
 

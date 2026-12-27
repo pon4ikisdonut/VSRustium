@@ -22,10 +22,10 @@ use vsr_lsp::{
 use vsr_syntax::SyntaxHighlighter;
 use vsr_terminal::TerminalManager;
 use vsr_workspace::{
-    apply_workspace_replacements_checked, check_external_modification,
-    search_workspace_replace_preview, CheckedReplaceApplySummary, ExternalChangeStatus,
-    FileSnapshot, FileTree, RecentWorkspaces, ReplacePreview, SearchOptions, SearchSummary,
-    WorkspaceWatcher, WorkspaceWatcherHandle, DEFAULT_MAX_RECENT_WORKSPACES,
+    check_external_modification, preview_replacements, CheckedReplaceApplySummary,
+    ExternalChangeStatus, FileSnapshot, FileTree, RecentWorkspaces, ReplacePlan, ReplacePreview,
+    SearchOptions, SearchSummary, WorkspaceWatcher, WorkspaceWatcherHandle,
+    DEFAULT_MAX_RECENT_WORKSPACES,
 };
 
 use crate::log_buffer::LogBuffer;
@@ -289,7 +289,7 @@ pub enum AsyncMessage {
     },
     ReplacePreviewFinished {
         generation: u64,
-        result: Result<(Vec<ReplacePreview>, BTreeMap<PathBuf, FileSnapshot>), String>,
+        result: Result<ReplacePlan, String>,
     },
     ReplaceApplied {
         generation: u64,
@@ -1383,19 +1383,16 @@ impl VsrAppState {
             return;
         };
 
-        if self.search.query.is_empty() {
-            self.search.replace_preview.clear();
-            self.search.replace_error = None;
+        if self.search.replace_apply_running {
             return;
         }
-
-        if let Some(prev) = self.search.replace_preview_cancel_flag.take() {
-            prev.store(true, Ordering::Relaxed);
+        self.invalidate_replace_preview();
+        if self.search.query.is_empty() {
+            return;
         }
 
         let cancel = Arc::new(AtomicBool::new(false));
         self.search.replace_preview_cancel_flag = Some(Arc::clone(&cancel));
-        self.search.replace_generation += 1;
         let generation = self.search.replace_generation;
         self.search.replace_running = true;
         self.search.replace_error = None;
@@ -1408,22 +1405,7 @@ impl VsrAppState {
         let repaint = self.repaint_cb.clone();
         self.runtime.spawn(async move {
             let res = tokio::task::spawn_blocking(move || {
-                let mut previews = Vec::new();
-                for root in roots {
-                    previews.extend(
-                        search_workspace_replace_preview(&root, &opts, &replacement)
-                            .map_err(|e| e.to_string())?,
-                    );
-                }
-                // Capture expected snapshots at preview computation time,
-                // not at message-drain time.
-                let mut snapshots = BTreeMap::new();
-                for preview in &previews {
-                    if let Ok(snap) = FileSnapshot::capture(&preview.path) {
-                        snapshots.insert(preview.path.clone(), snap);
-                    }
-                }
-                Ok::<_, String>((previews, snapshots))
+                preview_replacements(&roots, &opts, &replacement).map_err(|e| e.to_string())
             })
             .await
             .map_err(|e| e.to_string())
@@ -1440,9 +1422,9 @@ impl VsrAppState {
     ///
     /// Conservatively refuses to apply while any dirty editor under the root exists.
     pub fn trigger_replace_all(&mut self) {
-        let Some(root) = self.workspace_root.clone() else {
+        if self.workspace_root.is_none() {
             return;
-        };
+        }
 
         // Conservatively refuse while any dirty editor is open under the root.
         if self.has_dirty_editor_under_root() {
@@ -1452,7 +1434,10 @@ impl VsrAppState {
             return;
         }
 
-        if self.search.query.is_empty() || self.search.replace_preview.is_empty() {
+        if self.search.query.is_empty()
+            || self.search.replace_preview.is_empty()
+            || self.search.replace_preview_cancel_flag.is_some()
+        {
             self.search.replace_error =
                 Some("Run a preview first; there is nothing to apply.".to_owned());
             return;
@@ -1477,19 +1462,20 @@ impl VsrAppState {
         self.search.replace_running = true;
         self.search.replace_error = None;
 
-        let opts = self.build_search_options(Some(cancel));
-        let replacement = self.search.replace_text.clone();
-        let expected = self.search.expected_snapshots.clone();
+        // Move the reviewed rows to the worker. Never run a second search
+        // with mutable fields from the panel or consume an unreviewed row.
+        let plan = ReplacePlan {
+            changes: std::mem::take(&mut self.search.replace_preview),
+            snapshots: std::mem::take(&mut self.search.expected_snapshots),
+        };
 
         let tx = self.async_tx.clone();
         let repaint = self.repaint_cb.clone();
         self.runtime.spawn(async move {
-            let res = tokio::task::spawn_blocking(move || {
-                apply_workspace_replacements_checked(&root, &opts, &replacement, &expected)
-            })
-            .await
-            .map_err(|e| e.to_string())
-            .and_then(|r| r.map_err(|e| e.to_string()));
+            let res = tokio::task::spawn_blocking(move || plan.apply(Some(&cancel)))
+                .await
+                .map_err(|e| e.to_string())
+                .and_then(|r| r.map_err(|e| e.to_string()));
             let _ = tx.send(AsyncMessage::ReplaceApplied { generation, result: res });
             if let Some(cb) = &repaint {
                 cb();
@@ -2829,9 +2815,9 @@ impl VsrAppState {
                         flag.store(true, Ordering::Relaxed);
                     }
                     match result {
-                        Ok((previews, snapshots)) => {
-                            self.search.expected_snapshots = snapshots;
-                            self.search.replace_preview = previews;
+                        Ok(plan) => {
+                            self.search.expected_snapshots = plan.snapshots;
+                            self.search.replace_preview = plan.changes;
                             self.search.replace_error = None;
                         }
                         Err(err) => {

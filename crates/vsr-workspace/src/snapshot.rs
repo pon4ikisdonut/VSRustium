@@ -32,6 +32,17 @@ pub enum ExternalChangeStatus {
 }
 
 impl FileSnapshot {
+    /// Compare two baselines taken from the bytes read on the same handles
+    /// as their metadata. A timestamp-only touch of a hashed file is harmless.
+    pub(crate) fn same_contents(&self, other: &Self) -> bool {
+        self.size == other.size
+            && if self.size <= MAX_HASH_BYTES {
+                self.fnv1a_hash == other.fnv1a_hash
+            } else {
+                self.mtime_unix_nanos == other.mtime_unix_nanos
+            }
+    }
+
     /// Use the same handle and bytes for the editor and its conflict baseline.
     /// A replacement between reading the document and recording the snapshot
     /// must not cause the newer contents to be considered already loaded.
