@@ -255,13 +255,12 @@ fn live_release_metadata_only_when_requested() -> Result<()> {
 fn desktop_delay_and_manual_disabled_command_never_touch_the_network() {
     let (_dir, p) = profile();
     fs::write(p.settings_path(), r#"{"update.mode":"none"}"#).unwrap();
-    let mut state = crate::VsrAppState::new(None, crate::LogBuffer::default()).unwrap();
-    state.paths = p;
+    let mut state =
+        crate::VsrAppState::new_with_paths(None, crate::LogBuffer::default(), p).unwrap();
     let ctx = egui::Context::default();
     let mut controller = super::Controller::default();
     controller.update(&mut state, &ctx);
-    assert!(controller.job.is_none());
-    assert!(controller.due.unwrap() > std::time::Instant::now());
+    assert!(controller.job.is_none() && controller.due.is_none());
     crate::actions::execute_command(&mut state, &ctx, "update.checkForUpdate");
     controller.update(&mut state, &ctx);
     let start = std::time::Instant::now();
@@ -271,7 +270,33 @@ fn desktop_delay_and_manual_disabled_command_never_touch_the_network() {
         controller.update(&mut state, &ctx);
     }
     assert!(!state.paths.data_dir.join("updates-v1").exists());
-    assert!(controller.offer.is_none());
+    assert!(controller.offer.is_none() && controller.due.is_none());
+}
+
+#[test]
+fn manual_profiles_skip_desktop_timers_and_enabling_checks_restores_the_delay() {
+    let (_dir, p) = profile();
+    fs::write(p.settings_path(), r#"{"update.mode":"manual"}"#).unwrap();
+    let mut state =
+        crate::VsrAppState::new_with_paths(None, crate::LogBuffer::default(), p).unwrap();
+    let ctx = egui::Context::default();
+    let mut controller = super::Controller::default();
+    controller.update(&mut state, &ctx);
+    assert!(controller.job.is_none() && controller.due.is_none());
+    for mode in [None, Some("default")] {
+        state.settings.extra.remove("update.mode");
+        if let Some(value) = mode {
+            state.settings.extra.insert("update.mode".into(), value.into());
+        }
+        super::settings_changed(&ctx);
+        controller.update(&mut state, &ctx);
+        assert!(controller.job.is_none());
+        assert!(controller.due.unwrap() > std::time::Instant::now());
+        state.settings.extra.insert("update.mode".into(), "manual".into());
+        controller.due = Some(std::time::Instant::now());
+        controller.update(&mut state, &ctx);
+        assert!(controller.job.is_none() && controller.due.is_none());
+    }
 }
 
 #[test]

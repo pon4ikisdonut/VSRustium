@@ -155,13 +155,22 @@ impl Controller {
             }
         }
         if self.job.is_none() && self.offer.is_none() {
-            let due = *self.due.get_or_insert(now + START_DELAY);
             if std::mem::take(&mut self.queued_manual) {
                 self.start(state, ctx, Request::Manual);
-            } else if now >= due {
-                self.start(state, ctx, Request::Automatic);
+            } else if matches!(
+                state.settings.extra.get("update.mode").and_then(|m| m.as_str()),
+                Some("manual" | "none")
+            ) {
+                // Avoid scheduling a desktop frame just to learn that checks are off.
+                // The worker still checks the profile on disk before any request.
+                self.due = None;
             } else {
-                repaint_at_deadline(ctx, due - now);
+                let due = *self.due.get_or_insert(now + START_DELAY);
+                if now >= due {
+                    self.start(state, ctx, Request::Automatic);
+                } else {
+                    repaint_at_deadline(ctx, due - now);
+                }
             }
         }
         if state.overlay != Overlay::None {

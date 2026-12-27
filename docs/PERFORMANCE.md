@@ -32,6 +32,12 @@ The Rust benchmark measures editor and workspace operations independently of the
 
 These are standalone observations. Use the paired Windows measurements below to assess the specific file loading and position conversion changes.
 
+## Development branch since 0.2.1
+
+The Windows release measurements above include a short wake-up for the desktop update timer even with `update.mode` set to `none`. To isolate it, two instrumented Windows GNU debug builds used the same source snapshot with only the update controller and its tests changed. The single-file project ran first, then an empty window. Each window used a separate profile with Hot Exit and update checks off. CPU time came from the process counter once a second for 14 seconds, starting 400 ms after window detection.
+
+Before the change the empty window used about 359 ms of CPU time in the fifth sample and 31 ms in the sixth. All other samples were below the counter’s resolution. After the change all 14 samples for the empty window were below that resolution. The project window had a single 16 ms sample in each run. The repaint trace no longer contained the update timer. These are individual diagnostic runs. Use the release measurements above for startup and memory comparisons.
+
 ## Editor operations
 
 The [benchmark](../crates/vsr-app/examples/workbench_bench.rs) runs on a warm filesystem cache and discards one initial iteration. It records the median and nearest-rank 95th percentile. The Windows measurements bracket [the file loading and position changes](https://github.com/pon4ikisdonut/VSRustium/commit/9b4268e). The [initial harness](https://github.com/pon4ikisdonut/VSRustium/commit/ab43232) and the optimized run used the same inputs.

@@ -4,7 +4,7 @@
 
 VSRustium is an independent, native reimplementation of the VS Code workbench and editor. It opens straight into a familiar Dark Modern workspace with the Explorer on the left, tabs and breadcrumbs above your code, and a terminal one shortcut away. No Electron, no bundled Node.js, no AI chat or Copilot.
 
-[Read the illustrated guide on GitHub](https://github.com/pon4ikisdonut/VSRustium/blob/v0.2.1/README.md) if you opened this file from the portable ZIP.
+Illustrated guides for portable builds are available for [stable 0.2.1](https://github.com/pon4ikisdonut/VSRustium/blob/v0.2.1/README.md) and [the development branch](https://github.com/pon4ikisdonut/VSRustium/blob/dev/README.md).
 
 ![VSRustium editing its own Rust source on Windows with Sticky Scroll](docs/workbench.png)
 
@@ -94,7 +94,16 @@ Profiles and selective settings sync each account for half a point in 0.2.1. Clo
 
 ### On dev since 0.2.1
 
-Build `dev` from source to try these changes. The [stable downloads](https://github.com/pon4ikisdonut/VSRustium/releases/tag/v0.2.1) contain the features described in the next section.
+Build `dev` from source or download a [development artifact](https://github.com/pon4ikisdonut/VSRustium/actions/workflows/ci.yml?query=branch%3Adev) from a successful packaging run. Check the commit in the artifact name. Development archives carry the package version **0.2.1** until the next release. For the published build, use the [stable downloads](https://github.com/pon4ikisdonut/VSRustium/releases/tag/v0.2.1).
+
+<details>
+<summary>See Keyboard Shortcuts and Merge Editor in the Linux desktop build</summary>
+
+![Keyboard Shortcuts with both workspace roots visible](docs/shortcuts.png)
+
+![Second diff3 conflict with the incoming version selected for review](docs/merge.png)
+
+</details>
 
 **Workspace files** — Rename or remove a folder, then use **Save Workspace** or **Save Workspace As**. Surviving folders retain unknown fields, comments and their original path spelling where possible. Save As updates relative paths when the destination directory changes. Save or revert any open workspace JSON first. If another window changed the folders on disk, reopen the workspace before saving.
 
@@ -127,6 +136,8 @@ Build `dev` from source to try these changes. The [stable downloads](https://git
 **Explorer rename** — Renaming a file or folder keeps open buffers and their unsaved changes. The next Save goes to the new path. Resolve external changes and name collisions first. On a case-insensitive drive use a distinct intermediate name for a case-only rename.
 
 **Unsaved workspace changes** — A prompt lists changed folders and JSON settings drafts before quitting or switching local projects. Save the changes, discard them, or cancel to keep editing. Saving several files can succeed for some and fail for others. The window stays open with any remaining drafts. Only regular text editors have crash recovery.
+
+**Update checks** — Choosing `manual` or `none` in User settings also stops the automatic startup timer. Choose `default` in Settings to schedule checks again.
 
 ### New in 0.2.1
 

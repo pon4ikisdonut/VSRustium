@@ -34,6 +34,10 @@ The Search sidebar uses workspace names for display only. Duplicate names have a
 
 ## Development after 0.2.1
 
+Use the Git SHA to distinguish a development package from the stable 0.2.1 files. Check the [dev workflow](https://github.com/pon4ikisdonut/VSRustium/actions/workflows/ci.yml?query=branch%3Adev) for the current build. Do not redistribute an artifact as a stable release. GitHub sometimes cancels macOS arm64 jobs before assigning a runner. Check the job annotations and retry a capacity failure separately from a compilation or test failure.
+
+Manual Linux desktop checks reproduced two identical filenames in separate roots. Rename kept the dirty buffer, Save wrote the new path, Undo restored the original UTF-8 BOM and CRLF, and the second root did not change. Saving a renamed workspace folder and a hidden User JSON draft on exit preserved comments and root metadata. Discard left both files intact. The updated native close tests passed on Windows and Linux.
+
 These changes are on `dev`. No new Cargo dependencies are required. See the [changelog](CHANGELOG.md) for the user-facing summary.
 
 - **Workspace files** — `multi/file.rs` binds each folder object to its canonical directory. `multi/layout.rs` patches spans from the shared `jsonc.rs` scanner. A workspace save rechecks source and destination under the destination lock. Keep the BOM, mixed comments, vanished roots, link retargeting and open-editor tests in `multi/tests/metadata.rs`. Changes outside `folders` carry over from disk. A comment inside a deleted object leaves with it.
@@ -53,6 +57,7 @@ These changes are on `dev`. No new Cargo dependencies are required. See the [cha
 - **File save rules** — `folder_settings.rs` caches the user’s write preferences before loading the workspace. `app/autosave.rs` determines the correct mode, delay and trigger for each dirty editor. Use the destination path when applying whitespace and final newline rules, including Save As. Run `folder_settings`, `autosave`, `state::saving` and `merge` together. The Linux run of these checks and multi-root tests passed 43 cases.
 - **Explorer rename** — `state/rename.rs` checks workspace membership and source identity, takes the existing save locks for affected open editors and checks the destination again just before `std::fs::rename`. File snapshots, tab IDs, Undo and breakpoint state follow the move. LSP uses close and open. External processes can still create a destination between the last check and the system call. A case-only change is rejected when the filesystem treats it as an occupied name. Linux passed 44 related tests including five rename regressions.
 - **Workspace changes at exit** — Route Open Folder, Open Workspace and Recent through `multi/guard.rs`. `ui/settings_view/drafts.rs` visits dirty JSONC scopes even after closing their tab. Always recheck editor recovery after saving preferences or changing the workspace identity. Invalid JSON blocks this transition. Writes use separate per-file revision checks, so earlier saves survive a later conflict. Unwritten drafts remain in memory until the user saves or discards them. SSHFS has a separate leave check. The Linux run passed 108 related tests. The dedicated X11 test queues typing and Quit in the same frame with Hot Exit on and off.
+- **Desktop update timer** — Skip the automatic start timer when the loaded user preference is `manual` or `none`. The worker still checks settings on disk. Test a manual request with checks disabled, and switch back to `default` in Settings. This change removes a one-time idle wake-up five seconds after launch. Keep signing and installation disabled until a maintainer enrolls a key.
 
 ## First ten minutes in a new checkout
 
