@@ -42,6 +42,7 @@ pub struct VsrApp {
     desktop: bool,
     session_remote: bool,
     session_root: Option<std::path::PathBuf>,
+    session_preference: crate::session::Preference,
     saved_session: u64,
     last_checkpoint: Instant,
     autosave: autosave::Tracker,
@@ -57,14 +58,18 @@ impl VsrApp {
     }
 
     fn sync_workspace(&mut self) {
+        if !self.desktop {
+            return;
+        }
         let remote = self.state.remote.is_mounted();
-        if self.desktop
-            && (self.session_root.as_ref() != self.state.workspace_id()
-                || remote != self.session_remote)
+        if self.session_root.as_ref() != self.state.workspace_id() || remote != self.session_remote
         {
             self.session_remote = remote;
             crate::session::begin(&mut self.state);
             self.session_root = self.state.workspace_id().cloned();
+            self.session_preference = crate::session::Preference::new(&self.state);
+            self.saved_session = 0;
+        } else if self.session_preference.sync(&mut self.state) {
             self.saved_session = 0;
         }
     }
@@ -115,6 +120,7 @@ impl VsrApp {
             desktop: false,
             session_remote: state.remote.is_mounted(),
             session_root: state.workspace_id().cloned(),
+            session_preference: crate::session::Preference::new(&state),
             state,
             last_theme_name,
             default_keybindings: KeybindingMatcher::with_defaults(),
@@ -546,6 +552,8 @@ fn retain_unconsumed_events(events: &mut Vec<Event>, consumed: &[bool]) {
 
 impl eframe::App for VsrApp {
     fn update(&mut self, ctx: &Context, _frame: &mut eframe::Frame) {
+        // Apply watched settings changes before deciding whether closing is safe.
+        self.state.drain_async_messages();
         self.sync_workspace();
         if ctx.input(|i| i.viewport().close_requested())
             && !self.state.should_quit
@@ -556,7 +564,6 @@ impl eframe::App for VsrApp {
             self.state.overlay = Overlay::ConfirmQuit;
         }
         self.checkpoint(ctx);
-        self.state.drain_async_messages();
         crate::host::poll(&mut self.state, ctx);
         crate::marketplace::poll_background(&mut self.state, ctx);
         crate::testing::poll(&mut self.state, ctx);
@@ -714,6 +721,74 @@ fn resize_window_at_edge(ctx: &Context) {
 mod tests {
     use super::*;
     use vsr_config::eval_when;
+
+    #[test]
+    fn live_hot_exit_changes_prompt_on_quit_and_preserve_current_tabs() -> anyhow::Result<()> {
+        use std::fs;
+
+        let dir = tempfile::tempdir()?;
+        let root = dir.path().join("project");
+        fs::create_dir_all(root.join(".vscode"))?;
+        let settings = root.join(".vscode/settings.json");
+        let file = root.join("notes.txt");
+        fs::write(&file, "disk")?;
+        let paths = vsr_core::AppPaths::from_root_dirs(
+            dir.path().join("config"),
+            dir.path().join("data"),
+            dir.path().join("cache"),
+        );
+        let mut state =
+            VsrAppState::new_with_paths(None, crate::LogBuffer::default(), paths.clone())?;
+        state.workspace_root = Some(root.clone());
+        let named = state.open_file(&file).unwrap();
+        let ctx = Context::default();
+        let mut app =
+            VsrApp::new_desktop(&eframe::CreationContext::_new_kittest(ctx.clone()), state);
+        app.state.active_doc_mut().unwrap().insert_text("draft ");
+        let untitled = app.state.new_untitled_tab();
+        app.state.active_doc_mut().unwrap().insert_text("first");
+        app.state.split_editor = true;
+        app.state.secondary_tab = Some(named);
+        crate::session::save(&app.state)?;
+        app.saved_session = crate::session::fingerprint(&app.state);
+
+        fs::write(&settings, r#"{"files.hotExit":"off"}"#)?;
+        app.state.reload_changed_settings(std::slice::from_ref(&settings));
+        assert!(crate::session::save(&app.state).is_err(), "quit before the next frame");
+        app.sync_workspace();
+        assert!(!app.state.hot_exit_enabled && app.state.session_lock.is_none());
+        assert_eq!(app.saved_session, 0);
+        app.state.active_doc_mut().unwrap().insert_text(" latest");
+        let version = app.state.active_doc().unwrap().version;
+        execute_command(&mut app.state, &ctx, "workbench.action.quit");
+        assert!(matches!(app.state.overlay, Overlay::ConfirmQuit));
+        assert!(!app.state.should_quit);
+        app.state.overlay = Overlay::None;
+
+        fs::write(&settings, r#"{"files.hotExit":"onExit"}"#)?;
+        app.state.reload_changed_settings(&[settings]);
+        app.sync_workspace();
+        assert!(app.state.hot_exit_enabled && app.state.session_lock.is_some());
+        assert_eq!(app.state.tabs.len(), 2);
+        assert_eq!(app.state.active_tab, Some(untitled));
+        assert_eq!(app.state.secondary_tab, Some(named));
+        assert!(app.state.split_editor && app.state.tabs.iter().all(|t| t.is_dirty()));
+        let doc = app.state.active_doc().unwrap();
+        assert_eq!(doc.version, version);
+        assert_eq!(doc.buffer.text(), "first latest");
+        crate::session::save(&app.state)?;
+        drop(app);
+
+        let mut reopened = VsrAppState::new_with_paths(None, crate::LogBuffer::default(), paths)?;
+        reopened.workspace_root = Some(root);
+        crate::session::begin(&mut reopened);
+        assert_eq!(reopened.tabs.len(), 2);
+        assert_eq!(reopened.active_doc().unwrap().buffer.text(), "first latest");
+        reopened.active_tab = reopened.secondary_tab;
+        assert_eq!(reopened.active_doc().unwrap().buffer.text(), "draft disk");
+        assert_eq!(fs::read_to_string(file)?, "disk");
+        Ok(())
+    }
 
     fn ctrl_key(key: &str) -> KeyEventSpec {
         KeyEventSpec::new(KeybindingModifiers { ctrl: true, ..KeybindingModifiers::none() }, key)

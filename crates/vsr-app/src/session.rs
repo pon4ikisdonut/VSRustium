@@ -74,18 +74,85 @@ fn acquire(state: &VsrAppState) -> Result<FileLockGuard> {
     }
 }
 
+fn requested(state: &VsrAppState) -> bool {
+    !state.remote.is_mounted()
+        && state.settings.extra.get("files.hotExit").and_then(|v| v.as_str()) != Some("off")
+}
+
+/// Track the preference separately from lock ownership. A failed lock or checkpoint
+/// must not trigger another attempt (and a warning) on every frame.
+pub(crate) struct Preference {
+    enabled: bool,
+    paused: Option<FileSnapshot>,
+}
+
+impl Preference {
+    pub(crate) fn new(state: &VsrAppState) -> Self {
+        Self { enabled: requested(state), paused: None }
+    }
+
+    pub(crate) fn sync(&mut self, state: &mut VsrAppState) -> bool {
+        let enabled = requested(state);
+        if self.enabled == enabled {
+            return false;
+        }
+        self.enabled = enabled;
+        if enabled {
+            // A live window already has its own tabs, selections and undo history.
+            // Reacquire ownership without replaying a stale checkpoint over them.
+            let paused = self.paused.take();
+            connect(state, |state| protect_other_drafts(state, paused));
+        } else {
+            state.hot_exit_enabled = false;
+            self.paused = state
+                .session_lock
+                .as_ref()
+                .and_then(|_| FileSnapshot::capture(&session_path(state)).ok());
+            state.session_lock = None;
+        }
+        true
+    }
+}
+
+// Another window may have owned recovery while this one was disabled. Leave
+// its drafts intact if they have not been restored in this window.
+fn protect_other_drafts(state: &mut VsrAppState, paused: Option<FileSnapshot>) -> Result<()> {
+    let path = session_path(state);
+    if !path.try_exists()? {
+        return Ok(());
+    }
+    let (bytes, snapshot) = FileSnapshot::read(&path)?;
+    if Some(snapshot) == paused {
+        return Ok(());
+    }
+    let previous: Session = serde_json::from_slice(&bytes)?;
+    ensure!(previous.workspace.as_ref() == state.workspace_id(), "Session workspace mismatch");
+    if previous.tabs.iter().any(|(_, tab)| matches!(tab, Tab::Editor { backup: Some(_), .. })) {
+        let stamp = chrono::Utc::now().timestamp_micros();
+        let copy = path.with_extension(format!("{stamp}.previous"));
+        fs::hard_link(&path, &copy)?;
+        state.toast(
+            NotificationLevel::Warning,
+            format!("Earlier unsaved drafts were preserved separately in {}", copy.display()),
+        );
+    }
+    Ok(())
+}
+
 /// A switch releases the old workspace before checking the destination. If ownership
 /// fails, this window must prompt for dirty tabs and leave the other backup untouched.
 pub(crate) fn begin(state: &mut VsrAppState) {
+    connect(state, |state| restore(state).map(|_| ()));
+}
+
+fn connect(state: &mut VsrAppState, on_lock: impl FnOnce(&mut VsrAppState) -> Result<()>) {
     state.hot_exit_enabled = false;
     state.session_lock = None;
-    if state.settings.extra.get("files.hotExit").and_then(|v| v.as_str()) == Some("off")
-        || state.remote.is_mounted()
-    {
+    if !requested(state) {
         return;
     }
     match acquire(state).and_then(|lock| {
-        restore(state)?;
+        on_lock(state)?;
         Ok(lock)
     }) {
         Ok(lock) => {
@@ -125,6 +192,8 @@ pub(crate) fn fingerprint(state: &VsrAppState) -> u64 {
 
 /// Atomically checkpoint open tabs and unsaved buffers for the current workspace.
 pub fn save(state: &VsrAppState) -> Result<()> {
+    // A quit command can run in the frame that changed the setting.
+    ensure!(requested(state), "Hot exit is disabled");
     persist(state, true)
 }
 
@@ -287,9 +356,12 @@ mod tests {
     use std::path::Path;
 
     fn window(dir: &Path) -> Result<VsrAppState> {
-        let mut state = VsrAppState::new(None, crate::LogBuffer::default())?;
-        state.paths.data_dir = dir.join("data");
-        state.settings.extra.remove("files.hotExit");
+        let paths = vsr_core::AppPaths::from_root_dirs(
+            dir.join("config"),
+            dir.join("data"),
+            dir.join("cache"),
+        );
+        let mut state = VsrAppState::new_with_paths(None, crate::LogBuffer::default(), paths)?;
         state.workspace_root = Some(dir.to_owned());
         Ok(state)
     }
@@ -423,6 +495,49 @@ mod tests {
         begin(&mut second);
         assert!(second.hot_exit_enabled);
         assert_eq!(second.active_doc().unwrap().buffer.text(), "first draft");
+        Ok(())
+    }
+
+    #[test]
+    fn enabling_hot_exit_respects_another_owner_and_preserves_its_drafts() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let mut owner = window(dir.path())?;
+        begin(&mut owner);
+        owner.new_untitled_tab();
+        owner.active_doc_mut().unwrap().insert_text("previous owner");
+        save(&owner)?;
+        let path = session_path(&owner);
+        let original = fs::read(&path)?;
+
+        let mut live = window(dir.path())?;
+        live.settings.extra.insert("files.hotExit".into(), "off".into());
+        begin(&mut live);
+        let mut preference = Preference::new(&live);
+        live.new_untitled_tab();
+        live.active_doc_mut().unwrap().insert_text("current window");
+        live.settings.extra.remove("files.hotExit");
+        assert!(preference.sync(&mut live));
+        assert!(!live.hot_exit_enabled && live.session_lock.is_none());
+        assert!(save(&live).is_err());
+        assert_eq!(fs::read(&path)?, original);
+        drop(owner);
+        assert!(!preference.sync(&mut live), "a lock failure must not retry on each frame");
+        assert!(!live.hot_exit_enabled);
+
+        live.settings.extra.insert("files.hotExit".into(), "off".into());
+        assert!(preference.sync(&mut live));
+        live.settings.extra.remove("files.hotExit");
+        assert!(preference.sync(&mut live));
+        assert!(live.hot_exit_enabled);
+        assert_eq!(live.tabs.len(), 1);
+        assert_eq!(live.active_doc().unwrap().buffer.text(), "current window");
+        save(&live)?;
+        assert!(fs::read_to_string(&path)?.contains("current window"));
+        assert!(fs::read_dir(path.parent().unwrap())?.flatten().any(|entry| {
+            let copy = entry.path();
+            copy.extension().is_some_and(|ext| ext == "previous")
+                && fs::read(copy).is_ok_and(|bytes| bytes == original)
+        }));
         Ok(())
     }
 
