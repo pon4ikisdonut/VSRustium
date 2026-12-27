@@ -70,6 +70,19 @@ fn coverage_requires_current_trusted_selection_and_ignores_late_replies() -> Res
         assert!(!plan.current(&model, &state));
         state.workspace_root = Some(root.clone());
     }
+    for action in [Action::Selected(vec![id.clone()]), Action::All, Action::Discover] {
+        let (cancel, mut cancelled) = oneshot::channel();
+        let (sender, result) = oneshot::channel();
+        let mut model = stored.lock().unwrap();
+        model.pending = Some(Pending { action, changed: false, result, cancel: Some(cancel) });
+        assert!(sender.send(Report { status: "Finished", ..Report::default() }).is_ok());
+        model.stop();
+        assert_eq!(cancelled.try_recv(), Ok(()));
+        model.poll(&mut state);
+        assert_eq!(model.status, "Cancelled");
+        assert!(model.pending.is_none() && model.last.is_none() && model.history.is_empty());
+        assert_eq!(model.tests[&id].status, Status::Ready);
+    }
     for edit in [false, true] {
         let (cancel, mut cancelled) = oneshot::channel();
         let (sender, result) = oneshot::channel();

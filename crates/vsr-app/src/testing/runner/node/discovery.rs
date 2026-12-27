@@ -39,6 +39,7 @@ impl Inventory {
             if let Some(case) = self.tests.get_mut(&id) {
                 case.status = old.status;
                 case.failure = old.failure;
+                case.node_duplicate |= old.node_duplicate;
                 continue;
             }
             // A helper imported by the entry file may change independently.

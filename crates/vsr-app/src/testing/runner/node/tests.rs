@@ -138,6 +138,44 @@ test('repeat', () => {});
 }
 
 #[tokio::test]
+async fn runtime_duplicates_block_selection_across_identical_rescans() {
+    if !available() {
+        return;
+    }
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().canonicalize().unwrap();
+    let file = "generated.test.cjs";
+    let duplicate = id(file, &[], "same");
+    let ids = std::slice::from_ref(&duplicate);
+    for first_fails in [true, false] {
+        fs::write(
+            root.join(file),
+            format!(
+                "const {{test}} = require('node:test');\n\
+                 for (const i of [1,2]) test('same', () => {{ if ({first_fails} && i===1) throw Error('first'); }});\n"
+            ),
+        )
+        .unwrap();
+        let run = execute(&root, Action::All).await;
+        assert_eq!(run.tests.len(), 1, "{}", run.output);
+        assert!(validate_known(ids, &run.tests).is_err());
+        let prior = if first_fails { Status::Failed } else { Status::Passed };
+        assert_eq!(run.tests[&duplicate].status, prior);
+        let scan =
+            || discovery::scan(&root, &Arc::new(AtomicBool::new(false)), &BTreeSet::new()).unwrap();
+        let mut index = scan();
+        index.carry_results(&root, run.tests);
+        assert!(validate_known(ids, &index.tests).is_err());
+        fs::write(root.join(file), "const {test} = require('node:test'); test('same', () => {});")
+            .unwrap();
+        let mut changed = scan();
+        changed.carry_results(&root, index.tests);
+        assert!(changed.tests.contains_key(&duplicate));
+        assert!(validate_known(ids, &changed.tests).is_ok());
+    }
+}
+
+#[tokio::test]
 async fn selected_same_and_nested_group_ignore_dynamic_leaf_and_suite_aliases() {
     if !available() {
         return;

@@ -403,6 +403,15 @@ async fn execute_process(
                 _ => Err(io::Error::other("Missing test stdout")),
             }
         };
+        // On Unix keep the group leader unreaped while a descendant still
+        // holds a pipe. Cancel can then address the original process group
+        // even when the test launcher has already exited.
+        #[cfg(unix)]
+        let (exit, (stdout, out_cut), (stderr, err_cut), ()) = {
+            let (out, err, ()) = tokio::try_join!(read_output, drain(stderr, CAP), send)?;
+            (child.wait().await?, out, err, ())
+        };
+        #[cfg(not(unix))]
         let (exit, (stdout, out_cut), (stderr, err_cut), ()) =
             tokio::try_join!(child.wait(), read_output, drain(stderr, CAP), send)?;
         Ok(ProcessOutput { success: exit.success(), stdout, stderr, truncated: out_cut || err_cut })
@@ -452,6 +461,40 @@ mod tests {
         report.append("📝");
         assert!(report.incomplete);
         assert_eq!(report.output.len(), 2 * CAP - 1);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn cancel_reaches_a_pipe_holder_after_the_test_launcher_exits() {
+        use std::time::Duration;
+        let dir = tempfile::tempdir().unwrap();
+        let mut cmd = Command::new("/bin/sh");
+        cmd.args(["-c", "(sleep 1.5; echo orphan > orphan) >&2 & echo $$ > leader; exit 0"]);
+        let (tx, mut rx) = oneshot::channel();
+        let stop = async {
+            let exited = || {
+                std::fs::read_to_string(dir.path().join("leader"))
+                    .ok()
+                    .and_then(|s| s.trim().parse::<u32>().ok())
+                    .is_some_and(|pid| {
+                        let path = format!("/proc/{pid}/stat");
+                        std::fs::read_to_string(path).map_or(true, |s| s.contains(") Z "))
+                    })
+            };
+            while !exited() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            tx.send(()).unwrap();
+        };
+        let wait = execute(cmd, dir.path(), &mut rx, 1024);
+        let result =
+            tokio::time::timeout(Duration::from_secs(5), async { tokio::join!(wait, stop) })
+                .await
+                .unwrap()
+                .0;
+        assert!(matches!(result, Err(e) if e.kind() == io::ErrorKind::Interrupted));
+        tokio::time::sleep(Duration::from_millis(1650)).await;
+        assert!(!dir.path().join("orphan").exists());
     }
 
     #[test]

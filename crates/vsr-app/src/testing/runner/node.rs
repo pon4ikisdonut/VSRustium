@@ -56,6 +56,9 @@ pub(in crate::testing) fn validate_known(
     ids: &[TestId],
     tests: &Cases,
 ) -> Result<(), &'static str> {
+    if ids.iter().any(|id| tests.get(id).is_some_and(|case| case.node_duplicate)) {
+        return Err("Node reported duplicate tests in one suite. Use unique names or Run All.");
+    }
     let plan =
         patterns(ids).map_err(|_| "Invalid or ambiguous Node test names. Use unique names.")?;
     validate_patterns(ids, &plan, tests)
@@ -138,8 +141,10 @@ fn parse(
             report
                 .append("Node reported a duplicate name in one suite. Results grouped by name.\n");
             if previous == Status::Failed {
+                report.tests.get_mut(&id).unwrap().node_duplicate = true;
                 continue;
             }
+            event.case.node_duplicate = true;
         }
         event.case.node_revision = Some(revision.clone());
         report.tests.insert(id, event.case);

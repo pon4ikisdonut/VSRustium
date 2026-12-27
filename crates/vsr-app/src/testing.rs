@@ -130,6 +130,9 @@ struct Case {
     // Only the local reader may associate results with scanned source bytes.
     #[serde(skip)]
     node_revision: Option<Arc<[u8; 32]>>,
+    // At least two runtime results share this exact file, suite and name.
+    #[serde(skip)]
+    node_duplicate: bool,
 }
 
 impl Case {
@@ -355,20 +358,26 @@ impl Explorer {
         let Some(mut pending) = self.pending.take() else { return };
         match pending.result.try_recv() {
             Ok(report) => {
+                if pending.changed && matches!(pending.action, Action::Discover) {
+                    self.status = "Files changed during discovery";
+                    return;
+                }
+                // A reply can already be queued when Cancel reaches the UI.
+                // Never publish its history, diagnostics or last selection.
+                if pending.cancel.is_none() {
+                    self.status =
+                        if pending.changed && matches!(pending.action, Action::Coverage(_)) {
+                            "Coverage target changed. Discover again."
+                        } else {
+                            "Cancelled"
+                        };
+                    return;
+                }
                 if let Action::Coverage(selection) = &pending.action {
-                    // An edit or Cancel may land after the worker queued its reply.
-                    if pending.cancel.is_none() && !pending.changed {
-                        self.status = "Cancelled";
-                        return;
-                    }
                     if pending.changed || !selection.current(self, state) {
                         self.status = "Coverage target changed. Discover again.";
                         return;
                     }
-                }
-                if pending.changed && matches!(pending.action, Action::Discover) {
-                    self.status = "Files changed during discovery";
-                    return;
                 }
                 if !pending.changed
                     && matches!(pending.action, Action::Discover | Action::All)
@@ -380,6 +389,7 @@ impl Explorer {
                 publish_diagnostics(state, &self.tests);
             }
             Err(oneshot::error::TryRecvError::Empty) => self.pending = Some(pending),
+            Err(_) if pending.cancel.is_none() => self.status = "Cancelled",
             Err(_) => self.status = "Worker stopped",
         }
     }
