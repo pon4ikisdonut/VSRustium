@@ -41,7 +41,7 @@ Use an isolated profile and disposable projects for these checks. [HANDOFF.md](.
 | Multi-root workspaces | 0.5 | Name two roots, edit their settings, choose one repository and save the workspace in another directory. | Local non-overlapping roots. Updating a label does not rewrite named variables in tasks. |
 | Test Explorer | 0.5 | Discover a test tree, rerun failures, debug one Python test and load an LCOV file. | Static auto-discovery is limited to node:test. Coverage generation supports local unittest and pytest. No extension test adapters. |
 | Marketplace installation | 0.5 | Search Open VSX, review a version, install, disable, update and uninstall a managed extension. | Registry checksums detect corruption. Publisher authentication and automatic dependency installation remain open. |
-| Dev Containers | 0.5 | Pin a Docker project container, open a terminal, run a task, stop, restart and rebuild. | Files, Git, language servers and debugging stay on the host. |
+| Dev Containers | 0.5 | Pin a Docker project container, open a terminal, run a task, stop, restart and rebuild. | One language server can run in a local Linux container for a single folder. Files, Git and debugging stay on the host. |
 | Profiles | 0.5 | Open the same project in two profiles and verify independent settings and recovery. | Profiles use separate windows. No profile migration or full management UI. |
 | Settings Sync | 0.5 | Export editor preferences to a new file, import selected keys into another profile, then reconcile a changed value. | Manual transfer of 13 editor keys through a folder the user synchronizes. No account, transport, background merge or shortcut sync. |
 

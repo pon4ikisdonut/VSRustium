@@ -112,6 +112,8 @@ Build `dev` from source to try these changes. The [stable downloads](https://git
 
 **Extension commands** — Open the Command Palette and look for the package name next to a command. Enabled VSRustium-managed CommonJS extensions can list commands from `contributes.commands` or `onCommand:<id>` before they start. Check the package, directory, editor and command before allowing a local Node process to run with your account permissions. One host runs per window. A new host replaces the previous one only after approval. Opening a folder never activates these commands.
 
+**Language servers in a Dev Container** — On Linux, open a single local folder. Set an explicit `remoteUser`, a literal `workspaceFolder` such as `/workspace` and `workspaceMount` to `source=${localWorkspaceFolder},target=/workspace,type=bind`. Install the language server in the container and select the running container for terminals. Open a saved source file. Under **Dev Containers**, choose **Run … in Container**, check the command and mount, then select **Confirm Language Server**. The server receives unsaved edits for that language. Choose **Use Host Language Server** to switch back. A disconnect or rebuild requires fresh approval. This supports one language at a time, a local Docker Unix socket and a single container without Compose or `remoteEnv`.
+
 ### New in 0.2.1
 
 Workspace Replace All now applies only the lines shown in its preview. Older versions could also replace across a line break. If you use regular expressions across a workspace, upgrade before applying changes.
@@ -160,7 +162,7 @@ Select a VSRustium-managed extension to **Disable**, **Enable**, **Uninstall** o
 
 **Dev Containers** — Install Docker and the Dev Container CLI (`npm install -g @devcontainers/cli`). Put both on PATH and start Docker. In **Terminal → Dev Containers**, review the folder configuration before confirming trust. Configuration scripts can run on the host. Choose **Start Container** and check terminal output. Reopen the panel to inspect matching containers, status and published ports. Select a running container and choose **Open Container Terminal** for a single shell or **Use for New Terminals** for this folder. Test Explorer requires a separate **Run in Dev Container** choice and trust confirmation. Changing the selected container resets the test session.
 
-To reconnect, start the stopped container and open a fresh terminal. **Use Local Terminals** switches future terminals back to the host. Rebuilding can discard changes inside the container and creates a new ID. Select the new container again. Files, Git, debugging and language servers still use the host.
+To reconnect, start the stopped container and open a fresh terminal. **Use Local Terminals** switches future terminals back to the host. Rebuilding can discard changes inside the container and creates a new ID. Select the new container again. Files, Git and debugging still use the host. In 0.2.1 language servers also run on the host. See the container language server instructions above for `dev`.
 
 **Tasks inside a container** — Connect with **Use for New Terminals**, open **Run Task**, choose the container, approve **Read container folder** and review the resolved command. Process tasks and `/bin/sh` tasks use Linux overrides and the selected root. A custom working directory requires GNU `env --chdir`. Avoid secrets in `options.env` because the CLI receives them as command arguments. A failed container task never retries on the host.
 

@@ -17,6 +17,7 @@ use vsr_lsp::{
 
 use crate::state::{AsyncMessage, TabContent, VsrAppState};
 
+mod container;
 pub(crate) mod semantic;
 #[cfg(test)]
 mod sessions;
@@ -71,6 +72,9 @@ pub struct LspHost {
     clients: HashMap<LanguageId, Arc<LspClient>>,
     sessions: HashMap<LanguageId, Arc<()>>,
     documents: HashMap<PathBuf, LanguageId>,
+    // A failed or detached container session must not start a local process.
+    // Keep this preference in this window, scoped to one canonical root.
+    container_languages: HashMap<PathBuf, LanguageId>,
     semantic: semantic::Cache,
     diagnostic_owners: HashMap<PathBuf, LanguageId>,
     root_path: Option<PathBuf>,
@@ -115,6 +119,7 @@ impl LspHost {
             clients: HashMap::new(),
             sessions: HashMap::new(),
             documents: HashMap::new(),
+            container_languages: HashMap::new(),
             semantic: semantic::Cache::default(),
             diagnostic_owners: HashMap::new(),
             root_path: None,
@@ -223,18 +228,25 @@ impl LspHost {
         if !self.tracks(path, lang) {
             return None;
         }
-        self.client(lang)
+        self.client(lang).filter(|client| client.accepts_document(path))
     }
 
     /// Ensures a language server is spawned for `lang` if available on `PATH`.
     pub fn ensure_started(&mut self, lang: LanguageId) {
+        if self.root_path.as_deref().and_then(|root| self.container_language(root)) == Some(lang) {
+            return;
+        }
+        self.launch(lang, None);
+    }
+
+    fn launch(&mut self, lang: LanguageId, container: Option<crate::containers::language::Launch>) {
         if self.sessions.contains_key(&lang) {
             return;
         }
         let Some(spec) = default_server_for_language(lang) else {
             return;
         };
-        if find_in_path(spec.command).is_none() {
+        if container.is_none() && find_in_path(spec.command).is_none() {
             return;
         }
         let Some(root) = self.root_path.as_deref() else {
@@ -247,7 +259,8 @@ impl LspHost {
         let folders = self.folders.clone();
         let tx = self.tx.clone();
         let repaint = Arc::clone(&self.repaint_cb);
-        let server_name = spec.display_name.to_owned();
+        let server_name =
+            container.as_ref().map_or_else(|| spec.display_name.to_owned(), |plan| plan.label());
 
         let _ = tx.send(AsyncMessage::LspStateChanged {
             session: session.clone(),
@@ -270,12 +283,21 @@ impl LspHost {
             if session.token.strong_count() == 0 {
                 return;
             }
-            let client = match LspClient::spawn_for_language(lang, &root_uri) {
+            let launched = if let Some(plan) = &container {
+                plan.spawn(&session.token).await
+            } else {
+                LspClient::spawn_for_language(lang, &root_uri).map_err(|e| e.to_string())
+            };
+            let client = match launched {
                 Ok(client) => Arc::new(client),
-                Err(err) => return failed(err.to_string()),
+                Err(err) => return failed(err),
             };
             if let Err(err) = client.initialize_with_folders(&folders).await {
-                return failed(err.to_string());
+                return failed(if container.is_some() {
+                    format!("Could not initialize {server_name}. Check that {} is installed in the container and supports stdio. {err}", spec.command)
+                } else {
+                    err.to_string()
+                });
             }
             if session.token.strong_count() == 0 {
                 let _ = client.shutdown().await;
@@ -346,7 +368,7 @@ impl LspHost {
     ) {
         self.semantic.remove_path(path);
         self.documents.insert(path.to_owned(), lang);
-        let Some(client) = self.client(lang) else {
+        let Some(client) = self.document_client(path, lang) else {
             return;
         };
         let text = content();
@@ -423,7 +445,7 @@ impl LspHost {
         }
         self.documents.remove(path);
         self.semantic.remove_path(path);
-        let Some(client) = self.client(lang) else {
+        let Some(client) = self.client(lang).filter(|client| client.accepts_document(path)) else {
             return;
         };
         let uri = path_to_file_uri(path);
@@ -724,10 +746,7 @@ impl LspHost {
 }
 
 impl VsrAppState {
-    pub(crate) fn reset_lsp_folders(&mut self) {
-        if !self.lsp_host.set_folders(&self.folders) {
-            return;
-        }
+    fn clear_lsp_interactions(&mut self) {
         self.pending_lsp_requests.clear();
         self.signature_help = None;
         self.rename_picker = None;
@@ -736,6 +755,13 @@ impl VsrAppState {
         self.document_symbol_picker = None;
         self.hover_popup = None;
         self.completion_popup = Default::default();
+    }
+
+    pub(crate) fn reset_lsp_folders(&mut self) {
+        if !self.lsp_host.set_folders(&self.folders) {
+            return;
+        }
+        self.clear_lsp_interactions();
         for state in self.lsp_states.values_mut() {
             if !matches!(state, LspServerState::Unavailable { .. }) {
                 *state = LspServerState::Stopped;

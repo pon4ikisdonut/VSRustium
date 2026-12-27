@@ -1,0 +1,171 @@
+//! Inspect the selected container on a local Docker socket, then pin that same
+//! socket and full ID for the whole stdio session. No tty or host shell.
+
+use super::Launch;
+use crate::containers::{commands, inventory, Config, Route};
+use serde::Deserialize;
+use std::path::Path;
+use std::sync::Weak;
+use std::time::Duration;
+use tokio::process::Command;
+use vsr_lsp::{client::workspace::WorkspaceMap, default_server_for_language, LspClient};
+
+// Never request a complete inspect dump: environment variables and unrelated labels
+// can contain credentials. The mount check also excludes overlays below the root.
+const INSPECT: &str = r#"{"id":{{json .Id}},"status":{{json .State.Status}},"os":{{json .Platform}},"root":{{json (index .Config.Labels "devcontainer.local_folder")}},"config":{{json (index .Config.Labels "devcontainer.config_file")}},"mounts":[{{range $i, $m := .Mounts}}{{if $i}},{{end}}[{{json $m.Type}},{{json $m.Source}},{{json $m.Destination}}]{{end}}]}"#;
+
+#[derive(Deserialize)]
+struct Inspection {
+    id: String,
+    status: String,
+    os: String,
+    root: String,
+    config: String,
+    mounts: Vec<[String; 3]>,
+}
+
+fn local_socket(endpoint: &str) -> Result<&str, String> {
+    let path = endpoint.strip_prefix("unix://").unwrap_or_default();
+    if !path.starts_with('/')
+        || path.contains(char::is_control)
+        || path[1..].split('/').any(|s| matches!(s, "" | "." | ".."))
+    {
+        return Err("Container language servers require Docker on a local Unix socket.".into());
+    }
+    Ok(endpoint)
+}
+
+async fn query(command: Command) -> Result<Vec<u8>, String> {
+    tokio::time::timeout(Duration::from_secs(10), inventory::capture(command))
+        .await
+        .map_err(|_| "Docker did not respond within 10 seconds.")?
+        .map_err(|_| {
+            "Docker could not verify the selected context or container. Refresh Dev Containers."
+                .into()
+        })
+}
+
+impl Launch {
+    async fn endpoint(&self) -> Result<String, String> {
+        if let Some(host) = std::env::var_os("DOCKER_HOST").filter(|v| !v.is_empty()) {
+            if std::env::var_os("DOCKER_CONTEXT").is_some_and(|v| !v.is_empty()) {
+                return Err("Both DOCKER_CONTEXT and DOCKER_HOST are set. Select one local Docker endpoint.".into());
+            }
+            return local_socket(host.to_str().unwrap_or_default()).map(str::to_owned);
+        }
+        let mut command = Command::new(&self.route.docker);
+        command.args(["context", "inspect", "--format", r#"{{(index .Endpoints "docker").Host}}"#]);
+        let output = query(command).await?;
+        let text = std::str::from_utf8(&output).map_err(|_| "Invalid Docker endpoint")?;
+        local_socket(text.trim_end_matches(['\r', '\n'])).map(str::to_owned)
+    }
+
+    fn docker(&self, endpoint: &str) -> Result<Command, String> {
+        if !commands::valid_id(&self.route.id) || !self.route.docker.is_absolute() {
+            return Err("Invalid Docker executable or container ID.".into());
+        }
+        let mut command = Command::new(&self.route.docker);
+        command.env_remove("DOCKER_HOST").env_remove("DOCKER_CONTEXT");
+        command.args(["--host", local_socket(endpoint)?]);
+        Ok(command)
+    }
+
+    pub(super) fn check_mount(&self, raw: &[u8]) -> Result<(), String> {
+        let info: Inspection =
+            serde_json::from_slice(raw).map_err(|_| "Invalid Docker inspection response.")?;
+        let route = &self.route;
+        if !commands::valid_id(&info.id)
+            || info.id != route.id
+            || info.status != "running"
+            || info.os != "linux"
+            || route.root.to_str() != Some(info.root.as_str())
+            || route.config_path.to_str() != Some(info.config.as_str())
+        {
+            return Err("The running Linux container, folder label or configuration label changed. Reconnect and review the project.".into());
+        }
+        let target = Path::new(&self.mount.folder);
+        let mut exact = false;
+        for [kind, source, destination] in info.mounts {
+            let path = Path::new(&destination);
+            if destination == self.mount.folder && kind == "bind" && source == info.root && !exact {
+                exact = true;
+            } else if path.starts_with(target) || target.starts_with(path) {
+                return Err("The project mount is ambiguous or shadowed by another mount.".into());
+            }
+        }
+        if !exact {
+            return Err(
+                "Docker must bind the entire local project directly to workspaceFolder.".into()
+            );
+        }
+        Ok(())
+    }
+
+    pub(super) fn command(&self, endpoint: &str) -> Result<Command, String> {
+        let spec =
+            default_server_for_language(self.language).ok_or("Unsupported server command")?;
+        let mut command = self.docker(endpoint)?;
+        command
+            .args([
+                "exec",
+                "--interactive",
+                "--user",
+                &self.mount.user,
+                "--workdir",
+                &self.mount.folder,
+                &self.route.id,
+                spec.command,
+            ])
+            .args(spec.args);
+        Ok(command)
+    }
+
+    async fn verify(&self, session: &Weak<()>) -> Result<WorkspaceMap, String> {
+        let plan = self.clone();
+        let session = session.clone();
+        tokio::task::spawn_blocking(move || {
+            let route = &plan.route;
+            let config = Config::read(&route.root, false)
+                .map_err(|e| e.to_string())?
+                .ok_or("Missing devcontainer.json. Reconnect in Dev Containers.")?;
+            if Route::connect(&route.root, &route.id, &config)? != *route
+                || config.language? != plan.mount
+            {
+                return Err(
+                    "Container configuration or CLI changed. Reconnect and review it again.".into(),
+                );
+            }
+            let map = WorkspaceMap::new(&route.root, &plan.mount.folder, session)
+                .map_err(|e| e.to_string())?;
+            if !map.contains(&plan.file)
+                || !plan.file.is_file()
+                || plan.file.canonicalize().ok().as_ref() != Some(&plan.file)
+            {
+                return Err(
+                    "Select a regular UTF-8 source path without links inside the project.".into()
+                );
+            }
+            Ok(map)
+        })
+        .await
+        .map_err(|e| e.to_string())?
+    }
+
+    /// A session that lost its route while Docker was answering cannot launch a server.
+    pub(crate) async fn spawn(&self, session: &Weak<()>) -> Result<LspClient, String> {
+        if !cfg!(target_os = "linux") || session.strong_count() == 0 {
+            return Err("No active Linux container language session.".into());
+        }
+        self.verify(session).await?;
+        let endpoint = self.endpoint().await?;
+        let mut inspect = self.docker(&endpoint)?;
+        inspect.args(["container", "inspect", "--format", INSPECT, &self.route.id]);
+        self.check_mount(&query(inspect).await?)?;
+        let workspace = self.verify(session).await?;
+        let command = self.command(&endpoint)?;
+        if session.strong_count() == 0 {
+            return Err("The language server request was cancelled.".into());
+        }
+        LspClient::spawn_mapped(self.label(), command, workspace).map_err(|e| e.to_string())
+    }
+}

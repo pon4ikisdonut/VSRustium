@@ -119,6 +119,7 @@ async fn disposable_docker_project() -> Result<()> {
         root.file_name().context("Missing temporary project")?.to_string_lossy()
     );
     let path = config(&root, true)?.context("Missing fixture configuration")?;
+    fs::write(root.join(".devcontainer/lsp-fixture"), language::live::SERVER)?;
     fs::write(
         &path,
         serde_json::to_vec_pretty(&json!({
@@ -129,6 +130,7 @@ async fn disposable_docker_project() -> Result<()> {
             "updateRemoteUserUID":false,
             "workspaceMount":"source=${localWorkspaceFolder},target=/workspace,type=bind",
             "workspaceFolder":"/workspace",
+            "postCreateCommand":["/usr/bin/install","-m","755","/workspace/.devcontainer/lsp-fixture","/usr/local/bin/pyright-langserver"],
             "postAttachCommand":["/bin/sh","-c","printf attached > /workspace/attached"]
         }))?,
     )?;
@@ -147,11 +149,16 @@ async fn disposable_docker_project() -> Result<()> {
     let first = fixture.route(&cfg, "running").await?;
     check_shell(&first).await?;
     crate::tasks::check_live_tasks(&first).await?;
+    let route = first.clone();
+    let language = tokio::task::spawn_blocking(move || language::live::check(route)).await??;
+    let owner = Arc::new(());
+    let session = Arc::downgrade(&owner);
     let original = fs::read(&path)?;
     let mut changed = original.clone();
     changed.push(b'\n');
     fs::write(&path, changed)?;
     let stale = first.task_folder().await;
+    ensure!(language.spawn(&session).await.is_err(), "LSP accepted a changed configuration");
     fs::write(&path, original)?;
     ensure!(stale.is_err(), "Task probe accepted a changed configuration");
     let marker = fixture.root.join("attached");
@@ -164,6 +171,7 @@ async fn disposable_docker_project() -> Result<()> {
     let stopped = fixture.route(&cfg, "exited").await?;
     ensure!(first == stopped);
     ensure!(first.task_folder().await.is_err(), "Task probe accepted a stopped container");
+    ensure!(language.spawn(&session).await.is_err(), "LSP accepted a stopped container");
     let disconnected = exec(&first.root, Some(&first), "/bin/sh")
         .args(["-c", "exit 0"])
         .stdin(Stdio::null())
@@ -177,10 +185,11 @@ async fn disposable_docker_project() -> Result<()> {
     let rebuilt = fixture.route(&cfg, "running").await?;
     ensure!(rebuilt.id != first.id, "Rebuild reused the old container");
     ensure!(first.task_folder().await.is_err(), "Task probe followed a replacement container");
+    ensure!(language.spawn(&session).await.is_err(), "LSP followed a replacement container");
     check_shell(&rebuilt).await?;
     fixture.remove()?;
     ensure!(fixture.owned()?.is_empty());
     fixture.armed = false;
-    println!("Verified discovery, shell, process and shell tasks, lifecycle, stop, disconnect, start, rebuild, bind mount and cleanup.");
+    println!("Verified discovery, shell, tasks, container LSP document updates and diagnostics, lifecycle, stop, disconnect, start, rebuild, bind mount and cleanup.");
     Ok(())
 }

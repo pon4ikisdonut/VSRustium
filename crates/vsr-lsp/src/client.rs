@@ -24,6 +24,8 @@ use crate::types::{
 };
 
 pub mod semantic;
+pub mod workspace;
+use workspace::WorkspaceMap;
 
 const DEFAULT_REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
 const DEFAULT_SHUTDOWN_GRACE: Duration = Duration::from_secs(2);
@@ -75,6 +77,7 @@ fn decode_status(raw: u8) -> LspStatus {
 pub struct LspClient {
     server_cmd: String,
     root_uri: String,
+    workspace: Option<Arc<WorkspaceMap>>,
     next_id: AtomicI64,
     status: Arc<AtomicU8>,
     sync_kind: AtomicU8,
@@ -121,11 +124,36 @@ impl LspClient {
         root_uri: impl Into<String>,
     ) -> Result<Self, LspError> {
         let server_cmd = server_cmd.into();
-        let root_uri = root_uri.into();
-
         let mut command = Command::new(&server_cmd);
+        command.args(args);
+        Self::spawn_command(server_cmd, command, root_uri.into(), None)
+    }
+
+    /// Attach the same framed stdio client to an explicitly approved transport.
+    /// Never resolve the server name or its arguments on the local PATH here.
+    pub fn spawn_mapped(
+        server_name: String,
+        command: Command,
+        workspace: WorkspaceMap,
+    ) -> Result<Self, LspError> {
+        let root_uri = path_to_file_uri(workspace.local_root());
+        Self::spawn_command(server_name, command, root_uri, Some(Arc::new(workspace)))
+    }
+
+    /// Cheap lexical preflight before a document is flattened. The protocol
+    /// boundary also checks the canonical path on the background worker.
+    #[must_use]
+    pub fn accepts_document(&self, path: &Path) -> bool {
+        self.workspace.as_ref().is_none_or(|workspace| workspace.contains(path))
+    }
+
+    fn spawn_command(
+        server_cmd: String,
+        mut command: Command,
+        root_uri: String,
+        workspace: Option<Arc<WorkspaceMap>>,
+    ) -> Result<Self, LspError> {
         command
-            .args(args)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -185,6 +213,7 @@ impl LspClient {
         let replies = writer_tx.downgrade();
         let reader_pending = Arc::clone(&pending);
         let reader_status = Arc::clone(&status);
+        let reader_workspace = workspace.clone();
         let reader_span = tracing::debug_span!("lsp_reader", server = %server_cmd);
         let reader_task = tokio::spawn(
             async move {
@@ -199,6 +228,7 @@ impl LspClient {
                                 &diagnostics_tx,
                                 &refresh_tx,
                                 &replies,
+                                reader_workspace.as_deref(),
                             )
                             .await;
                         }
@@ -240,6 +270,7 @@ impl LspClient {
         Ok(Self {
             server_cmd,
             root_uri,
+            workspace,
             next_id: AtomicI64::new(1),
             status,
             sync_kind: AtomicU8::new(TextDocumentSyncKind::Full as u8),
@@ -675,9 +706,12 @@ impl LspClient {
     pub async fn request(
         &self,
         method: &str,
-        params: Value,
+        mut params: Value,
         timeout: Duration,
     ) -> Result<Value, LspError> {
+        if let Some(workspace) = &self.workspace {
+            workspace.outgoing(method, &mut params)?;
+        }
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         let span = tracing::debug_span!("lsp_request", server = %self.server_cmd, method, id);
 
@@ -710,11 +744,18 @@ impl LspClient {
             }
         };
 
-        fut.instrument(span).await
+        let mut result = fut.instrument(span).await?;
+        if let Some(workspace) = &self.workspace {
+            workspace.response(method, &mut result)?;
+        }
+        Ok(result)
     }
 
     /// Sends a JSON-RPC 2.0 notification (no response expected).
-    pub async fn notify(&self, method: &str, params: Value) -> Result<(), LspError> {
+    pub async fn notify(&self, method: &str, mut params: Value) -> Result<(), LspError> {
+        if let Some(workspace) = &self.workspace {
+            workspace.outgoing(method, &mut params)?;
+        }
         let payload = serde_json::to_vec(&json!({
             "jsonrpc": "2.0",
             "method": method,
@@ -896,6 +937,7 @@ async fn handle_incoming_message(
     diagnostics_tx: &watch::Sender<DiagnosticsMap>,
     refresh_tx: &watch::Sender<u64>,
     replies: &mpsc::WeakSender<WriterCmd>,
+    workspace: Option<&WorkspaceMap>,
 ) {
     let mut msg: Value = match serde_json::from_slice(payload) {
         Ok(val) => val,
@@ -960,8 +1002,14 @@ async fn handle_incoming_message(
                 Ok(params) => {
                     let converted: Vec<Diagnostic> =
                         params.diagnostics.iter().map(lsp_diagnostic_to_core).collect();
+                    let uri = if let Some(workspace) = workspace {
+                        let Ok(uri) = workspace.incoming_uri(&params.uri) else { return };
+                        uri
+                    } else {
+                        params.uri
+                    };
                     diagnostics_tx.send_modify(|map| {
-                        map.insert(params.uri, converted);
+                        map.insert(uri, converted);
                     });
                 }
                 Err(err) => {

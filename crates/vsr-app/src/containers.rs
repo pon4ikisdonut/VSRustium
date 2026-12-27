@@ -1,6 +1,7 @@
 //! Explicit project-scoped Dev Container operations. Workspace files stay on the host.
 mod commands;
 mod inventory;
+pub(crate) mod language;
 #[cfg(all(test, target_os = "linux"))]
 mod live;
 mod tasks;
@@ -75,6 +76,7 @@ struct Config {
     hash: [u8; 32],
     docker: Option<PathBuf>,
     cli: Option<Cli>,
+    language: Result<language::Mount, String>,
 }
 
 impl Config {
@@ -91,6 +93,7 @@ impl Config {
             hash: Sha256::digest(&bytes).into(),
             docker: commands::docker(),
             cli: Cli::discover(),
+            language: language::Mount::parse(&bytes),
         }))
     }
 
@@ -207,12 +210,14 @@ struct Dialog {
     list: Option<Vec<Container>>,
     selected: Option<String>,
     confirm: Option<Action>,
+    language_review: Option<language::Launch>,
     error: Option<String>,
     last: Option<(Action, TerminalId)>,
 }
 
 impl Dialog {
     fn reset(&mut self) {
+        self.language_review = None;
         self.trust = false;
         self.job = None;
         self.list = None;
@@ -242,6 +247,7 @@ impl Dialog {
             return;
         };
         self.confirm = None;
+        self.language_review = None;
         self.error = None;
         let (mut tx, rx) = oneshot::channel();
         self.job = Some(rx);
@@ -330,7 +336,11 @@ impl Dialog {
         let docker = config.docker()?;
         if action == Action::Route {
             let id = self.selected.clone().ok_or("Select a container")?;
-            state.container_shell = Some(Route::connect(root, &id, config)?);
+            let route = Route::connect(root, &id, config)?;
+            if state.container_shell.as_ref() != Some(&route) {
+                state.stop_container_language();
+            }
+            state.container_shell = Some(route);
             state.toast(
                 NotificationLevel::Info,
                 format!("New terminals in this folder use container {}", &id[..12]),
@@ -352,6 +362,14 @@ impl Dialog {
             .filter(|id| Some(*id) != old)
             .ok_or("Could not start the terminal. Check the CLI and try again.")?;
         self.last = Some((action, id));
+        if matches!(action, Action::Stop | Action::Rebuild)
+            && state
+                .container_shell
+                .as_ref()
+                .is_some_and(|r| r.root == root && Some(&r.id) == self.selected.as_ref())
+        {
+            state.stop_container_language();
+        }
         if action == Action::Rebuild {
             self.selected = None;
         }
@@ -388,6 +406,8 @@ enum Intent {
     Reload,
     Refresh,
     Local,
+    HostLanguage,
+    Language(Box<language::Launch>),
     Run(Action),
 }
 
@@ -397,6 +417,9 @@ impl Dialog {
         let route = state.container_shell.as_ref().filter(|r| r.root == root);
         let path = commands::native(root).display().to_string();
         ui.add(egui::Label::new(&path).truncate()).on_hover_text(&path);
+        if self.language_status(ui, state, root) {
+            return Intent::HostLanguage;
+        }
         if let Some(route) = route {
             ui.horizontal_wrapped(|ui| {
                 ui.weak(format!("New terminals → {}", &route.id[..12]));
@@ -467,7 +490,13 @@ impl Dialog {
             return intent;
         }
         ui.separator();
-        self.choices(ui, route, cli_available, busy)
+        let intent = self.choices(ui, route, cli_available, busy);
+        if !busy && matches!(intent, Intent::None) {
+            self.language_controls(ui, state, root)
+        } else {
+            self.language_review = None;
+            intent
+        }
     }
 
     fn choices(
@@ -512,6 +541,7 @@ impl Dialog {
                         {
                             self.selected = Some(entry.id.clone());
                             self.confirm = None;
+                            self.language_review = None;
                             self.error = None;
                         }
                     }
@@ -620,10 +650,19 @@ pub(crate) fn show(state: &mut VsrAppState, ctx: &Context) {
             match modal.inner {
                 Intent::Local => {
                     // Closing also cancels a pending check for "Use for New Terminals".
+                    state.stop_container_language();
                     state.container_shell = None;
                     state.toast(NotificationLevel::Info, "New terminals use the local shell");
                     close = true;
                 }
+                Intent::HostLanguage => {
+                    state.use_host_language(&root);
+                    close = true;
+                }
+                Intent::Language(plan) => match state.start_container_language(*plan) {
+                    Ok(()) => close = true,
+                    Err(reason) => dialog.error = Some(reason),
+                },
                 Intent::Create | Intent::Reload => {
                     dialog.scan(state, ctx, root.clone(), matches!(modal.inner, Intent::Create))
                 }

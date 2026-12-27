@@ -1,0 +1,229 @@
+use super::*;
+use crate::containers::fixture_route;
+use serde_json::json;
+
+fn plan(root: &Path) -> Launch {
+    let mut route = fixture_route(root);
+    route.docker = root.join("docker cli");
+    Launch {
+        route,
+        language: LanguageId::Python,
+        document: DocumentId(1),
+        file: root.join("test.py"),
+        mount: Mount { folder: "/work space".into(), user: "developer".into() },
+    }
+}
+
+#[test]
+fn configuration_requires_one_explicit_bind_and_container_user() {
+    let config = json!({
+        "workspaceFolder":"/work space",
+        "workspaceMount":"type=bind,target=/work space,source=${localWorkspaceFolder}",
+        "remoteUser":"developer"
+    });
+    let parse = |v: &Value| Mount::parse(v.to_string().as_bytes());
+    assert_eq!(parse(&config).unwrap(), plan(Path::new("project")).mount);
+    for (key, bad) in [
+        ("workspaceFolder", "/"),
+        ("workspaceFolder", "/project/../workspace"),
+        ("workspaceFolder", "/project//workspace"),
+        ("workspaceFolder", "/work space/"),
+        ("workspaceMount", "source=/tmp,target=/work space,type=bind"),
+        ("workspaceMount", "source=${localWorkspaceFolder},target=/work space,type=volume"),
+        ("workspaceMount", "source=${localWorkspaceFolder},target=/other,type=bind"),
+        ("remoteUser", "--root"),
+        ("remoteUser", "$USER"),
+        ("remoteUser", "user:group"),
+        ("dockerComposeFile", "compose.yml"),
+        ("service", "web"),
+        ("remoteEnv", "PATH"),
+    ] {
+        let mut changed = config.clone();
+        changed[key] = json!(bad);
+        assert!(parse(&changed).is_err(), "{key}: {bad}");
+    }
+    assert!(Mount::parse(b"{}").is_err());
+}
+
+#[test]
+fn mounted_project_requires_exact_identity_labels_and_no_shadow_mounts() {
+    let dir = tempfile::tempdir().unwrap();
+    let launch = plan(dir.path());
+    let root = &launch.route.root;
+    let info = json!({
+        "id":launch.route.id, "os":"linux", "status":"running",
+        "root":root, "config":launch.route.config_path,
+        "mounts":[["bind",root,launch.mount.folder],["volume","cache","/tmp"]]
+    });
+    let check = |v: &Value| launch.check_mount(v.to_string().as_bytes());
+    check(&info).unwrap();
+    for (key, value) in [
+        ("id", json!("a".repeat(12))),
+        ("id", json!("b".repeat(64))),
+        ("os", json!("windows")),
+        ("status", json!("exited")),
+        ("status", json!("paused")),
+        ("root", json!("foreign")),
+        ("config", json!("")),
+        ("config", json!("other/file.json")),
+        ("mounts", json!([])),
+        ("mounts", json!([["volume", root, "/work space"]])),
+        ("mounts", json!([["bind", "/outside", "/work space"]])),
+        ("mounts", json!([["bind", root, "/work space2"]])),
+        ("mounts", json!([["bind", root, "/work space"], ["volume", "cache", "/work space/sub"]])),
+        ("mounts", json!([["bind", root, "/work space"], ["bind", "/", "/"]])),
+    ] {
+        let mut changed = info.clone();
+        changed[key] = value;
+        assert!(check(&changed).is_err(), "{changed}");
+    }
+}
+
+#[test]
+fn docker_exec_uses_only_the_pinned_socket_and_container_argv() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut launch = plan(dir.path());
+    let socket = "unix:///var/run/docker.sock";
+    let command = launch.command(socket).unwrap();
+    let command = command.as_std();
+    assert_eq!(command.get_program(), launch.route.docker.as_os_str());
+    assert_eq!(
+        command.get_args().collect::<Vec<_>>(),
+        [
+            "--host",
+            socket,
+            "exec",
+            "--interactive",
+            "--user",
+            "developer",
+            "--workdir",
+            "/work space",
+            &launch.route.id,
+            "pyright-langserver",
+            "--stdio",
+        ]
+    );
+    for bad in [
+        "tcp://host:8080",
+        "ssh://host",
+        "unix://remote/path",
+        "unix:///var/../x",
+        "unix:////remote/share",
+        "unix:///socket\nextra",
+        "",
+    ] {
+        assert!(launch.command(bad).is_err(), "{bad}");
+    }
+    launch.route.id = "--help".into();
+    assert!(launch.command(socket).is_err());
+}
+
+#[tokio::test]
+async fn cancelled_launch_and_changed_configuration_never_reach_docker() {
+    let temp = tempfile::tempdir().unwrap();
+    let launch = plan(temp.path());
+    let session = std::sync::Arc::new(());
+    assert!(launch.spawn(&std::sync::Weak::new()).await.is_err());
+    let Err(error) = launch.spawn(&std::sync::Arc::downgrade(&session)).await else {
+        panic!("launched a process without a configuration");
+    };
+    if cfg!(target_os = "linux") {
+        assert!(error.contains("Missing devcontainer.json"));
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn only_an_explicit_second_click_approves_the_current_route_and_document() {
+    use crate::containers::inventory::Container;
+    use vsr_core::AppPaths;
+    let temp = tempfile::tempdir().unwrap();
+    let base = temp.path().canonicalize().unwrap();
+    let root = base.join("проект with spaces");
+    std::fs::create_dir(&root).unwrap();
+    let paths =
+        AppPaths::from_root_dirs(base.join("config"), base.join("data"), base.join("cache"));
+    let mut state =
+        VsrAppState::new_with_paths(Some(root.clone()), crate::LogBuffer::default(), paths)
+            .unwrap();
+    let file = root.join("source.txt");
+    std::fs::write(&file, "test").unwrap();
+    state.open_file(&file).unwrap();
+    state.active_doc_mut().unwrap().language = LanguageId::Python;
+    let launch = plan(&root);
+    let r = &launch.route;
+    let config = Config {
+        path: r.config_path.clone(),
+        hash: r.config_hash,
+        cli: Some(r.cli.clone()),
+        docker: Some(r.docker.clone()),
+        language: Ok(launch.mount.clone()),
+    };
+    assert!(Launch::review(&state, &root, &config, Some(&r.id)).is_err());
+    state.container_shell = Some(r.clone());
+    assert!(Launch::review(&state, &root, &config, Some(&"b".repeat(64))).is_err());
+    let mut dialog = Dialog { trust: true, config: Some(config.clone()), ..Default::default() };
+    dialog.set_list(
+        vec![Container {
+            id: r.id.clone(),
+            name: "fixture".into(),
+            image: "debian".into(),
+            state: "running".into(),
+            ports: String::new(),
+            status: "ready".into(),
+        }],
+        Some(r),
+    );
+    let ctx = egui::Context::default();
+    let mut frame = |events| {
+        let mut intent = Intent::None;
+        let output = ctx.run(egui::RawInput { events, ..Default::default() }, |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                intent = dialog.language_controls(ui, &state, &root);
+            });
+        });
+        (output, intent)
+    };
+    let mut click = |label: &str| {
+        let (output, _) = frame(Vec::new());
+        let pos = output
+            .shapes
+            .iter()
+            .find_map(|s| match &s.shape {
+                egui::Shape::Text(text) if text.galley.text() == label => {
+                    Some(text.visual_bounding_rect().center())
+                }
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("missing button {label}"));
+        let event = |pressed| egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        frame(vec![egui::Event::PointerMoved(pos)]);
+        frame(vec![event(true)]);
+        frame(vec![event(false)]).1
+    };
+    let run = "Run pyright-langserver in Container…";
+    assert!(matches!(click(run), Intent::None));
+    assert!(matches!(click("Cancel"), Intent::None));
+    assert!(matches!(click(run), Intent::None));
+    let Intent::Language(approved) = click("Confirm Language Server") else {
+        panic!("not confirmed")
+    };
+    assert!(state.lsp_host.client(LanguageId::Python).is_none());
+    assert!(state.lsp_host.container_language(&root).is_none());
+    approved.verify_current(&state).unwrap();
+    state.container_shell.as_mut().unwrap().id = "b".repeat(64);
+    assert!(approved.verify_current(&state).is_err());
+    state.container_shell = Some(r.clone());
+    state.active_doc_mut().unwrap().id = DocumentId(999);
+    assert!(approved.verify_current(&state).is_err());
+    state.workspace_file = Some(root.join("project.code-workspace"));
+    assert!(Launch::review(&state, &root, &config, Some(&r.id)).is_err());
+    state.workspace_file = None;
+    state.folders.push((base.join("another"), "another".into()));
+    assert!(Launch::review(&state, &root, &config, Some(&r.id)).is_err());
+}

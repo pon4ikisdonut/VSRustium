@@ -1135,6 +1135,7 @@ impl VsrAppState {
         if self.workspace_file != file {
             self.saved_folders.clear();
         }
+        self.stop_container_language();
         self.workspace_file = file;
         self.container_shell = None;
         self.folders = folders;
@@ -1757,6 +1758,10 @@ impl VsrAppState {
         let doc_lang = doc.language;
         let doc_ver = doc.version as i32;
         self.lsp_host.ensure_started(doc_lang);
+        if self.lsp_host.client(doc_lang).is_some_and(|client| !client.accepts_document(&canonical))
+        {
+            self.toast(NotificationLevel::Warning, "This file is outside the mounted project. It will not be sent to the container language server.");
+        }
         // Newly starting servers receive didOpen for matching tabs on LspClientReady.
         self.lsp_host.did_open_lazy(&canonical, doc_lang, doc_ver, || doc.buffer.text());
         self.tabs.push(EditorTab { id: tab_id, content: TabContent::Editor(Box::new(doc)) });
@@ -2994,7 +2999,15 @@ impl VsrAppState {
                 }
                 AsyncMessage::LspStateChanged { session, state } => {
                     let language = session.language;
-                    if matches!(state, LspServerState::Failed { .. }) {
+                    if let LspServerState::Failed { error } = &state {
+                        if self
+                            .workspace_root
+                            .as_deref()
+                            .and_then(|root| self.lsp_host.container_language(root))
+                            == Some(language)
+                        {
+                            self.toast(NotificationLevel::Error, format!("Container language server: {error} No local fallback. Review Dev Containers to retry."));
+                        }
                         self.lsp_server_failed(language);
                     }
                     self.lsp_states.insert(language, state);

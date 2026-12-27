@@ -84,6 +84,7 @@ impl VsrAppState {
             &self.folders,
         )?;
         self.workspace_file = Some(target.canonicalize()?);
+        self.stop_container_language();
         self.reload_clean_buffer(&target);
         self.saved_folders = saved;
         if let Some(tree) = &mut self.file_tree {
