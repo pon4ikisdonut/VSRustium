@@ -1,5 +1,35 @@
 # Changelog
 
+## [0.1.5](https://github.com/pon4ikisdonut/VSRustium/compare/v0.1.4...v0.1.5) — 2026-12-27
+
+### Project readiness
+
+**Estimated readiness against our non-AI VS Code checklist is about 50%.** This is a maintainer estimate across 20 equally weighted workflows. A working everyday workflow earns one point, partial support earns half a point and missing support earns zero. The total is 6 + 8 × 0.5 = 10 out of 20. This score measures breadth. It does not measure reliability, visual fidelity or the percentage of compatible VS Code extensions.
+
+| Status | Workflows |
+| --- | --- |
+| Usable for everyday work · 6 | Single-folder navigation, text editing, workspace search and replace, local Git operations, integrated terminals, theme switching |
+| Partial · 8 | Settings and shortcuts, language intelligence, debugging, build tasks, conflict resolution, extension execution, notebooks, remote editing |
+| Missing · 6 | Multi-root workspaces, Settings Sync, profiles, Test Explorer, Marketplace installation, Dev Containers |
+
+The score excludes AI features by design. A workflow can be useful while still missing advanced commands. For example, the debugger launches local programs but cannot attach to an existing process.
+
+### Added and improved
+
+- Resolve Git conflicts in an editable result pane. Compare both inputs and the diff3 base when available. Undo individual resolutions. Save and Finish checks for conflict markers and leaves staging to you.
+- Run Python notebook cells in a persistent local kernel. Apply Cell keeps the edited source and output in the open document. Requires Python with `jupyter_client` and `ipykernel`. Text output is capped at 32 KiB and execution at 120 seconds per cell. Rich outputs and non-Python kernels are missing.
+- Install declarative extensions from folders. Run one trusted CommonJS extension per window with Node.js 20+. The host supports registered commands, messages and active editor snapshots up to 2 MiB with one edit transaction per command. Webviews and full VS Code API compatibility are missing.
+- Open an SSH terminal or mount a remote folder with SSHFS on Linux. Saves write to the remote folder. Tools still run locally. Hot exit is disabled while mounted. End-to-end mounting remains unverified because FUSE denied the test mount.
+- Use HTML attributes and Unicode text in Emmet, preview Markdown tables and toggle breadcrumbs and local history in Settings.
+- Tasks now merge workspace defaults, platform-specific overrides and environment variables. Task dependencies and problem matchers are still missing.
+
+### Fixes and installation
+
+- Convert Windows drive and UNC paths before loading CommonJS modules.
+- Linux x86-64 packages require glibc 2.43 or newer. Choose the standalone binary, the Debian package or the Arch/Artix package. PKGBUILD and SHA256SUMS are included.
+
+**Security** Python cells and Node extensions run locally with your account permissions. Only approve trusted code. Use SSHFS with a verified host key and noninteractive SSH authentication.
+
 ## [0.1.4](https://github.com/pon4ikisdonut/VSRustium/compare/v0.1.3...v0.1.4) — 2026-12-27
 
 ### Themes

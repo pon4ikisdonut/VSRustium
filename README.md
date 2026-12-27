@@ -6,22 +6,22 @@ VSRustium is an independent, native reimplementation of the VS Code workbench an
 
 ![VSRustium editing its own Rust source on Linux](docs/workbench.png)
 
-[Changelog](CHANGELOG.md)
+[Changelog](CHANGELOG.md) · [Readiness and known gaps](#how-close-is-it-to-vs-code)
 
 ## Install on Linux
 
-Download a package from [GitHub Releases](https://github.com/pon4ikisdonut/VSRustium/releases/latest). These commands install version 0.1.4 on x86-64 with glibc 2.43 or newer.
+Download a package from [GitHub Releases](https://github.com/pon4ikisdonut/VSRustium/releases/latest). These commands install version 0.1.5 on x86-64 with glibc 2.43 or newer.
 
 **Arch Linux and Artix Linux**
 
 ```sh
-sudo pacman -U ./vsrustium-0.1.4-1-x86_64.pkg.tar.zst
+sudo pacman -U ./vsrustium-0.1.5-1-x86_64.pkg.tar.zst
 ```
 
 **Debian and Ubuntu**
 
 ```sh
-sudo apt install ./vsrustium_0.1.4_amd64.deb
+sudo apt install ./vsrustium_0.1.5_amd64.deb
 ```
 
 Run `vsr-app .` in your project directory. For the standalone binary, run `chmod +x vsr-app` once and launch it with `./vsr-app .`. To rebuild the Arch package from the release, run `makepkg` in [packaging/arch](packaging/arch).
@@ -30,7 +30,17 @@ Run `vsr-app .` in your project directory. For the standalone binary, run `chmod
 
 The interface is drawn with Rust’s `egui` and `eframe`. The text editor uses a Ropey buffer and Tree-sitter syntax highlighting. Familiar shortcuts, JSONC configuration, local Git, terminals, language servers and debugging work today. Some language servers require their own runtimes.
 
-The development branch adds several workflows beyond the 0.1.4 downloads.
+**Estimated readiness against our non-AI VS Code checklist is about 50%.** This is a maintainer estimate across 20 equally weighted workflows. A working everyday workflow earns one point, partial support earns half a point and missing support earns zero. The total is 6 + 8 × 0.5 = 10 out of 20. This score measures breadth. It does not measure reliability, visual fidelity or the percentage of compatible VS Code extensions.
+
+| Status | Workflows |
+| --- | --- |
+| Usable for everyday work · 6 | Single-folder navigation, text editing, workspace search and replace, local Git operations, integrated terminals, theme switching |
+| Partial · 8 | Settings and shortcuts, language intelligence, debugging, build tasks, conflict resolution, extension execution, notebooks, remote editing |
+| Missing · 6 | Multi-root workspaces, Settings Sync, profiles, Test Explorer, Marketplace installation, Dev Containers |
+
+The score excludes AI features by design. A workflow can be useful while still missing advanced commands. For example, the debugger launches local programs but cannot attach to an existing process.
+
+### Using the new features in 0.1.5
 
 - Click a conflict in **Source Control → Merge Changes**. Compare Current and Incoming, inspect Base for diff3 markers, edit Result and choose **Apply Resolution**. **Save and Finish** checks for remaining markers. Stage separately.
 - Open an `.ipynb` file and choose **File → Open Notebook Editor → Run Cell**. Confirm local execution only for trusted Python code. **Apply Cell** keeps the result in the document. Save with Ctrl+S after closing the editor. The Python kernel persists between cells until shutdown or close. Install `jupyter_client` and `ipykernel` in your Python environment and set `VSRUSTIUM_JUPYTER_PYTHON` to that interpreter if different from `python3`. Execution is limited to 120 seconds and 32 KiB of text output per cell.
