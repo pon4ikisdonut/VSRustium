@@ -50,7 +50,10 @@ while True:
     method = msg.get('method')
     msg_id = msg.get('id')
     if method == 'initialize':
-        send_msg({'jsonrpc': '2.0', 'id': msg_id, 'result': {'capabilities': {'hoverProvider': True, 'textDocumentSync': 2}}})
+        send_msg({'jsonrpc': '2.0', 'id': msg_id, 'result': {'capabilities': {
+            'hoverProvider': True, 'textDocumentSync': 2,
+            'signatureHelpProvider': {'triggerCharacters': ['(', 'λ', 'xy', None], 'retriggerCharacters': [',']}
+        }}})
     elif method == 'textDocument/didChange':
         # Echo incremental edit count via publishDiagnostics message
         pass
@@ -199,6 +202,11 @@ async fn lsp_roundtrip_diagnostics_and_graceful_eof_shutdown() {
     assert_eq!(fmt_edits.len(), 1);
     assert_eq!(fmt_edits[0].new_text, "fn main() {}\n");
 
+    assert!(client.triggers_signature_help('(', false));
+    assert!(client.triggers_signature_help('λ', true));
+    assert!(!client.triggers_signature_help('x', true));
+    assert!(!client.triggers_signature_help(',', false));
+    assert!(client.triggers_signature_help(',', true));
     let sig = client
         .signature_help(uri, Position::new(0, 8))
         .await

@@ -360,6 +360,8 @@ impl LspSignatureHelp {
         for sig in sig_arr {
             let label = sig.get("label")?.as_str()?.to_string();
             let documentation = sig.get("documentation").and_then(extract_markup_text);
+            // Parameter offsets count UTF-16 code units, even with UTF-8 documents.
+            let offsets = std::cell::OnceCell::<Vec<u16>>::new();
             let parameters = sig
                 .get("parameters")
                 .and_then(Value::as_array)
@@ -371,9 +373,10 @@ impl LspSignatureHelp {
                                 Value::Array(pair) => {
                                     let start = usize::try_from(pair.first()?.as_u64()?).ok()?;
                                     let end = usize::try_from(pair.get(1)?.as_u64()?).ok()?;
-                                    label
+                                    offsets
+                                        .get_or_init(|| label.encode_utf16().collect())
                                         .get(start..end)
-                                        .map(ToString::to_string)
+                                        .and_then(|s| String::from_utf16(s).ok())
                                         .unwrap_or_else(|| format!("{start}:{end}"))
                                 }
                                 _ => return None,
@@ -672,6 +675,20 @@ mod tests {
         }]));
         assert_eq!(syms.len(), 1);
         assert_eq!(syms[0].name, "main");
+    }
+
+    #[test]
+    fn parameter_ranges_count_utf16_even_after_supplementary_characters() {
+        let help = LspSignatureHelp::from_json(&json!({
+            "signatures": [{
+                "label": "f(🔥, имя)",
+                "parameters": [{"label": [2, 4]}, {"label": [6, 9]}]
+            }]
+        }))
+        .expect("signature");
+        let params = &help.signatures[0].parameters;
+        assert_eq!(params[0].label, "🔥");
+        assert_eq!(params[1].label, "имя");
     }
 
     #[test]

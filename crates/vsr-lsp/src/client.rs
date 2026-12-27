@@ -2,7 +2,7 @@ use std::collections::HashMap;
 use std::path::Path;
 use std::process::Stdio;
 use std::sync::atomic::{AtomicI64, AtomicU8, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use serde_json::{json, Value};
@@ -76,11 +76,37 @@ pub struct LspClient {
     next_id: AtomicI64,
     status: Arc<AtomicU8>,
     sync_kind: AtomicU8,
+    signature_triggers: OnceLock<SignatureTriggers>,
     writer_tx: Mutex<Option<mpsc::Sender<WriterCmd>>>,
     pending: PendingMap,
     diagnostics_rx: watch::Receiver<DiagnosticsMap>,
     child: Mutex<Option<Child>>,
     tasks: Mutex<Vec<JoinHandle<()>>>,
+}
+
+#[derive(Default)]
+struct SignatureTriggers {
+    initial: Vec<char>,
+    retrigger: Vec<char>,
+}
+
+impl SignatureTriggers {
+    fn from_initialize_result(caps: &Value) -> Self {
+        let provider = &caps["capabilities"]["signatureHelpProvider"];
+        let chars = |field: &str| {
+            provider[field]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|s| {
+                    let mut chars = s.as_str()?.chars();
+                    let first = chars.next()?;
+                    chars.next().is_none().then_some(first)
+                })
+                .collect()
+        };
+        Self { initial: chars("triggerCharacters"), retrigger: chars("retriggerCharacters") }
+    }
 }
 
 impl LspClient {
@@ -205,6 +231,7 @@ impl LspClient {
             next_id: AtomicI64::new(1),
             status,
             sync_kind: AtomicU8::new(TextDocumentSyncKind::Full as u8),
+            signature_triggers: OnceLock::new(),
             writer_tx: Mutex::new(Some(writer_tx)),
             pending,
             diagnostics_rx,
@@ -247,6 +274,14 @@ impl LspClient {
         }
     }
 
+    /// Honor the server's trigger set. Retriggers only apply during an open hint.
+    #[must_use]
+    pub fn triggers_signature_help(&self, typed: char, active: bool) -> bool {
+        self.signature_triggers
+            .get()
+            .is_some_and(|t| t.initial.contains(&typed) || (active && t.retrigger.contains(&typed)))
+    }
+
     /// Returns a cloned watch receiver yielding updated diagnostics maps keyed by URI.
     #[must_use]
     pub fn diagnostics_receiver(&self) -> watch::Receiver<DiagnosticsMap> {
@@ -283,6 +318,8 @@ impl LspClient {
         match result {
             Ok(caps) => {
                 let detected = TextDocumentSyncKind::from_initialize_result(&caps);
+                let _ =
+                    self.signature_triggers.set(SignatureTriggers::from_initialize_result(&caps));
                 self.sync_kind.store(detected as u8, Ordering::Release);
                 self.notify("initialized", json!({})).await?;
                 self.status.store(encode_status(LspStatus::Ready), Ordering::Release);
