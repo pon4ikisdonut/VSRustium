@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=VSRustium
+GenericName=Code Editor
+Comment=Edit code and manage projects
+Exec=vsr-app %f
+Icon=vsrustium
+Terminal=false
+Categories=Development;IDE;
+MimeType=text/plain;inode/directory;
+StartupWMClass=vsr-app

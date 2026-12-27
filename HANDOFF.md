@@ -1,8 +1,16 @@
 # VSRustium — Engineering Handoff & Parity Snapshot
 
 > **Purpose:** Self-contained context transfer document so any engineer or AI model can pick up **VSRustium** cold with zero lost context.  
-> **Last Updated:** 2026-12-27 (Phase 3 committed and pushed; current release `0.1.2`)
+> **Last Updated:** 2026-12-27 (Phase 4 in progress, published release `0.1.2`)
 > **Maintainer Role:** `@handoff` (exclusive owner of `HANDOFF.md`; never edits code, manifests, or git state)
+
+---
+
+## Current work — Phase 4 (2026-12-27)
+
+This section supersedes older task lists and historic test counts below. The target is a lightweight native Rust workbench with VS Code Dark Modern appearance and editing workflows. Exclude AI features, assistants, chat, Copilot commands and related UI. Keep ordinary language servers, diagnostics, completions and debugging. Commit verified changes in small groups and keep this section current. Development commits are local until publication is requested.
+
+- Linux packaging — `make deb` builds an optimized binary and creates `target/deb/vsrustium_<version>_<arch>.deb` with desktop entry, SVG icon and license. Requires Python 3.11+, GNU binutils, tar and gzip. Build on the target distribution to avoid requiring the host glibc. A debug package was unpacked and smoke-tested on Artix, reproducibility checked with different umasks. The host lacks `dpkg-deb`.
 
 ---
 

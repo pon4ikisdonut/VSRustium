@@ -1,4 +1,4 @@
-.PHONY: build release run test lint fmt fmt-fix check-features smoke clean
+.PHONY: build release deb run test lint fmt fmt-fix check-features smoke clean
 
 CRATES := vsr-core vsr-config vsr-editor vsr-syntax vsr-workspace vsr-git vsr-terminal vsr-lsp vsr-app
 
@@ -7,6 +7,10 @@ build:
 
 release:
 	cargo build --release -p vsr-app
+
+deb:
+	cargo build --locked --release -p vsr-app
+	python3 scripts/package-deb.py
 
 run:
 	cargo run -p vsr-app -- $(ARGS)
