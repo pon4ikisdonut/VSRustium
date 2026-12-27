@@ -1,7 +1,7 @@
 # VSRustium — Engineering Handoff & Parity Snapshot
 
 > **Purpose:** Self-contained context transfer document so any engineer or AI model can pick up **VSRustium** cold with zero lost context.  
-> **Last Updated:** 2026-12-27 (Phase 4 in progress, published release `0.1.2`)
+> **Last Updated:** 2026-12-27 (Phase 4 in progress, published release `0.1.3`)
 > **Maintainer Role:** `@handoff` (exclusive owner of `HANDOFF.md`; never edits code, manifests, or git state)
 
 ---
@@ -10,11 +10,11 @@
 
 This section supersedes older task lists and historic test counts below. The target is a lightweight native Rust workbench with VS Code Dark Modern appearance and editing workflows. Exclude AI features, assistants, chat, Copilot commands and related UI. Keep ordinary language servers, diagnostics, completions and debugging. Commit verified changes in small groups and keep this section current. Development commits are local until publication is requested.
 
-### Release candidate 0.1.3
+### Published release 0.1.3
 
-The release push includes workbench keyboard and mouse regression tests, literal Git file operations, bounded PTY reader shutdown, multicursor edits, regex replacement, DAP event ordering and LSP server requests. The Linux workspace suite passed 318 tests, along with formatting and strict Clippy. The CI fixes use canonical paths for autosave conflicts and isolated Python mocks for debugger tests. Check the release workflow and GitHub Releases for published artifacts.
+The release push includes workbench keyboard and mouse regression tests, literal Git file operations, bounded PTY reader shutdown, multicursor edits, regex replacement, DAP event ordering and LSP server requests. The Linux workspace suite passed 318 tests, along with formatting and strict Clippy. The CI fixes use canonical paths for autosave conflicts and isolated Python mocks for debugger tests. GitHub Actions run 52075830103 passed Linux, macOS, Windows and Rust 1.91. Release v0.1.3 at 2454deb includes the Linux executable, Debian package, Arch/Artix x86_64 package, PKGBUILD and SHA256SUMS. The Arch package was built using makepkg and checked using pacman metadata, dependency checks and a smoke test of the extracted binary. Update the version and Debian checksum in packaging/arch/PKGBUILD for future releases.
 
-### Verified locally on Artix Linux x86-64, X11
+### Earlier 0.1.2 development snapshot on Artix Linux x86-64, X11
 
 - `cargo test --workspace --locked` passed 301 tests with zero failures and zero ignored. Count only test summaries with zero filtered tests. Four subprocess reports from the file-lock test otherwise inflate the total. The DAP control test now waits for the entry stop before checking session state. It passed 20 consecutive reruns.
 - Formatting, strict Clippy for all targets, individual locked checks for all nine crates and `git diff --check` passed. After rebuilding the debug core, the debug and optimized smoke tests each reported 4 themes, 79 commands and 9 language server specifications.

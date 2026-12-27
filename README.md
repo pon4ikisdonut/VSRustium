@@ -1,6 +1,34 @@
 # VSRustium
 
-VSRustium is a native Rust desktop code editor inspired by Visual Studio Code’s Dark Modern theme and keyboard workflows. It uses `eframe` and `egui` for the interface. The editor runs without Electron or Node.js. External tools such as language servers manage their own runtime dependencies.
+**The VS Code experience, rebuilt in Rust.**
+
+VSRustium is an independent, native reimplementation of the VS Code workbench and editor. It opens straight into a familiar Dark Modern workspace with the Explorer on the left, tabs and breadcrumbs above your code, and a terminal one shortcut away. No Electron, no bundled Node.js, no AI chat or Copilot.
+
+![VSRustium editing its own Rust source on Linux](docs/workbench.png)
+
+## Install on Linux
+
+Download a package from [GitHub Releases](https://github.com/pon4ikisdonut/VSRustium/releases/latest). These commands install version 0.1.3 on x86-64.
+
+**Arch Linux and Artix Linux**
+
+```sh
+sudo pacman -U ./vsrustium-0.1.3-1-x86_64.pkg.tar.zst
+```
+
+**Debian and Ubuntu**
+
+```sh
+sudo apt install ./vsrustium_0.1.3_amd64.deb
+```
+
+Run `vsr-app .` in your project directory. For the standalone binary, run `chmod +x vsr-app` once and launch it with `./vsr-app .`. To rebuild the Arch package from the release, run `makepkg` in [packaging/arch](packaging/arch).
+
+## How close is it to VS Code?
+
+The interface is drawn with Rust’s `egui` and `eframe`. The text editor uses a Ropey buffer and Tree-sitter syntax highlighting. Familiar shortcuts, JSONC configuration, local Git, terminals, language servers and debugging work today. Some language servers require their own runtimes.
+
+The VS Code Extension Host, Marketplace installation, remote development and notebooks are still missing. VSRustium can read local extension manifests and themes.
 
 ## What you can do
 
@@ -11,7 +39,7 @@ VSRustium is a native Rust desktop code editor inspired by Visual Studio Code’
 - **Run commands.** Open multiple PTY terminals, split a terminal or maximize the panel. Filter Problems, Output and Debug Console entries.
 - **Customize the workbench.** Choose Dark Modern, Dark+, Light Modern, High Contrast Dark or a theme from a local extension. The Extensions view reads manifests and can optionally inspect `~/.vscode/extensions`.
 
-VSRustium focuses on local workspaces. It has no VS Code Extension Host, Marketplace installation, remote development, AI assistants, chat or Copilot integration. Files over 512 KiB use viewport-based syntax highlighting and a sampled minimap.
+Files over 512 KiB use viewport-based syntax highlighting and a sampled minimap.
 
 ## Language servers and debugging
 
