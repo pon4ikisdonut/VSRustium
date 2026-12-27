@@ -15,6 +15,13 @@ use vsr_core::NotificationLevel;
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 const START_DELAY: Duration = Duration::from_secs(5);
 
+fn repaint_at_deadline(ctx: &Context, remaining: Duration) {
+    // egui subtracts a predicted frame from delayed repaints. Without this
+    // allowance a sub-frame wait causes immediate retries until the timer fires.
+    let lead = ctx.input(|i| Duration::try_from_secs_f32(i.predicted_dt).unwrap_or_default());
+    ctx.request_repaint_after(remaining.saturating_add(lead));
+}
+
 pub(crate) fn request(ctx: &Context) {
     ctx.data_mut(|d| d.insert_temp(Id::new("check-for-update"), true));
     ctx.request_repaint();
@@ -154,7 +161,7 @@ impl Controller {
             } else if now >= due {
                 self.start(state, ctx, Request::Automatic);
             } else {
-                ctx.request_repaint_after(due - now);
+                repaint_at_deadline(ctx, due - now);
             }
         }
         if state.overlay != Overlay::None {

@@ -9,6 +9,20 @@ use vsr_workspace::FileLockGuard;
 const NOW: u64 = 1710450000;
 const INSTALLED: &str = "0.1.9";
 
+#[test]
+fn update_timer_does_not_spin_in_the_last_frame() {
+    let ctx = egui::Context::default();
+    let step = std::time::Duration::from_millis(1);
+    for _ in 0..3 {
+        let _ = ctx.run(Default::default(), |_| {});
+    }
+    for predicted_dt in [1.0 / 60.0, 1.0 / 144.0, 0.0] {
+        let input = egui::RawInput { predicted_dt, ..Default::default() };
+        let frame = ctx.run(input, |ctx| super::repaint_at_deadline(ctx, step));
+        assert_eq!(frame.viewport_output[&egui::ViewportId::ROOT].repaint_delay, step);
+    }
+}
+
 #[derive(Default)]
 struct Fake {
     reply: Option<Response>,
