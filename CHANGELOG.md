@@ -7,6 +7,7 @@
 - Open and save local JSONC `.code-workspace` files. Browse, watch, search and replace across named folders.
 - Discover, run, cancel and rerun Cargo and Python unittest tests from Test Explorer.
 - Search Open VSX and install extensions from the registry or local VSIX files in the background. Running extension code requires a separate action.
+- Check Open VSX package hashes, review newer versions, disable or enable local extensions, and uninstall with confirmation. A failed replacement attempts to restore the previous package.
 - Create a Dev Container configuration and use the CLI to start or rebuild containers, run lifecycle commands and open terminals. Test Explorer can run inside an existing container.
 
 See [usage and limitations](README.md#new-on-dev-since-016) for the scope of each workflow.

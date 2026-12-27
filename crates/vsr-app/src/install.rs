@@ -1,31 +1,96 @@
-//! Install local extensions. Never invoke package scripts or extension code.
+//! Stage validated packages. Never invoke package scripts or extension code.
+mod lifecycle;
+pub(crate) use lifecycle::{lock_for_host, managed, newer, toggle, uninstall, Change};
+
 use crate::VsrAppState;
-use anyhow::{ensure, Result};
+use anyhow::{ensure, Context, Result};
 use std::{
     fs,
     io::{self, Read},
     path::{Component, Path, PathBuf},
 };
-use vsr_core::NotificationLevel;
-use vsr_lsp::{ExtensionManifest, ExtensionRegistry, ExtensionSource};
+use vsr_lsp::{extensions::DISABLED_MARKER, ExtensionManifest, InstalledExtension};
 
-pub(crate) fn pick(state: &mut VsrAppState) {
+const MAX_MANIFEST: u64 = 1024 * 1024;
+pub(crate) const MAX_PACKAGE: u64 = 32 * 1024 * 1024;
+
+pub(crate) fn pick(state: &mut VsrAppState, ctx: &egui::Context) {
     let Some(folder) =
         rfd::FileDialog::new().set_title("Install Extension from Folder").pick_folder()
     else {
         return;
     };
-    match install(&folder, &state.paths.data_dir) {
-        Ok(id) => {
-            state.refresh_extensions();
-            state.extensions_query.clear();
-            state.extensions_selected_id = Some(id.clone());
-            state.toast(NotificationLevel::Info, format!("Installed {id}"));
-        }
-        Err(err) => {
-            state.toast(NotificationLevel::Error, format!("Cannot install extension: {err}"))
-        }
+    crate::marketplace::review_folder(state, ctx, folder);
+}
+
+fn regular_dir(folder: &Path) -> Result<()> {
+    let meta = folder.symlink_metadata()?;
+    ensure!(meta.is_dir(), "Choose a regular folder");
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        // Junctions, like symlinks, can redirect an operation out of the registry.
+        ensure!(meta.file_attributes() & 0x400 == 0, "Unexpected directory reparse point");
     }
+    Ok(())
+}
+
+fn reserved(name: &str) -> bool {
+    let device = name.split('.').next().unwrap_or("").trim_end().to_ascii_uppercase();
+    matches!(device.as_str(), "CON" | "PRN" | "NUL" | "AUX" | "CONIN$" | "CONOUT$")
+        || (device.len() == 4
+            && (device.starts_with("COM") || device.starts_with("LPT"))
+            && device.as_bytes()[3].is_ascii_digit())
+}
+
+pub(crate) fn valid_id(id: &str) -> bool {
+    id.split_once('.').is_some_and(|(publisher, name)| {
+        !reserved(publisher)
+            && [publisher, name].iter().all(|part| {
+                !part.is_empty()
+                    && part.len() <= 100
+                    && part.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+            })
+    })
+}
+
+fn parse_manifest(mut input: impl Read) -> Result<ExtensionManifest> {
+    let mut json = String::new();
+    input.by_ref().take(MAX_MANIFEST + 1).read_to_string(&mut json)?;
+    ensure!(json.len() as u64 <= MAX_MANIFEST, "Manifest exceeds 1 MiB");
+    let manifest = ExtensionManifest::parse_str(&json)?;
+    ensure!(
+        !manifest.publisher.is_empty() && valid_id(&manifest.id()),
+        "Invalid publisher or extension name"
+    );
+    ensure!(
+        !manifest.version.trim().is_empty()
+            && manifest.version.len() <= 100
+            && !manifest.version.contains(char::is_control),
+        "Missing or invalid extension version"
+    );
+    Ok(manifest)
+}
+
+pub(crate) fn read_manifest(folder: &Path) -> Result<ExtensionManifest> {
+    regular_dir(folder)?;
+    let package = folder.join("package.json");
+    ensure!(package.symlink_metadata()?.is_file(), "Choose a regular package manifest");
+    parse_manifest(fs::File::open(package)?)
+}
+
+pub(crate) fn read_vsix(path: &Path) -> Result<(ExtensionManifest, Vec<u8>)> {
+    ensure!(path.symlink_metadata()?.is_file(), "Choose a regular VSIX file");
+    let mut bytes = Vec::new();
+    fs::File::open(path)?.take(MAX_PACKAGE + 1).read_to_end(&mut bytes)?;
+    let manifest = {
+        let mut archive = archive(&bytes)?;
+        let entry =
+            archive.by_name("extension/package.json").context("Missing extension/package.json")?;
+        ensure!(entry.is_file() && entry.size() <= MAX_MANIFEST, "Invalid VSIX manifest");
+        parse_manifest(entry)?
+    };
+    Ok((manifest, bytes))
 }
 
 struct Budget {
@@ -42,7 +107,12 @@ fn copy_tree(source: &Path, dest: &Path, depth: usize, budget: &mut Budget) -> R
         let path = item.path();
         let kind = item.file_type()?;
         let out = dest.join(item.file_name());
+        ensure!(
+            depth > 0 || !item.file_name().to_string_lossy().eq_ignore_ascii_case(DISABLED_MARKER),
+            "Reserved extension metadata"
+        );
         if kind.is_dir() {
+            regular_dir(&path)?;
             fs::create_dir(&out)?;
             copy_tree(&path, &out, depth + 1, budget)?;
         } else {
@@ -70,18 +140,7 @@ fn resource(folder: &Path, name: &str) -> Result<PathBuf> {
 }
 
 fn validate(stage: &Path) -> Result<ExtensionManifest> {
-    let package = stage.join("package.json");
-    ensure!(package.metadata()?.len() <= 1024 * 1024, "Manifest exceeds 1 MiB");
-    let manifest = ExtensionManifest::from_file(&package)?;
-    for part in [&manifest.publisher, &manifest.name] {
-        ensure!(
-            !part.is_empty()
-                && part.len() <= 100
-                && part.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_')),
-            "Invalid publisher or extension name"
-        );
-    }
-    ensure!(!manifest.version.trim().is_empty(), "Missing extension version");
+    let manifest = read_manifest(stage)?;
     if let Some(main) = manifest.extra.get("main") {
         let path = main.as_str().ok_or_else(|| anyhow::anyhow!("Invalid Node entry point"))?;
         if Path::new(path).extension().is_none() {
@@ -121,32 +180,41 @@ fn validate(stage: &Path) -> Result<ExtensionManifest> {
             let json = vsr_config::parse_jsonc_value(&fs::read_to_string(&path)?)?;
             chain.push(path.clone());
             let Some(include) = json.get("include").and_then(|v| v.as_str()) else { break };
-            path = resource(path.parent().unwrap(), include)?;
+            path = resource(path.parent().context("Missing theme folder")?, include)?;
         }
         verified.extend(chain);
     }
     Ok(manifest)
 }
 
-fn install(folder: &Path, data: &Path) -> Result<String> {
-    ensure!(folder.symlink_metadata()?.is_dir(), "Choose a regular folder");
+pub(crate) fn install_folder(
+    folder: &Path,
+    data: &Path,
+    expected: Option<(&str, &str)>,
+    current: Option<&InstalledExtension>,
+) -> Result<Change> {
+    regular_dir(folder)?;
     let source = folder.canonicalize()?;
     fs::create_dir_all(data)?;
-    let data = data.canonicalize()?;
-    ensure!(!data.starts_with(&source), "Choose the extension folder only");
-    stage_install(&data, None, |stage| {
-        copy_tree(&source, stage, 0, &mut Budget { entries: 2048, bytes: 32 * 1024 * 1024 })
+    let root = data.canonicalize()?;
+    ensure!(
+        !root.starts_with(&source) && !source.starts_with(root.join("extensions")),
+        "Choose the extension source folder outside the registry"
+    );
+    stage_install(data, expected, current, |stage| {
+        copy_tree(&source, stage, 0, &mut Budget { entries: 2048, bytes: MAX_PACKAGE })
     })
 }
 
 fn stage_install(
     data: &Path,
     expected: Option<(&str, &str)>,
+    current: Option<&InstalledExtension>,
     unpack: impl FnOnce(&Path) -> Result<()>,
-) -> Result<String> {
+) -> Result<Change> {
     let registry = data.join("extensions");
     fs::create_dir_all(&registry)?;
-    ensure!(registry.symlink_metadata()?.is_dir(), "Invalid extensions directory");
+    regular_dir(&registry)?;
     let stage = data.join(format!(
         ".extension-stage-{}-{}",
         std::process::id(),
@@ -160,19 +228,10 @@ fn stage_install(
         if let Some((wanted, version)) = expected {
             ensure!(
                 id.eq_ignore_ascii_case(wanted) && manifest.version == version,
-                "Downloaded package does not match the selected extension"
+                "Package does not match the selected extension and version"
             );
         }
-        let mut existing = ExtensionRegistry::new();
-        existing.scan_dir(&registry, ExtensionSource::VsRustium)?;
-        let dest = registry.join(&id);
-        ensure!(
-            matches!(dest.symlink_metadata(),Err(e) if e.kind()==io::ErrorKind::NotFound)
-                && !existing.extensions().iter().any(|e| e.id.eq_ignore_ascii_case(&id)),
-            "{id} already exists"
-        );
-        fs::rename(&stage, dest)?;
-        Ok(id)
+        lifecycle::commit(data, &stage, manifest, current)
     })();
     if result.is_err() {
         let _ = fs::remove_dir_all(stage);
@@ -180,12 +239,22 @@ fn stage_install(
     result
 }
 
-pub(crate) fn vsix(bytes: &[u8], data: &Path, expected: Option<(&str, &str)>) -> Result<String> {
-    ensure!(bytes.len() <= 32 * 1024 * 1024, "VSIX exceeds 32 MiB");
-    let mut archive = zip::ZipArchive::new(io::Cursor::new(bytes))?;
+fn archive(bytes: &[u8]) -> Result<zip::ZipArchive<io::Cursor<&[u8]>>> {
+    ensure!(bytes.len() as u64 <= MAX_PACKAGE, "VSIX exceeds 32 MiB");
+    let archive = zip::ZipArchive::new(io::Cursor::new(bytes))?;
     ensure!(archive.len() <= 2048, "VSIX exceeds 2048 entries");
-    stage_install(data, expected, |stage| {
-        let mut remaining = 32 * 1024 * 1024u64;
+    Ok(archive)
+}
+
+pub(crate) fn install_vsix(
+    bytes: &[u8],
+    data: &Path,
+    expected: Option<(&str, &str)>,
+    current: Option<&InstalledExtension>,
+) -> Result<Change> {
+    let mut archive = archive(bytes)?;
+    stage_install(data, expected, current, |stage| {
+        let mut remaining = MAX_PACKAGE;
         for i in 0..archive.len() {
             let entry = archive.by_index(i)?;
             let name = entry.name().trim_end_matches('/');
@@ -200,16 +269,16 @@ pub(crate) fn vsix(bytes: &[u8], data: &Path, expected: Option<(&str, &str)>) ->
                     !part.is_empty() && !part.ends_with(['.', ' ']) && part.len() <= 255,
                     "Invalid archive path"
                 );
-                let device = part.split('.').next().unwrap_or("").to_ascii_uppercase();
-                ensure!(
-                    !matches!(device.as_str(), "CON" | "PRN" | "NUL" | "AUX")
-                        && !(device.len() == 4
-                            && (device.starts_with("COM") || device.starts_with("LPT"))
-                            && device.as_bytes()[3].is_ascii_digit()),
-                    "Reserved filename"
-                );
+                ensure!(!reserved(part), "Reserved filename");
             }
             let Some(relative) = name.strip_prefix("extension/") else { continue };
+            ensure!(
+                !relative
+                    .split('/')
+                    .next()
+                    .is_some_and(|part| part.eq_ignore_ascii_case(DISABLED_MARKER)),
+                "Reserved extension metadata"
+            );
             ensure!(
                 relative.split('/').count() <= 17 && relative.len() <= 1024,
                 "Archive path exceeds limits"
@@ -219,7 +288,7 @@ pub(crate) fn vsix(bytes: &[u8], data: &Path, expected: Option<(&str, &str)>) ->
             }
             ensure!(entry.size() <= remaining, "Uncompressed extension exceeds 32 MiB");
             let path = stage.join(relative);
-            fs::create_dir_all(path.parent().unwrap())?;
+            fs::create_dir_all(path.parent().context("Missing archive entry folder")?)?;
             let mut out = fs::File::create_new(path)?;
             let size = entry.size();
             let copied = io::copy(&mut entry.take(remaining + 1), &mut out)?;
@@ -233,13 +302,26 @@ pub(crate) fn vsix(bytes: &[u8], data: &Path, expected: Option<(&str, &str)>) ->
 #[cfg(test)]
 mod tests {
     use super::*;
+    use vsr_lsp::{ExtensionRegistry, ExtensionSource};
+
+    fn install(folder: &Path, data: &Path) -> Result<String> {
+        install_folder(folder, data, None, None).map(|result| result.id)
+    }
+
+    fn vsix(bytes: &[u8], data: &Path, expected: Option<(&str, &str)>) -> Result<String> {
+        install_vsix(bytes, data, expected, None).map(|result| result.id)
+    }
+
     fn node_vsix(extra: Option<&str>) -> Vec<u8> {
+        versioned_vsix(extra, "1.0.0")
+    }
+    fn versioned_vsix(extra: Option<&str>, version: &str) -> Vec<u8> {
         use std::io::Write;
         let mut zip = zip::ZipWriter::new(io::Cursor::new(Vec::new()));
         let options = zip::write::SimpleFileOptions::default();
         zip.start_file("extension/package.json", options).unwrap();
         zip.write_all(
-            br#"{"publisher":"demo","name":"node","version":"1.0.0","main":"./out/main"}"#,
+            serde_json::json!({"publisher":"demo","name":"node","version":version,"main":"./out/main"}).to_string().as_bytes(),
         )
         .unwrap();
         zip.start_file("extension/out/main.js", options).unwrap();
@@ -271,12 +353,95 @@ mod tests {
             "extension/a\\b",
             "symlink",
             "extension/aux.",
+            "extension/.vsrustium-disabled",
+            "extension/.VSRUSTIUM-DISABLED/file",
         ] {
             let data = tempfile::tempdir().unwrap();
             assert!(vsix(&node_vsix(Some(name)), data.path(), None).is_err(), "{name}");
             assert_eq!(fs::read_dir(data.path().join("extensions")).unwrap().count(), 0);
             assert_eq!(fs::read_dir(data.path()).unwrap().count(), 1);
         }
+    }
+
+    #[test]
+    fn vsix_lifecycle_keeps_disabled_state_and_guards_running_hosts() {
+        let data = tempfile::tempdir().unwrap();
+        let root = data.path();
+        let archive = root.join("source.vsix");
+        fs::write(&archive, node_vsix(None)).unwrap();
+        let (manifest, package) = read_vsix(&archive).unwrap();
+        assert_eq!(manifest.id(), "demo.node");
+        let installed = install_vsix(&package, root, None, None).unwrap().package.unwrap();
+        let v2 = versioned_vsix(None, "2.0.0");
+        let first = lock_for_host(root, &installed.path).unwrap().unwrap();
+        let second = lock_for_host(root, &installed.path).unwrap().unwrap();
+        assert!(toggle(root, installed.clone()).is_err());
+        assert!(install_vsix(&v2, root, None, Some(&installed)).is_err());
+        drop(first);
+        assert!(uninstall(root, &installed).is_err());
+        drop(second);
+
+        let disabled = toggle(root, installed.clone()).unwrap().package.unwrap();
+        assert!(!disabled.enabled);
+        assert!(lock_for_host(root, &installed.path).is_err());
+        assert!(uninstall(root, &installed).is_err());
+        let upgraded = install_vsix(&v2, root, Some(("demo.node", "2.0.0")), Some(&disabled))
+            .unwrap()
+            .package
+            .unwrap();
+        assert_eq!(upgraded.manifest.version, "2.0.0");
+        assert!(!upgraded.enabled);
+        assert!(uninstall(root, &disabled).is_err());
+        assert!(lock_for_host(root, &upgraded.path).is_err());
+        let mut registry = ExtensionRegistry::new();
+        registry.scan_dir(&root.join("extensions"), ExtensionSource::VsRustium).unwrap();
+        assert_eq!(registry.search("@disabled"), [&upgraded]);
+        let enabled = toggle(root, upgraded).unwrap().package.unwrap();
+        assert!(enabled.enabled);
+        assert!(lock_for_host(root, &enabled.path).unwrap().is_some());
+        assert!(install_vsix(&package, root, None, Some(&enabled)).is_err());
+        assert_eq!(read_manifest(&enabled.path).unwrap().version, "2.0.0");
+        assert!(uninstall(root, &enabled).unwrap().package.is_none());
+        assert!(!enabled.path.exists());
+        assert!(archive.is_file());
+    }
+
+    #[test]
+    fn vsix_invalid_upgrade_and_wrong_identity_leave_existing_files_intact() {
+        let data = tempfile::tempdir().unwrap();
+        let root = data.path();
+        let installed = install_vsix(&node_vsix(None), root, None, None).unwrap().package.unwrap();
+        for bytes in
+            [versioned_vsix(Some("extension/../escape"), "2.0.0"), versioned_vsix(None, "3.0.0")]
+        {
+            assert!(
+                install_vsix(&bytes, root, Some(("demo.node", "2.0.0")), Some(&installed)).is_err()
+            );
+            assert_eq!(read_manifest(&installed.path).unwrap(), installed.manifest);
+            assert!(installed.path.join("out/main.js").is_file());
+        }
+        let folder = sample();
+        assert!(install_folder(folder.path(), root, None, Some(&installed)).is_err());
+        assert!(lock_for_host(root, &installed.path).unwrap().is_some());
+    }
+
+    #[test]
+    fn read_only_or_unowned_paths_cannot_be_changed() {
+        let folder = sample();
+        let data = tempfile::tempdir().unwrap();
+        let root = data.path();
+        let mut ext = install_folder(folder.path(), root, None, None).unwrap().package.unwrap();
+        ext.source = ExtensionSource::VsCodeReadOnly;
+        assert!(!managed(root, &ext));
+        assert!(toggle(root, ext.clone()).is_err());
+        assert!(uninstall(root, &ext).is_err());
+        assert!(ext.path.is_dir());
+        ext.source = ExtensionSource::VsRustium;
+        ext.path = folder.path().to_owned();
+        assert!(uninstall(root, &ext).is_err());
+        assert!(toggle(root, ext).is_err());
+        assert!(folder.path().join("theme.json").is_file());
+        assert!(lock_for_host(root, folder.path()).unwrap().is_none());
     }
 
     fn sample() -> tempfile::TempDir {

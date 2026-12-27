@@ -22,7 +22,7 @@ pub fn execute_command(state: &mut VsrAppState, ctx: &Context, command_id: &str)
         id if id.starts_with("vsrustium.host:") => {
             crate::host::execute(state, &id["vsrustium.host:".len()..])
         }
-        "workbench.extensions.installFromFolder" => crate::install::pick(state),
+        "workbench.extensions.installFromFolder" => crate::install::pick(state, ctx),
         "jupyter.openNotebook" => open_overlay(state, Overlay::Notebook),
         "remote.ssh.terminal" | "remote.ssh.folder" => open_overlay(state, Overlay::RemoteSsh),
         "git.openMergeEditor" => open_overlay(state, Overlay::MergeEditor),

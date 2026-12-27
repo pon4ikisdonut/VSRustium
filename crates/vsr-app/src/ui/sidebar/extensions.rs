@@ -5,7 +5,10 @@ use super::{
     controls, explorer_button, header_bar, icons, section_header, vec2, RichText, ScrollArea,
     Sense, Ui, VsrAppState,
 };
-use crate::theme::ThemePalette;
+use crate::{
+    marketplace::{self, Action},
+    theme::ThemePalette,
+};
 
 pub(super) fn show_extensions(state: &mut VsrAppState, ui: &mut Ui) {
     let p = state.palette.clone();
@@ -29,7 +32,7 @@ pub(super) fn show_extensions(state: &mut VsrAppState, ui: &mut Ui) {
                 refresh = true;
             }
             if ui.button("Install from Folder...").clicked() {
-                crate::install::pick(state);
+                crate::install::pick(state, ui.ctx());
             }
             if ui.button("Run Local Node Extension...").clicked() {
                 crate::host::pick(state);
@@ -53,6 +56,14 @@ pub(super) fn show_extensions(state: &mut VsrAppState, ui: &mut Ui) {
         {
             state.extensions_selected_id = None;
         }
+    }
+
+    if marketplace::busy(ui.ctx()) {
+        ui.horizontal(|ui| {
+            ui.add_space(12.);
+            ui.spinner();
+            ui.weak("Working on extensions…");
+        });
     }
 
     ui.add_space(5.0);
@@ -104,19 +115,21 @@ pub(super) fn show_extensions(state: &mut VsrAppState, ui: &mut Ui) {
         return;
     }
 
-    let selection_id = ui.id().with("selected_extension_source");
+    let selection_id = egui::Id::new("selected_extension_source");
     let mut source = ui.data(|d| d.get_temp::<ExtensionSource>(selection_id));
     if refresh {
         source = None;
     }
     let mut manifest = None;
     let mut launch = None;
+    let mut manage = None;
     let mut list = ScrollArea::vertical().auto_shrink([false, false]);
     if search.changed() || refresh {
         list = list.vertical_scroll_offset(0.0);
     }
     list.show(ui, |ui| {
         for ext in matches {
+            let owned = crate::install::managed(&state.paths.data_dir, ext);
             let selected = state.extensions_selected_id.as_deref() == Some(&ext.id)
                 && source.is_none_or(|value| value == ext.source);
             if selected {
@@ -129,11 +142,19 @@ pub(super) fn show_extensions(state: &mut VsrAppState, ui: &mut Ui) {
             }
             card.context_menu(|ui| {
                 if ext.source == ExtensionSource::VsRustium
+                    && ext.enabled
                     && ext.manifest.extra.contains_key("main")
                     && ui.button("Run Extension...").clicked()
                 {
                     launch = Some(ext.path.clone());
                     ui.close_menu();
+                }
+                if owned {
+                    if let Some(action) = management_buttons(ui, ext) {
+                        manage = Some((ext.clone(), action));
+                        ui.close_menu();
+                    }
+                    ui.separator();
                 }
                 if ui.button("Copy Extension ID").clicked() {
                     ui.ctx().copy_text(ext.id.clone());
@@ -152,7 +173,9 @@ pub(super) fn show_extensions(state: &mut VsrAppState, ui: &mut Ui) {
             if state.extensions_selected_id.as_deref() == Some(&ext.id)
                 && source == Some(ext.source)
             {
-                details(ui, &p, ext);
+                if let Some(action) = details(ui, &p, ext, owned) {
+                    manage = Some((ext.clone(), action));
+                }
             }
         }
     });
@@ -165,6 +188,9 @@ pub(super) fn show_extensions(state: &mut VsrAppState, ui: &mut Ui) {
     if let Some(path) = manifest {
         state.open_file(&path);
     }
+    if let Some((ext, action)) = manage {
+        marketplace::manage(state, ui.ctx(), ext, action);
+    }
 }
 
 fn extension_row(
@@ -174,6 +200,9 @@ fn extension_row(
     selected: bool,
 ) -> egui::Response {
     let (rect, response) = ui.allocate_exact_size(vec2(ui.available_width(), 70.0), Sense::click());
+    if !ui.is_rect_visible(rect) {
+        return response;
+    }
     let (background, foreground, secondary) = if selected {
         (p.list_active_selection_bg, p.list_active_selection_fg, p.list_active_selection_fg)
     } else {
@@ -187,10 +216,16 @@ fn extension_row(
     icons::codicon(ui.painter(), rect.left_center() + vec2(30.0, 0.0), '\u{eae6}', 34.0, secondary);
     let text = rect.with_min_x(rect.left() + 57.0).with_max_x(rect.right() - 10.0);
     let painter = ui.painter_at(text);
+    let status = match (ext.source, ext.enabled) {
+        (ExtensionSource::VsCodeReadOnly, _) => "VS Code · ",
+        (_, false) => "Disabled · ",
+        _ => "",
+    };
+    let version = format!("{status}{} · {}", ext.manifest.version, ext.manifest.publisher);
     for (offset, line, color, size) in [
         (16.0, ext.manifest.title(), foreground, 14.0),
         (35.0, ext.manifest.description.as_str(), foreground, 12.0),
-        (54.0, ext.manifest.publisher.as_str(), secondary, 12.0),
+        (54.0, version.as_str(), secondary, 12.0),
     ] {
         painter.text(
             text.left_top() + vec2(0.0, offset),
@@ -205,7 +240,27 @@ fn extension_row(
         .on_hover_text(format!("{} {}\n{}", ext.id, ext.manifest.version, ext.manifest.description))
 }
 
-fn details(ui: &mut Ui, p: &ThemePalette, ext: &InstalledExtension) {
+fn management_buttons(ui: &mut Ui, ext: &InstalledExtension) -> Option<Action> {
+    let mut action = None;
+    ui.add_enabled_ui(!marketplace::busy(ui.ctx()), |ui| {
+        if ui.button(if ext.enabled { "Disable" } else { "Enable" }).clicked() {
+            action = Some(Action::Toggle);
+        }
+        if ui.button("Uninstall…").clicked() {
+            action = Some(Action::Uninstall);
+        }
+        if ui
+            .button("Check for Updates…")
+            .on_hover_text("Send this extension ID to Open VSX to check for a newer version")
+            .clicked()
+        {
+            action = Some(Action::Check);
+        }
+    });
+    action
+}
+
+fn details(ui: &mut Ui, p: &ThemePalette, ext: &InstalledExtension, owned: bool) -> Option<Action> {
     let source = match ext.source {
         ExtensionSource::VsRustium => "VSRustium",
         ExtensionSource::VsCodeReadOnly => "VS Code (read-only)",
@@ -219,20 +274,171 @@ fn details(ui: &mut Ui, p: &ThemePalette, ext: &InstalledExtension) {
         ("Snippets", c.snippets.len()),
         ("Keybindings", c.keybindings.len()),
     ];
-    egui::Frame::new().inner_margin(egui::Margin::symmetric(12, 6)).show(ui, |ui| {
-        ui.label(
-            RichText::new(format!("{}  {}", ext.id, ext.manifest.version))
-                .size(12.0)
-                .color(p.side_bar_fg),
-        );
-        ui.label(RichText::new(source).size(12.0).color(p.muted_fg))
-            .on_hover_text(ext.path.display().to_string());
-        for (name, count) in contributions {
-            if count > 0 {
-                ui.label(
-                    RichText::new(format!("{name} ({count})")).size(12.0).color(p.side_bar_fg),
-                );
+    egui::Frame::new()
+        .inner_margin(egui::Margin::symmetric(12, 6))
+        .show(ui, |ui| {
+            ui.label(
+                RichText::new(format!("{}  {}", ext.id, ext.manifest.version))
+                    .size(12.0)
+                    .color(p.side_bar_fg),
+            );
+            ui.label(RichText::new(source).size(12.0).color(p.muted_fg))
+                .on_hover_text(ext.path.display().to_string());
+            let mut action = None;
+            if owned {
+                ui.add_space(4.);
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing.y = 4.;
+                    action = management_buttons(ui, ext);
+                });
+                ui.add_space(4.);
             }
+            for (name, count) in contributions {
+                if count > 0 {
+                    ui.label(
+                        RichText::new(format!("{name} ({count})")).size(12.0).color(p.side_bar_fg),
+                    );
+                }
+            }
+            action
+        })
+        .inner
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::state::{ActivityView, Overlay};
+    use egui::{Context, Event, FullOutput, Modifiers, PointerButton, Pos2, RawInput, Rect};
+    use std::{
+        fs,
+        time::{Duration, Instant},
+    };
+
+    fn frame(ctx: &Context, app: &mut VsrAppState, events: Vec<Event>) -> FullOutput {
+        ctx.run(
+            RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(840., 540.))),
+                events,
+                ..RawInput::default()
+            },
+            |ctx| {
+                egui::SidePanel::left("sidebar")
+                    .frame(egui::Frame::NONE)
+                    .exact_width(206.)
+                    .show(ctx, |ui| super::super::show(app, ui));
+                if app.overlay == Overlay::Marketplace {
+                    marketplace::show(app, ctx);
+                }
+            },
+        )
+    }
+
+    fn click(ctx: &Context, app: &mut VsrAppState, label: &str) {
+        frame(ctx, app, vec![]);
+        let output = frame(ctx, app, vec![]);
+        let pos = output
+            .shapes
+            .iter()
+            .find_map(|s| match &s.shape {
+                egui::Shape::Text(t) if t.galley.text() == label => {
+                    let center = t.visual_bounding_rect().center();
+                    assert!(s.clip_rect.contains(center), "clipped button {label}");
+                    Some(center)
+                }
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("missing extension button {label}"));
+        frame(ctx, app, vec![Event::PointerMoved(pos)]);
+        for pressed in [true, false] {
+            frame(
+                ctx,
+                app,
+                vec![Event::PointerButton {
+                    pos,
+                    button: PointerButton::Primary,
+                    pressed,
+                    modifiers: Modifiers::NONE,
+                }],
+            );
         }
-    });
+    }
+
+    fn wait_for_change(ctx: &Context, app: &mut VsrAppState) {
+        let start = Instant::now();
+        while marketplace::busy(ctx) {
+            assert!(start.elapsed() < Duration::from_secs(8), "extension operation timed out");
+            marketplace::poll_background(app, ctx);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    #[test]
+    fn review_update_in_background_and_uninstall_from_sidebar() {
+        let ctx = Context::default();
+        crate::fonts::install_fonts(&ctx, None);
+        let mut app = VsrAppState::new(None, crate::LogBuffer::default()).unwrap();
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        app.paths = vsr_core::AppPaths::from_root_dirs(
+            root.join("config"),
+            root.join("data"),
+            root.join("cache"),
+        );
+        app.extensions = vsr_lsp::ExtensionRegistry::new();
+        app.active_view = ActivityView::Extensions;
+        let source = root.join("тема demo");
+        fs::create_dir(&source).unwrap();
+        fs::write(source.join("theme.json"), r##"{"colors":{"editor.background":"#010203"}}"##)
+            .unwrap();
+        let prepare = |version: &str| {
+            fs::write(
+                source.join("package.json"),
+                serde_json::json!({
+                    "publisher":"demo","name":"blue","version":version,
+                    "contributes":{"themes":[{"label":"Demo Blue","path":"./theme.json"}]}
+                })
+                .to_string(),
+            )
+            .unwrap();
+        };
+        let directory = app.paths.extensions_dir().join("demo.blue");
+        prepare("1.0.0");
+        marketplace::review_folder(&mut app, &ctx, source.clone());
+        wait_for_change(&ctx, &mut app);
+        assert!(!directory.exists());
+        click(&ctx, &mut app, "Install");
+        wait_for_change(&ctx, &mut app);
+        assert!(directory.is_dir());
+        click(&ctx, &mut app, "Close");
+        app.set_theme("Demo Blue");
+        app.raw_settings_draft = "unsaved draft".into();
+        click(&ctx, &mut app, "Disable");
+        wait_for_change(&ctx, &mut app);
+        assert!(app.extensions.all_themes().is_empty());
+        assert_ne!(app.theme.name, "Demo Blue");
+        assert_eq!(app.raw_settings_draft, "unsaved draft");
+        click(&ctx, &mut app, "Enable");
+        wait_for_change(&ctx, &mut app);
+        assert_eq!(app.extensions.all_themes().len(), 1);
+
+        prepare("1.1.0");
+        marketplace::review_folder(&mut app, &ctx, source.clone());
+        wait_for_change(&ctx, &mut app);
+        click(&ctx, &mut app, "Update");
+        click(&ctx, &mut app, "Continue in Background");
+        assert_eq!(app.overlay, Overlay::None);
+        wait_for_change(&ctx, &mut app);
+        assert_eq!(app.extensions.local("demo.blue").unwrap().manifest.version, "1.1.0");
+
+        click(&ctx, &mut app, "Uninstall…");
+        click(&ctx, &mut app, "Cancel");
+        assert!(directory.is_dir());
+        click(&ctx, &mut app, "Uninstall…");
+        click(&ctx, &mut app, "Uninstall");
+        wait_for_change(&ctx, &mut app);
+        assert!(!directory.exists());
+        assert!(app.extensions.local("demo.blue").is_none());
+        assert!(source.join("theme.json").is_file());
+    }
 }

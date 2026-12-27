@@ -1,307 +1,418 @@
-//! Open VSX and local VSIX installation. Code activation is always a separate action.
-use crate::{state::Overlay, VsrAppState};
-use anyhow::{ensure, Context, Result};
-use serde_json::Value;
+//! Open VSX and local package management. Code activation is always a separate action.
+mod registry;
+
+use crate::{install, state::Overlay, VsrAppState};
+use anyhow::{ensure, Result};
+use registry::{search, Item};
 use std::{
-    io::Read,
-    process::{Command, Stdio},
+    path::{Path, PathBuf},
     sync::{mpsc, Arc, Mutex},
 };
 use vsr_core::NotificationLevel;
+use vsr_lsp::{ExtensionRegistry, ExtensionSource, InstalledExtension};
 
-const MAX_PACKAGE: u64 = 32 * 1024 * 1024;
-const API: &str = "https://open-vsx.org/api/";
-
-fn fetch(url: &str, query: Option<&str>) -> Result<Vec<u8>> {
-    ensure!(
-        url.starts_with(API) && url.is_ascii() && !url.contains(['\\', '\r', '\n']),
-        "Invalid registry URL"
-    );
-    let limit = if query.is_some() { 2 * 1024 * 1024 } else { MAX_PACKAGE };
-    let mut command = Command::new("curl");
-    command
-        .args([
-            "-q",
-            "--silent",
-            "--fail",
-            "--globoff",
-            "--proto",
-            "=https",
-            "--proto-redir",
-            "=https",
-            "--location",
-            "--max-redirs",
-            "3",
-            "--connect-timeout",
-            "8",
-            "--max-time",
-            "45",
-            "--max-filesize",
-        ])
-        .arg(limit.to_string());
-    if let Some(q) = query {
-        command.args(["--get", "--data-urlencode", &format!("query={q}"), "--data", "size=24"]);
-    }
-    let mut child = command
-        .arg("--url")
-        .arg(url)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-        .context("Cannot start curl. Install curl to use Open VSX")?;
-    let mut bytes = Vec::new();
-    let result = child.stdout.take().unwrap().take(limit + 1).read_to_end(&mut bytes);
-    let status = child.wait()?;
-    result?;
-    ensure!(
-        bytes.len() as u64 <= limit && status.code() != Some(63),
-        "Registry response exceeds size limit"
-    );
-    ensure!(status.success(), "Open VSX request failed ({status})");
-    Ok(bytes)
+#[derive(Clone)]
+enum Source {
+    Registry(Item),
+    Folder(PathBuf),
+    Archive(PathBuf, Arc<Vec<u8>>),
 }
 
 #[derive(Clone)]
-struct Item {
+struct Candidate {
     id: String,
     version: String,
-    description: String,
-    url: String,
+    source: Source,
 }
 
-fn parse_results(data: &[u8]) -> Result<Vec<Item>> {
-    let response: Value = serde_json::from_slice(data)?;
-    let entries = response["extensions"].as_array().context("Invalid registry response")?;
-    Ok(entries
-        .iter()
-        .take(24)
-        .filter_map(|entry| {
-            let publisher = entry["namespace"].as_str()?;
-            let name = entry["name"].as_str()?;
-            let version = entry["version"].as_str()?;
-            let url = entry["files"]["download"].as_str()?;
-            if !url.starts_with(API)
-                || !url.ends_with(".vsix")
-                || url.len() > 2048
-                || version.len() > 100
-                || ![publisher, name].iter().all(|s| {
-                    !s.is_empty()
-                        && s.len() <= 100
-                        && s.bytes().all(|c| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'_'))
-                })
-            {
-                return None;
+impl Candidate {
+    fn review(self, data: &Path, registry: &ExtensionRegistry) -> Result<Review> {
+        let local = registry.local(&self.id);
+        if let Some(current) = local {
+            ensure!(install::managed(data, current), "This extension is managed outside VSRustium");
+            ensure!(
+                install::newer(&self.version, &current.manifest.version),
+                "{} {} is installed. Choose a newer version.",
+                current.id,
+                current.manifest.version
+            );
+        }
+        Ok(Review::Install(self, local.cloned().map(Box::new)))
+    }
+
+    fn install(self, data: &Path, current: Option<&InstalledExtension>) -> Result<install::Change> {
+        let expected = Some((self.id.as_str(), self.version.as_str()));
+        match self.source {
+            Source::Folder(path) => install::install_folder(&path, data, expected, current),
+            Source::Archive(_, bytes) => install::install_vsix(&bytes, data, expected, current),
+            Source::Registry(item) => {
+                install::install_vsix(&item.download()?, data, expected, current)
             }
-            Some(Item {
-                id: format!("{publisher}.{name}"),
-                version: version.to_owned(),
-                description: entry["description"]
-                    .as_str()
-                    .unwrap_or_default()
-                    .chars()
-                    .take(220)
-                    .collect(),
-                url: url.to_owned(),
-            })
-        })
-        .collect())
+        }
+    }
 }
 
-fn search(query: &str) -> Result<Vec<Item>> {
-    parse_results(&fetch("https://open-vsx.org/api/-/search", Some(query))?)
+#[derive(Clone)]
+enum Review {
+    Install(Candidate, Option<Box<InstalledExtension>>),
+    Uninstall(Box<InstalledExtension>),
+}
+
+impl Review {
+    fn apply(self, data: &Path) -> Result<install::Change> {
+        match self {
+            Self::Install(candidate, old) => candidate.install(data, old.as_deref()),
+            Self::Uninstall(current) => install::uninstall(data, &current),
+        }
+    }
+
+    fn show(&self, ui: &mut egui::Ui) -> bool {
+        let verb = match self {
+            Self::Install(candidate, current) => {
+                let verb = if current.is_some() { "Update" } else { "Install" };
+                ui.heading(format!("{verb} {}?", candidate.id));
+                if let Some(old) = current {
+                    ui.label(format!("{} → {}", old.manifest.version, candidate.version));
+                    ui.label("The new package replaces the installed folder, including any local changes.");
+                    if !old.enabled {
+                        ui.weak("This extension will remain disabled.");
+                    }
+                } else {
+                    ui.label(format!("Version {}", candidate.version));
+                }
+                match &candidate.source {
+                    Source::Registry(_) => {
+                        ui.label("Open VSX · SHA-256 checked before extraction");
+                    }
+                    Source::Archive(path, _) | Source::Folder(path) => {
+                        ui.label(path.display().to_string());
+                    }
+                }
+                ui.weak("Only install packages you trust. Publisher signatures are not verified. Extension code requires a separate approval to run.");
+                verb
+            }
+            Self::Uninstall(current) => {
+                ui.heading(format!("Uninstall {} {}?", current.id, current.manifest.version));
+                ui.label("This removes the installed folder and any local changes inside it.");
+                ui.label(current.path.display().to_string());
+                "Uninstall"
+            }
+        };
+        ui.add_space(8.);
+        ui.button(verb).clicked()
+    }
 }
 
 enum Outcome {
     Found(Vec<Item>),
-    Installed(String),
+    Local(Candidate),
+    Changed(Box<install::Change>),
 }
 type Task = Arc<Mutex<mpsc::Receiver<Result<Outcome>>>>;
+
 #[derive(Clone, Default)]
 struct Browser {
     query: String,
     entries: Vec<Item>,
     task: Option<Task>,
+    review: Option<Review>,
     message: String,
+    level: Option<NotificationLevel>,
+}
+
+fn id() -> egui::Id {
+    egui::Id::new("open-vsx")
 }
 
 impl Browser {
-    fn start(&mut self, work: impl FnOnce() -> Result<Outcome> + Send + 'static) {
+    fn take(state: &VsrAppState, ctx: &egui::Context) -> Self {
+        ctx.data_mut(|d| d.remove_temp::<Self>(id()))
+            .unwrap_or_else(|| Self { query: state.extensions_query.clone(), ..Self::default() })
+    }
+
+    fn store(self, ctx: &egui::Context) {
+        ctx.data_mut(|d| {
+            d.insert_temp(id().with("background"), self.task.is_some());
+            d.insert_temp(id(), self);
+        });
+    }
+
+    fn start(&mut self, label: &str, work: impl FnOnce() -> Result<Outcome> + Send + 'static) {
         let (sender, receiver) = mpsc::channel();
         self.task = Some(Arc::new(Mutex::new(receiver)));
-        self.message.clear();
+        self.message = label.into();
+        self.level = None;
         std::thread::spawn(move || {
             let _ = sender.send(work());
         });
     }
+
+    fn change(&mut self, work: impl FnOnce() -> Result<install::Change> + Send + 'static) {
+        self.start("Applying extension changes…", move || {
+            work().map(Box::new).map(Outcome::Changed)
+        });
+    }
+
+    fn search(&mut self) {
+        let query = self.query.trim().to_owned();
+        self.entries.clear();
+        self.start("Checking Open VSX…", move || search(&query).map(Outcome::Found));
+    }
+
+    fn error(&mut self, message: impl Into<String>) {
+        self.message = message.into();
+        self.level = Some(NotificationLevel::Error);
+    }
+
+    fn review(&mut self, state: &VsrAppState, candidate: Candidate) {
+        match candidate.review(&state.paths.data_dir, &state.extensions) {
+            Ok(review) => {
+                self.review = Some(review);
+                self.message = "Open Browse Marketplace to review this extension.".into();
+                self.level = None;
+            }
+            Err(err) => self.error(err.to_string()),
+        }
+    }
+
+    fn finish(&mut self, state: &mut VsrAppState, ctx: &egui::Context, change: install::Change) {
+        let install::Change { id, package, message, cleanup_warning } = change;
+        let active_theme = state.extensions.local(&id).is_some_and(|ext| {
+            ext.enabled
+                && ext.manifest.contributes.themes.iter().any(|t| t.label == state.theme.name)
+        });
+        if let Some(ext) = &package {
+            ctx.data_mut(|d| {
+                d.insert_temp(
+                    egui::Id::new("selected_extension_source"),
+                    ExtensionSource::VsRustium,
+                )
+            });
+            state.extensions_selected_id = Some(ext.id.clone());
+            state.extensions_query.clear();
+        } else if state.extensions_selected_id.as_ref().is_some_and(|s| s.eq_ignore_ascii_case(&id))
+        {
+            state.extensions_selected_id = None;
+        }
+        state.extensions.update_local(&id, package);
+        if active_theme {
+            // Keep an unsaved settings draft intact when reloading or falling back from a theme.
+            let draft = std::mem::take(&mut state.raw_settings_draft);
+            let name = state.theme.name.clone();
+            state.set_theme(&name);
+            state.raw_settings_draft = draft;
+        }
+        self.message = message;
+        if let Some(path) = cleanup_warning {
+            self.level = Some(NotificationLevel::Warning);
+            self.message.push_str(&format!(". Could not remove the backup at {}", path.display()));
+        }
+    }
+
     fn poll(&mut self, state: &mut VsrAppState, ctx: &egui::Context) {
         let Some(task) = &self.task else { return };
-        let result = task.lock().unwrap().try_recv();
+        let result = task.lock().unwrap_or_else(|e| e.into_inner()).try_recv();
         match result {
             Err(mpsc::TryRecvError::Empty) => {
                 ctx.request_repaint_after(std::time::Duration::from_millis(100));
                 return;
             }
-            Err(_) => self.message = "Operation interrupted".into(),
-            Ok(Err(err)) => self.message = format!("{err:#}"),
+            Err(_) => self.error("Operation interrupted"),
+            Ok(Err(err)) => self.error(format!("{err:#}")),
             Ok(Ok(Outcome::Found(entries))) => {
                 self.message = format!("{} results", entries.len());
                 self.entries = entries;
             }
-            Ok(Ok(Outcome::Installed(id))) => {
-                state.refresh_extensions();
-                state.extensions_selected_id = Some(id.clone());
-                state.extensions_query.clear();
-                self.message = format!("Installed {id}");
-            }
+            Ok(Ok(Outcome::Local(candidate))) => self.review(state, candidate),
+            Ok(Ok(Outcome::Changed(change))) => self.finish(state, ctx, *change),
         }
         self.task = None;
     }
 }
 
+pub(crate) fn busy(ctx: &egui::Context) -> bool {
+    ctx.data(|d| d.get_temp::<bool>(id().with("background")).unwrap_or_default())
+}
+
 pub(crate) fn poll_background(state: &mut VsrAppState, ctx: &egui::Context) {
-    let id = egui::Id::new("open-vsx");
-    let pending = id.with("background");
-    if !ctx.data(|d| d.get_temp::<bool>(pending).unwrap_or_default()) {
+    if !busy(ctx) {
         return;
     }
-    if let Some(mut browser) = ctx.data(|d| d.get_temp::<Browser>(id)) {
-        browser.poll(state, ctx);
-        if browser.task.is_none() {
-            if !matches!(state.overlay, Overlay::Marketplace) {
-                state.toast(NotificationLevel::Info, browser.message.clone());
-            }
-            ctx.data_mut(|d| {
-                d.insert_temp(pending, false);
-                d.insert_temp(id, browser);
-            });
+    let mut browser = Browser::take(state, ctx);
+    browser.poll(state, ctx);
+    if browser.task.is_none() && !matches!(state.overlay, Overlay::Marketplace) {
+        state.toast(browser.level.unwrap_or(NotificationLevel::Info), browser.message.clone());
+    }
+    browser.store(ctx);
+}
+
+pub(crate) enum Action {
+    Toggle,
+    Check,
+    Uninstall,
+}
+
+fn available(state: &mut VsrAppState, ctx: &egui::Context) -> Option<Browser> {
+    let browser = Browser::take(state, ctx);
+    if browser.task.is_some() || browser.review.is_some() {
+        browser.store(ctx);
+        crate::actions::open_overlay(state, Overlay::Marketplace);
+        state.toast(NotificationLevel::Warning, "Finish the current extension operation first.");
+        return None;
+    }
+    Some(browser)
+}
+
+pub(crate) fn manage(
+    state: &mut VsrAppState,
+    ctx: &egui::Context,
+    ext: InstalledExtension,
+    action: Action,
+) {
+    let Some(mut browser) = available(state, ctx) else { return };
+    let data = state.paths.data_dir.clone();
+    match action {
+        Action::Toggle => browser.change(move || install::toggle(&data, ext)),
+        Action::Check => {
+            browser.query = format!("@id:{}", ext.id);
+            browser.search();
+            crate::actions::open_overlay(state, Overlay::Marketplace);
         }
+        Action::Uninstall => {
+            browser.review = Some(Review::Uninstall(Box::new(ext)));
+            crate::actions::open_overlay(state, Overlay::Marketplace);
+        }
+    }
+    browser.store(ctx);
+    ctx.request_repaint();
+}
+
+pub(crate) fn review_folder(state: &mut VsrAppState, ctx: &egui::Context, folder: PathBuf) {
+    let Some(mut browser) = available(state, ctx) else { return };
+    browser.start("Reading extension manifest…", move || {
+        let manifest = install::read_manifest(&folder)?;
+        Ok(Outcome::Local(Candidate {
+            id: manifest.id(),
+            version: manifest.version,
+            source: Source::Folder(folder),
+        }))
+    });
+    browser.store(ctx);
+    crate::actions::open_overlay(state, Overlay::Marketplace);
+}
+
+fn result_row(ui: &mut egui::Ui, state: &VsrAppState, item: &Item) -> bool {
+    ui.horizontal_wrapped(|ui| {
+        ui.strong(&item.id);
+        ui.weak(&item.version);
+        let verb = if let Some(current) = state.extensions.local(&item.id) {
+            let status = if current.enabled { "Installed" } else { "Disabled" };
+            ui.label(format!("{status} {}", current.manifest.version));
+            if !install::managed(&state.paths.data_dir, current)
+                || !install::newer(&item.version, &current.manifest.version)
+            {
+                return false;
+            }
+            "Update…"
+        } else {
+            "Install…"
+        };
+        if !item.has_checksum() {
+            ui.weak("SHA-256 unavailable");
+            return false;
+        }
+        ui.button(verb).clicked()
+    })
+    .inner
+}
+
+fn browse(ui: &mut egui::Ui, state: &VsrAppState, browser: &mut Browser) {
+    ui.heading("Extensions · Open VSX");
+    ui.weak("Search sends your query to open-vsx.org. Installation never starts extension code.");
+    ui.horizontal_wrapped(|ui| {
+        let field = ui.add(
+            egui::TextEdit::singleline(&mut browser.query)
+                .hint_text("Search Open VSX or @id:publisher.name")
+                .desired_width((ui.available_width() - 208.).max(150.))
+                .char_limit(206),
+        );
+        let entered = field.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+        if ui.button("Search").clicked() || entered {
+            browser.search();
+        } else if ui.button("Install from VSIX…").clicked() {
+            if let Some(path) =
+                rfd::FileDialog::new().add_filter("VSIX package", &["vsix"]).pick_file()
+            {
+                browser.start("Reading VSIX manifest…", move || {
+                    let (manifest, bytes) = install::read_vsix(&path)?;
+                    Ok(Outcome::Local(Candidate {
+                        id: manifest.id(),
+                        version: manifest.version,
+                        source: Source::Archive(path, Arc::new(bytes)),
+                    }))
+                });
+            }
+        }
+    });
+    let mut selected = None;
+    egui::ScrollArea::vertical()
+        .max_height((ui.ctx().screen_rect().height() - 270.).max(70.))
+        .show(ui, |ui| {
+            for item in &browser.entries {
+                ui.separator();
+                if result_row(ui, state, item) {
+                    selected = Some(item.clone());
+                }
+                ui.label(&item.description);
+            }
+        });
+    if let Some(item) = selected {
+        browser.review(
+            state,
+            Candidate {
+                id: item.id.clone(),
+                version: item.version.clone(),
+                source: Source::Registry(item),
+            },
+        );
     }
 }
 
 pub(crate) fn show(state: &mut VsrAppState, ctx: &egui::Context) {
-    let id = egui::Id::new("open-vsx");
-    let mut browser = ctx
-        .data(|d| d.get_temp::<Browser>(id))
-        .unwrap_or_else(|| Browser { query: state.extensions_query.clone(), ..Browser::default() });
-    let dialog = egui::Modal::new(id).show(ctx, |ui| {
+    let mut browser = Browser::take(state, ctx);
+    let dialog = egui::Modal::new(id()).show(ctx, |ui| {
         ui.set_width((ctx.screen_rect().width() - 72.).clamp(240., 680.));
-        ui.heading("Extensions · Open VSX");
-        ui.weak(
-            "Search sends your query to open-vsx.org. Installation never starts extension code.",
-        );
-        let busy = browser.task.is_some();
-        let data = state.paths.data_dir.clone();
-        ui.add_enabled_ui(!busy, |ui| {
-            ui.horizontal_wrapped(|ui| {
-                let field = ui.add(
-                    egui::TextEdit::singleline(&mut browser.query)
-                        .hint_text("Search Open VSX")
-                        .char_limit(180),
-                );
-                let entered = field.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
-                if ui.button("Search").clicked() || entered {
-                    let query = browser.query.trim().to_owned();
-                    browser.entries.clear();
-                    browser.start(move || search(&query).map(Outcome::Found));
-                } else if ui.button("Install from VSIX…").clicked() {
-                    if let Some(path) =
-                        rfd::FileDialog::new().add_filter("VSIX package", &["vsix"]).pick_file()
-                    {
-                        let data = data.clone();
-                        browser.start(move || {
-                            ensure!(
-                                path.symlink_metadata()?.is_file(),
-                                "Choose a regular VSIX file"
-                            );
-                            let mut bytes = Vec::new();
-                            std::fs::File::open(path)?
-                                .take(MAX_PACKAGE + 1)
-                                .read_to_end(&mut bytes)?;
-                            crate::install::vsix(&bytes, &data, None).map(Outcome::Installed)
-                        });
-                    }
-                }
-            });
-            let mut selected = None;
-            egui::ScrollArea::vertical()
-                .max_height((ctx.screen_rect().height() - 270.).max(100.))
-                .show(ui, |ui| {
-                    for item in &browser.entries {
-                        ui.separator();
-                        ui.horizontal_wrapped(|ui| {
-                            ui.strong(&item.id);
-                            ui.weak(&item.version);
-                            let installed = state
-                                .extensions
-                                .extensions()
-                                .iter()
-                                .any(|e| e.id.eq_ignore_ascii_case(&item.id));
-                            if installed {
-                                ui.label("Installed");
-                            } else if ui.button("Install").clicked() {
-                                selected = Some(item.clone());
-                            }
-                        });
-                        ui.label(&item.description);
-                    }
-                });
-            if let Some(item) = selected {
-                browser.start(move || {
-                    let bytes = fetch(&item.url, None)?;
-                    crate::install::vsix(&bytes, &data, Some((&item.id, &item.version)))
-                        .map(Outcome::Installed)
-                });
+        if let Some(review) = browser.review.take() {
+            if review.show(ui) {
+                let data = state.paths.data_dir.clone();
+                browser.change(move || review.apply(&data));
+            } else if ui.button("Cancel").clicked() {
+                return true;
+            } else {
+                browser.review = Some(review);
             }
-        });
+            return false;
+        }
+        ui.add_enabled_ui(browser.task.is_none(), |ui| browse(ui, state, &mut browser));
         if browser.task.is_some() {
             ui.spinner();
             ctx.request_repaint_after(std::time::Duration::from_millis(100));
         }
         if !browser.message.is_empty() {
-            ui.label(&browser.message);
+            let color = match browser.level {
+                Some(NotificationLevel::Error) => ui.visuals().error_fg_color,
+                Some(NotificationLevel::Warning) => ui.visuals().warn_fg_color,
+                _ => ui.visuals().text_color(),
+            };
+            ui.colored_label(color, &browser.message);
         }
         ui.button(if browser.task.is_some() { "Continue in Background" } else { "Close" }).clicked()
     });
     if dialog.inner || dialog.should_close() {
+        if browser.review.take().is_some() || dialog.inner && browser.task.is_none() {
+            browser.message.clear();
+        }
         state.overlay = Overlay::None;
     }
-    ctx.data_mut(|d| {
-        d.insert_temp(id.with("background"), browser.task.is_some());
-        d.insert_temp(id, browser);
-    });
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    #[test]
-    fn restrict_downloads_to_registry() {
-        let mut sample = serde_json::json!({"extensions":[{"namespace":"author","name":"theme","version":"1","files":{"download":"https://open-vsx.org/api/test.vsix"}}]});
-        assert_eq!(
-            parse_results(&serde_json::to_vec(&sample).unwrap()).unwrap()[0].id,
-            "author.theme"
-        );
-        sample["extensions"][0]["files"]["download"] =
-            "https://open-vsx.org.invalid/api/test.vsix".into();
-        assert!(parse_results(&serde_json::to_vec(&sample).unwrap()).unwrap().is_empty());
-    }
-    #[test]
-    fn live_theme_install_when_enabled() {
-        if std::env::var_os("VSRUSTIUM_TEST_OPEN_VSX").is_none() {
-            return;
-        }
-        let sample = search("github-vscode-theme")
-            .unwrap()
-            .into_iter()
-            .find(|i| i.id == "GitHub.github-vscode-theme")
-            .unwrap();
-        let folder = tempfile::tempdir().unwrap();
-        let bytes = fetch(&sample.url, None).unwrap();
-        assert_eq!(
-            crate::install::vsix(&bytes, folder.path(), Some((&sample.id, &sample.version)))
-                .unwrap(),
-            sample.id
-        );
-    }
+    browser.store(ctx);
 }

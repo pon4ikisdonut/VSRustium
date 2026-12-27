@@ -59,7 +59,7 @@ The goal is a fast native Rust editor for everyday use with familiar VS Code wor
 | Multi-root | [ ] Folder-specific launch/task variables, project switching and workspace edits | Reopen a named workspace, select a launch target, rename a root label and retain unrelated JSONC settings. |
 | Testing | [ ] Track Cargo package, binary and test identity, add hierarchy and source navigation | Two binaries with the same test name can run independently. |
 | Testing | [ ] Pytest, failed-test rerun and per-test diagnostics, followed by coverage and adapter APIs | Run parameterized tests, cancel a long run, rerun failures and navigate to the correct line. |
-| Extensions | [ ] Disable, enable, uninstall and update installed extensions with rollback | A failed upgrade leaves the previous version usable. External extension directories remain untouched. |
+| Extensions | [x] On dev, disable, enable, uninstall and update managed extensions with rollback | Keep external installations read-only and preserve the enabled state. Continue testing locked files and concurrent windows. |
 | Extensions | [ ] Activation events, multiple hosts or extensions, dependency handling and API coverage | Run a documented fixture set with independent activation, command disposal, crash recovery and explicit trust. |
 | Containers | [ ] End-to-end Docker validation, rebuild, stop and reconnect | In a disposable project verify shell, tests, lifecycle output, failure recovery and file persistence. |
 | Containers | [ ] Remote process transport for LSP, tasks, Git, debug and extension execution | A tool installed only inside the container works there. Host fallback always requires an explicit choice. |

@@ -66,6 +66,8 @@ impl Process {
 #[derive(Default)]
 pub(crate) struct Host {
     process: Option<Process>,
+    // Drop the child before releasing its installed package for replacement.
+    _package_lock: Option<std::fs::File>,
     pub commands: Vec<(String, String)>,
     pending: Option<(Instant, Option<u64>, Option<u64>)>,
 }
@@ -111,9 +113,14 @@ pub(crate) fn pick(state: &mut VsrAppState) {
 }
 pub(crate) fn run_folder(state: &mut VsrAppState, folder: &Path) {
     let result = (|| -> Result<()> {
+        let package_lock = crate::install::lock_for_host(&state.paths.data_dir, folder)?;
         let req = activation(folder)?;
         if rfd::MessageDialog::new().set_title("Trust and run this extension?").set_description(format!("{}\n\nThis runs unsandboxed JavaScript with your permissions, including file and network access. Only continue if you trust this folder. This replaces any running extension.",folder.display())).set_level(rfd::MessageLevel::Warning).set_buttons(rfd::MessageButtons::YesNo).show()!=rfd::MessageDialogResult::Yes{return Ok(())}
-        state.host = Host { process: Some(Process::spawn()?), ..Host::default() };
+        state.host = Host {
+            process: Some(Process::spawn()?),
+            _package_lock: package_lock,
+            ..Host::default()
+        };
         if let Err(error) = submit(state, req) {
             state.host = Host::default();
             return Err(error);
