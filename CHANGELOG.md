@@ -1,7 +1,8 @@
 # Changelog
 
-## [Unreleased](https://github.com/pon4ikisdonut/VSRustium/compare/v0.1.6...main)
+## [Unreleased](https://github.com/pon4ikisdonut/VSRustium/compare/v0.1.6...dev)
 
+- Build Linux and Windows packages from a single checked-in version and commit. Ordinary dev pushes run checks without a release build. Packaging no longer pushes a version change.
 - Check for stable VSRustium releases in the background or from Help. Review notes, defer or skip a release, or open its official page. The editor does not replace binaries.
 - Set an absolute `VSRUSTIUM_USER_DATA_DIR` to run a separate test or portable profile. Rust sources now check out with the line endings required by rustfmt on Windows.
 - Pick tasks from every folder or the saved workspace. Resolve named variables, check the preview and authorize an individual run. Reopen the picker if its input changes.

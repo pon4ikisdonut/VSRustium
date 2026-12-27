@@ -1,12 +1,15 @@
 name: Windows portable
 
+# Called by CI for marked pushes, tags and manual builds. A maintainer can
+# also request a Windows-only artifact. Neither path publishes a release.
 on:
-  push:
-    branches: [main]
-    tags: ['v*']
+  workflow_call:
+    inputs:
+      version:
+        description: Expected Cargo workspace version
+        type: string
+        required: true
   workflow_dispatch:
-  release:
-    types: [published]
 
 permissions:
   contents: read
@@ -15,55 +18,30 @@ jobs:
   package:
     runs-on: windows-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
+
       - name: Build Windows x64 executable
         run: cargo build --locked --release -p vsr-app
+
       - name: Package and smoke-test extracted executable
+        id: package
         shell: pwsh
-        run: ./scripts/package-windows.ps1
-      - uses: actions/upload-artifact@v4
+        env:
+          EXPECTED_VERSION: ${{ inputs.version }}
+        run: |
+          $archive = ./scripts/package-windows.ps1 -ExpectedVersion $env:EXPECTED_VERSION
+          "archive=$archive" >> $env:GITHUB_OUTPUT
+          "name=$([IO.Path]::GetFileNameWithoutExtension($archive))" >> $env:GITHUB_OUTPUT
+
+      - uses: actions/upload-artifact@v7
         with:
-          name: vsrustium-windows-x86_64
-          path: target/windows/*.zip*
+          name: ${{ steps.package.outputs.name }}-${{ github.sha }}
+          path: |
+            ${{ steps.package.outputs.archive }}
+            ${{ steps.package.outputs.archive }}.sha256
           if-no-files-found: error
           compression-level: 0
-
-  # Tag pushes and manual builds produce CI artifacts only. Only a published
-  # release can receive assets, including releases published with gh.
-  attach:
-    needs: package
-    if: github.event_name == 'release'
-    runs-on: ubuntu-latest
-    permissions:
-      contents: write
-    steps:
-      - uses: actions/download-artifact@v4
-        with:
-          name: vsrustium-windows-x86_64
-      - name: Attach verified portable archive and checksum
-        env:
-          GH_TOKEN: ${{ github.token }}
-          GH_REPO: ${{ github.repository }}
-          TAG: ${{ github.event.release.tag_name }}
-        run: |
-          set -euo pipefail
-          archive="vsrustium-${TAG#v}-windows-x86_64.zip"
-          existing=$(gh release view "$TAG" --json assets --jq '.assets[].name')
-          if grep -Fxq "$archive" <<< "$existing"; then
-            if grep -Fxq "$archive.sha256" <<< "$existing"; then
-              echo "Both Windows assets already exist."
-              exit 0
-            fi
-            gh release download "$TAG" -p "$archive" --clobber
-            sha256sum "$archive" > "$archive.sha256"
-          fi
-          sha256sum -c "$archive.sha256"
-          for file in "$archive" "$archive.sha256"; do
-            if ! grep -Fxq "$file" <<< "$existing"; then
-              gh release upload "$TAG" "$file"
-            fi
-          done

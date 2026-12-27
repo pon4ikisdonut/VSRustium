@@ -12,7 +12,7 @@ VSRustium is an independent, native reimplementation of the VS Code workbench an
 
 Download the [Windows x64 ZIP](https://github.com/pon4ikisdonut/VSRustium/releases/download/v0.1.6/vsrustium-0.1.6-windows-x86_64.zip) and its [SHA-256 checksum](https://github.com/pon4ikisdonut/VSRustium/releases/download/v0.1.6/vsrustium-0.1.6-windows-x86_64.zip.sha256). Extract the ZIP and launch `vsr-app.exe`. No installer is required. Settings and recovery files use your Windows user profile.
 
-For development snapshots, choose a successful [Windows portable build](https://github.com/pon4ikisdonut/VSRustium/actions/workflows/windows.yml) and download the **vsrustium-windows-x86_64** artifact while signed in to GitHub. Extract the artifact and then the portable ZIP inside it.
+For development snapshots, select a [packaging run on dev](https://github.com/pon4ikisdonut/VSRustium/actions/workflows/ci.yml?query=branch%3Adev) and look for the Windows x86_64 artifact with the version and commit in its name. Download the artifact while signed in to GitHub. Extract the artifact and then the portable ZIP inside it. Regular checks do not create an archive.
 
 ## Install on Linux
 
@@ -49,7 +49,7 @@ curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh
 . "$HOME/.cargo/env"
 ```
 
-**3. Build and verify the release.** Run these commands in the same Terminal window. To build the latest development version instead, omit `--branch v0.1.6`.
+**3. Build and verify the release.** Run these commands in the same Terminal window. To build the latest development version instead, replace `--branch v0.1.6` with `--branch dev`.
 
 ```sh
 rustc --version
@@ -72,7 +72,7 @@ Expect `VSRustium 0.1.6` and a line starting with `OK`. If you set `CARGO_TARGET
 
 The interface is drawn with Rust’s `egui` and `eframe`. The text editor uses a Ropey buffer and Tree-sitter syntax highlighting. Familiar shortcuts, JSONC configuration, local Git, terminals, language servers and debugging work today. Some language servers require their own runtimes.
 
-**Estimated non-AI workflow coverage is 62.5% on main and 52.5% in release 0.1.6.** This is a maintainer estimate across 20 equally weighted workflows. A working everyday workflow earns one point, partial support earns half a point and missing support earns zero. On main the total is 7 + 11 × 0.5 = 12.5 out of 20. This score measures breadth. It does not measure reliability, visual fidelity or the percentage of compatible VS Code extensions.
+**Estimated non-AI workflow coverage is 62.5% on dev and main and 52.5% in release 0.1.6.** This is a maintainer estimate across 20 equally weighted workflows. A working everyday workflow earns one point, partial support earns half a point and missing support earns zero. On both branches the total is 7 + 11 × 0.5 = 12.5 out of 20. This score measures breadth. It does not measure reliability, visual fidelity or the percentage of compatible VS Code extensions.
 
 | Status | Workflows |
 | --- | --- |
@@ -227,7 +227,7 @@ cargo run -p vsr-app -- --version
 cargo run -p vsr-app -- --smoke-test
 
 # Build optimized release binary
-cargo build --release -p vsr-app
+cargo build --locked --release -p vsr-app
 ./target/release/vsr-app /path/to/project
 ```
 
@@ -316,9 +316,9 @@ Place `.json` or `.code-snippets` files in the snippets directory before startin
 
 ## CI
 
-[GitHub Actions](.github/workflows/ci.yml) runs on pushes and pull requests to `main`. Linux checks formatting, Clippy, workspace tests, each crate independently and the headless CLI. A separate Linux job checks the minimum Rust version. macOS and Windows check all targets and run workspace tests.
+[GitHub Actions](.github/workflows/ci.yml) checks pushes and pull requests to `dev` and `main`. Linux checks formatting, Clippy, workspace tests, each crate independently, packaging fixtures and the headless CLI. A separate Linux job checks the minimum Rust version. macOS and Windows check all targets, run tests and exercise the CLI.
 
-A push to `main` with `[BUILD]` in the head commit message triggers the Linux release job after the Linux checks pass. The job bumps the workspace patch version, builds and smoke-tests the binary, then verifies the Debian package with `dpkg-deb` and smoke-tests the extracted executable. It uploads the binary and package as separate workflow artifacts before committing `Cargo.toml` and `Cargo.lock` with `[skip ci]` and pushing the version bump.
+A `[BUILD]` marker in the head commit of a branch push, a version tag or a manual CI run requests packages. Both build jobs use the same checked-in Cargo version and Git commit. Neither waits for macOS. The Windows job checks the portable ZIP and its SHA-256. The Linux job builds on Debian 12, checks the extracted Debian executable and builds the Arch/Artix package in a disposable Arch container. Its PKGBUILD pins the checksum of that exact Debian package. Release artifacts include the commit in their names. Publishing a stable release is a separate maintainer action.
 
 ## Architecture
 

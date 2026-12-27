@@ -26,7 +26,7 @@ The old Phase 2/3 ownership lists, stale task numbers and old test counts have b
 Clone once if needed. Run subsequent commands from the repository root. Inspect local changes before syncing an existing clone. Preserve unrelated edits and user files.
 
 ```sh
-git clone https://github.com/pon4ikisdonut/VSRustium.git
+git clone --branch dev https://github.com/pon4ikisdonut/VSRustium.git
 cd VSRustium
 git status -sb
 git remote -v
@@ -37,12 +37,12 @@ rustc --version
 cargo --version
 gh auth status
 gh release view --json tagName,assets,url
-gh run list --branch main --limit 8
+gh run list --branch dev --limit 8
 ```
 
-If already on a clean main, fast-forward with `git pull --ff-only origin main`. Run GitHub CLI commands outside any test shell that overrides XDG settings. If authentication is unavailable, local implementation and tests can proceed. Report the exact publication blocker.
+If already on a clean dev, fast-forward with `git pull --ff-only origin dev`. Run GitHub CLI commands outside any test shell that overrides XDG settings. If authentication is unavailable, local implementation and tests can proceed. Report the exact publication blocker.
 
-Use Rust stable with the 2021 edition and keep MSRV 1.91. Workspace lint policy forbids unsafe code. Preserve Cargo.lock. Install native Linux build dependencies from the current apt step in [ci.yml](.github/workflows/ci.yml). These include pkg-config, X11/XCB, Wayland, xkbcommon, GTK, fontconfig and OpenGL development packages. For macOS use the README source build instructions and omit the release tag for main. Run the GUI in a graphical session.
+Use Rust stable with the 2021 edition and keep MSRV 1.91. Workspace lint policy forbids unsafe code. Preserve Cargo.lock. Install native Linux build dependencies from the current apt step in [ci.yml](.github/workflows/ci.yml). These include pkg-config, X11/XCB, Wayland, xkbcommon, GTK, fontconfig and OpenGL development packages. For macOS use the README source build instructions and select the dev branch for development. Run the GUI in a graphical session.
 
 ### Reproduce the baseline
 
@@ -143,17 +143,9 @@ The [README checklist](README.md#how-close-is-it-to-vs-code) weights 20 non-AI w
 
 ## Git, builds and release operations
 
-Work in small verified commits and push completed units promptly. Inspect `git status -sb`, `git diff --check` and the staged diff. Include only owned files. Use the existing main publication workflow when permitted. Do not force-push or overwrite a contributor's changes. Check the exact SHA in GitHub Actions after pushing.
+Use `dev` and push to `origin/dev`. Never force-push or change the default branch. Inspect `git status -sb`, `git diff --cached --check` and the staged diff. Verify the SHA after each push. Ordinary pushes and pull requests targeting dev and main run checks. Only a branch push with the literal `[BUILD]` marker in the head message, a `v*` tag push or a manual CI run requests packages. Keep that marker out of documentation and intermediate commit messages.
 
-**Important version trap.** Reserve the literal marker `[BUILD]` for usable, verified updates. It has side effects. The Linux job checks the *head commit message* on a main push. Putting it in a message body also qualifies. Do not put it in documentation-only commit messages.
-
-| Trigger | What the repository currently does |
-| --- | --- |
-| Main push or PR to main | [ci.yml](.github/workflows/ci.yml) runs Linux checks, Windows/macOS check and test, and MSRV checks. |
-| Main head commit containing the build marker | After Linux checks, `scripts/bump-version.py` increments the patch in the runner. Cargo refreshes Cargo.lock during an unlocked release build. CI smoke-tests the binary and extracted Debian package, uploads artifacts and pushes Cargo.toml and Cargo.lock back to main with a skip-CI commit. |
-| Push to main, version tag, dispatch or published release | [windows.yml](.github/workflows/windows.yml) builds the checked-out version, runs `scripts/package-windows.ps1`, checks the extracted executable and uploads the ZIP and SHA-256 as an artifact. Only the release event attaches them to a published GitHub Release. |
-
-**Consequences.** A marked push can produce a Linux build one patch ahead of Windows. The bot push can also be rejected if main advances. Check the job, fetch origin and inspect the actual version before tagging or pushing more changes. Do not double-bump a manually prepared release. The marker alone does not publish a GitHub Release, create an Arch package or sign update metadata. Prefer one reviewed version commit and build every release artifact from that same SHA when revising CI.
+Both release jobs use the checked-in version and SHA without producing a bot commit. Linux builds with `rust:1-bookworm`, verifies glibc and Debian metadata, then uses a disposable Arch environment to build, install and compare the resulting binary. The Windows job smoke-tests a freshly extracted ZIP. Neither job waits for macOS. The source PKGBUILD describes the last stable package. Use the generated recipe for a particular CI build. Workflow permissions are read-only and releases require a separate publication step. Run `python3 scripts/test-release.py` with Python 3.11+ to check version/tag guards and generation of the Arch recipe.
 
 ### Stable release checklist
 
@@ -162,10 +154,10 @@ Work in small verified commits and push completed units promptly. Inspect `git s
 3. Build the Debian package with `make deb` or `python3 scripts/package-deb.py` after building the release executable. Inspect metadata, extract into a temporary directory, compare the binary with the standalone file and run the extracted version and smoke commands.
 4. Update [packaging/arch/PKGBUILD](packaging/arch/PKGBUILD) with pkgver, pkgrel and the SHA-256 of the **exact final Debian package**. It extracts the Debian data archive. Place that verified file alongside a copy of the PKGBUILD in a temporary build directory for prepublication testing. Run `makepkg` as a normal user there. Inspect pacman metadata, extract and smoke-test the binary. Ensure the published Debian asset name matches the PKGBUILD URL.
 5. Produce checksums from the final files. Release v0.1.6 has seven assets: standalone `vsr-app`, Debian amd64 package, Arch/Artix x86_64 package, PKGBUILD, SHA256SUMS, Windows x64 ZIP and its separate `.zip.sha256`. Verify the Windows archive separately. Build artifacts in Actions are distinct from public release assets.
-6. For an authorized release, tag the exact verified commit, publish notes including progress and remaining limitations, check the Windows attach job and inspect `gh release view <tag> --json assets,url`. Download and verify published assets in isolation. Record actual outcomes and any platform still awaiting testing.
+6. For an authorized release, tag the exact verified commit, publish notes including progress and remaining limitations, upload the checked Windows ZIP, its checksum and all five Linux files, then inspect `gh release view <tag> --json assets,url`. Download and verify published assets in isolation. Record actual outcomes and any platform still awaiting testing.
 
 ## End-of-session checklist
 
 - Update [TODO.md](TODO.md) with completed checks and remaining concrete work. Add user-visible changes to Unreleased. Revisit coverage only when evidence changes a workflow classification.
 - Refresh the baseline near the top of this file with the last functional SHA, verification commands, opt-in tests, CI links, remaining risks and the next recommended change. Keep release history in CHANGELOG.
-- Commit and push completed units. Verify `git rev-parse HEAD` against `git ls-remote origin refs/heads/main`, then use `gh run list --commit "$(git rev-parse HEAD)"`. Distinguish pending jobs from passes. Mention any uncommitted changes owned by others without modifying them.
+- Commit and push completed units. Verify `git rev-parse HEAD` against `git ls-remote origin refs/heads/dev`, then use `gh run list --commit "$(git rev-parse HEAD)"`. Distinguish pending jobs from passes. Mention any uncommitted changes owned by others without modifying them.

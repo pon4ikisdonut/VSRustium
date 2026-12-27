@@ -21,7 +21,7 @@ The goal is a fast native Rust editor for everyday use with familiar VS Code wor
 
 ### U2 — Publish trustworthy releases
 
-- [ ] Use a single version and source commit for all platforms. Fix the separate Linux bot bump described in [HANDOFF.md](HANDOFF.md) before relying on CI-generated version numbers.
+- [x] On dev, use a single version and source commit for all platforms. Verify both jobs on a marked build before publication.
 - [ ] Generate a signed manifest after all assets are present. Bind version, platform, architecture, installation type, file name, exact byte length, SHA-256 and runtime requirements to each entry. Publish the detached signature and manifest last. Record the release commit.
 - [ ] Use a maintained signature verification library and a pinned project public key. Keep signing keys outside the repository and client. Document key rotation, revocation and release recovery. Limit publishing credentials to the protected release job.
 - [ ] Reject missing or invalid signatures, unexpected assets, wrong architecture, unsupported runtime requirements and older versions. Current v0.1.6 checksum files alone do not authenticate the publisher. Offer a manual release link for legacy releases.
