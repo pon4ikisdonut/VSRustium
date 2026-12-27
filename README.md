@@ -32,10 +32,12 @@ The interface is drawn with Rust’s `egui` and `eframe`. The text editor uses a
 
 The development branch adds several workflows beyond the 0.1.4 downloads.
 
-- Click a conflict in **Source Control → Merge Changes** to compare both sides. Accept one side or both, then save and stage the file.
-- Open an `.ipynb` file and choose **File → Open Notebook Editor**. Review saved text outputs and apply cell edits before saving. There is no live kernel yet.
-- Choose **Terminal → New SSH Terminal** and enter `user@host`. This uses OpenSSH and keeps workspace files local.
-- Use **Extensions → More Actions → Install from Folder** for local declarative packages such as themes. Marketplace installation and the JavaScript Extension Host are still missing.
+- Click a conflict in **Source Control → Merge Changes**. Compare Current and Incoming, inspect Base for diff3 markers, edit Result and choose **Apply Resolution**. **Save and Finish** checks for remaining markers. Stage separately.
+- Open an `.ipynb` file and choose **File → Open Notebook Editor → Run Cell**. Confirm local execution only for trusted Python code. **Apply Cell** keeps the result in the document. Save with Ctrl+S after closing the editor. The Python kernel persists between cells until shutdown or close. Install `jupyter_client` and `ipykernel` in your Python environment and set `VSRUSTIUM_JUPYTER_PYTHON` to that interpreter if different from `python3`. Execution is limited to 120 seconds and 32 KiB of text output per cell.
+- On Linux, **File → Open Remote Folder** uses SSHFS. Enter `user@host` and an absolute remote path, then choose **Mount and open folder**. Requires FUSE, sshfs, fusermount3, a verified host key and noninteractive SSH authentication. Saves update remote files. Tools run locally. Hot exit stays disabled until disconnect. Save changes before switching. **Terminal → New SSH Terminal** also works independently.
+- Use **Extensions → More Actions → Install from Folder** for declarative packages. For trusted unpacked CommonJS extensions, choose **Run Local Node Extension** and confirm the folder. Registered commands appear under **Extension** in the Command Palette. Use **Extensions: Stop Extension Host** to stop the process. Requires Node.js 20+ on PATH. The host supports one extension per window, command registration, messages, workspace folders, active editor snapshots up to 2 MiB and one edit transaction per command. Marketplace, webviews and full VS Code API compatibility remain unavailable.
+
+**Trust warning** Both Node extensions and Python cells execute locally with your account permissions, including access to files and the network. Only open trusted remote projects.
 
 ## What you can do
 

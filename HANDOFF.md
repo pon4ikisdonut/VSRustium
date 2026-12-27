@@ -10,13 +10,14 @@
 
 This section supersedes older task lists and historic test counts below. The target is a lightweight native Rust workbench with VS Code Dark Modern appearance and editing workflows. Exclude AI features, assistants, chat, Copilot commands and related UI. Keep ordinary language servers, diagnostics, completions and debugging. Commit verified changes in small groups and keep this section current. Development commits are local until publication is requested.
 
-### Local changes after 0.1.4
+### Main branch after 0.1.4
 
-- Open a conflicted row in Source Control or use Git → Open Merge Editor. Standard Git and diff3 markers support per-hunk current, incoming or both choices. Changes are undoable. Save and stage separately. No three-way result pane yet.
+- The README lists commands, setup and limits. Merge Editor supports editable per-hunk results, diff3 base, undo and guarded finish. No automatic staging. Standard seven-character markers only.
 - Settings now includes breadcrumbs and local history. Emmet handles text and HTML attributes. Markdown renders pipe tables up to 12 columns without alignment. Tasks merge workspace defaults and host overrides. Test PowerShell execution on Windows.
-- Extensions → More Actions → Install from Folder accepts local declarative packages up to 32 MiB and 2048 entries. No Marketplace, VSIX, JavaScript host or automatic activation of every contribution type.
-- File → Open Notebook Editor works on an open nbformat 4 document up to 4 MiB. Apply Cell updates the JSON buffer and preserves saved outputs, which can become stale. Esc drops unapplied edits. No kernel. Terminal → New SSH Terminal launches local OpenSSH for user@host. Workspace files and language servers remain local.
-- Linux passed 350 tests and strict Clippy. Modal tests cover Escape and isolation from the editor. No live SSH connection or cross-platform tests in this batch. The previous release CI passed.
+- Declarative folder installation is separate from the opt-in Node process in host.rs and extension_host.cjs. Explicit trust, no sandbox. Command snapshots use tab and version guards. Improve API compatibility, extension lifecycle and multi-extension hosting next.
+- notebook.rs and notebook_kernel.py implement explicitly trusted local Python execution for nbformat 4. Set VSRUSTIUM_TEST_JUPYTER_PYTHON for the real kernel test. No rich media or alternative kernels yet.
+- remote.rs provides interactive SSH and Linux SSHFS. Saves go through the normal editor pipeline. Verify remote atomic replacement, disconnect and cleanup on a FUSE-capable Linux host. The local test mount against an OpenSSH SFTP subprocess failed at fusermount3 with Operation not permitted. No live remote connection tested.
+- Linux passed 357 tests including real Node and Jupyter runs, strict Clippy and formatting. Cross-platform CI pending. These changes are pushed separately from published v0.1.4.
 
 ### Release 0.1.4
 
