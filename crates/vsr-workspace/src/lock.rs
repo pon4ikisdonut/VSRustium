@@ -139,6 +139,34 @@ pub fn atomic_write(path: &Path, content: &[u8]) -> Result<()> {
     atomic_write_while_locked(path, content)
 }
 
+/// Reserves one destination across the editor's conflict check, history capture
+/// and atomic replacement. The editor must never wait on another window's lock.
+#[derive(Debug)]
+pub struct EditorWrite<'a> {
+    path: &'a Path,
+    _guard: FileLockGuard,
+}
+
+impl<'a> EditorWrite<'a> {
+    pub fn try_begin(path: &'a Path) -> Result<Self> {
+        let guard =
+            FileLockGuard::try_lock_exclusive(&coordination_lock_path(path)).map_err(|err| {
+                match err {
+                    WorkspaceError::FileLocked(_) => WorkspaceError::FileLocked(path.to_owned()),
+                    other => other,
+                }
+            })?;
+        Ok(Self { path, _guard: guard })
+    }
+
+    /// Bind the new baseline to the bytes we wrote. Reopening the file here
+    /// could accidentally accept a newer external edit as our own.
+    pub fn commit(self, bytes: &[u8]) -> Result<crate::FileSnapshot> {
+        atomic_write_while_locked(self.path, bytes)?;
+        Ok(crate::FileSnapshot::written(self.path, bytes))
+    }
+}
+
 /// Atomically write `content` to `path`, assuming the caller already holds the appropriate lock.
 fn atomic_write_while_locked(path: &Path, content: &[u8]) -> Result<()> {
     let parent =

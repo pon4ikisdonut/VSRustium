@@ -196,12 +196,16 @@ impl EditorDocument {
 
     /// Serializes the document back to bytes preserving BOM and line endings.
     pub fn to_save_bytes(&self) -> Vec<u8> {
-        let mut out = String::with_capacity(self.buffer.len_bytes() + UTF8_BOM.len());
+        self.serialize_buffer(&self.buffer)
+    }
+
+    fn serialize_buffer(&self, buffer: &TextBuffer) -> Vec<u8> {
+        let mut out = String::with_capacity(buffer.len_bytes() + UTF8_BOM.len());
         if self.encoding == EncodingInfo::Utf8Bom {
             out.push('\u{feff}');
         }
-        for chunk in self.buffer.rope().chunks() {
-            append_normalized(&mut out, chunk, self.buffer.line_ending());
+        for chunk in buffer.rope().chunks() {
+            append_normalized(&mut out, chunk, buffer.line_ending());
         }
         out.into_bytes()
     }
@@ -860,6 +864,28 @@ impl EditorDocument {
         true
     }
 
+    /// Serialize a prospective save without changing the live document on failure.
+    /// Copy only the rope when an edit is needed, keeping undo history, cursors
+    /// and the LSP journal untouched until the writer confirms the replacement.
+    pub fn write_with_save_rules<T, E>(
+        &mut self,
+        trim_trailing: bool,
+        insert_final_newline: bool,
+        write: impl FnOnce(&[u8]) -> std::result::Result<T, E>,
+    ) -> std::result::Result<T, E> {
+        let Some((ops, cursors)) = self.save_whitespace_edit(trim_trailing, insert_final_newline)
+        else {
+            return write(&self.to_save_bytes());
+        };
+        let mut buffer = self.buffer.clone();
+        for op in &ops {
+            op.apply(&mut buffer);
+        }
+        let result = write(&self.serialize_buffer(&buffer))?;
+        self.apply_ops(ops, cursors, EditGroup::Command);
+        Ok(result)
+    }
+
     /// Applies VS Code save whitespace rules (`files.trimTrailingWhitespace` and
     /// `files.insertFinalNewline`) as a single undoable edit. Returns `true` if modified.
     pub fn apply_save_whitespace_rules(
@@ -867,8 +893,21 @@ impl EditorDocument {
         trim_trailing: bool,
         insert_final_newline: bool,
     ) -> bool {
-        if !trim_trailing && !insert_final_newline {
+        let Some((ops, cursors)) = self.save_whitespace_edit(trim_trailing, insert_final_newline)
+        else {
             return false;
+        };
+        self.apply_ops(ops, cursors, EditGroup::Command);
+        true
+    }
+
+    fn save_whitespace_edit(
+        &self,
+        trim_trailing: bool,
+        insert_final_newline: bool,
+    ) -> Option<(Vec<EditOp>, Vec<Cursor>)> {
+        if !trim_trailing && !insert_final_newline {
+            return None;
         }
         let ending = self.buffer.line_ending().as_str();
         let mut ops = Vec::new();
@@ -914,7 +953,7 @@ impl EditorDocument {
         }
 
         if ops.is_empty() {
-            return false;
+            return None;
         }
 
         removed_before_line.reverse();
@@ -942,8 +981,7 @@ impl EditorDocument {
             })
             .collect();
 
-        self.apply_ops(ops, new_cursors, EditGroup::Command);
-        true
+        Some((ops, new_cursors))
     }
 
     /// Moves cursors left by one char (or one word if `word` is true).

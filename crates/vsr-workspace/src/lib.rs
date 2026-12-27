@@ -20,7 +20,7 @@ pub use error::{Result, WorkspaceError};
 pub use glob::GlobFilter;
 pub use lock::{
     atomic_write, coordination_lock_path, create_dir, create_file, delete_entry, read_file_locked,
-    read_modify_write_locked, rename_entry, DeleteConfirmation, FileLockGuard,
+    read_modify_write_locked, rename_entry, DeleteConfirmation, EditorWrite, FileLockGuard,
 };
 pub use recent::{RecentEntry, RecentWorkspaces, DEFAULT_MAX_RECENT_WORKSPACES};
 pub use search::{

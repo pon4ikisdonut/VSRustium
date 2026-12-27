@@ -34,6 +34,8 @@ use crate::snippets::{
 };
 use crate::theme::ThemePalette;
 
+mod saving;
+
 /// Active view shown in the Primary Side Bar.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum ActivityView {
@@ -1631,14 +1633,12 @@ impl VsrAppState {
     }
 
     /// Explicitly allows overwriting a file that was modified externally.
-    /// Refreshes the snapshot to the current on-disk state and clears the
-    /// conflict so the next save will proceed. Only applicable for `Modified`
-    /// conflicts (not `Deleted` or `Error`).
+    /// Accepts only the revision shown in the conflict. A later change still
+    /// blocks the next save. Only applicable to `Modified` conflicts.
     pub fn overwrite_conflict_anyway(&mut self, path: &Path) -> bool {
         match self.conflict_states.get(path) {
-            Some(ConflictState::Modified(_)) => {
-                // Refresh snapshot to current disk state so save proceeds.
-                self.capture_file_snapshot(path);
+            Some(ConflictState::Modified(reviewed)) => {
+                self.file_snapshots.insert(path.to_owned(), *reviewed);
                 self.conflict_states.remove(path);
                 true
             }
@@ -2154,142 +2154,6 @@ impl VsrAppState {
         };
         self.snippet_session = if session.tabstops.is_empty() { None } else { Some(session) };
         true
-    }
-
-    /// Saves a tab's document atomically using `vsr-workspace::atomic_write`.
-    ///
-    /// Before saving, checks for external modification. If the file was modified
-    /// or deleted externally, blocks the overwrite and sets a conflict state.
-    pub fn save_tab(&mut self, tab_id: u64) -> bool {
-        self.save_tab_inner(tab_id, true)
-    }
-
-    pub(crate) fn save_tab_inner(&mut self, tab_id: u64, announce: bool) -> bool {
-        // Extract path and display name without holding a borrow across conflict checks
-        let (path, name) = {
-            let Some(tab) = self.tabs.iter().find(|t| t.id == tab_id) else {
-                return false;
-            };
-            let TabContent::Editor(doc) = &tab.content else {
-                return false;
-            };
-            let Some(path) = doc.path.clone() else {
-                return false;
-            };
-            (path, doc.display_name())
-        };
-
-        // Check for external modification before saving. If there's no snapshot
-        // (e.g. file was never captured), capture one now.
-        if !self.file_snapshots.contains_key(&path) {
-            self.capture_file_snapshot(&path);
-        }
-        if self.check_file_conflict(&path) {
-            let conflict_msg = match self.conflict_states.get(&path) {
-                Some(ConflictState::Modified(_)) => {
-                    format!("{name} was modified externally. Reload or confirm overwrite.")
-                }
-                Some(ConflictState::Deleted) => {
-                    format!("{name} was deleted externally. Cannot save over a deleted file.")
-                }
-                Some(ConflictState::Error(e)) => {
-                    format!("{name}: conflict check failed: {e}")
-                }
-                None => format!("{name}: external modification detected."),
-            };
-            self.toast(NotificationLevel::Error, conflict_msg);
-            return false;
-        }
-        let (trim_trailing, final_newline) = self.resource_options(&path).save_rules();
-        crate::history::record(self, &path);
-
-        let Some(tab) = self.tabs.iter_mut().find(|t| t.id == tab_id) else {
-            return false;
-        };
-        let TabContent::Editor(doc) = &mut tab.content else {
-            return false;
-        };
-
-        if trim_trailing || final_newline {
-            doc.apply_save_whitespace_rules(trim_trailing, final_newline);
-        }
-
-        let bytes = doc.to_save_bytes();
-        match vsr_workspace::atomic_write(&path, &bytes) {
-            Ok(()) => {
-                doc.mark_saved();
-                let lang = doc.language;
-                if announce {
-                    self.toast(NotificationLevel::Info, format!("Saved {name}"));
-                }
-                self.refresh_file_snapshot(&path);
-                crate::keybindings::reload_if_needed(self, &path);
-                self.lsp_host.did_save(&path, lang);
-                self.spawn_git_status();
-                self.spawn_git_gutter(&path);
-                true
-            }
-            Err(err) => {
-                self.toast(NotificationLevel::Error, format!("Save failed: {err}"));
-                false
-            }
-        }
-    }
-
-    /// Saves the active tab to a specific path (Save As).
-    pub fn save_tab_as(&mut self, tab_id: u64, dest: PathBuf) -> bool {
-        // Resolve only the parent. Canonicalizing a destination symlink would change the write target.
-        let dest = dest
-            .parent()
-            .zip(dest.file_name())
-            .and_then(|(parent, name)| parent.canonicalize().ok().map(|dir| dir.join(name)))
-            .unwrap_or(dest);
-        let options = self.resource_options(&dest);
-        crate::history::record(self, &dest);
-        let Some(tab) = self.tabs.iter_mut().find(|t| t.id == tab_id) else {
-            return false;
-        };
-        let TabContent::Editor(doc) = &mut tab.content else {
-            return false;
-        };
-        let (trim, newline) = options.save_rules();
-        if trim || newline {
-            doc.apply_save_whitespace_rules(trim, newline);
-        }
-        let bytes = doc.to_save_bytes();
-        match vsr_workspace::atomic_write(&dest, &bytes) {
-            Ok(()) => {
-                if let Some(previous) = &doc.path {
-                    self.lsp_host.did_close(previous, doc.language);
-                    self.pending_lsp_requests.retain(|_, request| request.path != *previous);
-                }
-                doc.language = LanguageId::from_path(&dest);
-                doc.path = Some(dest.clone());
-                options.apply(doc);
-                doc.mark_saved();
-                doc.set_diagnostics(
-                    self.workspace_diagnostics.get(&dest).cloned().unwrap_or_default(),
-                );
-                self.lsp_host.ensure_started(doc.language);
-                self.lsp_host.did_open_lazy(
-                    &dest,
-                    doc.language,
-                    Self::wire_version(doc.version),
-                    || doc.buffer.text(),
-                );
-                let name = doc.display_name();
-                self.toast(NotificationLevel::Info, format!("Saved {name}"));
-                self.refresh_file_snapshot(&dest);
-                crate::keybindings::reload_if_needed(self, &dest);
-                self.spawn_git_status();
-                self.spawn_git_gutter(&dest);
-                true
-            }
-            Err(err) => {
-                self.toast(NotificationLevel::Error, format!("Save failed: {err}"));
-                false
-            }
-        }
     }
 
     /// Saves current `settings` to `AppPaths::settings_path()` atomically.
