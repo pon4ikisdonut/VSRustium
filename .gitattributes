@@ -1,5 +1,6 @@
 # Match rustfmt.toml on Windows checkouts, including core.autocrlf=true.
 *.rs text eol=lf
 *.sh text eol=lf
+scripts/measure-linux.py text eol=lf
 PKGBUILD text eol=lf
 packaging/linux/* text eol=lf
