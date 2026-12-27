@@ -1,7 +1,11 @@
 //! Open VSX and local package management. Code activation is always a separate action.
 mod registry;
 
-use crate::{install, state::Overlay, VsrAppState};
+use crate::{
+    install::{self, dependencies::Declarations},
+    state::Overlay,
+    VsrAppState,
+};
 use anyhow::{ensure, Result};
 use registry::{search, Item};
 use std::{
@@ -9,7 +13,7 @@ use std::{
     sync::{mpsc, Arc, Mutex},
 };
 use vsr_core::NotificationLevel;
-use vsr_lsp::{ExtensionRegistry, ExtensionSource, InstalledExtension};
+use vsr_lsp::{ExtensionManifest, ExtensionRegistry, ExtensionSource, InstalledExtension};
 
 #[derive(Clone)]
 enum Source {
@@ -23,9 +27,15 @@ struct Candidate {
     id: String,
     version: String,
     source: Source,
+    references: Option<Arc<Declarations>>,
 }
 
 impl Candidate {
+    fn local(manifest: ExtensionManifest, source: Source) -> Result<Self> {
+        let references = Some(Arc::new(Declarations::read(&manifest)?));
+        Ok(Self { id: manifest.id(), version: manifest.version, source, references })
+    }
+
     fn review(self, data: &Path, registry: &ExtensionRegistry) -> Result<Review> {
         let local = registry.local(&self.id);
         if let Some(current) = local {
@@ -83,9 +93,28 @@ impl Review {
                 match &candidate.source {
                     Source::Registry(_) => {
                         ui.label("Open VSX · SHA-256 checked before extraction");
+                        ui.weak("Only this package will be installed. Check its dependencies in Extensions after installation.");
                     }
                     Source::Archive(path, _) | Source::Folder(path) => {
                         ui.label(path.display().to_string());
+                    }
+                }
+                if let Some(links) = &candidate.references {
+                    if !links.required.is_empty() || !links.pack.is_empty() {
+                        ui.weak("Review these separately in Extensions. No other packages will be installed.");
+                        egui::ScrollArea::vertical().max_height(96.).show(ui, |ui| {
+                            for (title, ids) in [
+                                ("Required dependencies", &links.required),
+                                ("Extension pack", &links.pack),
+                            ] {
+                                if !ids.is_empty() {
+                                    ui.strong(format!("{title} ({})", ids.len()));
+                                    for id in ids {
+                                        ui.label(id);
+                                    }
+                                }
+                            }
+                        });
                     }
                 }
                 ui.weak("Only install packages you trust. Publisher signatures are not verified. Extension code requires a separate approval to run.");
@@ -122,6 +151,10 @@ struct Browser {
 
 fn id() -> egui::Id {
     egui::Id::new("open-vsx")
+}
+
+pub(crate) fn registry_revision(ctx: &egui::Context) -> u64 {
+    ctx.data(|d| d.get_temp(id().with("registry_revision")).unwrap_or_default())
 }
 
 impl Browser {
@@ -200,6 +233,8 @@ impl Browser {
             state.extensions_selected_id = None;
         }
         state.extensions.update_local(&id, package);
+        let revision = registry_revision(ctx).wrapping_add(1);
+        ctx.data_mut(|d| d.insert_temp(self::id().with("registry_revision"), revision));
         if active_theme {
             // Keep an unsaved settings draft intact when reloading or falling back from a theme.
             let draft = std::mem::take(&mut state.raw_settings_draft);
@@ -307,11 +342,7 @@ pub(crate) fn review_folder(state: &mut VsrAppState, ctx: &egui::Context, folder
     let Some(mut browser) = available(state, ctx) else { return };
     browser.start("Reading extension manifest…", move || {
         let manifest = install::read_manifest(&folder)?;
-        Ok(Outcome::Local(Candidate {
-            id: manifest.id(),
-            version: manifest.version,
-            source: Source::Folder(folder),
-        }))
+        Candidate::local(manifest, Source::Folder(folder)).map(Outcome::Local)
     });
     browser.store(ctx);
     crate::actions::open_overlay(state, Overlay::Marketplace);
@@ -361,11 +392,8 @@ fn browse(ui: &mut egui::Ui, state: &VsrAppState, browser: &mut Browser) {
             {
                 browser.start("Reading VSIX manifest…", move || {
                     let (manifest, bytes) = install::read_vsix(&path)?;
-                    Ok(Outcome::Local(Candidate {
-                        id: manifest.id(),
-                        version: manifest.version,
-                        source: Source::Archive(path, Arc::new(bytes)),
-                    }))
+                    Candidate::local(manifest, Source::Archive(path, Arc::new(bytes)))
+                        .map(Outcome::Local)
                 });
             }
         }
@@ -389,6 +417,7 @@ fn browse(ui: &mut egui::Ui, state: &VsrAppState, browser: &mut Browser) {
                 id: item.id.clone(),
                 version: item.version.clone(),
                 source: Source::Registry(item),
+                references: None,
             },
         );
     }

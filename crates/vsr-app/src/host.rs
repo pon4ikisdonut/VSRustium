@@ -1,16 +1,23 @@
 //! One explicitly trusted local Node extension per window.
-use crate::VsrAppState;
+use crate::{
+    install::{
+        dependencies::{Snapshot, Status},
+        lock_for_host, PackageLock,
+    },
+    VsrAppState,
+};
 use anyhow::{ensure, Result};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::{
     io::{BufRead, BufReader, Read, Write},
-    path::Path,
+    path::{Path, PathBuf},
     process::{Child, Command, Stdio},
     sync::mpsc::{self, Receiver, SyncSender},
     time::Instant,
 };
 use vsr_core::NotificationLevel;
+use vsr_lsp::{ExtensionManifest, ExtensionRegistry, ExtensionSource};
 
 #[derive(Default, Deserialize)]
 #[serde(default)]
@@ -66,8 +73,9 @@ impl Process {
 #[derive(Default)]
 pub(crate) struct Host {
     process: Option<Process>,
-    // Drop the child before releasing its installed package for replacement.
-    _package_lock: Option<crate::install::PackageLock>,
+    // Drop the child before releasing its installed packages for replacement.
+    _package_locks: Vec<PackageLock>,
+    checking: Option<Receiver<Result<Launch>>>,
     pub commands: Vec<(String, String)>,
     pending: Option<(Instant, Option<u64>, Option<u64>)>,
 }
@@ -87,11 +95,13 @@ fn node_path(path: &Path) -> Result<String> {
     }
     Ok(path.to_owned())
 }
-fn activation(folder: &Path) -> Result<Value> {
+fn activation(folder: &Path) -> Result<(Value, ExtensionManifest)> {
     let folder = folder.canonicalize()?;
     let manifest = folder.join("package.json").canonicalize()?;
     ensure!(manifest.starts_with(&folder), "Manifest outside extension");
-    let package = vsr_lsp::ExtensionManifest::from_file(&manifest)?;
+    let meta = manifest.metadata()?;
+    ensure!(meta.is_file() && meta.len() <= 1024 * 1024, "Invalid extension manifest");
+    let package = ExtensionManifest::from_file(&manifest)?;
     let main = package
         .extra
         .get("main")
@@ -101,7 +111,62 @@ fn activation(folder: &Path) -> Result<Value> {
     let entry =
         if path.extension().is_none() { path.with_extension("js") } else { path }.canonicalize()?;
     ensure!(entry.starts_with(&folder) && entry.is_file(), "Invalid entry point");
-    Ok(json!({"manifest":node_path(&manifest)?,"entry":node_path(&entry)?}))
+    Ok((json!({"manifest":node_path(&manifest)?,"entry":node_path(&entry)?}), package))
+}
+
+#[derive(Debug)]
+struct Launch {
+    folder: PathBuf,
+    request: Value,
+    locks: Vec<PackageLock>,
+    requires_code: bool,
+}
+
+impl Launch {
+    // Re-read the local registry off the UI thread. Other windows can change
+    // packages independently of the sidebar. Pack members never gate launch.
+    fn prepare(data: &Path, folder: PathBuf) -> Result<Self> {
+        let mut locks: Vec<_> = lock_for_host(data, &folder)?.into_iter().collect();
+        let (request, manifest) = activation(&folder)?;
+        let mut registry = ExtensionRegistry::new();
+        if manifest.extra.contains_key("extensionDependencies") {
+            registry.scan_dir(&data.join("extensions"), ExtensionSource::VsRustium)?;
+        }
+        let report = Snapshot::capture(data, &registry, &manifest).resolve()?;
+        locks.extend(report.lock_required(data, &registry)?);
+        let requires_code = report.required.iter().any(|entry| entry.status == Status::Code);
+        Ok(Self { folder, request, locks, requires_code })
+    }
+
+    fn confirm(self, state: &mut VsrAppState) -> Result<()> {
+        let note = if self.requires_code {
+            "\n\nOnly the selected extension will run. Required extensions stay inactive. Commands using their APIs may fail."
+        } else {
+            ""
+        };
+        if rfd::MessageDialog::new()
+            .set_title("Trust and run this extension?")
+            .set_description(format!(
+                "{}\n\nThis runs unsandboxed JavaScript with your permissions, including file and network access. Only continue if you trust this folder. This replaces any running extension.{note}",
+                self.folder.display()
+            ))
+            .set_level(rfd::MessageLevel::Warning)
+            .set_buttons(rfd::MessageButtons::YesNo)
+            .show() != rfd::MessageDialogResult::Yes
+        {
+            return Ok(());
+        }
+        state.host = Host {
+            process: Some(Process::spawn()?),
+            _package_locks: self.locks,
+            ..Host::default()
+        };
+        if let Err(error) = submit(state, self.request) {
+            state.host = Host::default();
+            return Err(error);
+        }
+        Ok(())
+    }
 }
 pub(crate) fn pick(state: &mut VsrAppState) {
     let Some(folder) =
@@ -112,23 +177,37 @@ pub(crate) fn pick(state: &mut VsrAppState) {
     run_folder(state, &folder);
 }
 pub(crate) fn run_folder(state: &mut VsrAppState, folder: &Path) {
-    let result = (|| -> Result<()> {
-        let package_lock = crate::install::lock_for_host(&state.paths.data_dir, folder)?;
-        let req = activation(folder)?;
-        if rfd::MessageDialog::new().set_title("Trust and run this extension?").set_description(format!("{}\n\nThis runs unsandboxed JavaScript with your permissions, including file and network access. Only continue if you trust this folder. This replaces any running extension.",folder.display())).set_level(rfd::MessageLevel::Warning).set_buttons(rfd::MessageButtons::YesNo).show()!=rfd::MessageDialogResult::Yes{return Ok(())}
-        state.host = Host {
-            process: Some(Process::spawn()?),
-            _package_lock: package_lock,
-            ..Host::default()
-        };
-        if let Err(error) = submit(state, req) {
-            state.host = Host::default();
-            return Err(error);
+    if state.host.checking.is_some() {
+        state.toast(NotificationLevel::Warning, "Checking another extension. Try again shortly.");
+        return;
+    }
+    let (tx, rx) = mpsc::channel();
+    let folder = folder.to_path_buf();
+    let data = state.paths.data_dir.clone();
+    let repaint = state.repaint_cb.clone();
+    state.host.checking = Some(rx);
+    state.runtime.spawn_blocking(move || {
+        if tx.send(Launch::prepare(&data, folder)).is_ok() {
+            if let Some(wake) = repaint {
+                wake();
+            }
         }
-        Ok(())
-    })();
-    if let Err(e) = result {
-        state.toast(NotificationLevel::Error, format!("Cannot start Node extension: {e}"));
+    });
+}
+
+fn poll_launch(state: &mut VsrAppState, ctx: &egui::Context) {
+    let Some(rx) = &state.host.checking else { return };
+    let ready = match rx.try_recv() {
+        Ok(ready) => ready,
+        Err(mpsc::TryRecvError::Empty) => {
+            ctx.request_repaint_after(std::time::Duration::from_millis(100));
+            return;
+        }
+        Err(_) => Err(anyhow::anyhow!("Extension check was interrupted")),
+    };
+    state.host.checking = None;
+    if let Err(error) = ready.and_then(|launch| launch.confirm(state)) {
+        state.toast(NotificationLevel::Error, format!("Cannot start Node extension: {error:#}"));
     }
 }
 fn submit(state: &mut VsrAppState, mut request: Value) -> Result<()> {
@@ -154,6 +233,7 @@ pub(crate) fn execute(state: &mut VsrAppState, id: &str) {
     }
 }
 pub(crate) fn poll(state: &mut VsrAppState, ctx: &egui::Context) {
+    poll_launch(state, ctx);
     let Some((started, tab, version)) = state.host.pending else { return };
     let Some(process) = &state.host.process else { return };
     let result = match process.output.try_recv() {
@@ -208,6 +288,94 @@ pub(crate) fn poll(state: &mut VsrAppState, ctx: &egui::Context) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn launch_rechecks_dependencies_and_never_requests_their_activation() -> Result<()> {
+        use crate::install::{install_folder, toggle, uninstall};
+        use std::fs;
+        let data = tempfile::tempdir()?;
+        let root = data.path();
+        let main = tempfile::tempdir()?;
+        let child = tempfile::tempdir()?;
+        let prepare = |folder: &Path, name: &str, deps: &[&str]| -> Result<()> {
+            fs::write(
+                folder.join("package.json"),
+                json!({
+                    "publisher":"demo", "name":name, "version":"1.0.0", "main":"index.js",
+                    "extensionDependencies":deps, "extensionPack":["demo.optional"]
+                })
+                .to_string(),
+            )?;
+            fs::write(folder.join("index.js"), "throw Error('must not run in preflight');")?;
+            Ok(())
+        };
+        prepare(main.path(), "main", &["Demo.CHILD"])?;
+        let parent = install_folder(main.path(), root, None, None)?.package.unwrap();
+        let check = || Launch::prepare(root, parent.path.clone());
+        assert!(check().unwrap_err().to_string().contains("Missing"));
+        prepare(child.path(), "child", &[])?;
+        let dependency = install_folder(child.path(), root, None, None)?.package.unwrap();
+        let checked = check()?;
+        assert!(checked.requires_code);
+        assert_eq!(checked.locks.len(), 2);
+        assert_eq!(checked.request.as_object().unwrap().len(), 2);
+        assert_eq!(checked.request, activation(&parent.path)?.0);
+        assert!(uninstall(root, &dependency).is_err());
+        drop(checked);
+        let mut registry = ExtensionRegistry::new();
+        registry.scan_dir(&root.join("extensions"), ExtensionSource::VsRustium)?;
+        let report = Snapshot::capture(root, &registry, &parent.manifest).resolve()?;
+        let file = dependency.path.join("package.json");
+        let manifest = fs::read_to_string(&file)?;
+        fs::write(&file, manifest.replace("1.0.0", "1.0.1"))?;
+        assert!(report.lock_required(root, &registry).is_err());
+        fs::write(&file, manifest)?;
+        let disabled = toggle(root, dependency)?.package.unwrap();
+        assert!(report.lock_required(root, &registry).is_err());
+        assert!(check().unwrap_err().to_string().contains("Disabled"));
+        uninstall(root, &disabled)?;
+        assert!(check().unwrap_err().to_string().contains("Missing"));
+        prepare(child.path(), "child", &["demo.main"])?;
+        let cyclic = install_folder(child.path(), root, None, None)?.package.unwrap();
+        assert!(check().unwrap_err().to_string().contains("cycle"));
+        uninstall(root, &cyclic)?;
+        prepare(child.path(), "child", &[])?;
+        install_folder(child.path(), root, None, None)?;
+        assert!(check().is_ok());
+        Ok(())
+    }
+
+    #[test]
+    fn background_check_cannot_start_an_extension_or_replace_a_session() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let dir = root.path();
+        let paths = vsr_core::AppPaths::from_root_dirs(
+            dir.join("config"),
+            dir.join("data"),
+            dir.join("cache"),
+        );
+        let mut state = VsrAppState::new_with_paths(None, crate::LogBuffer::default(), paths)?;
+        let source = dir.join("source");
+        std::fs::create_dir(&source)?;
+        std::fs::write(
+            source.join("package.json"),
+            json!({
+                "name":"main", "publisher":"demo", "main":"index.js",
+                "extensionDependencies":["demo.missing"]
+            })
+            .to_string(),
+        )?;
+        std::fs::write(source.join("index.js"), "throw Error('never execute');")?;
+        state.host.commands.push(("existing".into(), "Existing".into()));
+        run_folder(&mut state, &source);
+        let result =
+            state.host.checking.take().unwrap().recv_timeout(std::time::Duration::from_secs(8))?;
+        assert!(result.unwrap_err().to_string().contains("demo.missing"));
+        assert!(state.host.process.is_none());
+        assert_eq!(state.host.commands[0].0, "existing");
+        Ok(())
+    }
+
     #[test]
     fn node_activates_and_executes_registered_edit() -> Result<()> {
         if Command::new("node").arg("--version").output().is_err() {
@@ -239,7 +407,7 @@ exports.activate=context=>{
             ensure!(reply.error.is_none(), "{:?}", reply.error);
             Ok(reply)
         };
-        let reply = exchange(activation(dir.path())?)?;
+        let reply = exchange(activation(dir.path())?.0)?;
         assert_eq!(reply.commands, [("hello".into(), "Say Hello".into())]);
         for n in 1..=2 {
             let reply =

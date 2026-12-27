@@ -1,4 +1,5 @@
 //! Stage validated packages. Never invoke package scripts or extension code.
+pub(crate) mod dependencies;
 mod lifecycle;
 pub(crate) use lifecycle::{lock_for_host, managed, newer, toggle, uninstall, Change, PackageLock};
 
@@ -90,6 +91,7 @@ pub(crate) fn read_vsix(path: &Path) -> Result<(ExtensionManifest, Vec<u8>)> {
         ensure!(entry.is_file() && entry.size() <= MAX_MANIFEST, "Invalid VSIX manifest");
         parse_manifest(entry)?
     };
+    dependencies::Declarations::read(&manifest)?;
     Ok((manifest, bytes))
 }
 
@@ -141,6 +143,7 @@ fn resource(folder: &Path, name: &str) -> Result<PathBuf> {
 
 fn validate(stage: &Path) -> Result<ExtensionManifest> {
     let manifest = read_manifest(stage)?;
+    let references = dependencies::Declarations::read(&manifest)?;
     if let Some(main) = manifest.extra.get("main") {
         let path = main.as_str().ok_or_else(|| anyhow::anyhow!("Invalid Node entry point"))?;
         if Path::new(path).extension().is_none() {
@@ -156,11 +159,12 @@ fn validate(stage: &Path) -> Result<ExtensionManifest> {
     let c = &manifest.contributes;
     ensure!(
         manifest.extra.contains_key("main")
+            || !references.pack.is_empty()
             || !c.themes.is_empty()
             || !c.grammars.is_empty()
             || !c.snippets.is_empty()
             || !c.languages.is_empty(),
-        "No declarative resources found"
+        "No declarative resources or extension pack members found"
     );
     for path in c
         .grammars
@@ -332,6 +336,38 @@ mod tests {
             None => (),
         }
         zip.finish().unwrap().into_inner()
+    }
+
+    #[test]
+    fn pure_pack_vsix_installs_only_the_reviewed_package_and_rejects_bad_references() {
+        use std::io::Write;
+        let data = tempfile::tempdir().unwrap();
+        let root = data.path();
+        let file = root.join("bundle.vsix");
+        let bundle = |id: &str| {
+            let mut zip = zip::ZipWriter::new(io::Cursor::new(Vec::new()));
+            zip.start_file("extension/package.json", zip::write::SimpleFileOptions::default())
+                .unwrap();
+            let manifest = serde_json::json!({
+                "name":"bundle", "publisher":"demo", "version":"1.0.0",
+                "extensionPack":[id, "demo.second"],
+            });
+            zip.write_all(manifest.to_string().as_bytes()).unwrap();
+            zip.finish().unwrap().into_inner()
+        };
+        let malformed = bundle("../invalid");
+        fs::write(&file, &malformed).unwrap();
+        assert!(read_vsix(&file).is_err());
+        assert!(vsix(&malformed, root, None).is_err());
+        fs::write(&file, bundle("demo.first")).unwrap();
+        let (manifest, bytes) = read_vsix(&file).unwrap();
+        assert_eq!(
+            dependencies::Declarations::read(&manifest).unwrap().pack,
+            ["demo.first", "demo.second"]
+        );
+        assert_eq!(vsix(&bytes, root, Some(("demo.bundle", "1.0.0"))).unwrap(), "demo.bundle");
+        assert!(root.join("extensions/demo.bundle/package.json").is_file());
+        assert_eq!(fs::read_dir(root.join("extensions")).unwrap().count(), 1);
     }
 
     #[test]

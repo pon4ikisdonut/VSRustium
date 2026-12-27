@@ -1,6 +1,7 @@
 mod recommendations;
 
 use egui::{Align2, FontId, Key, TextEdit};
+use std::sync::{Arc, OnceLock};
 use vsr_lsp::{ExtensionSource, InstalledExtension};
 
 use super::{
@@ -8,6 +9,7 @@ use super::{
     Sense, Ui, VsrAppState,
 };
 use crate::{
+    install::dependencies::{Declarations, Report, Snapshot, Status},
     marketplace::{self, Action},
     theme::ThemePalette,
 };
@@ -94,7 +96,10 @@ pub(super) fn show_extensions(state: &mut VsrAppState, ui: &mut Ui) {
         }
     }
     controls::focus_border(ui, &p, field, search.has_focus());
-    let changed = search.changed() || focus || refresh;
+    let jump = ui
+        .data_mut(|d| d.remove_temp::<bool>(egui::Id::new("jump_to_extension")))
+        .unwrap_or_default();
+    let changed = search.changed() || focus || refresh || jump;
     search.on_hover_text("Filter installed and recommended extensions. Try @recommended, @installed or @id:publisher.name.");
     ui.add_space(6.);
     egui::Frame::new().inner_margin(egui::Margin::symmetric(12, 0)).show(ui, |ui| {
@@ -155,17 +160,19 @@ fn installed(state: &mut VsrAppState, ui: &mut Ui, p: &ThemePalette, refresh: bo
     let mut manifest = None;
     let mut launch = None;
     let mut manage = None;
+    let mut navigation = None;
+    let mut selected_id = state.extensions_selected_id.clone();
     ui.scope(|ui| {
         for ext in matches {
             let owned = crate::install::managed(&state.paths.data_dir, ext);
-            let selected = state.extensions_selected_id.as_deref() == Some(&ext.id)
+            let selected = selected_id.as_deref() == Some(&ext.id)
                 && source.is_none_or(|value| value == ext.source);
             if selected {
                 source = Some(ext.source);
             }
             let card = extension_row(ui, p, ext, selected);
             if card.clicked() {
-                state.extensions_selected_id = (!selected).then(|| ext.id.clone());
+                selected_id = (!selected).then(|| ext.id.clone());
                 source = Some(ext.source);
             }
             card.context_menu(|ui| {
@@ -198,15 +205,16 @@ fn installed(state: &mut VsrAppState, ui: &mut Ui, p: &ThemePalette, refresh: bo
                     ui.close_menu();
                 }
             });
-            if state.extensions_selected_id.as_deref() == Some(&ext.id)
-                && source == Some(ext.source)
-            {
-                if let Some(action) = details(ui, p, ext, owned) {
+            if selected_id.as_deref() == Some(&ext.id) && source == Some(ext.source) {
+                let (action, link) = details(state, ui, p, ext, owned, refresh);
+                navigation = link;
+                if let Some(action) = action {
                     manage = Some((ext.clone(), action));
                 }
             }
         }
     });
+    state.extensions_selected_id = selected_id;
     if let Some(source) = source {
         ui.data_mut(|d| d.insert_temp(selection_id, source));
     }
@@ -218,6 +226,21 @@ fn installed(state: &mut VsrAppState, ui: &mut Ui, p: &ThemePalette, refresh: bo
     }
     if let Some((ext, action)) = manage {
         marketplace::manage(state, ui.ctx(), ext, action);
+    }
+    match navigation {
+        Some(Navigate::Search(id)) => marketplace::lookup(state, ui.ctx(), &id),
+        Some(Navigate::Show(id)) => {
+            if let Some(ext) = state.extensions.local(&id) {
+                state.extensions_selected_id = Some(ext.id.clone());
+                state.extensions_query = format!("@id:{}", ext.id);
+                ui.data_mut(|d| {
+                    d.insert_temp(egui::Id::new("jump_to_extension"), true);
+                    d.insert_temp(selection_id, ExtensionSource::VsRustium);
+                });
+                ui.ctx().request_repaint();
+            }
+        }
+        None => (),
     }
 }
 
@@ -288,7 +311,131 @@ fn management_buttons(ui: &mut Ui, ext: &InstalledExtension) -> Option<Action> {
     action
 }
 
-fn details(ui: &mut Ui, p: &ThemePalette, ext: &InstalledExtension, owned: bool) -> Option<Action> {
+enum Navigate {
+    Show(String),
+    Search(String),
+}
+
+type Inspection = Arc<OnceLock<Result<Report, String>>>;
+
+fn dependencies(
+    state: &VsrAppState,
+    ui: &mut Ui,
+    ext: &InstalledExtension,
+    refresh: bool,
+) -> Option<Navigate> {
+    if !Declarations::present(&ext.manifest) {
+        return None;
+    }
+    // Reuse the selected package's result only while the same card is visible.
+    // A refresh or any completed install, update, toggle or uninstall invalidates it.
+    let slot = egui::Id::new("selected_extension_dependencies");
+    let key = egui::Id::new((
+        &ext.path,
+        &ext.id,
+        &ext.manifest.version,
+        marketplace::registry_revision(ui.ctx()),
+    ));
+    let pass = ui.ctx().cumulative_pass_nr();
+    let previous = ui.data(|d| d.get_temp::<(egui::Id, u64, Inspection)>(slot));
+    let job = match previous {
+        Some((old, seen, job)) if old == key && seen + 1 >= pass && !refresh => job,
+        _ => {
+            let snapshot =
+                Snapshot::capture(&state.paths.data_dir, &state.extensions, &ext.manifest);
+            let job = Inspection::default();
+            let pending = Arc::downgrade(&job);
+            let ctx = ui.ctx().clone();
+            state.runtime.spawn_blocking(move || {
+                let report = snapshot.resolve().map_err(|error| format!("{error:#}"));
+                if let Some(output) = pending.upgrade() {
+                    let _ = output.set(report);
+                    ctx.request_repaint();
+                }
+            });
+            job
+        }
+    };
+    ui.data_mut(|d| d.insert_temp(slot, (key, pass, job.clone())));
+    let report = match job.get() {
+        None => {
+            ui.weak("Checking dependencies…");
+            return None;
+        }
+        Some(Err(message)) => {
+            ui.colored_label(ui.visuals().warn_fg_color, message);
+            return None;
+        }
+        Some(Ok(report)) => report,
+    };
+    let mut action = None;
+    let available = !marketplace::busy(ui.ctx());
+    for (title, items, optional) in
+        [("Dependencies", &report.required, false), ("Extension Pack", &report.pack, true)]
+    {
+        if items.is_empty() {
+            continue;
+        }
+        ui.add_space(4.);
+        ui.strong(format!("{title} ({})", items.len()));
+        if optional {
+            ui.weak("Optional · install separately");
+        } else if items.iter().any(|item| item.status == Status::Code) {
+            ui.weak("The local host runs one extension. Dependency code stays inactive.");
+        }
+        for item in items {
+            let (_, rect) = ui.allocate_space(vec2(ui.available_width(), 64.));
+            if !ui.is_rect_visible(rect) {
+                continue;
+            }
+            let mut row = ui.new_child(
+                egui::UiBuilder::new()
+                    .id_salt((title, &item.id))
+                    .max_rect(rect.shrink2(vec2(0., 3.))),
+            );
+            row.set_clip_rect(rect.intersect(ui.clip_rect()));
+            row.add(egui::Label::new(&item.id).truncate()).on_hover_text(&item.id);
+            let status = match &item.via {
+                Some(parent) => format!("{} · via {parent}", item.status.label()),
+                None => item.status.label().to_owned(),
+            };
+            let color = if item.status.available() {
+                state.palette.muted_fg
+            } else {
+                ui.visuals().warn_fg_color
+            };
+            row.add(egui::Label::new(RichText::new(&status).size(12.).color(color)).truncate())
+                .on_hover_text(&status);
+            row.add_space(3.);
+            if matches!(item.status, Status::Missing | Status::External) {
+                if row
+                    .add_enabled(available, egui::Button::new("Search Open VSX"))
+                    .on_hover_text(format!(
+                        "Look up {} on open-vsx.org. Installation requires separate confirmation.",
+                        item.id
+                    ))
+                    .clicked()
+                {
+                    action = Some(Navigate::Search(item.id.clone()));
+                }
+            } else if !item.id.eq_ignore_ascii_case(&ext.id)
+                && row.button("Show Extension").clicked()
+            {
+                action = Some(Navigate::Show(item.id.clone()));
+            }
+        }
+    }
+    action
+}
+
+fn details(
+    state: &VsrAppState,
+    ui: &mut Ui,
+    p: &ThemePalette,
+    ext: &InstalledExtension,
+    owned: bool,
+    refresh: bool,
+) -> (Option<Action>, Option<Navigate>) {
     let source = match ext.source {
         ExtensionSource::VsRustium => "VSRustium",
         ExtensionSource::VsCodeReadOnly => "VS Code (read-only)",
@@ -328,7 +475,7 @@ fn details(ui: &mut Ui, p: &ThemePalette, ext: &InstalledExtension, owned: bool)
                     );
                 }
             }
-            action
+            (action, dependencies(state, ui, ext, refresh))
         })
         .inner
 }
@@ -423,6 +570,79 @@ mod tests {
             assert!(start.elapsed() < Duration::from_secs(5), "missing text {label}");
             std::thread::sleep(Duration::from_millis(5));
         }
+    }
+
+    #[test]
+    fn review_and_follow_package_links_without_installing_or_activating_other_extensions() {
+        let ctx = Context::default();
+        crate::fonts::install_fonts(&ctx, None);
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let paths = vsr_core::AppPaths::from_root_dirs(
+            root.join("config"),
+            root.join("data"),
+            root.join("cache"),
+        );
+        let mut app =
+            VsrAppState::new_with_paths(None, crate::LogBuffer::default(), paths).unwrap();
+        app.active_view = ActivityView::Extensions;
+        let review = |app: &mut VsrAppState, name: &str, dependencies: &[&str]| {
+            let source = root.join(name);
+            fs::create_dir(&source).unwrap();
+            fs::write(
+                source.join("package.json"),
+                serde_json::json!({
+                    "name":name, "publisher":"demo", "version":"1.0.0",
+                    "extensionDependencies":dependencies, "extensionPack":["demo.optional"]
+                })
+                .to_string(),
+            )
+            .unwrap();
+            marketplace::review_folder(app, &ctx, source);
+            wait_for_change(&ctx, app);
+        };
+        let install = |app: &mut VsrAppState| {
+            click(&ctx, app, "Install");
+            wait_for_change(&ctx, app);
+            click(&ctx, app, "Close");
+        };
+        let inspect = |app: &mut VsrAppState, status: &str| {
+            app.extensions_selected_id = Some("demo.graph".into());
+            app.extensions_query = "@id:demo.graph".into();
+            let output = wait_for_text(&ctx, app, status);
+            assert!(contains(&output, "Dependencies (1)"));
+            assert!(contains(&output, "Demo.Tools"));
+            assert!(contains(&output, "Extension Pack (1)"));
+            assert_eq!(app.overlay, Overlay::None);
+            assert!(!marketplace::busy(&ctx));
+            output
+        };
+        review(&mut app, "graph", &["Demo.Tools"]);
+        let preview = wait_for_text(&ctx, &mut app, "Required dependencies (1)");
+        assert!(contains(&preview, "Demo.Tools"));
+        assert!(app.extensions.extensions().is_empty());
+        install(&mut app);
+        let output = inspect(&mut app, "Missing");
+        assert!(contains(&output, "Search Open VSX"));
+        assert_eq!(app.extensions.extensions().len(), 1);
+        review(&mut app, "tools", &[]);
+        install(&mut app);
+        inspect(&mut app, "Installed");
+        click(&ctx, &mut app, "Show Extension");
+        assert_eq!(app.extensions_query, "@id:demo.tools");
+        assert_eq!(app.extensions_selected_id.as_deref(), Some("demo.tools"));
+        click(&ctx, &mut app, "Disable");
+        wait_for_change(&ctx, &mut app);
+        inspect(&mut app, "Disabled");
+        click(&ctx, &mut app, "Show Extension");
+        click(&ctx, &mut app, "Uninstall…");
+        click(&ctx, &mut app, "Uninstall");
+        wait_for_change(&ctx, &mut app);
+        click(&ctx, &mut app, "Close");
+        let output = inspect(&mut app, "Missing");
+        assert!(!contains(&output, "Show Extension"));
+        assert!(app.extensions.local("demo.optional").is_none());
+        assert!(app.host.commands.is_empty());
     }
 
     #[test]
