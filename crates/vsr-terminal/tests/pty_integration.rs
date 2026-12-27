@@ -103,6 +103,20 @@ fn interactive_write_and_clean_exit() {
 }
 
 #[test]
+fn closing_a_terminal_with_a_background_job_returns_promptly() {
+    let opts = TerminalSpawnOptions::default()
+        .with_shell("/bin/sh")
+        .with_args(["-c", "trap '' HUP; sleep 3 & echo ready; wait"]);
+    let session = TerminalSession::spawn(opts).expect("spawn shell");
+    let text = wait_for_text(&session, "ready", Duration::from_secs(5));
+    assert!(text.contains("ready"));
+    let start = Instant::now();
+    assert!(session.shutdown().unwrap().is_some());
+    assert!(start.elapsed() < Duration::from_secs(2), "shutdown took {:?}", start.elapsed());
+    assert!(!session.is_alive());
+}
+
+#[test]
 fn manager_multi_tab_lifecycle() {
     let mut mgr = TerminalManager::new();
     assert!(mgr.is_empty());

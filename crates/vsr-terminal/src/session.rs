@@ -307,6 +307,7 @@ pub struct TerminalSession {
     handles: Mutex<PtyHandles>,
     size: Mutex<(u16, u16)>,
     alive: Arc<AtomicBool>,
+    stop_reader: Arc<AtomicBool>,
     exit_status: Arc<Mutex<Option<TerminalExitStatus>>>,
     notify: Arc<Notify>,
     scrollback_limit: usize,
@@ -351,11 +352,13 @@ impl TerminalSession {
 
         let parser = Arc::new(Mutex::new(vt100::Parser::new(rows, cols, scrollback)));
         let alive = Arc::new(AtomicBool::new(true));
+        let stop_reader = Arc::new(AtomicBool::new(false));
         let exit_status = Arc::new(Mutex::new(None));
         let notify = opts.notify.unwrap_or_else(|| Arc::new(Notify::new()));
 
         let reader_parser = Arc::clone(&parser);
         let reader_alive = Arc::clone(&alive);
+        let reader_stop = Arc::clone(&stop_reader);
         let reader_notify = Arc::clone(&notify);
         let reader_cb = opts.on_output;
 
@@ -363,9 +366,10 @@ impl TerminalSession {
             .name("vsr-pty-reader".to_string())
             .spawn(move || {
                 let mut buf = [0u8; READER_BUF_SIZE];
-                loop {
+                while !reader_stop.load(Ordering::Acquire) {
                     match reader.read(&mut buf) {
                         Ok(0) => break,
+                        Ok(_) if reader_stop.load(Ordering::Acquire) => break,
                         Ok(n) => {
                             {
                                 let mut guard = lock_unpoisoned(&reader_parser);
@@ -386,8 +390,10 @@ impl TerminalSession {
                 }
                 reader_alive.store(false, Ordering::Release);
                 reader_notify.notify_waiters();
-                if let Some(cb) = &reader_cb {
-                    cb();
+                if !reader_stop.load(Ordering::Acquire) {
+                    if let Some(cb) = &reader_cb {
+                        cb();
+                    }
                 }
             })
             .map_err(|e| TerminalError::PtyIo(e.to_string()))?;
@@ -405,6 +411,7 @@ impl TerminalSession {
             }),
             size: Mutex::new((rows, cols)),
             alive,
+            stop_reader,
             exit_status,
             notify,
             scrollback_limit: scrollback,
@@ -589,7 +596,7 @@ impl TerminalSession {
     }
 
     /// Gracefully shuts down the terminal session, closing the PTY master, terminating the child
-    /// if it does not exit within a short grace period, reaping it, and joining the reader thread.
+    /// if it does not exit within a short grace period, and reaping it.
     pub fn shutdown(&self) -> Result<Option<TerminalExitStatus>, TerminalError> {
         let (writer, master, mut child, reader_thread) = {
             let mut handles = lock_unpoisoned(&self.handles);
@@ -603,7 +610,6 @@ impl TerminalSession {
 
         // Close stdin writer first so shells waiting on EOF exit naturally.
         drop(writer);
-        // Drop PTY master handle so the reader thread unblocks with EOF/EIO.
         drop(master);
 
         let mut observed_status = None;
@@ -639,7 +645,16 @@ impl TerminalSession {
         }
 
         if let Some(handle) = reader_thread {
-            let _ = handle.join();
+            // A background job can keep the slave open after the shell exits. Give the
+            // reader time to drain output, then let a blocked read finish independently.
+            let deadline = Instant::now() + SHUTDOWN_GRACE;
+            while !handle.is_finished() && Instant::now() < deadline {
+                std::thread::sleep(SHUTDOWN_POLL);
+            }
+            self.stop_reader.store(true, Ordering::Release);
+            if handle.is_finished() {
+                let _ = handle.join();
+            }
         }
 
         self.alive.store(false, Ordering::Release);
