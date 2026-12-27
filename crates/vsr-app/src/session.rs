@@ -8,7 +8,7 @@ use anyhow::{ensure, Result};
 use serde::{Deserialize, Serialize};
 use vsr_core::{LanguageId, LineEnding, NotificationLevel};
 use vsr_editor::{normalize_cursors, Cursor, EditGroup, EditOp, EncodingInfo, ScrollState};
-use vsr_workspace::{atomic_write, FileSnapshot};
+use vsr_workspace::{atomic_write, FileLockGuard, FileSnapshot, WorkspaceError};
 
 use crate::state::{TabContent, VsrAppState};
 
@@ -53,6 +53,52 @@ fn session_path(state: &VsrAppState) -> PathBuf {
     state.paths.data_dir.join("sessions-v1").join(name)
 }
 
+// Keep a stable lock file separate from the atomically replaced JSON checkpoint.
+// Never unlink the lock on drop: another process may already hold its inode.
+fn acquire(state: &VsrAppState) -> Result<FileLockGuard> {
+    let path = session_path(state);
+    let mut builder = fs::DirBuilder::new();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        builder.mode(0o700);
+    }
+    builder.recursive(true).create(path.parent().expect("session directory"))?;
+
+    match FileLockGuard::try_lock_exclusive(&path.with_extension("owner")) {
+        Ok(lock) => Ok(lock),
+        Err(WorkspaceError::FileLocked(_)) => {
+            anyhow::bail!("Another window owns recovery for this workspace")
+        }
+        Err(err) => Err(err.into()),
+    }
+}
+
+/// A switch releases the old workspace before checking the destination. If ownership
+/// fails, this window must prompt for dirty tabs and leave the other backup untouched.
+pub(crate) fn begin(state: &mut VsrAppState) {
+    state.hot_exit_enabled = false;
+    state.session_lock = None;
+    if state.settings.extra.get("files.hotExit").and_then(|v| v.as_str()) == Some("off")
+        || state.remote.is_mounted()
+    {
+        return;
+    }
+    match acquire(state).and_then(|lock| {
+        restore(state)?;
+        Ok(lock)
+    }) {
+        Ok(lock) => {
+            state.session_lock = Some(lock);
+            state.hot_exit_enabled = true;
+        }
+        Err(err) => state.toast(
+            NotificationLevel::Warning,
+            format!("Hot exit disabled. Save changes before closing. {err}"),
+        ),
+    }
+}
+
 /// A cheap change detector. Avoid reading the rope on every frame.
 pub(crate) fn fingerprint(state: &VsrAppState) -> u64 {
     let mut hash = DefaultHasher::new();
@@ -88,6 +134,16 @@ pub fn discard(state: &VsrAppState) -> Result<()> {
 }
 
 fn persist(state: &VsrAppState, keep_edits: bool) -> Result<()> {
+    // The quit command may fire in the same frame as a folder switch, before
+    // the desktop update loop has had a chance to acquire the new workspace.
+    let path = session_path(state);
+    ensure!(
+        state
+            .session_lock
+            .as_ref()
+            .is_some_and(|lock| lock.lock_path() == path.with_extension("owner")),
+        "No recovery lock for this workspace"
+    );
     let mut tabs = Vec::new();
     for tab in &state.tabs {
         let saved = match &tab.content {
@@ -125,14 +181,6 @@ fn persist(state: &VsrAppState, keep_edits: bool) -> Result<()> {
         secondary: state.secondary_tab.filter(|_| state.split_editor),
         tabs,
     })?;
-    let path = session_path(state);
-    let mut builder = fs::DirBuilder::new();
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::DirBuilderExt;
-        builder.mode(0o700);
-    }
-    builder.recursive(true).create(path.parent().expect("session directory"))?;
     atomic_write(&path, &bytes)?;
     Ok(())
 }
@@ -241,6 +289,7 @@ mod tests {
     fn window(dir: &Path) -> Result<VsrAppState> {
         let mut state = VsrAppState::new(None, crate::LogBuffer::default())?;
         state.paths.data_dir = dir.join("data");
+        state.settings.extra.remove("files.hotExit");
         state.workspace_root = Some(dir.to_owned());
         Ok(state)
     }
@@ -262,6 +311,7 @@ mod tests {
         doc.encoding = EncodingInfo::Utf8Bom;
         state.secondary_tab = Some(file);
         state.split_editor = true;
+        state.session_lock = Some(acquire(&state)?);
         save(&state)?;
         let mut other = window(dir.path())?;
         other.workspace_root = None;
@@ -294,7 +344,9 @@ mod tests {
         state.open_file(&path).expect("opened file");
         state.active_doc_mut().unwrap().insert_text("draft ");
         fs::write(&path, "edit")?;
+        state.session_lock = Some(acquire(&state)?);
         save(&state)?;
+        state.session_lock = None;
         let mut reopened = window(dir.path())?;
         restore(&mut reopened)?;
         let recovered = reopened.active_doc().unwrap();
@@ -306,6 +358,7 @@ mod tests {
         restore(&mut missing)?;
         assert_eq!(missing.active_doc().unwrap().buffer.text(), "draft disk");
         assert!(!path.exists());
+        reopened.session_lock = Some(acquire(&reopened)?);
         discard(&reopened)?;
         assert!(!fs::read_to_string(session_path(&reopened))?.contains("draft"));
         Ok(())
@@ -315,6 +368,7 @@ mod tests {
     fn preserves_damaged_checkpoint_before_the_next_save() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let mut state = window(dir.path())?;
+        state.session_lock = Some(acquire(&state)?);
         save(&state)?;
         let path = session_path(&state);
         fs::write(&path, "truncated")?;
@@ -338,6 +392,7 @@ mod tests {
         let mut state = window(dir.path())?;
         state.open_file(&path).expect("opened file");
         state.active_doc_mut().unwrap().cursors = vec![Cursor::collapsed(8)];
+        state.session_lock = Some(acquire(&state)?);
         save(&state)?;
         assert!(!fs::read_to_string(session_path(&state))?.contains("original"));
         fs::write(&path, "π")?;
@@ -347,6 +402,47 @@ mod tests {
         assert_eq!(doc.buffer.text(), "π");
         assert_eq!(doc.primary_cursor(), Cursor::collapsed(1));
         assert!(!doc.is_dirty());
+        Ok(())
+    }
+
+    #[test]
+    fn second_window_cannot_replace_or_discard_recovery() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let mut first = window(dir.path())?;
+        let mut second = window(dir.path())?;
+        begin(&mut first);
+        first.new_untitled_tab();
+        first.active_doc_mut().unwrap().insert_text("first draft");
+        save(&first)?;
+        begin(&mut second);
+        assert!(!second.hot_exit_enabled);
+        assert!(second.tabs.is_empty());
+        assert!(save(&second).is_err());
+        assert!(discard(&second).is_err());
+        drop(first);
+        begin(&mut second);
+        assert!(second.hot_exit_enabled);
+        assert_eq!(second.active_doc().unwrap().buffer.text(), "first draft");
+        Ok(())
+    }
+
+    #[test]
+    fn switching_workspace_never_writes_using_the_old_lock() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let mut first = window(dir.path())?;
+        let mut second = window(dir.path())?;
+        second.workspace_root = None;
+        begin(&mut first);
+        begin(&mut second);
+        assert!(first.hot_exit_enabled && second.hot_exit_enabled);
+        first.workspace_root = None;
+        assert!(save(&first).is_err());
+        begin(&mut first);
+        assert!(!first.hot_exit_enabled);
+        second.workspace_root = Some(dir.path().to_owned());
+        begin(&mut second);
+        assert!(second.hot_exit_enabled);
+        save(&second)?;
         Ok(())
     }
 }

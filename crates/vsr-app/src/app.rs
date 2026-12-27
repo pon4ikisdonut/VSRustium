@@ -39,6 +39,9 @@ pub struct VsrApp {
     default_keybindings: KeybindingMatcher,
     pending_chords: Vec<KeyEventSpec>,
     pending_chord_since: Option<Instant>,
+    desktop: bool,
+    session_remote: bool,
+    session_root: Option<std::path::PathBuf>,
     saved_session: u64,
     last_checkpoint: Instant,
     autosave: autosave::Tracker,
@@ -46,16 +49,22 @@ pub struct VsrApp {
 
 impl VsrApp {
     pub fn new_desktop(cc: &eframe::CreationContext<'_>, mut state: VsrAppState) -> Self {
-        if state.settings.extra.get("files.hotExit").and_then(|v| v.as_str()) != Some("off") {
-            match crate::session::restore(&mut state) {
-                Ok(_) => state.hot_exit_enabled = true,
-                Err(err) => state.toast(
-                    vsr_core::NotificationLevel::Error,
-                    format!("Session recovery failed. Hot exit disabled: {err}"),
-                ),
-            }
+        crate::session::begin(&mut state);
+        let mut app = Self::new(cc, state);
+        app.desktop = true;
+        app
+    }
+
+    fn sync_workspace(&mut self) {
+        let remote = self.state.remote.is_mounted();
+        if self.desktop
+            && (self.session_root != self.state.workspace_root || remote != self.session_remote)
+        {
+            self.session_remote = remote;
+            crate::session::begin(&mut self.state);
+            self.session_root = self.state.workspace_root.clone();
+            self.saved_session = 0;
         }
-        Self::new(cc, state)
     }
 
     fn checkpoint(&mut self, ctx: &Context) {
@@ -101,6 +110,9 @@ impl VsrApp {
         apply_egui_visuals(&cc.egui_ctx, &state.palette);
         let last_theme_name = state.theme.name.clone();
         Self {
+            desktop: false,
+            session_remote: state.remote.is_mounted(),
+            session_root: state.workspace_root.clone(),
             state,
             last_theme_name,
             default_keybindings: KeybindingMatcher::with_defaults(),
@@ -524,6 +536,7 @@ fn retain_unconsumed_events(events: &mut Vec<Event>, consumed: &[bool]) {
 
 impl eframe::App for VsrApp {
     fn update(&mut self, ctx: &Context, _frame: &mut eframe::Frame) {
+        self.sync_workspace();
         if ctx.input(|i| i.viewport().close_requested())
             && !self.state.should_quit
             && self.state.has_dirty_tabs()
@@ -627,7 +640,7 @@ impl eframe::App for VsrApp {
     }
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
-        if self.state.hot_exit_enabled {
+        if self.state.hot_exit_enabled && self.session_root == self.state.workspace_root {
             let result = if self.state.should_quit && self.state.has_dirty_tabs() {
                 crate::session::discard(&self.state)
             } else {
