@@ -19,6 +19,7 @@ const FIELD: f32 = 26.;
 
 enum Action {
     Command(String),
+    Checkout,
     Theme(Option<PathBuf>),
     File(PathBuf, Option<Position>),
     Tab(u64),
@@ -41,6 +42,14 @@ impl Item {
     fn run(self, state: &mut VsrAppState, ctx: &Context) {
         match self.action {
             Action::Command(id) => execute_command(state, ctx, &id),
+            Action::Checkout => {
+                if state.git_status.branch.as_deref() != Some(&self.label) {
+                    crate::actions::spawn_git_op(
+                        state,
+                        crate::actions::GitOp::Checkout(self.label),
+                    );
+                }
+            }
             Action::Tab(id) => {
                 if state.active_tab != Some(id) {
                     state.invalidate_snippet_session();
@@ -130,7 +139,26 @@ struct Results<'a> {
 fn results<'a>(state: &VsrAppState, query: &'a str) -> Results<'a> {
     let mut out =
         Results { items: Vec::new(), filter: query.trim(), empty: "No matching results.".into() };
-    if matches!(state.overlay, Overlay::ThemePicker) {
+    if state.overlay == Overlay::BranchPicker {
+        out.empty = if state.git_repo_root.is_none() {
+            "Open a Git repository to switch branches.".into()
+        } else {
+            "No matching local branches.".into()
+        };
+        for branch in &state.git_branches {
+            if branch.is_remote || matches(&branch.name, out.filter).is_none() {
+                continue;
+            }
+            let mut item = Item::new(branch.name.clone(), Action::Checkout);
+            item.icon = Some(if branch.is_current { '\u{eab2}' } else { '\u{ea68}' });
+            item.detail = if branch.is_current {
+                "Current".to_owned()
+            } else {
+                branch.upstream.clone().unwrap_or_default()
+            };
+            out.items.push(item);
+        }
+    } else if matches!(state.overlay, Overlay::ThemePicker) {
         let themes = vsr_config::builtin_themes().into_iter().map(|t| (t.name, None)).chain(
             state
                 .extensions
@@ -315,6 +343,7 @@ pub(super) fn release_focus(ctx: &Context) {
 pub(super) fn show(state: &mut VsrAppState, ctx: &Context) {
     let field_id = Id::new("quick-input-field");
     let is_theme = state.overlay == Overlay::ThemePicker;
+    let is_branch = state.overlay == Overlay::BranchPicker;
     let first = std::mem::take(&mut state.overlay_focus_requested);
     if first {
         match state.overlay {
@@ -385,6 +414,8 @@ pub(super) fn show(state: &mut VsrAppState, ctx: &Context) {
                     );
                     let hint = if is_theme {
                         "Select Color Theme"
+                    } else if is_branch {
+                        "Select a local branch to check out"
                     } else {
                         "Search files by name (use : for line, @ for symbols, > for commands)"
                     };
@@ -404,7 +435,7 @@ pub(super) fn show(state: &mut VsrAppState, ctx: &Context) {
                             .desired_width(f32::INFINITY)
                             .hint_text(hint),
                     );
-                    if !is_theme {
+                    if !is_theme && !is_branch {
                         state.overlay = match state.overlay_query.chars().next() {
                             Some('>') => Overlay::CommandPalette,
                             Some(':') => Overlay::GoToLine,
@@ -725,6 +756,27 @@ mod tests {
         frame(&mut state, vec![Event::Text(">Close All Editors".into())]);
         frame(&mut state, vec![key(Key::Enter)]);
         assert_eq!(state.overlay, Overlay::ConfirmCloseTab { tab_id, remaining: Vec::new() });
+    }
+
+    #[test]
+    fn branch_picker_only_offers_local_branches_and_accepts_literal_prefixes() {
+        let mut state = VsrAppState::new(None, crate::LogBuffer::default()).unwrap();
+        execute_command(&mut state, &Context::default(), "git.checkout");
+        assert_eq!(state.overlay, Overlay::BranchPicker);
+        for (name, remote) in [("main", false), ("@docs", false), ("origin/main", true)] {
+            state.git_branches.push(vsr_git::BranchInfo {
+                name: name.into(),
+                is_current: name == "main",
+                is_remote: remote,
+                upstream: None,
+                ahead: 0,
+                behind: 0,
+                last_commit_hash: None,
+            });
+        }
+        assert_eq!(results(&state, "").items.len(), 2);
+        assert_eq!(results(&state, "@").items[0].label, "@docs");
+        assert_eq!(results(&state, "main").items[0].detail, "Current");
     }
 
     #[test]

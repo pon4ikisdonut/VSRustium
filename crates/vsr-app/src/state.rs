@@ -63,6 +63,7 @@ pub enum Overlay {
     CommandPalette,
     QuickOpen,
     ThemePicker,
+    BranchPicker,
     GoToLine,
     About,
     CreateEntry {

@@ -41,9 +41,11 @@ pub fn show(state: &mut VsrAppState, ctx: &Context) {
 
     match overlay {
         Overlay::None => {}
-        Overlay::CommandPalette | Overlay::QuickOpen | Overlay::ThemePicker | Overlay::GoToLine => {
-            quick_input::show(state, ctx)
-        }
+        Overlay::CommandPalette
+        | Overlay::QuickOpen
+        | Overlay::ThemePicker
+        | Overlay::BranchPicker
+        | Overlay::GoToLine => quick_input::show(state, ctx),
         Overlay::About => show_about(state, ctx),
         Overlay::CreateEntry { parent_dir, is_dir } => {
             show_create_entry(state, ctx, &parent_dir, is_dir);
