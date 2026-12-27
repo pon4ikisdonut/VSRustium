@@ -3,12 +3,14 @@
 pub mod actions;
 pub mod app;
 pub mod dap_host;
+mod emmet;
 pub mod fonts;
 mod history;
 mod keybindings;
 mod launch;
 pub mod log_buffer;
 pub mod lsp_host;
+mod preview;
 mod session;
 pub mod snippets;
 pub mod state;

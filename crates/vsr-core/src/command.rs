@@ -245,6 +245,8 @@ pub fn builtin_commands() -> Vec<CommandDescriptor> {
             Some("Local History"),
             None
         ),
+        cmd!("markdown.showPreview", "Open Preview", Some("Markdown"), Some("Ctrl+Shift+V")),
+        cmd!("editor.emmet.action.expandAbbreviation", "Expand Abbreviation", Some("Emmet"), None),
         // Run and Debug
         cmd!("workbench.action.debug.start", "Start Debugging", Some("Debug"), Some("F5")),
         cmd!("workbench.action.debug.continue", "Continue", Some("Debug"), Some("F5")),

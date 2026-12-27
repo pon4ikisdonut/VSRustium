@@ -65,6 +65,7 @@ pub enum Overlay {
     ThemePicker,
     BranchPicker,
     Tasks,
+    MarkdownPreview,
     LocalHistory,
     GoToLine,
     About,

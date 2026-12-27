@@ -181,6 +181,11 @@ impl KeybindingMatcher {
             ("ctrl+w", "workbench.action.closeActiveEditor", None),
             ("ctrl+b", "workbench.action.toggleSidebarVisibility", None),
             (
+                "ctrl+shift+v",
+                "markdown.showPreview",
+                Some("editorTextFocus && editorLangId == 'markdown'"),
+            ),
+            (
                 "ctrl+shift+b",
                 "workbench.action.tasks.build",
                 Some("!terminalFocus && !overlayVisible"),
