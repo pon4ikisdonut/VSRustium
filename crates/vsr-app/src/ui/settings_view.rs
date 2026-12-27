@@ -423,8 +423,10 @@ fn row(
             ui.set_width(ui.available_width());
             ui.spacing_mut().item_spacing.y = 4.;
             ui.horizontal_wrapped(|ui| {
-                ui.label(RichText::new(s.name).strong().color(p.foreground).size(13.))
-                    .on_hover_text(s.key);
+                ui.label(
+                    RichText::new(s.name).font(crate::fonts::ui_bold(ui, 13.)).color(p.foreground),
+                )
+                .on_hover_text(s.key);
                 if modified && icon(ui, p, '\u{eae2}', "Reset Setting", false) {
                     result = Some(None);
                 }
@@ -469,7 +471,8 @@ fn control(ui: &mut Ui, p: &ThemePalette, s: &Setting, value: &Value) -> Option<
         Kind::Text | Kind::Number => {
             let number = matches!(s.kind, Kind::Number);
             let current = if number {
-                value.as_f64().unwrap_or_default().to_string()
+                let fallback = if s.key == "files.autoSaveDelay" { 1000. } else { 0. };
+                value.as_f64().unwrap_or(fallback).to_string()
             } else {
                 value.as_str().unwrap_or_default().to_owned()
             };

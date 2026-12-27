@@ -753,15 +753,11 @@ impl VsrAppState {
         let theme = find_theme(&settings.workbench_color_theme);
         let palette = ThemePalette::from_theme(&theme);
 
-        let mut keybindings = KeybindingMatcher::with_defaults();
-        let kb_path = paths.keybindings_path();
-        if kb_path.is_file() {
-            if let Ok(text) = std::fs::read_to_string(&kb_path) {
-                if let Err(err) = keybindings.extend_from_jsonc(&text) {
-                    log_buffer.push_error("config", format!("Keybindings parse error: {err}"));
-                }
-            }
-        }
+        let keybindings =
+            vsr_config::load_keybindings(&paths.keybindings_path()).unwrap_or_else(|err| {
+                log_buffer.push_error("config", format!("Failed to load keybindings: {err}"));
+                KeybindingMatcher::with_defaults()
+            });
 
         let snippets = match vsr_config::load_snippets_dir(&paths.snippets_dir()) {
             Ok(snippets) => {
@@ -2031,6 +2027,10 @@ impl VsrAppState {
     /// Before saving, checks for external modification. If the file was modified
     /// or deleted externally, blocks the overwrite and sets a conflict state.
     pub fn save_tab(&mut self, tab_id: u64) -> bool {
+        self.save_tab_inner(tab_id, true)
+    }
+
+    pub(crate) fn save_tab_inner(&mut self, tab_id: u64, announce: bool) -> bool {
         let trim_trailing =
             self.settings.files_trim_trailing_whitespace || self.settings.editor_format_on_save;
         let final_newline = self.settings.files_insert_final_newline;
@@ -2087,8 +2087,11 @@ impl VsrAppState {
             Ok(()) => {
                 doc.mark_saved();
                 let lang = doc.language;
-                self.toast(NotificationLevel::Info, format!("Saved {name}"));
+                if announce {
+                    self.toast(NotificationLevel::Info, format!("Saved {name}"));
+                }
                 self.refresh_file_snapshot(&path);
+                crate::keybindings::reload_if_needed(self, &path);
                 self.lsp_host.did_save(&path, lang);
                 self.spawn_git_status();
                 self.spawn_git_gutter(&path);
@@ -2118,6 +2121,7 @@ impl VsrAppState {
                 let name = doc.display_name();
                 self.toast(NotificationLevel::Info, format!("Saved {name}"));
                 self.refresh_file_snapshot(&dest);
+                crate::keybindings::reload_if_needed(self, &dest);
                 self.spawn_git_status();
                 self.spawn_git_gutter(&dest);
                 true

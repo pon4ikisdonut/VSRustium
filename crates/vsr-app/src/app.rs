@@ -15,6 +15,8 @@ use crate::state::{Overlay, PanelTab, VsrAppState};
 use crate::theme::apply_egui_visuals;
 use crate::ui::{activity_bar, editor_area, overlays, panel, sidebar, status_bar, title_bar};
 
+mod autosave;
+
 const KEY_CHORD_TIMEOUT: Duration = Duration::from_secs(2);
 
 // These shortcuts existed before the default keybinding table was complete. Defaults
@@ -37,6 +39,7 @@ pub struct VsrApp {
     default_keybindings: KeybindingMatcher,
     pending_chords: Vec<KeyEventSpec>,
     pending_chord_since: Option<Instant>,
+    autosave: autosave::Tracker,
 }
 
 impl VsrApp {
@@ -64,6 +67,7 @@ impl VsrApp {
             default_keybindings: KeybindingMatcher::with_defaults(),
             pending_chords: Vec::new(),
             pending_chord_since: None,
+            autosave: autosave::Tracker::default(),
         }
     }
 
@@ -559,6 +563,16 @@ impl eframe::App for VsrApp {
         // F2 / Ctrl+. / references / symbols / find, ...) works whenever the
         // editor really has focus even with the Debug Console tab open.
         self.state.debug_console_focused = derive_debug_console_focus(&self.state, ctx);
+        let focused = ctx.input(|i| i.focused);
+        let editor = focused
+            && self.state.editor_focused
+            && !self.state.terminal_focused
+            && !self.state.debug_console_focused
+            && !editing_text_field(ctx)
+            && self.state.active_doc().is_some();
+        if let Some(wait) = self.autosave.update(&mut self.state, focused, editor, Instant::now()) {
+            ctx.request_repaint_after(wait);
+        }
     }
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {

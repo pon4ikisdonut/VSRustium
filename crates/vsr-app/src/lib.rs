@@ -4,6 +4,7 @@ pub mod actions;
 pub mod app;
 pub mod dap_host;
 pub mod fonts;
+mod keybindings;
 mod launch;
 pub mod log_buffer;
 pub mod lsp_host;

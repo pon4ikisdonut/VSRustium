@@ -197,17 +197,7 @@ pub fn execute_command(state: &mut VsrAppState, ctx: &Context, command_id: &str)
             state.settings_json_requested = command_id == "workbench.action.openSettingsJson";
             state.open_settings_tab();
         }
-        "workbench.action.openGlobalKeybindings" => {
-            let kb = state.paths.keybindings_path();
-            if kb.is_file() {
-                state.open_file(&kb);
-            } else {
-                state.toast(
-                    NotificationLevel::Info,
-                    format!("No custom keybindings yet at {}", kb.display()),
-                );
-            }
-        }
+        "workbench.action.openGlobalKeybindings" => crate::keybindings::open(state),
         "workbench.action.selectTheme" => {
             open_overlay(state, Overlay::ThemePicker);
         }

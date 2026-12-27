@@ -70,6 +70,13 @@ pub(super) const SETTINGS: &[Setting] = &[
         Choice(&["off", "afterDelay", "onFocusChange", "onWindowChange"]),
         true,
     ),
+    item(
+        "files.autoSaveDelay",
+        "Files: Auto Save Delay",
+        "Delay in milliseconds before a file is saved in afterDelay mode.",
+        Number,
+        false,
+    ),
     item("editor.fontSize", "Editor: Font Size", "Controls the font size in pixels.", Number, true),
     item(
         "editor.fontFamily",
