@@ -142,6 +142,13 @@ pub(super) const SETTINGS: &[Setting] = &[
         true,
     ),
     item(
+        "editor.stickyScroll.enabled",
+        "Editor › Sticky Scroll",
+        "Keep the enclosing code block headings visible while scrolling.",
+        Check,
+        true,
+    ),
+    item(
         "editor.minimap.maxColumn",
         "Editor › Minimap: Max Column",
         "Limit the width of the minimap to render at most this many columns.",

@@ -108,6 +108,58 @@ impl SyntaxHighlighter {
         self.trees.clear();
     }
 
+    /// Byte ranges of enclosing code scopes, outermost first. A missing or
+    /// stale tree returns None, distinct from a parsed top-level line.
+    /// This only descends the cached path at the requested byte.
+    #[must_use]
+    pub fn enclosing_scopes(
+        &self,
+        doc_id: DocumentId,
+        version: u64,
+        language: LanguageId,
+        byte: usize,
+    ) -> Option<Vec<std::ops::Range<usize>>> {
+        let cached = self.trees.get(&doc_id)?;
+        if (cached.version, cached.language) != (version, language) {
+            return None;
+        }
+        let mut cursor = cached.tree.walk();
+        let mut scopes = Vec::new();
+        // Bound the cost even in adversarially nested input.
+        for _ in 0..128 {
+            if cursor.goto_first_child_for_byte(byte).is_none() {
+                break;
+            }
+            let node = cursor.node();
+            if !node.byte_range().contains(&byte) {
+                break;
+            }
+            // Prefer declarations to their blocks: a Python suite starts on
+            // its first statement, and an Allman brace may occupy its own line.
+            if node.is_named()
+                && (node.child_by_field_name("body").is_some()
+                    || node.child_by_field_name("consequence").is_some()
+                    || matches!(
+                        node.kind(),
+                        "object"
+                            | "array"
+                            | "element"
+                            | "jsx_element"
+                            | "style_element"
+                            | "script_element"
+                            | "rule_set"
+                            | "block_mapping_pair"
+                            | "else_clause"
+                            | "else_if_clause"
+                            | "switch_statement"
+                    ))
+            {
+                scopes.push(node.byte_range());
+            }
+        }
+        Some(scopes)
+    }
+
     /// Incrementally reparses `doc_id` after applying a sequence of [`SyntaxEdit`]s
     /// to its cached syntax tree, allowing Tree-sitter to reuse unchanged subtrees.
     pub fn reparse_with_edits(
@@ -300,4 +352,28 @@ fn query_range(
     }
 
     resolve_captures(text, start, end, &raw)
+}
+
+#[cfg(test)]
+mod scope_tests {
+    use super::*;
+
+    #[test]
+    fn scopes_use_cached_declarations_and_reject_stale_trees() {
+        let mut highlighter = SyntaxHighlighter::new();
+        let id = DocumentId::new(7);
+        let lang = LanguageId::Rust;
+        let text =
+            "impl Коробка {\r\n  fn run()\r\n  {\r\n    // if false {\r\n    go();\r\n  }\r\n}\r\n";
+        let byte = text.find("go()").expect("call");
+        assert_eq!(highlighter.enclosing_scopes(id, 2, lang, byte), None);
+        highlighter.reparse(id, 2, lang, text, None).expect("parse");
+        let scopes = highlighter.enclosing_scopes(id, 2, lang, byte).expect("cached");
+        assert_eq!(scopes.len(), 2);
+        assert!(text[scopes[0].clone()].starts_with("impl Коробка"));
+        assert!(text[scopes[1].clone()].starts_with("fn run"));
+        assert_eq!(highlighter.enclosing_scopes(id, 3, lang, byte), None);
+        assert_eq!(highlighter.enclosing_scopes(id, 2, LanguageId::Go, byte), None);
+        assert_eq!(highlighter.enclosing_scopes(id, 2, lang, text.len()), Some(Vec::new()));
+    }
 }

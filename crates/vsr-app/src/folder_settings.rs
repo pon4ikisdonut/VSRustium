@@ -47,6 +47,7 @@ impl Scope {
                     | "editor.lineNumbers"
                     | "editor.wordWrap"
                     | "editor.minimap.enabled"
+                    | "editor.stickyScroll.enabled"
                     | "editor.minimap.maxColumn"
                     | "editor.minimap.scale"
                     | "editor.renderWhitespace"
@@ -105,6 +106,7 @@ pub(crate) struct Options {
     pub editor_line_numbers: LineNumbers,
     pub editor_word_wrap: WordWrap,
     pub editor_minimap_enabled: bool,
+    pub editor_sticky_scroll_enabled: bool,
     pub editor_minimap_max_column: usize,
     pub editor_minimap_scale: u8,
     pub editor_render_whitespace: RenderWhitespace,
@@ -131,6 +133,7 @@ impl Options {
             editor_line_numbers: field!(editor_line_numbers),
             editor_word_wrap: field!(editor_word_wrap),
             editor_minimap_enabled: field!(editor_minimap_enabled),
+            editor_sticky_scroll_enabled: field!(editor_sticky_scroll_enabled),
             editor_minimap_max_column: field!(editor_minimap_max_column),
             editor_minimap_scale: field!(editor_minimap_scale),
             editor_render_whitespace: field!(editor_render_whitespace),

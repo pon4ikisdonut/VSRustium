@@ -4,6 +4,7 @@
 
 mod find;
 mod overview;
+mod sticky;
 
 use std::sync::{Arc, OnceLock};
 
@@ -160,6 +161,45 @@ fn plan_lsp_did_change(
     Some(PlannedLspChange { version: post_ver, changes })
 }
 
+fn line_number(mode: LineNumbers, line: usize, active: usize) -> Option<String> {
+    match mode {
+        LineNumbers::Off => None,
+        LineNumbers::Interval if line != active && !(line + 1).is_multiple_of(10) => None,
+        LineNumbers::Relative if line != active => Some(line.abs_diff(active).to_string()),
+        _ => Some((line + 1).to_string()),
+    }
+}
+
+/// Default Dark Modern outlines the text area of the current line. Keep the
+/// configured fill for imported themes and explicit user background overrides.
+fn active_line_border(
+    theme: &vsr_config::ColorTheme,
+    settings: &vsr_config::Settings,
+) -> Option<Color32> {
+    if theme.id != "dark-modern"
+        || theme.name != "Default Dark Modern"
+        || !theme.colors.editor_bg.eq_ignore_ascii_case("#1F1F1F")
+        || !theme.colors.editor_line_highlight_bg.eq_ignore_ascii_case("#2A2D2E")
+    {
+        return None;
+    }
+    if let Some(colors) = settings.extra.get("workbench.colorCustomizations") {
+        let key = "editor.lineHighlightBackground";
+        if colors.get(key).is_some()
+            || colors.get("[Default Dark Modern]").and_then(|c| c.get(key)).is_some()
+        {
+            return None;
+        }
+    }
+    let default = Color32::from_gray(0x28);
+    Some(
+        theme
+            .raw_colors
+            .get("editor.lineHighlightBorder")
+            .map_or(default, |hex| crate::theme::hex_to_color32(hex, default)),
+    )
+}
+
 /// Renders the custom code editor for `state.tabs[tab_idx]`.
 pub fn show(state: &mut VsrAppState, ui: &mut Ui, tab_idx: usize, is_primary: bool) {
     let p = state.palette.clone();
@@ -222,7 +262,7 @@ pub fn show(state: &mut VsrAppState, ui: &mut Ui, tab_idx: usize, is_primary: bo
         && matches!(state.overlay, crate::state::Overlay::None);
 
     // Draw background
-    let painter = ui.painter_at(editor_rect);
+    let mut painter = ui.painter_at(editor_rect);
     painter.rect_filled(editor_rect, CornerRadius::ZERO, p.editor_bg);
 
     let Some(TabContent::Editor(doc)) = state.tabs.get(tab_idx).map(|t| &t.content) else {
@@ -432,6 +472,7 @@ pub fn show(state: &mut VsrAppState, ui: &mut Ui, tab_idx: usize, is_primary: bo
 
     let mut hover_diag_tooltip: Option<String> = None;
     let mut unfold_line_clicked: Option<usize> = None;
+    let mut sticky_scroll_target = None;
     let mut max_line_visual_w: f32 = 0.0;
     let rainbow_enabled = resource.editor_bracket_pair_colorization_enabled;
     let word_wrap_on = !matches!(resource.editor_word_wrap, WordWrap::Off);
@@ -448,10 +489,11 @@ pub fn show(state: &mut VsrAppState, ui: &mut Ui, tab_idx: usize, is_primary: bo
 
         let text_area_rect =
             Rect::from_min_max(pos2(text_origin_x, editor_rect.top()), editor_rect.right_bottom());
-        let text_painter = ui.painter_at(text_area_rect);
+        let mut text_painter = ui.painter_at(text_area_rect);
 
         let primary_pos = doc.cursor_position();
         let active_line = primary_pos.line;
+        let active_border = active_line_border(&state.theme, &state.settings);
         let caret = doc.primary_cursor().head;
         let bracket_match = cached_scan(
             ui,
@@ -515,7 +557,30 @@ pub fn show(state: &mut VsrAppState, ui: &mut Ui, tab_idx: usize, is_primary: bo
             },
         );
 
-        let pointer_pos = ui.input(|i| i.pointer.hover_pos());
+        let headers = resource.editor_sticky_scroll_enabled.then(|| {
+            sticky::prepare(
+                ui,
+                pane,
+                version,
+                doc,
+                &mut state.highlighter,
+                &display_lines,
+                &resource,
+                sticky::row_limit(editor_rect.height(), line_height),
+            )
+        });
+        let headers = sticky::unobscured(
+            headers.as_deref().map_or(&[][..], Vec::as_slice),
+            &display_lines,
+            doc,
+        );
+        let body_top = editor_rect.top() + headers.len() as f32 * line_height;
+        // Clip the body instead of painting over its text. This also works
+        // with translucent editor and gutter backgrounds in custom themes.
+        let body = Rect::from_min_max(pos2(editor_rect.left(), body_top), editor_rect.max);
+        painter.shrink_clip_rect(body);
+        text_painter.shrink_clip_rect(body);
+        let pointer_pos = ui.input(|i| i.pointer.hover_pos()).filter(|pos| pos.y >= body_top);
         let primary_clicked = ui.input(|i| i.pointer.primary_clicked());
 
         // Blink calculation (solid every other 530ms)
@@ -540,19 +605,20 @@ pub fn show(state: &mut VsrAppState, ui: &mut Ui, tab_idx: usize, is_primary: bo
 
             // Active line highlight
             if line_idx == active_line {
-                text_painter.rect_filled(
-                    text_row_rect,
-                    CornerRadius::ZERO,
-                    p.editor_line_highlight_bg,
-                );
-                painter.rect_filled(
-                    Rect::from_min_max(
-                        pos2(editor_rect.left(), y_top),
-                        pos2(text_origin_x, y_top + line_height),
-                    ),
-                    CornerRadius::ZERO,
-                    p.editor_line_highlight_bg,
-                );
+                if let Some(border) = active_border {
+                    text_painter.rect_stroke(
+                        text_row_rect,
+                        CornerRadius::ZERO,
+                        Stroke::new(1.0_f32, border),
+                        StrokeKind::Inside,
+                    );
+                } else {
+                    painter.rect_filled(
+                        Rect::from_min_max(pos2(editor_rect.left(), y_top), text_row_rect.max),
+                        CornerRadius::ZERO,
+                        p.editor_line_highlight_bg,
+                    );
+                }
             }
 
             // Git diff gutter marker bar
@@ -617,17 +683,7 @@ pub fn show(state: &mut VsrAppState, ui: &mut Ui, tab_idx: usize, is_primary: bo
             }
 
             // Line number
-            if !matches!(line_numbers_mode, LineNumbers::Off)
-                && (!matches!(line_numbers_mode, LineNumbers::Interval)
-                    || line_idx == active_line
-                    || (line_idx + 1).is_multiple_of(10))
-            {
-                let num_str = match line_numbers_mode {
-                    LineNumbers::Relative if line_idx != active_line => {
-                        line_idx.abs_diff(active_line).to_string()
-                    }
-                    _ => (line_idx + 1).to_string(),
-                };
+            if let Some(num_str) = line_number(line_numbers_mode, line_idx, active_line) {
                 let ln_col = if line_idx == active_line {
                     p.editor_line_number_active_fg
                 } else {
@@ -876,6 +932,19 @@ pub fn show(state: &mut VsrAppState, ui: &mut Ui, tab_idx: usize, is_primary: bo
             }
             screen_row += line_rows;
         }
+        sticky_scroll_target = sticky::paint(
+            ui,
+            pane,
+            doc,
+            headers,
+            &p,
+            &resource,
+            editor_rect,
+            text_origin_x,
+            line_height,
+            char_width,
+            &font_id,
+        );
     }
 
     if let Some(fold_line) = unfold_line_clicked {
@@ -885,6 +954,11 @@ pub fn show(state: &mut VsrAppState, ui: &mut Ui, tab_idx: usize, is_primary: bo
     }
 
     if let Some(TabContent::Editor(doc)) = state.tabs.get_mut(tab_idx).map(|t| &mut t.content) {
+        if let Some(line) = sticky_scroll_target {
+            doc.scroll.first_visible_line = line;
+            doc.scroll.offset_y = line as f32 * line_height;
+            ctx.request_repaint();
+        }
         overview::paint(
             ui,
             pane,
@@ -1941,6 +2015,75 @@ mod input_tests {
         state.new_untitled_tab();
         state.editor_focused = true;
         (ctx, state)
+    }
+
+    #[test]
+    fn sticky_click_preserves_selection_and_routes_body_and_disabled_clicks() {
+        let (ctx, mut state) = editor();
+        state.settings.editor_font_size = 14.;
+        state.settings.editor_sticky_scroll_enabled = true;
+        let doc = state.active_doc_mut().unwrap();
+        doc.language = LanguageId::Rust;
+        doc.replace_all_text("impl T {\n\n    fn run() {\n        a();\n        b();\n        c();\n        d();\n    }\n}\n");
+        doc.scroll.first_visible_line = 3;
+        doc.cursors = vec![Cursor::selection(0, 4)];
+        let click = |state: &mut VsrAppState, pos| {
+            frame(&ctx, state, vec![Event::PointerMoved(pos)]);
+            for pressed in [true, false] {
+                frame(
+                    &ctx,
+                    state,
+                    vec![Event::PointerButton {
+                        pos,
+                        button: egui::PointerButton::Primary,
+                        pressed,
+                        modifiers: Modifiers::NONE,
+                    }],
+                );
+            }
+        };
+        click(&mut state, pos2(23., 36.));
+        let doc = state.active_doc().unwrap();
+        assert_eq!(doc.scroll.first_visible_line, 1);
+        assert_eq!(doc.scroll.offset_y, 19.);
+        assert!(doc.breakpoints.is_empty());
+        assert_eq!(selected_text(doc).as_deref(), Some("impl"));
+
+        state.active_doc_mut().unwrap().scroll.first_visible_line = 3;
+        click(&mut state, pos2(153., 56.));
+        assert_eq!(state.active_doc().unwrap().cursor_position().line, 5);
+        click(&mut state, pos2(126., 16.));
+        let doc = state.active_doc().unwrap();
+        assert_eq!(doc.scroll.first_visible_line, 0);
+        assert_eq!(doc.cursor_position().line, 5);
+
+        state.settings.editor_sticky_scroll_enabled = false;
+        state.active_doc_mut().unwrap().scroll.first_visible_line = 3;
+        click(&mut state, pos2(179., 16.));
+        assert_eq!(state.active_doc().unwrap().cursor_position().line, 3);
+    }
+
+    #[test]
+    fn sticky_numbers_match_editor_modes_and_active_border_respects_custom_themes() {
+        assert_eq!(line_number(LineNumbers::Off, 9, 13), None);
+        assert_eq!(line_number(LineNumbers::Interval, 8, 13), None);
+        assert_eq!(line_number(LineNumbers::Interval, 9, 13).as_deref(), Some("10"));
+        assert_eq!(line_number(LineNumbers::Relative, 9, 13).as_deref(), Some("4"));
+        assert_eq!(line_number(LineNumbers::Relative, 13, 13).as_deref(), Some("14"));
+        let theme = vsr_config::ColorTheme::dark_modern();
+        let mut settings = vsr_config::Settings::default();
+        assert_eq!(active_line_border(&theme, &settings), Some(Color32::from_gray(0x28)));
+        assert_eq!(active_line_border(&vsr_config::ColorTheme::dark_plus(), &settings), None);
+        let mut translucent = theme.clone();
+        translucent.colors.editor_bg = "#1F1F1F80".into();
+        assert_eq!(active_line_border(&translucent, &settings), None);
+        settings.extra.insert(
+            "workbench.colorCustomizations".into(),
+            serde_json::json!({
+                "[Default Dark Modern]": { "editor.lineHighlightBackground": "#2A2D2E" }
+            }),
+        );
+        assert_eq!(active_line_border(&theme, &settings), None);
     }
 
     #[test]

@@ -126,6 +126,9 @@ pub struct Settings {
     #[serde(rename = "editor.minimap.enabled", default = "default_true")]
     pub editor_minimap_enabled: bool,
 
+    #[serde(rename = "editor.stickyScroll.enabled", default = "default_true")]
+    pub editor_sticky_scroll_enabled: bool,
+
     #[serde(rename = "editor.minimap.maxColumn", default = "default_editor_minimap_max_column")]
     pub editor_minimap_max_column: usize,
 
@@ -223,6 +226,7 @@ impl Default for Settings {
             editor_word_wrap: WordWrap::default(),
             editor_line_numbers: LineNumbers::default(),
             editor_minimap_enabled: true,
+            editor_sticky_scroll_enabled: true,
             editor_minimap_max_column: default_editor_minimap_max_column(),
             editor_minimap_scale: default_editor_minimap_scale(),
             editor_render_whitespace: RenderWhitespace::default(),
@@ -290,6 +294,13 @@ pub struct SettingsPatch {
 
     #[serde(rename = "editor.minimap.enabled", default, skip_serializing_if = "Option::is_none")]
     pub editor_minimap_enabled: Option<bool>,
+
+    #[serde(
+        rename = "editor.stickyScroll.enabled",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub editor_sticky_scroll_enabled: Option<bool>,
 
     #[serde(rename = "editor.minimap.maxColumn", default, skip_serializing_if = "Option::is_none")]
     pub editor_minimap_max_column: Option<usize>,
@@ -466,6 +477,9 @@ impl Settings {
         }
         if let Some(v) = patch.editor_minimap_enabled {
             self.editor_minimap_enabled = v;
+        }
+        if let Some(v) = patch.editor_sticky_scroll_enabled {
+            self.editor_sticky_scroll_enabled = v;
         }
         if let Some(v) = patch.editor_minimap_max_column {
             self.editor_minimap_max_column = v;
