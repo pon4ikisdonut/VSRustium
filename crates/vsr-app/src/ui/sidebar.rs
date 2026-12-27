@@ -689,7 +689,7 @@ fn show_outline(state: &mut VsrAppState, ui: &mut Ui) {
     let Some(path) = doc.path.as_ref() else {
         return panel_message(ui, "Save this file to see its symbols.");
     };
-    let Some(client) = state.lsp_host.client(doc.language) else {
+    let Some(client) = state.lsp_host.document_client(path, doc.language) else {
         return panel_message(ui, "No symbol provider is available for this file.");
     };
     let key = egui::Id::new((doc.id, doc.version, path, std::sync::Arc::as_ptr(&client)));

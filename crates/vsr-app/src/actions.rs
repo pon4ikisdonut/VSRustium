@@ -325,11 +325,13 @@ pub fn execute_command(state: &mut VsrAppState, ctx: &Context, command_id: &str)
         "editor.action.formatDocument" => {
             let lsp_dispatched = if let Some(doc) = state.active_doc() {
                 if let Some(path) = &doc.path {
-                    if state.lsp_host.client(doc.language).is_some() {
+                    if state.lsp_host.document_client(path, doc.language).is_some() {
                         let p = path.clone();
                         state.lsp_host.request_formatting(
                             &p,
                             doc.language,
+                            doc.id,
+                            doc.version,
                             doc.tab_size as u32,
                             doc.insert_spaces,
                         );
@@ -405,7 +407,7 @@ pub fn execute_command(state: &mut VsrAppState, ctx: &Context, command_id: &str)
         "editor.action.revealDefinition" => {
             if let Some(doc) = state.active_doc() {
                 if let Some(path) = &doc.path {
-                    if state.lsp_host.client(doc.language).is_some() {
+                    if state.lsp_host.document_client(path, doc.language).is_some() {
                         if let Some(pos) =
                             crate::lsp_host::position_to_lsp(&doc.buffer, doc.cursor_position())
                         {

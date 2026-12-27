@@ -335,26 +335,37 @@ pub enum AsyncMessage {
         paths: Vec<PathBuf>,
     },
     LspStateChanged {
-        language: LanguageId,
+        session: crate::lsp_host::LspSession,
         state: LspServerState,
     },
     LspClientReady {
-        language: LanguageId,
+        session: crate::lsp_host::LspSession,
         server_name: String,
         client: Arc<vsr_lsp::LspClient>,
     },
-    LspDiagnosticsBatch(Vec<(PathBuf, Vec<Diagnostic>)>),
+    LspDiagnosticsBatch {
+        session: crate::lsp_host::LspSession,
+        updates: Vec<(PathBuf, Vec<Diagnostic>)>,
+    },
     LspHoverReady {
+        session: crate::lsp_host::LspSession,
         path: PathBuf,
         pos: vsr_core::Position,
         text: String,
     },
     LspCompletionReady {
+        session: crate::lsp_host::LspSession,
         path: PathBuf,
         items: Vec<vsr_lsp::LspCompletionItem>,
     },
-    LspGotoDefReady(Option<vsr_lsp::LspLocation>),
+    LspGotoDefReady {
+        session: crate::lsp_host::LspSession,
+        location: Option<vsr_lsp::LspLocation>,
+    },
     LspFormattingReady {
+        session: crate::lsp_host::LspSession,
+        document_id: DocumentId,
+        document_version: u64,
         path: PathBuf,
         edits: Vec<vsr_core::TextEdit>,
     },
@@ -1107,8 +1118,7 @@ impl VsrAppState {
         self.folders = folders;
         self.workspace_root = Some(canonical.clone());
         self.reload_launch_profiles();
-        self.lsp_host.set_workspace_root(canonical.clone());
-        self.lsp_host.set_folders(&self.folders);
+        self.reset_lsp_folders();
 
         self.reload_workspace_settings();
         self.record_workspace();
@@ -1851,6 +1861,7 @@ impl VsrAppState {
                 }
                 self.closed_files.push((path.clone(), doc.cursor_position()));
                 self.lsp_host.did_close(path, doc.language);
+                self.pending_lsp_requests.retain(|_, request| request.path != *path);
                 self.remove_file_snapshot(path);
             }
             self.highlighter.remove_document(doc.id);
@@ -2248,10 +2259,24 @@ impl VsrAppState {
         let bytes = doc.to_save_bytes();
         match vsr_workspace::atomic_write(&dest, &bytes) {
             Ok(()) => {
+                if let Some(previous) = &doc.path {
+                    self.lsp_host.did_close(previous, doc.language);
+                    self.pending_lsp_requests.retain(|_, request| request.path != *previous);
+                }
                 doc.language = LanguageId::from_path(&dest);
                 doc.path = Some(dest.clone());
                 options.apply(doc);
                 doc.mark_saved();
+                doc.set_diagnostics(
+                    self.workspace_diagnostics.get(&dest).cloned().unwrap_or_default(),
+                );
+                self.lsp_host.ensure_started(doc.language);
+                self.lsp_host.did_open_lazy(
+                    &dest,
+                    doc.language,
+                    Self::wire_version(doc.version),
+                    || doc.buffer.text(),
+                );
                 let name = doc.display_name();
                 self.toast(NotificationLevel::Info, format!("Saved {name}"));
                 self.refresh_file_snapshot(&dest);
@@ -2899,6 +2924,9 @@ impl VsrAppState {
         }
 
         while let Ok(msg) = self.async_rx.try_recv() {
+            if !self.lsp_host.accepts(&msg) {
+                continue;
+            }
             match msg {
                 AsyncMessage::FileIndexReady { request, files } => {
                     if request.ptr_eq(&Arc::downgrade(&self.index_cancel)) {
@@ -3075,13 +3103,15 @@ impl VsrAppState {
                     }
                     self.spawn_git_status();
                 }
-                AsyncMessage::LspStateChanged { language, state } => {
+                AsyncMessage::LspStateChanged { session, state } => {
+                    let language = session.language;
                     if matches!(state, LspServerState::Failed { .. }) {
-                        self.lsp_host.mark_failed(language);
+                        self.lsp_server_failed(language);
                     }
                     self.lsp_states.insert(language, state);
                 }
-                AsyncMessage::LspClientReady { language, server_name, client } => {
+                AsyncMessage::LspClientReady { session, server_name, client } => {
+                    let language = session.language;
                     self.lsp_host.register_client(language, client);
                     self.lsp_states.insert(
                         language,
@@ -3091,24 +3121,22 @@ impl VsrAppState {
                         "lsp",
                         format!("{server_name} ready for {}", language.display_name()),
                     );
-                    // Send didOpen for already-open tabs matching this language
-                    let open_docs: Vec<(PathBuf, i32, String)> = self
-                        .tabs
-                        .iter()
-                        .filter_map(|t| match &t.content {
-                            TabContent::Editor(d) if d.language == language => d
-                                .path
-                                .as_ref()
-                                .map(|p| (p.clone(), d.version as i32, d.buffer.text())),
-                            _ => None,
-                        })
-                        .collect();
-                    for (path, ver, text) in open_docs {
-                        self.lsp_host.did_open(&path, language, ver, text);
+                    for tab in &self.tabs {
+                        let TabContent::Editor(doc) = &tab.content else { continue };
+                        let Some(path) = &doc.path else { continue };
+                        if doc.language == language && self.lsp_host.tracks(path, language) {
+                            self.lsp_host.did_open_lazy(
+                                path,
+                                language,
+                                Self::wire_version(doc.version),
+                                || doc.buffer.text(),
+                            );
+                        }
                     }
                 }
-                AsyncMessage::LspDiagnosticsBatch(updates) => {
+                AsyncMessage::LspDiagnosticsBatch { session, updates } => {
                     for (path, diags) in updates {
+                        self.remember_diagnostics(session.language, &path);
                         let buffer = self.buffer_for_path(&path);
                         let converted = diags
                             .into_iter()
@@ -3133,14 +3161,14 @@ impl VsrAppState {
                         }
                     }
                 }
-                AsyncMessage::LspHoverReady { path, pos, text } => {
+                AsyncMessage::LspHoverReady { path, pos, text, .. } => {
                     self.hover_popup = Some(HoverPopupState { path, pos, text });
                 }
-                AsyncMessage::LspCompletionReady { path, items } => {
+                AsyncMessage::LspCompletionReady { path, items, .. } => {
                     self.completion_popup =
                         CompletionPopupState { open: true, path: Some(path), items, selected: 0 };
                 }
-                AsyncMessage::LspGotoDefReady(Some(loc)) => {
+                AsyncMessage::LspGotoDefReady { location: Some(loc), .. } => {
                     if let Some(path) = crate::lsp_host::file_uri_to_path(&loc.uri) {
                         if let Some(converted) = self.location_from_lsp_for_path(&loc) {
                             self.open_file_at(
@@ -3156,15 +3184,27 @@ impl VsrAppState {
                         }
                     }
                 }
-                AsyncMessage::LspGotoDefReady(None) => {
+                AsyncMessage::LspGotoDefReady { location: None, .. } => {
                     self.toast(NotificationLevel::Info, "No definition found");
                 }
-                AsyncMessage::LspFormattingReady { path, edits } => {
+                AsyncMessage::LspFormattingReady {
+                    session,
+                    document_id,
+                    document_version,
+                    path,
+                    edits,
+                } => {
                     if let Some(tab_index) = self.open_tab_index(&path) {
                         let updated = {
                             let TabContent::Editor(doc) = &self.tabs[tab_index].content else {
                                 continue;
                             };
+                            if doc.id != document_id
+                                || doc.version != document_version
+                                || doc.language != session.language
+                            {
+                                continue;
+                            }
                             let buffer = doc.buffer.clone();
                             let converted = edits
                                 .iter()

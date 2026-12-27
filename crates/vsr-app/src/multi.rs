@@ -178,14 +178,7 @@ impl VsrAppState {
         );
         *current = label.to_owned();
         self.git.update_labels(&self.folders);
-        self.lsp_host.set_folders(&self.folders);
-        for tab in &self.tabs {
-            if let crate::state::TabContent::Editor(doc) = &tab.content {
-                if doc.path.is_some() {
-                    self.lsp_host.ensure_started(doc.language);
-                }
-            }
-        }
+        self.reset_lsp_folders();
         self.reload_launch_profiles();
         self.toast(NotificationLevel::Info, "Label changed. Use Save Workspace to keep it.");
         Ok(())
