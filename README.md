@@ -4,9 +4,9 @@
 
 VSRustium is an independent, native reimplementation of the VS Code workbench and editor. It opens straight into a familiar Dark Modern workspace with the Explorer on the left, tabs and breadcrumbs above your code, and a terminal one shortcut away. No Electron, no bundled Node.js, no AI chat or Copilot.
 
-![VSRustium editing its own Rust source on Linux](docs/workbench.png)
+![VSRustium editing its own Rust source on Windows with Sticky Scroll](docs/workbench.png)
 
-[Changelog](CHANGELOG.md) · [Readiness and known gaps](#how-close-is-it-to-vs-code)
+[Latest stable release](https://github.com/pon4ikisdonut/VSRustium/releases/latest) · [Changelog](CHANGELOG.md) · [Readiness and known gaps](#how-close-is-it-to-vs-code) · [Performance](docs/PERFORMANCE.md)
 
 ## Windows x64 portable builds
 
@@ -72,58 +72,71 @@ Expect `VSRustium 0.1.6` and a line starting with `OK`. If you set `CARGO_TARGET
 
 The interface is drawn with Rust’s `egui` and `eframe`. The text editor uses a Ropey buffer and Tree-sitter syntax highlighting. Familiar shortcuts, JSONC configuration, local Git, terminals, language servers and debugging work today. Some language servers require their own runtimes.
 
-**Estimated non-AI workflow coverage is 62.5% on dev and main and 52.5% in release 0.1.6.** This is a maintainer estimate across 20 equally weighted workflows. A working everyday workflow earns one point, partial support earns half a point and missing support earns zero. On both branches the total is 7 + 11 × 0.5 = 12.5 out of 20. This score measures breadth. It does not measure reliability, visual fidelity or the percentage of compatible VS Code extensions.
+**Estimated non-AI workflow coverage is 67.5% on dev.** The [20-workflow checklist](docs/PARITY.md) gives one point for an everyday workflow, half a point for partial support and zero for a prototype or missing workflow. The total is 7 + 13 × 0.5 = 13.5 out of 20. The [main snapshot at 8cc3c02](https://github.com/pon4ikisdonut/VSRustium/tree/8cc3c0207b73d0568d621c034add1356ca54c346) scored 62.5% and release 0.1.6 scored 52.5%. The estimate measures breadth. It cannot predict extension compatibility, reliability or visual fidelity.
 
 | Status | Workflows |
 | --- | --- |
 | Usable for everyday work · 7 | Single-folder navigation, text editing, workspace search and replace, local Git operations, integrated terminals, theme switching, settings and shortcuts |
-| Partial · 11 | Language intelligence, debugging, build tasks, conflict resolution, extension execution, notebooks, remote editing, multi-root workspaces, Test Explorer, Marketplace installation, Dev Containers |
-| Missing · 2 | Settings Sync, profiles |
+| Partial · 13 | Language intelligence, debugging, build tasks, conflict resolution, extension execution, notebooks, remote editing, multi-root workspaces, Test Explorer, Marketplace installation, Dev Containers, profiles, manual settings sync |
+
+Profiles and selective settings sync each account for half a point on dev. Cloud sync, remote extension execution, arbitrary editor groups, a full three-way merge editor, extension test adapters and webviews remain missing. See the [roadmap](TODO.md) for acceptance criteria.
 
 ### New on dev since 0.1.6
 
 **Check for application updates** — Use **Help → Check for Updates** or the Command Palette. On desktop the default is a background check five seconds after startup, then daily, shared by windows in the same profile. The only endpoint is this project's public GitHub Releases API. The request uses system curl and sends the installed version and an optional cache validator. No project files, paths or credentials are required.
 
-Set `"update.mode": "manual"` in **User** settings for on-demand checks or `"none"` to disable them. Workspace settings cannot change this policy. The notification shows the stable release, platform download size when known and plain-text notes. **Remind Me Later** waits a day. **Skip This Version** applies only to that version and can be undone through a manual check. Missing platform files and network failures are retried after 15 minutes. GitHub rate limits can extend the wait. **View Release** opens the official page. Downloading, verifying, installing and restarting are still manual.
+Set `"update.mode": "manual"` in **User** settings for on-demand checks or `"none"` to disable them. Workspace settings cannot change this policy. The notification shows the stable release, platform download size when known and plain-text notes. **Remind Me Later** waits a day. **Skip This Version** applies only to that version and can be undone through a manual check. Missing platform files and network failures are retried after 15 minutes. GitHub rate limits can extend the wait. **View Release** opens the official page. Downloading, verifying, installing and restarting are still manual. [Release verification](docs/update-signing.md) describes the offline checks. This build has no enrolled project signing key, so it cannot authenticate a signed bundle.
 
 **Run tasks from different folders** — On `dev`, choose **Terminal → Run Task** or press **Ctrl+Shift+B** for build tasks. Filter by folder or label, check the exact command, working directory and environment, then authorize that run. Each folder contributes `.vscode/tasks.json`. Saved workspaces also contribute their `tasks` object. A workspace-level task defaults to the first folder. Use `${workspaceFolder:API}` for the folder named API or `${fileWorkspaceFolder}` for the active document’s folder. A changed definition requires a new preview. Process and shell tasks support platform overrides. Custom shells and task dependencies remain unsupported.
 
-These four workflows each earn half a point. Build the current branch to try them. The downloadable 0.1.6 packages predate these changes.
+**Profiles** — Use **File → Preferences → Profiles** or the Accounts menu to open a separate window. Each profile has its own settings, shortcuts, snippets, managed extensions, history and recovery data. `vsr-app --profile "Work" .` opens the profile or creates it if missing. Profiles share your OS permissions and files on disk.
 
-**Multi-root workspaces** — Open a folder, choose **File → Add Folder to Workspace** and then **Save Workspace As**. Save again after changing the folder list. Open the saved file with **File → Open Workspace from File** or `vsr-app project.code-workspace`. Right-click a root in Explorer to remove it without deleting files. Quick Open, search and replace span all folders. Only distinct, non-overlapping local folders are supported.
+![Profiles window with a saved workspace and the option to open a separate window](docs/profiles.png)
+
+**Manual settings sync** — In **Settings → User → Sync…**, choose **New Sync File…** to export to a new `*.vsrustium-settings.json` file in a folder you synchronize yourself. In another profile choose **Open Sync File…**, review differences, select individual preferences and choose **File → User** or **User → File**. A changed file requires a fresh preview. This transfers up to 13 editor preferences such as font size, indentation, wrapping and the minimap. Paths, commands, extensions, secrets, shortcuts and workspace settings are excluded. There is no integrated cloud account or background transfer.
+
+**Sticky Scroll** — Click a pinned scope to return to its declaration. The editor shows up to five lines using cached syntax information or a bounded indentation scan. Set `"editor.stickyScroll.enabled": false` for a specific folder. Use **Explorer → … → Sticky Scroll** or `"workbench.tree.enableStickyScroll": false` to control the parent folders shown at the top of the tree.
+
+**Multi-root workspaces** — Open a folder, choose **File → Add Folder to Workspace** and then **Save Workspace As**. Save again after changing the folder list. Open the saved file with **File → Open Workspace from File** or `vsr-app project.code-workspace`. Right-click a root in Explorer to remove it or choose **Rename Workspace Folder…** to change its label. Neither action changes the directory on disk. **Save Workspace** writes the list, while **Save Workspace As** rebases relative paths. Check references such as `${workspaceFolder:API}` yourself after renaming a label. Adding or removing folders can rewrite the folder list. Quick Open, search and replace span all folders. Only distinct, non-overlapping local folders are supported.
+
+**Language servers and debugging** — The editor sends named workspace folders to language servers. Changing the folder list restarts the session, resends unsaved documents and rejects replies from the old session. Some servers only index the first root. Use **Run and Debug** to choose a launch configuration from a folder or the saved workspace. Review the resolved program, directory and arguments. Renaming a folder label may require updating its named variables.
 
 **Source Control** — If the folders belong to different Git worktrees, choose a repository at the top of Source Control before staging, committing or switching branches. Each keeps its own draft message and amend option. The activity badge totals changes across repositories. Explorer badges, gutter markers, blame and Timeline follow each file. Use **Refresh** to discover repositories created after the folders were opened.
 
-**Test Explorer** — Use the activity bar or **Terminal → Test Explorer**. Choose Cargo, Python unittest, pytest or Node.js, check the active folder and interpreter, and confirm trust before **Discover**. Cargo and Python discovery can run project code. Install pytest in the selected Python environment. Cargo package and target names distinguish identically named Rust tests. Expand the tree, filter, run a test or a group, or rerun failures even when hidden by the filter. Double-click to visit a source location. Failures with a location also appear in Problems. The last eight summaries are kept until the folder or provider changes.
+**Test Explorer** — Use the activity bar or **Terminal → Test Explorer**. Choose Cargo, Python unittest, pytest or Node.js, check the active folder and interpreter, and confirm trust before running project code. Cargo and Python discovery can run project code. Install pytest in the selected Python environment. Cargo package and target names distinguish identically named Rust tests. Expand the tree, filter, run a test or a group, or rerun failures even when hidden by the filter. Double-click to visit a source location. Failures with a location also appear in Problems. The last eight summaries are kept until the folder or provider changes.
 
-For **JS / TS · node:test**, install Node.js 22.18+ with built-in TypeScript support. Discovery uses Tree-sitter to find literal `test` and `it` calls in conventional test files importing `node:test`, including nested `describe` and `suite` groups. **Run All** can also find dynamic cases. Files and groups distinguish identical names. Duplicates within a group are combined. Jest, Vitest, custom loaders and TypeScript syntax requiring a compiler transform are unsupported.
+For **JS / TS · node:test**, install Node.js 22.18+ with built-in TypeScript support. Discovery uses Tree-sitter to find literal `test` and `it` calls in conventional test files importing `node:test`, including nested `describe` and `suite` groups. **Auto Discover** refreshes the visible tree after saved file changes using the workspace watcher. Static discovery runs without executing project code. If file notifications are unavailable, use **Discover**. **Run All** can also find dynamic cases. Files and groups distinguish identical names. Duplicates within a group are combined. Jest, Vitest, custom loaders and TypeScript syntax requiring a compiler transform are unsupported.
 
-Generated tests, custom Rust harnesses, nonstandard module layouts and some doctest filters can limit discovery or navigation. Third-party adapters, coverage and test debugging are still unavailable.
+**Debug a Python test** — Install `debugpy-adapter` on PATH. Select one discovered local unittest or pytest case, choose **Debug Test**, check the folder, exact test ID, Python executable and adapter, then choose **Start Debugging**. Save the source first. Parameters are part of the selection. Container runs and other providers cannot use this action.
+
+**Code Coverage** — Generate LCOV externally. Open **Code Coverage → Load LCOV** for `coverage/lcov.info` or browse for a report in the active folder. Sort by missed lines or path and click a line to open the source. The viewer reads line data and caps input at 16 MiB. Branch coverage, built-in generation and third-party test adapters are unavailable. Generated tests, custom harnesses, nonstandard module layouts and some doctest filters can limit discovery or navigation.
 
 **Extension recommendations** — Open Extensions and enter `@recommended` to see suggestions from `.vscode/extensions.json` in each folder and from the saved workspace's `extensions` section. Each suggestion shows its source. Already installed packages and IDs in `unwantedRecommendations` are hidden. Choose **Search Open VSX** to look up an ID. Discovery is local and never installs or runs a package.
 
 **Extension installation and updates** — Choose **Extensions → Browse Marketplace** to search Open VSX with system `curl` or choose **Install from VSIX** for a local archive. Online searches and explicit update checks send the query or extension ID to Open VSX. Registry downloads require a matching SHA-256 checksum. This detects a corrupted download but cannot authenticate a publisher. Signature verification and automatic updates are unavailable.
 
-On `dev`, select a VSRustium-managed extension to **Disable**, **Enable**, **Uninstall** or **Check for Updates**. Review replacements before applying. Stop an active extension host in every window before changing its package. An update keeps a disabled package disabled. The original directory is restored if the replacement cannot be moved into place, with a recovery path reported if restoration itself fails. External VS Code installations are read-only. Running CommonJS code always requires separate approval and uses your account permissions.
+On `dev`, select a VSRustium-managed extension to **Disable**, **Enable**, **Uninstall** or **Check for Updates**. Review replacements before applying. Stop an active extension host in every window before changing its package. An update keeps a disabled package disabled. The original directory is restored if the replacement cannot be moved into place, with a recovery path reported if restoration itself fails. External VS Code installations are read-only. Running CommonJS code always requires separate approval and uses your account permissions. Review required dependencies separately from optional extension packs. Missing, disabled or cyclic requirements can block activation. Look up each package separately before installation.
 
 **Dev Containers** — Install Docker and the Dev Container CLI (`npm install -g @devcontainers/cli`). Put both on PATH and start Docker. In **Terminal → Dev Containers**, review the folder configuration before confirming trust. Configuration scripts can run on the host. Choose **Start Container** and check terminal output. Reopen the panel to inspect matching containers, status and published ports. Select a running container and choose **Open Container Terminal** for a single shell or **Use for New Terminals** for this folder. Test Explorer requires a separate **Run in Dev Container** choice and trust confirmation. Changing the selected container resets the test session.
 
-To reconnect, start the stopped container and open a fresh terminal. **Use Local Terminals** switches future terminals back to the host. Rebuilding can discard changes inside the container and creates a new ID. Select the new container again. Files, Git, tasks, debugging and language servers still run on the host.
+To reconnect, start the stopped container and open a fresh terminal. **Use Local Terminals** switches future terminals back to the host. Rebuilding can discard changes inside the container and creates a new ID. Select the new container again. Files, Git, debugging and language servers still use the host.
+
+**Tasks inside a container** — Connect with **Use for New Terminals**, open **Run Task**, choose the container, approve **Read container folder** and review the resolved command. Process tasks and `/bin/sh` tasks use Linux overrides and the selected root. A custom working directory requires GNU `env --chdir`. Avoid secrets in `options.env` because the CLI receives them as command arguments. A failed container task never retries on the host.
 
 ### Editing and running projects
 
 - Click a conflict in **Source Control → Merge Changes**. Compare Current and Incoming, inspect Base for diff3 markers, edit Result and choose **Apply Resolution**. **Save and Finish** checks for remaining markers. Stage separately.
 - Open an `.ipynb` file and choose **File → Open Notebook Editor → Run Cell**. Confirm local execution only for trusted Python code. **Apply Cell** keeps the result in the document. Save with Ctrl+S after closing the editor. The Python kernel persists between cells until shutdown or close. Install `jupyter_client` and `ipykernel` in your Python environment and set `VSRUSTIUM_JUPYTER_PYTHON` to that interpreter if different from `python3`. Execution is limited to 120 seconds and 32 KiB of text output per cell.
-- On Linux, **File → Open Remote Folder** uses SSHFS. Enter `user@host` and an absolute remote path, then choose **Mount and open folder**. Requires FUSE, sshfs, fusermount3, a verified host key and noninteractive SSH authentication. Saves update remote files. Tools run locally. Hot exit stays disabled until disconnect. Save changes before switching. **Terminal → New SSH Terminal** also works independently.
-- Use **Extensions → More Actions → Install from Folder** for declarative packages. For trusted unpacked CommonJS extensions, choose **Run Local Node Extension** and confirm the folder. Registered commands appear under **Extension** in the Command Palette. Use **Extensions: Stop Extension Host** to stop the process. Requires Node.js 20+ on PATH. The host supports one extension per window, command registration, messages, workspace folders, active editor snapshots up to 2 MiB and one edit transaction per command. Webviews and full VS Code API compatibility remain unavailable.
+- On Linux, **File → Open Remote Folder** uses SSHFS. Enter `user@host` and an absolute remote path, then choose **Mount and open folder**. Requires FUSE, sshfs, fusermount3, a verified host key and noninteractive SSH authentication. Saves update remote files. Tools run locally. Hot exit stays disabled until disconnect. Save edits and the workspace folder list before switching. Disconnect restores the named local workspace. If the mount disappears, use **Save As** outside the mount to rescue unsaved work. Reconnect manually. **Terminal → New SSH Terminal** also works independently.
+- Use **Extensions → More Actions → Install from Folder** for declarative packages. For trusted unpacked CommonJS extensions, choose **Run Local Node Extension** and confirm the folder. Registered commands appear under **Extension** in the Command Palette. Use **Extensions: Stop Extension Host** to stop the process. Requires Node.js 20+ on PATH. The host supports one extension per window, command registration, messages, workspace folders, active editor snapshots up to 2 MiB and one edit transaction per command. The extension receives the active buffer, including unsaved text, when you approve it and on each command. Editor and text change events describe the difference since the previous snapshot. Changing the workspace or folder list stops the host. There is no continuous event stream, implicit activation, webview support or full VS Code API compatibility.
 
 **Trust warning** Both Node extensions and Python cells execute locally with your account permissions, including access to files and the network. Only open trusted remote projects.
 
-## Daily workflow in 0.1.6
+## Daily workflow
 
 - **Ctrl+R** filters recent workspace folders. **Ctrl+Shift+T** reopens the most recently closed file from disk at its previous cursor position. This history holds 32 paths and skips missing or already open files.
 - Set `"window.restoreWindows": "one"` in user settings to reopen your latest local folder on startup. A command-line path takes priority. Use `--new-window` to skip automatic folder selection.
-- Only one window can own recovery for a workspace. A second window prompts before closing dirty files. Reopen that window after closing the first to take over recovery.
+- One window per profile owns recovery for a workspace. Other windows prompt before closing dirty tabs. When profiles edit the same file, saves check for conflicts under a shared lock. Save As refuses to take over another open editor's path. A failed write leaves edits and undo history intact.
 
 ### Custom themes
 
@@ -154,7 +167,7 @@ Use the Settings JSON editor to override individual workbench colors. Global val
 - **Search and replace.** Search the current file or the workspace with case, whole-word and regular expression options. Preview workspace replacements before applying Replace All. VSRustium checks for changes to files since the preview.
 - **Work with Git.** Review side-by-side diffs and inline blame, stage or discard changes, commit or amend, switch branches, stash, fetch, pull and push using the local Git CLI.
 - **Run commands.** Open multiple PTY terminals, split a terminal or maximize the panel. Filter Problems, Output and Debug Console entries.
-- **Recover edits.** Unsaved edits and local history are stored unencrypted in the app data directory. To disable them, set `"files.hotExit": "off"` and `"workbench.localHistory.enabled": false` in user settings and restart. Existing backups remain on disk.
+- **Recover edits.** Unsaved edits and local history are stored unencrypted in the app data directory. To disable them, set `"files.hotExit": "off"` and `"workbench.localHistory.enabled": false` in user settings. Changes apply to the open window. Existing backups remain on disk. When re-enabling recovery, earlier unclaimed drafts are preserved separately as a `.previous` file.
 - **Customize the workbench.** VSRustium has ten built-in themes, including Midnight Tide, Ember, Orchid, Parchment, Glacier and High Contrast Light. Preview with the arrow keys in the theme picker and press Esc to cancel. The Extensions view reads manifests and can optionally inspect `~/.vscode/extensions`.
 
 Files over 512 KiB use viewport-based syntax highlighting and a sampled minimap.
@@ -171,7 +184,7 @@ VSRustium discovers these optional language servers on `PATH` and communicates o
 | Go | `gopls` |
 | C and C++ | `clangd` |
 
-Depending on the server, the editor supports diagnostics, hover, completion, parameter hints, definitions, references, rename, quick fixes, document symbols and formatting. Tree-sitter highlighting works independently of language servers.
+Depending on the server, the editor supports diagnostics, hover, completion, parameter hints, definitions, references, rename, quick fixes, document symbols and formatting. Tree-sitter highlighting works independently of language servers. Each folder can have its own language server session. After a disconnect, the replacement session receives the current open buffers, including unsaved text. Stale responses from older sessions are ignored.
 
 For debugging, install `lldb-dap` or `debugpy-adapter` on `PATH`. In Run and Debug, enter a program manually or select a profile. On `dev`, profiles come from each folder's `.vscode/launch.json` and the saved workspace's `launch` object. Press `F5`, review the resolved program, arguments, working directory and environment, then choose **Trust and Start**. A changed target needs a new review. Set breakpoints, step through code, inspect the stack and variables, or evaluate expressions in the Debug Console. Compound launches, attach and `preLaunchTask` remain unsupported.
 
@@ -220,6 +233,10 @@ sudo apt-get update && sudo apt-get install -y --no-install-recommends \
 ```
 
 ---
+
+## Performance
+
+In paired local Windows GNU release builds, median warm opening of an 8 MiB UTF-8 file with a BOM and CRLF fell from 37.43 ms to 23.07 ms. Inserting one character into a 32,768-character Unicode line took 4.2 µs in the editor model, down from 157.4 µs. Search and Quick Open were slightly slower in the second run. See [measurement conditions and scripts](docs/PERFORMANCE.md) for startup, memory, idle CPU and the limits of these measurements.
 
 ## Build & Run
 
@@ -326,7 +343,7 @@ Place `.json` or `.code-snippets` files in the snippets directory before startin
 
 [GitHub Actions](.github/workflows/ci.yml) checks pushes and pull requests to `dev` and `main`. Linux checks formatting, Clippy, workspace tests, each crate independently, packaging fixtures and the headless CLI. A separate Linux job checks the minimum Rust version. macOS and Windows check all targets, run tests and exercise the CLI.
 
-A `[BUILD]` marker in the head commit of a branch push, a version tag or a manual CI run requests packages. Both build jobs use the same checked-in Cargo version and Git commit. Neither waits for macOS. The Windows job checks the portable ZIP and its SHA-256. The Linux job builds on Debian 12, checks the extracted Debian executable and builds the Arch/Artix package in a disposable Arch container. Its PKGBUILD pins the checksum of that exact Debian package. Release artifacts include the commit in their names. Publishing a stable release is a separate maintainer action.
+A `[BUILD]` marker in the head commit of a branch push, a version tag or a manual CI run requests packages. Both build jobs use the same checked-in Cargo version and Git commit. Neither waits for macOS. The Windows job checks the portable ZIP and its SHA-256. Linux builds on Debian 12, compares the Debian executable, builds and checks a reproducible AppImage, then builds the Arch/Artix package in a disposable Arch container. The PKGBUILD pins the Debian package checksum. Clean Debian 12, Ubuntu 24.04, Arch and Artix containers install the packages and run the installed binary and AppImage as an ordinary user. Release artifacts include the commit in their names. Publishing a stable release is a separate maintainer action.
 
 ## Architecture
 

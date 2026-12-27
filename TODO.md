@@ -1,6 +1,6 @@
 # VSRustium development backlog
 
-Updated 2026-12-27 against main at `425a6e5`. Read [HANDOFF.md](HANDOFF.md) for the architecture, current behavior and verification commands. [CHANGELOG.md](CHANGELOG.md) records shipped and completed work. This file tracks work still to do. All update controls and settings below are **proposals**.
+Updated 2026-12-27 for `dev`. Read [HANDOFF.md](HANDOFF.md) for the architecture and verification commands. [CHANGELOG.md](CHANGELOG.md) records completed work. [PARITY.md](docs/PARITY.md) explains which workflows remain partial.
 
 The goal is a fast native Rust editor for everyday use with familiar VS Code workflows. Keep AI features out of the product. Priorities reflect the next development pass. Check off work only when the user path works, tests cover failures and the limitations are documented.
 
@@ -22,9 +22,9 @@ The goal is a fast native Rust editor for everyday use with familiar VS Code wor
 ### U2 — Publish trustworthy releases
 
 - [x] On dev, use a single version and source commit for all platforms. Verify both jobs on a marked build before publication.
-- [ ] Generate a signed manifest after all assets are present. Bind version, platform, architecture, installation type, file name, exact byte length, SHA-256 and runtime requirements to each entry. Publish the detached signature and manifest last. Record the release commit.
-- [ ] Use a maintained signature verification library and a pinned project public key. Keep signing keys outside the repository and client. Document key rotation, revocation and release recovery. Limit publishing credentials to the protected release job.
-- [ ] Reject missing or invalid signatures, unexpected assets, wrong architecture, unsupported runtime requirements and older versions. Current v0.1.6 checksum files alone do not authenticate the publisher. Offer a manual release link for legacy releases.
+- [x] Audit a complete release directory before distribution. [Offline tooling](docs/update-signing.md) checks eight files, validates package contents, creates a canonical manifest and supports detached Ed25519 signatures. The Rust verifier checks signed fixtures and rejects missing, altered or unexpected files.
+- [ ] Enroll the maintainer's public key through a reviewed change. Rehearse recovery and rotation before using the offline signer for public releases. Publish the manifest and detached signature only after validating the exact final files. Keep private keys out of CI, the repository and the client.
+- [ ] Match the authenticated installation channel, architecture and system requirements to the running client. Until then, keep the release link and manual checksums. The empty pin must continue to reject installation.
 
 ### U3 — Download, verify and stage
 
@@ -49,34 +49,40 @@ The goal is a fast native Rust editor for everyday use with familiar VS Code wor
 - [ ] Exercise an upgrade between two signed fixture versions in disposable environments on Windows, Linux standalone, Debian/Ubuntu and Arch/Artix. Confirm the new version, existing settings, themes, extensions, unsaved text, workspace restoration and package ownership.
 - [ ] Document supported installation paths, request frequency, opt-out, signature verification, recovery and remaining manual steps in README, HANDOFF and CHANGELOG. Report platform results individually.
 
-## P1 — Finish the four recently added workflows
-
-- [x] On dev, collect folder and workspace tasks in the background, resolve named folders and revalidate each authorized run. Track debug targets and folder labels separately below.
+## P1 — Workspace, testing, extension and container workflows
 
 | Area | Next deliverable | Acceptance check |
 | --- | --- | --- |
 | Multi-root | [x] Per-root Git discovery, source control selector and settings | Two repositories with different remotes and formatting rules. Stage in the second without modifying the first. |
-| Multi-root | [ ] Folder-specific launch/task variables, project switching and workspace edits | Reopen a named workspace, select a launch target, rename a root label and retain unrelated JSONC settings. |
+| Multi-root | [x] Folder-qualified tasks and launch configurations, workspace edits and LSP reconnection | Save, rename and reopen named roots. Preserve unrelated JSONC settings and check stale launch previews. |
+| Multi-root | [ ] Complete workspace schema and language routing | Handle more folder metadata, exclusions, task dependencies and language servers without multi-root support. |
 | Testing | [x] On dev, track Cargo packages, binary and test identity, hierarchy and source navigation | Two binaries with the same test name can run independently. |
 | Testing | [x] On dev, pytest, failed-test rerun and per-test diagnostics | Run parameterized tests, cancel a long run, rerun failures and navigate to the correct line. |
-| Testing | [ ] Coverage, test debugging and adapter APIs | Exercise an external adapter and report file and line coverage. |
+| Testing | [x] Static node:test discovery and refresh, Python test debugging and LCOV import | Discover nested JS/TS tests without execution. Stop at a real Python breakpoint and navigate to an uncovered line. |
+| Testing | [ ] Extension adapters, more runners and coverage generation | Run an extension-provided test, preserve its ID through a refresh and display its file and line coverage. |
 | Extensions | [x] On dev, disable, enable, uninstall and update managed extensions with rollback | Keep external installations read-only and preserve the enabled state. Continue testing locked files and concurrent windows. |
-| Extensions | [ ] Activation events, multiple hosts or extensions, dependency handling and API coverage | Run a documented fixture set with independent activation, command disposal, crash recovery and explicit trust. |
-| Containers | [ ] End-to-end Docker validation, rebuild, stop and reconnect | In a disposable project verify shell, tests, lifecycle output, failure recovery and file persistence. |
-| Containers | [ ] Remote process transport for LSP, tasks, Git, debug and extension execution | A tool installed only inside the container works there. Host fallback always requires an explicit choice. |
+| Extensions | [x] Recommendations, dependency checks and editor snapshot events | Distinguish required packages from packs and reject missing or disabled requirements. Dispose commands on shutdown. |
+| Extensions | [ ] Activation events, multiple hosts, workspace-specific enablement and more APIs | Run a documented fixture set with independent activation, crash recovery and explicit trust. |
+| Containers | [x] Verified Docker lifecycle and container tasks | Exercise shell, task, test selection, stop, start, reconnect and rebuild with a disposable project. |
+| Containers | [ ] Process transport for LSP, Git, debug and extensions | A tool installed only inside the container works there. Host fallback always requires an explicit choice. |
 
 ## P2 — Daily use and remaining parity
 
-- [ ] **Recovery and trust** — centralize per-folder trust, handle external edits and concurrent windows, test failed saves and remote disconnections. Preserve recovery data across upgrades.
-- [ ] **Editor** — arbitrary editor groups, drag and drop, sticky scroll, large-file responsiveness, Unicode and IME behavior. Compare screenshots and keyboard navigation at multiple scales.
-- [ ] **Language tools** — audit semantic tokens, code actions, rename, inlay hints, references and multi-server routing against real language servers.
-- [ ] **Git and merges** — independent repositories, branch and stash workflows, robust three-way conflict handling, keyboard navigation and explicit staging.
+- [x] **Recovery** — guard writes against competing editors, save conflicts and a lost SSHFS mount. Retain drafts when disabling Hot Exit.
+- [ ] **Trust** — centralize per-folder trust and verify recovery across upgrades, crashes and network outages.
+- [x] **Editor** — add Sticky Scroll for the editor and Explorer and reduce the cost of Unicode input and file loading.
+- [ ] **Editor** — arbitrary groups, drag and drop, large-file responsiveness, Unicode and IME behavior. Compare screenshots and keyboard navigation at multiple scales.
+- [ ] **Language tools** — extend real-server checks beyond rust-analyzer to semantic tokens, actions, rename, hints and references.
+- [ ] **Git and merges** — branch and stash workflows, three-way conflict handling, keyboard navigation and explicit staging across repositories.
 - [ ] **Debug and tasks** — attach, watches, conditional breakpoints, task dependencies, problem matchers and pre-launch tasks. Cover Windows quoting and cancellation.
-- [ ] **Settings** — graphical shortcut editor, isolated profiles, explicit opt-in Settings Sync with conflict handling and exclusion of secrets.
-- [ ] **Notebooks and remote** — rich output, kernel selection, interruption, SSH reconnect, verified SSHFS cleanup, port forwarding and WSL.
+- [x] **Settings** — isolated local profiles and manual file sync with a strict settings allowlist and conflict detection.
+- [ ] **Settings** — profile management, graphical shortcut editor and optional account sync with reviewed conflict resolution.
+- [ ] **Notebooks and remote** — rich output, kernel selection, interruption, SSH reconnect, port forwarding and WSL.
 - [ ] **Workbench** — Markdown fidelity, CSS Emmet and Tab expansion, icon themes, keyboard-only navigation, accessibility and localization.
-- [ ] **Performance** — record reproducible cold start, idle CPU/RSS, typing latency, project indexing and search benchmarks. Include hardware, build profile and fixture size.
-- [ ] **Distribution** — test older glibc baselines, package dependencies and clean installs. Keep macOS source instructions current.
+- [x] **Performance** — reproducible [startup, memory and editor measurements](docs/PERFORMANCE.md) with a controlled executable page cache on Linux.
+- [ ] **Performance** — instrument first paint and input-to-frame latency. Repeat on native Linux storage and with large real repositories.
+- [x] **Distribution** — build on Debian 12 and check clean native package and AppImage launches on Debian, Ubuntu, Arch and Artix.
+- [ ] **Distribution** — test upgrades and rollback on existing installations. Keep macOS source instructions current.
 
 ## Before closing a task
 

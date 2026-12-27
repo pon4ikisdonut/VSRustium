@@ -2,23 +2,59 @@
 
 ## [Unreleased](https://github.com/pon4ikisdonut/VSRustium/compare/v0.1.6...dev)
 
-- Build Linux and Windows packages from a single checked-in version and commit. Ordinary dev pushes run checks without a release build. Packaging no longer pushes a version change.
-- Check for stable VSRustium releases in the background or from Help. Review notes, defer or skip a release, or open its official page. The editor does not replace binaries.
-- Set an absolute `VSRUSTIUM_USER_DATA_DIR` to run a separate test or portable profile. Rust sources now check out with the line endings required by rustfmt on Windows.
-- Pick tasks from every folder or the saved workspace. Resolve named variables, check the preview and authorize an individual run. Reopen the picker if its input changes.
-- Select folder-qualified launch configurations, including those in a saved workspace. Review and approve the resolved program before launching it.
-- Open and save local JSONC `.code-workspace` files. Browse, watch, search and replace across named folders.
-- Edit workspace and per-folder settings separately. Apply indentation, display and whitespace rules to each file using its own folder.
-- Switch repositories in Source Control. Keep drafts, branches and changes separate. Files with the same relative path in two repositories now open separate diff tabs. Failed commits keep the message.
-- Discover and run Cargo, unittest and pytest tests in a tree. Track Cargo targets independently, run groups, repeat failures, jump to sources and see test diagnostics alongside language server errors.
-- Discover JavaScript and TypeScript tests statically and run files, groups or individual examples through Node's built-in test runner.
-- Search Open VSX and install extensions from the registry or local VSIX files in the background. Running extension code requires a separate action.
-- Check Open VSX package hashes, review newer versions, disable or enable local extensions, and uninstall with confirmation. A failed replacement attempts to restore the previous package.
-- Browse project recommendations from each folder and the saved workspace, see the source of each ID and choose which ones to look up on Open VSX.
-- Create a Dev Container configuration and use the CLI to start or rebuild containers, run lifecycle commands and open terminals. Test Explorer can run inside an existing container.
-- Inspect matching Docker containers and published ports, stop and restart a project container, and pin terminals and opted-in test runs to its ID. Changing the selection clears test results and trust.
+### Project readiness
 
-See [usage and limitations](README.md#new-on-dev-since-016) for the scope of each workflow.
+Estimated non-AI workflow coverage is **67.5%**, up **15 percentage points** from 52.5% in 0.1.6. Seven workflows support everyday use and thirteen are partial. Multi-root workspaces, Test Explorer, Marketplace installation, Dev Containers, profiles and manual settings sync each add half a point on the [same 20-workflow checklist](docs/PARITY.md). This estimate measures the breadth of working features. It does not measure stability, visual fidelity or extension compatibility.
+
+### Added
+
+- Open local JSONC `.code-workspace` files and work across named folders. Use Quick Open, search, replace and file watching across roots. Rename folder labels and save the workspace in a new location while retaining unrelated settings.
+- Set per-folder editor preferences. Choose tasks and launch profiles by source. Preview resolved paths, named folder variables, commands and environments before authorizing a run.
+- Select a repository in Source Control. Each worktree keeps its own branch, changes, draft message and amend state. Decorations, history and diffs follow the file.
+- Discover Cargo, unittest, pytest and node:test cases in a tree. Run groups, repeat failures, filter, navigate to source and see diagnostics in Problems. Rust packages and targets distinguish repeated names.
+- Discover JS and TS tests without running project code. Refresh the visible tree after edits. Debug a selected Python test via debugpy. Import LCOV line coverage and navigate to missed lines.
+- Search Open VSX, install a local VSIX or review a project recommendation. Check registry hashes, inspect dependencies and packs, enable, disable, update or uninstall managed packages. Running extension code requires a separate decision.
+- Start, inspect, stop, restart and rebuild Dev Containers. Select a running container, inspect its published ports and use it for terminals, approved tasks or opted-in tests.
+- Create a local profile in a new window or use `--profile`. Review and transfer selected editor preferences between profiles through a file you manage. An absolute `VSRUSTIUM_USER_DATA_DIR` isolates application data for tests and portable setups.
+- Check for stable releases in the background or from Help. Read the notes, postpone or skip a version, or visit its release page. Set `update.mode` to `manual` or `none` to control requests.
+
+### Interface and tools
+
+- Pin enclosing scopes in the editor and parent folders in Explorer with Sticky Scroll. Click a pinned line to go to its declaration. Adjusted active-line contrast and profile selection at small window sizes.
+- CommonJS extensions can register editor commands, read lines with UTF-16 positions, inspect workspace folders and receive changes between approved command snapshots.
+- The Linux SSHFS workflow restores a saved multi-root workspace on disconnect. If the mount disappears, save a local copy outside the mount.
+
+### Fixed
+
+- Guard saves against stale contents, concurrent writers and collisions with another open document. Preserve recovery drafts when disabling Hot Exit. Keep modified buffers available after a failed save.
+- Restart language server sessions after workspace changes, resend unsaved documents and ignore stale formatting replies. Reject outdated task and debug previews.
+- Keep same-named files in different repositories separate. Retain commit drafts on failure. Avoid reopening an outdated folder list from the profile picker.
+- Address Windows terminal startup delays and an extension lock race. Keep test results through delayed file notifications when source contents are unchanged.
+
+### Performance
+
+- Reduced copying on open and save. Reuse Ropey indexes for UTF-16 positions and avoid allocating language server payloads when no server needs them.
+- In local Windows GNU release measurements, the median warm open of an 8 MiB file fell from 37.43 to 23.07 ms. Inserting one character into a long Unicode line took 4.2 µs, down from 157.4 µs. Search and Quick Open were slightly slower in the second sample. See the [measurements and reproduction steps](docs/PERFORMANCE.md).
+
+### Distribution
+
+- Build Windows and Linux from one checked-in version and revision. A marked build or version tag requests packaging. Ordinary pushes run verification. macOS source checks run independently of packaging.
+- Build Linux packages on Debian 12. Added a reproducible AppImage and clean, unprivileged launch checks on Debian 12, Ubuntu 24.04, Arch and Artix. The PKGBUILD pins the Debian asset.
+- Added an offline release audit and Ed25519 verification tools. The project public key has yet to be enrolled. Use the manual downloads and checksums. Automatic installation remains unavailable.
+
+### Known limitations
+
+- Workspace roots must be local and non-overlapping. Renaming a root does not rewrite references in tasks and launch files. Some language servers index only the first folder.
+- Automatic test discovery covers static node:test calls. Python test debugging requires a local interpreter and debugpy. Coverage display requires an external LCOV report.
+- One trusted CommonJS extension can run per window with a limited API and the user's account permissions. Registry checksums cannot authenticate a publisher. Install dependencies separately.
+- Container files, Git, language servers and debugging still use the host. SSHFS requires Linux, FUSE, a trusted host key and preconfigured authentication. Reconnect manually.
+- Manual sync covers 13 editor preferences. It excludes shortcuts, extensions, paths and secrets.
+
+### Still missing
+
+Account-based background sync, a remote extension host, webviews, extension test adapters, full three-way merge editing, arbitrary editor groups, rich notebook output and verified in-app installation remain open. See the [roadmap](TODO.md).
+
+See [usage and limitations](README.md#new-on-dev-since-016) for steps and examples.
 
 ## [0.1.6](https://github.com/pon4ikisdonut/VSRustium/compare/v0.1.5...v0.1.6) — 2026-12-27
 
