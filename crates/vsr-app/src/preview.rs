@@ -27,10 +27,28 @@ fn inline(job: &mut LayoutJob, mut line: &str, body: &TextFormat, visuals: &Visu
     job.append(line, 0.0, body.clone());
 }
 
-fn render(source: &str, visuals: &Visuals) -> LayoutJob {
+enum Block<'a> {
+    Text(LayoutJob),
+    Table(Vec<Vec<&'a str>>),
+}
+
+fn cells(line: &str) -> Option<Vec<&str>> {
+    if !line.contains('|') {
+        return None;
+    }
+    let line = line.trim();
+    let line = line.strip_prefix('|').unwrap_or(line);
+    let line = line.strip_suffix('|').unwrap_or(line);
+    let cells: Vec<_> = line.split('|').take(13).map(str::trim).collect();
+    (cells.len() <= 12).then_some(cells)
+}
+
+fn render<'a>(source: &'a str, visuals: &Visuals) -> Vec<Block<'a>> {
+    let mut blocks = Vec::new();
     let mut job = LayoutJob::default();
     let mut fence = None;
-    for raw in source.lines() {
+    let mut lines = source.lines().peekable();
+    while let Some(raw) = lines.next() {
         let line = raw.trim_start();
         if let Some(marker) = fence {
             if line.trim_end() == marker {
@@ -46,6 +64,29 @@ fn render(source: &str, visuals: &Visuals) -> LayoutJob {
         if line.starts_with("```") || line.starts_with("~~~") {
             fence = Some(&line[..3]);
             continue;
+        }
+        if let Some(header) = cells(line) {
+            if lines.peek().and_then(|next| cells(next)).is_some_and(|markers| {
+                markers.len() == header.len()
+                    && markers.iter().all(|m| {
+                        let dashes = m.trim_matches(':');
+                        dashes.len() >= 3 && dashes.bytes().all(|b| b == b'-')
+                    })
+            }) {
+                if !job.text.is_empty() {
+                    blocks.push(Block::Text(std::mem::take(&mut job)));
+                }
+                lines.next();
+                let mut rows = vec![header];
+                while let Some(row) =
+                    lines.peek().and_then(|next| cells(next)).filter(|r| r.len() == rows[0].len())
+                {
+                    rows.push(row);
+                    lines.next();
+                }
+                blocks.push(Block::Table(rows));
+                continue;
+            }
         }
         let mut style = TextFormat::simple(FontId::proportional(15.0), visuals.text_color());
         let depth = line.bytes().take_while(|&b| b == b'#').count();
@@ -72,7 +113,10 @@ fn render(source: &str, visuals: &Visuals) -> LayoutJob {
         inline(&mut job, text, &style, visuals);
         job.append("\n", 0.0, style);
     }
-    job
+    if !job.text.is_empty() {
+        blocks.push(Block::Text(job));
+    }
+    blocks
 }
 
 pub(crate) fn show(state: &mut VsrAppState, ctx: &egui::Context) {
@@ -86,7 +130,41 @@ pub(crate) fn show(state: &mut VsrAppState, ctx: &egui::Context) {
                     .id_salt(state.active_tab)
                     .max_height((ctx.screen_rect().height() - 160.).max(80.))
                     .show(ui, |ui| {
-                        ui.label(render(&doc.buffer.text(), ui.visuals()));
+                        for (i, block) in
+                            render(&doc.buffer.text(), ui.visuals()).into_iter().enumerate()
+                        {
+                            match block {
+                                Block::Text(job) => {
+                                    ui.label(job);
+                                }
+                                Block::Table(rows) => {
+                                    let width = (ui.available_width() / rows[0].len() as f32 - 10.)
+                                        .max(40.);
+                                    egui::Grid::new(("markdown-table", i))
+                                        .striped(true)
+                                        .max_col_width(width)
+                                        .show(ui, |ui| {
+                                            for (r, row) in rows.iter().enumerate() {
+                                                for cell in row {
+                                                    let color = if r == 0 {
+                                                        ui.visuals().strong_text_color()
+                                                    } else {
+                                                        ui.visuals().text_color()
+                                                    };
+                                                    let style = TextFormat::simple(
+                                                        FontId::proportional(15.),
+                                                        color,
+                                                    );
+                                                    let mut job = LayoutJob::default();
+                                                    inline(&mut job, cell, &style, ui.visuals());
+                                                    ui.label(job);
+                                                }
+                                                ui.end_row();
+                                            }
+                                        });
+                                }
+                            }
+                        }
                     });
             } else {
                 ui.label("Preview supports documents up to 128 KiB.");
@@ -106,8 +184,27 @@ mod tests {
     use super::*;
 
     #[test]
+    fn tables_preserve_surrounding_text_and_fenced_code() {
+        let blocks = render(
+            "Hi\n| A | B |\n| :--- | ---: |\n猫 | **OK**\n~~~\nA|B\n---|---\n~~~",
+            &Visuals::dark(),
+        );
+        let [Block::Text(before), Block::Table(rows), Block::Text(after)] = blocks.as_slice()
+        else {
+            panic!()
+        };
+        assert_eq!(before.text, "Hi\n");
+        assert_eq!(rows, &[["A", "B"], ["猫", "**OK**"]]);
+        assert_eq!(after.text, "A|B\n---|---\n");
+    }
+
+    #[test]
     fn headings_lists_and_inline_text() {
-        let job = render("# Привіт\r\n- **Hello** *world* `a*b`\n> Ω", &Visuals::dark());
+        let Block::Text(job) =
+            render("# Привіт\r\n- **Hello** *world* `a*b`\n> Ω", &Visuals::dark()).remove(0)
+        else {
+            panic!()
+        };
         assert_eq!(job.text, "Привіт\n•  Hello world a*b\n│  Ω\n");
         assert_eq!(job.sections[0].format.font_id.size, 30.);
         assert!(job.sections.iter().any(|s| s.format.italics));
@@ -115,7 +212,11 @@ mod tests {
 
     #[test]
     fn code_preserves_indentation_and_markers() {
-        let job = render("~~~rust\n  # **abc**\n~~~\n#tag\n*unfinished", &Visuals::light());
+        let Block::Text(job) =
+            render("~~~rust\n  # **abc**\n~~~\n#tag\n*unfinished", &Visuals::light()).remove(0)
+        else {
+            panic!()
+        };
         assert_eq!(job.text, "  # **abc**\n#tag\n*unfinished\n");
     }
 }
