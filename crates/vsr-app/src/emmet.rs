@@ -21,15 +21,19 @@ fn expand_document(doc: &mut EditorDocument) -> bool {
     }
     let line = doc.buffer.line_to_char(doc.cursor_position().line);
     let prefix = doc.buffer.slice_chars(line.max(cursor.head.saturating_sub(513)), cursor.head);
-    let abbr = prefix.rsplit(char::is_whitespace).next().unwrap_or_default();
-    if abbr.len() > 512 || !abbr.is_ascii() {
+    let abbr = &prefix[operators(&prefix)
+        .filter(|(_, c)| c.is_whitespace())
+        .map(|(i, c)| i + c.len_utf8())
+        .last()
+        .unwrap_or(0)..];
+    if abbr.len() > 512 {
         return false;
     }
     let Some(text) = render(abbr, 0) else {
         return false;
     };
-    let start = cursor.head - abbr.len();
-    let caret = start + text.find("</").unwrap_or(text.len());
+    let start = cursor.head - abbr.chars().count();
+    let caret = start + text[..text.find("</").unwrap_or(text.len())].chars().count();
     doc.apply_ops(
         vec![EditOp::new(start, abbr.to_owned(), text)],
         vec![Cursor::collapsed(caret)],
@@ -38,25 +42,107 @@ fn expand_document(doc: &mut EditorDocument) -> bool {
     true
 }
 
+// Attribute values and text may contain operators, spaces and Unicode.
+fn operators(input: &str) -> impl Iterator<Item = (usize, char)> + '_ {
+    let mut group = None;
+    let mut quote = None;
+    input.char_indices().filter(move |&(_, c)| {
+        if let Some(q) = quote {
+            if c == q {
+                quote = None;
+            }
+        } else if let Some(end) = group {
+            if c == end {
+                group = None;
+            } else if end == ']' && matches!(c, '"' | '\'') {
+                quote = Some(c);
+            }
+        } else {
+            match c {
+                '[' => group = Some(']'),
+                '{' => group = Some('}'),
+                _ => return true,
+            }
+        }
+        false
+    })
+}
+
+fn split(input: &str, op: char) -> Option<(&str, &str)> {
+    let (i, _) = operators(input).find(|&(_, c)| c == op)?;
+    Some((&input[..i], &input[i + 1..]))
+}
+
+fn attributes(mut input: &str) -> Option<String> {
+    let mut out = String::new();
+    while !input.is_empty() {
+        let end = input.find(|c: char| c == '=' || c.is_whitespace()).unwrap_or(input.len());
+        let name = &input[..end];
+        if !identifier(name) {
+            return None;
+        }
+        input = &input[end..];
+        let value = if let Some(rest) = input.strip_prefix('=') {
+            if let Some(q @ ('"' | '\'')) = rest.chars().next() {
+                let (value, tail) = rest[1..].split_once(q)?;
+                if !tail.is_empty() && !tail.starts_with(char::is_whitespace) {
+                    return None;
+                }
+                input = tail;
+                value
+            } else {
+                let end = rest.find(char::is_whitespace).unwrap_or(rest.len());
+                input = &rest[end..];
+                &rest[..end]
+            }
+        } else {
+            ""
+        };
+        out.push_str(&format!(" {name}=\"{}\"", value.replace('"', "&quot;")));
+        input = input.trim_start();
+    }
+    Some(out)
+}
+
 // A child operator applies to the last sibling, as in header+main>article.
 fn render(input: &str, depth: usize) -> Option<String> {
     if depth > 24 {
         return None;
     }
-    let (level, child) = match input.split_once('>') {
+    let (level, child) = match split(input, '>') {
         Some((level, rest)) => (level, Some(render(rest, depth + 1)?)),
         None => (input, None),
     };
-    let mut siblings = level.split('+').peekable();
+    let mut start = 0;
+    let mut siblings = operators(level)
+        .filter_map(|(i, c)| (c == '+').then_some(i))
+        .chain([level.len()])
+        .map(|end| {
+            let node = &level[start..end];
+            start = end + 1;
+            node
+        })
+        .peekable();
     let mut out = String::new();
     while let Some(node) = siblings.next() {
-        let (selector, count) = match node.split_once('*') {
+        let (selector, count) = match split(node, '*') {
             Some((name, n)) => (name, n.parse::<usize>().ok()?),
             None => (node, 1),
         };
         if !(1..=100).contains(&count) || selector.is_empty() {
             return None;
         }
+        let (selector, text) = if selector.ends_with('}') {
+            let (selector, text) = selector.strip_suffix('}')?.rsplit_once('{')?;
+            (selector, Some(text))
+        } else {
+            (selector, None)
+        };
+        let (selector, attrs) = if let Some((head, attrs)) = selector.split_once('[') {
+            (head, attributes(attrs.strip_suffix(']')?.trim())?)
+        } else {
+            (selector, String::new())
+        };
         let (name, mut suffix) =
             selector.split_at(selector.find(['.', '#']).unwrap_or(selector.len()));
         let tag = if name.is_empty() { "div" } else { name };
@@ -85,6 +171,7 @@ fn render(input: &str, depth: usize) -> Option<String> {
         if !classes.is_empty() {
             element.push_str(&format!(" class=\"{}\"", classes.join(" ")));
         }
+        element.push_str(&attrs);
         element.push('>');
         let content = if siblings.peek().is_none() { child.as_deref() } else { None };
         if matches!(
@@ -104,10 +191,11 @@ fn render(input: &str, depth: usize) -> Option<String> {
                 | "track"
                 | "wbr"
         ) {
-            if content.is_some() {
+            if content.is_some() || text.is_some() {
                 return None;
             }
         } else {
+            element.push_str(text.unwrap_or_default());
             element.push_str(content.unwrap_or_default());
             element.push_str(&format!("</{tag}>"));
         }
@@ -140,10 +228,30 @@ mod tests {
     }
     #[test]
     fn rejects_invalid_and_oversized_input() {
-        for input in ["", "div.", "#a#b", "p+", "img>span", "li*0", "p*100>b*100>i*100", "a[title]"]
-        {
+        for input in [
+            "",
+            "div.",
+            "#a#b",
+            "p+",
+            "img>span",
+            "li*0",
+            "p*100>b*100>i*100",
+            "a[title",
+            "img{foo}",
+            "a[title=\"oops]",
+        ] {
             assert!(render(input, 0).is_none());
         }
+    }
+    #[test]
+    fn attributes_and_unicode_text() {
+        let abbr = r#"a.link[href="/a+b" title='A > B']{Два + три}"#;
+        let mut doc = EditorDocument::from_text(DocumentId(1), None, LanguageId::Html, abbr);
+        doc.cursors = vec![Cursor::collapsed(abbr.chars().count())];
+        assert!(expand_document(&mut doc));
+        let html = r#"<a class="link" href="/a+b" title="A > B">Два + три</a>"#;
+        assert_eq!(doc.buffer.line_content(0), html);
+        assert_eq!(doc.primary_cursor().head, html.chars().count() - 4);
     }
     #[test]
     fn unicode_prefix_and_single_undo() {
