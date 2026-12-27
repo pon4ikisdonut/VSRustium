@@ -83,15 +83,7 @@ pub fn execute_command(state: &mut VsrAppState, ctx: &Context, command_id: &str)
             }
         }
         "workbench.action.files.saveAll" => {
-            let ids: Vec<u64> = state
-                .tabs
-                .iter()
-                .filter(|t| t.is_dirty() && t.file_path().is_some())
-                .map(|t| t.id)
-                .collect();
-            for id in ids {
-                state.save_tab(id);
-            }
+            crate::ui::overlays::save_all(state);
         }
         "workbench.action.closeActiveEditor" => {
             if let Some(id) = state.active_tab {

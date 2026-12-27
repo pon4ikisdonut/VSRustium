@@ -28,6 +28,7 @@ Estimated non-AI workflow coverage is **67.5%**, up **15 percentage points** fro
 
 ### Fixed
 
+- Save All now asks for a path for each unsaved document. Cancellation or a conflicting destination stops the batch and leaves the remaining drafts open.
 - Map clicks, selections and gutter actions to the displayed row after wrapping or folding. A rapid click in another pane no longer selects an unrelated word.
 - Keep both documents in place when switching panes. Click a pane to direct edits and saves to it. Restore the focused side after a restart.
 - Keep dynamic node:test results through delayed file events when the declaring file is unchanged. Drop cached results when the source changes or disappears.

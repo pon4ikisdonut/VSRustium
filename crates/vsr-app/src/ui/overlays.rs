@@ -445,6 +445,10 @@ fn save_before_close(
     let Some(dest) = choose(&tab.title()) else {
         return false;
     };
+    if dest.file_name().is_none() {
+        state.toast(NotificationLevel::Error, "Choose a file name to save this document.");
+        return false;
+    }
     // A second Save As must not overwrite an earlier tab in this batch.
     let canonical = dest.canonicalize().ok();
     if state.tabs.iter().filter_map(|tab| tab.file_path()).any(|path| {
@@ -462,7 +466,13 @@ fn save_before_close(
     state.save_tab_as(id, dest)
 }
 
-fn save_all_before_quit(
+/// Save All has the same destination and conflict rules whether the window
+/// stays open or closes. Cancellation stops the batch. Unsaved tabs stay dirty.
+pub(crate) fn save_all(state: &mut VsrAppState) -> bool {
+    save_all_with(state, choose_destination)
+}
+
+fn save_all_with(
     state: &mut VsrAppState,
     mut choose: impl FnMut(&str) -> Option<std::path::PathBuf>,
 ) -> bool {
@@ -505,7 +515,7 @@ fn show_confirm_quit(state: &mut VsrAppState, ctx: &Context) {
     match decision {
         Decision::SaveAll => {
             state.overlay = Overlay::None;
-            if save_all_before_quit(state, choose_destination) {
+            if save_all(state) {
                 state.should_quit = true;
                 ctx.send_viewport_cmd(egui::ViewportCommand::Close);
             }
@@ -977,6 +987,49 @@ mod tests {
     use vsr_lsp::LspDocumentSymbol;
 
     #[test]
+    fn save_all_handles_mixed_documents_without_closing_or_losing_focus() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let paths = vsr_core::AppPaths::from_root_dirs(
+            root.join("config"),
+            root.join("data"),
+            root.join("cache"),
+        );
+        let mut state =
+            VsrAppState::new_with_paths(None, crate::LogBuffer::default(), paths).unwrap();
+        let first = root.join("named.txt");
+        let second = root.join("новый файл.txt");
+        std::fs::write(&first, "").unwrap();
+        state.open_file(&first).unwrap();
+        state.active_doc_mut().unwrap().insert_text("saved once");
+        let untitled = state.new_untitled_tab();
+        state.active_doc_mut().unwrap().insert_text("черновик");
+        let mut prompts = Vec::new();
+        assert!(!save_all_with(&mut state, |name| {
+            prompts.push(name.to_string());
+            Some(std::path::PathBuf::new())
+        }));
+        assert_eq!(prompts.len(), 1);
+        assert_eq!(std::fs::read_to_string(&first).unwrap(), "saved once");
+        assert_eq!(state.active_tab, Some(untitled));
+        assert!(state.active_doc().unwrap().path.is_none() && state.has_dirty_tabs());
+        assert!(save_all_with(&mut state, |_| Some(second.clone())));
+        assert!(save_all_with(&mut state, |_| panic!("a clean tab has no prompt")));
+        assert_eq!(std::fs::read_to_string(&second).unwrap(), "черновик");
+        assert_eq!(state.active_tab, Some(untitled));
+        assert!(!state.should_quit && !state.has_dirty_tabs());
+        state.active_doc_mut().unwrap().insert_text(" 2");
+        crate::actions::execute_command(
+            &mut state,
+            &egui::Context::default(),
+            "workbench.action.files.saveAll",
+        );
+        assert_eq!(std::fs::read_to_string(&second).unwrap(), "черновик 2");
+        assert_eq!(state.tabs.len(), 2);
+        assert!(!state.should_quit && !state.has_dirty_tabs());
+    }
+
+    #[test]
     fn quit_save_all_preserves_untitled_tabs_on_cancel_error_and_collision() {
         let dir = tempfile::tempdir().unwrap();
         let mut state = VsrAppState::new(None, crate::LogBuffer::default()).unwrap();
@@ -988,13 +1041,13 @@ mod tests {
         let first = dir.path().join("first.txt");
         let second = dir.path().join("second.txt");
         let mut picks = [Some(first.clone()), None].into_iter();
-        assert!(!save_all_before_quit(&mut state, |_| picks.next().unwrap()));
+        assert!(!save_all_with(&mut state, |_| picks.next().unwrap()));
         assert!(picks.next().is_none());
-        assert!(!save_all_before_quit(&mut state, |_| Some(first.clone())));
-        assert!(!save_all_before_quit(&mut state, |_| Some(dir.path().to_owned())));
+        assert!(!save_all_with(&mut state, |_| Some(first.clone())));
+        assert!(!save_all_with(&mut state, |_| Some(dir.path().to_owned())));
         assert!(state.has_dirty_tabs());
         assert_eq!(state.tabs.len(), 2);
-        assert!(save_all_before_quit(&mut state, |_| Some(second.clone())));
+        assert!(save_all_with(&mut state, |_| Some(second.clone())));
         assert_eq!(std::fs::read_to_string(first).unwrap(), "first");
         assert_eq!(std::fs::read_to_string(second).unwrap(), "second");
         assert!(!state.has_dirty_tabs());
