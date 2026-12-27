@@ -608,6 +608,7 @@ pub struct VsrAppState {
     pub raw_settings_draft: String,
     pub raw_settings_error: Option<String>,
     pub theme: ColorTheme,
+    pub(crate) theme_before_preview: Option<ColorTheme>,
     pub palette: ThemePalette,
     pub keybindings: KeybindingMatcher,
     pub log_buffer: LogBuffer,
@@ -813,6 +814,7 @@ impl VsrAppState {
             settings_json_requested: false,
             raw_settings_error: None,
             theme,
+            theme_before_preview: None,
             palette,
             keybindings,
             log_buffer,
@@ -924,6 +926,8 @@ impl VsrAppState {
             ),
         );
 
+        let configured = state.settings.workbench_color_theme.clone();
+        state.set_theme(&configured);
         if let Some(path) = initial_path {
             if path.is_dir() {
                 state.open_folder(&path);
@@ -970,7 +974,18 @@ impl VsrAppState {
 
     /// Switches active color theme and persists the setting in memory.
     pub fn set_theme(&mut self, name_or_id: &str) {
-        let theme = find_theme(name_or_id);
+        let external = self
+            .extensions
+            .all_themes()
+            .into_iter()
+            .find(|(_, entry)| entry.label == name_or_id)
+            .and_then(|(ext, entry)| {
+                vsr_config::load_theme_from_file(&ext.path.join(&entry.path)).ok()
+            });
+        let mut theme = external.unwrap_or_else(|| find_theme(name_or_id));
+        if self.extensions.all_themes().iter().any(|(_, entry)| entry.label == name_or_id) {
+            theme.name = name_or_id.to_owned();
+        }
         self.settings.workbench_color_theme = theme.name.clone();
         self.palette = ThemePalette::from_theme(&theme);
         self.theme = theme;

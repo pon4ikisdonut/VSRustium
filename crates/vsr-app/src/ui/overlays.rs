@@ -8,8 +8,18 @@ use vsr_core::NotificationLevel;
 
 use crate::state::{CodeActionOutcome, Overlay, RenamePickerPhase, VsrAppState};
 
+pub(crate) fn cancel_theme_preview(state: &mut VsrAppState) {
+    if let Some(original) = state.theme_before_preview.take() {
+        state.palette = crate::theme::ThemePalette::from_theme(&original);
+        state.theme = original;
+    }
+}
+
 /// Renders whichever overlay is currently open.
 pub fn show(state: &mut VsrAppState, ctx: &Context) {
+    if state.overlay != Overlay::ThemePicker {
+        cancel_theme_preview(state);
+    }
     // LSP pickers take priority over the generic overlay system
     if state.references_picker.is_some() {
         show_references_picker(state, ctx);
@@ -34,6 +44,7 @@ pub fn show(state: &mut VsrAppState, ctx: &Context) {
     }
 
     if ctx.input(|i| i.key_pressed(Key::Escape)) {
+        cancel_theme_preview(state);
         quick_input::release_focus(ctx);
         state.overlay = Overlay::None;
         return;

@@ -531,6 +531,42 @@ fn control(ui: &mut Ui, p: &ThemePalette, s: &Setting, value: &Value) -> Option<
     change
 }
 
+/// Only modify an existing workspace override when it takes precedence over user settings.
+pub(crate) fn save_theme(
+    state: &VsrAppState,
+    ctx: &egui::Context,
+    name: &str,
+) -> anyhow::Result<()> {
+    let user = state.paths.settings_path();
+    let workspace = state.workspace_root.as_ref().map(|root| root.join(".vscode/settings.json"));
+    let key = "workbench.colorTheme";
+    let mut doc = Document::open(user.clone(), &user);
+    if let Some(path) = workspace.as_ref().filter(|p| p.is_file()) {
+        let local = Document::open(path.clone(), &user);
+        if local.overrides.get(key).is_some() {
+            doc = local;
+        }
+    }
+    anyhow::ensure!(doc.error.is_none(), "Resolve errors in {} first", doc.path.display());
+    let id = egui::Id::new(("settings", &user, &workspace));
+    let page = ctx.data(|d| d.get_temp::<Page>(id));
+    if let Some(page) = &page {
+        anyhow::ensure!(
+            !page.doc.dirty() && page.other_draft.is_none(),
+            "Save your settings draft first"
+        );
+    }
+    let text = doc.edit(key, Some(Value::String(name.into())))?;
+    doc.save(&user, workspace.as_deref(), text)?;
+    if let Some(mut page) = page {
+        let raw = page.doc.raw;
+        page.doc = Document::open(page.doc.path, &user);
+        page.doc.raw = raw;
+        ctx.data_mut(|d| d.insert_temp(id, page));
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

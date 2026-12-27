@@ -183,3 +183,27 @@ fn palette_and_confirm_close_never_leak_text() {
     assert_eq!(w.app.state.overlay, Overlay::None);
     assert_eq!(w.text(), "keep");
 }
+
+#[test]
+fn theme_picker_previews_cancels_and_saves_without_losing_jsonc() {
+    let mut w = Workbench::new();
+    let file = w.app.state.paths.settings_path();
+    fs::write(&file, "{ // keep me\n\"editor.tabSize\": 3\n}").unwrap();
+    let original = w.app.state.theme.name.clone();
+    w.ctrl(Key::K);
+    w.ctrl(Key::T);
+    w.key(Key::ArrowDown, Modifiers::NONE);
+    assert_ne!(w.app.state.theme.name, original);
+    w.key(Key::Escape, Modifiers::NONE);
+    assert_eq!(w.app.state.theme.name, original);
+    w.ctrl(Key::K);
+    w.ctrl(Key::T);
+    w.type_text("Orchid");
+    w.key(Key::Enter, Modifiers::NONE);
+    assert_eq!(w.app.state.theme.name, "Orchid");
+    let raw = fs::read_to_string(file).unwrap();
+    assert!(raw.contains("// keep me"));
+    let saved = vsr_config::Settings::from_jsonc(&raw).unwrap();
+    assert_eq!(saved.workbench_color_theme, "Orchid");
+    assert_eq!(saved.editor_tab_size, 3);
+}

@@ -17,6 +17,15 @@ use crate::{
 const ROW: f32 = 22.;
 const FIELD: f32 = 26.;
 
+fn resolve_theme(label: &str, path: Option<&Path>) -> anyhow::Result<vsr_config::ColorTheme> {
+    let mut theme = match path {
+        Some(file) => vsr_config::load_theme_from_file(file)?,
+        None => vsr_config::find_theme(label),
+    };
+    theme.name = label.to_owned();
+    Ok(theme)
+}
+
 enum Action {
     Command(String),
     Checkout,
@@ -64,23 +73,19 @@ impl Item {
             Action::File(path, None) => {
                 state.open_file(&path);
             }
-            Action::Theme(None) => state.set_theme(&self.label),
-            Action::Theme(Some(path)) => match vsr_config::load_theme_from_file(&path) {
-                Ok(theme) => {
-                    state.settings.workbench_color_theme = theme.name.clone();
-                    state.palette = ThemePalette::from_theme(&theme);
-                    state.theme = theme;
-                    state.raw_settings_draft = state
-                        .settings
-                        .to_json_pretty()
-                        .unwrap_or_else(|_| state.raw_settings_draft.clone());
-                    state.toast(NotificationLevel::Info, format!("Loaded theme {}", self.label));
+            Action::Theme(path) => {
+                match resolve_theme(&self.label, path.as_deref()).and_then(|theme| {
+                    crate::ui::settings_view::save_theme(state, ctx, &self.label)?;
+                    Ok(theme)
+                }) {
+                    Ok(theme) => {
+                        state.settings.workbench_color_theme = self.label;
+                        state.palette = ThemePalette::from_theme(&theme);
+                        state.theme = theme;
+                    }
+                    Err(err) => state.toast(NotificationLevel::Error, format!("Theme: {err}")),
                 }
-                Err(err) => state.toast(
-                    NotificationLevel::Error,
-                    format!("Theme load failed ({}): {err}", self.label),
-                ),
-            },
+            }
             Action::Line(pos) => {
                 if let Some(doc) = state.active_doc_mut() {
                     let ch = doc.buffer.pos_to_char(pos);
@@ -159,7 +164,10 @@ fn results<'a>(state: &VsrAppState, query: &'a str) -> Results<'a> {
             out.items.push(item);
         }
     } else if matches!(state.overlay, Overlay::ThemePicker) {
-        let themes = vsr_config::builtin_themes().into_iter().map(|t| (t.name, None)).chain(
+        static NAMES: std::sync::LazyLock<Vec<String>> = std::sync::LazyLock::new(|| {
+            vsr_config::builtin_themes().into_iter().map(|t| t.name).collect()
+        });
+        let themes = NAMES.iter().cloned().map(|name| (name, None)).chain(
             state
                 .extensions
                 .all_themes()
@@ -381,6 +389,7 @@ pub(super) fn show(state: &mut VsrAppState, ctx: &Context) {
         if p.is_dark { Color32::from_rgb(0x2a, 0xaa, 0xff) } else { p.accent },
     );
     let mut chosen = None;
+    let mut preview = None;
     let mut cancel = ctx.input(|i| i.key_pressed(Key::Escape));
     let area = egui::Area::new(Id::new("quick-input"))
         .order(egui::Order::Foreground)
@@ -464,6 +473,13 @@ pub(super) fn show(state: &mut VsrAppState, ctx: &Context) {
                     let old = state.overlay_selected_idx;
                     let index = navigate(old, data.items.len());
                     state.overlay_selected_idx = index;
+                    if is_theme && (old != index || edit.changed()) {
+                        if let Some(Item { label, action: Action::Theme(path), .. }) =
+                            data.items.get(index)
+                        {
+                            preview = resolve_theme(label, path.as_deref()).ok();
+                        }
+                    }
                     let mut picked = (enter && !data.items.is_empty()).then_some(index);
                     ui.add_space(6.);
                     if data.items.is_empty() {
@@ -589,7 +605,16 @@ pub(super) fn show(state: &mut VsrAppState, ctx: &Context) {
             i.pointer.any_pressed()
                 && i.pointer.interact_pos().is_some_and(|pos| !area.response.rect.contains(pos))
         });
+    if !cancel && chosen.is_none() {
+        if let Some(theme) = preview {
+            state.theme_before_preview.get_or_insert_with(|| state.theme.clone());
+            state.palette = ThemePalette::from_theme(&theme);
+            state.theme = theme;
+            ctx.request_repaint();
+        }
+    }
     if cancel || chosen.is_some() {
+        super::cancel_theme_preview(state);
         release_focus(ctx);
         state.document_symbol_picker = None;
         state.overlay = Overlay::None;
