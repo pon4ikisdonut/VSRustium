@@ -1184,6 +1184,10 @@ impl VsrAppState {
 
     pub(crate) fn record_workspace(&mut self) {
         if let Some(path) = self.workspace_id().cloned() {
+            // SSHFS mount points expire on disconnect and cannot be reopened.
+            if self.remote.contains_path(&path) {
+                return;
+            }
             self.recent_workspaces.record_open(path, DEFAULT_MAX_RECENT_WORKSPACES);
             let _ = self.recent_workspaces.save_to_app_paths(&self.paths);
         }

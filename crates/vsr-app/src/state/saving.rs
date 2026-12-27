@@ -66,6 +66,10 @@ impl VsrAppState {
         } else {
             return false;
         };
+        if let Err(err) = self.remote.check_write(&path) {
+            self.toast(NotificationLevel::Error, err);
+            return false;
+        }
         let moving = doc.path.as_ref() != Some(&path);
         let name = doc.display_name();
         let writer = match EditorWrite::try_begin(&path) {

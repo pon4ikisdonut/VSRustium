@@ -23,7 +23,7 @@ fn add(folders: &mut Folders, path: &Path, label: Option<&str>) -> Result<()> {
     Ok(())
 }
 
-fn read(path: &Path) -> Result<(Folders, SavedFolders)> {
+pub(crate) fn read(path: &Path) -> Result<(Folders, SavedFolders)> {
     let obj = vsr_config::parse_jsonc_value(&std::fs::read_to_string(path)?)?;
     let list =
         obj["folders"].as_array().ok_or_else(|| anyhow::anyhow!("Expected folders array"))?;
