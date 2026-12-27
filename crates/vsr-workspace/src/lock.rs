@@ -5,6 +5,16 @@ use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use uuid::Uuid;
 
+#[cfg(windows)]
+fn is_lock_contention(error: &io::Error) -> bool {
+    error.kind() == io::ErrorKind::WouldBlock || matches!(error.raw_os_error(), Some(32) | Some(33))
+}
+
+#[cfg(not(windows))]
+fn is_lock_contention(error: &io::Error) -> bool {
+    error.kind() == io::ErrorKind::WouldBlock
+}
+
 /// RAII exclusive lock guard that retains the locked `File` handle for the entire critical section.
 ///
 /// Dropping this guard releases the OS lock automatically; calling [`FileLockGuard::unlock`]
@@ -32,7 +42,7 @@ impl FileLockGuard {
         let file = open_lock_file(lock_path)?;
         match file.try_lock_exclusive() {
             Ok(()) => Ok(Self { file: Some(file), lock_path: lock_path.to_path_buf() }),
-            Err(err) if err.kind() == io::ErrorKind::WouldBlock => {
+            Err(err) if is_lock_contention(&err) => {
                 Err(WorkspaceError::FileLocked(lock_path.to_path_buf()))
             }
             Err(source) => Err(WorkspaceError::IoPath { path: lock_path.to_path_buf(), source }),
