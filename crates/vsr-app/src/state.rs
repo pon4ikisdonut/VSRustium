@@ -288,6 +288,7 @@ pub struct StatusToast {
 pub enum AsyncMessage {
     FileIndexReady {
         request: Weak<AtomicBool>,
+        filters: std::collections::BTreeMap<PathBuf, vsr_workspace::GlobFilter>,
         files: Vec<PathBuf>,
     },
     SearchFinished {
@@ -1220,24 +1221,31 @@ impl VsrAppState {
         let cancel = Arc::clone(&self.index_cancel);
         let roots = if self.folders.len() > 1 { self.roots() } else { vec![root.to_path_buf()] };
         let excludes = self.settings.active_exclude_globs();
+        let cache = self.folder_settings.clone();
         let tx = self.async_tx.clone();
         let repaint = self.repaint_cb.clone();
         self.runtime.spawn_blocking(move || {
             let mut files = Vec::new();
+            let filters = cache.filters(&cancel);
             for root in roots {
                 if cancel.load(Ordering::Relaxed) {
                     return;
                 }
+                let patterns =
+                    filters.get(&root).map_or(excludes.as_slice(), |filter| filter.patterns());
                 files.extend(
-                    vsr_workspace::index_workspace_files(&root, &excludes, 10_000, Some(&cancel))
+                    vsr_workspace::index_workspace_files(&root, patterns, 10_000, Some(&cancel))
                         .unwrap_or_default(),
                 );
             }
             if cancel.load(Ordering::Relaxed) {
                 return;
             }
-            let _ =
-                tx.send(AsyncMessage::FileIndexReady { request: Arc::downgrade(&cancel), files });
+            let _ = tx.send(AsyncMessage::FileIndexReady {
+                request: Arc::downgrade(&cancel),
+                files,
+                filters,
+            });
             if let Some(cb) = &repaint {
                 cb();
             }
@@ -1360,14 +1368,16 @@ impl VsrAppState {
         self.search.running = true;
         self.search.error = None;
 
-        let opts = self.build_search_options(Some(cancel));
+        let mut opts = self.build_search_options(Some(cancel));
+        let cache = self.folder_settings.clone();
+        let extra = split_globs(&self.search.exclude_glob);
 
         let tx = self.async_tx.clone();
         let repaint = self.repaint_cb.clone();
         self.runtime.spawn(async move {
             let res = tokio::task::spawn_blocking(move || {
                 let mut summary = SearchSummary::default();
-                let mut opts = opts;
+                cache.apply_filters(&mut opts, &extra);
                 for root in roots {
                     if opts.max_results == 0 {
                         summary.truncated = true;
@@ -1418,13 +1428,16 @@ impl VsrAppState {
         self.search.replace_error = None;
         self.search.replace_applied = None;
 
-        let opts = self.build_search_options(Some(cancel));
+        let mut opts = self.build_search_options(Some(cancel));
+        let cache = self.folder_settings.clone();
+        let extra = split_globs(&self.search.exclude_glob);
         let replacement = self.search.replace_text.clone();
 
         let tx = self.async_tx.clone();
         let repaint = self.repaint_cb.clone();
         self.runtime.spawn(async move {
             let res = tokio::task::spawn_blocking(move || {
+                cache.apply_filters(&mut opts, &extra);
                 preview_replacements(&roots, &opts, &replacement).map_err(|e| e.to_string())
             })
             .await
@@ -2204,8 +2217,8 @@ impl VsrAppState {
         }
     }
 
-    /// Synchronizes tab size, spaces, and auto-closing brackets to open editor tabs.
-    pub fn apply_settings_to_open_docs(&mut self) {
+    pub(crate) fn invalidate_folder_results(&mut self) {
+        self.file_index.clear();
         // Settings changes (e.g. exclude globs) affect search/replace results,
         // so invalidate any stale replace preview/apply state.
         self.invalidate_replace_preview();
@@ -2217,7 +2230,11 @@ impl VsrAppState {
         self.search.running = false;
         self.search.summary = SearchSummary::default();
         self.search.error = None;
+    }
 
+    /// Synchronizes tab size, spaces, and auto-closing brackets to open editor tabs.
+    pub fn apply_settings_to_open_docs(&mut self) {
+        self.invalidate_folder_results();
         self.apply_resource_settings();
         if let Some(root) = self.workspace_root.clone() {
             if let Some(tree) = &mut self.file_tree {
@@ -2821,9 +2838,10 @@ impl VsrAppState {
                 continue;
             }
             match msg {
-                AsyncMessage::FileIndexReady { request, files } => {
+                AsyncMessage::FileIndexReady { request, files, filters } => {
                     if request.ptr_eq(&Arc::downgrade(&self.index_cancel)) {
                         self.file_index = files;
+                        self.update_folder_filters(filters);
                     }
                 }
                 AsyncMessage::SearchFinished { generation, result } => {
@@ -2986,6 +3004,7 @@ impl VsrAppState {
                         continue;
                     }
                     self.test_watch.changed(&paths);
+                    let previous_index = Arc::downgrade(&self.index_cancel);
                     self.reload_changed_settings(&paths);
                     // Check open files for external modifications
                     self.check_open_file_conflicts(&paths);
@@ -2993,7 +3012,9 @@ impl VsrAppState {
                         (self.workspace_root.clone(), &mut self.file_tree)
                     {
                         let _ = tree.refresh_dir(&root);
-                        self.spawn_file_index(&root);
+                        if previous_index.ptr_eq(&Arc::downgrade(&self.index_cancel)) {
+                            self.spawn_file_index(&root);
+                        }
                     }
                     self.spawn_git_status();
                 }
@@ -3886,6 +3907,7 @@ mod tests {
         for message in [
             AsyncMessage::FileIndexReady {
                 request: Arc::downgrade(&previous),
+                filters: Default::default(),
                 files: vec![old_path.clone()],
             },
             AsyncMessage::WatcherReady { session: session.clone(), result: Ok(watcher) },

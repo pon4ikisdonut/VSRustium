@@ -34,6 +34,9 @@ pub struct SearchOptions {
     pub is_regex: bool,
     pub include_globs: Vec<String>,
     pub exclude_globs: Vec<String>,
+    /// Complete exclusion patterns for canonical project roots with resource overrides.
+    /// Other roots use exclude_globs. Per-query exclusions belong in both lists.
+    pub folder_exclude_globs: BTreeMap<PathBuf, Vec<String>>,
     pub max_results: usize,
     pub max_file_size_bytes: u64,
     pub respect_gitignore: bool,
@@ -49,6 +52,7 @@ impl Default for SearchOptions {
             is_regex: false,
             include_globs: Vec::new(),
             exclude_globs: Vec::new(),
+            folder_exclude_globs: BTreeMap::new(),
             max_results: DEFAULT_MAX_SEARCH_RESULTS,
             max_file_size_bytes: DEFAULT_MAX_FILE_SIZE_BYTES,
             respect_gitignore: true,
@@ -58,6 +62,11 @@ impl Default for SearchOptions {
 }
 
 impl SearchOptions {
+    fn exclude_for(&self, root: &Path) -> Result<GlobFilter> {
+        let rules = self.folder_exclude_globs.get(root).unwrap_or(&self.exclude_globs);
+        GlobFilter::from_patterns(rules, false)
+    }
+
     /// Convenience constructor for a literal search query.
     pub fn literal(query: impl Into<String>) -> Self {
         Self { query: query.into(), ..Self::default() }
@@ -196,9 +205,13 @@ fn collect_candidate_files(
         .parents(respect_gitignore)
         .filter_entry({
             let root = root.to_path_buf();
+            let exclude = exclude.clone();
             move |entry| {
                 if entry.file_type().is_some_and(|ft| ft.is_dir()) {
-                    !should_skip_dir(entry.path(), &root)
+                    let path = entry.path();
+                    path == root
+                        || (!should_skip_dir(path, &root)
+                            && !exclude.is_excluded(path.strip_prefix(&root).unwrap_or(path)))
                 } else {
                     true
                 }
@@ -276,7 +289,7 @@ pub fn search_workspace(root: &Path, options: &SearchOptions) -> Result<SearchSu
 
     let regex = compile_search_regex(options)?;
     let include = GlobFilter::from_patterns(&options.include_globs, false)?;
-    let exclude = GlobFilter::from_patterns(&options.exclude_globs, false)?;
+    let exclude = options.exclude_for(root)?;
 
     let (files, walk_cancelled) = collect_candidate_files(
         root,
@@ -600,7 +613,6 @@ pub fn preview_replacements(
     }
     let regex = compile_search_regex(options)?;
     let include = GlobFilter::from_patterns(&options.include_globs, false)?;
-    let exclude = GlobFilter::from_patterns(&options.exclude_globs, false)?;
     let cancelled = || options.cancel.as_deref().is_some_and(|flag| flag.load(Ordering::Relaxed));
     let mut remaining = MAX_PREVIEW_BYTES;
 
@@ -608,6 +620,7 @@ pub fn preview_replacements(
         if !root.is_dir() {
             return Err(WorkspaceError::NotADirectory(root.clone()));
         }
+        let exclude = options.exclude_for(root)?;
         let (files, stopped) = collect_candidate_files(
             root,
             &include,
@@ -716,7 +729,7 @@ pub fn apply_workspace_replacements(
 
     let regex = compile_search_regex(options)?;
     let include = GlobFilter::from_patterns(&options.include_globs, false)?;
-    let exclude = GlobFilter::from_patterns(&options.exclude_globs, false)?;
+    let exclude = options.exclude_for(root)?;
 
     let (files, cancelled) = collect_candidate_files(
         root,

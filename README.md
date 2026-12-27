@@ -116,6 +116,8 @@ Build `dev` from source to try these changes. The [stable downloads](https://git
 
 **JavaScript and TypeScript coverage** — Use **Run with Coverage** for a saved local `node:test` case or group in one file. The native Node inspector reports line counts for loaded modules. Node can omit the test file itself. Use JS or TypeScript with built-in strip-only support, without source maps. The result includes assertion failures and leaves `coverage/lcov.info` alone. Project code runs with your permissions. Keep full paths through suites unique, including dynamically generated cases.
 
+**Folder exclusions** — In a saved or multi-folder workspace, set `"files.exclude": {"src/generated": true}` in one folder’s `.vscode/settings.json` to hide the directory in Explorer, Quick Open, search and replace previews. Set an inherited pattern to `false` to reveal it in just that folder. Search panel exclusions still apply. Project scans continue to skip `.git`, `target` and `node_modules` and respect ignore files.
+
 ### New in 0.2.1
 
 Workspace Replace All now applies only the lines shown in its preview. Older versions could also replace across a line break. If you use regular expressions across a workspace, upgrade before applying changes.
@@ -334,7 +336,7 @@ make release         # build optimized vsr-app binary
 
 ## Configuration and paths
 
-Open Settings with `Ctrl+,`, choose a scope, edit the controls or the JSONC document and press `Ctrl+S`. In a single folder, `.vscode/settings.json` overrides user settings. For a saved workspace, choose **Workspace** to edit the `settings` object in the `.code-workspace` file. Select a folder to change its editor options and whitespace rules. Folder settings apply to files in that folder, including the destination of Save As. They cannot select a theme, terminal or update policy for the whole window.
+Open Settings with `Ctrl+,`, choose a scope, edit the controls or the JSONC document and press `Ctrl+S`. In a single folder, `.vscode/settings.json` overrides user settings. For a saved workspace, choose **Workspace** to edit the `settings` object in the `.code-workspace` file. Select a folder to change its editor options and whitespace rules. On `dev`, edit `files.exclude` in the folder JSONC to change its file filters. Folder settings apply to files in that folder, including the destination of Save As. They cannot select a theme, terminal or update policy for the whole window.
 
 Auto Save defaults to `off`. Set `files.autoSave` to `afterDelay`, `onFocusChange` or `onWindowChange`. The delay defaults to 1000 ms and is controlled by `files.autoSaveDelay`. Auto Save skips untitled documents and stops if a file has changed on disk.
 

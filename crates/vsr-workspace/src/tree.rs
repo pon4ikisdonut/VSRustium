@@ -38,6 +38,7 @@ pub struct VisibleTreeRow {
 pub struct FileTree {
     root: FileNode,
     exclude: GlobFilter,
+    folder_excludes: BTreeMap<PathBuf, GlobFilter>,
     show_hidden: bool,
 }
 
@@ -80,7 +81,7 @@ impl FileTree {
         root.children = children;
         root.children_loaded = true;
 
-        Ok(Self { root, exclude, show_hidden })
+        Ok(Self { root, exclude, folder_excludes: BTreeMap::new(), show_hidden })
     }
 
     /// Render each named folder as a sibling under an invisible root.
@@ -92,7 +93,12 @@ impl FileTree {
             children.push(node);
         }
         let root = Self::workspace_node(children);
-        Ok(Self { root, exclude: GlobFilter::from_patterns(patterns, false)?, show_hidden: true })
+        Ok(Self {
+            root,
+            exclude: GlobFilter::from_patterns(patterns, false)?,
+            folder_excludes: BTreeMap::new(),
+            show_hidden: true,
+        })
     }
 
     fn workspace_node(children: Vec<FileNode>) -> FileNode {
@@ -151,7 +157,7 @@ impl FileTree {
     /// Returns `Ok(true)` if the node was found and expanded, `Ok(false)` otherwise.
     pub fn expand(&mut self, path: &Path) -> Result<bool> {
         let root_path = self.folder_for(path);
-        let exclude = self.exclude.clone();
+        let exclude = self.folder_excludes.get(&root_path).unwrap_or(&self.exclude);
         let show_hidden = self.show_hidden;
 
         let Some(node) = find_node_mut(&mut self.root, path) else {
@@ -161,7 +167,7 @@ impl FileTree {
             return Ok(false);
         }
         if !node.children_loaded {
-            node.children = read_sorted_children(&root_path, &node.path, &exclude, show_hidden)?;
+            node.children = read_sorted_children(&root_path, &node.path, exclude, show_hidden)?;
             node.children_loaded = true;
         }
         node.expanded = true;
@@ -209,7 +215,7 @@ impl FileTree {
                 if let Err(e) = refresh_node_recursive(
                     child,
                     &child.path.clone(),
-                    &self.exclude,
+                    self.folder_excludes.get(&child.path).unwrap_or(&self.exclude),
                     self.show_hidden,
                     &expanded_paths,
                 ) {
@@ -219,7 +225,7 @@ impl FileTree {
             return error.map_or(Ok(()), Err);
         }
         let root_path = self.folder_for(path);
-        let exclude = self.exclude.clone();
+        let exclude = self.folder_excludes.get(&root_path).unwrap_or(&self.exclude);
         let show_hidden = self.show_hidden;
 
         let Some(node) = find_node_mut(&mut self.root, path) else {
@@ -228,15 +234,43 @@ impl FileTree {
         if !node.is_dir {
             return Err(WorkspaceError::NotADirectory(path.to_path_buf()));
         }
-        refresh_node_recursive(node, &root_path, &exclude, show_hidden, &expanded_paths)?;
+        refresh_node_recursive(node, &root_path, exclude, show_hidden, &expanded_paths)?;
         Ok(())
     }
 
     /// Replace the active exclude patterns and refresh the tree while preserving expansion state.
     pub fn set_exclude_patterns(&mut self, patterns: &[String]) -> Result<()> {
         self.exclude = GlobFilter::from_patterns(patterns, false)?;
+        self.folder_excludes.clear();
         let root_path = self.root.path.clone();
         self.refresh_dir(&root_path)
+    }
+
+    /// Install complete per-folder overrides. Folders with no entry inherit the workspace filter.
+    /// Refresh only changed branches. Settings retain the same identity across label changes.
+    pub fn set_folder_excludes(&mut self, filters: BTreeMap<PathBuf, GlobFilter>) -> Result<()> {
+        if self.folder_excludes.is_empty() && filters.is_empty() {
+            return Ok(());
+        }
+        let before = std::mem::replace(&mut self.folder_excludes, filters);
+        let expanded = self.collect_expanded_paths();
+        let mut error = None;
+        for child in &mut self.root.children {
+            let old = before.get(&child.path).unwrap_or(&self.exclude);
+            let new = self.folder_excludes.get(&child.path).unwrap_or(&self.exclude);
+            if old.patterns() != new.patterns() {
+                if let Err(e) = refresh_node_recursive(
+                    child,
+                    &child.path.clone(),
+                    new,
+                    self.show_hidden,
+                    &expanded,
+                ) {
+                    error = Some(e);
+                }
+            }
+        }
+        error.map_or(Ok(()), Err)
     }
 
     /// Toggle hidden-file visibility and refresh the tree.

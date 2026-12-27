@@ -4,16 +4,19 @@
 use crate::state::{TabContent, VsrAppState};
 use anyhow::{ensure, Context, Result};
 use serde_json::Value;
-use std::collections::HashMap;
+use std::collections::BTreeMap;
 use std::fs;
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, OnceLock};
 use vsr_config::{
     parse_jsonc_value, AutoClosingBrackets, CursorBlinking, LineNumbers, RenderWhitespace,
     Settings, SettingsPatch, WordWrap,
 };
 use vsr_core::NotificationLevel;
 use vsr_editor::EditorDocument;
+use vsr_workspace::{GlobFilter, SearchOptions};
 
 const FOLDER_FILE: &str = ".vscode/settings.json";
 const MAX_FOLDER_BYTES: u64 = 1024 * 1024;
@@ -56,6 +59,7 @@ impl Scope {
                     | "editor.bracketPairColorization.enabled"
                     | SEMANTIC
                     | "editor.formatOnSave"
+                    | "files.exclude"
                     | "files.trimTrailingWhitespace"
                     | "files.insertFinalNewline"
             ),
@@ -69,7 +73,14 @@ impl Scope {
     }
 
     pub(crate) fn apply(self, base: &mut Settings, layer: Value) -> Result<()> {
-        base.apply_patch(self.patch(layer)?)?;
+        let mut patch = self.patch(layer)?;
+        if let Some(local) = patch.files_exclude.take() {
+            let mut map = base.files_exclude.clone();
+            map.extend(local);
+            GlobFilter::from_exclude_map(&map, false)?;
+            patch.files_exclude = Some(map);
+        }
+        base.apply_patch(patch)?;
         Ok(())
     }
 }
@@ -173,25 +184,93 @@ impl Options {
     }
 }
 
-#[derive(Default)]
+/// Shared by indexing, Quick Open, search and replace workers. Swapping the slot for
+/// one directory invalidates it without sharing late replies with a fresh workspace.
+#[derive(Clone, Default)]
 pub(crate) struct Cache {
-    // Disjoint canonical roots. Cache only folder overrides, never inherited values.
-    roots: HashMap<PathBuf, SettingsPatch>,
+    roots: BTreeMap<PathBuf, Arc<OnceLock<Layer>>>,
+    base: Arc<BTreeMap<String, bool>>,
+}
+
+#[derive(Default)]
+struct Layer {
+    patch: SettingsPatch,
+    filter: Option<GlobFilter>,
+    error: Option<String>,
+    reported: AtomicBool,
+    opened: AtomicBool,
 }
 
 impl Cache {
-    fn load(root: &Path) -> Result<SettingsPatch> {
+    fn load(&self, root: &Path) -> Result<Layer> {
         let text = read_folder(&root.join(FOLDER_FILE))?;
-        let patch = Scope::Folder.patch(parse_jsonc_value(&text)?)?;
+        let mut patch = Scope::Folder.patch(parse_jsonc_value(&text)?)?;
         patch.validate()?;
-        Ok(patch)
+        let filter = if let Some(local) = patch.files_exclude.take() {
+            let mut map = (*self.base).clone();
+            map.extend(local);
+            Some(GlobFilter::from_exclude_map(&map, false)?)
+        } else {
+            None
+        };
+        Ok(Layer { patch, filter, ..Layer::default() })
     }
 
-    fn get(&self, path: &Path) -> Option<&SettingsPatch> {
-        if self.roots.is_empty() {
-            return None;
+    fn read(&self, root: &Path) -> Layer {
+        self.load(root)
+            .unwrap_or_else(|error| Layer { error: Some(error.to_string()), ..Layer::default() })
+    }
+
+    /// A scan may have populated the slot before the watcher was ready. Read the
+    /// current settings on the first actual open, then rely on watcher invalidation.
+    fn open(&mut self, path: &Path) -> bool {
+        let Some(root) = path.ancestors().find(|dir| self.roots.contains_key(*dir)) else {
+            return false;
+        };
+        let layer = self.roots[root].get_or_init(|| {
+            let layer = self.read(root);
+            layer.opened.store(true, Ordering::Relaxed);
+            layer
+        });
+        if layer.opened.swap(true, Ordering::Relaxed) {
+            return false;
         }
-        path.ancestors().find_map(|dir| self.roots.get(dir))
+        let current = self.read(root);
+        let changed = current.filter.as_ref().map(GlobFilter::patterns)
+            != layer.filter.as_ref().map(GlobFilter::patterns)
+            || layer.error != current.error;
+        current.opened.store(true, Ordering::Relaxed);
+        self.roots.insert(root.to_owned(), Arc::new(OnceLock::from(current)));
+        changed
+    }
+
+    /// Read only initialized slots when painting an existing tab.
+    fn get(&self, path: &Path) -> Option<&SettingsPatch> {
+        let slot = path.ancestors().find_map(|dir| self.roots.get(dir))?;
+        slot.get().map(|layer| &layer.patch)
+    }
+
+    pub(crate) fn filters(&self, cancel: &AtomicBool) -> BTreeMap<PathBuf, GlobFilter> {
+        let mut result = BTreeMap::new();
+        for (root, slot) in &self.roots {
+            if cancel.load(Ordering::Relaxed) {
+                break;
+            }
+            if let Some(filter) = &slot.get_or_init(|| self.read(root)).filter {
+                result.insert(root.clone(), filter.clone());
+            }
+        }
+        result
+    }
+
+    /// Run on the blocking pool, even when search raced the initial index.
+    pub(crate) fn apply_filters(&self, options: &mut SearchOptions, extra: &[String]) {
+        let Some(cancel) = options.cancel.as_deref() else { return };
+        for (root, filter) in self.filters(cancel) {
+            let mut patterns = filter.patterns().to_vec();
+            patterns.extend_from_slice(extra);
+            options.folder_exclude_globs.insert(root, patterns);
+        }
     }
 }
 
@@ -229,27 +308,38 @@ impl VsrAppState {
         if self.workspace_file.is_none() && self.folders.len() <= 1 {
             return Options::resolve(&self.settings, None);
         }
-        if let Some(patch) = self.folder_settings.get(path) {
-            return Options::resolve(&self.settings, Some(patch));
+        if self.folder_settings.open(path) {
+            self.refresh_folder_results();
         }
-        let Some((root, name)) = self.folders.iter().find(|(root, _)| path.starts_with(root))
-        else {
-            return Options::resolve(&self.settings, None);
-        };
-        let root = root.clone();
-        let patch = match Cache::load(&root) {
-            Ok(patch) => patch,
-            Err(error) => {
-                self.toast(
-                    NotificationLevel::Warning,
-                    format!("Folder settings ({name}): {error}"),
-                );
-                SettingsPatch::default()
+        Options::resolve(&self.settings, self.folder_settings.get(path))
+    }
+
+    fn refresh_folder_results(&mut self) {
+        self.invalidate_folder_results();
+        if let Some(root) = self.workspace_root.clone() {
+            self.spawn_file_index(&root);
+        }
+    }
+
+    pub(crate) fn update_folder_filters(&mut self, filters: BTreeMap<PathBuf, GlobFilter>) {
+        if let Some(tree) = &mut self.file_tree {
+            if let Err(error) = tree.set_folder_excludes(filters) {
+                self.toast(NotificationLevel::Warning, format!("Explorer refresh: {error}"));
             }
-        };
-        let options = Options::resolve(&self.settings, Some(&patch));
-        self.folder_settings.roots.insert(root, patch);
-        options
+        }
+        let mut warnings = Vec::new();
+        for (root, name) in &self.folders {
+            if let Some(layer) = self.folder_settings.roots.get(root).and_then(|slot| slot.get()) {
+                if let Some(error) = &layer.error {
+                    if !layer.reported.swap(true, Ordering::Relaxed) {
+                        warnings.push(format!("Folder settings ({name}): {error}"));
+                    }
+                }
+            }
+        }
+        for warning in warnings {
+            self.toast(NotificationLevel::Warning, warning);
+        }
     }
 
     pub(crate) fn tab_options(&self, index: usize) -> Options {
@@ -271,7 +361,13 @@ impl VsrAppState {
     }
 
     pub(crate) fn apply_resource_settings(&mut self) {
-        self.folder_settings.roots.clear();
+        self.folder_settings = Cache::default();
+        if self.workspace_file.is_some() || self.folders.len() > 1 {
+            self.folder_settings.base = Arc::new(self.settings.files_exclude.clone());
+            for (root, _) in &self.folders {
+                self.folder_settings.roots.entry(root.clone()).or_default();
+            }
+        }
         self.apply_to_tabs(None);
     }
 
@@ -292,6 +388,7 @@ impl VsrAppState {
     }
 
     pub(crate) fn reload_changed_settings(&mut self, changed: &[PathBuf]) {
+        let mut refresh = false;
         for path in changed {
             if Some(path) == self.workspace_file.as_ref() {
                 self.reload_workspace_settings();
@@ -306,9 +403,14 @@ impl VsrAppState {
                     self.reload_workspace_settings();
                     return;
                 }
-            } else if self.folder_settings.roots.remove(root).is_some() {
+            } else if let Some(slot) = self.folder_settings.roots.get_mut(root) {
+                *slot = Arc::default();
                 self.apply_to_tabs(Some(root));
+                refresh = true;
             }
+        }
+        if refresh {
+            self.refresh_folder_results();
         }
     }
 }

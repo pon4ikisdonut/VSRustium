@@ -130,3 +130,196 @@ fn unsaved_workspace_never_promotes_first_root_and_reloads_one_folder() -> Resul
     assert_eq!(state.active_doc().unwrap().tab_size, 12);
     Ok(())
 }
+
+fn finish_scans(state: &mut VsrAppState) {
+    for _ in 0..500 {
+        state.drain_async_messages();
+        if !state.search.running && !state.search.replace_running && !state.file_index.is_empty() {
+            return;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    panic!("Workspace scans did not complete");
+}
+
+#[test]
+fn folder_rules_match_explorer_index_search_and_reviewed_replacements() -> Result<()> {
+    use std::collections::BTreeSet;
+    let temp = tempfile::tempdir()?;
+    let base = temp.path().canonicalize()?;
+    let mut state = state_in(&base)?;
+    let left = base.join("Первый");
+    let right = base.join("Second");
+    let marker = "folder_exclusions_test_92";
+    let content = format!("{marker}\r\n");
+    for folder in [&left, &right] {
+        fs::create_dir_all(folder.join(".vscode"))?;
+        fs::create_dir_all(folder.join("src/generated"))?;
+        for path in ["src/generated/a.txt", "src/b.txt", "shared.txt", "user.txt", "sidebar.txt"] {
+            fs::write(folder.join(path), &content)?;
+        }
+    }
+    fs::write(
+        state.paths.settings_path(),
+        r#"{"files.exclude":{"user.txt":true},"update.mode":"none"}"#,
+    )?;
+    let workspace = base.join("filters.code-workspace");
+    fs::write(
+        &workspace,
+        r#"{
+        "folders":[{"path":"Первый","name":"A"},{"path":"Second","name":"B"}],
+        "settings":{"files.exclude":{"shared.txt":true}}
+    }"#,
+    )?;
+    fs::write(
+        left.join(FOLDER_FILE),
+        r#"{
+        // Reveal one inherited name, prune one entire subdirectory.
+        "files.exclude":{"shared.txt":false,"src/generated":true,},
+    }"#,
+    )?;
+    fs::write(right.join(FOLDER_FILE), r#"{"files.exclude":{"src/b.txt":true}}"#)?;
+    state.open_workspace(&workspace);
+    // Race the background index without opening any editor in either folder.
+    state.search.query = marker.into();
+    state.search.exclude_glob = "sidebar.txt".into();
+    state.search.replace_text = "changed".into();
+    state.trigger_workspace_search();
+    state.trigger_replace_preview();
+    finish_scans(&mut state);
+    let expected = BTreeSet::from([
+        left.join("src/b.txt"),
+        left.join("shared.txt"),
+        right.join("src/generated/a.txt"),
+    ]);
+    let indexed: BTreeSet<_> = state
+        .file_index
+        .iter()
+        .filter(|p| p.extension().is_some_and(|e| e == "txt"))
+        .cloned()
+        .collect();
+    let mut browsable = expected.clone();
+    browsable.extend([left.join("sidebar.txt"), right.join("sidebar.txt")]);
+    assert_eq!(indexed, browsable);
+    let tree = state.file_tree.as_mut().unwrap();
+    for root in [&left, &right] {
+        assert!(tree.expand(&root.join("src"))?);
+    }
+    assert!(tree.expand(&right.join("src/generated"))?);
+    tree.refresh_dir(Path::new(""))?;
+    for path in &browsable {
+        assert!(tree.find_node(path).is_some(), "Expected {path:?}");
+    }
+    for path in [
+        left.join("src/generated"),
+        right.join("src/b.txt"),
+        right.join("shared.txt"),
+        left.join("user.txt"),
+    ] {
+        assert!(tree.find_node(&path).is_none(), "Unexpected {path:?}");
+    }
+    assert_eq!(
+        state.search.summary.results.iter().map(|r| r.path.clone()).collect::<BTreeSet<_>>(),
+        expected
+    );
+    assert_eq!(
+        state.search.replace_preview.iter().map(|r| r.path.clone()).collect::<BTreeSet<_>>(),
+        expected
+    );
+    assert_eq!(state.search.expected_snapshots.keys().cloned().collect::<BTreeSet<_>>(), expected);
+    state.trigger_replace_all();
+    finish_scans(&mut state);
+    for path in expected {
+        assert_eq!(fs::read(path)?, b"changed\r\n");
+    }
+    for path in [
+        left.join("src/generated/a.txt"),
+        left.join("user.txt"),
+        right.join("src/b.txt"),
+        right.join("shared.txt"),
+        right.join("sidebar.txt"),
+    ] {
+        assert_eq!(fs::read_to_string(path)?, content);
+    }
+    Ok(())
+}
+
+#[test]
+fn changing_one_filter_rejects_cached_plans_and_late_workers() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let base = temp.path().canonicalize()?;
+    let mut state = state_in(&base)?;
+    let file = base.join("one.code-workspace");
+    fs::write(&file, r#"{"folders":[{"path":"app"}]}"#)?;
+    let root = base.join("app");
+    let config = root.join(FOLDER_FILE);
+    let path = root.join("visible.rs");
+    fs::create_dir_all(root.join(".vscode"))?;
+    fs::write(&path, "old text")?;
+    fs::write(root.join("index-marker"), "only here")?;
+    fs::write(&config, "{}")?;
+    state.open_workspace(&file);
+    state.search.query = "old text".into();
+    state.search.replace_text = "new".into();
+    state.trigger_replace_preview();
+    finish_scans(&mut state);
+    assert_eq!(state.search.replace_preview.len(), 1);
+    let older = state.folder_settings.clone();
+    fs::write(&config, r#"{"files.exclude":{"*.rs":true}}"#)?;
+    state.reload_changed_settings(std::slice::from_ref(&config));
+    assert!(state.search.replace_preview.is_empty() && state.search.expected_snapshots.is_empty());
+    assert!(state.file_index.is_empty());
+    state.trigger_replace_all();
+    assert!(!state.search.replace_apply_running);
+    state.trigger_replace_preview();
+    finish_scans(&mut state);
+    assert!(state.search.replace_preview.is_empty());
+    assert!(!state.file_index.contains(&path));
+    assert!(state.file_tree.as_ref().unwrap().find_node(&path).is_none());
+    assert!(older.filters(&AtomicBool::new(false)).is_empty());
+    // Invalid glob falls back to the workspace. It cannot leave a hidden stale entry.
+    fs::write(&config, r#"{"files.exclude":{"[":true}}"#)?;
+    state.reload_changed_settings(std::slice::from_ref(&config));
+    finish_scans(&mut state);
+    assert!(state.file_index.contains(&path));
+    assert!(state.file_tree.as_ref().unwrap().find_node(&path).is_some());
+    assert_eq!(fs::read_to_string(&path)?, "old text");
+    Ok(())
+}
+
+#[test]
+fn first_editor_observes_settings_created_after_the_initial_folder_scan() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let base = temp.path().canonicalize()?;
+    let root = base.join("app");
+    let source = root.join("main.txt");
+    let hidden = root.join("extra.txt");
+    let workspace = base.join("project.code-workspace");
+    let mut state = state_in(&base)?;
+    fs::create_dir(&root)?;
+    fs::write(&source, "plain")?;
+    fs::write(&hidden, "auxiliary")?;
+    fs::write(&workspace, r#"{"folders":[{"path":"app"}]}"#)?;
+    state.open_workspace(&workspace);
+    finish_scans(&mut state);
+    assert!(state.file_index.contains(&hidden));
+    // The initial index has seen no settings. An editor may open before the
+    // settings change has reached the debounced watcher.
+    fs::create_dir(root.join(".vscode"))?;
+    fs::write(
+        root.join(FOLDER_FILE),
+        r#"{
+        "editor.tabSize":8,
+        "editor.semanticHighlighting.enabled":false,
+        "files.exclude":{"extra.txt":true}
+    }"#,
+    )?;
+    let id = state.open_file(&source).unwrap();
+    let active = state.tabs.iter().position(|tab| tab.id == id).unwrap();
+    assert_eq!(state.active_doc().unwrap().tab_size, 8);
+    assert_eq!(state.tab_options(active).semantic_highlighting, Some(false));
+    finish_scans(&mut state);
+    assert!(state.file_index.contains(&source));
+    assert!(!state.file_index.contains(&hidden));
+    Ok(())
+}
