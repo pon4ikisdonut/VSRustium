@@ -214,6 +214,9 @@ fn command_modals_close_without_changing_the_active_document() {
     w.ctrl(Key::N);
     for (command, expected, text) in [
         ("remote.ssh.terminal", Overlay::RemoteSsh, "local"),
+        ("extensions.marketplace", Overlay::Marketplace, "browse"),
+        ("remote.containers", Overlay::Containers, "containers"),
+        ("workbench.view.testing", Overlay::Testing, "testing"),
         (
             "git.openMergeEditor",
             Overlay::MergeEditor,

@@ -102,6 +102,10 @@ impl Dialog {
     }
 }
 
+pub(crate) fn shell(root: &Path) -> Option<TerminalSpawnOptions> {
+    Action::Shell.options(root)
+}
+
 pub(crate) fn show(state: &mut VsrAppState, ctx: &Context) {
     let root = state.active_root().cloned();
     let id = Id::new(("dev_container", &root));
@@ -123,6 +127,11 @@ pub(crate) fn show(state: &mut VsrAppState, ctx: &Context) {
         };
         ui.label(root.display().to_string());
         ui.label("Requires the Dev Container CLI and Docker. Files stay local.");
+        if state.container_shell.as_ref() == Some(root)
+            && ui.button("Use local terminals again").clicked()
+        {
+            state.container_shell = None;
+        }
         let mut busy = false;
         if let Some((last, terminal)) = dialog.last {
             if let Some(tab) = state.terminal_manager.get(terminal) {
@@ -160,6 +169,11 @@ pub(crate) fn show(state: &mut VsrAppState, ctx: &Context) {
                     "I trust this project and its container configuration",
                 );
                 ui.add_enabled_ui(dialog.trust && !busy && root.to_str().is_some(), |ui| {
+                    if state.container_shell.as_ref() != Some(root)
+                        && ui.button("Use container for new terminals in this folder").clicked()
+                    {
+                        state.container_shell = Some(root.clone());
+                    }
                     ui.horizontal_wrapped(|ui| {
                         for item in [Action::Up, Action::Shell, Action::Status, Action::Lifecycle] {
                             if ui.button(item.title()).clicked() {

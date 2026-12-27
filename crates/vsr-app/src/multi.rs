@@ -191,6 +191,17 @@ mod tests {
         assert_eq!(state.search.summary.results.len(), 2);
         assert_eq!(state.search.replace_preview.len(), 2);
         assert!(state.file_index.contains(&base.join("api/main.txt")));
+        state.trigger_replace_all();
+        for _ in 0..500 {
+            state.drain_async_messages();
+            if !state.search.replace_apply_running {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        for folder in ["frontend", "api"] {
+            assert_eq!(std::fs::read_to_string(base.join(folder).join("main.txt"))?, "updated");
+        }
         state.remove_folder(&base.join("frontend"));
         state.save_workspace(&file)?;
         assert_eq!(read(&file)?.len(), 1);

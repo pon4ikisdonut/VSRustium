@@ -626,6 +626,7 @@ pub struct VsrAppState {
 
     // Workspace
     pub workspace_root: Option<PathBuf>,
+    pub(crate) container_shell: Option<PathBuf>,
     pub(crate) workspace_file: Option<PathBuf>,
     pub(crate) folders: Vec<(PathBuf, String)>,
     pub file_tree: Option<FileTree>,
@@ -846,6 +847,7 @@ impl VsrAppState {
             log_buffer,
 
             workspace_root: None,
+            container_shell: None,
             workspace_file: None,
             folders: Vec::new(),
             file_tree: None,
@@ -1087,6 +1089,7 @@ impl VsrAppState {
         }
         self.file_index.clear();
         self.workspace_file = file;
+        self.container_shell = None;
         self.folders = folders;
         self.debug.launch.reload(Some(&canonical));
         self.workspace_root = Some(canonical.clone());
@@ -3837,6 +3840,14 @@ impl VsrAppState {
 
     /// Spawns a new integrated terminal tab configured with the current workspace root and font/shell.
     pub fn spawn_terminal_tab(&mut self) {
+        if let Some(root) =
+            self.container_shell.as_ref().filter(|root| self.active_root() == Some(root))
+        {
+            if let Some(opts) = crate::containers::shell(root) {
+                self.start_terminal(opts, Some("Dev Container".into()));
+                return;
+            }
+        }
         let mut opts = vsr_terminal::TerminalSpawnOptions::default();
         if let Some(shell) = &self.settings.terminal_integrated_shell {
             if !shell.trim().is_empty() {
