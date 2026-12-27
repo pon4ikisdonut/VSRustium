@@ -1,0 +1,25 @@
+[package]
+name = "vsr-lsp"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Async LSP client, DAP session foundation, and VS Code extension manifest registry for VSRustium"
+
+[lints]
+workspace = true
+
+[dependencies]
+vsr-core = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+tracing = { workspace = true }
+dirs = { workspace = true }
+tokio = { version = "1", features = ["rt", "sync", "time", "io-util", "process"] }
+
+[dev-dependencies]
+tempfile = { workspace = true }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time", "io-util", "process"] }
+tracing-subscriber = { version = "0.3", default-features = false, features = ["registry"] }

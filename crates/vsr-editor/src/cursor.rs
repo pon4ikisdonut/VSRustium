@@ -1,0 +1,725 @@
+//! Multi-cursor selection model, word navigation, and smart editing operations.
+
+use serde::{Deserialize, Serialize};
+use vsr_core::{LanguageId, Position, Selection};
+
+use crate::buffer::TextBuffer;
+use crate::history::EditOp;
+
+/// A single cursor or selection anchored at Unicode scalar value (`char`) indices.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct Cursor {
+    /// Fixed end of the selection (where drag or shift-movement started).
+    pub anchor: usize,
+    /// Moving caret end of the selection.
+    pub head: usize,
+    /// Preserved visual column for vertical arrow navigation.
+    pub preferred_col: Option<usize>,
+}
+
+impl Cursor {
+    /// Creates a collapsed caret at `pos` (char index).
+    pub fn collapsed(pos: usize) -> Self {
+        Self { anchor: pos, head: pos, preferred_col: None }
+    }
+
+    /// Creates a selection from `anchor` to `head` (char indices).
+    pub fn selection(anchor: usize, head: usize) -> Self {
+        Self { anchor, head, preferred_col: None }
+    }
+
+    /// Inclusive start char index of the selection.
+    pub fn start(&self) -> usize {
+        self.anchor.min(self.head)
+    }
+
+    /// Exclusive end char index of the selection.
+    pub fn end(&self) -> usize {
+        self.anchor.max(self.head)
+    }
+
+    /// Returns `true` if no text is selected.
+    pub fn is_collapsed(&self) -> bool {
+        self.anchor == self.head
+    }
+
+    /// Returns `true` if the cursor selects backward (`head < anchor`).
+    pub fn is_reversed(&self) -> bool {
+        self.head < self.anchor
+    }
+
+    /// Returns the selection length in characters.
+    pub fn len_chars(&self) -> usize {
+        self.end() - self.start()
+    }
+
+    /// Returns `(start, end)` char indices.
+    pub fn range(&self) -> (usize, usize) {
+        (self.start(), self.end())
+    }
+
+    /// Extracts the selected text from `buffer`.
+    pub fn selected_text(&self, buffer: &TextBuffer) -> String {
+        if self.is_collapsed() {
+            String::new()
+        } else {
+            buffer.slice_chars(self.start(), self.end())
+        }
+    }
+
+    /// Clamps anchor and head to `0..=buffer.len_chars()`.
+    pub fn clamp(&mut self, buffer: &TextBuffer) {
+        self.anchor = buffer.clamp_char(self.anchor);
+        self.head = buffer.clamp_char(self.head);
+    }
+
+    /// Converts this cursor into a line/character [`vsr_core::Selection`].
+    pub fn to_core_selection(&self, buffer: &TextBuffer) -> Selection {
+        Selection { anchor: buffer.char_to_pos(self.anchor), head: buffer.char_to_pos(self.head) }
+    }
+
+    /// Converts a line/character [`vsr_core::Selection`] into a [`Cursor`].
+    pub fn from_core_selection(buffer: &TextBuffer, sel: Selection) -> Self {
+        Self {
+            anchor: buffer.pos_to_char(sel.anchor),
+            head: buffer.pos_to_char(sel.head),
+            preferred_col: None,
+        }
+    }
+
+    /// Returns the caret's `(line, character)` position.
+    pub fn head_position(&self, buffer: &TextBuffer) -> Position {
+        buffer.char_to_pos(self.head)
+    }
+
+    /// Returns `true` if `self` and `other` overlap or share a collapsed caret position.
+    pub fn overlaps(&self, other: &Self) -> bool {
+        let (a_start, a_end) = self.range();
+        let (b_start, b_end) = other.range();
+        if a_start == b_start && a_end == b_end {
+            return true;
+        }
+        if self.is_collapsed() {
+            return a_start >= b_start && a_start <= b_end;
+        }
+        if other.is_collapsed() {
+            return b_start >= a_start && b_start <= a_end;
+        }
+        a_start <= b_end && b_start <= a_end
+    }
+}
+
+/// Sorts cursors by `(start, end)` and merges overlapping or duplicate selections.
+///
+/// Guarantees at least one cursor remains if `cursors` is initially non-empty.
+pub fn normalize_cursors(cursors: &mut Vec<Cursor>, buffer: &TextBuffer) {
+    if cursors.is_empty() {
+        cursors.push(Cursor::collapsed(0));
+        return;
+    }
+    for c in cursors.iter_mut() {
+        c.clamp(buffer);
+    }
+    cursors.sort_by_key(|c| (c.start(), c.end()));
+
+    let mut merged: Vec<Cursor> = Vec::with_capacity(cursors.len());
+    for cursor in cursors.drain(..) {
+        if let Some(last) = merged.last_mut() {
+            let overlaps = if last.is_collapsed() && cursor.is_collapsed() {
+                last.head == cursor.head
+            } else {
+                last.overlaps(&cursor)
+            };
+            if overlaps {
+                let start = last.start().min(cursor.start());
+                let end = last.end().max(cursor.end());
+                let reversed = cursor.is_reversed();
+                *last = if reversed {
+                    Cursor { anchor: end, head: start, preferred_col: cursor.preferred_col }
+                } else {
+                    Cursor {
+                        anchor: start,
+                        head: end,
+                        preferred_col: cursor.preferred_col.or(last.preferred_col),
+                    }
+                };
+                continue;
+            }
+        }
+        merged.push(cursor);
+    }
+    *cursors = merged;
+}
+
+/// Returns `true` if `ch` is treated as part of an identifier/word.
+pub fn is_word_char(ch: char) -> bool {
+    ch.is_alphanumeric() || ch == '_'
+}
+
+/// Returns the `(start_char, end_char)` range of the word or token at `char_idx`.
+pub fn word_range_at(buffer: &TextBuffer, char_idx: usize) -> (usize, usize) {
+    let len = buffer.len_chars();
+    if len == 0 {
+        return (0, 0);
+    }
+    let idx = char_idx.min(len);
+
+    // Pick a reference character at or immediately before the cursor.
+    let probe = if let Some(ch) = buffer.char_at(idx) {
+        if is_word_char(ch) {
+            Some((idx, true))
+        } else if idx > 0 {
+            buffer
+                .char_at(idx - 1)
+                .filter(|c| is_word_char(*c))
+                .map(|_| (idx - 1, true))
+                .or(Some((idx, false)))
+        } else {
+            Some((idx, false))
+        }
+    } else if idx > 0 {
+        buffer.char_at(idx - 1).map(|c| (idx - 1, is_word_char(c)))
+    } else {
+        None
+    };
+
+    let Some((anchor, want_word)) = probe else {
+        return (idx, idx);
+    };
+
+    let classify = |c: char| -> u8 {
+        if is_word_char(c) {
+            0
+        } else if c.is_whitespace() && c != '\n' && c != '\r' {
+            1
+        } else {
+            2
+        }
+    };
+    let Some(anchor_ch) = buffer.char_at(anchor) else {
+        return (idx, idx);
+    };
+    if anchor_ch == '\n' || anchor_ch == '\r' {
+        return (anchor, anchor);
+    }
+    let target_class = if want_word { 0 } else { classify(anchor_ch) };
+
+    let mut start = anchor;
+    while start > 0 {
+        if let Some(prev) = buffer.char_at(start - 1) {
+            if prev == '\n' || prev == '\r' || classify(prev) != target_class {
+                break;
+            }
+            start -= 1;
+        } else {
+            break;
+        }
+    }
+
+    let mut end = anchor + 1;
+    while end < len {
+        if let Some(next) = buffer.char_at(end) {
+            if next == '\n' || next == '\r' || classify(next) != target_class {
+                break;
+            }
+            end += 1;
+        } else {
+            break;
+        }
+    }
+
+    (start, end)
+}
+
+/// Finds the previous word boundary strictly before `char_idx` (or `0`).
+pub fn prev_word_boundary(buffer: &TextBuffer, char_idx: usize) -> usize {
+    let mut i = buffer.clamp_char(char_idx);
+    if i == 0 {
+        return 0;
+    }
+    // Skip horizontal whitespace first.
+    while i > 0 {
+        match buffer.char_at(i - 1) {
+            Some(' ' | '\t') => i -= 1,
+            _ => break,
+        }
+    }
+    if i == 0 {
+        return 0;
+    }
+    let Some(ch) = buffer.char_at(i - 1) else {
+        return i;
+    };
+    if ch == '\n' || ch == '\r' {
+        i -= 1;
+        if ch == '\n' && i > 0 && buffer.char_at(i - 1) == Some('\r') {
+            i -= 1;
+        }
+        return i;
+    }
+    let want_word = is_word_char(ch);
+    while i > 0 {
+        match buffer.char_at(i - 1) {
+            Some(c)
+                if c != '\n' && c != '\r' && !c.is_whitespace() && is_word_char(c) == want_word =>
+            {
+                i -= 1;
+            }
+            _ => break,
+        }
+    }
+    i
+}
+
+/// Finds the next word boundary strictly after `char_idx` (or `len_chars()`).
+pub fn next_word_boundary(buffer: &TextBuffer, char_idx: usize) -> usize {
+    let len = buffer.len_chars();
+    let mut i = buffer.clamp_char(char_idx);
+    if i >= len {
+        return len;
+    }
+    let Some(ch) = buffer.char_at(i) else {
+        return i;
+    };
+    if ch == '\r' {
+        i += 1;
+        if i < len && buffer.char_at(i) == Some('\n') {
+            i += 1;
+        }
+        return i;
+    }
+    if ch == '\n' {
+        return i + 1;
+    }
+    if !ch.is_whitespace() {
+        let want_word = is_word_char(ch);
+        while i < len {
+            match buffer.char_at(i) {
+                Some(c)
+                    if c != '\n'
+                        && c != '\r'
+                        && !c.is_whitespace()
+                        && is_word_char(c) == want_word =>
+                {
+                    i += 1;
+                }
+                _ => break,
+            }
+        }
+    }
+    while i < len {
+        match buffer.char_at(i) {
+            Some(' ' | '\t') => i += 1,
+            _ => break,
+        }
+    }
+    i
+}
+
+/// Returns the matching closing delimiter if `open` is an auto-closable pair.
+pub fn auto_close_pair(open: char) -> Option<char> {
+    match open {
+        '(' => Some(')'),
+        '[' => Some(']'),
+        '{' => Some('}'),
+        '"' => Some('"'),
+        '\'' => Some('\''),
+        '`' => Some('`'),
+        _ => None,
+    }
+}
+
+/// Returns `true` if `ch` is a closing delimiter that typing over can skip.
+pub fn is_closing_delim(ch: char) -> bool {
+    matches!(ch, ')' | ']' | '}' | '"' | '\'' | '`')
+}
+
+/// Returns the default line comment prefix for `language`, if the language supports line comments.
+pub fn comment_prefix_for_language(language: LanguageId) -> Option<&'static str> {
+    language.line_comment_prefix()
+}
+
+/// Returns the leading indentation string of `line_idx` (spaces and tabs only).
+pub fn line_leading_indent(buffer: &TextBuffer, line_idx: usize) -> String {
+    let content = buffer.line_content(line_idx);
+    content.chars().take_while(|c| *c == ' ' || *c == '\t').collect()
+}
+
+/// Returns the single indent unit string based on `insert_spaces` and `tab_size`.
+pub fn indent_unit(insert_spaces: bool, tab_size: usize) -> String {
+    if insert_spaces {
+        " ".repeat(tab_size.max(1))
+    } else {
+        "\t".to_string()
+    }
+}
+
+/// Returns unique sorted `(start_line, end_line)` line intervals covered by `cursors`.
+///
+/// For non-collapsed selections ending at column 0 on a subsequent line, that
+/// trailing empty line is excluded (matching VS Code behavior).
+pub fn selected_line_ranges(buffer: &TextBuffer, cursors: &[Cursor]) -> Vec<(usize, usize)> {
+    let mut ranges: Vec<(usize, usize)> = Vec::new();
+    for cursor in cursors {
+        let start_pos = buffer.char_to_pos(cursor.start());
+        let mut end_pos = buffer.char_to_pos(cursor.end());
+        if !cursor.is_collapsed() && end_pos.character == 0 && end_pos.line > start_pos.line {
+            end_pos.line -= 1;
+        }
+        ranges.push((start_pos.line, end_pos.line));
+    }
+    ranges.sort_unstable();
+    let mut merged: Vec<(usize, usize)> = Vec::with_capacity(ranges.len());
+    for (s, e) in ranges {
+        if let Some(last) = merged.last_mut() {
+            if s <= last.1 + 1 {
+                last.1 = last.1.max(e);
+                continue;
+            }
+        }
+        merged.push((s, e));
+    }
+    merged
+}
+
+/// Builds a reverse-ordered batch of line-indentation ops (safe to apply sequentially).
+pub fn build_indent_ops(
+    buffer: &TextBuffer,
+    cursors: &[Cursor],
+    insert_spaces: bool,
+    tab_size: usize,
+) -> (Vec<EditOp>, Vec<Cursor>) {
+    let unit = indent_unit(insert_spaces, tab_size);
+    let unit_len = unit.chars().count();
+    let line_ranges = selected_line_ranges(buffer, cursors);
+    let mut ops = Vec::new();
+    let mut line_set = Vec::new();
+
+    for (start_line, end_line) in line_ranges {
+        for line in start_line..=end_line {
+            line_set.push(line);
+        }
+    }
+    line_set.sort_unstable();
+    line_set.dedup();
+
+    // Apply edits from bottom line to top line so earlier offsets stay valid.
+    for &line in line_set.iter().rev() {
+        let start_char = buffer.line_to_char(line);
+        ops.push(EditOp::insert(start_char, unit.clone()));
+    }
+
+    let shift_pos = |char_idx: usize| -> usize {
+        let line = buffer.char_to_line(char_idx);
+        let before_or_at = line_set.iter().filter(|&&l| l <= line).count();
+        char_idx + before_or_at * unit_len
+    };
+
+    let new_cursors = cursors
+        .iter()
+        .map(|c| Cursor {
+            anchor: shift_pos(c.anchor),
+            head: shift_pos(c.head),
+            preferred_col: None,
+        })
+        .collect();
+
+    (ops, new_cursors)
+}
+
+/// Builds a reverse-ordered batch of line-dedent ops.
+pub fn build_dedent_ops(
+    buffer: &TextBuffer,
+    cursors: &[Cursor],
+    tab_size: usize,
+) -> (Vec<EditOp>, Vec<Cursor>) {
+    let max_spaces = tab_size.max(1);
+    let line_ranges = selected_line_ranges(buffer, cursors);
+    let mut lines: Vec<usize> = Vec::new();
+    for (s, e) in line_ranges {
+        for l in s..=e {
+            lines.push(l);
+        }
+    }
+    lines.sort_unstable();
+    lines.dedup();
+
+    let mut removals: Vec<(usize, usize, String)> = Vec::new(); // (line, removed_len, removed_text)
+    for &line in &lines {
+        let content = buffer.line_content(line);
+        let mut chars = content.chars();
+        let mut remove_len = 0usize;
+        if let Some(first) = chars.next() {
+            if first == '\t' {
+                remove_len = 1;
+            } else if first == ' ' {
+                remove_len = 1;
+                for c in chars.take(max_spaces - 1) {
+                    if c == ' ' {
+                        remove_len += 1;
+                    } else {
+                        break;
+                    }
+                }
+            }
+        }
+        if remove_len > 0 {
+            let removed: String = content.chars().take(remove_len).collect();
+            removals.push((line, remove_len, removed));
+        }
+    }
+
+    let mut ops = Vec::with_capacity(removals.len());
+    for &(line, _, ref text) in removals.iter().rev() {
+        let start_char = buffer.line_to_char(line);
+        ops.push(EditOp::delete(start_char, text.clone()));
+    }
+
+    let shift_pos = |char_idx: usize| -> usize {
+        let pos = buffer.char_to_pos(char_idx);
+        let mut delta = 0usize;
+        for &(line, rem_len, _) in &removals {
+            if line < pos.line {
+                delta += rem_len;
+            } else if line == pos.line {
+                delta += rem_len.min(pos.character);
+            }
+        }
+        char_idx.saturating_sub(delta)
+    };
+
+    let new_cursors = cursors
+        .iter()
+        .map(|c| Cursor {
+            anchor: shift_pos(c.anchor),
+            head: shift_pos(c.head),
+            preferred_col: None,
+        })
+        .collect();
+
+    (ops, new_cursors)
+}
+
+/// Builds ops to toggle a line comment (e.g. `//`, `#`, `--`) on all selected lines.
+pub fn build_toggle_comment_ops(
+    buffer: &TextBuffer,
+    cursors: &[Cursor],
+    prefix: &str,
+) -> (Vec<EditOp>, Vec<Cursor>) {
+    let line_ranges = selected_line_ranges(buffer, cursors);
+    let mut lines: Vec<usize> = Vec::new();
+    for (s, e) in line_ranges {
+        for l in s..=e {
+            lines.push(l);
+        }
+    }
+    lines.sort_unstable();
+    lines.dedup();
+
+    let non_empty_lines: Vec<usize> =
+        lines.iter().copied().filter(|&l| !buffer.line_content(l).trim().is_empty()).collect();
+    let target_lines = if non_empty_lines.is_empty() { lines } else { non_empty_lines };
+
+    let all_commented = !target_lines.is_empty()
+        && target_lines.iter().all(|&l| buffer.line_content(l).trim_start().starts_with(prefix));
+
+    let prefix_with_space = format!("{prefix} ");
+    let prefix_len = prefix.chars().count();
+    let prefix_space_len = prefix_with_space.chars().count();
+
+    // Per-line edit descriptor: (line, col_char, old_len, old_text, new_text).
+    let mut edits: Vec<(usize, usize, String, String)> = Vec::new();
+    if all_commented {
+        for &line in &target_lines {
+            let content = buffer.line_content(line);
+            let leading_chars = content.chars().take_while(|c| *c == ' ' || *c == '\t').count();
+            let rest: String = content.chars().skip(leading_chars).collect();
+            let remove_str = if rest.starts_with(&prefix_with_space) {
+                prefix_with_space.clone()
+            } else {
+                prefix.to_string()
+            };
+            edits.push((line, leading_chars, remove_str, String::new()));
+        }
+    } else {
+        let min_indent = target_lines
+            .iter()
+            .map(|&l| {
+                buffer.line_content(l).chars().take_while(|c| *c == ' ' || *c == '\t').count()
+            })
+            .min()
+            .unwrap_or(0);
+        for &line in &target_lines {
+            let line_len = buffer.line_len_chars(line);
+            let col = min_indent.min(line_len);
+            edits.push((line, col, String::new(), prefix_with_space.clone()));
+        }
+    }
+
+    let mut ops = Vec::with_capacity(edits.len());
+    for &(line, col, ref old_t, ref new_t) in edits.iter().rev() {
+        let start = buffer.line_to_char(line) + col;
+        ops.push(EditOp::new(start, old_t.clone(), new_t.clone()));
+    }
+
+    let shift_pos = |char_idx: usize| -> usize {
+        let pos = buffer.char_to_pos(char_idx);
+        let mut signed_delta: isize = 0;
+        for &(line, col, ref old_t, ref new_t) in &edits {
+            let old_l = old_t.chars().count() as isize;
+            let new_l = new_t.chars().count() as isize;
+            let diff = new_l - old_l;
+            if line < pos.line {
+                signed_delta += diff;
+            } else if line == pos.line && pos.character >= col {
+                if diff < 0 {
+                    let remove = (-diff).min((pos.character - col) as isize);
+                    signed_delta -= remove;
+                } else {
+                    signed_delta += diff;
+                }
+            }
+        }
+        let _ = (prefix_len, prefix_space_len);
+        (char_idx as isize + signed_delta).max(0) as usize
+    };
+
+    let new_cursors = cursors
+        .iter()
+        .map(|c| Cursor {
+            anchor: shift_pos(c.anchor),
+            head: shift_pos(c.head),
+            preferred_col: None,
+        })
+        .collect();
+
+    (ops, new_cursors)
+}
+
+/// Builds a single replacement op that swaps `line_a..=line_b` one line up.
+pub fn build_move_lines_up_ops(
+    buffer: &TextBuffer,
+    cursors: &[Cursor],
+) -> Option<(Vec<EditOp>, Vec<Cursor>)> {
+    let ranges = selected_line_ranges(buffer, cursors);
+    let (start_line, end_line) = *ranges.first()?;
+    if start_line == 0 || ranges.len() != 1 {
+        return None;
+    }
+    let ending = buffer.line_ending().as_str();
+    let prev_line = start_line - 1;
+    let prev_text = buffer.line_content(prev_line);
+    let mut moved: Vec<String> = (start_line..=end_line).map(|l| buffer.line_content(l)).collect();
+    moved.push(prev_text.clone());
+
+    let replace_start = buffer.line_to_char(prev_line);
+    let end_line_start = buffer.line_to_char(end_line);
+    let replace_end = end_line_start + buffer.line_len_chars(end_line);
+    let old_text = buffer.slice_chars(replace_start, replace_end);
+    let new_text = moved.join(ending);
+
+    let shift = prev_text.chars().count() + ending.chars().count();
+    let new_cursors = cursors
+        .iter()
+        .map(|c| Cursor {
+            anchor: c.anchor.saturating_sub(shift),
+            head: c.head.saturating_sub(shift),
+            preferred_col: c.preferred_col,
+        })
+        .collect();
+
+    Some((vec![EditOp::new(replace_start, old_text, new_text)], new_cursors))
+}
+
+/// Builds a single replacement op that swaps `line_a..=line_b` one line down.
+pub fn build_move_lines_down_ops(
+    buffer: &TextBuffer,
+    cursors: &[Cursor],
+) -> Option<(Vec<EditOp>, Vec<Cursor>)> {
+    let ranges = selected_line_ranges(buffer, cursors);
+    let (start_line, end_line) = *ranges.first()?;
+    if end_line + 1 >= buffer.len_lines() || ranges.len() != 1 {
+        return None;
+    }
+    let ending = buffer.line_ending().as_str();
+    let next_line = end_line + 1;
+    let next_text = buffer.line_content(next_line);
+    let mut moved: Vec<String> = Vec::with_capacity(end_line - start_line + 2);
+    moved.push(next_text.clone());
+    for l in start_line..=end_line {
+        moved.push(buffer.line_content(l));
+    }
+
+    let replace_start = buffer.line_to_char(start_line);
+    let replace_end = buffer.line_to_char(next_line) + buffer.line_len_chars(next_line);
+    let old_text = buffer.slice_chars(replace_start, replace_end);
+    let new_text = moved.join(ending);
+
+    let shift = next_text.chars().count() + ending.chars().count();
+    let new_cursors = cursors
+        .iter()
+        .map(|c| Cursor {
+            anchor: c.anchor + shift,
+            head: c.head + shift,
+            preferred_col: c.preferred_col,
+        })
+        .collect();
+
+    Some((vec![EditOp::new(replace_start, old_text, new_text)], new_cursors))
+}
+
+/// Builds ops to duplicate the selected lines immediately below.
+pub fn build_duplicate_lines_down_ops(
+    buffer: &TextBuffer,
+    cursors: &[Cursor],
+) -> (Vec<EditOp>, Vec<Cursor>) {
+    let ranges = selected_line_ranges(buffer, cursors);
+    let ending = buffer.line_ending().as_str();
+    let mut ops = Vec::with_capacity(ranges.len());
+    let mut shifts: Vec<(usize, usize)> = Vec::new(); // (insert_pos, inserted_len)
+
+    for &(start_line, end_line) in ranges.iter().rev() {
+        let block: String = (start_line..=end_line)
+            .map(|l| buffer.line_content(l))
+            .collect::<Vec<_>>()
+            .join(ending);
+        let insert_text = format!("{ending}{block}");
+        let insert_at = buffer.line_to_char(end_line) + buffer.line_len_chars(end_line);
+        let insert_len = insert_text.chars().count();
+        ops.push(EditOp::insert(insert_at, insert_text));
+        shifts.push((insert_at, insert_len));
+    }
+    shifts.reverse();
+
+    let shift_pos = |idx: usize| -> usize {
+        let mut out = idx;
+        for &(at, len) in &shifts {
+            if idx > at {
+                out += len;
+            }
+        }
+        out
+    };
+
+    // Move cursors onto the duplicated lines (VS Code "Copy Line Down" semantics).
+    let mut new_cursors = Vec::with_capacity(cursors.len());
+    for c in cursors {
+        let base_anchor = shift_pos(c.anchor);
+        let base_head = shift_pos(c.head);
+        if let Some((_, len)) = shifts.iter().find(|&&(at, _)| c.end() <= at) {
+            new_cursors.push(Cursor {
+                anchor: base_anchor + len,
+                head: base_head + len,
+                preferred_col: c.preferred_col,
+            });
+        } else {
+            new_cursors.push(Cursor {
+                anchor: base_anchor,
+                head: base_head,
+                preferred_col: c.preferred_col,
+            });
+        }
+    }
+
+    (ops, new_cursors)
+}

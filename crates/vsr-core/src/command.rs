@@ -1,0 +1,211 @@
+use serde::{Deserialize, Serialize};
+use std::borrow::Cow;
+use std::fmt;
+
+/// Strongly-typed identifier matching VS Code command IDs.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct CommandId(pub Cow<'static, str>);
+
+impl CommandId {
+    /// Creates a `CommandId` from a static string literal.
+    #[must_use]
+    pub const fn from_static(id: &'static str) -> Self {
+        Self(Cow::Borrowed(id))
+    }
+
+    /// Creates a `CommandId` from an owned `String`.
+    #[must_use]
+    pub fn new(id: impl Into<String>) -> Self {
+        Self(Cow::Owned(id.into()))
+    }
+
+    /// Returns the raw command string.
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl fmt::Display for CommandId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl From<&'static str> for CommandId {
+    fn from(value: &'static str) -> Self {
+        Self::from_static(value)
+    }
+}
+
+impl From<String> for CommandId {
+    fn from(value: String) -> Self {
+        Self::new(value)
+    }
+}
+
+/// Metadata describing a built-in command in the Command Palette.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CommandDescriptor {
+    pub id: CommandId,
+    pub title: &'static str,
+    pub category: Option<&'static str>,
+    pub keybinding_hint: Option<&'static str>,
+}
+
+impl CommandDescriptor {
+    /// Returns the formatted display label (`"Category: Title"` or `"Title"`).
+    #[must_use]
+    pub fn label(&self) -> String {
+        match self.category {
+            Some(cat) => format!("{cat}: {}", self.title),
+            None => self.title.to_owned(),
+        }
+    }
+}
+
+macro_rules! cmd {
+    ($id:expr, $title:expr, $category:expr, $key:expr) => {
+        CommandDescriptor {
+            id: CommandId::from_static($id),
+            title: $title,
+            category: $category,
+            keybinding_hint: $key,
+        }
+    };
+}
+
+/// Returns the built-in VS Code-compatible command registry.
+#[must_use]
+pub fn builtin_commands() -> Vec<CommandDescriptor> {
+    vec![
+        // File operations
+        cmd!(
+            "workbench.action.files.newUntitledFile",
+            "New Untitled Text File",
+            Some("File"),
+            Some("Ctrl+N")
+        ),
+        cmd!("workbench.action.files.openFile", "Open File...", Some("File"), Some("Ctrl+O")),
+        cmd!(
+            "workbench.action.files.openFolder",
+            "Open Folder...",
+            Some("File"),
+            Some("Ctrl+K Ctrl+O")
+        ),
+        cmd!("workbench.action.files.save", "Save", Some("File"), Some("Ctrl+S")),
+        cmd!("workbench.action.files.saveAs", "Save As...", Some("File"), Some("Ctrl+Shift+S")),
+        cmd!("workbench.action.files.saveAll", "Save All", Some("File"), Some("Ctrl+K S")),
+        cmd!("workbench.action.closeActiveEditor", "Close Editor", Some("View"), Some("Ctrl+W")),
+        cmd!(
+            "workbench.action.closeAllEditors",
+            "Close All Editors",
+            Some("View"),
+            Some("Ctrl+K Ctrl+W")
+        ),
+        // Command Palette & Quick Open
+        cmd!(
+            "workbench.action.showCommands",
+            "Show All Commands",
+            Some("View"),
+            Some("Ctrl+Shift+P")
+        ),
+        cmd!("workbench.action.quickOpen", "Go to File...", Some("Go"), Some("Ctrl+P")),
+        cmd!("workbench.action.gotoLine", "Go to Line/Column...", Some("Go"), Some("Ctrl+G")),
+        // Layout & Views
+        cmd!(
+            "workbench.action.toggleSidebarVisibility",
+            "Toggle Primary Side Bar Visibility",
+            Some("View"),
+            Some("Ctrl+B")
+        ),
+        cmd!(
+            "workbench.action.togglePanel",
+            "Toggle Panel Visibility",
+            Some("View"),
+            Some("Ctrl+J")
+        ),
+        cmd!(
+            "workbench.action.terminal.toggleTerminal",
+            "Toggle Terminal",
+            Some("View"),
+            Some("Ctrl+`")
+        ),
+        cmd!(
+            "workbench.action.terminal.new",
+            "Create New Terminal",
+            Some("Terminal"),
+            Some("Ctrl+Shift+`")
+        ),
+        cmd!("workbench.action.toggleFullScreen", "Toggle Full Screen", Some("View"), Some("F11")),
+        cmd!("workbench.action.splitEditor", "Split Editor Right", Some("View"), Some("Ctrl+\\")),
+        cmd!("workbench.action.zoomIn", "Zoom In", Some("View"), Some("Ctrl+=")),
+        cmd!("workbench.action.zoomOut", "Zoom Out", Some("View"), Some("Ctrl+-")),
+        cmd!("workbench.action.zoomReset", "Reset Zoom", Some("View"), Some("Ctrl+0")),
+        // Activity Bar Views
+        cmd!("workbench.view.explorer", "Show Explorer", Some("View"), Some("Ctrl+Shift+E")),
+        cmd!("workbench.view.search", "Show Search", Some("View"), Some("Ctrl+Shift+F")),
+        cmd!("workbench.view.scm", "Show Source Control", Some("View"), Some("Ctrl+Shift+G")),
+        cmd!("workbench.view.debug", "Show Run and Debug", Some("View"), Some("Ctrl+Shift+D")),
+        cmd!("workbench.view.extensions", "Show Extensions", Some("View"), Some("Ctrl+Shift+X")),
+        cmd!(
+            "workbench.actions.view.problems",
+            "Show Problems",
+            Some("View"),
+            Some("Ctrl+Shift+M")
+        ),
+        // Preferences & Themes
+        cmd!(
+            "workbench.action.openSettings",
+            "Open Settings (UI)",
+            Some("Preferences"),
+            Some("Ctrl+,")
+        ),
+        cmd!(
+            "workbench.action.openSettingsJson",
+            "Open User Settings (JSON)",
+            Some("Preferences"),
+            None
+        ),
+        cmd!(
+            "workbench.action.openGlobalKeybindings",
+            "Open Keyboard Shortcuts",
+            Some("Preferences"),
+            Some("Ctrl+K Ctrl+S")
+        ),
+        cmd!(
+            "workbench.action.selectTheme",
+            "Color Theme",
+            Some("Preferences"),
+            Some("Ctrl+K Ctrl+T")
+        ),
+        // Editor Actions
+        cmd!("editor.action.formatDocument", "Format Document", None, Some("Shift+Alt+F")),
+        cmd!("editor.action.commentLine", "Toggle Line Comment", None, Some("Ctrl+/")),
+        cmd!("actions.find", "Find", None, Some("Ctrl+F")),
+        cmd!("editor.action.startFindReplaceAction", "Replace", None, Some("Ctrl+H")),
+        cmd!("undo", "Undo", Some("Edit"), Some("Ctrl+Z")),
+        cmd!("redo", "Redo", Some("Edit"), Some("Ctrl+Y")),
+        cmd!("editor.action.selectAll", "Select All", Some("Selection"), Some("Ctrl+A")),
+        cmd!("editor.action.toggleWordWrap", "Toggle Word Wrap", Some("View"), Some("Alt+Z")),
+        cmd!("editor.action.toggleMinimap", "Toggle Minimap", Some("View"), None),
+        cmd!("editor.action.moveLinesUpAction", "Move Line Up", None, Some("Alt+Up")),
+        cmd!("editor.action.moveLinesDownAction", "Move Line Down", None, Some("Alt+Down")),
+        cmd!("editor.action.copyLinesDownAction", "Copy Line Down", None, Some("Shift+Alt+Down")),
+        cmd!("editor.action.revealDefinition", "Go to Definition", Some("Go"), Some("F12")),
+        // Git / SCM
+        cmd!("git.refresh", "Refresh", Some("Git"), None),
+        cmd!("git.stageAll", "Stage All Changes", Some("Git"), None),
+        cmd!("git.unstageAll", "Unstage All Changes", Some("Git"), None),
+        cmd!("git.commit", "Commit", Some("Git"), None),
+        // Application
+        cmd!("workbench.action.quit", "Quit", Some("File"), Some("Ctrl+Q")),
+    ]
+}
+
+/// Finds a built-in command descriptor by its exact command ID.
+#[must_use]
+pub fn find_command(id: &str) -> Option<CommandDescriptor> {
+    builtin_commands().into_iter().find(|c| c.id.as_str() == id)
+}

@@ -1,0 +1,647 @@
+use std::collections::HashMap;
+use std::path::Path;
+use std::process::Stdio;
+use std::sync::atomic::{AtomicI64, AtomicU8, Ordering};
+use std::sync::Arc;
+use std::time::Duration;
+
+use serde_json::{json, Value};
+use tokio::io::{AsyncBufReadExt, BufReader};
+use tokio::process::{Child, Command};
+use tokio::sync::{mpsc, oneshot, watch, Mutex};
+use tokio::task::JoinHandle;
+use tracing::Instrument;
+use vsr_core::{Diagnostic, LanguageId, Position};
+
+use crate::codec::{LspFrameReader, LspFrameWriter};
+use crate::error::{DiagnosticsMap, LspError};
+use crate::servers::{default_server_for_language, find_in_path};
+use crate::types::{
+    lsp_diagnostic_to_core, LspCompletionItem, LspHover, LspLocation, LspPosition, LspStatus,
+    PublishDiagnosticsParams, ShutdownOutcome,
+};
+
+const DEFAULT_REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
+const DEFAULT_SHUTDOWN_GRACE: Duration = Duration::from_secs(2);
+const DEFAULT_KILL_WAIT: Duration = Duration::from_secs(2);
+const WRITER_QUEUE_DEPTH: usize = 64;
+
+enum WriterCmd {
+    Frame(Vec<u8>),
+    /// Explicitly drops the taken `ChildStdin` handle so EOF is delivered to the server process.
+    CloseStdin(oneshot::Sender<()>),
+}
+
+type PendingMap = Arc<Mutex<HashMap<i64, oneshot::Sender<Result<Value, LspError>>>>>;
+
+const STATUS_STARTING: u8 = 0;
+const STATUS_READY: u8 = 1;
+const STATUS_SHUTTING_DOWN: u8 = 2;
+const STATUS_STOPPED: u8 = 3;
+const STATUS_FAILED: u8 = 4;
+
+fn encode_status(status: LspStatus) -> u8 {
+    match status {
+        LspStatus::Starting => STATUS_STARTING,
+        LspStatus::Ready => STATUS_READY,
+        LspStatus::ShuttingDown => STATUS_SHUTTING_DOWN,
+        LspStatus::Stopped => STATUS_STOPPED,
+        LspStatus::Failed => STATUS_FAILED,
+    }
+}
+
+fn decode_status(raw: u8) -> LspStatus {
+    match raw {
+        STATUS_READY => LspStatus::Ready,
+        STATUS_SHUTTING_DOWN => LspStatus::ShuttingDown,
+        STATUS_STOPPED => LspStatus::Stopped,
+        STATUS_FAILED => LspStatus::Failed,
+        _ => LspStatus::Starting,
+    }
+}
+
+/// Async JSON-RPC 2.0 LSP client over child process stdio.
+///
+/// Guarantees:
+/// - Cancellation-safe `Content-Length` framing (`LspFrameReader` / `LspFrameWriter`).
+/// - Explicit `ChildStdin` drop before waiting for EOF-driven exit.
+/// - Preserved `Child` handle ownership so timed-out shutdown escalates to `start_kill()` +
+///   `wait()` reaping.
+/// - Async spans applied via `.instrument(...)` — never holding span guards across `.await`.
+pub struct LspClient {
+    server_cmd: String,
+    root_uri: String,
+    next_id: AtomicI64,
+    status: Arc<AtomicU8>,
+    writer_tx: Mutex<Option<mpsc::Sender<WriterCmd>>>,
+    pending: PendingMap,
+    diagnostics_rx: watch::Receiver<DiagnosticsMap>,
+    child: Mutex<Option<Child>>,
+    tasks: Mutex<Vec<JoinHandle<()>>>,
+}
+
+impl LspClient {
+    /// Spawns a language server subprocess using stdio JSON-RPC 2.0 transport.
+    pub fn spawn(
+        server_cmd: impl Into<String>,
+        args: &[&str],
+        root_uri: impl Into<String>,
+    ) -> Result<Self, LspError> {
+        let server_cmd = server_cmd.into();
+        let root_uri = root_uri.into();
+
+        let mut command = Command::new(&server_cmd);
+        command
+            .args(args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true);
+
+        let mut child = command
+            .spawn()
+            .map_err(|e| LspError::Spawn { command: server_cmd.clone(), reason: e.to_string() })?;
+
+        let stdin = child
+            .stdin
+            .take()
+            .ok_or_else(|| LspError::Protocol("failed to capture child stdin pipe".into()))?;
+        let stdout = child
+            .stdout
+            .take()
+            .ok_or_else(|| LspError::Protocol("failed to capture child stdout pipe".into()))?;
+        let stderr = child.stderr.take();
+
+        let status = Arc::new(AtomicU8::new(STATUS_STARTING));
+        let pending: PendingMap = Arc::new(Mutex::new(HashMap::new()));
+        let (diagnostics_tx, diagnostics_rx) = watch::channel(DiagnosticsMap::new());
+        let (writer_tx, mut writer_rx) = mpsc::channel::<WriterCmd>(WRITER_QUEUE_DEPTH);
+
+        let writer_span = tracing::debug_span!("lsp_writer", server = %server_cmd);
+        let writer_task = tokio::spawn(
+            async move {
+                let mut stdin_opt = Some(stdin);
+                let mut frame_writer = LspFrameWriter::new();
+                while let Some(cmd) = writer_rx.recv().await {
+                    match cmd {
+                        WriterCmd::Frame(payload) => {
+                            let Some(pipe) = stdin_opt.as_mut() else {
+                                tracing::debug!("Ignoring LSP frame after stdin closed");
+                                break;
+                            };
+                            if let Err(err) = frame_writer.write_frame(pipe, &payload).await {
+                                tracing::debug!(error = %err, "LSP stdin write failed");
+                                break;
+                            }
+                        }
+                        WriterCmd::CloseStdin(ack) => {
+                            // Explicitly drop taken ChildStdin to deliver EOF to the server.
+                            drop(stdin_opt.take());
+                            let _ = ack.send(());
+                            break;
+                        }
+                    }
+                }
+                // Ensure the taken write pipe is dropped on any exit path.
+                drop(stdin_opt);
+            }
+            .instrument(writer_span),
+        );
+
+        let reader_pending = Arc::clone(&pending);
+        let reader_status = Arc::clone(&status);
+        let reader_span = tracing::debug_span!("lsp_reader", server = %server_cmd);
+        let reader_task = tokio::spawn(
+            async move {
+                let mut stdout = stdout;
+                let mut frame_reader = LspFrameReader::default();
+                loop {
+                    match frame_reader.read_frame(&mut stdout).await {
+                        Ok(Some(payload)) => {
+                            handle_incoming_message(&payload, &reader_pending, &diagnostics_tx)
+                                .await;
+                        }
+                        Ok(None) => {
+                            tracing::debug!("LSP stdout closed cleanly");
+                            break;
+                        }
+                        Err(err) => {
+                            tracing::debug!(error = %err, "LSP stdout reader stopped");
+                            break;
+                        }
+                    }
+                }
+                if reader_status.load(Ordering::Acquire) != STATUS_SHUTTING_DOWN {
+                    reader_status.store(STATUS_STOPPED, Ordering::Release);
+                }
+                fail_all_pending(&reader_pending).await;
+            }
+            .instrument(reader_span),
+        );
+
+        let mut tasks = vec![writer_task, reader_task];
+        if let Some(err_pipe) = stderr {
+            let stderr_span = tracing::debug_span!("lsp_stderr", server = %server_cmd);
+            let stderr_task = tokio::spawn(
+                async move {
+                    let mut lines = BufReader::new(err_pipe).lines();
+                    while let Ok(Some(line)) = lines.next_line().await {
+                        tracing::trace!(line = %line, "LSP stderr");
+                    }
+                }
+                .instrument(stderr_span),
+            );
+            tasks.push(stderr_task);
+        }
+
+        tracing::info!(server = %server_cmd, root_uri = %root_uri, "Spawned LSP server");
+
+        Ok(Self {
+            server_cmd,
+            root_uri,
+            next_id: AtomicI64::new(1),
+            status,
+            writer_tx: Mutex::new(Some(writer_tx)),
+            pending,
+            diagnostics_rx,
+            child: Mutex::new(Some(child)),
+            tasks: Mutex::new(tasks),
+        })
+    }
+
+    /// Resolves and spawns the default language server for `language` if available on `PATH`.
+    pub fn spawn_for_language(
+        language: LanguageId,
+        root_uri: impl Into<String>,
+    ) -> Result<Self, LspError> {
+        let spec = default_server_for_language(language)
+            .ok_or_else(|| LspError::ServerUnavailable(language.display_name().to_string()))?;
+        let exe = find_in_path(spec.command)
+            .ok_or_else(|| LspError::ServerUnavailable(spec.command.to_string()))?;
+        Self::spawn(exe.to_string_lossy().to_string(), spec.args, root_uri)
+    }
+
+    /// Returns the server command name or executable path.
+    #[must_use]
+    pub fn server_cmd(&self) -> &str {
+        &self.server_cmd
+    }
+
+    /// Returns the current connection status.
+    #[must_use]
+    pub fn status(&self) -> LspStatus {
+        decode_status(self.status.load(Ordering::Acquire))
+    }
+
+    /// Returns a cloned watch receiver yielding updated diagnostics maps keyed by URI.
+    #[must_use]
+    pub fn diagnostics_receiver(&self) -> watch::Receiver<DiagnosticsMap> {
+        self.diagnostics_rx.clone()
+    }
+
+    /// Returns the latest published diagnostics for `uri`.
+    #[must_use]
+    pub fn diagnostics_for(&self, uri: &str) -> Vec<Diagnostic> {
+        self.diagnostics_rx.borrow().get(uri).cloned().unwrap_or_default()
+    }
+
+    /// Sends `initialize` followed by `initialized`.
+    pub async fn initialize(&self) -> Result<Value, LspError> {
+        let span = tracing::info_span!("lsp_initialize", server = %self.server_cmd);
+        let params = json!({
+            "processId": std::process::id(),
+            "rootUri": self.root_uri,
+            "capabilities": {
+                "textDocument": {
+                    "synchronization": {
+                        "didSave": true,
+                        "dynamicRegistration": false
+                    },
+                    "hover": { "contentFormat": ["markdown", "plaintext"] },
+                    "completion": { "completionItem": { "snippetSupport": false } },
+                    "definition": { "linkSupport": true },
+                    "publishDiagnostics": { "relatedInformation": false }
+                }
+            }
+        });
+        let result =
+            self.request("initialize", params, DEFAULT_REQUEST_TIMEOUT).instrument(span).await;
+        match result {
+            Ok(caps) => {
+                self.notify("initialized", json!({})).await?;
+                self.status.store(encode_status(LspStatus::Ready), Ordering::Release);
+                Ok(caps)
+            }
+            Err(err) => {
+                self.status.store(encode_status(LspStatus::Failed), Ordering::Release);
+                Err(err)
+            }
+        }
+    }
+
+    /// Sends `textDocument/didOpen`.
+    pub async fn did_open(
+        &self,
+        uri: &str,
+        language_id: LanguageId,
+        version: i32,
+        text: &str,
+    ) -> Result<(), LspError> {
+        self.notify(
+            "textDocument/didOpen",
+            json!({
+                "textDocument": {
+                    "uri": uri,
+                    "languageId": language_id.as_str(),
+                    "version": version,
+                    "text": text
+                }
+            }),
+        )
+        .await
+    }
+
+    /// Sends `textDocument/didChange` (full-document sync).
+    pub async fn did_change(&self, uri: &str, version: i32, text: &str) -> Result<(), LspError> {
+        self.notify(
+            "textDocument/didChange",
+            json!({
+                "textDocument": { "uri": uri, "version": version },
+                "contentChanges": [{ "text": text }]
+            }),
+        )
+        .await
+    }
+
+    /// Sends `textDocument/didSave`.
+    pub async fn did_save(&self, uri: &str, text: Option<&str>) -> Result<(), LspError> {
+        let mut params = json!({
+            "textDocument": { "uri": uri }
+        });
+        if let Some(body) = text {
+            params["text"] = Value::String(body.to_string());
+        }
+        self.notify("textDocument/didSave", params).await
+    }
+
+    /// Sends `textDocument/didClose`.
+    pub async fn did_close(&self, uri: &str) -> Result<(), LspError> {
+        self.notify(
+            "textDocument/didClose",
+            json!({
+                "textDocument": { "uri": uri }
+            }),
+        )
+        .await
+    }
+
+    /// Sends `textDocument/hover` and parses displayable hover text.
+    pub async fn hover(&self, uri: &str, position: Position) -> Result<Option<LspHover>, LspError> {
+        let span = tracing::debug_span!("lsp_hover", server = %self.server_cmd, %uri);
+        let value = self
+            .request(
+                "textDocument/hover",
+                json!({
+                    "textDocument": { "uri": uri },
+                    "position": LspPosition::from(position)
+                }),
+                DEFAULT_REQUEST_TIMEOUT,
+            )
+            .instrument(span)
+            .await?;
+        Ok(LspHover::from_json(&value))
+    }
+
+    /// Sends `textDocument/completion` and returns parsed completion items.
+    pub async fn completion(
+        &self,
+        uri: &str,
+        position: Position,
+    ) -> Result<Vec<LspCompletionItem>, LspError> {
+        let span = tracing::debug_span!("lsp_completion", server = %self.server_cmd, %uri);
+        let value = self
+            .request(
+                "textDocument/completion",
+                json!({
+                    "textDocument": { "uri": uri },
+                    "position": LspPosition::from(position)
+                }),
+                DEFAULT_REQUEST_TIMEOUT,
+            )
+            .instrument(span)
+            .await?;
+        Ok(LspCompletionItem::list_from_json(&value))
+    }
+
+    /// Sends `textDocument/definition` and returns parsed target locations.
+    pub async fn goto_definition(
+        &self,
+        uri: &str,
+        position: Position,
+    ) -> Result<Vec<LspLocation>, LspError> {
+        let span = tracing::debug_span!("lsp_definition", server = %self.server_cmd, %uri);
+        let value = self
+            .request(
+                "textDocument/definition",
+                json!({
+                    "textDocument": { "uri": uri },
+                    "position": LspPosition::from(position)
+                }),
+                DEFAULT_REQUEST_TIMEOUT,
+            )
+            .instrument(span)
+            .await?;
+        Ok(LspLocation::list_from_json(&value))
+    }
+
+    /// Sends a generic JSON-RPC 2.0 request and waits up to `timeout` for its response.
+    pub async fn request(
+        &self,
+        method: &str,
+        params: Value,
+        timeout: Duration,
+    ) -> Result<Value, LspError> {
+        let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+        let span = tracing::debug_span!("lsp_request", server = %self.server_cmd, method, id);
+
+        let fut = async move {
+            let (tx, rx) = oneshot::channel();
+            {
+                let mut map = self.pending.lock().await;
+                map.insert(id, tx);
+            }
+
+            let payload = serde_json::to_vec(&json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "method": method,
+                "params": params
+            }))?;
+
+            if let Err(err) = self.send_raw_frame(payload).await {
+                self.pending.lock().await.remove(&id);
+                return Err(err);
+            }
+
+            match tokio::time::timeout(timeout, rx).await {
+                Ok(Ok(result)) => result,
+                Ok(Err(_)) => Err(LspError::Closed),
+                Err(_) => {
+                    self.pending.lock().await.remove(&id);
+                    Err(LspError::Timeout(u64::try_from(timeout.as_millis()).unwrap_or(u64::MAX)))
+                }
+            }
+        };
+
+        fut.instrument(span).await
+    }
+
+    /// Sends a JSON-RPC 2.0 notification (no response expected).
+    pub async fn notify(&self, method: &str, params: Value) -> Result<(), LspError> {
+        let payload = serde_json::to_vec(&json!({
+            "jsonrpc": "2.0",
+            "method": method,
+            "params": params
+        }))?;
+        self.send_raw_frame(payload).await
+    }
+
+    /// Gracefully shuts down the server using default timeouts.
+    pub async fn shutdown(&self) -> Result<ShutdownOutcome, LspError> {
+        self.shutdown_with_timeout(DEFAULT_SHUTDOWN_GRACE, DEFAULT_KILL_WAIT).await
+    }
+
+    /// Performs protocol shutdown (`shutdown` -> `exit` -> explicit stdin EOF), waits up to
+    /// `graceful_timeout`, and escalates to `start_kill()` + `wait()` up to `kill_timeout` if the
+    /// child has not exited.
+    pub async fn shutdown_with_timeout(
+        &self,
+        graceful_timeout: Duration,
+        kill_timeout: Duration,
+    ) -> Result<ShutdownOutcome, LspError> {
+        let span = tracing::info_span!("lsp_shutdown", server = %self.server_cmd);
+        async move {
+            self.status.store(encode_status(LspStatus::ShuttingDown), Ordering::Release);
+
+            // Best-effort protocol shutdown/exit before closing the write pipe.
+            let _ = self.request("shutdown", Value::Null, graceful_timeout).await;
+            let _ = self.notify("exit", Value::Null).await;
+
+            // Explicitly close the taken ChildStdin so EOF-driven servers exit promptly.
+            self.close_stdin().await;
+
+            let outcome = self.reap_child(graceful_timeout, kill_timeout).await?;
+
+            // Join reader/writer/stderr tasks so no dangling handles remain.
+            let tasks = {
+                let mut guard = self.tasks.lock().await;
+                std::mem::take(&mut *guard)
+            };
+            for task in tasks {
+                let _ = tokio::time::timeout(kill_timeout, task).await;
+            }
+
+            self.status.store(encode_status(LspStatus::Stopped), Ordering::Release);
+            Ok(outcome)
+        }
+        .instrument(span)
+        .await
+    }
+
+    async fn send_raw_frame(&self, payload: Vec<u8>) -> Result<(), LspError> {
+        let sender = {
+            let guard = self.writer_tx.lock().await;
+            guard.clone()
+        };
+        let Some(tx) = sender else {
+            return Err(LspError::Closed);
+        };
+        tx.send(WriterCmd::Frame(payload)).await.map_err(|_| LspError::Closed)
+    }
+
+    async fn close_stdin(&self) {
+        let sender = {
+            let mut guard = self.writer_tx.lock().await;
+            guard.take()
+        };
+        if let Some(tx) = sender {
+            let (ack_tx, ack_rx) = oneshot::channel();
+            if tx.send(WriterCmd::CloseStdin(ack_tx)).await.is_ok() {
+                let _ = tokio::time::timeout(Duration::from_secs(1), ack_rx).await;
+            }
+            drop(tx);
+        }
+    }
+
+    async fn reap_child(
+        &self,
+        graceful_timeout: Duration,
+        kill_timeout: Duration,
+    ) -> Result<ShutdownOutcome, LspError> {
+        let mut child_guard = self.child.lock().await;
+        let Some(mut child) = child_guard.take() else {
+            return Ok(ShutdownOutcome::AlreadyExited);
+        };
+
+        // Keep `child` owned outside the timeout future so cancellation never leaks it.
+        match tokio::time::timeout(graceful_timeout, child.wait()).await {
+            Ok(Ok(status)) => Ok(ShutdownOutcome::ExitedGracefully { exit_code: status.code() }),
+            Ok(Err(err)) => Err(LspError::Io(err)),
+            Err(_) => {
+                tracing::warn!(
+                    server = %self.server_cmd,
+                    timeout_ms = u64::try_from(graceful_timeout.as_millis()).unwrap_or(u64::MAX),
+                    "LSP server did not exit gracefully; escalating to kill"
+                );
+                if let Err(err) = child.start_kill() {
+                    tracing::debug!(error = %err, "start_kill failed (process may have raced exit)");
+                }
+                match tokio::time::timeout(kill_timeout, child.wait()).await {
+                    Ok(Ok(status)) => {
+                        Ok(ShutdownOutcome::KilledAfterTimeout { exit_code: status.code() })
+                    }
+                    Ok(Err(err)) => Err(LspError::Io(err)),
+                    Err(_) => {
+                        // Put the child handle back so ownership is never lost on second timeout.
+                        *child_guard = Some(child);
+                        Err(LspError::Timeout(
+                            u64::try_from(kill_timeout.as_millis()).unwrap_or(u64::MAX),
+                        ))
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Converts a local filesystem path into a `file://` URI string.
+#[must_use]
+pub fn path_to_file_uri(path: &Path) -> String {
+    let raw = path.to_string_lossy().replace('\\', "/");
+    let mut encoded = String::with_capacity(raw.len() + 16);
+    encoded.push_str("file://");
+    if !raw.starts_with('/') {
+        encoded.push('/');
+    }
+    for byte in raw.bytes() {
+        match byte {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' | b'/' | b':' => {
+                encoded.push(char::from(byte));
+            }
+            other => {
+                encoded.push('%');
+                encoded.push(hex_upper(other >> 4));
+                encoded.push(hex_upper(other & 0x0F));
+            }
+        }
+    }
+    encoded
+}
+
+const fn hex_upper(nibble: u8) -> char {
+    match nibble {
+        0..=9 => (b'0' + nibble) as char,
+        10..=15 => (b'A' + (nibble - 10)) as char,
+        _ => '0',
+    }
+}
+
+async fn handle_incoming_message(
+    payload: &[u8],
+    pending: &PendingMap,
+    diagnostics_tx: &watch::Sender<DiagnosticsMap>,
+) {
+    let msg: Value = match serde_json::from_slice(payload) {
+        Ok(val) => val,
+        Err(err) => {
+            tracing::warn!(error = %err, "Failed to parse incoming LSP JSON message");
+            return;
+        }
+    };
+
+    // Response to a client request has `id` and no `method`.
+    if msg.get("method").is_none() {
+        if let Some(id) = msg.get("id").and_then(Value::as_i64) {
+            let sender = pending.lock().await.remove(&id);
+            if let Some(tx) = sender {
+                if let Some(err_obj) = msg.get("error") {
+                    let code = err_obj.get("code").and_then(Value::as_i64).unwrap_or(-32603);
+                    let message = err_obj
+                        .get("message")
+                        .and_then(Value::as_str)
+                        .unwrap_or("unknown LSP error")
+                        .to_string();
+                    let _ = tx.send(Err(LspError::Rpc { code, message }));
+                } else {
+                    let result = msg.get("result").cloned().unwrap_or(Value::Null);
+                    let _ = tx.send(Ok(result));
+                }
+            }
+        }
+        return;
+    }
+
+    if let Some("textDocument/publishDiagnostics") = msg.get("method").and_then(Value::as_str) {
+        if let Some(params_val) = msg.get("params") {
+            match serde_json::from_value::<PublishDiagnosticsParams>(params_val.clone()) {
+                Ok(params) => {
+                    let converted: Vec<Diagnostic> =
+                        params.diagnostics.iter().map(lsp_diagnostic_to_core).collect();
+                    diagnostics_tx.send_modify(|map| {
+                        map.insert(params.uri, converted);
+                    });
+                }
+                Err(err) => {
+                    tracing::debug!(error = %err, "Invalid publishDiagnostics payload");
+                }
+            }
+        }
+    }
+}
+
+async fn fail_all_pending(pending: &PendingMap) {
+    let entries: Vec<_> = pending.lock().await.drain().collect();
+    for (_, tx) in entries {
+        let _ = tx.send(Err(LspError::Closed));
+    }
+}

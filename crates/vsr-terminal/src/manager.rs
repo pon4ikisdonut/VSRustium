@@ -1,0 +1,163 @@
+use std::path::PathBuf;
+
+use crate::error::TerminalError;
+use crate::session::{TerminalId, TerminalSession, TerminalSpawnOptions};
+
+/// A managed terminal tab owning a live [`TerminalSession`].
+pub struct TerminalTab {
+    pub id: TerminalId,
+    pub title: String,
+    pub session: TerminalSession,
+}
+
+/// Manages multiple integrated terminal tabs (create, switch, rename, close, resize).
+pub struct TerminalManager {
+    tabs: Vec<TerminalTab>,
+    active: Option<TerminalId>,
+    next_id: u64,
+}
+
+impl Default for TerminalManager {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl TerminalManager {
+    /// Creates an empty terminal manager.
+    #[must_use]
+    pub const fn new() -> Self {
+        Self { tabs: Vec::new(), active: None, next_id: 1 }
+    }
+
+    /// Spawns a new terminal tab and marks it active.
+    pub fn create(
+        &mut self,
+        opts: TerminalSpawnOptions,
+        title: Option<String>,
+    ) -> Result<TerminalId, TerminalError> {
+        let id = TerminalId::new(self.next_id);
+        let session = TerminalSession::spawn(opts)?;
+        self.next_id += 1;
+
+        let tab_title = title.unwrap_or_else(|| format!("Terminal {}", id.as_u64()));
+        self.tabs.push(TerminalTab { id, title: tab_title, session });
+        self.active = Some(id);
+        Ok(id)
+    }
+
+    /// Spawns a default user shell tab and marks it active.
+    pub fn create_default(
+        &mut self,
+        cwd: Option<PathBuf>,
+        rows: u16,
+        cols: u16,
+    ) -> Result<TerminalId, TerminalError> {
+        let mut opts = TerminalSpawnOptions::default().with_size(rows, cols);
+        if let Some(dir) = cwd {
+            opts = opts.with_cwd(dir);
+        }
+        self.create(opts, None)
+    }
+
+    /// Returns all open terminal tabs in display order.
+    #[must_use]
+    pub fn tabs(&self) -> &[TerminalTab] {
+        &self.tabs
+    }
+
+    /// Returns the number of open terminal tabs.
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.tabs.len()
+    }
+
+    /// Returns `true` if no terminal tabs are open.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.tabs.is_empty()
+    }
+
+    /// Returns the ID of the currently active tab, if any.
+    #[must_use]
+    pub const fn active_id(&self) -> Option<TerminalId> {
+        self.active
+    }
+
+    /// Returns a reference to the currently active tab, if any.
+    #[must_use]
+    pub fn active(&self) -> Option<&TerminalTab> {
+        let id = self.active?;
+        self.tabs.iter().find(|t| t.id == id)
+    }
+
+    /// Returns a mutable reference to the currently active tab, if any.
+    pub fn active_mut(&mut self) -> Option<&mut TerminalTab> {
+        let id = self.active?;
+        self.tabs.iter_mut().find(|t| t.id == id)
+    }
+
+    /// Looks up a tab by ID.
+    #[must_use]
+    pub fn get(&self, id: TerminalId) -> Option<&TerminalTab> {
+        self.tabs.iter().find(|t| t.id == id)
+    }
+
+    /// Switches the active tab to `id`. Returns `true` if the tab exists.
+    pub fn switch(&mut self, id: TerminalId) -> bool {
+        if self.tabs.iter().any(|t| t.id == id) {
+            self.active = Some(id);
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Renames the tab identified by `id`. Returns `true` if found.
+    pub fn rename(&mut self, id: TerminalId, title: impl Into<String>) -> bool {
+        if let Some(tab) = self.tabs.iter_mut().find(|t| t.id == id) {
+            tab.title = title.into();
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Shuts down and removes the tab identified by `id`.
+    /// If it was active, selects an adjacent tab (or `None` if no tabs remain).
+    pub fn close(&mut self, id: TerminalId) -> bool {
+        let Some(pos) = self.tabs.iter().position(|t| t.id == id) else {
+            return false;
+        };
+        let tab = self.tabs.remove(pos);
+        let _ = tab.session.shutdown();
+
+        if self.active == Some(id) {
+            self.active = if self.tabs.is_empty() {
+                None
+            } else if pos < self.tabs.len() {
+                Some(self.tabs[pos].id)
+            } else {
+                Some(self.tabs[self.tabs.len() - 1].id)
+            };
+        }
+        true
+    }
+
+    /// Shuts down and removes all open terminal tabs.
+    pub fn close_all(&mut self) {
+        for tab in self.tabs.drain(..) {
+            let _ = tab.session.shutdown();
+        }
+        self.active = None;
+    }
+
+    /// Resizes all open terminal tabs to `(rows, cols)`.
+    pub fn resize_all(&self, rows: u16, cols: u16) {
+        for tab in &self.tabs {
+            if let Err(err) = tab.session.resize(rows, cols) {
+                tracing::debug!(id = %tab.id, error = %err, "Failed to resize terminal tab");
+            }
+        }
+    }
+}

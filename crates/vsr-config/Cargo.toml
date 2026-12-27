@@ -1,0 +1,21 @@
+[package]
+name = "vsr-config"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "VS Code-compatible JSONC settings (with partial update semantics), themes, keybindings, and snippets for VSRustium"
+
+[lints]
+workspace = true
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+serde_with = { version = "3", default-features = false }
+vsr-core.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

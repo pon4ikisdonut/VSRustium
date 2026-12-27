@@ -1,0 +1,412 @@
+use std::time::{Duration, Instant};
+
+use vsr_core::{
+    Diagnostic, DiagnosticSeverity, DocumentId, LanguageId, LineEnding, Position, Range,
+};
+use vsr_editor::{
+    colorize_brackets_in_lines, decode_utf8_lossy, decode_utf8_strict, detect_line_ending,
+    find_matching_bracket, normalize_cursors, BomPolicy, BracketKind, Cursor, EditGroup, EditOp,
+    EditorDocument, FindEngine, FindOptions, FoldKind, IncrementalUtf8Decoder, MalformedPolicy,
+    TextBuffer, UndoHistory, UTF8_BOM,
+};
+
+#[test]
+fn utf8_decoder_preserves_multibyte_across_every_chunk_size() {
+    let sample = "Hello 🌍 café Привет 日本語 🚀\nLine 2: αβγδ";
+    let bytes = sample.as_bytes();
+
+    for chunk_size in 1..=7 {
+        let mut decoder = IncrementalUtf8Decoder::strict(BomPolicy::Strip);
+        let mut reconstructed = String::new();
+        for chunk in bytes.chunks(chunk_size) {
+            let res = decoder.decode_chunk(chunk).expect("valid utf-8 chunk");
+            reconstructed.push_str(&res.text);
+        }
+        let end = decoder.finish().expect("clean EOF");
+        assert!(!end.had_incomplete_eof);
+        reconstructed.push_str(&end.text);
+        assert_eq!(reconstructed, sample, "mismatch at chunk_size={chunk_size}");
+    }
+}
+
+#[test]
+fn utf8_decoder_handles_bom_strip_and_preserve_across_splits() {
+    let mut bytes = Vec::from(UTF8_BOM);
+    bytes.extend_from_slice("ok ✅".as_bytes());
+
+    // Feed 1 byte at a time with Strip.
+    let mut strip = IncrementalUtf8Decoder::strict(BomPolicy::Strip);
+    let mut out = String::new();
+    for b in bytes.chunks(1) {
+        out.push_str(&strip.decode_chunk(b).expect("valid").text);
+    }
+    let fin = strip.finish().expect("eof");
+    out.push_str(&fin.text);
+    assert!(fin.bom_detected);
+    assert_eq!(out, "ok ✅");
+
+    // Preserve policy keeps U+FEFF.
+    let (preserved, detected) = decode_utf8_strict(&bytes, BomPolicy::Preserve).expect("valid");
+    assert!(detected);
+    assert_eq!(preserved, "\u{FEFF}ok ✅");
+}
+
+#[test]
+fn utf8_decoder_replaces_malformed_bytes_without_corrupting_neighbors() {
+    let mut data = Vec::new();
+    data.extend_from_slice(b"abc");
+    data.push(0xFF); // invalid standalone byte
+    data.extend_from_slice("é".as_bytes()); // valid 2-byte char immediately after
+    data.extend_from_slice(&[0xE2, 0x82]); // truncated 3-byte euro sign before ASCII
+    data.extend_from_slice(b"Z");
+
+    let (decoded, bom, malformed) = decode_utf8_lossy(&data, BomPolicy::Strip);
+    assert!(!bom);
+    assert_eq!(malformed, 2);
+    assert_eq!(decoded, "abc\u{FFFD}é\u{FFFD}Z");
+
+    // Strict mode reports error at offset 3.
+    let err = decode_utf8_strict(&data, BomPolicy::Strip).expect_err("must reject invalid utf-8");
+    assert!(err.to_string().contains("offset 3"));
+}
+
+#[test]
+fn utf8_decoder_detects_unfinished_sequence_at_eof() {
+    // Valid prefix followed by 2 bytes of a 4-byte emoji.
+    let mut data = Vec::from("hi ".as_bytes());
+    data.extend_from_slice(&"🌍".as_bytes()[..2]);
+
+    // Strict fails on finish.
+    let mut strict = IncrementalUtf8Decoder::strict(BomPolicy::Strip);
+    let first = strict.decode_chunk(&data).expect("chunk itself is not invalid");
+    assert_eq!(first.text, "hi ");
+    assert!(first.has_pending);
+    assert!(strict.finish().is_err());
+
+    // Lossy emits U+FFFD at EOF.
+    let mut lossy = IncrementalUtf8Decoder::new(BomPolicy::Strip, MalformedPolicy::Replace);
+    let c = lossy.decode_chunk(&data).expect("ok");
+    let f = lossy.finish().expect("ok");
+    assert!(f.had_incomplete_eof);
+    assert_eq!(format!("{}{}", c.text, f.text), "hi \u{FFFD}");
+}
+
+#[test]
+fn utf8_decoder_handles_partial_bom_file_at_eof() {
+    let mut strict = IncrementalUtf8Decoder::strict(BomPolicy::Strip);
+    let c = strict.decode_chunk(&[0xEF, 0xBB]).expect("pending bom");
+    assert!(c.has_pending);
+    assert!(strict.finish().is_err());
+
+    let (text, bom, malformed) = decode_utf8_lossy(&[0xEF, 0xBB], BomPolicy::Strip);
+    assert!(!bom);
+    assert_eq!(malformed, 1);
+    assert_eq!(text, "\u{FFFD}");
+}
+
+#[test]
+fn buffer_preserves_crlf_and_lf() {
+    let crlf_text = "alpha\r\nbeta\r\ngamma\r\n";
+    assert_eq!(detect_line_ending(crlf_text), LineEnding::Crlf);
+    let mut buf = TextBuffer::from_text(crlf_text);
+    assert_eq!(buf.line_ending(), LineEnding::Crlf);
+    assert_eq!(buf.line_content(0), "alpha");
+    assert_eq!(buf.line_content(1), "beta");
+    buf.insert_char(buf.len_chars(), "delta\n");
+    assert_eq!(buf.text(), "alpha\r\nbeta\r\ngamma\r\ndelta\r\n");
+
+    let lf_buf = TextBuffer::from_text("one\ntwo\nthree");
+    assert_eq!(lf_buf.line_ending(), LineEnding::Lf);
+    assert_eq!(lf_buf.line_content(2), "three");
+}
+
+#[test]
+fn buffer_100k_lines_smoke_test() {
+    let mut big = String::with_capacity(100_000 * 24);
+    for i in 0..100_000 {
+        big.push_str("fn line_");
+        big.push_str(&i.to_string());
+        big.push_str("() {}\n");
+    }
+
+    let start = Instant::now();
+    let mut buf = TextBuffer::from_text(&big);
+    assert!(buf.len_lines() >= 100_000);
+
+    // Random middle edits should remain sub-millisecond / instant via ropey.
+    let mid_char = buf.line_to_char(50_000);
+    buf.insert_char(mid_char, "// inserted\n");
+    assert!(buf.line_content(50_000).starts_with("// inserted"));
+    buf.delete_chars(mid_char, mid_char + 12);
+    assert!(buf.line_content(50_000).starts_with("fn line_50000"));
+
+    // Byte <-> char <-> position conversions stay exact.
+    let pos = Position::new(75_000, 3);
+    let c = buf.pos_to_char(pos);
+    let b = buf.char_to_byte(c);
+    assert_eq!(buf.byte_to_pos(b), pos);
+
+    assert!(start.elapsed() < Duration::from_secs(5));
+}
+
+#[test]
+fn buffer_utf16_lsp_conversion() {
+    let buf = TextBuffer::from_text("a🌍b\n");
+    // 'a' = 1 UTF-16 unit, '🌍' = 2 UTF-16 units, 'b' = 1 UTF-16 unit.
+    assert_eq!(buf.char_col_to_utf16_col(0, 0), 0);
+    assert_eq!(buf.char_col_to_utf16_col(0, 1), 1);
+    assert_eq!(buf.char_col_to_utf16_col(0, 2), 3);
+    assert_eq!(buf.char_col_to_utf16_col(0, 3), 4);
+    assert_eq!(buf.utf16_col_to_char_col(0, 3), 2);
+}
+
+#[test]
+fn history_coalesces_typing_and_tracks_dirty_across_save() {
+    let mut buf = TextBuffer::new();
+    let mut history = UndoHistory::new(100, Duration::from_millis(500));
+    let t0 = Instant::now();
+
+    assert!(!history.is_dirty());
+    for (i, ch) in ['h', 'e', 'l', 'l', 'o'].iter().enumerate() {
+        let s = ch.to_string();
+        let op = EditOp::insert(i, s);
+        op.apply(&mut buf);
+        history.push(
+            vec![op],
+            vec![Cursor::collapsed(i)],
+            vec![Cursor::collapsed(i + 1)],
+            EditGroup::Typing,
+            t0 + Duration::from_millis((i as u64) * 50),
+        );
+    }
+    assert_eq!(buf.text(), "hello");
+    assert_eq!(history.undo_len(), 1, "typing burst should coalesce");
+    assert!(history.is_dirty());
+
+    history.mark_saved();
+    assert!(!history.is_dirty());
+
+    // New typing after save must NOT coalesce into saved transaction.
+    let op = EditOp::insert(5, "!");
+    op.apply(&mut buf);
+    history.push(
+        vec![op],
+        vec![Cursor::collapsed(5)],
+        vec![Cursor::collapsed(6)],
+        EditGroup::Typing,
+        t0 + Duration::from_millis(300),
+    );
+    assert_eq!(history.undo_len(), 2);
+    assert!(history.is_dirty());
+
+    // Undoing returns exactly to saved clean state.
+    history.undo(&mut buf);
+    assert_eq!(buf.text(), "hello");
+    assert!(!history.is_dirty());
+
+    history.redo(&mut buf);
+    assert_eq!(buf.text(), "hello!");
+    assert!(history.is_dirty());
+}
+
+#[test]
+fn multi_cursor_edit_and_merge_overlapping() {
+    let buf = TextBuffer::from_text("foo\nfoo\nfoo");
+    let mut cursors = vec![
+        Cursor::selection(0, 3),
+        Cursor::selection(2, 5), // overlaps first
+        Cursor::collapsed(8),
+        Cursor::collapsed(8), // duplicate
+    ];
+    normalize_cursors(&mut cursors, &buf);
+    assert_eq!(cursors.len(), 2);
+    assert_eq!(cursors[0].range(), (0, 5));
+    assert_eq!(cursors[1].range(), (8, 8));
+
+    let mut doc = EditorDocument::from_text(DocumentId::new(1), None, LanguageId::Rust, "a\na\na");
+    doc.auto_closing_brackets = false;
+    doc.cursors = vec![Cursor::collapsed(1), Cursor::collapsed(3), Cursor::collapsed(5)];
+    doc.insert_text("X");
+    assert_eq!(doc.buffer.text(), "aX\naX\naX");
+    assert!(doc.undo());
+    assert_eq!(doc.buffer.text(), "a\na\na");
+}
+
+#[test]
+fn auto_close_wrap_skip_and_smart_newline() {
+    let mut doc = EditorDocument::from_text(DocumentId::new(1), None, LanguageId::Rust, "");
+    doc.insert_text("{");
+    assert_eq!(doc.buffer.text(), "{}");
+    assert_eq!(doc.primary_cursor().head, 1);
+
+    doc.insert_newline();
+    assert_eq!(doc.buffer.text(), "{\n    \n}");
+    assert_eq!(doc.cursor_position(), Position::new(1, 4));
+
+    // Skip-over closing paren.
+    let mut doc2 = EditorDocument::from_text(DocumentId::new(2), None, LanguageId::Rust, "()");
+    doc2.set_cursor_position(Position::new(0, 1));
+    doc2.insert_text(")");
+    assert_eq!(doc2.buffer.text(), "()");
+    assert_eq!(doc2.primary_cursor().head, 2);
+
+    // Wrap selection with quotes.
+    let mut doc3 = EditorDocument::from_text(DocumentId::new(3), None, LanguageId::Rust, "word");
+    doc3.set_selection(Position::new(0, 0), Position::new(0, 4));
+    doc3.insert_text("\"");
+    assert_eq!(doc3.buffer.text(), "\"word\"");
+    assert_eq!(doc3.primary_cursor().range(), (1, 5));
+}
+
+#[test]
+fn indent_dedent_move_duplicate_and_comment_toggle() {
+    let mut doc = EditorDocument::from_text(
+        DocumentId::new(1),
+        None,
+        LanguageId::Rust,
+        "let a = 1;\nlet b = 2;\nlet c = 3;",
+    );
+    doc.set_selection(Position::new(0, 0), Position::new(1, 5));
+    doc.indent();
+    assert_eq!(doc.buffer.text(), "    let a = 1;\n    let b = 2;\nlet c = 3;");
+
+    doc.dedent();
+    assert_eq!(doc.buffer.text(), "let a = 1;\nlet b = 2;\nlet c = 3;");
+
+    assert!(doc.toggle_line_comment());
+    assert_eq!(doc.buffer.text(), "// let a = 1;\n// let b = 2;\nlet c = 3;");
+    assert!(doc.toggle_line_comment());
+    assert_eq!(doc.buffer.text(), "let a = 1;\nlet b = 2;\nlet c = 3;");
+
+    // Move line 0 down.
+    doc.set_cursor_position(Position::new(0, 2));
+    assert!(doc.move_lines_down());
+    assert_eq!(doc.buffer.text(), "let b = 2;\nlet a = 1;\nlet c = 3;");
+    assert!(doc.move_lines_up());
+    assert_eq!(doc.buffer.text(), "let a = 1;\nlet b = 2;\nlet c = 3;");
+
+    // Duplicate line 0 down.
+    doc.duplicate_lines_down();
+    assert_eq!(doc.buffer.text(), "let a = 1;\nlet a = 1;\nlet b = 2;\nlet c = 3;");
+}
+
+#[test]
+fn bracket_matching_nested_and_ignores_strings_comments() {
+    let code = "fn f() { let s = \"}\"; /* ) */ let x = [(1 + 2)]; }";
+    let buf = TextBuffer::from_text(code);
+
+    // Outer '{' matches final '}'.
+    let open_brace = code.find('{').expect("open brace");
+    let close_brace = code.rfind('}').expect("close brace");
+    let m = find_matching_bracket(&buf, open_brace).expect("match brace");
+    assert_eq!(m.kind, BracketKind::Curly);
+    assert_eq!(m.open_char, open_brace);
+    assert_eq!(m.close_char, close_brace);
+    assert_eq!(m.depth, 0);
+
+    // Inner '(' has depth 2 (inside '{' -> '[' -> '(').
+    let open_inner = code.find("(1").expect("inner paren");
+    let m2 = find_matching_bracket(&buf, open_inner).expect("match inner paren");
+    assert_eq!(m2.kind, BracketKind::Paren);
+    assert_eq!(m2.depth, 2);
+
+    let rainbow = colorize_brackets_in_lines(&buf, 0, 1);
+    assert!(rainbow.iter().any(|b| b.depth == 2 && b.kind == BracketKind::Paren));
+    assert!(rainbow.iter().all(|b| !b.unmatched));
+}
+
+#[test]
+fn find_and_replace_all_single_undo() {
+    let mut doc = EditorDocument::from_text(
+        DocumentId::new(1),
+        None,
+        LanguageId::Rust,
+        "foo foobar Foo foo_bar",
+    );
+
+    // Case-insensitive whole-word matches only "foo" and "Foo".
+    let opts = FindOptions {
+        query: "foo".to_string(),
+        case_sensitive: false,
+        whole_word: true,
+        use_regex: false,
+    };
+    let matches = doc.find_matches(&opts).expect("find matches");
+    assert_eq!(matches.len(), 2);
+
+    // Regex capture group replacement as single undoable transaction.
+    let regex_opts = FindOptions {
+        query: r"(\w+)_bar".to_string(),
+        case_sensitive: true,
+        whole_word: false,
+        use_regex: true,
+    };
+    let count = doc.replace_all(&regex_opts, "${1}_baz").expect("replace all");
+    assert_eq!(count, 1);
+    assert_eq!(doc.buffer.text(), "foo foobar Foo foo_baz");
+    assert!(doc.undo());
+    assert_eq!(doc.buffer.text(), "foo foobar Foo foo_bar");
+
+    // Invalid regex yields clean error instead of panicking.
+    let bad =
+        FindOptions { query: "[unclosed".to_string(), use_regex: true, ..FindOptions::default() };
+    assert!(FindEngine::find_all(&doc.buffer, &bad).is_err());
+}
+
+#[test]
+fn folding_brace_indent_and_region() {
+    let rust = "fn main() {\n    // #region helper\n    let x = {\n        1\n    };\n    // #endregion\n}\n";
+    let rust_doc = EditorDocument::from_text(DocumentId::new(1), None, LanguageId::Rust, rust);
+    let folds = rust_doc.folding_ranges();
+    assert!(folds
+        .iter()
+        .any(|f| f.start_line == 0 && f.end_line == 6 && f.kind == FoldKind::Block));
+    assert!(folds
+        .iter()
+        .any(|f| f.start_line == 1 && f.end_line == 5 && f.kind == FoldKind::Region));
+
+    let py = "def greet(name):\n    if name:\n        print(name)\n    return True\n";
+    let py_doc = EditorDocument::from_text(DocumentId::new(2), None, LanguageId::Python, py);
+    let py_folds = py_doc.folding_ranges();
+    assert!(py_folds
+        .iter()
+        .any(|f| f.start_line == 0 && f.end_line == 3 && f.kind == FoldKind::Indent));
+    assert!(py_folds
+        .iter()
+        .any(|f| f.start_line == 1 && f.end_line == 2 && f.kind == FoldKind::Indent));
+}
+
+#[test]
+fn document_bytes_bom_crlf_and_diagnostics() {
+    let mut raw = Vec::from(UTF8_BOM);
+    raw.extend_from_slice(b"fn main() {\r\n    let x = 1;\r\n}\r\n");
+
+    let mut doc = EditorDocument::from_bytes(DocumentId::new(7), Some("src/main.rs".into()), &raw);
+    assert_eq!(doc.language, LanguageId::Rust);
+    assert_eq!(doc.line_ending(), LineEnding::Crlf);
+    assert_eq!(doc.encoding.label(), "UTF-8 with BOM");
+    assert_eq!(doc.to_save_bytes(), raw);
+
+    doc.toggle_breakpoint(1);
+    assert!(doc.breakpoints.contains(&1));
+    doc.toggle_fold(0);
+    assert!(doc.folded_lines.contains(&0));
+
+    doc.set_diagnostics(vec![
+        Diagnostic {
+            range: Range::empty_at(Position::new(1, 4)),
+            severity: DiagnosticSeverity::Error,
+            code: Some("E0001".to_string()),
+            source: Some("rustc".to_string()),
+            message: "boom".to_string(),
+        },
+        Diagnostic {
+            range: Range::empty_at(Position::new(1, 8)),
+            severity: DiagnosticSeverity::Warning,
+            code: None,
+            source: None,
+            message: "unused".to_string(),
+        },
+    ]);
+    assert_eq!(doc.diagnostic_counts(), (1, 1));
+}

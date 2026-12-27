@@ -1,0 +1,770 @@
+//! Primary Side Bar views: Explorer, Search, Source Control, Run & Debug, Extensions.
+
+use std::collections::BTreeMap;
+use std::path::PathBuf;
+
+use egui::{
+    pos2, vec2, Align, CornerRadius, Layout, Rect, RichText, ScrollArea, Sense, Stroke, Ui,
+};
+use vsr_core::{LanguageId, NotificationLevel};
+use vsr_git::GitFileChange;
+use vsr_lsp::ExtensionSource;
+
+use crate::actions::{
+    copy_to_clipboard, execute_command, open_overlay, spawn_git_diff, spawn_git_op, GitOp,
+};
+use crate::state::{ActivityView, Overlay, PanelTab, VsrAppState};
+use crate::theme::language_badge;
+use crate::ui::icons;
+
+/// Renders the active Primary Side Bar view.
+pub fn show(state: &mut VsrAppState, ui: &mut Ui) {
+    let p = state.palette.clone();
+    egui::Frame::new()
+        .fill(p.side_bar_bg)
+        .stroke(Stroke::new(1.0_f32, p.side_bar_border))
+        .inner_margin(egui::Margin::ZERO)
+        .show(ui, |ui| match state.active_view {
+            ActivityView::Explorer => show_explorer(state, ui),
+            ActivityView::Search => show_search(state, ui),
+            ActivityView::SourceControl => show_source_control(state, ui),
+            ActivityView::Debug => show_debug(state, ui),
+            ActivityView::Extensions => show_extensions(state, ui),
+        });
+}
+
+fn header_bar(
+    ui: &mut Ui,
+    p: &crate::theme::ThemePalette,
+    title: &str,
+    actions: impl FnOnce(&mut Ui),
+) {
+    egui::Frame::new().fill(p.side_bar_bg).inner_margin(egui::Margin::symmetric(12, 8)).show(
+        ui,
+        |ui| {
+            ui.horizontal(|ui| {
+                ui.label(RichText::new(title).size(11.0).strong().color(p.side_bar_fg));
+                ui.with_layout(Layout::right_to_left(Align::Center), actions);
+            });
+        },
+    );
+}
+
+fn show_explorer(state: &mut VsrAppState, ui: &mut Ui) {
+    let p = state.palette.clone();
+    let ctx = ui.ctx().clone();
+    let mut open_folder_cmd = false;
+    let mut refresh = false;
+    let mut collapse_all = false;
+    let mut new_file_root: Option<PathBuf> = None;
+    let mut new_dir_root: Option<PathBuf> = None;
+
+    header_bar(ui, &p, "EXPLORER", |ui| {
+        if let Some(root) = state.workspace_root.clone() {
+            ui.spacing_mut().item_spacing.x = 4.0;
+            if ui.small_button("−").on_hover_text("Collapse Folders").clicked() {
+                collapse_all = true;
+            }
+            if ui.small_button("R").on_hover_text("Refresh Explorer").clicked() {
+                refresh = true;
+            }
+            if ui.small_button("+D").on_hover_text("New Folder").clicked() {
+                new_dir_root = Some(root.clone());
+            }
+            if ui.small_button("+F").on_hover_text("New File").clicked() {
+                new_file_root = Some(root);
+            }
+        }
+    });
+
+    if let Some(parent_dir) = new_file_root {
+        open_overlay(state, Overlay::CreateEntry { parent_dir, is_dir: false });
+    }
+    if let Some(parent_dir) = new_dir_root {
+        open_overlay(state, Overlay::CreateEntry { parent_dir, is_dir: true });
+    }
+
+    if state.workspace_root.is_none() {
+        ui.add_space(12.0);
+        egui::Frame::new().inner_margin(egui::Margin::symmetric(14, 4)).show(ui, |ui| {
+            ui.label(
+                RichText::new("You have not yet opened a folder.").size(12.0).color(p.muted_fg),
+            );
+            ui.add_space(8.0);
+            let btn = egui::Button::new(RichText::new("Open Folder").color(p.accent_foreground))
+                .fill(p.accent)
+                .min_size(vec2(ui.available_width(), 26.0));
+            if ui.add(btn).clicked() {
+                open_folder_cmd = true;
+            }
+        });
+        if open_folder_cmd {
+            execute_command(state, &ctx, "workbench.action.files.openFolder");
+        }
+        return;
+    }
+
+    let root_path = state.workspace_root.clone();
+    if refresh {
+        if let (Some(root), Some(tree)) = (&root_path, &mut state.file_tree) {
+            if let Err(err) = tree.refresh_dir(root) {
+                state.toast(NotificationLevel::Error, format!("Refresh failed: {err}"));
+            }
+            state.spawn_file_index(root);
+        }
+        state.spawn_git_status();
+    }
+    if collapse_all {
+        if let Some(tree) = &mut state.file_tree {
+            let expanded_dirs: Vec<PathBuf> = tree
+                .visible_rows()
+                .into_iter()
+                .filter(|r| r.is_dir && r.expanded)
+                .map(|r| r.path)
+                .collect();
+            for d in expanded_dirs {
+                tree.collapse(&d);
+            }
+        }
+    }
+
+    let root_name = root_path
+        .as_ref()
+        .and_then(|r| r.file_name())
+        .map(|n| n.to_string_lossy().to_uppercase())
+        .unwrap_or_else(|| "WORKSPACE".to_owned());
+
+    egui::Frame::new()
+        .fill(p.side_bar_section_header_bg)
+        .inner_margin(egui::Margin::symmetric(10, 4))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.label(RichText::new(root_name).size(11.0).strong().color(p.side_bar_fg));
+        });
+
+    let active_file = state.active_tab_ref().and_then(|t| t.file_path().map(PathBuf::from));
+    let rows = state.file_tree.as_ref().map(|t| t.visible_rows()).unwrap_or_default();
+
+    let mut toggle_dir: Option<PathBuf> = None;
+    let mut open_file: Option<PathBuf> = None;
+    let mut next_overlay: Option<Overlay> = None;
+
+    let row_height = 22.0;
+    ScrollArea::vertical().auto_shrink([false, false]).show_rows(
+        ui,
+        row_height,
+        rows.len(),
+        |ui, row_range| {
+            for idx in row_range {
+                let row = &rows[idx];
+                let (rect, resp) =
+                    ui.allocate_exact_size(vec2(ui.available_width(), row_height), Sense::click());
+                let is_active = !row.is_dir && active_file.as_deref() == Some(row.path.as_path());
+                if is_active {
+                    ui.painter().rect_filled(rect, CornerRadius::ZERO, p.list_active_selection_bg);
+                } else if resp.hovered() {
+                    ui.painter().rect_filled(rect, CornerRadius::ZERO, p.list_hover_bg);
+                }
+
+                let indent = 10.0 + (row.depth as f32) * 14.0;
+                let mut x = rect.left() + indent;
+
+                // Chevron for directories
+                if row.is_dir {
+                    icons::draw_chevron(
+                        ui.painter(),
+                        pos2(x + 5.0, rect.center().y),
+                        8.0,
+                        row.expanded,
+                        p.side_bar_fg,
+                    );
+                }
+                x += 14.0;
+
+                // Folder or language badge icon
+                let icon_rect =
+                    Rect::from_center_size(pos2(x + 7.0, rect.center().y), vec2(15.0, 14.0));
+                if row.is_dir {
+                    let folder_col = if p.is_dark {
+                        egui::Color32::from_rgb(0xC0, 0x95, 0x53)
+                    } else {
+                        egui::Color32::from_rgb(0x9A, 0x70, 0x2F)
+                    };
+                    icons::draw_folder_icon(ui.painter(), icon_rect, row.expanded, folder_col);
+                } else {
+                    let lang = LanguageId::from_path(&row.path);
+                    let (badge, col) = language_badge(lang);
+                    icons::draw_file_badge(ui.painter(), icon_rect, badge, col);
+                }
+                x += 20.0;
+
+                // Git status badge lookup
+                let rel_key = root_path
+                    .as_ref()
+                    .and_then(|r| row.path.strip_prefix(r).ok())
+                    .map(|rel| rel.to_string_lossy().replace('\\', "/"));
+                let git_state =
+                    rel_key.as_deref().and_then(|k| state.git_status_map.get(k)).copied();
+
+                let text_col = if is_active {
+                    p.list_active_selection_fg
+                } else if let Some(gs) = git_state {
+                    p.git_state_color(gs)
+                } else if row.is_hidden {
+                    p.muted_fg
+                } else {
+                    p.side_bar_fg
+                };
+
+                let max_name_w =
+                    (rect.right() - x - if git_state.is_some() { 22.0 } else { 6.0 }).max(20.0);
+                let name_clip =
+                    Rect::from_min_max(pos2(x, rect.top()), pos2(x + max_name_w, rect.bottom()));
+                ui.painter().with_clip_rect(name_clip).text(
+                    pos2(x, rect.center().y),
+                    egui::Align2::LEFT_CENTER,
+                    &row.name,
+                    egui::FontId::proportional(12.5),
+                    text_col,
+                );
+
+                if let Some(gs) = git_state {
+                    ui.painter().text(
+                        pos2(rect.right() - 10.0, rect.center().y),
+                        egui::Align2::RIGHT_CENTER,
+                        gs.short_label(),
+                        egui::FontId::monospace(10.5),
+                        p.git_state_color(gs),
+                    );
+                }
+
+                if resp.clicked() {
+                    if row.is_dir {
+                        toggle_dir = Some(row.path.clone());
+                    } else {
+                        open_file = Some(row.path.clone());
+                    }
+                }
+
+                resp.context_menu(|ui| {
+                    if row.is_dir {
+                        if ui.button("New File...").clicked() {
+                            next_overlay = Some(Overlay::CreateEntry {
+                                parent_dir: row.path.clone(),
+                                is_dir: false,
+                            });
+                            ui.close_menu();
+                        }
+                        if ui.button("New Folder...").clicked() {
+                            next_overlay = Some(Overlay::CreateEntry {
+                                parent_dir: row.path.clone(),
+                                is_dir: true,
+                            });
+                            ui.close_menu();
+                        }
+                        ui.separator();
+                    }
+                    if ui.button("Rename...").clicked() {
+                        next_overlay = Some(Overlay::RenameEntry { path: row.path.clone() });
+                        ui.close_menu();
+                    }
+                    if ui.button("Delete...").clicked() {
+                        next_overlay = Some(Overlay::ConfirmDelete {
+                            path: row.path.clone(),
+                            is_dir: row.is_dir,
+                        });
+                        ui.close_menu();
+                    }
+                    ui.separator();
+                    if ui.button("Copy Path").clicked() {
+                        copy_to_clipboard(&ctx, &row.path.to_string_lossy());
+                        ui.close_menu();
+                    }
+                    if let Some(root) = &root_path {
+                        if let Ok(rel) = row.path.strip_prefix(root) {
+                            if ui.button("Copy Relative Path").clicked() {
+                                copy_to_clipboard(&ctx, &rel.to_string_lossy());
+                                ui.close_menu();
+                            }
+                        }
+                    }
+                });
+            }
+        },
+    );
+
+    if let Some(dir) = toggle_dir {
+        if let Some(tree) = &mut state.file_tree {
+            let _ = tree.toggle_expand(&dir);
+        }
+    }
+    if let Some(file) = open_file {
+        state.open_file(&file);
+    }
+    if let Some(ov) = next_overlay {
+        open_overlay(state, ov);
+    }
+}
+
+fn show_search(state: &mut VsrAppState, ui: &mut Ui) {
+    let p = state.palette.clone();
+    header_bar(ui, &p, "SEARCH", |_| {});
+
+    let mut trigger = false;
+    egui::Frame::new().inner_margin(egui::Margin::symmetric(10, 4)).show(ui, |ui| {
+        let resp = ui.add(
+            egui::TextEdit::singleline(&mut state.search.query)
+                .hint_text("Search")
+                .desired_width(f32::INFINITY),
+        );
+        if resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+            trigger = true;
+        }
+        if resp.changed() {
+            trigger = true;
+        }
+
+        ui.add_space(4.0);
+        ui.horizontal(|ui| {
+            if ui
+                .selectable_label(state.search.case_sensitive, "Aa")
+                .on_hover_text("Match Case")
+                .clicked()
+            {
+                state.search.case_sensitive = !state.search.case_sensitive;
+                trigger = true;
+            }
+            if ui
+                .selectable_label(state.search.whole_word, "ab")
+                .on_hover_text("Match Whole Word")
+                .clicked()
+            {
+                state.search.whole_word = !state.search.whole_word;
+                trigger = true;
+            }
+            if ui
+                .selectable_label(state.search.use_regex, ".*")
+                .on_hover_text("Use Regular Expression")
+                .clicked()
+            {
+                state.search.use_regex = !state.search.use_regex;
+                trigger = true;
+            }
+        });
+
+        ui.add_space(4.0);
+        let inc = ui.add(
+            egui::TextEdit::singleline(&mut state.search.include_glob)
+                .hint_text("files to include (e.g. *.rs)")
+                .desired_width(f32::INFINITY),
+        );
+        let exc = ui.add(
+            egui::TextEdit::singleline(&mut state.search.exclude_glob)
+                .hint_text("files to exclude")
+                .desired_width(f32::INFINITY),
+        );
+        if (inc.lost_focus() || exc.lost_focus()) && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+            trigger = true;
+        }
+
+        if trigger {
+            state.trigger_workspace_search();
+        }
+
+        ui.add_space(6.0);
+        if let Some(err) = &state.search.error {
+            ui.colored_label(p.error_fg, err);
+        } else if state.search.running {
+            ui.label(RichText::new("Searching...").size(11.5).color(p.muted_fg));
+        } else if !state.search.query.is_empty() {
+            let n = state.search.summary.results.len();
+            let files = state.search.summary.files_searched;
+            let suffix = if state.search.summary.truncated { "+" } else { "" };
+            ui.label(
+                RichText::new(format!("{n}{suffix} results across {files} files searched"))
+                    .size(11.5)
+                    .color(p.muted_fg),
+            );
+        }
+    });
+
+    let root = state.workspace_root.clone();
+    let mut grouped: BTreeMap<PathBuf, Vec<_>> = BTreeMap::new();
+    for res in &state.search.summary.results {
+        grouped.entry(res.path.clone()).or_default().push(res.clone());
+    }
+
+    let mut jump: Option<(PathBuf, usize, usize)> = None;
+    ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+        for (path, matches) in &grouped {
+            let rel = root
+                .as_ref()
+                .and_then(|r| path.strip_prefix(r).ok())
+                .map(|r| r.to_string_lossy().into_owned())
+                .unwrap_or_else(|| path.to_string_lossy().into_owned());
+            ui.collapsing(
+                RichText::new(format!("{rel}  ({})", matches.len()))
+                    .size(12.0)
+                    .color(p.side_bar_fg),
+                |ui| {
+                    for m in matches {
+                        let snippet: String = m.line_text.trim().chars().take(80).collect();
+                        let label = format!("{}: {}", m.line, snippet);
+                        if ui
+                            .selectable_label(false, RichText::new(label).size(11.5).monospace())
+                            .clicked()
+                        {
+                            jump = Some((m.path.clone(), m.line, m.column));
+                        }
+                    }
+                },
+            );
+        }
+    });
+
+    if let Some((path, line, col)) = jump {
+        state.open_file_at(&path, line, col);
+    }
+}
+
+fn show_source_control(state: &mut VsrAppState, ui: &mut Ui) {
+    let p = state.palette.clone();
+    let mut refresh = false;
+    header_bar(ui, &p, "SOURCE CONTROL", |ui| {
+        if ui.small_button("R").on_hover_text("Refresh Git Status").clicked() {
+            refresh = true;
+        }
+    });
+
+    if refresh {
+        state.spawn_git_status();
+    }
+
+    if state.git_repo_root.is_none() {
+        egui::Frame::new().inner_margin(egui::Margin::symmetric(14, 10)).show(ui, |ui| {
+            ui.label(
+                RichText::new("No Git repository detected in the opened folder.")
+                    .size(12.0)
+                    .color(p.muted_fg),
+            );
+        });
+        return;
+    }
+
+    let mut pending_ops: Vec<GitOp> = Vec::new();
+    let mut open_diff: Option<(String, bool)> = None;
+
+    egui::Frame::new().inner_margin(egui::Margin::symmetric(10, 4)).show(ui, |ui| {
+        let branch_label =
+            state.git_status.branch.clone().unwrap_or_else(|| "HEAD (detached)".to_owned());
+        ui.horizontal(|ui| {
+            ui.label(RichText::new(format!("Branch: {branch_label}")).size(12.0).strong());
+            if state.git_status.ahead > 0 || state.git_status.behind > 0 {
+                ui.label(
+                    RichText::new(format!(
+                        "({}↓ {}↑)",
+                        state.git_status.behind, state.git_status.ahead
+                    ))
+                    .size(11.0)
+                    .color(p.muted_fg),
+                );
+            }
+        });
+
+        if let Some(err) = &state.git_error {
+            ui.colored_label(p.error_fg, err);
+        }
+
+        ui.add_space(6.0);
+        ui.add(
+            egui::TextEdit::multiline(&mut state.git_commit_message)
+                .hint_text("Commit message")
+                .desired_rows(2)
+                .desired_width(f32::INFINITY),
+        );
+        ui.add_space(4.0);
+        let commit_btn = egui::Button::new(RichText::new("Commit").color(p.accent_foreground))
+            .fill(p.accent)
+            .min_size(vec2(ui.available_width(), 24.0));
+        if ui.add_enabled(!state.git_commit_message.trim().is_empty(), commit_btn).clicked() {
+            let msg = state.git_commit_message.trim().to_owned();
+            state.git_commit_message.clear();
+            pending_ops.push(GitOp::Commit(msg));
+        }
+    });
+
+    ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+        if !state.git_status.staged.is_empty() {
+            ui.horizontal(|ui| {
+                ui.label(
+                    RichText::new(format!("STAGED CHANGES ({})", state.git_status.staged.len()))
+                        .size(11.0)
+                        .strong()
+                        .color(p.muted_fg),
+                );
+                if ui.small_button("− All").on_hover_text("Unstage All").clicked() {
+                    pending_ops.push(GitOp::UnstageAll);
+                }
+            });
+            for entry in &state.git_status.staged {
+                scm_row(ui, &p, entry, true, &mut pending_ops, &mut open_diff);
+            }
+        }
+
+        let unstaged_total = state.git_status.unstaged.len() + state.git_status.untracked.len();
+        if unstaged_total > 0 {
+            ui.add_space(6.0);
+            ui.horizontal(|ui| {
+                ui.label(
+                    RichText::new(format!("CHANGES ({unstaged_total})"))
+                        .size(11.0)
+                        .strong()
+                        .color(p.muted_fg),
+                );
+                if ui.small_button("+ All").on_hover_text("Stage All").clicked() {
+                    pending_ops.push(GitOp::StageAll);
+                }
+            });
+            for entry in &state.git_status.unstaged {
+                scm_row(ui, &p, entry, false, &mut pending_ops, &mut open_diff);
+            }
+            for entry in &state.git_status.untracked {
+                scm_row(ui, &p, entry, false, &mut pending_ops, &mut open_diff);
+            }
+        }
+
+        if state.git_status.is_clean() {
+            ui.add_space(12.0);
+            ui.label(RichText::new("Working tree clean.").size(12.0).color(p.muted_fg));
+        }
+    });
+
+    for op in pending_ops {
+        spawn_git_op(state, op);
+    }
+    if let Some((rel, staged)) = open_diff {
+        spawn_git_diff(state, rel, staged);
+    }
+}
+
+fn scm_row(
+    ui: &mut Ui,
+    p: &crate::theme::ThemePalette,
+    entry: &GitFileChange,
+    staged: bool,
+    pending_ops: &mut Vec<GitOp>,
+    open_diff: &mut Option<(String, bool)>,
+) {
+    ui.horizontal(|ui| {
+        let name = std::path::Path::new(&entry.path)
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| entry.path.clone());
+        let label_resp = ui.add(
+            egui::Label::new(RichText::new(name).size(12.0).color(p.git_state_color(entry.state)))
+                .sense(Sense::click()),
+        );
+        if label_resp.on_hover_text(&entry.path).clicked() {
+            *open_diff = Some((entry.path.clone(), staged));
+        }
+
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            ui.label(
+                RichText::new(entry.state.short_label())
+                    .size(10.5)
+                    .monospace()
+                    .color(p.git_state_color(entry.state)),
+            );
+            if staged {
+                if ui.small_button("−").on_hover_text("Unstage").clicked() {
+                    pending_ops.push(GitOp::Unstage(entry.path.clone()));
+                }
+            } else {
+                if ui.small_button("+").on_hover_text("Stage").clicked() {
+                    pending_ops.push(GitOp::Stage(entry.path.clone()));
+                }
+                if !matches!(entry.state, vsr_git::GitFileState::Untracked)
+                    && ui.small_button("↺").on_hover_text("Discard Changes").clicked()
+                {
+                    pending_ops.push(GitOp::Discard(entry.path.clone()));
+                }
+            }
+        });
+    });
+}
+
+fn show_debug(state: &mut VsrAppState, ui: &mut Ui) {
+    let p = state.palette.clone();
+    header_bar(ui, &p, "RUN AND DEBUG", |_| {});
+
+    egui::Frame::new()
+        .inner_margin(egui::Margin::symmetric(12, 8))
+        .show(ui, |ui| {
+            ui.label(RichText::new("DAP Session Foundation").size(12.0).strong().color(p.foreground));
+            ui.label(
+                RichText::new(&state.debug.status_message)
+                    .size(11.5)
+                    .color(p.muted_fg),
+            );
+            ui.add_space(8.0);
+
+            ui.label(RichText::new("Adapter command").size(11.0).color(p.muted_fg));
+            ui.add(
+                egui::TextEdit::singleline(&mut state.debug.selected_adapter)
+                    .desired_width(f32::INFINITY),
+            );
+
+            ui.add_space(4.0);
+            ui.label(RichText::new("Program path").size(11.0).color(p.muted_fg));
+            ui.add(
+                egui::TextEdit::singleline(&mut state.debug.program_path)
+                    .hint_text("./target/debug/my-app")
+                    .desired_width(f32::INFINITY),
+            );
+
+            ui.add_space(6.0);
+            ui.horizontal(|ui| {
+                let adapter_found = vsr_lsp::find_in_path(&state.debug.selected_adapter).is_some();
+                if ui.button("Start").clicked() {
+                    if !adapter_found {
+                        let msg = format!(
+                            "Adapter '{}' not found on PATH (install lldb-dap/codelldb/debugpy).",
+                            state.debug.selected_adapter
+                        );
+                        state.debug.status_message = msg.clone();
+                        state.debug.console_lines.push(msg);
+                    } else {
+                        let msg = format!(
+                            "Adapter '{}' detected. Full interactive DAP step UI is planned for Phase 2.",
+                            state.debug.selected_adapter
+                        );
+                        state.debug.status_message = msg.clone();
+                        state.debug.console_lines.push(msg);
+                        state.panel_visible = true;
+                        state.active_panel_tab = PanelTab::DebugConsole;
+                    }
+                }
+                if ui.button("Stop").clicked() {
+                    state.debug.running = false;
+                    state.debug.status_message = "Stopped".to_owned();
+                }
+            });
+
+            ui.add_space(10.0);
+            ui.label(RichText::new("DETECTED ADAPTERS").size(10.5).strong().color(p.muted_fg));
+            for adapter in ["lldb-dap", "codelldb", "gdb", "debugpy"] {
+                let ok = vsr_lsp::find_in_path(adapter).is_some();
+                let color = if ok { p.git_added } else { p.muted_fg };
+                let label = if ok { "found" } else { "missing" };
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new(adapter).size(12.0).monospace());
+                    ui.label(RichText::new(format!("({label})")).size(11.0).color(color));
+                });
+            }
+
+            ui.add_space(10.0);
+            ui.label(RichText::new("BREAKPOINTS").size(10.5).strong().color(p.muted_fg));
+            let mut bp_count = 0;
+            for tab in &state.tabs {
+                if let crate::state::TabContent::Editor(doc) = &tab.content {
+                    for &line in &doc.breakpoints {
+                        bp_count += 1;
+                        ui.label(
+                            RichText::new(format!("{} : {}", doc.display_name(), line + 1))
+                                .size(11.5)
+                                .monospace(),
+                        );
+                    }
+                }
+            }
+            if bp_count == 0 {
+                ui.label(
+                    RichText::new("Click the editor gutter to toggle breakpoints.")
+                        .size(11.5)
+                        .color(p.muted_fg),
+                );
+            }
+        });
+}
+
+fn show_extensions(state: &mut VsrAppState, ui: &mut Ui) {
+    let p = state.palette.clone();
+    let mut refresh = false;
+    header_bar(ui, &p, "EXTENSIONS", |ui| {
+        if ui.small_button("R").on_hover_text("Rescan Extensions").clicked() {
+            refresh = true;
+        }
+    });
+
+    egui::Frame::new()
+        .inner_margin(egui::Margin::symmetric(10, 4))
+        .show(ui, |ui| {
+            ui.add(
+                egui::TextEdit::singleline(&mut state.extensions_query)
+                    .hint_text("Search discovered extensions")
+                    .desired_width(f32::INFINITY),
+            );
+            if ui
+                .checkbox(&mut state.include_vscode_extensions, "Inspect ~/.vscode/extensions (read-only)")
+                .changed()
+            {
+                refresh = true;
+            }
+            ui.label(
+                RichText::new("Note: VSRustium reads declarative package.json manifests (themes/languages/commands); JS extension host is not included.")
+                    .size(10.5)
+                    .color(p.muted_fg),
+            );
+        });
+
+    if refresh {
+        state.refresh_extensions();
+    }
+
+    let query = state.extensions_query.clone();
+    let matches: Vec<_> = state.extensions.search(&query).into_iter().cloned().collect();
+
+    ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+        if matches.is_empty() {
+            egui::Frame::new().inner_margin(egui::Margin::symmetric(12, 10)).show(ui, |ui| {
+                ui.label(
+                    RichText::new("No extensions found in registry.").size(12.0).color(p.muted_fg),
+                );
+            });
+            return;
+        }
+        for ext in matches {
+            let selected = state.extensions_selected_id.as_deref() == Some(ext.id.as_str());
+            let source_tag = match ext.source {
+                ExtensionSource::VsRustium => "native",
+                ExtensionSource::VsCodeReadOnly => "vscode",
+            };
+            let title =
+                format!("{}  v{} [{}]", ext.manifest.title(), ext.manifest.version, source_tag);
+            if ui.selectable_label(selected, RichText::new(title).size(12.0).strong()).clicked() {
+                state.extensions_selected_id = Some(ext.id.clone());
+            }
+            if selected {
+                egui::Frame::new().inner_margin(egui::Margin::symmetric(14, 2)).show(ui, |ui| {
+                    if !ext.manifest.description.is_empty() {
+                        ui.label(
+                            RichText::new(&ext.manifest.description).size(11.0).color(p.muted_fg),
+                        );
+                    }
+                    let c = &ext.manifest.contributes;
+                    ui.label(
+                        RichText::new(format!(
+                            "themes: {} | langs: {} | commands: {} | grammars: {}",
+                            c.themes.len(),
+                            c.languages.len(),
+                            c.commands.len(),
+                            c.grammars.len()
+                        ))
+                        .size(10.5)
+                        .color(p.muted_fg),
+                    );
+                });
+            }
+        }
+    });
+}

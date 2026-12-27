@@ -1,0 +1,366 @@
+//! Transaction-based undo/redo history with typing-burst coalescing and dirty tracking.
+
+use std::time::{Duration, Instant};
+
+use crate::buffer::TextBuffer;
+use crate::cursor::Cursor;
+
+/// Maximum number of undo transactions retained by default.
+pub const DEFAULT_MAX_HISTORY: usize = 1000;
+
+/// Default window for coalescing consecutive single-character typing edits.
+pub const DEFAULT_COALESCE_WINDOW: Duration = Duration::from_millis(500);
+
+/// Classification used to decide whether adjacent transactions coalesce.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EditGroup {
+    /// Single-character insertions from typing.
+    Typing,
+    /// Single-character deletions (Backspace / Delete).
+    Delete,
+    /// Clipboard paste operation (never coalesced).
+    Paste,
+    /// Multi-character or structural editor command (never coalesced).
+    Command,
+    /// Find/replace operation (never coalesced).
+    Replace,
+    /// Explicit atomic multi-edit batch (never coalesced).
+    Atomic,
+}
+
+/// One primitive text replacement anchored at a character offset in the buffer
+/// *at the moment the op is applied*.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EditOp {
+    /// Start character index in the buffer.
+    pub start_char: usize,
+    /// Exact text removed by this operation.
+    pub old_text: String,
+    /// Exact text inserted by this operation.
+    pub new_text: String,
+}
+
+impl EditOp {
+    /// Creates an edit operation replacing `old_text` at `start_char` with `new_text`.
+    pub fn new(
+        start_char: usize,
+        old_text: impl Into<String>,
+        new_text: impl Into<String>,
+    ) -> Self {
+        Self { start_char, old_text: old_text.into(), new_text: new_text.into() }
+    }
+
+    /// Creates an insertion op at `start_char`.
+    pub fn insert(start_char: usize, new_text: impl Into<String>) -> Self {
+        Self::new(start_char, String::new(), new_text)
+    }
+
+    /// Creates a deletion op removing `old_text` starting at `start_char`.
+    pub fn delete(start_char: usize, old_text: impl Into<String>) -> Self {
+        Self::new(start_char, old_text, String::new())
+    }
+
+    /// Returns the inverse operation that undoes this op.
+    pub fn inverse(&self) -> Self {
+        Self {
+            start_char: self.start_char,
+            old_text: self.new_text.clone(),
+            new_text: self.old_text.clone(),
+        }
+    }
+
+    /// Applies this operation directly to `buffer` (without line-ending rewriting).
+    pub fn apply(&self, buffer: &mut TextBuffer) {
+        let old_len = self.old_text.chars().count();
+        if old_len > 0 {
+            buffer.delete_chars(self.start_char, self.start_char + old_len);
+        }
+        if !self.new_text.is_empty() {
+            buffer.insert_char_raw(self.start_char, &self.new_text);
+        }
+    }
+
+    /// Applies the inverse of this operation to `buffer`.
+    pub fn revert(&self, buffer: &mut TextBuffer) {
+        self.inverse().apply(buffer);
+    }
+
+    /// Returns true if this op makes no change.
+    pub fn is_noop(&self) -> bool {
+        self.old_text == self.new_text
+    }
+}
+
+/// An atomic undoable edit batch storing exact forward ops and cursor snapshots.
+#[derive(Debug, Clone)]
+pub struct Transaction {
+    /// Forward edit operations applied sequentially.
+    pub ops: Vec<EditOp>,
+    /// Selections immediately before the transaction ran.
+    pub selections_before: Vec<Cursor>,
+    /// Selections immediately after the transaction ran.
+    pub selections_after: Vec<Cursor>,
+    /// Coalescing category.
+    pub group: EditGroup,
+    /// Monotonic revision id produced by this transaction.
+    pub revision_before: u64,
+    /// Monotonic revision id after this transaction.
+    pub revision_after: u64,
+    /// Wall-clock monotonic instant when recorded.
+    pub timestamp: Instant,
+}
+
+impl Transaction {
+    /// Applies all ops in forward order.
+    pub fn apply(&self, buffer: &mut TextBuffer) {
+        for op in &self.ops {
+            op.apply(buffer);
+        }
+    }
+
+    /// Reverts all ops in reverse order.
+    pub fn revert(&self, buffer: &mut TextBuffer) {
+        for op in self.ops.iter().rev() {
+            op.revert(buffer);
+        }
+    }
+}
+
+/// Undo/redo stack with dirty state tracked against a saved revision id.
+#[derive(Debug, Clone)]
+pub struct UndoHistory {
+    undo_stack: Vec<Transaction>,
+    redo_stack: Vec<Transaction>,
+    current_revision: u64,
+    saved_revision: u64,
+    next_revision_id: u64,
+    max_history: usize,
+    coalesce_window: Duration,
+    coalesce_broken: bool,
+}
+
+impl Default for UndoHistory {
+    fn default() -> Self {
+        Self::new(DEFAULT_MAX_HISTORY, DEFAULT_COALESCE_WINDOW)
+    }
+}
+
+impl UndoHistory {
+    /// Creates an empty undo history with configurable cap and coalescing window.
+    pub fn new(max_history: usize, coalesce_window: Duration) -> Self {
+        Self {
+            undo_stack: Vec::new(),
+            redo_stack: Vec::new(),
+            current_revision: 0,
+            saved_revision: 0,
+            next_revision_id: 1,
+            max_history: max_history.max(1),
+            coalesce_window,
+            coalesce_broken: false,
+        }
+    }
+
+    /// Returns the current buffer revision identifier.
+    pub fn current_revision(&self) -> u64 {
+        self.current_revision
+    }
+
+    /// Returns the revision identifier recorded on the last save.
+    pub fn saved_revision(&self) -> u64 {
+        self.saved_revision
+    }
+
+    /// Returns `true` if the current revision differs from the last saved revision.
+    pub fn is_dirty(&self) -> bool {
+        self.current_revision != self.saved_revision
+    }
+
+    /// Marks the current revision as saved and breaks any active typing burst.
+    pub fn mark_saved(&mut self) {
+        self.saved_revision = self.current_revision;
+        self.coalesce_broken = true;
+    }
+
+    /// Breaks coalescing so the next edit always starts a fresh undo step.
+    pub fn break_coalesce(&mut self) {
+        self.coalesce_broken = true;
+    }
+
+    /// Returns `true` if there is at least one transaction to undo.
+    pub fn can_undo(&self) -> bool {
+        !self.undo_stack.is_empty()
+    }
+
+    /// Returns `true` if there is at least one transaction to redo.
+    pub fn can_redo(&self) -> bool {
+        !self.redo_stack.is_empty()
+    }
+
+    /// Number of transactions currently on the undo stack.
+    pub fn undo_len(&self) -> usize {
+        self.undo_stack.len()
+    }
+
+    /// Number of transactions currently on the redo stack.
+    pub fn redo_len(&self) -> usize {
+        self.redo_stack.len()
+    }
+
+    /// Clears all undo/redo entries and marks the current state as clean.
+    pub fn clear(&mut self) {
+        self.undo_stack.clear();
+        self.redo_stack.clear();
+        self.current_revision = 0;
+        self.saved_revision = 0;
+        self.next_revision_id = 1;
+        self.coalesce_broken = false;
+    }
+
+    /// Records an already-applied transaction onto the undo stack, clearing redo.
+    pub fn push(
+        &mut self,
+        ops: Vec<EditOp>,
+        selections_before: Vec<Cursor>,
+        selections_after: Vec<Cursor>,
+        group: EditGroup,
+        now: Instant,
+    ) {
+        if ops.is_empty() || ops.iter().all(EditOp::is_noop) {
+            return;
+        }
+
+        self.redo_stack.clear();
+        let revision_before = self.current_revision;
+        let revision_after = self.next_revision_id;
+        self.next_revision_id += 1;
+        self.current_revision = revision_after;
+
+        let can_coalesce = !self.coalesce_broken
+            && self.undo_stack.last().is_some_and(|prev| {
+                can_merge_transactions(
+                    prev,
+                    self.saved_revision,
+                    &ops,
+                    group,
+                    now,
+                    self.coalesce_window,
+                )
+            });
+
+        self.coalesce_broken = false;
+
+        if can_coalesce {
+            if let Some(prev) = self.undo_stack.last_mut() {
+                prev.ops.extend(ops);
+                prev.selections_after = selections_after;
+                prev.revision_after = revision_after;
+                prev.timestamp = now;
+                return;
+            }
+        }
+
+        if self.undo_stack.len() >= self.max_history {
+            self.undo_stack.remove(0);
+        }
+
+        self.undo_stack.push(Transaction {
+            ops,
+            selections_before,
+            selections_after,
+            group,
+            revision_before,
+            revision_after,
+            timestamp: now,
+        });
+    }
+
+    /// Undoes the most recent transaction, restoring buffer text and returning the
+    /// cursor selections prior to that transaction.
+    pub fn undo(&mut self, buffer: &mut TextBuffer) -> Option<Vec<Cursor>> {
+        let tx = self.undo_stack.pop()?;
+        tx.revert(buffer);
+        self.current_revision = tx.revision_before;
+        self.coalesce_broken = true;
+        let restore = tx.selections_before.clone();
+        self.redo_stack.push(tx);
+        Some(restore)
+    }
+
+    /// Redoes the most recently undone transaction, re-applying its ops and
+    /// returning the cursor selections after that transaction.
+    pub fn redo(&mut self, buffer: &mut TextBuffer) -> Option<Vec<Cursor>> {
+        let tx = self.redo_stack.pop()?;
+        tx.apply(buffer);
+        self.current_revision = tx.revision_after;
+        self.coalesce_broken = true;
+        let restore = tx.selections_after.clone();
+        self.undo_stack.push(tx);
+        Some(restore)
+    }
+}
+
+fn can_merge_transactions(
+    prev: &Transaction,
+    saved_revision: u64,
+    next_ops: &[EditOp],
+    next_group: EditGroup,
+    now: Instant,
+    window: Duration,
+) -> bool {
+    if prev.group != next_group {
+        return false;
+    }
+    if prev.revision_after == saved_revision {
+        return false;
+    }
+    if now.saturating_duration_since(prev.timestamp) > window {
+        return false;
+    }
+    if prev.ops.is_empty() || next_ops.is_empty() {
+        return false;
+    }
+
+    match next_group {
+        EditGroup::Typing => {
+            if next_ops.len() != 1 || prev.ops.len() != 1 && !all_single_typing_burst(&prev.ops) {
+                return false;
+            }
+            let Some(last) = prev.ops.last() else {
+                return false;
+            };
+            let next = &next_ops[0];
+            if !next.old_text.is_empty() {
+                return false;
+            }
+            let new_chars: Vec<char> = next.new_text.chars().collect();
+            if new_chars.len() != 1 {
+                return false;
+            }
+            let ch = new_chars[0];
+            if ch == '\n' || ch == '\r' {
+                return false;
+            }
+            let last_end = last.start_char + last.new_text.chars().count();
+            next.start_char == last_end
+        }
+        EditGroup::Delete => {
+            if next_ops.len() != 1 {
+                return false;
+            }
+            let Some(last) = prev.ops.last() else {
+                return false;
+            };
+            let next = &next_ops[0];
+            if !next.new_text.is_empty() || next.old_text.chars().count() != 1 {
+                return false;
+            }
+            // Backspace deletes backward (start == prev.start - 1) or forward delete (same start).
+            next.start_char == last.start_char || next.start_char + 1 == last.start_char
+        }
+        EditGroup::Paste | EditGroup::Command | EditGroup::Replace | EditGroup::Atomic => false,
+    }
+}
+
+fn all_single_typing_burst(ops: &[EditOp]) -> bool {
+    ops.iter().all(|op| op.old_text.is_empty() && op.new_text.chars().count() == 1)
+}

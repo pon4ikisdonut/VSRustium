@@ -1,0 +1,30 @@
+//! Workspace filesystem layer for VSRustium.
+//!
+//! Provides:
+//! - Lazy, VS Code-sorted File Explorer tree with `globset` `files.exclude` matching
+//! - Safe atomic file writes protected by OS file locks kept live for the entire critical section
+//! - Parallel workspace content search and Quick Open file indexing (`ignore` + `rayon`)
+//! - Debounced recursive filesystem watcher (`notify` + `tokio::sync::mpsc`)
+//! - Persistent recent workspaces / bookmarks stored as JSON via `vsr-core::AppPaths`
+
+pub mod error;
+pub mod glob;
+pub mod lock;
+pub mod recent;
+pub mod search;
+pub mod tree;
+pub mod watcher;
+
+pub use error::{Result, WorkspaceError};
+pub use glob::GlobFilter;
+pub use lock::{
+    atomic_write, coordination_lock_path, create_dir, create_file, delete_entry, read_file_locked,
+    read_modify_write_locked, rename_entry, DeleteConfirmation, FileLockGuard,
+};
+pub use recent::{RecentEntry, RecentWorkspaces, DEFAULT_MAX_RECENT_WORKSPACES};
+pub use search::{
+    fuzzy_filter_files, index_workspace_files, search_workspace, FuzzyFileMatch, SearchOptions,
+    SearchResult, SearchSummary, DEFAULT_MAX_FILE_SIZE_BYTES, DEFAULT_MAX_SEARCH_RESULTS,
+};
+pub use tree::{compare_nodes, FileNode, FileTree, VisibleTreeRow};
+pub use watcher::{WatchEvent, WatchEventKind, WorkspaceWatcher, WorkspaceWatcherHandle};

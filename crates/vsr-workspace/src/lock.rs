@@ -1,0 +1,292 @@
+use crate::error::{Result, WorkspaceError};
+use fs2::FileExt;
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, Write};
+use std::path::{Path, PathBuf};
+use uuid::Uuid;
+
+/// RAII exclusive lock guard that retains the locked `File` handle for the entire critical section.
+///
+/// Dropping this guard releases the OS lock automatically; calling [`FileLockGuard::unlock`]
+/// releases it explicitly and surfaces any OS unlock error.
+#[derive(Debug)]
+pub struct FileLockGuard {
+    file: Option<File>,
+    lock_path: PathBuf,
+}
+
+impl FileLockGuard {
+    /// Acquire a blocking exclusive lock on `lock_path`, creating it if needed.
+    pub fn lock_exclusive(lock_path: &Path) -> Result<Self> {
+        let file = open_lock_file(lock_path)?;
+        file.lock_exclusive()
+            .map_err(|source| WorkspaceError::IoPath { path: lock_path.to_path_buf(), source })?;
+        Ok(Self { file: Some(file), lock_path: lock_path.to_path_buf() })
+    }
+
+    /// Attempt a non-blocking exclusive lock on `lock_path`.
+    ///
+    /// Returns [`WorkspaceError::FileLocked`] specifically when another handle or process already
+    /// holds the lock (`ErrorKind::WouldBlock`), distinguishing normal contention from I/O errors.
+    pub fn try_lock_exclusive(lock_path: &Path) -> Result<Self> {
+        let file = open_lock_file(lock_path)?;
+        match file.try_lock_exclusive() {
+            Ok(()) => Ok(Self { file: Some(file), lock_path: lock_path.to_path_buf() }),
+            Err(err) if err.kind() == io::ErrorKind::WouldBlock => {
+                Err(WorkspaceError::FileLocked(lock_path.to_path_buf()))
+            }
+            Err(source) => Err(WorkspaceError::IoPath { path: lock_path.to_path_buf(), source }),
+        }
+    }
+
+    /// Path to the coordination lock file held by this guard.
+    pub fn lock_path(&self) -> &Path {
+        &self.lock_path
+    }
+
+    /// Explicitly release the lock and propagate any OS error.
+    pub fn unlock(mut self) -> Result<()> {
+        if let Some(file) = self.file.take() {
+            FileExt::unlock(&file).map_err(|source| WorkspaceError::IoPath {
+                path: self.lock_path.clone(),
+                source,
+            })?;
+        }
+        Ok(())
+    }
+}
+
+impl Drop for FileLockGuard {
+    fn drop(&mut self) {
+        if let Some(file) = self.file.take() {
+            let _ = FileExt::unlock(&file);
+        }
+    }
+}
+
+fn open_lock_file(lock_path: &Path) -> Result<File> {
+    if let Some(parent) = lock_path.parent() {
+        if !parent.as_os_str().is_empty() {
+            fs::create_dir_all(parent)
+                .map_err(|source| WorkspaceError::IoPath { path: parent.to_path_buf(), source })?;
+        }
+    }
+    OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(lock_path)
+        .map_err(|source| WorkspaceError::IoPath { path: lock_path.to_path_buf(), source })
+}
+
+/// Compute a stable sidecar lock-file path for `target`.
+///
+/// Keeping the coordination lock file separate from `target` ensures atomic temp-file renames
+/// replace only the payload file while the lock file inode stays stable across writers.
+pub fn coordination_lock_path(target: &Path) -> PathBuf {
+    let canonical = fs::canonicalize(target).unwrap_or_else(|_| {
+        let abs = if target.is_absolute() {
+            target.to_path_buf()
+        } else {
+            std::env::current_dir()
+                .map(|cwd| cwd.join(target))
+                .unwrap_or_else(|_| target.to_path_buf())
+        };
+        if let (Some(parent), Some(name)) = (abs.parent(), abs.file_name()) {
+            fs::canonicalize(parent).map(|p| p.join(name)).unwrap_or(abs)
+        } else {
+            abs
+        }
+    });
+
+    let digest = fnv1a_64_path(&canonical);
+    std::env::temp_dir().join("vsrustium-locks").join(format!("{digest:016x}.lock"))
+}
+
+fn fnv1a_64_path(path: &Path) -> u64 {
+    #[cfg(unix)]
+    let bytes = {
+        use std::os::unix::ffi::OsStrExt;
+        path.as_os_str().as_bytes()
+    };
+    #[cfg(not(unix))]
+    let owned = path.to_string_lossy().into_owned();
+    #[cfg(not(unix))]
+    let bytes = owned.as_bytes();
+
+    const OFFSET_BASIS: u64 = 0xcbf2_9ce4_8422_2325;
+    const PRIME: u64 = 0x0100_0000_01b3;
+    let mut hash = OFFSET_BASIS;
+    for &b in bytes {
+        hash ^= u64::from(b);
+        hash = hash.wrapping_mul(PRIME);
+    }
+    hash
+}
+
+/// Atomically write `content` to `path` while holding an exclusive coordination lock for the
+/// entire write, sync, permission-copy, and rename cycle.
+///
+/// If writing or syncing fails, the temporary file is removed and the original target file is left
+/// completely intact.
+pub fn atomic_write(path: &Path, content: &[u8]) -> Result<()> {
+    let lock_path = coordination_lock_path(path);
+    let _guard = FileLockGuard::lock_exclusive(&lock_path)?;
+    atomic_write_while_locked(path, content)
+}
+
+/// Atomically write `content` to `path`, assuming the caller already holds the appropriate lock.
+fn atomic_write_while_locked(path: &Path, content: &[u8]) -> Result<()> {
+    let parent =
+        path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or_else(|| Path::new("."));
+
+    fs::create_dir_all(parent)
+        .map_err(|source| WorkspaceError::IoPath { path: parent.to_path_buf(), source })?;
+
+    let existing_perms = fs::metadata(path).ok().map(|m| m.permissions());
+    let file_name = path.file_name().and_then(|n| n.to_str()).unwrap_or("file");
+    let tmp_path = parent.join(format!(".{file_name}.{}.vsrtmp", Uuid::new_v4()));
+
+    let write_res = (|| -> Result<()> {
+        let mut tmp = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp_path)
+            .map_err(|source| WorkspaceError::IoPath { path: tmp_path.clone(), source })?;
+
+        tmp.write_all(content)
+            .map_err(|source| WorkspaceError::IoPath { path: tmp_path.clone(), source })?;
+        tmp.sync_all()
+            .map_err(|source| WorkspaceError::IoPath { path: tmp_path.clone(), source })?;
+
+        if let Some(perms) = existing_perms {
+            let _ = tmp.set_permissions(perms);
+        }
+        drop(tmp);
+
+        fs::rename(&tmp_path, path)
+            .map_err(|source| WorkspaceError::IoPath { path: path.to_path_buf(), source })?;
+
+        // Best-effort directory fsync for durability on POSIX filesystems.
+        if let Ok(dir) = File::open(parent) {
+            let _ = dir.sync_all();
+        }
+        Ok(())
+    })();
+
+    if write_res.is_err() {
+        let _ = fs::remove_file(&tmp_path);
+    }
+
+    write_res
+}
+
+/// Read a file while holding its coordination lock.
+pub fn read_file_locked(path: &Path) -> Result<Vec<u8>> {
+    let lock_path = coordination_lock_path(path);
+    let _guard = FileLockGuard::lock_exclusive(&lock_path)?;
+    fs::read(path).map_err(|source| WorkspaceError::IoPath { path: path.to_path_buf(), source })
+}
+
+/// Perform a read-modify-write cycle under a single uninterrupted exclusive file lock.
+pub fn read_modify_write_locked<F>(path: &Path, mutate: F) -> Result<()>
+where
+    F: FnOnce(&[u8]) -> Result<Vec<u8>>,
+{
+    let lock_path = coordination_lock_path(path);
+    let _guard = FileLockGuard::lock_exclusive(&lock_path)?;
+    let existing = match fs::read(path) {
+        Ok(bytes) => bytes,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Vec::new(),
+        Err(source) => {
+            return Err(WorkspaceError::IoPath { path: path.to_path_buf(), source });
+        }
+    };
+    let updated = mutate(&existing)?;
+    atomic_write_while_locked(path, &updated)
+}
+
+/// Create a new file with `content`, failing with [`WorkspaceError::AlreadyExists`] if it exists.
+pub fn create_file(path: &Path, content: &[u8]) -> Result<()> {
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            fs::create_dir_all(parent)
+                .map_err(|source| WorkspaceError::IoPath { path: parent.to_path_buf(), source })?;
+        }
+    }
+    let lock_path = coordination_lock_path(path);
+    let _guard = FileLockGuard::lock_exclusive(&lock_path)?;
+
+    let mut file =
+        OpenOptions::new().write(true).create_new(true).open(path).map_err(|source| {
+            if source.kind() == io::ErrorKind::AlreadyExists {
+                WorkspaceError::AlreadyExists(path.to_path_buf())
+            } else {
+                WorkspaceError::IoPath { path: path.to_path_buf(), source }
+            }
+        })?;
+    file.write_all(content)
+        .map_err(|source| WorkspaceError::IoPath { path: path.to_path_buf(), source })?;
+    file.sync_all()
+        .map_err(|source| WorkspaceError::IoPath { path: path.to_path_buf(), source })?;
+    Ok(())
+}
+
+/// Create a directory (including missing parent directories).
+pub fn create_dir(path: &Path) -> Result<()> {
+    if path.exists() {
+        return Err(WorkspaceError::AlreadyExists(path.to_path_buf()));
+    }
+    fs::create_dir_all(path)
+        .map_err(|source| WorkspaceError::IoPath { path: path.to_path_buf(), source })
+}
+
+/// Safely rename a file or directory, refusing to overwrite an existing destination unless
+/// `overwrite` is `true`.
+pub fn rename_entry(from: &Path, to: &Path, overwrite: bool) -> Result<()> {
+    if !from.exists() {
+        return Err(WorkspaceError::NotFound(from.to_path_buf()));
+    }
+    if to.exists() && !overwrite {
+        return Err(WorkspaceError::AlreadyExists(to.to_path_buf()));
+    }
+    if let Some(parent) = to.parent() {
+        if !parent.as_os_str().is_empty() {
+            fs::create_dir_all(parent)
+                .map_err(|source| WorkspaceError::IoPath { path: parent.to_path_buf(), source })?;
+        }
+    }
+    fs::rename(from, to).map_err(|source| WorkspaceError::IoPath { path: to.to_path_buf(), source })
+}
+
+/// Explicit confirmation required before deleting filesystem entries.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DeleteConfirmation {
+    /// Safety sentinel: refuses to delete anything.
+    Unconfirmed,
+    /// User explicitly confirmed deletion.
+    Confirmed,
+}
+
+/// Delete a file or directory only when [`DeleteConfirmation::Confirmed`] is provided.
+pub fn delete_entry(path: &Path, confirmation: DeleteConfirmation) -> Result<()> {
+    if confirmation != DeleteConfirmation::Confirmed {
+        return Err(WorkspaceError::DeleteNotConfirmed(path.to_path_buf()));
+    }
+    let meta = fs::symlink_metadata(path).map_err(|source| {
+        if source.kind() == io::ErrorKind::NotFound {
+            WorkspaceError::NotFound(path.to_path_buf())
+        } else {
+            WorkspaceError::IoPath { path: path.to_path_buf(), source }
+        }
+    })?;
+
+    if meta.is_dir() && !meta.file_type().is_symlink() {
+        fs::remove_dir_all(path)
+            .map_err(|source| WorkspaceError::IoPath { path: path.to_path_buf(), source })
+    } else {
+        fs::remove_file(path)
+            .map_err(|source| WorkspaceError::IoPath { path: path.to_path_buf(), source })
+    }
+}

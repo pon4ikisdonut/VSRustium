@@ -1,0 +1,82 @@
+[workspace]
+members = ["crates/*"]
+resolver = "2"
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.82"
+authors = ["VSRustium contributors"]
+license = "MIT"
+repository = "https://github.com/pon4ikisdonut/VSRustium"
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+
+[workspace.lints.clippy]
+all = { level = "warn", priority = -1 }
+
+[workspace.dependencies]
+# Internal workspace crates
+vsr-core = { path = "crates/vsr-core" }
+vsr-config = { path = "crates/vsr-config" }
+vsr-editor = { path = "crates/vsr-editor" }
+vsr-syntax = { path = "crates/vsr-syntax" }
+vsr-workspace = { path = "crates/vsr-workspace" }
+vsr-git = { path = "crates/vsr-git" }
+vsr-terminal = { path = "crates/vsr-terminal" }
+vsr-lsp = { path = "crates/vsr-lsp" }
+
+# Async runtime & concurrency
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time", "io-util", "io-std", "process", "fs", "signal"] }
+rayon = "1"
+
+# Serialization & errors
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+anyhow = "1"
+
+# Observability & identifiers
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+uuid = { version = "1", features = ["v4", "serde"] }
+chrono = { version = "0.4", features = ["serde"] }
+
+# Editor & syntax
+ropey = "1.6"
+tree-sitter = "0.25"
+regex = "1"
+
+# Filesystem, search & locking
+globset = "0.4"
+ignore = "0.4"
+notify = "8"
+dirs = "6"
+fs2 = "0.4"
+
+# Integrated terminal
+portable-pty = "0.9"
+vt100 = "0.15"
+
+# Native GUI & desktop integration
+eframe = "0.31"
+egui = "0.31"
+rfd = "0.15"
+arboard = "3"
+
+# Testing
+tempfile = "3"
+
+[profile.dev]
+incremental = true
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+opt-level = 2
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+strip = "symbols"

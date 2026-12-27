@@ -1,0 +1,1008 @@
+use crate::jsonc::parse_jsonc;
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+use std::path::Path;
+use vsr_core::{Result, VsrError};
+
+/// Parsed RGBA color tuple (`0..=255`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct Rgba {
+    pub r: u8,
+    pub g: u8,
+    pub b: u8,
+    pub a: u8,
+}
+
+impl Rgba {
+    #[must_use]
+    pub const fn new(r: u8, g: u8, b: u8, a: u8) -> Self {
+        Self { r, g, b, a }
+    }
+
+    #[must_use]
+    pub const fn rgb(r: u8, g: u8, b: u8) -> Self {
+        Self { r, g, b, a: 255 }
+    }
+}
+
+/// Parses CSS/VS Code hex color strings (`#RGB`, `#RGBA`, `#RRGGBB`, `#RRGGBBAA`).
+#[must_use]
+pub fn parse_hex_color(hex: &str) -> Option<Rgba> {
+    let s = hex.trim().strip_prefix('#')?;
+    match s.len() {
+        3 => {
+            let r = u8::from_str_radix(&s[0..1], 16).ok()?;
+            let g = u8::from_str_radix(&s[1..2], 16).ok()?;
+            let b = u8::from_str_radix(&s[2..3], 16).ok()?;
+            Some(Rgba::rgb(r * 17, g * 17, b * 17))
+        }
+        4 => {
+            let r = u8::from_str_radix(&s[0..1], 16).ok()?;
+            let g = u8::from_str_radix(&s[1..2], 16).ok()?;
+            let b = u8::from_str_radix(&s[2..3], 16).ok()?;
+            let a = u8::from_str_radix(&s[3..4], 16).ok()?;
+            Some(Rgba::new(r * 17, g * 17, b * 17, a * 17))
+        }
+        6 => {
+            let r = u8::from_str_radix(&s[0..2], 16).ok()?;
+            let g = u8::from_str_radix(&s[2..4], 16).ok()?;
+            let b = u8::from_str_radix(&s[4..6], 16).ok()?;
+            Some(Rgba::rgb(r, g, b))
+        }
+        8 => {
+            let r = u8::from_str_radix(&s[0..2], 16).ok()?;
+            let g = u8::from_str_radix(&s[2..4], 16).ok()?;
+            let b = u8::from_str_radix(&s[4..6], 16).ok()?;
+            let a = u8::from_str_radix(&s[6..8], 16).ok()?;
+            Some(Rgba::new(r, g, b, a))
+        }
+        _ => None,
+    }
+}
+
+/// Base theme luminance category matching VS Code `type` / `uiTheme`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum ThemeKind {
+    #[default]
+    Dark,
+    Light,
+    HighContrastDark,
+    HighContrastLight,
+}
+
+impl ThemeKind {
+    #[must_use]
+    pub const fn is_dark(self) -> bool {
+        matches!(self, Self::Dark | Self::HighContrastDark)
+    }
+}
+
+/// Resolved workbench chrome and editor colors (exact hex strings).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ThemeColors {
+    // Global chrome
+    pub foreground: String,
+    pub border: String,
+    pub focus_border: String,
+    pub accent: String,
+    pub accent_hover: String,
+    pub accent_foreground: String,
+
+    // Title bar & Command Center
+    pub title_bar_bg: String,
+    pub title_bar_fg: String,
+    pub title_bar_border: String,
+    pub command_center_bg: String,
+    pub command_center_border: String,
+
+    // Activity bar
+    pub activity_bar_bg: String,
+    pub activity_bar_fg: String,
+    pub activity_bar_inactive_fg: String,
+    pub activity_bar_border: String,
+    pub activity_bar_active_border: String,
+    pub badge_bg: String,
+    pub badge_fg: String,
+
+    // Side bar
+    pub side_bar_bg: String,
+    pub side_bar_fg: String,
+    pub side_bar_border: String,
+    pub side_bar_section_header_bg: String,
+    pub list_hover_bg: String,
+    pub list_active_selection_bg: String,
+    pub list_active_selection_fg: String,
+
+    // Tabs & Breadcrumbs
+    pub tab_bar_bg: String,
+    pub tab_active_bg: String,
+    pub tab_active_fg: String,
+    pub tab_active_border_top: String,
+    pub tab_inactive_bg: String,
+    pub tab_inactive_fg: String,
+    pub tab_border: String,
+    pub tab_modified_dot: String,
+    pub breadcrumb_fg: String,
+
+    // Editor
+    pub editor_bg: String,
+    pub editor_fg: String,
+    pub editor_cursor: String,
+    pub editor_selection_bg: String,
+    pub editor_line_highlight_bg: String,
+    pub editor_gutter_bg: String,
+    pub editor_line_number_fg: String,
+    pub editor_line_number_active_fg: String,
+    pub editor_indent_guide: String,
+    pub editor_indent_guide_active: String,
+    pub editor_find_match_bg: String,
+    pub editor_find_match_highlight_bg: String,
+    pub editor_bracket_match_bg: String,
+    pub editor_bracket_match_border: String,
+    pub editor_whitespace_fg: String,
+    pub bracket_pair_1: String,
+    pub bracket_pair_2: String,
+    pub bracket_pair_3: String,
+
+    // Diagnostics & Git gutter
+    pub error_fg: String,
+    pub warning_fg: String,
+    pub info_fg: String,
+    pub hint_fg: String,
+    pub git_added: String,
+    pub git_modified: String,
+    pub git_deleted: String,
+    pub git_untracked: String,
+    pub git_conflict: String,
+
+    // Panel / Terminal
+    pub panel_bg: String,
+    pub panel_border: String,
+    pub panel_title_active_fg: String,
+    pub panel_title_inactive_fg: String,
+    pub panel_title_active_border: String,
+    pub terminal_bg: String,
+    pub terminal_fg: String,
+    pub terminal_cursor: String,
+
+    // Status bar
+    pub status_bar_bg: String,
+    pub status_bar_fg: String,
+    pub status_bar_border: String,
+    pub status_bar_no_folder_bg: String,
+
+    // Inputs & Scrollbars
+    pub input_bg: String,
+    pub input_fg: String,
+    pub input_border: String,
+    pub scrollbar_slider_bg: String,
+    pub scrollbar_slider_hover_bg: String,
+}
+
+/// Normalized semantic syntax token colors aligned with `vsr-syntax::HighlightKind`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TokenColors {
+    pub keyword: String,
+    pub control_keyword: String,
+    pub type_name: String,
+    pub function: String,
+    pub method: String,
+    pub variable: String,
+    pub parameter: String,
+    pub property: String,
+    pub field: String,
+    pub constant: String,
+    pub number: String,
+    pub string: String,
+    pub escape: String,
+    pub comment: String,
+    pub operator: String,
+    pub punctuation: String,
+    pub attribute: String,
+    pub macro_name: String,
+    pub lifetime: String,
+    pub namespace: String,
+    pub tag: String,
+    pub regex: String,
+    pub embedded: String,
+    pub plain: String,
+}
+
+/// A raw VS Code `tokenColors` rule from a theme JSON file.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TokenColorRule {
+    pub name: Option<String>,
+    pub scope: Vec<String>,
+    pub foreground: Option<String>,
+    pub font_style: Option<String>,
+}
+
+/// A complete VS Code-compatible color theme.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ColorTheme {
+    pub id: String,
+    pub name: String,
+    pub kind: ThemeKind,
+    pub colors: ThemeColors,
+    pub token_colors: TokenColors,
+    pub raw_colors: BTreeMap<String, String>,
+    pub raw_token_rules: Vec<TokenColorRule>,
+}
+
+impl ColorTheme {
+    /// Default Dark Modern (VS Code's current default theme).
+    #[must_use]
+    pub fn dark_modern() -> Self {
+        let colors = ThemeColors {
+            foreground: "#CCCCCC".to_owned(),
+            border: "#2B2B2B".to_owned(),
+            focus_border: "#0078D4".to_owned(),
+            accent: "#0078D4".to_owned(),
+            accent_hover: "#026EC1".to_owned(),
+            accent_foreground: "#FFFFFF".to_owned(),
+
+            title_bar_bg: "#181818".to_owned(),
+            title_bar_fg: "#CCCCCC".to_owned(),
+            title_bar_border: "#2B2B2B".to_owned(),
+            command_center_bg: "#242424".to_owned(),
+            command_center_border: "#3C3C3C".to_owned(),
+
+            activity_bar_bg: "#181818".to_owned(),
+            activity_bar_fg: "#D7D7D7".to_owned(),
+            activity_bar_inactive_fg: "#868686".to_owned(),
+            activity_bar_border: "#2B2B2B".to_owned(),
+            activity_bar_active_border: "#0078D4".to_owned(),
+            badge_bg: "#0078D4".to_owned(),
+            badge_fg: "#FFFFFF".to_owned(),
+
+            side_bar_bg: "#181818".to_owned(),
+            side_bar_fg: "#CCCCCC".to_owned(),
+            side_bar_border: "#2B2B2B".to_owned(),
+            side_bar_section_header_bg: "#181818".to_owned(),
+            list_hover_bg: "#2A2D2E".to_owned(),
+            list_active_selection_bg: "#04395E".to_owned(),
+            list_active_selection_fg: "#FFFFFF".to_owned(),
+
+            tab_bar_bg: "#181818".to_owned(),
+            tab_active_bg: "#1F1F1F".to_owned(),
+            tab_active_fg: "#FFFFFF".to_owned(),
+            tab_active_border_top: "#0078D4".to_owned(),
+            tab_inactive_bg: "#181818".to_owned(),
+            tab_inactive_fg: "#9D9D9D".to_owned(),
+            tab_border: "#2B2B2B".to_owned(),
+            tab_modified_dot: "#FFFFFF".to_owned(),
+            breadcrumb_fg: "#A0A0A0".to_owned(),
+
+            editor_bg: "#1F1F1F".to_owned(),
+            editor_fg: "#CCCCCC".to_owned(),
+            editor_cursor: "#AEAFAD".to_owned(),
+            editor_selection_bg: "#264F78".to_owned(),
+            editor_line_highlight_bg: "#2A2D2E".to_owned(),
+            editor_gutter_bg: "#1F1F1F".to_owned(),
+            editor_line_number_fg: "#6E7681".to_owned(),
+            editor_line_number_active_fg: "#CCCCCC".to_owned(),
+            editor_indent_guide: "#404040".to_owned(),
+            editor_indent_guide_active: "#707070".to_owned(),
+            editor_find_match_bg: "#9E6A03".to_owned(),
+            editor_find_match_highlight_bg: "#EA5C0055".to_owned(),
+            editor_bracket_match_bg: "#0064001A".to_owned(),
+            editor_bracket_match_border: "#888888".to_owned(),
+            editor_whitespace_fg: "#404040".to_owned(),
+            bracket_pair_1: "#FFD700".to_owned(),
+            bracket_pair_2: "#DA70D6".to_owned(),
+            bracket_pair_3: "#179FFF".to_owned(),
+
+            error_fg: "#F85149".to_owned(),
+            warning_fg: "#CCA700".to_owned(),
+            info_fg: "#3794FF".to_owned(),
+            hint_fg: "#EEEEEEB3".to_owned(),
+            git_added: "#2EA043".to_owned(),
+            git_modified: "#0078D4".to_owned(),
+            git_deleted: "#F85149".to_owned(),
+            git_untracked: "#73C991".to_owned(),
+            git_conflict: "#E4676B".to_owned(),
+
+            panel_bg: "#181818".to_owned(),
+            panel_border: "#2B2B2B".to_owned(),
+            panel_title_active_fg: "#CCCCCC".to_owned(),
+            panel_title_inactive_fg: "#9D9D9D".to_owned(),
+            panel_title_active_border: "#0078D4".to_owned(),
+            terminal_bg: "#181818".to_owned(),
+            terminal_fg: "#CCCCCC".to_owned(),
+            terminal_cursor: "#CCCCCC".to_owned(),
+
+            status_bar_bg: "#181818".to_owned(),
+            status_bar_fg: "#CCCCCC".to_owned(),
+            status_bar_border: "#2B2B2B".to_owned(),
+            status_bar_no_folder_bg: "#1F1F1F".to_owned(),
+
+            input_bg: "#313131".to_owned(),
+            input_fg: "#CCCCCC".to_owned(),
+            input_border: "#3C3C3C".to_owned(),
+            scrollbar_slider_bg: "#79797966".to_owned(),
+            scrollbar_slider_hover_bg: "#646464B3".to_owned(),
+        };
+
+        Self {
+            id: "dark-modern".to_owned(),
+            name: "Default Dark Modern".to_owned(),
+            kind: ThemeKind::Dark,
+            token_colors: dark_plus_tokens(),
+            raw_colors: build_raw_colors(&colors),
+            colors,
+            raw_token_rules: Vec::new(),
+        }
+    }
+
+    /// Classic VS Code Dark+ theme.
+    #[must_use]
+    pub fn dark_plus() -> Self {
+        let colors = ThemeColors {
+            foreground: "#CCCCCC".to_owned(),
+            border: "#333333".to_owned(),
+            focus_border: "#007FD4".to_owned(),
+            accent: "#007ACC".to_owned(),
+            accent_hover: "#1177BB".to_owned(),
+            accent_foreground: "#FFFFFF".to_owned(),
+
+            title_bar_bg: "#3C3C3C".to_owned(),
+            title_bar_fg: "#CCCCCC".to_owned(),
+            title_bar_border: "#333333".to_owned(),
+            command_center_bg: "#454545".to_owned(),
+            command_center_border: "#5A5A5A".to_owned(),
+
+            activity_bar_bg: "#333333".to_owned(),
+            activity_bar_fg: "#FFFFFF".to_owned(),
+            activity_bar_inactive_fg: "#FFFFFF66".to_owned(),
+            activity_bar_border: "#333333".to_owned(),
+            activity_bar_active_border: "#FFFFFF".to_owned(),
+            badge_bg: "#007ACC".to_owned(),
+            badge_fg: "#FFFFFF".to_owned(),
+
+            side_bar_bg: "#252526".to_owned(),
+            side_bar_fg: "#CCCCCC".to_owned(),
+            side_bar_border: "#333333".to_owned(),
+            side_bar_section_header_bg: "#252526".to_owned(),
+            list_hover_bg: "#2A2D2E".to_owned(),
+            list_active_selection_bg: "#04395E".to_owned(),
+            list_active_selection_fg: "#FFFFFF".to_owned(),
+
+            tab_bar_bg: "#252526".to_owned(),
+            tab_active_bg: "#1E1E1E".to_owned(),
+            tab_active_fg: "#FFFFFF".to_owned(),
+            tab_active_border_top: "#007ACC".to_owned(),
+            tab_inactive_bg: "#2D2D2D".to_owned(),
+            tab_inactive_fg: "#FFFFFF80".to_owned(),
+            tab_border: "#252526".to_owned(),
+            tab_modified_dot: "#FFFFFF".to_owned(),
+            breadcrumb_fg: "#A0A0A0".to_owned(),
+
+            editor_bg: "#1E1E1E".to_owned(),
+            editor_fg: "#D4D4D4".to_owned(),
+            editor_cursor: "#AEAFAD".to_owned(),
+            editor_selection_bg: "#264F78".to_owned(),
+            editor_line_highlight_bg: "#2A2D2E".to_owned(),
+            editor_gutter_bg: "#1E1E1E".to_owned(),
+            editor_line_number_fg: "#858585".to_owned(),
+            editor_line_number_active_fg: "#C6C6C6".to_owned(),
+            editor_indent_guide: "#404040".to_owned(),
+            editor_indent_guide_active: "#707070".to_owned(),
+            editor_find_match_bg: "#515C6A".to_owned(),
+            editor_find_match_highlight_bg: "#EA5C0055".to_owned(),
+            editor_bracket_match_bg: "#0064001A".to_owned(),
+            editor_bracket_match_border: "#888888".to_owned(),
+            editor_whitespace_fg: "#404040".to_owned(),
+            bracket_pair_1: "#FFD700".to_owned(),
+            bracket_pair_2: "#DA70D6".to_owned(),
+            bracket_pair_3: "#179FFF".to_owned(),
+
+            error_fg: "#F48771".to_owned(),
+            warning_fg: "#CCA700".to_owned(),
+            info_fg: "#75BEFF".to_owned(),
+            hint_fg: "#EEEEEEB3".to_owned(),
+            git_added: "#487E02".to_owned(),
+            git_modified: "#1B81A8".to_owned(),
+            git_deleted: "#F14C4C".to_owned(),
+            git_untracked: "#73C991".to_owned(),
+            git_conflict: "#E4676B".to_owned(),
+
+            panel_bg: "#1E1E1E".to_owned(),
+            panel_border: "#80808059".to_owned(),
+            panel_title_active_fg: "#E7E7E7".to_owned(),
+            panel_title_inactive_fg: "#E7E7E799".to_owned(),
+            panel_title_active_border: "#E7E7E7".to_owned(),
+            terminal_bg: "#1E1E1E".to_owned(),
+            terminal_fg: "#CCCCCC".to_owned(),
+            terminal_cursor: "#CCCCCC".to_owned(),
+
+            status_bar_bg: "#007ACC".to_owned(),
+            status_bar_fg: "#FFFFFF".to_owned(),
+            status_bar_border: "#007ACC".to_owned(),
+            status_bar_no_folder_bg: "#68217A".to_owned(),
+
+            input_bg: "#3C3C3C".to_owned(),
+            input_fg: "#CCCCCC".to_owned(),
+            input_border: "#3C3C3C".to_owned(),
+            scrollbar_slider_bg: "#79797966".to_owned(),
+            scrollbar_slider_hover_bg: "#646464B3".to_owned(),
+        };
+
+        Self {
+            id: "dark-plus".to_owned(),
+            name: "Default Dark+".to_owned(),
+            kind: ThemeKind::Dark,
+            token_colors: dark_plus_tokens(),
+            raw_colors: build_raw_colors(&colors),
+            colors,
+            raw_token_rules: Vec::new(),
+        }
+    }
+
+    /// VS Code Light Modern theme.
+    #[must_use]
+    pub fn light_modern() -> Self {
+        let colors = ThemeColors {
+            foreground: "#3B3B3B".to_owned(),
+            border: "#E5E5E5".to_owned(),
+            focus_border: "#005FB8".to_owned(),
+            accent: "#005FB8".to_owned(),
+            accent_hover: "#0258A8".to_owned(),
+            accent_foreground: "#FFFFFF".to_owned(),
+
+            title_bar_bg: "#F8F8F8".to_owned(),
+            title_bar_fg: "#1E1E1E".to_owned(),
+            title_bar_border: "#E5E5E5".to_owned(),
+            command_center_bg: "#F0F0F0".to_owned(),
+            command_center_border: "#CECECE".to_owned(),
+
+            activity_bar_bg: "#F8F8F8".to_owned(),
+            activity_bar_fg: "#1F1F1F".to_owned(),
+            activity_bar_inactive_fg: "#616161".to_owned(),
+            activity_bar_border: "#E5E5E5".to_owned(),
+            activity_bar_active_border: "#005FB8".to_owned(),
+            badge_bg: "#005FB8".to_owned(),
+            badge_fg: "#FFFFFF".to_owned(),
+
+            side_bar_bg: "#F8F8F8".to_owned(),
+            side_bar_fg: "#3B3B3B".to_owned(),
+            side_bar_border: "#E5E5E5".to_owned(),
+            side_bar_section_header_bg: "#F8F8F8".to_owned(),
+            list_hover_bg: "#F2F2F2".to_owned(),
+            list_active_selection_bg: "#E8E8E8".to_owned(),
+            list_active_selection_fg: "#000000".to_owned(),
+
+            tab_bar_bg: "#F8F8F8".to_owned(),
+            tab_active_bg: "#FFFFFF".to_owned(),
+            tab_active_fg: "#3B3B3B".to_owned(),
+            tab_active_border_top: "#005FB8".to_owned(),
+            tab_inactive_bg: "#F8F8F8".to_owned(),
+            tab_inactive_fg: "#868686".to_owned(),
+            tab_border: "#E5E5E5".to_owned(),
+            tab_modified_dot: "#005FB8".to_owned(),
+            breadcrumb_fg: "#616161".to_owned(),
+
+            editor_bg: "#FFFFFF".to_owned(),
+            editor_fg: "#3B3B3B".to_owned(),
+            editor_cursor: "#000000".to_owned(),
+            editor_selection_bg: "#ADD6FF".to_owned(),
+            editor_line_highlight_bg: "#F3F3F3".to_owned(),
+            editor_gutter_bg: "#FFFFFF".to_owned(),
+            editor_line_number_fg: "#6E7681".to_owned(),
+            editor_line_number_active_fg: "#171184".to_owned(),
+            editor_indent_guide: "#D3D3D3".to_owned(),
+            editor_indent_guide_active: "#939393".to_owned(),
+            editor_find_match_bg: "#A8AC94".to_owned(),
+            editor_find_match_highlight_bg: "#EA5C0055".to_owned(),
+            editor_bracket_match_bg: "#0064001A".to_owned(),
+            editor_bracket_match_border: "#B9B9B9".to_owned(),
+            editor_whitespace_fg: "#D3D3D3".to_owned(),
+            bracket_pair_1: "#0431FA".to_owned(),
+            bracket_pair_2: "#319331".to_owned(),
+            bracket_pair_3: "#7B3814".to_owned(),
+
+            error_fg: "#E51400".to_owned(),
+            warning_fg: "#BF8803".to_owned(),
+            info_fg: "#1A85FF".to_owned(),
+            hint_fg: "#6C6C6C".to_owned(),
+            git_added: "#2EA043".to_owned(),
+            git_modified: "#005FB8".to_owned(),
+            git_deleted: "#E51400".to_owned(),
+            git_untracked: "#007100".to_owned(),
+            git_conflict: "#AD0707".to_owned(),
+
+            panel_bg: "#F8F8F8".to_owned(),
+            panel_border: "#E5E5E5".to_owned(),
+            panel_title_active_fg: "#3B3B3B".to_owned(),
+            panel_title_inactive_fg: "#868686".to_owned(),
+            panel_title_active_border: "#005FB8".to_owned(),
+            terminal_bg: "#FFFFFF".to_owned(),
+            terminal_fg: "#3B3B3B".to_owned(),
+            terminal_cursor: "#000000".to_owned(),
+
+            status_bar_bg: "#F8F8F8".to_owned(),
+            status_bar_fg: "#3B3B3B".to_owned(),
+            status_bar_border: "#E5E5E5".to_owned(),
+            status_bar_no_folder_bg: "#F8F8F8".to_owned(),
+
+            input_bg: "#FFFFFF".to_owned(),
+            input_fg: "#3B3B3B".to_owned(),
+            input_border: "#CECECE".to_owned(),
+            scrollbar_slider_bg: "#64646466".to_owned(),
+            scrollbar_slider_hover_bg: "#646464B3".to_owned(),
+        };
+
+        let token_colors = TokenColors {
+            keyword: "#0000FF".to_owned(),
+            control_keyword: "#AF00DB".to_owned(),
+            type_name: "#267F99".to_owned(),
+            function: "#795E26".to_owned(),
+            method: "#795E26".to_owned(),
+            variable: "#001080".to_owned(),
+            parameter: "#001080".to_owned(),
+            property: "#001080".to_owned(),
+            field: "#001080".to_owned(),
+            constant: "#0070C1".to_owned(),
+            number: "#098658".to_owned(),
+            string: "#A31515".to_owned(),
+            escape: "#EE0000".to_owned(),
+            comment: "#008000".to_owned(),
+            operator: "#000000".to_owned(),
+            punctuation: "#3B3B3B".to_owned(),
+            attribute: "#267F99".to_owned(),
+            macro_name: "#795E26".to_owned(),
+            lifetime: "#0000FF".to_owned(),
+            namespace: "#267F99".to_owned(),
+            tag: "#800000".to_owned(),
+            regex: "#811F3F".to_owned(),
+            embedded: "#0000FF".to_owned(),
+            plain: "#000000".to_owned(),
+        };
+
+        Self {
+            id: "light-modern".to_owned(),
+            name: "Default Light Modern".to_owned(),
+            kind: ThemeKind::Light,
+            token_colors,
+            raw_colors: build_raw_colors(&colors),
+            colors,
+            raw_token_rules: Vec::new(),
+        }
+    }
+
+    /// VS Code High Contrast Dark theme.
+    #[must_use]
+    pub fn high_contrast_dark() -> Self {
+        let colors = ThemeColors {
+            foreground: "#FFFFFF".to_owned(),
+            border: "#6FC3DF".to_owned(),
+            focus_border: "#F38518".to_owned(),
+            accent: "#6FC3DF".to_owned(),
+            accent_hover: "#9CDCF0".to_owned(),
+            accent_foreground: "#000000".to_owned(),
+
+            title_bar_bg: "#000000".to_owned(),
+            title_bar_fg: "#FFFFFF".to_owned(),
+            title_bar_border: "#6FC3DF".to_owned(),
+            command_center_bg: "#000000".to_owned(),
+            command_center_border: "#6FC3DF".to_owned(),
+
+            activity_bar_bg: "#000000".to_owned(),
+            activity_bar_fg: "#FFFFFF".to_owned(),
+            activity_bar_inactive_fg: "#FFFFFF".to_owned(),
+            activity_bar_border: "#6FC3DF".to_owned(),
+            activity_bar_active_border: "#F38518".to_owned(),
+            badge_bg: "#000000".to_owned(),
+            badge_fg: "#FFFFFF".to_owned(),
+
+            side_bar_bg: "#000000".to_owned(),
+            side_bar_fg: "#FFFFFF".to_owned(),
+            side_bar_border: "#6FC3DF".to_owned(),
+            side_bar_section_header_bg: "#000000".to_owned(),
+            list_hover_bg: "#000000".to_owned(),
+            list_active_selection_bg: "#000000".to_owned(),
+            list_active_selection_fg: "#FFFFFF".to_owned(),
+
+            tab_bar_bg: "#000000".to_owned(),
+            tab_active_bg: "#000000".to_owned(),
+            tab_active_fg: "#FFFFFF".to_owned(),
+            tab_active_border_top: "#F38518".to_owned(),
+            tab_inactive_bg: "#000000".to_owned(),
+            tab_inactive_fg: "#FFFFFF".to_owned(),
+            tab_border: "#6FC3DF".to_owned(),
+            tab_modified_dot: "#F38518".to_owned(),
+            breadcrumb_fg: "#FFFFFF".to_owned(),
+
+            editor_bg: "#000000".to_owned(),
+            editor_fg: "#FFFFFF".to_owned(),
+            editor_cursor: "#FFFFFF".to_owned(),
+            editor_selection_bg: "#FFFFFF".to_owned(),
+            editor_line_highlight_bg: "#000000".to_owned(),
+            editor_gutter_bg: "#000000".to_owned(),
+            editor_line_number_fg: "#FFFFFF".to_owned(),
+            editor_line_number_active_fg: "#F38518".to_owned(),
+            editor_indent_guide: "#6FC3DF".to_owned(),
+            editor_indent_guide_active: "#F38518".to_owned(),
+            editor_find_match_bg: "#000000".to_owned(),
+            editor_find_match_highlight_bg: "#F3851880".to_owned(),
+            editor_bracket_match_bg: "#000000".to_owned(),
+            editor_bracket_match_border: "#00FF00".to_owned(),
+            editor_whitespace_fg: "#7C7C7C".to_owned(),
+            bracket_pair_1: "#FFD700".to_owned(),
+            bracket_pair_2: "#DA70D6".to_owned(),
+            bracket_pair_3: "#87CEFA".to_owned(),
+
+            error_fg: "#F48771".to_owned(),
+            warning_fg: "#FFD370".to_owned(),
+            info_fg: "#6FC3DF".to_owned(),
+            hint_fg: "#FFFFFF".to_owned(),
+            git_added: "#4EBA6F".to_owned(),
+            git_modified: "#6FC3DF".to_owned(),
+            git_deleted: "#F48771".to_owned(),
+            git_untracked: "#73C991".to_owned(),
+            git_conflict: "#F48771".to_owned(),
+
+            panel_bg: "#000000".to_owned(),
+            panel_border: "#6FC3DF".to_owned(),
+            panel_title_active_fg: "#FFFFFF".to_owned(),
+            panel_title_inactive_fg: "#FFFFFF99".to_owned(),
+            panel_title_active_border: "#F38518".to_owned(),
+            terminal_bg: "#000000".to_owned(),
+            terminal_fg: "#FFFFFF".to_owned(),
+            terminal_cursor: "#FFFFFF".to_owned(),
+
+            status_bar_bg: "#000000".to_owned(),
+            status_bar_fg: "#FFFFFF".to_owned(),
+            status_bar_border: "#6FC3DF".to_owned(),
+            status_bar_no_folder_bg: "#000000".to_owned(),
+
+            input_bg: "#000000".to_owned(),
+            input_fg: "#FFFFFF".to_owned(),
+            input_border: "#6FC3DF".to_owned(),
+            scrollbar_slider_bg: "#6FC3DF99".to_owned(),
+            scrollbar_slider_hover_bg: "#6FC3DF".to_owned(),
+        };
+
+        let token_colors = TokenColors {
+            keyword: "#569CD6".to_owned(),
+            control_keyword: "#C586C0".to_owned(),
+            type_name: "#4EC9B0".to_owned(),
+            function: "#DCDCAA".to_owned(),
+            method: "#DCDCAA".to_owned(),
+            variable: "#9CDCFE".to_owned(),
+            parameter: "#9CDCFE".to_owned(),
+            property: "#9CDCFE".to_owned(),
+            field: "#9CDCFE".to_owned(),
+            constant: "#4FC1FF".to_owned(),
+            number: "#B5CEA8".to_owned(),
+            string: "#CE9178".to_owned(),
+            escape: "#D7BA7D".to_owned(),
+            comment: "#7CA668".to_owned(),
+            operator: "#D4D4D4".to_owned(),
+            punctuation: "#FFFFFF".to_owned(),
+            attribute: "#4EC9B0".to_owned(),
+            macro_name: "#569CD6".to_owned(),
+            lifetime: "#569CD6".to_owned(),
+            namespace: "#4EC9B0".to_owned(),
+            tag: "#569CD6".to_owned(),
+            regex: "#D16969".to_owned(),
+            embedded: "#569CD6".to_owned(),
+            plain: "#FFFFFF".to_owned(),
+        };
+
+        Self {
+            id: "hc-black".to_owned(),
+            name: "Default High Contrast Dark".to_owned(),
+            kind: ThemeKind::HighContrastDark,
+            token_colors,
+            raw_colors: build_raw_colors(&colors),
+            colors,
+            raw_token_rules: Vec::new(),
+        }
+    }
+
+    /// Looks up a raw VS Code color key (e.g. `"editor.background"`).
+    #[must_use]
+    pub fn raw_color(&self, key: &str) -> Option<&str> {
+        self.raw_colors.get(key).map(String::as_str)
+    }
+
+    /// Parses a hex color string from this theme into [`Rgba`].
+    #[must_use]
+    pub fn rgba(hex: &str) -> Rgba {
+        parse_hex_color(hex).unwrap_or(Rgba::rgb(204, 204, 204))
+    }
+}
+
+fn dark_plus_tokens() -> TokenColors {
+    TokenColors {
+        keyword: "#569CD6".to_owned(),
+        control_keyword: "#C586C0".to_owned(),
+        type_name: "#4EC9B0".to_owned(),
+        function: "#DCDCAA".to_owned(),
+        method: "#DCDCAA".to_owned(),
+        variable: "#9CDCFE".to_owned(),
+        parameter: "#9CDCFE".to_owned(),
+        property: "#9CDCFE".to_owned(),
+        field: "#9CDCFE".to_owned(),
+        constant: "#4FC1FF".to_owned(),
+        number: "#B5CEA8".to_owned(),
+        string: "#CE9178".to_owned(),
+        escape: "#D7BA7D".to_owned(),
+        comment: "#6A9955".to_owned(),
+        operator: "#D4D4D4".to_owned(),
+        punctuation: "#D4D4D4".to_owned(),
+        attribute: "#9CDCFE".to_owned(),
+        macro_name: "#569CD6".to_owned(),
+        lifetime: "#569CD6".to_owned(),
+        namespace: "#4EC9B0".to_owned(),
+        tag: "#569CD6".to_owned(),
+        regex: "#D16969".to_owned(),
+        embedded: "#569CD6".to_owned(),
+        plain: "#D4D4D4".to_owned(),
+    }
+}
+
+fn build_raw_colors(c: &ThemeColors) -> BTreeMap<String, String> {
+    let entries = [
+        ("foreground", &c.foreground),
+        ("focusBorder", &c.focus_border),
+        ("titleBar.activeBackground", &c.title_bar_bg),
+        ("titleBar.activeForeground", &c.title_bar_fg),
+        ("titleBar.border", &c.title_bar_border),
+        ("activityBar.background", &c.activity_bar_bg),
+        ("activityBar.foreground", &c.activity_bar_fg),
+        ("activityBar.inactiveForeground", &c.activity_bar_inactive_fg),
+        ("activityBar.border", &c.activity_bar_border),
+        ("activityBar.activeBorder", &c.activity_bar_active_border),
+        ("activityBarBadge.background", &c.badge_bg),
+        ("activityBarBadge.foreground", &c.badge_fg),
+        ("sideBar.background", &c.side_bar_bg),
+        ("sideBar.foreground", &c.side_bar_fg),
+        ("sideBar.border", &c.side_bar_border),
+        ("editorGroupHeader.tabsBackground", &c.tab_bar_bg),
+        ("tab.activeBackground", &c.tab_active_bg),
+        ("tab.activeForeground", &c.tab_active_fg),
+        ("tab.activeBorderTop", &c.tab_active_border_top),
+        ("tab.inactiveBackground", &c.tab_inactive_bg),
+        ("tab.inactiveForeground", &c.tab_inactive_fg),
+        ("tab.border", &c.tab_border),
+        ("editor.background", &c.editor_bg),
+        ("editor.foreground", &c.editor_fg),
+        ("editorCursor.foreground", &c.editor_cursor),
+        ("editor.selectionBackground", &c.editor_selection_bg),
+        ("editor.lineHighlightBackground", &c.editor_line_highlight_bg),
+        ("editorLineNumber.foreground", &c.editor_line_number_fg),
+        ("editorLineNumber.activeForeground", &c.editor_line_number_active_fg),
+        ("panel.background", &c.panel_bg),
+        ("panel.border", &c.panel_border),
+        ("terminal.background", &c.terminal_bg),
+        ("terminal.foreground", &c.terminal_fg),
+        ("statusBar.background", &c.status_bar_bg),
+        ("statusBar.foreground", &c.status_bar_fg),
+        ("statusBar.border", &c.status_bar_border),
+        ("input.background", &c.input_bg),
+        ("input.foreground", &c.input_fg),
+        ("input.border", &c.input_border),
+    ];
+    entries.into_iter().map(|(k, v)| (k.to_owned(), v.clone())).collect()
+}
+
+/// Returns all built-in VS Code-compatible themes.
+#[must_use]
+pub fn builtin_themes() -> Vec<ColorTheme> {
+    vec![
+        ColorTheme::dark_modern(),
+        ColorTheme::dark_plus(),
+        ColorTheme::light_modern(),
+        ColorTheme::high_contrast_dark(),
+    ]
+}
+
+/// Finds a built-in theme by display name or ID (case-insensitive), falling back to Dark Modern.
+#[must_use]
+pub fn find_theme(name_or_id: &str) -> ColorTheme {
+    let needle = name_or_id.trim().to_ascii_lowercase();
+    builtin_themes()
+        .into_iter()
+        .find(|t| t.name.to_ascii_lowercase() == needle || t.id.to_ascii_lowercase() == needle)
+        .unwrap_or_else(ColorTheme::dark_modern)
+}
+
+#[derive(Debug, Deserialize)]
+struct RawVsCodeTheme {
+    #[serde(default)]
+    name: Option<String>,
+    #[serde(rename = "type", default)]
+    theme_type: Option<String>,
+    #[serde(default)]
+    colors: BTreeMap<String, String>,
+    #[serde(rename = "tokenColors", default)]
+    token_colors: Vec<RawTokenColor>,
+}
+
+#[derive(Debug, Deserialize)]
+struct RawTokenColor {
+    #[serde(default)]
+    name: Option<String>,
+    #[serde(default)]
+    scope: Option<RawScope>,
+    #[serde(default)]
+    settings: RawTokenSettings,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(untagged)]
+enum RawScope {
+    Single(String),
+    List(Vec<String>),
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct RawTokenSettings {
+    #[serde(default)]
+    foreground: Option<String>,
+    #[serde(rename = "fontStyle", default)]
+    font_style: Option<String>,
+}
+
+/// Loads a real VS Code theme JSON/JSONC file string, parsing `colors` and `tokenColors`.
+pub fn load_theme_from_json(json: &str) -> Result<ColorTheme> {
+    let raw: RawVsCodeTheme = parse_jsonc(json)?;
+
+    let kind = match raw.theme_type.as_deref().map(str::to_ascii_lowercase).as_deref() {
+        Some("light") => ThemeKind::Light,
+        Some("hc") | Some("hcblack") | Some("highcontrast") => ThemeKind::HighContrastDark,
+        Some("hclight") | Some("highcontrastlight") => ThemeKind::HighContrastLight,
+        _ => ThemeKind::Dark,
+    };
+
+    let mut theme = match kind {
+        ThemeKind::Light | ThemeKind::HighContrastLight => ColorTheme::light_modern(),
+        ThemeKind::HighContrastDark => ColorTheme::high_contrast_dark(),
+        ThemeKind::Dark => ColorTheme::dark_modern(),
+    };
+
+    if let Some(name) = raw.name {
+        theme.id = name
+            .to_ascii_lowercase()
+            .chars()
+            .map(|ch| if ch.is_ascii_alphanumeric() { ch } else { '-' })
+            .collect();
+        theme.name = name;
+    }
+
+    for (key, value) in &raw.colors {
+        theme.raw_colors.insert(key.clone(), value.clone());
+        apply_vscode_color(&mut theme.colors, key, value);
+    }
+
+    for entry in raw.token_colors {
+        let scopes = match entry.scope {
+            Some(RawScope::Single(s)) => s
+                .split(',')
+                .map(|part| part.trim().to_owned())
+                .filter(|part| !part.is_empty())
+                .collect(),
+            Some(RawScope::List(list)) => list,
+            None => Vec::new(),
+        };
+
+        if let Some(fg) = entry.settings.foreground.as_deref() {
+            apply_token_scopes(&mut theme.token_colors, &scopes, fg);
+        }
+
+        theme.raw_token_rules.push(TokenColorRule {
+            name: entry.name,
+            scope: scopes,
+            foreground: entry.settings.foreground,
+            font_style: entry.settings.font_style,
+        });
+    }
+
+    Ok(theme)
+}
+
+/// Loads a VS Code theme JSON/JSONC file from disk.
+pub fn load_theme_from_file(path: &Path) -> Result<ColorTheme> {
+    let raw = std::fs::read_to_string(path).map_err(|e| VsrError::io_path(path, e))?;
+    load_theme_from_json(&raw)
+}
+
+fn apply_vscode_color(c: &mut ThemeColors, key: &str, value: &str) {
+    let v = || value.to_owned();
+    match key {
+        "foreground" => c.foreground = v(),
+        "focusBorder" => c.focus_border = v(),
+        "titleBar.activeBackground" => c.title_bar_bg = v(),
+        "titleBar.activeForeground" => c.title_bar_fg = v(),
+        "titleBar.border" => c.title_bar_border = v(),
+        "activityBar.background" => c.activity_bar_bg = v(),
+        "activityBar.foreground" => c.activity_bar_fg = v(),
+        "activityBar.inactiveForeground" => c.activity_bar_inactive_fg = v(),
+        "activityBar.border" => c.activity_bar_border = v(),
+        "activityBar.activeBorder" => c.activity_bar_active_border = v(),
+        "activityBarBadge.background" => c.badge_bg = v(),
+        "activityBarBadge.foreground" => c.badge_fg = v(),
+        "sideBar.background" => c.side_bar_bg = v(),
+        "sideBar.foreground" => c.side_bar_fg = v(),
+        "sideBar.border" => c.side_bar_border = v(),
+        "list.hoverBackground" => c.list_hover_bg = v(),
+        "list.activeSelectionBackground" => c.list_active_selection_bg = v(),
+        "list.activeSelectionForeground" => c.list_active_selection_fg = v(),
+        "editorGroupHeader.tabsBackground" => c.tab_bar_bg = v(),
+        "tab.activeBackground" => c.tab_active_bg = v(),
+        "tab.activeForeground" => c.tab_active_fg = v(),
+        "tab.activeBorderTop" => c.tab_active_border_top = v(),
+        "tab.inactiveBackground" => c.tab_inactive_bg = v(),
+        "tab.inactiveForeground" => c.tab_inactive_fg = v(),
+        "tab.border" => c.tab_border = v(),
+        "editor.background" => c.editor_bg = v(),
+        "editor.foreground" => c.editor_fg = v(),
+        "editorCursor.foreground" => c.editor_cursor = v(),
+        "editor.selectionBackground" => c.editor_selection_bg = v(),
+        "editor.lineHighlightBackground" => c.editor_line_highlight_bg = v(),
+        "editorGutter.background" => c.editor_gutter_bg = v(),
+        "editorLineNumber.foreground" => c.editor_line_number_fg = v(),
+        "editorLineNumber.activeForeground" => c.editor_line_number_active_fg = v(),
+        "editor.findMatchBackground" => c.editor_find_match_bg = v(),
+        "editor.findMatchHighlightBackground" => c.editor_find_match_highlight_bg = v(),
+        "editorError.foreground" => c.error_fg = v(),
+        "editorWarning.foreground" => c.warning_fg = v(),
+        "editorInfo.foreground" => c.info_fg = v(),
+        "panel.background" => c.panel_bg = v(),
+        "panel.border" => c.panel_border = v(),
+        "terminal.background" => c.terminal_bg = v(),
+        "terminal.foreground" => c.terminal_fg = v(),
+        "terminalCursor.foreground" => c.terminal_cursor = v(),
+        "statusBar.background" => c.status_bar_bg = v(),
+        "statusBar.foreground" => c.status_bar_fg = v(),
+        "statusBar.border" => c.status_bar_border = v(),
+        "statusBar.noFolderBackground" => c.status_bar_no_folder_bg = v(),
+        "input.background" => c.input_bg = v(),
+        "input.foreground" => c.input_fg = v(),
+        "input.border" => c.input_border = v(),
+        _ => {}
+    }
+}
+
+fn apply_token_scopes(tokens: &mut TokenColors, scopes: &[String], fg: &str) {
+    for scope in scopes {
+        let s = scope.to_ascii_lowercase();
+        if s == "comment" || s.starts_with("comment.") {
+            tokens.comment = fg.to_owned();
+        } else if s == "string" || s.starts_with("string.") {
+            tokens.string = fg.to_owned();
+        } else if s == "constant.numeric" || s.starts_with("constant.numeric.") {
+            tokens.number = fg.to_owned();
+        } else if s.starts_with("constant.character.escape") {
+            tokens.escape = fg.to_owned();
+        } else if s == "constant" || s.starts_with("constant.") {
+            tokens.constant = fg.to_owned();
+        } else if s.starts_with("keyword.control") {
+            tokens.control_keyword = fg.to_owned();
+        } else if s.starts_with("keyword.operator") {
+            tokens.operator = fg.to_owned();
+        } else if s == "keyword" || s.starts_with("keyword.") || s.starts_with("storage.type") {
+            tokens.keyword = fg.to_owned();
+        } else if s.starts_with("entity.name.type")
+            || s.starts_with("entity.name.class")
+            || s.starts_with("support.type")
+        {
+            tokens.type_name = fg.to_owned();
+        } else if s.starts_with("entity.name.function") || s.starts_with("support.function") {
+            tokens.function = fg.to_owned();
+            tokens.method = fg.to_owned();
+        } else if s.starts_with("entity.name.tag") {
+            tokens.tag = fg.to_owned();
+        } else if s.starts_with("entity.other.attribute-name") {
+            tokens.attribute = fg.to_owned();
+        } else if s.starts_with("variable.parameter") {
+            tokens.parameter = fg.to_owned();
+        } else if s == "variable" || s.starts_with("variable.") {
+            tokens.variable = fg.to_owned();
+        } else if s.starts_with("punctuation") {
+            tokens.punctuation = fg.to_owned();
+        }
+    }
+}

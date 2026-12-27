@@ -1,0 +1,246 @@
+use std::fs;
+use std::path::Path;
+use std::process::Command;
+use tempfile::TempDir;
+use vsr_git::{
+    branches, commit, compute_gutter_marks, discard_changes, discover_repo, file_diff,
+    line_gutter_diff, parse_branches_output, parse_log_output, parse_status_porcelain_v2_z,
+    parse_unified_diff, recent_commits, stage, stage_all, status, unstage, unstage_all,
+    DiffLineKind, GitError, GitFileState, GitService, GutterMarkKind,
+};
+
+fn init_temp_repo() -> TempDir {
+    let dir = tempfile::tempdir().expect("create temp dir");
+    let run = |args: &[&str]| {
+        let status =
+            Command::new("git").current_dir(dir.path()).args(args).status().expect("run git");
+        assert!(status.success(), "git {args:?} failed");
+    };
+    run(&["init", "-b", "main"]);
+    run(&["config", "user.name", "VSR Test"]);
+    run(&["config", "user.email", "test@vsrustium.dev"]);
+    run(&["config", "commit.gpgsign", "false"]);
+    dir
+}
+
+#[test]
+fn parse_porcelain_v2_z_handles_headers_spaces_unicode_renames_conflicts_untracked() {
+    let mut raw = Vec::new();
+    let entries: &[&str] = &[
+        "# branch.oid 0123456789abcdef0123456789abcdef01234567",
+        "# branch.head main",
+        "# branch.upstream origin/main",
+        "# branch.ab +3 -2",
+        "1 MM N... 100644 100644 100644 aaaaaaa bbbbbbb src/my file.rs",
+        "1 A. N... 000000 100644 100644 0000000 ccccccc docs/привіт світ.md",
+        "2 R. N... 100644 100644 100644 ddddddd eeeeeee R100 new name.txt",
+        "old name.txt",
+        "u UU N... 100644 100644 100644 100644 aaa bbb ccc conflict file.rs",
+        "? untracked folder/файл with spaces.rs",
+        "! target/ignored.bin",
+    ];
+    for e in entries {
+        raw.extend_from_slice(e.as_bytes());
+        raw.push(0);
+    }
+
+    let st = parse_status_porcelain_v2_z(&raw).expect("parse status");
+    assert_eq!(st.branch.as_deref(), Some("main"));
+    assert_eq!(st.head_oid.as_deref(), Some("0123456789abcdef0123456789abcdef01234567"));
+    assert_eq!(st.upstream.as_deref(), Some("origin/main"));
+    assert_eq!(st.ahead, 3);
+    assert_eq!(st.behind, 2);
+
+    assert_eq!(st.staged.len(), 3);
+    assert_eq!(st.staged[0].path, "src/my file.rs");
+    assert_eq!(st.staged[0].state, GitFileState::Modified);
+    assert_eq!(st.staged[1].path, "docs/привіт світ.md");
+    assert_eq!(st.staged[1].state, GitFileState::Added);
+    assert_eq!(st.staged[2].path, "new name.txt");
+    assert_eq!(st.staged[2].orig_path.as_deref(), Some("old name.txt"));
+    assert_eq!(st.staged[2].state, GitFileState::Renamed);
+
+    assert_eq!(st.unstaged.len(), 1);
+    assert_eq!(st.unstaged[0].path, "src/my file.rs");
+    assert_eq!(st.unstaged[0].state, GitFileState::Modified);
+
+    assert_eq!(st.conflicted.len(), 1);
+    assert_eq!(st.conflicted[0].path, "conflict file.rs");
+    assert_eq!(st.conflicted[0].state, GitFileState::Conflicted);
+
+    assert_eq!(st.untracked.len(), 1);
+    assert_eq!(st.untracked[0].path, "untracked folder/файл with spaces.rs");
+    assert_eq!(st.untracked[0].state, GitFileState::Untracked);
+    assert_eq!(st.total_changes(), 6);
+    assert!(!st.is_clean());
+}
+
+#[test]
+fn parse_porcelain_v2_z_detached_and_initial() {
+    let raw = b"# branch.oid (initial)\0# branch.head (detached)\0";
+    let st = parse_status_porcelain_v2_z(raw).expect("parse detached initial");
+    assert!(st.branch.is_none());
+    assert!(st.head_oid.is_none());
+    assert!(st.is_clean());
+}
+
+#[test]
+fn parse_porcelain_v2_z_non_utf8_path_lossy() {
+    let mut raw = b"? dir/bad_\xff_name.txt".to_vec();
+    raw.push(0);
+    let st = parse_status_porcelain_v2_z(&raw).expect("lossy parse");
+    assert_eq!(st.untracked.len(), 1);
+    assert!(st.untracked[0].path.contains("bad_"));
+    assert!(st.untracked[0].path.contains('\u{FFFD}'));
+}
+
+#[test]
+fn parse_unified_diff_and_gutter_marks() {
+    let diff_u0 = "\
+diff --git a/demo.rs b/demo.rs
+index 1111111..2222222 100644
+--- a/demo.rs
++++ b/demo.rs
+@@ -2,0 +3,2 @@ fn main() {
++let a = 1;
++let b = 2;
+@@ -5 +7 @@ fn main() {
+-let old = true;
++let new = false;
+@@ -10,2 +11,0 @@ fn main() {
+-dead_one();
+-dead_two();
+";
+    let parsed = parse_unified_diff(diff_u0, "demo.rs", false);
+    assert_eq!(parsed.hunks.len(), 3);
+    assert_eq!(parsed.hunks[0].lines[0].kind, DiffLineKind::Added);
+    assert_eq!(parsed.hunks[0].lines[0].new_line, Some(3));
+    assert_eq!(parsed.hunks[1].lines[0].kind, DiffLineKind::Deleted);
+    assert_eq!(parsed.hunks[1].lines[0].old_line, Some(5));
+    assert_eq!(parsed.hunks[1].lines[1].kind, DiffLineKind::Added);
+    assert_eq!(parsed.hunks[1].lines[1].new_line, Some(7));
+
+    let marks = compute_gutter_marks(diff_u0);
+    assert_eq!(marks.len(), 3);
+    assert_eq!(marks[0].kind, GutterMarkKind::Added);
+    assert_eq!((marks[0].start_line, marks[0].end_line), (3, 4));
+    assert_eq!(marks[1].kind, GutterMarkKind::Modified);
+    assert_eq!((marks[1].start_line, marks[1].end_line), (7, 7));
+    assert_eq!(marks[2].kind, GutterMarkKind::Deleted);
+    assert_eq!((marks[2].start_line, marks[2].end_line), (11, 11));
+}
+
+#[test]
+fn parse_log_and_branches_outputs() {
+    let log_raw = b"abcdef1234567890\x1fabcdef1\x1fAlice\x1falice@example.com\x1f1700000000\x1ffeat: add parser | unicode \xf0\x9f\x9a\x80\x1e\n";
+    let commits = parse_log_output(log_raw);
+    assert_eq!(commits.len(), 1);
+    assert_eq!(commits[0].short_hash, "abcdef1");
+    assert_eq!(commits[0].author_name, "Alice");
+    assert_eq!(commits[0].timestamp, 1_700_000_000);
+    assert!(commits[0].subject.contains("add parser"));
+
+    let br_raw = b"refs/heads/main\x1fmain\x1f*\x1forigin/main\x1f[ahead 2, behind 1]\x1fabc1234\nrefs/remotes/origin/HEAD\x1forigin\x1f \x1f\x1f\x1fabc1234\nrefs/remotes/origin/main\x1forigin/main\x1f \x1f\x1f\x1fdef5678\n";
+    let brs = parse_branches_output(br_raw);
+    assert_eq!(brs.len(), 2);
+    assert!(brs[0].is_current);
+    assert!(!brs[0].is_remote);
+    assert_eq!(brs[0].ahead, 2);
+    assert_eq!(brs[0].behind, 1);
+    assert!(brs[1].is_remote);
+    assert_eq!(brs[1].name, "origin/main");
+}
+
+#[tokio::test]
+async fn end_to_end_git_repo_workflow() {
+    let repo = init_temp_repo();
+    let root = repo.path();
+
+    // Subdir discovery
+    let nested = root.join("src").join("nested");
+    fs::create_dir_all(&nested).expect("mkdir");
+    let discovered = discover_repo(&nested).await.expect("discover repo");
+    assert_eq!(
+        fs::canonicalize(&discovered).expect("canon"),
+        fs::canonicalize(root).expect("canon root")
+    );
+
+    // Non-repo returns None / NotARepository
+    let non_repo = tempfile::tempdir().expect("non repo");
+    assert!(discover_repo(non_repo.path()).await.is_none());
+    let err = status(non_repo.path()).await.expect_err("expected error");
+    assert!(matches!(err, GitError::NotARepository(_)));
+
+    // Missing git binary returns GitNotFound
+    let missing_svc = GitService::with_binary("definitely-not-a-real-git-binary-vsr");
+    let err = missing_svc.status(root).await.expect_err("missing git binary");
+    assert!(matches!(err, GitError::GitNotFound));
+
+    // Create initial file including spaces
+    let file_rel = Path::new("src/hello world.txt");
+    let file_abs = root.join(file_rel);
+    fs::write(&file_abs, "line 1\nline 2\nline 3\nline 4\nline 5\n").expect("write");
+
+    let st = status(root).await.expect("status");
+    assert_eq!(st.untracked.len(), 1);
+    assert_eq!(st.untracked[0].path, "src/hello world.txt");
+
+    // Stage & unstage on unborn branch
+    stage(root, file_rel).await.expect("stage");
+    let st = status(root).await.expect("status staged");
+    assert_eq!(st.staged.len(), 1);
+    assert!(st.untracked.is_empty());
+
+    unstage(root, file_rel).await.expect("unstage");
+    let st = status(root).await.expect("status unstaged");
+    assert!(st.staged.is_empty());
+    assert_eq!(st.untracked.len(), 1);
+
+    // Stage all & commit
+    stage_all(root).await.expect("stage all");
+    let empty_err = commit(root, "   ").await.expect_err("empty msg");
+    assert!(matches!(empty_err, GitError::EmptyCommitMessage));
+    let hash = commit(root, "initial commit").await.expect("commit");
+    assert!(!hash.is_empty());
+
+    // Modify line 2, add line after line 3, delete line 5
+    fs::write(&file_abs, "line 1\nline TWO\nline 3\ninserted line\nline 4\n").expect("modify");
+
+    let diff = file_diff(root, file_rel, false).await.expect("file diff");
+    assert!(!diff.raw.is_empty());
+    assert!(!diff.hunks.is_empty());
+
+    let marks = line_gutter_diff(root, file_rel).await.expect("gutter diff");
+    assert!(marks.iter().any(|m| m.kind == GutterMarkKind::Modified));
+    assert!(marks.iter().any(|m| m.kind == GutterMarkKind::Added));
+    assert!(marks.iter().any(|m| m.kind == GutterMarkKind::Deleted));
+
+    // Discard restores original file
+    discard_changes(root, file_rel).await.expect("discard");
+    let restored = fs::read_to_string(&file_abs).expect("read restored");
+    assert_eq!(restored, "line 1\nline 2\nline 3\nline 4\nline 5\n");
+
+    // Stage, unstage_all, commit another change
+    let extra = root.join("extra.rs");
+    fs::write(&extra, "fn extra() {}\n").expect("write extra");
+    stage_all(root).await.expect("stage extra");
+    unstage_all(root).await.expect("unstage all");
+    let st = status(root).await.expect("status after unstage_all");
+    assert!(st.staged.is_empty());
+    assert_eq!(st.untracked.len(), 1);
+
+    // Discard untracked file deletes it cleanly
+    discard_changes(root, Path::new("extra.rs")).await.expect("discard untracked");
+    assert!(!extra.exists());
+
+    // Check recent_commits & branches
+    let log = recent_commits(root, 10).await.expect("recent commits");
+    assert_eq!(log.len(), 1);
+    assert_eq!(log[0].subject, "initial commit");
+    assert_eq!(log[0].hash, hash);
+
+    let brs = branches(root).await.expect("branches");
+    assert_eq!(brs.len(), 1);
+    assert_eq!(brs[0].name, "main");
+    assert!(brs[0].is_current);
+}

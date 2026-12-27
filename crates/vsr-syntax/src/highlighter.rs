@@ -1,0 +1,218 @@
+//! Tree-sitter incremental syntax highlighter with per-document tree caching
+//! and lexical fallback for languages without a compiled grammar.
+
+use std::collections::HashMap;
+
+use streaming_iterator::StreamingIterator;
+use tree_sitter::{InputEdit, Parser, QueryCursor, Tree};
+use vsr_core::{DocumentId, LanguageId};
+
+use crate::error::{Result, SyntaxError};
+use crate::lexer::lex_highlight_range;
+use crate::queries::{compile_grammar, CompiledGrammar};
+use crate::resolver::{resolve_captures, RawCapture};
+use crate::token::{ceil_char_boundary, floor_char_boundary, HighlightSpan};
+
+struct CachedTree {
+    version: u64,
+    language: LanguageId,
+    tree: Tree,
+}
+
+/// Multi-language syntax highlighter backed by Tree-sitter with automatic
+/// fallback to a fast lexical highlighter.
+///
+/// Compiles each grammar lazily on first use and caches parsed [`Tree`]s per
+/// [`DocumentId`] so edits can incrementally re-parse and viewport queries stay
+/// fast even on very large files.
+pub struct SyntaxHighlighter {
+    grammars: HashMap<LanguageId, Option<CompiledGrammar>>,
+    trees: HashMap<DocumentId, CachedTree>,
+    parser: Parser,
+}
+
+impl Default for SyntaxHighlighter {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl SyntaxHighlighter {
+    /// Creates a new empty syntax highlighter.
+    pub fn new() -> Self {
+        Self { grammars: HashMap::new(), trees: HashMap::new(), parser: Parser::new() }
+    }
+
+    /// Returns `true` if `language` uses a compiled Tree-sitter grammar.
+    pub fn has_tree_sitter_grammar(language: LanguageId) -> bool {
+        crate::queries::grammar_spec(language).is_some()
+    }
+
+    /// Eagerly compiles and validates the grammar and query for `language`.
+    ///
+    /// Returns `Ok(true)` if a Tree-sitter grammar was loaded, or `Ok(false)`
+    /// if the language uses the lexical fallback highlighter.
+    pub fn preload_language(&mut self, language: LanguageId) -> Result<bool> {
+        if let Some(cached) = self.grammars.get(&language) {
+            return Ok(cached.is_some());
+        }
+        let compiled = compile_grammar(language)?;
+        let loaded = compiled.is_some();
+        self.grammars.insert(language, compiled);
+        Ok(loaded)
+    }
+
+    /// Removes the cached syntax tree for a closed document.
+    pub fn remove_document(&mut self, doc_id: DocumentId) {
+        self.trees.remove(&doc_id);
+    }
+
+    /// Clears all cached document syntax trees.
+    pub fn clear_cache(&mut self) {
+        self.trees.clear();
+    }
+
+    /// Incrementally reparses `doc_id` if its `version` or `language` changed.
+    ///
+    /// Pass `edit` when available so Tree-sitter reuses unchanged subtrees.
+    pub fn reparse(
+        &mut self,
+        doc_id: DocumentId,
+        version: u64,
+        language: LanguageId,
+        text: &str,
+        edit: Option<InputEdit>,
+    ) -> Result<()> {
+        if !self.preload_language(language)? {
+            self.trees.remove(&doc_id);
+            return Ok(());
+        }
+
+        let old_tree = match self.trees.get_mut(&doc_id) {
+            Some(cached) if cached.language == language && cached.version == version => {
+                return Ok(());
+            }
+            Some(cached) if cached.language == language => {
+                if let Some(input_edit) = edit {
+                    cached.tree.edit(&input_edit);
+                }
+                Some(&cached.tree)
+            }
+            _ => None,
+        };
+
+        let Some(Some(grammar)) = self.grammars.get(&language) else {
+            return Ok(());
+        };
+        self.parser.set_language(&grammar.language).map_err(|err| SyntaxError::LanguageLoad {
+            language: language.display_name(),
+            message: err.to_string(),
+        })?;
+
+        let new_tree = self
+            .parser
+            .parse(text, old_tree)
+            .ok_or(SyntaxError::ParseFailed { language: language.display_name() })?;
+
+        self.trees.insert(doc_id, CachedTree { version, language, tree: new_tree });
+        Ok(())
+    }
+
+    /// Highlights the byte slice `[byte_start, byte_end)` using the cached tree
+    /// for `doc_id` (parsing/reparsing automatically if missing or stale).
+    pub fn highlight_document_range(
+        &mut self,
+        doc_id: DocumentId,
+        version: u64,
+        language: LanguageId,
+        text: &str,
+        byte_start: usize,
+        byte_end: usize,
+    ) -> Vec<HighlightSpan> {
+        let start = floor_char_boundary(text, byte_start);
+        let end = ceil_char_boundary(text, byte_end).max(start);
+        if start >= end {
+            return Vec::new();
+        }
+
+        if self.reparse(doc_id, version, language, text, None).is_err() {
+            return lex_highlight_range(language, text, start, end);
+        }
+
+        match (self.grammars.get(&language), self.trees.get(&doc_id)) {
+            (Some(Some(grammar)), Some(cached)) => {
+                query_range(grammar, &cached.tree, text, start, end)
+            }
+            _ => lex_highlight_range(language, text, start, end),
+        }
+    }
+
+    /// Stateless single-shot highlight for `[byte_start, byte_end)` of `text`.
+    ///
+    /// Convenient for previews, tests, or one-off snippets without a `DocumentId`.
+    pub fn highlight_range(
+        &mut self,
+        language: LanguageId,
+        text: &str,
+        byte_start: usize,
+        byte_end: usize,
+    ) -> Vec<HighlightSpan> {
+        let start = floor_char_boundary(text, byte_start);
+        let end = ceil_char_boundary(text, byte_end).max(start);
+        if start >= end {
+            return Vec::new();
+        }
+
+        if !matches!(self.preload_language(language), Ok(true)) {
+            return lex_highlight_range(language, text, start, end);
+        }
+        let Some(Some(grammar)) = self.grammars.get(&language) else {
+            return lex_highlight_range(language, text, start, end);
+        };
+        if self.parser.set_language(&grammar.language).is_err() {
+            return lex_highlight_range(language, text, start, end);
+        }
+        let Some(tree) = self.parser.parse(text, None) else {
+            return lex_highlight_range(language, text, start, end);
+        };
+        query_range(grammar, &tree, text, start, end)
+    }
+
+    /// Returns whether the cached AST for `doc_id` currently contains syntax errors.
+    pub fn has_parse_error(&self, doc_id: DocumentId) -> bool {
+        self.trees.get(&doc_id).is_some_and(|cached| cached.tree.root_node().has_error())
+    }
+}
+
+fn query_range(
+    grammar: &CompiledGrammar,
+    tree: &Tree,
+    text: &str,
+    start: usize,
+    end: usize,
+) -> Vec<HighlightSpan> {
+    let mut cursor = QueryCursor::new();
+    cursor.set_byte_range(start..end);
+
+    let source_bytes = text.as_bytes();
+    let mut raw: Vec<RawCapture> = Vec::new();
+    let mut order = 0usize;
+
+    let mut matches = cursor.matches(&grammar.query, tree.root_node(), source_bytes);
+    while let Some(mat) = matches.next() {
+        for capture in mat.captures {
+            let range = capture.node.byte_range();
+            // Explicitly filter to intersecting captures; callers receive spans
+            // clipped strictly to [start, end) and snapped to UTF-8 boundaries.
+            if range.end <= start || range.start >= end {
+                continue;
+            }
+            if let Some(&kind) = grammar.capture_kinds.get(capture.index as usize) {
+                raw.push(RawCapture { byte_start: range.start, byte_end: range.end, kind, order });
+                order += 1;
+            }
+        }
+    }
+
+    resolve_captures(text, start, end, &raw)
+}

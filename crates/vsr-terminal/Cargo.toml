@@ -1,0 +1,23 @@
+[package]
+name = "vsr-terminal"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Integrated PTY terminal emulator using portable-pty and vt100 for VSRustium"
+
+[lints]
+workspace = true
+
+[dependencies]
+vsr-core = { workspace = true }
+portable-pty = { workspace = true }
+vt100 = { workspace = true }
+serde = { workspace = true }
+thiserror = { workspace = true }
+tracing = { workspace = true }
+tokio = { version = "1", features = ["sync"] }
+
+[dev-dependencies]
+tempfile = { workspace = true }

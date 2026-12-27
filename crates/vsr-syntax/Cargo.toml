@@ -1,0 +1,31 @@
+[package]
+name = "vsr-syntax"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Tree-sitter incremental syntax highlighting engine with lexical fallback for VSRustium"
+
+[dependencies]
+vsr-core.workspace = true
+tree-sitter.workspace = true
+streaming-iterator = "0.1"
+serde.workspace = true
+thiserror.workspace = true
+
+# Built-in Tree-sitter grammars compatible with tree-sitter 0.25 (ABI 14/15 via tree-sitter-language 0.1)
+tree-sitter-rust = "0.24"
+tree-sitter-javascript = "0.25"
+tree-sitter-typescript = "0.23"
+tree-sitter-json = "0.24"
+tree-sitter-python = "0.25"
+tree-sitter-html = "0.23"
+tree-sitter-css = "0.25"
+tree-sitter-toml-ng = "0.7"
+tree-sitter-go = "0.25"
+tree-sitter-c = "0.24"
+
+[lints]
+workspace = true

@@ -1,0 +1,414 @@
+//! Rope-backed text buffer with O(log N) edits and LF/CRLF preservation.
+
+use ropey::{Rope, RopeSlice};
+pub use vsr_core::LineEnding;
+use vsr_core::{Position, Range};
+
+/// Detects the predominant line ending in `text`.
+///
+/// Counts `\r\n` vs standalone `\n`; returns [`LineEnding::Lf`] when equal or
+/// when no line endings exist.
+pub fn detect_line_ending(text: &str) -> LineEnding {
+    let bytes = text.as_bytes();
+    let mut crlf = 0usize;
+    let mut lf = 0usize;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'\r' && i + 1 < bytes.len() && bytes[i + 1] == b'\n' {
+            crlf += 1;
+            i += 2;
+        } else if bytes[i] == b'\n' {
+            lf += 1;
+            i += 1;
+        } else {
+            i += 1;
+        }
+    }
+    if crlf > lf {
+        LineEnding::Crlf
+    } else {
+        LineEnding::Lf
+    }
+}
+
+/// Normalizes all line endings in `text` to the requested [`LineEnding`].
+pub fn normalize_line_endings(text: &str, ending: LineEnding) -> String {
+    match ending {
+        LineEnding::Lf => text.replace("\r\n", "\n").replace('\r', "\n"),
+        LineEnding::Crlf => {
+            let mut out = String::with_capacity(text.len() + text.matches('\n').count());
+            let mut chars = text.chars().peekable();
+            while let Some(c) = chars.next() {
+                if c == '\r' {
+                    if chars.peek() == Some(&'\n') {
+                        chars.next();
+                    }
+                    out.push_str("\r\n");
+                } else if c == '\n' {
+                    out.push_str("\r\n");
+                } else {
+                    out.push(c);
+                }
+            }
+            out
+        }
+    }
+}
+
+/// High-performance rope-backed text buffer.
+///
+/// Internally stores lines with their exact line-ending characters so both
+/// `LF` and `CRLF` documents round-trip accurately without spurious diffs.
+#[derive(Debug, Clone)]
+pub struct TextBuffer {
+    rope: Rope,
+    line_ending: LineEnding,
+}
+
+impl Default for TextBuffer {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl TextBuffer {
+    /// Creates an empty buffer with LF line endings.
+    pub fn new() -> Self {
+        Self { rope: Rope::new(), line_ending: LineEnding::Lf }
+    }
+
+    /// Creates a buffer from `text`, automatically detecting its line ending.
+    pub fn from_text(text: &str) -> Self {
+        let line_ending = detect_line_ending(text);
+        Self { rope: Rope::from_str(text), line_ending }
+    }
+
+    /// Creates a buffer from `text` with an explicit line-ending setting.
+    ///
+    /// Existing line endings in `text` are normalized to `line_ending`.
+    pub fn from_text_with_ending(text: &str, line_ending: LineEnding) -> Self {
+        let normalized = normalize_line_endings(text, line_ending);
+        Self { rope: Rope::from_str(&normalized), line_ending }
+    }
+
+    /// Returns a read-only reference to the underlying [`Rope`].
+    pub fn rope(&self) -> &Rope {
+        &self.rope
+    }
+
+    /// Returns the buffer's line-ending mode.
+    pub fn line_ending(&self) -> LineEnding {
+        self.line_ending
+    }
+
+    /// Changes the buffer's line-ending mode and converts existing line breaks.
+    pub fn set_line_ending(&mut self, ending: LineEnding) {
+        if self.line_ending == ending {
+            return;
+        }
+        let converted = normalize_line_endings(&self.rope.to_string(), ending);
+        self.rope = Rope::from_str(&converted);
+        self.line_ending = ending;
+    }
+
+    /// Total length in UTF-8 bytes.
+    pub fn len_bytes(&self) -> usize {
+        self.rope.len_bytes()
+    }
+
+    /// Total length in Unicode scalar values (`char`s).
+    pub fn len_chars(&self) -> usize {
+        self.rope.len_chars()
+    }
+
+    /// Total number of lines (always at least 1 for ropey).
+    pub fn len_lines(&self) -> usize {
+        self.rope.len_lines()
+    }
+
+    /// Returns `true` if the buffer contains no characters.
+    pub fn is_empty(&self) -> bool {
+        self.rope.len_chars() == 0
+    }
+
+    /// Materializes the entire buffer into a `String`.
+    pub fn text(&self) -> String {
+        self.rope.to_string()
+    }
+
+    /// Clamps a character index to `0..=self.len_chars()`.
+    pub fn clamp_char(&self, char_idx: usize) -> usize {
+        char_idx.min(self.rope.len_chars())
+    }
+
+    /// Clamps a byte index to `0..=self.len_bytes()`, snapping backward to a
+    /// valid UTF-8 char boundary.
+    pub fn clamp_byte_boundary(&self, byte_idx: usize) -> usize {
+        let clamped = byte_idx.min(self.rope.len_bytes());
+        let char_idx = self.rope.byte_to_char(clamped);
+        let back = self.rope.char_to_byte(char_idx);
+        if back <= clamped {
+            back
+        } else {
+            self.rope.char_to_byte(char_idx.saturating_sub(1))
+        }
+    }
+
+    /// Returns the length of `line_idx` in characters, excluding trailing `\r`/`\n`.
+    pub fn line_len_chars(&self, line_idx: usize) -> usize {
+        if line_idx >= self.rope.len_lines() {
+            return 0;
+        }
+        strip_line_ending_len(self.rope.line(line_idx))
+    }
+
+    /// Returns the length of `line_idx` in characters, including trailing line ending.
+    pub fn line_len_chars_with_ending(&self, line_idx: usize) -> usize {
+        if line_idx >= self.rope.len_lines() {
+            return 0;
+        }
+        self.rope.line(line_idx).len_chars()
+    }
+
+    /// Returns a [`RopeSlice`] for `line_idx` including its trailing line ending.
+    pub fn line_slice(&self, line_idx: usize) -> Option<RopeSlice<'_>> {
+        if line_idx >= self.rope.len_lines() {
+            None
+        } else {
+            Some(self.rope.line(line_idx))
+        }
+    }
+
+    /// Returns the text of `line_idx` without trailing `\r\n` or `\n`.
+    pub fn line_content(&self, line_idx: usize) -> String {
+        if line_idx >= self.rope.len_lines() {
+            return String::new();
+        }
+        let slice = self.rope.line(line_idx);
+        let len = strip_line_ending_len(slice);
+        slice.slice(..len).to_string()
+    }
+
+    /// Returns the starting character index of `line_idx`.
+    pub fn line_to_char(&self, line_idx: usize) -> usize {
+        let clamped = line_idx.min(self.rope.len_lines().saturating_sub(1));
+        self.rope.line_to_char(clamped)
+    }
+
+    /// Returns the starting byte index of `line_idx`.
+    pub fn line_to_byte(&self, line_idx: usize) -> usize {
+        let clamped = line_idx.min(self.rope.len_lines().saturating_sub(1));
+        self.rope.line_to_byte(clamped)
+    }
+
+    /// Returns the line index containing `char_idx`.
+    pub fn char_to_line(&self, char_idx: usize) -> usize {
+        self.rope.char_to_line(self.clamp_char(char_idx))
+    }
+
+    /// Converts a character index to a UTF-8 byte index.
+    pub fn char_to_byte(&self, char_idx: usize) -> usize {
+        self.rope.char_to_byte(self.clamp_char(char_idx))
+    }
+
+    /// Converts a UTF-8 byte index to a character index.
+    pub fn byte_to_char(&self, byte_idx: usize) -> usize {
+        self.rope.byte_to_char(byte_idx.min(self.rope.len_bytes()))
+    }
+
+    /// Converts a character index to a `(line, char_col)` [`Position`].
+    pub fn char_to_pos(&self, char_idx: usize) -> Position {
+        let c = self.clamp_char(char_idx);
+        let line = self.rope.char_to_line(c);
+        let line_start = self.rope.line_to_char(line);
+        let max_col = self.line_len_chars(line);
+        let col = (c - line_start).min(max_col);
+        Position { line, character: col }
+    }
+
+    /// Converts a [`Position`] to a clamped character index.
+    pub fn pos_to_char(&self, pos: Position) -> usize {
+        if self.rope.len_lines() == 0 {
+            return 0;
+        }
+        let line = pos.line.min(self.rope.len_lines().saturating_sub(1));
+        let line_start = self.rope.line_to_char(line);
+        let col = pos.character.min(self.line_len_chars(line));
+        (line_start + col).min(self.rope.len_chars())
+    }
+
+    /// Converts a UTF-8 byte index to a [`Position`].
+    pub fn byte_to_pos(&self, byte_idx: usize) -> Position {
+        self.char_to_pos(self.byte_to_char(byte_idx))
+    }
+
+    /// Converts a [`Position`] to a UTF-8 byte index.
+    pub fn pos_to_byte(&self, pos: Position) -> usize {
+        self.char_to_byte(self.pos_to_char(pos))
+    }
+
+    /// Clamps a [`Position`] to valid buffer bounds.
+    pub fn clamp_position(&self, pos: Position) -> Position {
+        let line = pos.line.min(self.rope.len_lines().saturating_sub(1));
+        let character = pos.character.min(self.line_len_chars(line));
+        Position { line, character }
+    }
+
+    /// Converts a char column on `line_idx` into a UTF-16 code unit column (for LSP).
+    pub fn char_col_to_utf16_col(&self, line_idx: usize, char_col: usize) -> usize {
+        if line_idx >= self.rope.len_lines() {
+            return 0;
+        }
+        let slice = self.rope.line(line_idx);
+        let max_len = strip_line_ending_len(slice);
+        slice.chars().take(char_col.min(max_len)).map(char::len_utf16).sum()
+    }
+
+    /// Converts a UTF-16 code unit column on `line_idx` into a char column (for LSP).
+    pub fn utf16_col_to_char_col(&self, line_idx: usize, utf16_col: usize) -> usize {
+        if line_idx >= self.rope.len_lines() {
+            return 0;
+        }
+        let slice = self.rope.line(line_idx);
+        let max_len = strip_line_ending_len(slice);
+        let mut units = 0usize;
+        let mut chars = 0usize;
+        for ch in slice.chars().take(max_len) {
+            if units >= utf16_col {
+                break;
+            }
+            units += ch.len_utf16();
+            chars += 1;
+        }
+        chars
+    }
+
+    /// Extracts text for a character range `start..end`.
+    pub fn slice_chars(&self, start: usize, end: usize) -> String {
+        let s = self.clamp_char(start);
+        let e = self.clamp_char(end).max(s);
+        self.rope.slice(s..e).to_string()
+    }
+
+    /// Extracts text for a UTF-8 byte range `start..end` (snapped to char boundaries).
+    pub fn slice_bytes(&self, start: usize, end: usize) -> String {
+        let s = self.clamp_byte_boundary(start);
+        let e = self.clamp_byte_boundary(end).max(s);
+        self.rope.byte_slice(s..e).to_string()
+    }
+
+    /// Returns the character at `char_idx`, if in range.
+    pub fn char_at(&self, char_idx: usize) -> Option<char> {
+        if char_idx < self.rope.len_chars() {
+            Some(self.rope.char(char_idx))
+        } else {
+            None
+        }
+    }
+
+    /// Inserts `text` at `char_idx` in O(log N) time.
+    ///
+    /// Note: bare `\n` characters are converted to match the buffer's
+    /// [`LineEnding`] when the buffer is in `CRLF` mode.
+    pub fn insert_char(&mut self, char_idx: usize, text: &str) {
+        let idx = self.clamp_char(char_idx);
+        if text.is_empty() {
+            return;
+        }
+        if self.line_ending == LineEnding::Crlf && text.contains('\n') {
+            let normalized = normalize_line_endings(text, LineEnding::Crlf);
+            self.rope.insert(idx, &normalized);
+        } else {
+            self.rope.insert(idx, text);
+        }
+    }
+
+    /// Inserts raw `text` at `char_idx` without line-ending normalization.
+    ///
+    /// Used internally by undo/redo replay so exact prior bytes are restored.
+    pub fn insert_char_raw(&mut self, char_idx: usize, text: &str) {
+        let idx = self.clamp_char(char_idx);
+        if !text.is_empty() {
+            self.rope.insert(idx, text);
+        }
+    }
+
+    /// Deletes characters in `start..end` in O(log N) time, returning deleted text.
+    pub fn delete_chars(&mut self, start: usize, end: usize) -> String {
+        let s = self.clamp_char(start);
+        let e = self.clamp_char(end).max(s);
+        if s == e {
+            return String::new();
+        }
+        let deleted = self.rope.slice(s..e).to_string();
+        self.rope.remove(s..e);
+        deleted
+    }
+
+    /// Replaces characters in `start..end` with `text`, returning the previous text.
+    pub fn replace_chars(&mut self, start: usize, end: usize, text: &str) -> String {
+        let s = self.clamp_char(start);
+        let e = self.clamp_char(end).max(s);
+        let deleted = if s < e {
+            let d = self.rope.slice(s..e).to_string();
+            self.rope.remove(s..e);
+            d
+        } else {
+            String::new()
+        };
+        if !text.is_empty() {
+            self.insert_char(s, text);
+        }
+        deleted
+    }
+
+    /// Replaces a [`Range`] with `text`, returning the previous text.
+    pub fn replace_range(&mut self, range: Range, text: &str) -> String {
+        let s = self.pos_to_char(range.start);
+        let e = self.pos_to_char(range.end);
+        let (lo, hi) = if s <= e { (s, e) } else { (e, s) };
+        self.replace_chars(lo, hi, text)
+    }
+
+    /// Inserts `text` at [`Position`].
+    pub fn insert_pos(&mut self, pos: Position, text: &str) {
+        let idx = self.pos_to_char(pos);
+        self.insert_char(idx, text);
+    }
+
+    /// Returns a [`Range`] spanning `start_char..end_char`.
+    pub fn char_range_to_range(&self, start_char: usize, end_char: usize) -> Range {
+        Range { start: self.char_to_pos(start_char), end: self.char_to_pos(end_char) }
+    }
+
+    /// Returns the raw line-ending string for `line_idx` (`"\r\n"`, `"\n"`, or `""`).
+    pub fn line_ending_of(&self, line_idx: usize) -> &'static str {
+        if line_idx >= self.rope.len_lines() {
+            return "";
+        }
+        let slice = self.rope.line(line_idx);
+        let len = slice.len_chars();
+        if len >= 2 && slice.char(len - 2) == '\r' && slice.char(len - 1) == '\n' {
+            "\r\n"
+        } else if len >= 1 && slice.char(len - 1) == '\n' {
+            "\n"
+        } else if len >= 1 && slice.char(len - 1) == '\r' {
+            "\r"
+        } else {
+            ""
+        }
+    }
+}
+
+fn strip_line_ending_len(slice: RopeSlice<'_>) -> usize {
+    let mut len = slice.len_chars();
+    if len > 0 && slice.char(len - 1) == '\n' {
+        len -= 1;
+        if len > 0 && slice.char(len - 1) == '\r' {
+            len -= 1;
+        }
+    } else if len > 0 && slice.char(len - 1) == '\r' {
+        len -= 1;
+    }
+    len
+}

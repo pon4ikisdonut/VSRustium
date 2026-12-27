@@ -1,0 +1,865 @@
+//! High-level editor document tying together buffer, undo history, cursors,
+//! diagnostics, git diff markers, folding, breakpoints, and scroll state.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::PathBuf;
+use std::time::Instant;
+
+use serde::{Deserialize, Serialize};
+use vsr_core::{Diagnostic, DocumentId, LanguageId, LineEnding, Position, Range, Selection};
+
+use crate::brackets::{find_matching_bracket, BracketMatch};
+use crate::buffer::{normalize_line_endings, TextBuffer};
+use crate::cursor::{
+    auto_close_pair, build_dedent_ops, build_duplicate_lines_down_ops, build_indent_ops,
+    build_move_lines_down_ops, build_move_lines_up_ops, build_toggle_comment_ops,
+    comment_prefix_for_language, is_closing_delim, line_leading_indent, next_word_boundary,
+    normalize_cursors, prev_word_boundary, word_range_at, Cursor,
+};
+use crate::error::Result;
+use crate::find::{FindEngine, FindMatch, FindOptions};
+use crate::folding::{compute_folding_ranges, FoldRange};
+use crate::history::{EditGroup, EditOp, UndoHistory};
+use crate::utf8_decoder::{decode_utf8_lossy, BomPolicy, UTF8_BOM};
+
+/// Line-level Git gutter marker.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum GitDiffMarker {
+    /// Newly added line (green gutter bar).
+    Added,
+    /// Modified line (blue gutter bar).
+    Modified,
+    /// Deletion occurred adjacent to this line (red triangle).
+    Deleted,
+}
+
+/// File text encoding metadata.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum EncodingInfo {
+    /// Standard UTF-8 without BOM.
+    #[default]
+    Utf8,
+    /// UTF-8 with leading Byte Order Mark (`0xEF 0xBB 0xBF`).
+    Utf8Bom,
+}
+
+impl EncodingInfo {
+    /// Status-bar display name.
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Utf8 => "UTF-8",
+            Self::Utf8Bom => "UTF-8 with BOM",
+        }
+    }
+}
+
+/// Persistent viewport scroll state for a document tab.
+#[derive(Debug, Clone, Copy, PartialEq, Default, Serialize, Deserialize)]
+pub struct ScrollState {
+    /// Vertical scroll offset in logical pixels.
+    pub offset_y: f32,
+    /// Horizontal scroll offset in logical pixels.
+    pub offset_x: f32,
+    /// First visible line cached for fast layout restoration.
+    pub first_visible_line: usize,
+}
+
+/// Complete state of a single open editor document.
+#[derive(Debug, Clone)]
+pub struct EditorDocument {
+    /// Stable unique identifier.
+    pub id: DocumentId,
+    /// Backing filesystem path, or `None` for untitled buffers.
+    pub path: Option<PathBuf>,
+    /// Untitled tab label (e.g. `"Untitled-1"`).
+    pub untitled_name: String,
+    /// Detected or user-overridden language identifier.
+    pub language: LanguageId,
+    /// Rope-backed text buffer.
+    pub buffer: TextBuffer,
+    /// Transaction-based undo/redo history.
+    pub history: UndoHistory,
+    /// Active multi-cursor / selection list (always non-empty, sorted, merged).
+    pub cursors: Vec<Cursor>,
+    /// Saved viewport scroll position.
+    pub scroll: ScrollState,
+    /// Current LSP / linter diagnostics for this document.
+    pub diagnostics: Vec<Diagnostic>,
+    /// Line-indexed Git diff gutter indicators (0-based line -> marker).
+    pub git_markers: BTreeMap<usize, GitDiffMarker>,
+    /// Set of folded header line indices (0-based).
+    pub folded_lines: BTreeSet<usize>,
+    /// Set of debugger breakpoint line indices (0-based).
+    pub breakpoints: BTreeSet<usize>,
+    /// Monotonically incremented on every content change (for LSP `didChange` & syntax cache).
+    pub version: u64,
+    /// Detected/configured encoding metadata.
+    pub encoding: EncodingInfo,
+    /// Spaces per tab stop.
+    pub tab_size: usize,
+    /// Whether Tab inserts spaces instead of literal `\t`.
+    pub insert_spaces: bool,
+    /// Whether opening brackets/quotes auto-close when typing.
+    pub auto_closing_brackets: bool,
+    /// Cached count of malformed UTF-8 sequences encountered when loading the file.
+    pub malformed_utf8_count: usize,
+}
+
+impl EditorDocument {
+    /// Creates a new empty untitled document.
+    pub fn new_untitled(id: DocumentId, name: impl Into<String>) -> Self {
+        Self {
+            id,
+            path: None,
+            untitled_name: name.into(),
+            language: LanguageId::PlainText,
+            buffer: TextBuffer::new(),
+            history: UndoHistory::default(),
+            cursors: vec![Cursor::collapsed(0)],
+            scroll: ScrollState::default(),
+            diagnostics: Vec::new(),
+            git_markers: BTreeMap::new(),
+            folded_lines: BTreeSet::new(),
+            breakpoints: BTreeSet::new(),
+            version: 1,
+            encoding: EncodingInfo::Utf8,
+            tab_size: 4,
+            insert_spaces: true,
+            auto_closing_brackets: true,
+            malformed_utf8_count: 0,
+        }
+    }
+
+    /// Creates a document initialized from UTF-8 text.
+    pub fn from_text(
+        id: DocumentId,
+        path: Option<PathBuf>,
+        language: LanguageId,
+        text: &str,
+    ) -> Self {
+        let untitled_name = path
+            .as_ref()
+            .and_then(|p| p.file_name())
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| format!("Untitled-{}", id.as_u64()));
+
+        Self {
+            id,
+            path,
+            untitled_name,
+            language,
+            buffer: TextBuffer::from_text(text),
+            history: UndoHistory::default(),
+            cursors: vec![Cursor::collapsed(0)],
+            scroll: ScrollState::default(),
+            diagnostics: Vec::new(),
+            git_markers: BTreeMap::new(),
+            folded_lines: BTreeSet::new(),
+            breakpoints: BTreeSet::new(),
+            version: 1,
+            encoding: EncodingInfo::Utf8,
+            tab_size: 4,
+            insert_spaces: true,
+            auto_closing_brackets: true,
+            malformed_utf8_count: 0,
+        }
+    }
+
+    /// Creates a document from raw file bytes using [`IncrementalUtf8Decoder`].
+    ///
+    /// Detects BOM metadata and replaces any malformed byte sequences with
+    /// `U+FFFD` without panicking or corrupting valid neighbors.
+    pub fn from_bytes(id: DocumentId, path: Option<PathBuf>, bytes: &[u8]) -> Self {
+        let language = path.as_deref().map(LanguageId::from_path).unwrap_or(LanguageId::PlainText);
+        let (text, has_bom, malformed_count) = decode_utf8_lossy(bytes, BomPolicy::Strip);
+        let mut doc = Self::from_text(id, path, language, &text);
+        doc.encoding = if has_bom { EncodingInfo::Utf8Bom } else { EncodingInfo::Utf8 };
+        doc.malformed_utf8_count = malformed_count;
+        doc
+    }
+
+    /// Serializes the document back to bytes preserving BOM and line endings.
+    pub fn to_save_bytes(&self) -> Vec<u8> {
+        let text = self.buffer.text();
+        let normalized = normalize_line_endings(&text, self.buffer.line_ending());
+        let mut out = Vec::with_capacity(normalized.len() + UTF8_BOM.len());
+        if self.encoding == EncodingInfo::Utf8Bom {
+            out.extend_from_slice(&UTF8_BOM);
+        }
+        out.extend_from_slice(normalized.as_bytes());
+        out
+    }
+
+    /// Display filename for tabs and status bars.
+    pub fn display_name(&self) -> String {
+        self.path
+            .as_ref()
+            .and_then(|p| p.file_name())
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| self.untitled_name.clone())
+    }
+
+    /// Returns `true` if the document has unsaved edits.
+    pub fn is_dirty(&self) -> bool {
+        self.history.is_dirty()
+    }
+
+    /// Marks the current document state as saved.
+    pub fn mark_saved(&mut self) {
+        self.history.mark_saved();
+    }
+
+    /// Returns the document's line ending (`LF` or `CRLF`).
+    pub fn line_ending(&self) -> LineEnding {
+        self.buffer.line_ending()
+    }
+
+    /// Converts the document's line ending (`LF` or `CRLF`) as an undoable edit.
+    pub fn set_line_ending(&mut self, ending: LineEnding) {
+        if self.buffer.line_ending() == ending {
+            return;
+        }
+        let old = self.buffer.text();
+        let new = normalize_line_endings(&old, ending);
+        self.buffer.set_line_ending(ending);
+        if old != new {
+            let before = self.cursors.clone();
+            for c in &mut self.cursors {
+                c.clamp(&self.buffer);
+            }
+            let after = self.cursors.clone();
+            self.history.push(
+                vec![EditOp::new(0, old, new)],
+                before,
+                after,
+                EditGroup::Command,
+                Instant::now(),
+            );
+            self.version += 1;
+        }
+    }
+
+    /// Returns the primary cursor (first in document order).
+    pub fn primary_cursor(&self) -> Cursor {
+        self.cursors.first().copied().unwrap_or_default()
+    }
+
+    /// Returns the primary cursor's `(line, character)` position.
+    pub fn cursor_position(&self) -> Position {
+        self.primary_cursor().head_position(&self.buffer)
+    }
+
+    /// Returns all active selections converted to [`vsr_core::Selection`].
+    pub fn core_selections(&self) -> Vec<Selection> {
+        self.cursors.iter().map(|c| c.to_core_selection(&self.buffer)).collect()
+    }
+
+    /// Replaces the cursor list with a single collapsed cursor at `pos`.
+    pub fn set_cursor_position(&mut self, pos: Position) {
+        let idx = self.buffer.pos_to_char(pos);
+        self.cursors = vec![Cursor::collapsed(idx)];
+        self.history.break_coalesce();
+    }
+
+    /// Replaces the cursor list with a single selection.
+    pub fn set_selection(&mut self, anchor: Position, head: Position) {
+        let a = self.buffer.pos_to_char(anchor);
+        let h = self.buffer.pos_to_char(head);
+        self.cursors = vec![Cursor::selection(a, h)];
+        self.history.break_coalesce();
+    }
+
+    /// Adds a secondary cursor at `char_idx`, merging overlaps.
+    pub fn add_cursor_char(&mut self, char_idx: usize) {
+        self.cursors.push(Cursor::collapsed(self.buffer.clamp_char(char_idx)));
+        normalize_cursors(&mut self.cursors, &self.buffer);
+        self.history.break_coalesce();
+    }
+
+    /// Selects the entire buffer.
+    pub fn select_all(&mut self) {
+        self.cursors = vec![Cursor::selection(0, self.buffer.len_chars())];
+        self.history.break_coalesce();
+    }
+
+    /// Selects the word containing `char_idx`.
+    pub fn select_word_at(&mut self, char_idx: usize) {
+        let (s, e) = word_range_at(&self.buffer, char_idx);
+        self.cursors = vec![Cursor::selection(s, e)];
+        self.history.break_coalesce();
+    }
+
+    /// Selects the next occurrence of the primary selection (VS Code `Ctrl+D`).
+    pub fn add_next_occurrence(&mut self) -> bool {
+        let Some(last) = self.cursors.last().copied() else {
+            return false;
+        };
+        if last.is_collapsed() {
+            let (s, e) = word_range_at(&self.buffer, last.head);
+            if s < e {
+                let len = self.cursors.len();
+                self.cursors[len - 1] = Cursor::selection(s, e);
+                normalize_cursors(&mut self.cursors, &self.buffer);
+                self.history.break_coalesce();
+                return true;
+            }
+            return false;
+        }
+        let needle = last.selected_text(&self.buffer);
+        if needle.is_empty() {
+            return false;
+        }
+        let options = FindOptions {
+            query: needle,
+            case_sensitive: true,
+            whole_word: false,
+            use_regex: false,
+        };
+        if let Ok(Some(found)) = FindEngine::find_next(&self.buffer, &options, last.end(), true) {
+            let already = self
+                .cursors
+                .iter()
+                .any(|c| c.start() == found.char_start && c.end() == found.char_end);
+            if !already {
+                self.cursors.push(Cursor::selection(found.char_start, found.char_end));
+                normalize_cursors(&mut self.cursors, &self.buffer);
+                self.history.break_coalesce();
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Applies an already-built reverse-ordered batch of [`EditOp`]s as one transaction.
+    pub fn apply_ops(&mut self, ops: Vec<EditOp>, new_cursors: Vec<Cursor>, group: EditGroup) {
+        if ops.is_empty() || ops.iter().all(EditOp::is_noop) {
+            self.cursors = new_cursors;
+            normalize_cursors(&mut self.cursors, &self.buffer);
+            return;
+        }
+        let before = self.cursors.clone();
+        for op in &ops {
+            op.apply(&mut self.buffer);
+        }
+        let mut after = new_cursors;
+        normalize_cursors(&mut after, &self.buffer);
+        self.cursors = after.clone();
+        self.history.push(ops, before, after, group, Instant::now());
+        self.version += 1;
+    }
+
+    /// Inserts `text` at every active cursor (supports multi-cursor, auto-closing
+    /// brackets/quotes, wrapping selections, and skip-over closing delimiters).
+    pub fn insert_text(&mut self, text: &str) {
+        if text.is_empty() {
+            return;
+        }
+        let single_char = {
+            let mut chars = text.chars();
+            match (chars.next(), chars.next()) {
+                (Some(c), None) => Some(c),
+                _ => None,
+            }
+        };
+
+        let normalized = if self.buffer.line_ending() == LineEnding::Crlf && text.contains('\n') {
+            normalize_line_endings(text, LineEnding::Crlf)
+        } else {
+            text.to_string()
+        };
+
+        let mut ops = Vec::with_capacity(self.cursors.len());
+        let mut new_cursors = Vec::with_capacity(self.cursors.len());
+        let mut cursor_shifts: Vec<(usize, usize, isize)> = Vec::new(); // (orig_end, old_len, net_delta)
+
+        let group = if single_char.is_some() { EditGroup::Typing } else { EditGroup::Paste };
+
+        // Process cursors from last to first so earlier indices stay valid while building ops.
+        for c in self.cursors.iter().rev() {
+            let (s, e) = c.range();
+            let old_text = self.buffer.slice_chars(s, e);
+
+            // Auto-close or skip-over for single character typing.
+            if let Some(ch) = single_char {
+                if self.auto_closing_brackets {
+                    if !c.is_collapsed() {
+                        if let Some(close) = auto_close_pair(ch) {
+                            let wrapped = format!("{ch}{old_text}{close}");
+                            let delta = 2isize;
+                            ops.push(EditOp::new(s, old_text, wrapped));
+                            cursor_shifts.push((e, e - s, delta));
+                            new_cursors.push(Cursor::selection(s + 1, e + 1));
+                            continue;
+                        }
+                    } else if is_closing_delim(ch) && self.buffer.char_at(s) == Some(ch) {
+                        // Skip over existing closing delimiter without duplicating it.
+                        new_cursors.push(Cursor::collapsed(s + 1));
+                        cursor_shifts.push((e, 0, 0));
+                        continue;
+                    } else if let Some(close) = auto_close_pair(ch) {
+                        // Only auto-close quotes if not immediately after an alphanumeric char.
+                        let is_quote = matches!(ch, '"' | '\'' | '`');
+                        let prev_alnum = s
+                            .checked_sub(1)
+                            .and_then(|p| self.buffer.char_at(p))
+                            .is_some_and(char::is_alphanumeric);
+                        if !is_quote || !prev_alnum {
+                            let pair = format!("{ch}{close}");
+                            ops.push(EditOp::new(s, old_text, pair));
+                            cursor_shifts.push((e, 0, 2));
+                            new_cursors.push(Cursor::collapsed(s + 1));
+                            continue;
+                        }
+                    }
+                }
+            }
+
+            let new_len = normalized.chars().count();
+            let old_len = e - s;
+            let delta = new_len as isize - old_len as isize;
+            ops.push(EditOp::new(s, old_text, normalized.clone()));
+            cursor_shifts.push((e, old_len, delta));
+            new_cursors.push(Cursor::collapsed(s + new_len));
+        }
+
+        // Adjust saved new_cursor positions for ops inserted BEFORE them.
+        cursor_shifts.reverse();
+        new_cursors.reverse();
+        let mut cumulative_delta: isize = 0;
+        for (idx, (_, _, delta)) in cursor_shifts.iter().enumerate() {
+            new_cursors[idx].anchor =
+                (new_cursors[idx].anchor as isize + cumulative_delta).max(0) as usize;
+            new_cursors[idx].head =
+                (new_cursors[idx].head as isize + cumulative_delta).max(0) as usize;
+            cumulative_delta += *delta;
+        }
+
+        self.apply_ops(ops, new_cursors, group);
+    }
+
+    /// Inserts a newline preserving indentation and indenting after `{`, `[`, `(`, or `:`.
+    pub fn insert_newline(&mut self) {
+        let ending = self.buffer.line_ending().as_str();
+        let unit =
+            if self.insert_spaces { " ".repeat(self.tab_size.max(1)) } else { "\t".to_string() };
+
+        let mut ops = Vec::with_capacity(self.cursors.len());
+        let mut new_cursors = Vec::with_capacity(self.cursors.len());
+        let mut deltas: Vec<isize> = Vec::with_capacity(self.cursors.len());
+
+        for c in self.cursors.iter().rev() {
+            let (s, e) = c.range();
+            let old_text = self.buffer.slice_chars(s, e);
+            let line = self.buffer.char_to_line(s);
+            let base_indent = line_leading_indent(&self.buffer, line);
+            let prev_char = s.checked_sub(1).and_then(|p| self.buffer.char_at(p));
+            let next_char = self.buffer.char_at(e);
+
+            let opens_block = matches!(prev_char, Some('{' | '[' | '('))
+                || (matches!(self.language, LanguageId::Python | LanguageId::Yaml)
+                    && prev_char == Some(':'));
+
+            let between_pair = matches!(
+                (prev_char, next_char),
+                (Some('{'), Some('}')) | (Some('['), Some(']')) | (Some('('), Some(')'))
+            );
+
+            let (inserted, caret_offset_chars) = if between_pair {
+                let first = format!("{ending}{base_indent}{unit}");
+                let full = format!("{first}{ending}{base_indent}");
+                let offset = first.chars().count();
+                (full, offset)
+            } else if opens_block {
+                let full = format!("{ending}{base_indent}{unit}");
+                let offset = full.chars().count();
+                (full, offset)
+            } else {
+                let full = format!("{ending}{base_indent}");
+                let offset = full.chars().count();
+                (full, offset)
+            };
+
+            let delta = inserted.chars().count() as isize - (e - s) as isize;
+            ops.push(EditOp::new(s, old_text, inserted));
+            new_cursors.push(Cursor::collapsed(s + caret_offset_chars));
+            deltas.push(delta);
+        }
+
+        deltas.reverse();
+        new_cursors.reverse();
+        let mut cumulative: isize = 0;
+        for (idx, delta) in deltas.iter().enumerate() {
+            new_cursors[idx].anchor =
+                (new_cursors[idx].anchor as isize + cumulative).max(0) as usize;
+            new_cursors[idx].head = (new_cursors[idx].head as isize + cumulative).max(0) as usize;
+            cumulative += *delta;
+        }
+
+        self.apply_ops(ops, new_cursors, EditGroup::Command);
+    }
+
+    /// Deletes backward (Backspace) at every cursor, including empty auto-closed pairs.
+    pub fn backspace(&mut self) {
+        let mut ops = Vec::new();
+        let mut new_cursors = Vec::with_capacity(self.cursors.len());
+        let mut deltas: Vec<isize> = Vec::with_capacity(self.cursors.len());
+
+        for c in self.cursors.iter().rev() {
+            let (s, e) = if !c.is_collapsed() {
+                c.range()
+            } else if c.head == 0 {
+                new_cursors.push(Cursor::collapsed(0));
+                deltas.push(0);
+                continue;
+            } else {
+                // Handle CRLF pair as one backspace unit.
+                let prev = self.buffer.char_at(c.head - 1);
+                let next = self.buffer.char_at(c.head);
+                if let (Some(p), Some(n)) = (prev, next) {
+                    if self.auto_closing_brackets && auto_close_pair(p) == Some(n) {
+                        (c.head - 1, c.head + 1)
+                    } else if p == '\n'
+                        && c.head >= 2
+                        && self.buffer.char_at(c.head - 2) == Some('\r')
+                    {
+                        (c.head - 2, c.head)
+                    } else {
+                        (c.head - 1, c.head)
+                    }
+                } else if prev == Some('\n')
+                    && c.head >= 2
+                    && self.buffer.char_at(c.head - 2) == Some('\r')
+                {
+                    (c.head - 2, c.head)
+                } else {
+                    (c.head - 1, c.head)
+                }
+            };
+            let old_text = self.buffer.slice_chars(s, e);
+            let removed = old_text.chars().count() as isize;
+            ops.push(EditOp::delete(s, old_text));
+            new_cursors.push(Cursor::collapsed(s));
+            deltas.push(-removed);
+        }
+
+        deltas.reverse();
+        new_cursors.reverse();
+        let mut cumulative: isize = 0;
+        for (idx, delta) in deltas.iter().enumerate() {
+            new_cursors[idx].anchor =
+                (new_cursors[idx].anchor as isize + cumulative).max(0) as usize;
+            new_cursors[idx].head = (new_cursors[idx].head as isize + cumulative).max(0) as usize;
+            cumulative += *delta;
+        }
+
+        self.apply_ops(ops, new_cursors, EditGroup::Delete);
+    }
+
+    /// Deletes forward (Delete key) at every cursor.
+    pub fn delete_forward(&mut self) {
+        let len = self.buffer.len_chars();
+        let mut ops = Vec::new();
+        let mut new_cursors = Vec::with_capacity(self.cursors.len());
+        let mut deltas: Vec<isize> = Vec::with_capacity(self.cursors.len());
+
+        for c in self.cursors.iter().rev() {
+            let (s, e) = if !c.is_collapsed() {
+                c.range()
+            } else if c.head >= len {
+                new_cursors.push(Cursor::collapsed(len));
+                deltas.push(0);
+                continue;
+            } else if self.buffer.char_at(c.head) == Some('\r')
+                && self.buffer.char_at(c.head + 1) == Some('\n')
+            {
+                (c.head, c.head + 2)
+            } else {
+                (c.head, c.head + 1)
+            };
+            let old_text = self.buffer.slice_chars(s, e);
+            let removed = old_text.chars().count() as isize;
+            ops.push(EditOp::delete(s, old_text));
+            new_cursors.push(Cursor::collapsed(s));
+            deltas.push(-removed);
+        }
+
+        deltas.reverse();
+        new_cursors.reverse();
+        let mut cumulative: isize = 0;
+        for (idx, delta) in deltas.iter().enumerate() {
+            new_cursors[idx].anchor =
+                (new_cursors[idx].anchor as isize + cumulative).max(0) as usize;
+            new_cursors[idx].head = (new_cursors[idx].head as isize + cumulative).max(0) as usize;
+            cumulative += *delta;
+        }
+
+        self.apply_ops(ops, new_cursors, EditGroup::Delete);
+    }
+
+    /// Indents selected lines (or inserts spaces/tab at collapsed carets).
+    pub fn indent(&mut self) {
+        let any_selection = self.cursors.iter().any(|c| !c.is_collapsed());
+        if any_selection {
+            let (ops, new_cursors) =
+                build_indent_ops(&self.buffer, &self.cursors, self.insert_spaces, self.tab_size);
+            self.apply_ops(ops, new_cursors, EditGroup::Command);
+        } else {
+            let unit = if self.insert_spaces {
+                let col = self.cursor_position().character;
+                let size = self.tab_size.max(1);
+                " ".repeat(size - (col % size))
+            } else {
+                "\t".to_string()
+            };
+            self.insert_text(&unit);
+        }
+    }
+
+    /// Dedents selected lines by up to one tab stop.
+    pub fn dedent(&mut self) {
+        let (ops, new_cursors) = build_dedent_ops(&self.buffer, &self.cursors, self.tab_size);
+        if !ops.is_empty() {
+            self.apply_ops(ops, new_cursors, EditGroup::Command);
+        }
+    }
+
+    /// Toggles line comments using the document's language comment prefix.
+    pub fn toggle_line_comment(&mut self) -> bool {
+        let Some(prefix) = comment_prefix_for_language(self.language) else {
+            return false;
+        };
+        let (ops, new_cursors) = build_toggle_comment_ops(&self.buffer, &self.cursors, prefix);
+        if !ops.is_empty() {
+            self.apply_ops(ops, new_cursors, EditGroup::Command);
+        }
+        true
+    }
+
+    /// Moves selected lines up by one line.
+    pub fn move_lines_up(&mut self) -> bool {
+        if let Some((ops, new_cursors)) = build_move_lines_up_ops(&self.buffer, &self.cursors) {
+            self.apply_ops(ops, new_cursors, EditGroup::Command);
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Moves selected lines down by one line.
+    pub fn move_lines_down(&mut self) -> bool {
+        if let Some((ops, new_cursors)) = build_move_lines_down_ops(&self.buffer, &self.cursors) {
+            self.apply_ops(ops, new_cursors, EditGroup::Command);
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Duplicates selected lines immediately below.
+    pub fn duplicate_lines_down(&mut self) {
+        let (ops, new_cursors) = build_duplicate_lines_down_ops(&self.buffer, &self.cursors);
+        if !ops.is_empty() {
+            self.apply_ops(ops, new_cursors, EditGroup::Command);
+        }
+    }
+
+    /// Moves cursors left by one char (or one word if `word` is true).
+    pub fn move_left(&mut self, extend: bool, word: bool) {
+        for c in &mut self.cursors {
+            let next_head = if !extend && !c.is_collapsed() && !word {
+                c.start()
+            } else if word {
+                prev_word_boundary(&self.buffer, c.head)
+            } else if c.head > 0
+                && self.buffer.char_at(c.head - 1) == Some('\n')
+                && c.head >= 2
+                && self.buffer.char_at(c.head - 2) == Some('\r')
+            {
+                c.head - 2
+            } else {
+                c.head.saturating_sub(1)
+            };
+            c.head = next_head;
+            if !extend {
+                c.anchor = next_head;
+            }
+            c.preferred_col = None;
+        }
+        normalize_cursors(&mut self.cursors, &self.buffer);
+        self.history.break_coalesce();
+    }
+
+    /// Moves cursors right by one char (or one word if `word` is true).
+    pub fn move_right(&mut self, extend: bool, word: bool) {
+        let len = self.buffer.len_chars();
+        for c in &mut self.cursors {
+            let next_head = if !extend && !c.is_collapsed() && !word {
+                c.end()
+            } else if word {
+                next_word_boundary(&self.buffer, c.head)
+            } else if self.buffer.char_at(c.head) == Some('\r')
+                && self.buffer.char_at(c.head + 1) == Some('\n')
+            {
+                (c.head + 2).min(len)
+            } else {
+                (c.head + 1).min(len)
+            };
+            c.head = next_head;
+            if !extend {
+                c.anchor = next_head;
+            }
+            c.preferred_col = None;
+        }
+        normalize_cursors(&mut self.cursors, &self.buffer);
+        self.history.break_coalesce();
+    }
+
+    /// Moves cursors vertically by `line_delta` lines while preserving preferred column.
+    pub fn move_vertical(&mut self, line_delta: isize, extend: bool) {
+        let last_line = self.buffer.len_lines().saturating_sub(1);
+        for c in &mut self.cursors {
+            let pos = self.buffer.char_to_pos(c.head);
+            let pref = c.preferred_col.unwrap_or(pos.character);
+            let target_line =
+                (pos.line as isize + line_delta).clamp(0, last_line as isize) as usize;
+            let target_col = pref.min(self.buffer.line_len_chars(target_line));
+            let next_head = self.buffer.pos_to_char(Position::new(target_line, target_col));
+            c.head = next_head;
+            if !extend {
+                c.anchor = next_head;
+            }
+            c.preferred_col = Some(pref);
+        }
+        normalize_cursors(&mut self.cursors, &self.buffer);
+        self.history.break_coalesce();
+    }
+
+    /// Undoes the last transaction. Returns `true` if state changed.
+    pub fn undo(&mut self) -> bool {
+        if let Some(restore) = self.history.undo(&mut self.buffer) {
+            self.cursors = restore;
+            normalize_cursors(&mut self.cursors, &self.buffer);
+            self.version += 1;
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Redoes the last undone transaction. Returns `true` if state changed.
+    pub fn redo(&mut self) -> bool {
+        if let Some(restore) = self.history.redo(&mut self.buffer) {
+            self.cursors = restore;
+            normalize_cursors(&mut self.cursors, &self.buffer);
+            self.version += 1;
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Finds all matches for `options`.
+    pub fn find_matches(&self, options: &FindOptions) -> Result<Vec<FindMatch>> {
+        FindEngine::find_all(&self.buffer, options)
+    }
+
+    /// Replaces one match as an undoable transaction.
+    pub fn replace_one(
+        &mut self,
+        options: &FindOptions,
+        found_match: &FindMatch,
+        replacement: &str,
+    ) -> Result<bool> {
+        if let Some(op) =
+            FindEngine::build_replace_one_op(&self.buffer, options, found_match, replacement)?
+        {
+            let new_end = op.start_char + op.new_text.chars().count();
+            self.apply_ops(vec![op], vec![Cursor::collapsed(new_end)], EditGroup::Replace);
+            Ok(true)
+        } else {
+            Ok(false)
+        }
+    }
+
+    /// Replaces all matches as a single undoable transaction. Returns replacement count.
+    pub fn replace_all(&mut self, options: &FindOptions, replacement: &str) -> Result<usize> {
+        let (ops, count) = FindEngine::build_replace_all_ops(&self.buffer, options, replacement)?;
+        if !ops.is_empty() {
+            let caret = self.primary_cursor().head;
+            self.apply_ops(ops, vec![Cursor::collapsed(caret)], EditGroup::Replace);
+        }
+        Ok(count)
+    }
+
+    /// Replaces the entire buffer content as a single undoable edit (e.g., after LSP format).
+    pub fn replace_all_text(&mut self, new_text: &str) {
+        let old = self.buffer.text();
+        if old == new_text {
+            return;
+        }
+        let target = normalize_line_endings(new_text, self.buffer.line_ending());
+        if old == target {
+            return;
+        }
+        let caret = self.primary_cursor().head;
+        self.apply_ops(
+            vec![EditOp::new(0, old, target)],
+            vec![Cursor::collapsed(caret)],
+            EditGroup::Command,
+        );
+    }
+
+    /// Finds the matching bracket pair at or immediately before the primary cursor.
+    pub fn matching_bracket(&self) -> Option<BracketMatch> {
+        find_matching_bracket(&self.buffer, self.primary_cursor().head)
+    }
+
+    /// Computes foldable line ranges for the document.
+    pub fn folding_ranges(&self) -> Vec<FoldRange> {
+        compute_folding_ranges(&self.buffer, self.language)
+    }
+
+    /// Toggles folding state of `header_line`.
+    pub fn toggle_fold(&mut self, header_line: usize) {
+        if !self.folded_lines.remove(&header_line) {
+            self.folded_lines.insert(header_line);
+        }
+    }
+
+    /// Toggles a breakpoint marker on `line`.
+    pub fn toggle_breakpoint(&mut self, line: usize) {
+        if !self.breakpoints.remove(&line) {
+            self.breakpoints.insert(line);
+        }
+    }
+
+    /// Replaces the document's active diagnostics list.
+    pub fn set_diagnostics(&mut self, diagnostics: Vec<Diagnostic>) {
+        self.diagnostics = diagnostics;
+    }
+
+    /// Replaces the document's active Git diff line markers.
+    pub fn set_git_markers(&mut self, markers: BTreeMap<usize, GitDiffMarker>) {
+        self.git_markers = markers;
+    }
+
+    /// Counts errors and warnings attached to this document.
+    pub fn diagnostic_counts(&self) -> (usize, usize) {
+        use vsr_core::DiagnosticSeverity;
+        let mut errors = 0usize;
+        let mut warnings = 0usize;
+        for d in &self.diagnostics {
+            match d.severity {
+                DiagnosticSeverity::Error => errors += 1,
+                DiagnosticSeverity::Warning => warnings += 1,
+                _ => {}
+            }
+        }
+        (errors, warnings)
+    }
+
+    /// Returns the character range matching the full buffer.
+    pub fn full_range(&self) -> Range {
+        self.buffer.char_range_to_range(0, self.buffer.len_chars())
+    }
+}
