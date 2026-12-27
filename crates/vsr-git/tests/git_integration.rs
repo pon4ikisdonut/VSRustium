@@ -249,6 +249,54 @@ async fn end_to_end_git_repo_workflow() {
 }
 
 #[tokio::test]
+async fn file_operations_treat_unicode_paths_with_glob_characters_literally() {
+    let repo = init_temp_repo();
+    let root = repo.path();
+    let target = Path::new("звіт [a].txt");
+    let neighbor = Path::new("звіт a.txt");
+    for path in [target, neighbor] {
+        fs::write(root.join(path), "original\n").unwrap();
+    }
+    stage_all(root).await.unwrap();
+    commit(root, "initial").await.unwrap();
+    fs::write(root.join(target), "target\n").unwrap();
+    fs::write(root.join(neighbor), "neighbor\n").unwrap();
+
+    let diff = file_diff(root, target, false).await.unwrap();
+    assert!(diff.raw.contains("+target"));
+    assert!(!diff.raw.contains("+neighbor"));
+    stage(root, target).await.unwrap();
+    let st = status(root).await.unwrap();
+    assert_eq!(st.staged.len(), 1);
+    assert_eq!(st.staged[0].path, target.to_str().unwrap());
+    assert_eq!(st.unstaged.len(), 1);
+    fs::write(root.join(target), "working tree\n").unwrap();
+    discard_changes(root, target).await.unwrap();
+    assert_eq!(fs::read_to_string(root.join(target)).unwrap(), "target\n");
+    assert_eq!(fs::read_to_string(root.join(neighbor)).unwrap(), "neighbor\n");
+    stage(root, neighbor).await.unwrap();
+    unstage(root, target).await.unwrap();
+    let st = status(root).await.unwrap();
+    assert_eq!(st.staged.len(), 1);
+    assert_eq!(st.staged[0].path, neighbor.to_str().unwrap());
+    assert_eq!(st.unstaged[0].path, target.to_str().unwrap());
+}
+
+#[tokio::test]
+async fn rejects_parent_paths_before_git_can_modify_files() {
+    let repo = init_temp_repo();
+    let root = repo.path();
+    let path = Path::new("file.txt");
+    fs::write(root.join(path), "original\n").unwrap();
+    stage_all(root).await.unwrap();
+    commit(root, "initial").await.unwrap();
+    fs::write(root.join(path), "edited\n").unwrap();
+    let result = discard_changes(root, "dir/../file.txt").await;
+    assert!(matches!(result, Err(GitError::InvalidPath(_))));
+    assert_eq!(fs::read_to_string(root.join(path)).unwrap(), "edited\n");
+}
+
+#[tokio::test]
 async fn file_history_tracks_only_the_literal_path_and_follows_renames() {
     let repo = init_temp_repo();
     let root = repo.path();

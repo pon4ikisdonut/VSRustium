@@ -6,7 +6,7 @@ use crate::parse::{
 use crate::types::{BlameLine, BranchInfo, CommitInfo, FileDiff, GitStatus, GutterMark};
 use std::ffi::{OsStr, OsString};
 use std::io::ErrorKind;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use tokio::process::Command;
 
 /// Configurable async wrapper around the native `git` executable.
@@ -45,6 +45,7 @@ impl GitService {
         let mut cmd = Command::new(&self.git_bin);
         cmd.current_dir(cwd)
             .env("GIT_TERMINAL_PROMPT", "0")
+            .env("GIT_LITERAL_PATHSPECS", "1")
             .env("LC_ALL", "C")
             .args(args)
             .stdin(std::process::Stdio::null())
@@ -323,7 +324,6 @@ impl GitService {
         let mut args = vec![
             OsStr::new("-c"),
             OsStr::new("core.quotepath=false"),
-            OsStr::new("--literal-pathspecs"),
             OsStr::new("log"),
             OsStr::new("-n"),
             OsStr::new(&limit_str),
@@ -543,6 +543,12 @@ fn validate_rel_path(rel_path: &Path) -> Result<()> {
     if rel_path.is_absolute() {
         return Err(GitError::InvalidPath(format!(
             "expected repository-relative path, got absolute path: {}",
+            rel_path.display()
+        )));
+    }
+    if rel_path.components().any(|component| component == Component::ParentDir) {
+        return Err(GitError::InvalidPath(format!(
+            "parent directory components are not allowed: {}",
             rel_path.display()
         )));
     }
