@@ -1,81 +1,57 @@
 # VSRustium
 
-A native, pure-Rust desktop code editor inspired by Visual Studio Code — built with `eframe`/`egui`, `ropey`, `tree-sitter`, `portable-pty`, `vt100`, and `tokio` — with zero Electron, zero Node.js runtime, and `unsafe_code = "forbid"` enforced across the workspace via `[workspace.lints.rust]`.
+VSRustium is a native Rust desktop code editor inspired by Visual Studio Code’s Dark Modern theme and keyboard workflows. It uses `eframe` and `egui` for the interface. The editor runs without Electron or Node.js. External tools such as language servers manage their own runtime dependencies.
 
-> **Status:** Early v0.1 (Phase 2 parity pass complete, 104 tests passing). VSRustium delivers the VS Code Dark Modern workbench shell, virtualized rope-backed editor with soft wrap / folding / rainbow brackets, 13 Tree-sitter 0.25 grammars + lexical fallback, workspace explorer/search, native Git integration (incl. branch switch, amend, stash, fetch/pull/push, inline blame, side-by-side diff), multi-tab PTY terminal with scrollback/bracketed paste/selection, live LSP client integration, and DAP/extension foundations. It is **not** yet a drop-in replacement for VS Code's full Extension Host ecosystem; see the honest comparison and roadmap below.
+## What you can do
 
----
+- **Navigate a project.** Open a folder, reveal the active file in Explorer, browse symbols in Outline and see file history in Git Timeline. In Quick Open, type a filename followed by `:line:column` to jump to a location. Use `>` for commands, `@` for document symbols, `:` for a line number or `edt ` for open tabs.
+- **Edit code.** Use multiple cursors, folding, soft wrap, bracket matching, snippets and grouped undo. The minimap previews the document. The overview ruler marks search hits, changes and diagnostics. The status bar lets you change indentation, language mode, UTF-8 BOM and line endings.
+- **Search and replace.** Search the current file or the workspace with case, whole-word and regular expression options. Preview workspace replacements before applying Replace All. VSRustium checks for changes to files since the preview.
+- **Work with Git.** Review side-by-side diffs and inline blame, stage or discard changes, commit or amend, switch branches, stash, fetch, pull and push using the local Git CLI.
+- **Run commands.** Open multiple PTY terminals, split a terminal or maximize the panel. Filter Problems, Output and Debug Console entries.
+- **Customize the workbench.** Choose Dark Modern, Dark+, Light Modern, High Contrast Dark or a theme from a local extension. The Extensions view reads manifests and can optionally inspect `~/.vscode/extensions`.
 
-## Architecture
+VSRustium focuses on local workspaces. It has no VS Code Extension Host, Marketplace installation, remote development, AI assistants, chat or Copilot integration. Files over 512 KiB use viewport-based syntax highlighting and a sampled minimap.
 
-```mermaid
-flowchart TD
-    app["vsr-app (eframe/egui desktop shell)"]
-    core["vsr-core (domain types, commands, errors, paths, events)"]
-    config["vsr-config (JSONC settings, partial updates, themes, keybindings, snippets)"]
-    editor["vsr-editor (ropey buffer, UTF-8 decoder, undo/redo, multi-cursor, find/replace, folding)"]
-    syntax["vsr-syntax (tree-sitter + lexical fallback highlighter)"]
-    workspace["vsr-workspace (file tree, glob exclude, atomic locked save, parallel search, watcher)"]
-    git["vsr-git (async git CLI service, porcelain v2 -z, diff & gutter marks)"]
-    terminal["vsr-terminal (portable-pty + vt100 multi-tab terminal)"]
-    lsp["vsr-lsp (cancellation-safe LSP/DAP stdio client & extension manifest registry)"]
+## Language servers and debugging
 
-    app --> config
-    app --> editor
-    app --> syntax
-    app --> workspace
-    app --> git
-    app --> terminal
-    app --> lsp
-    app --> core
+VSRustium discovers these optional language servers on `PATH` and communicates over stdio.
 
-    config --> core
-    editor --> core
-    syntax --> core
-    workspace --> core
-    git --> core
-    terminal --> core
-    lsp --> core
+| Language | Executable |
+| --- | --- |
+| Rust | `rust-analyzer` |
+| JavaScript and TypeScript, including JSX and TSX | `typescript-language-server` |
+| Python | `pyright-langserver` |
+| Go | `gopls` |
+| C and C++ | `clangd` |
+
+Depending on the server, the editor supports diagnostics, hover, completion, parameter hints, definitions, references, rename, quick fixes, document symbols and formatting. Tree-sitter highlighting works independently of language servers.
+
+For debugging, install `lldb-dap` or `debugpy-adapter` on `PATH`. In Run and Debug, enter a program manually or choose a profile from the workspace’s `.vscode/launch.json`. Press `F5` to launch. You can set breakpoints, step through code, inspect the call stack and variables, and evaluate expressions in the Debug Console.
+
+For example, this JSONC profile launches the current Python file and pauses at entry.
+
+```jsonc
+{
+  "configurations": [
+    {
+      "name": "Current Python file",
+      "type": "debugpy",
+      "request": "launch",
+      "program": "${file}",
+      "stopOnEntry": true
+    }
+  ]
+}
 ```
 
-### Crate Overview
-
-| Crate | Responsibility |
-| --- | --- |
-| `vsr-core` | Shared primitives (`DocumentId`, `Position`, `Range`, `Selection`, `TextEdit`, `LanguageId`, `Diagnostic`), VS Code-style command registry (`CommandId`), `VsrError`, `AppPaths`, async `VsrEvent` enums. |
-| `vsr-config` | JSONC `settings.json` parser with lossless unknown-key round-tripping and explicit omitted/`null`/supplied partial update semantics; built-in VS Code themes (`Default Dark Modern`, `Default Dark+`, `Default Light Modern`, `Default High Contrast Dark`) plus external theme JSON loader; `keybindings.json` and snippet parsers. |
-| `vsr-editor` | `ropey::Rope`-backed `TextBuffer`, incremental UTF-8 byte decoder, grouped undo/redo transactions, multi-cursor selections, bracket pair matching, find/replace (literal/case/word/regex), code folding ranges, `EditorDocument`. |
-| `vsr-syntax` | `tree-sitter` 0.25 syntax highlighting engine (Rust, JS/JSX, TS/TSX, JSON/JSONC, Python, HTML, CSS, TOML, Go, C, C++, Bash/Shell, YAML) with incremental `InputEdit` reparsing, safe UTF-8 boundaries, nested capture precedence, viewport range queries, and lexical fallback (SQL, Markdown, PlainText). |
-| `vsr-workspace` | Lazy sorted file explorer tree, `globset` `files.exclude` matching, OS-locked atomic file writes (`fs2`), parallel workspace search (`ignore` + `rayon`), `notify` filesystem watcher, recent folders persistence. |
-| `vsr-git` | Non-blocking `git` subprocess service (no shell invocation, no `libgit2`/`openssl-sys` dependency): repo discovery, `porcelain=v2 -z` status, stage/unstage/discard/commit, branches, log, unified diffs, and editor gutter diff marks. |
-| `vsr-terminal` | Real PTY shell sessions via `portable-pty` parsed with `vt100` (256-color/RGB cells, cursor, resize, clean shutdown) managed in multi-tab `TerminalManager`. |
-| `vsr-lsp` | Cancellation-safe `Content-Length` framed JSON-RPC 2.0 client over stdio for LSP (`initialize`, `didOpen`/`didChange`/`didSave`/`didClose`, `hover`, `completion`, `gotoDefinition`, diagnostics), `DapSession` foundation, and VS Code `package.json` extension manifest/registry scanner. |
-| `vsr-app` | GPU-accelerated `eframe`/`egui` workbench implementing the VS Code Dark Modern layout, virtualized code editor viewport, gutter, minimap, overlays, integrated terminal panel, and headless `--smoke-test` CLI flag. |
-
----
-
-## VSRustium vs. VS Code (Honest Roadmap)
-
-| Area | VSRustium v0.1 (Implemented) | VS Code | Phase 2 Roadmap |
-| --- | --- | --- | --- |
-| Runtime & UI | Native Rust binary (`eframe`/`egui`), no Electron/JS | Electron (Chromium + Node.js) | Custom GPU glyph atlas / shaping & Wayland polish |
-| Layout & Themes | Title Bar/Command Center, Activity Bar, Sidebar, Editor Tabs, Breadcrumbs, Bottom Panel, Status Bar; 4 built-in themes + JSON theme loader | Full workbench, customizable layouts, marketplace themes | Multi-window detach, full grid split layouts, icon themes |
-| Editor Core | `ropey` buffer, virtual viewport, soft word wrap, true code folding collapse, rainbow bracket colorization, custom scrollbars, undo/redo, multi-cursor, find/replace, minimap, 1:1 line/block editing | Monaco Editor | Inline ghost text/inlay hints, sticky scroll, Tab snippet expansion UI |
-| Syntax Highlighting | 13 `tree-sitter` 0.25 grammars + incremental `InputEdit` reparsing + lexical fallback (viewport-scoped) | TextMate grammars + semantic tokens | LSP semantic tokens overlay, TextMate fallback |
-| Explorer & Search | Lazy tree with propagated Git status badges, `files.exclude`, atomic locked save, parallel search (`ignore`/`rayon`), filtered file watcher; replace-in-files & external-change snapshot library APIs | Built-in ripgrep + workspace trust | Wire replace-in-files & external conflict reload banner into UI, drag-and-drop move, OS Trash |
-| Source Control | Async native `git` CLI: status, stage/unstage/discard, commit/amend, branch switch, fetch/pull/push, stash/pop, side-by-side & inline diff, gutter bars, inline blame toggle, log | Built-in Git extension + merge editor | Interactive rebase, 3-way merge conflict editor, hunk-level staging |
-| Integrated Terminal | Real PTY (`portable-pty` + `vt100`), multi-tab, 256-color/RGB, resize, app cursor mode, F1–F12/Ctrl/Alt encoding, bracketed paste, wheel scrollback, drag selection & copy/paste | xterm.js + node-pty | Hyperlink click, split terminals, shell profiles |
-| Language Servers (LSP) | Live auto-spawned `LspClient` per language/workspace root (`didOpen`/`didChange`/`didSave`/`didClose`, diagnostics squigglies/Problems, hover popover, `Ctrl+Space` completion, `F12` Go to Definition, `Shift+Alt+F` format) | Full LSP feature matrix | Signature help popover, references/rename/code-action/document-symbol UI |
-| Debugging (DAP) | Cancellation-safe DAP framing & `DapSession` foundation (`scopes`/`variables`/`evaluate`); UI discovers & selects adapters (`codelldb`, `lldb-dap`, `debugpy`, `dlv`) | Full interactive debugger UI | Wire live `DapSession` launch, Variables/Call Stack/Watch panels, live stepping, Debug Console REPL |
-| Extensions | VS Code `package.json` manifest parser, read-only `~/.vscode/extensions` scanner, external extension theme loading in Theme Picker | Full Node.js Extension Host & Marketplace | Open VSX / `.vsix` installer, WASM/sandboxed extension API |
-| Configuration | JSONC `settings.json` with partial updates & unknown-key preservation, `.vscode/settings.json` merging, save whitespace/format hooks, `keybindings.json` & `when`-clause evaluator, snippet expander (library) | Settings sync, profiles, workspace settings | Wire `ContextKeys`/`eval_when` & snippet Tab expansion into UI, keybinding remapper UI |
-
----
+Debugging supports local launch requests over stdio. Attach, TCP adapters, task expansion and external consoles are unsupported.
 
 ## Prerequisites
 
-- **Rust toolchain:** stable `rustc`/`cargo` (MSRV `1.91`; developed with `1.100.1`)
+- **Rust toolchain:** stable `rustc`/`cargo` (minimum Rust 1.91)
 - **`git`:** required on `PATH` for Source Control features
+- **Python 3:** the LSP and DAP integration tests invoke `python3` for mock servers
 - **Linux system libraries** (Debian/Ubuntu):
 
 ```bash
@@ -117,6 +93,21 @@ cargo build --release -p vsr-app
 ./target/release/vsr-app /path/to/project
 ```
 
+### Debian package
+
+Run `make deb` on the target Linux distribution to match its system libraries. Packaging requires Python 3.11 or newer, GNU binutils, tar and gzip. The command builds the optimized binary and writes `target/deb/vsrustium_<version>_<arch>.deb` with a desktop entry, icon and licenses.
+
+### Workbench snapshots
+
+From the repository root, run the example on a graphical display. It captures the application framebuffer as a PNG.
+
+```bash
+cargo run -p vsr-app --example workbench_snapshot -- /tmp/editor.png editor
+cargo run -p vsr-app --example workbench_snapshot -- /tmp/search.png search 640 420
+```
+
+The optional width and height default to 1360 × 840. Available views include `editor`, `welcome`, `find`, `panel`, `palette`, `quick`, `search`, `scm`, `debug`, `settings` and `extensions`.
+
 ### Developer Checks (`Makefile`)
 
 ```bash
@@ -130,76 +121,115 @@ make release         # build optimized vsr-app binary
 
 ---
 
-## Configuration & Paths
+## Configuration and paths
 
-VSRustium stores its configuration, data, and cache in standard XDG/platform directories (via `dirs`):
+Open Settings with `Ctrl+,` and choose User or Workspace. Edit the controls or the JSONC document and press `Ctrl+S` to save the selected scope. Workspace settings in `.vscode/settings.json` override user settings.
 
-- **Config:** `~/.config/vsrustium/` (`settings.json`, `keybindings.json`)
-- **Data:** `~/.local/share/vsrustium/` (`extensions/`, recent folders)
-- **Cache:** `~/.cache/vsrustium/`
+Auto Save defaults to `off`. Set `files.autoSave` to `afterDelay`, `onFocusChange` or `onWindowChange`. The delay defaults to 1000 ms and is controlled by `files.autoSaveDelay`. Auto Save skips untitled documents and stops if a file has changed on disk.
 
-Existing `~/.config/Code/User/settings.json` and `~/.vscode/extensions` paths are detected **read-only** when present; VSRustium never modifies your VS Code installation.
+Press `Ctrl+K Ctrl+S` to edit your keybindings in JSONC. Saving a valid file reloads the bindings immediately. Invalid JSONC leaves your previous bindings active.
 
----
+VSRustium uses platform directories. These are the default Linux paths.
 
-## Keyboard Shortcuts
+| Purpose | Path |
+| --- | --- |
+| User settings | `~/.config/vsrustium/User/settings.json` |
+| Keybindings, including `when` conditions | `~/.config/vsrustium/User/keybindings.json` |
+| Snippets | `~/.config/vsrustium/User/snippets/` |
+| Extensions | `~/.local/share/vsrustium/extensions/` |
+| Recent folders | `~/.local/share/vsrustium/recent_workspaces.json` |
+| Cache | `~/.cache/vsrustium/` |
 
-| Action | Shortcut |
+The Settings editor can detect the VS Code user settings file at `~/.config/Code/User/settings.json` for read-only access.
+
+Place `.json` or `.code-snippets` files in the snippets directory before starting the editor. Type a snippet prefix and press `Tab` to expand it. Use `Tab` and `Shift+Tab` to move between fields. Repeated field indices share edits and undo. Nested placeholder defaults appear as plain text.
+
+## Keyboard shortcuts
+
+| Action | Default shortcut |
 | --- | --- |
 | Command Palette | `Ctrl+Shift+P` / `F1` |
+| Open keyboard shortcuts (JSONC) | `Ctrl+K Ctrl+S` |
 | Quick Open | `Ctrl+P` |
-| Go To Line | `Ctrl+G` |
-| Settings | `Ctrl+,` |
-| Toggle Primary Sidebar | `Ctrl+B` |
-| Toggle Bottom Panel / Terminal | `Ctrl+J` / `` Ctrl+` `` |
-| Explorer / Search / Source Control / Debug / Extensions | `Ctrl+Shift+E` / `F` / `G` / `D` / `X` |
-| Save | `Ctrl+S` |
-| Find / Replace in Editor | `Ctrl+F` / `Ctrl+H` |
-| Toggle Line / Block Comment | `Ctrl+/` / `Ctrl+Shift+A` |
-| Delete / Select Line | `Ctrl+Shift+K` / `Ctrl+L` |
-| Insert Line Below / Above | `Ctrl+Enter` / `Ctrl+Shift+Enter` |
-| Trigger Suggest (LSP) | `Ctrl+Space` |
-| Go to Definition (LSP) | `F12` |
-| Format Document | `Shift+Alt+F` |
-| Undo / Redo | `Ctrl+Z` / `Ctrl+Y` (`Ctrl+Shift+Z`) |
-| Terminal Copy / Paste | `Ctrl+Shift+C` / `Ctrl+Shift+V` |
-
----
+| Go to line / document symbol | `Ctrl+G` / `Ctrl+Shift+O` |
+| Settings / color theme | `Ctrl+,` / `Ctrl+K Ctrl+T` |
+| Toggle sidebar / bottom panel | `Ctrl+B` / `Ctrl+J` |
+| Explorer / Search / Source Control | `Ctrl+Shift+E` / `Ctrl+Shift+F` / `Ctrl+Shift+G` |
+| Run and Debug / Extensions / Problems | `Ctrl+Shift+D` / `Ctrl+Shift+X` / `Ctrl+Shift+M` |
+| Save / save all | `Ctrl+S` / `Ctrl+K S` |
+| Find / replace in editor | `Ctrl+F` / `Ctrl+H` |
+| Toggle line / block comment | `Ctrl+/` / `Ctrl+Shift+A` |
+| Delete / select line | `Ctrl+Shift+K` / `Ctrl+L` |
+| Insert line below / above | `Ctrl+Enter` / `Ctrl+Shift+Enter` |
+| Undo / redo | `Ctrl+Z` / `Ctrl+Y` |
+| Completion / parameter hints | `Ctrl+Space` / `Ctrl+Shift+Space` |
+| Definition / references / rename | `F12` / `Shift+F12` / `F2` |
+| Quick fix / format document | `Ctrl+.` / `Shift+Alt+F` |
+| Toggle terminal / new terminal | `` Ctrl+` `` / `` Ctrl+Shift+` `` |
+| Terminal copy / paste | `Ctrl+Shift+C` / `Ctrl+Shift+V` |
+| Start or continue debugging / stop | `F5` / `Shift+F5` |
+| Toggle breakpoint | `F9` |
+| Step over / into / out | `F10` / `F11` / `Shift+F11` |
+| Full screen outside a debug session | `F11` |
 
 ## CI
 
-GitHub Actions (`.github/workflows/ci.yml`) runs on every push and pull request to `main`:
+[GitHub Actions](.github/workflows/ci.yml) runs on pushes and pull requests to `main`. Linux checks formatting, Clippy, workspace tests, each crate independently and the headless CLI. A separate Linux job checks the minimum Rust version. macOS and Windows check all targets and run workspace tests.
 
-1. `cargo fmt --all -- --check`
-2. `cargo clippy --workspace --all-targets -- -D warnings`
-3. `cargo test --workspace`
-4. Independent `cargo check -p <crate> --locked` for every crate (preventing workspace feature unification from hiding missing feature declarations)
-5. Headless `vsr-app --version` and `vsr-app --smoke-test`
+A push to `main` with `[BUILD]` in the head commit message triggers the Linux release job after the Linux checks pass. The job bumps the workspace patch version, builds and smoke-tests the binary, then verifies the Debian package with `dpkg-deb` and smoke-tests the extracted executable. It uploads the binary and package as separate workflow artifacts before committing `Cargo.toml` and `Cargo.lock` with `[skip ci]` and pushing the version bump.
 
-### `[BUILD]` release flow
+## Architecture
 
-When a push to `main` has `[BUILD]` in the commit message, the `check` job runs first, and if it passes, a `release-build` job:
+```mermaid
+flowchart TD
+    app["vsr-app (eframe/egui desktop shell)"]
+    core["vsr-core (domain types, commands, errors, paths, events)"]
+    config["vsr-config (JSONC settings, partial updates, themes, keybindings, snippets)"]
+    editor["vsr-editor (ropey buffer, UTF-8 decoder, undo/redo, multi-cursor, find/replace, folding)"]
+    syntax["vsr-syntax (tree-sitter + lexical fallback highlighter)"]
+    workspace["vsr-workspace (file tree, glob exclude, atomic locked save, parallel search, watcher)"]
+    git["vsr-git (async git CLI service, porcelain v2 -z, diff & gutter marks)"]
+    terminal["vsr-terminal (portable-pty + vt100 multi-tab terminal)"]
+    lsp["vsr-lsp (cancellation-safe LSP/DAP stdio client & extension manifest registry)"]
 
-1. Bumps the workspace patch version via `scripts/bump-version.py` (e.g. `0.1.0` → `0.1.1`) — only the root `Cargo.toml` `[workspace.package].version` is changed; crate manifests use `version.workspace = true` and are untouched.
-2. Builds the release binary (`cargo build --release -p vsr-app`, without `--locked` so `Cargo.lock` is updated for the new version) and smoke-tests it (`--version`, `--smoke-test`).
-3. Uploads the release binary as a workflow artifact (`vsr-app-release-X.Y.Z`).
-4. Commits **only** `Cargo.toml` and `Cargo.lock` with message `chore: bump version to X.Y.Z [skip ci]` and pushes to `main`.
+    app --> config
+    app --> editor
+    app --> syntax
+    app --> workspace
+    app --> git
+    app --> terminal
+    app --> lsp
+    app --> core
 
-Ordinary pushes (without `[BUILD]`) and pull requests skip the release job entirely.
+    config --> core
+    editor --> core
+    syntax --> core
+    workspace --> core
+    git --> core
+    terminal --> core
+    lsp --> core
+```
 
-**Requirements & safety notes:**
+### Crate Overview
 
-- The `release-build` job needs `contents: write` permission to push the version commit.
-- The `[skip ci]` marker in the bump commit message tells GitHub Actions to ignore that push, preventing an infinite workflow loop.
-- The version is committed and pushed **only after** the release build and smoke test pass, so a failed build never bumps the repo.
-- The push is never forced; if the remote rejects it (e.g. non-fast-forward), the job fails and reports the error.
+| Crate | Responsibility |
+| --- | --- |
+| `vsr-core` | Shared primitives (`DocumentId`, `Position`, `Range`, `Selection`, `TextEdit`, `LanguageId`, `Diagnostic`), VS Code-style command registry (`CommandId`), `VsrError`, `AppPaths`, async `VsrEvent` enums. |
+| `vsr-config` | JSONC `settings.json` parser with unknown-key preservation and explicit omitted/`null`/supplied partial update semantics; built-in VS Code themes (`Default Dark Modern`, `Default Dark+`, `Default Light Modern`, `Default High Contrast Dark`) plus external theme JSON loader; `keybindings.json` and snippet parsers. |
+| `vsr-editor` | `ropey::Rope`-backed `TextBuffer`, incremental UTF-8 byte decoder, grouped undo/redo transactions, multi-cursor selections, bracket pair matching, find/replace (literal/case/word/regex), code folding ranges, `EditorDocument`. |
+| `vsr-syntax` | `tree-sitter` 0.25 syntax highlighting engine (Rust, JS/JSX, TS/TSX, JSON/JSONC, Python, HTML, CSS, TOML, Go, C, C++, Bash/Shell, YAML) with incremental `InputEdit` reparsing, safe UTF-8 boundaries, nested capture precedence, viewport range queries, and lexical fallback (SQL, Markdown, PlainText). |
+| `vsr-workspace` | Lazy sorted file explorer tree, `globset` `files.exclude` matching, OS-locked atomic file writes (`fs2`), parallel workspace search (`ignore` + `rayon`), `notify` filesystem watcher, recent folders persistence. |
+| `vsr-git` | Non-blocking `git` subprocess service (no shell invocation, no `libgit2`/`openssl-sys` dependency): repo discovery, `porcelain=v2 -z` status, stage/unstage/discard/commit, branches, log, unified diffs, and editor gutter diff marks. |
+| `vsr-terminal` | Real PTY shell sessions via `portable-pty` parsed with `vt100` (256-color/RGB cells, cursor, resize, clean shutdown) managed in multi-tab `TerminalManager`. |
+| `vsr-lsp` | LSP client and DAP sessions over stdio, server and adapter discovery, and a scanner for local VS Code extension manifests. |
+| `vsr-app` | GPU-accelerated `eframe`/`egui` workbench with a Dark Modern layout, virtualized code editor viewport, gutter, minimap, overlays, integrated terminal panel, and headless `--smoke-test` CLI flag. |
 
 ---
 
-## License & Credits
+## License and credits
 
 VSRustium is licensed under the [MIT License](LICENSE) © 2026 pon4ikisdonut.
 
-Built on the Rust ecosystem, including `eframe`/`egui`, `ropey`, `tree-sitter`, `tokio`, `rayon`, `ignore`, `globset`, `notify`, `fs2`, `portable-pty`, `vt100`, `serde`, `thiserror`, `tracing`, `rfd`, and `arboard`.
+The bundled workbench glyphs use Microsoft Codicons under [CC BY 4.0](crates/vsr-app/assets/LICENSE-codicons). File icons use Jesse Weed’s [Seti UI](crates/vsr-app/assets/LICENSE-seti) and Microsoft’s [VS Code Seti theme](crates/vsr-app/assets/LICENSE-vscode) under MIT. See the [asset notices](crates/vsr-app/assets/NOTICE.md) for attribution and font conversion details.
 
-*Visual Studio Code is a trademark of Microsoft Corporation. VSRustium is an independent open-source project inspired by its workflow and aesthetic.*
+Visual Studio Code is a trademark of Microsoft Corporation. VSRustium is an independent open-source project.
