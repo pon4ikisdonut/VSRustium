@@ -500,7 +500,11 @@ fn control(ui: &mut Ui, p: &ThemePalette, s: &Setting, value: &Value) -> Option<
             }
         }
         Kind::Theme | Kind::Choice(_) => {
-            let selected = value.as_str().unwrap_or("welcomePage");
+            let selected = value.as_str().unwrap_or(if s.key == "files.hotExit" {
+                "onExit"
+            } else {
+                "welcomePage"
+            });
             let color = p.input_fg;
             egui::ComboBox::from_id_salt(s.key)
                 .selected_text(RichText::new(selected).size(13.).color(color))

@@ -42,7 +42,7 @@ fn main() -> anyhow::Result<()> {
     eframe::run_native(
         "VSRustium",
         native_options,
-        Box::new(|cc| Ok(Box::new(VsrApp::new(cc, state)))),
+        Box::new(|cc| Ok(Box::new(VsrApp::new_desktop(cc, state)))),
     )
     .map_err(|err| anyhow::anyhow!("eframe error: {err}"))
 }

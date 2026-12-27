@@ -654,6 +654,7 @@ pub struct VsrAppState {
     pub panel_height: f32,
     pub active_panel_tab: PanelTab,
     pub full_screen: bool,
+    pub hot_exit_enabled: bool,
     pub should_quit: bool,
 
     // Overlays & quick inputs
@@ -855,6 +856,7 @@ impl VsrAppState {
             panel_height: 220.0,
             active_panel_tab: PanelTab::Terminal,
             full_screen: false,
+            hot_exit_enabled: false,
             should_quit: false,
 
             overlay: Overlay::None,

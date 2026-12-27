@@ -441,10 +441,12 @@ pub fn execute_command(state: &mut VsrAppState, ctx: &Context, command_id: &str)
         "git.stash" => spawn_git_op(state, GitOp::StashPush(None)),
         "git.stashPop" => spawn_git_op(state, GitOp::StashPop),
         "workbench.action.quit" => {
-            if state.has_dirty_tabs() {
+            if state.has_dirty_tabs()
+                && (!state.hot_exit_enabled || crate::session::save(state).is_err())
+            {
                 state.overlay = Overlay::ConfirmQuit;
             } else {
-                state.should_quit = true;
+                state.should_quit = !state.has_dirty_tabs();
                 ctx.send_viewport_cmd(egui::ViewportCommand::Close);
             }
         }

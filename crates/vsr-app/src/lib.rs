@@ -9,6 +9,7 @@ mod keybindings;
 mod launch;
 pub mod log_buffer;
 pub mod lsp_host;
+mod session;
 pub mod snippets;
 pub mod state;
 mod tasks;

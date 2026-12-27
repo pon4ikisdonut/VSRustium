@@ -39,10 +39,49 @@ pub struct VsrApp {
     default_keybindings: KeybindingMatcher,
     pending_chords: Vec<KeyEventSpec>,
     pending_chord_since: Option<Instant>,
+    saved_session: u64,
+    last_checkpoint: Instant,
     autosave: autosave::Tracker,
 }
 
 impl VsrApp {
+    pub fn new_desktop(cc: &eframe::CreationContext<'_>, mut state: VsrAppState) -> Self {
+        if state.settings.extra.get("files.hotExit").and_then(|v| v.as_str()) != Some("off") {
+            match crate::session::restore(&mut state) {
+                Ok(_) => state.hot_exit_enabled = true,
+                Err(err) => state.toast(
+                    vsr_core::NotificationLevel::Error,
+                    format!("Session recovery failed. Hot exit disabled: {err}"),
+                ),
+            }
+        }
+        Self::new(cc, state)
+    }
+
+    fn checkpoint(&mut self, ctx: &Context) {
+        if !self.state.hot_exit_enabled || self.state.should_quit {
+            return;
+        }
+        let key = crate::session::fingerprint(&self.state);
+        if key == self.saved_session {
+            return;
+        }
+        let interval = Duration::from_secs(2);
+        if let Some(wait) = interval.checked_sub(self.last_checkpoint.elapsed()) {
+            ctx.request_repaint_after(wait);
+            return;
+        }
+        self.last_checkpoint = Instant::now();
+        match crate::session::save(&self.state) {
+            Ok(()) => self.saved_session = key,
+            Err(err) => {
+                self.state.hot_exit_enabled = false;
+                self.state
+                    .toast(vsr_core::NotificationLevel::Error, format!("Hot exit disabled: {err}"));
+            }
+        }
+    }
+
     /// Creates a new `VsrApp`, installing system fonts, theme visuals, and repaint hook.
     pub fn new(cc: &eframe::CreationContext<'_>, mut state: VsrAppState) -> Self {
         state.open_startup_editor();
@@ -67,6 +106,8 @@ impl VsrApp {
             default_keybindings: KeybindingMatcher::with_defaults(),
             pending_chords: Vec::new(),
             pending_chord_since: None,
+            saved_session: 0,
+            last_checkpoint: Instant::now(),
             autosave: autosave::Tracker::default(),
         }
     }
@@ -483,10 +524,12 @@ impl eframe::App for VsrApp {
         if ctx.input(|i| i.viewport().close_requested())
             && !self.state.should_quit
             && self.state.has_dirty_tabs()
+            && (!self.state.hot_exit_enabled || crate::session::save(&self.state).is_err())
         {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
             self.state.overlay = Overlay::ConfirmQuit;
         }
+        self.checkpoint(ctx);
         self.state.drain_async_messages();
         self.state.drain_dap_messages();
 
@@ -579,6 +622,16 @@ impl eframe::App for VsrApp {
     }
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        if self.state.hot_exit_enabled {
+            let result = if self.state.should_quit && self.state.has_dirty_tabs() {
+                crate::session::discard(&self.state)
+            } else {
+                crate::session::save(&self.state)
+            };
+            if let Err(err) = result {
+                tracing::error!("Could not finalize session: {err}");
+            }
+        }
         self.state.terminal_manager.close_all();
         self.state.lsp_host.shutdown_all();
         self.state.dap_host.shutdown();

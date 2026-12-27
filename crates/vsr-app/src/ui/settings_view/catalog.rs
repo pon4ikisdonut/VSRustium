@@ -178,6 +178,13 @@ pub(super) const SETTINGS: &[Setting] = &[
         true,
     ),
     item(
+        "files.hotExit",
+        "Files: Hot Exit",
+        "Restore open tabs and unsaved edits from local disk on restart.",
+        Choice(&["onExit", "off"]),
+        false,
+    ),
+    item(
         "workbench.startupEditor",
         "Workbench: Startup Editor",
         "Controls which editor is shown at startup.",
