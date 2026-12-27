@@ -334,17 +334,26 @@ impl EditorDocument {
             whole_word: false,
             use_regex: false,
         };
-        if let Ok(Some(found)) = FindEngine::find_next(&self.buffer, &options, last.end(), true) {
-            let already = self
-                .cursors
+        let Ok(hits) = FindEngine::find_all(&self.buffer, &options) else {
+            return false;
+        };
+        // Cursors are sorted after each addition. When wrapping, skip all
+        // matches already covered at the beginning of the document.
+        let split = hits.partition_point(|hit| hit.char_start < last.end());
+        for hit in hits[split..].iter().chain(&hits[..split]) {
+            let candidate = Cursor::selection(hit.char_start, hit.char_end);
+            let i = self.cursors.partition_point(|c| c.end() < hit.char_start);
+            if self.cursors[i..]
                 .iter()
-                .any(|c| c.start() == found.char_start && c.end() == found.char_end);
-            if !already {
-                self.cursors.push(Cursor::selection(found.char_start, found.char_end));
-                normalize_cursors(&mut self.cursors, &self.buffer);
-                self.history.break_coalesce();
-                return true;
+                .take_while(|c| c.start() <= hit.char_end)
+                .any(|c| c.overlaps(&candidate))
+            {
+                continue;
             }
+            self.cursors.push(candidate);
+            normalize_cursors(&mut self.cursors, &self.buffer);
+            self.history.break_coalesce();
+            return true;
         }
         false
     }
@@ -423,17 +432,26 @@ impl EditorDocument {
     /// Inserts `text` at every active cursor (supports multi-cursor, auto-closing
     /// brackets/quotes, wrapping selections, and skip-over closing delimiters).
     pub fn insert_text(&mut self, text: &str) {
-        if text.is_empty() {
+        let mut chars = text.chars();
+        let Some(first) = chars.next() else {
             return;
-        }
-        let single_char = {
-            let mut chars = text.chars();
-            match (chars.next(), chars.next()) {
-                (Some(c), None) => Some(c),
-                _ => None,
-            }
         };
+        self.replace_selections(text, chars.next().is_none().then_some(first));
+    }
 
+    /// Pastes literally without typing-specific delimiter or undo behavior.
+    pub fn paste_text(&mut self, text: &str) {
+        if !text.is_empty() {
+            self.replace_selections(text, None);
+        }
+    }
+
+    /// Deletes selected text without backspacing at any unselected carets.
+    pub fn delete_selections(&mut self) {
+        self.replace_selections("", None);
+    }
+
+    fn replace_selections(&mut self, text: &str, single_char: Option<char>) {
         let normalized = if self.buffer.line_ending() == LineEnding::Crlf && text.contains('\n') {
             normalize_line_endings(text, LineEnding::Crlf)
         } else {
@@ -444,7 +462,13 @@ impl EditorDocument {
         let mut new_cursors = Vec::with_capacity(self.cursors.len());
         let mut cursor_shifts: Vec<(usize, usize, isize)> = Vec::new(); // (orig_end, old_len, net_delta)
 
-        let group = if single_char.is_some() { EditGroup::Typing } else { EditGroup::Paste };
+        let group = if text.is_empty() {
+            EditGroup::Delete
+        } else if single_char.is_some() {
+            EditGroup::Typing
+        } else {
+            EditGroup::Paste
+        };
 
         // Process cursors from last to first so earlier indices stay valid while building ops.
         for c in self.cursors.iter().rev() {
@@ -572,18 +596,28 @@ impl EditorDocument {
 
     /// Deletes backward (Backspace) at every cursor, including empty auto-closed pairs.
     pub fn backspace(&mut self) {
-        let mut ops = Vec::new();
+        self.delete_at_cursors(true);
+    }
+
+    /// Deletes forward (Delete key) at every cursor.
+    pub fn delete_forward(&mut self) {
+        self.delete_at_cursors(false);
+    }
+
+    fn delete_at_cursors(&mut self, backward: bool) {
+        let len = self.buffer.len_chars();
+        let mut ops: Vec<EditOp> = Vec::new();
         let mut new_cursors = Vec::with_capacity(self.cursors.len());
         let mut deltas: Vec<isize> = Vec::with_capacity(self.cursors.len());
 
         for c in self.cursors.iter().rev() {
             let (s, e) = if !c.is_collapsed() {
                 c.range()
-            } else if c.head == 0 {
-                new_cursors.push(Cursor::collapsed(0));
+            } else if (backward && c.head == 0) || (!backward && c.head >= len) {
+                new_cursors.push(Cursor::collapsed(c.head));
                 deltas.push(0);
                 continue;
-            } else {
+            } else if backward {
                 // Handle CRLF pair as one backspace unit.
                 let prev = self.buffer.char_at(c.head - 1);
                 let next = self.buffer.char_at(c.head);
@@ -606,41 +640,6 @@ impl EditorDocument {
                 } else {
                     (c.head - 1, c.head)
                 }
-            };
-            let old_text = self.buffer.slice_chars(s, e);
-            let removed = old_text.chars().count() as isize;
-            ops.push(EditOp::delete(s, old_text));
-            new_cursors.push(Cursor::collapsed(s));
-            deltas.push(-removed);
-        }
-
-        deltas.reverse();
-        new_cursors.reverse();
-        let mut cumulative: isize = 0;
-        for (idx, delta) in deltas.iter().enumerate() {
-            new_cursors[idx].anchor =
-                (new_cursors[idx].anchor as isize + cumulative).max(0) as usize;
-            new_cursors[idx].head = (new_cursors[idx].head as isize + cumulative).max(0) as usize;
-            cumulative += *delta;
-        }
-
-        self.apply_ops(ops, new_cursors, EditGroup::Delete);
-    }
-
-    /// Deletes forward (Delete key) at every cursor.
-    pub fn delete_forward(&mut self) {
-        let len = self.buffer.len_chars();
-        let mut ops = Vec::new();
-        let mut new_cursors = Vec::with_capacity(self.cursors.len());
-        let mut deltas: Vec<isize> = Vec::with_capacity(self.cursors.len());
-
-        for c in self.cursors.iter().rev() {
-            let (s, e) = if !c.is_collapsed() {
-                c.range()
-            } else if c.head >= len {
-                new_cursors.push(Cursor::collapsed(len));
-                deltas.push(0);
-                continue;
             } else if self.buffer.char_at(c.head) == Some('\r')
                 && self.buffer.char_at(c.head + 1) == Some('\n')
             {
@@ -648,6 +647,12 @@ impl EditorDocument {
             } else {
                 (c.head, c.head + 1)
             };
+            // Deleting an auto-closed pair (or CRLF) can overlap the
+            // deletion at the next caret. Only delete the shared text once.
+            let e = ops.last().map_or(e, |right| e.min(right.start_char));
+            if s >= e {
+                continue;
+            }
             let old_text = self.buffer.slice_chars(s, e);
             let removed = old_text.chars().count() as isize;
             ops.push(EditOp::delete(s, old_text));

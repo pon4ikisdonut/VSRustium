@@ -134,9 +134,31 @@ impl FindEngine {
         let Some(re) = Self::compile(options)? else {
             return Ok(None);
         };
-        let old_text = buffer.slice_chars(found_match.char_start, found_match.char_end);
+        // A slice changes anchor and word-boundary semantics, and a cached
+        // result may no longer point to the same match after an edit.
+        let text = buffer.text();
+        let start = found_match.byte_start;
+        if !text.is_char_boundary(start) {
+            return Ok(None);
+        }
+        let Some(caps) = re.captures_at(&text, start) else {
+            return Ok(None);
+        };
+        let Some(hit) = caps.get(0) else {
+            return Ok(None);
+        };
+        if hit.start() != start
+            || hit.end() != found_match.byte_end
+            || buffer.byte_to_char(start) != found_match.char_start
+            || buffer.byte_to_char(hit.end()) != found_match.char_end
+        {
+            return Ok(None);
+        }
+        let old_text = hit.as_str();
         let new_text = if options.use_regex {
-            re.replace(&old_text, replacement).into_owned()
+            let mut expanded = String::new();
+            caps.expand(replacement, &mut expanded);
+            expanded
         } else {
             replacement.to_string()
         };

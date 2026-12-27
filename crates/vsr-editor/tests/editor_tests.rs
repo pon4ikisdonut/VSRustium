@@ -565,3 +565,61 @@ fn status_bar_encoding_and_eol_changes_round_trip() {
     doc.mark_saved();
     assert!(!doc.is_dirty());
 }
+
+#[test]
+fn replace_one_matches_regex_in_document_context_and_rejects_stale_hits() {
+    // At a slice boundary /^/ would win the alternation and change the capture.
+    let mut doc =
+        EditorDocument::from_text(DocumentId::new(1), None, LanguageId::PlainText, "я🐾x!");
+    let opts = FindOptions { query: "^x|(x)".into(), use_regex: true, ..Default::default() };
+    let hit = doc.find_matches(&opts).unwrap().remove(0);
+    assert!(doc.replace_one(&opts, &hit, "<$1>").unwrap());
+    assert_eq!(doc.buffer.text(), "я🐾<x>!");
+    assert!(!doc.replace_one(&opts, &hit, "?").unwrap());
+    assert!(doc.undo());
+    assert_eq!(doc.buffer.text(), "я🐾x!");
+    assert!(doc.redo());
+    assert_eq!(doc.buffer.text(), "я🐾<x>!");
+}
+
+#[test]
+fn overlapping_backspaces_do_not_delete_neighbor_or_corrupt_undo() {
+    let mut doc =
+        EditorDocument::from_text(DocumentId::new(1), None, LanguageId::PlainText, "я()🔑!");
+    doc.cursors = vec![Cursor::collapsed(2), Cursor::collapsed(3)];
+    doc.backspace();
+    assert_eq!(doc.buffer.text(), "я🔑!");
+    assert_eq!(doc.cursors, [Cursor::collapsed(1)]);
+    assert!(doc.undo());
+    assert_eq!(doc.buffer.text(), "я()🔑!");
+    assert!(doc.redo());
+    assert_eq!(doc.buffer.text(), "я🔑!");
+}
+
+#[test]
+fn next_occurrence_wraps_past_selected_matches_and_keeps_adjacent_hits() {
+    let mut doc =
+        EditorDocument::from_text(DocumentId::new(1), None, LanguageId::PlainText, "яя я я");
+    doc.cursors = vec![Cursor::selection(5, 6)];
+    for n in 2..=4 {
+        assert!(doc.add_next_occurrence());
+        assert_eq!(doc.cursors.len(), n);
+    }
+    assert!(!doc.add_next_occurrence());
+    doc.insert_text("🌍");
+    assert_eq!(doc.buffer.text(), "🌍🌍 🌍 🌍");
+    assert!(doc.undo());
+    assert_eq!(doc.buffer.text(), "яя я я");
+}
+
+#[test]
+fn forward_delete_at_both_halves_of_crlf_preserves_next_line() {
+    let mut doc =
+        EditorDocument::from_text(DocumentId::new(1), None, LanguageId::PlainText, "я\r\n🔑!");
+    doc.cursors = vec![Cursor::collapsed(1), Cursor::collapsed(2)];
+    doc.delete_forward();
+    assert_eq!(doc.buffer.text(), "я🔑!");
+    assert_eq!(doc.cursors, [Cursor::collapsed(1)]);
+    assert!(doc.undo());
+    assert_eq!(doc.buffer.text(), "я\r\n🔑!");
+}

@@ -105,7 +105,7 @@ impl Cursor {
         if other.is_collapsed() {
             return b_start >= a_start && b_start <= a_end;
         }
-        a_start <= b_end && b_start <= a_end
+        a_start < b_end && b_start < a_end
     }
 }
 

@@ -1493,6 +1493,10 @@ fn handle_keyboard_input(
         return;
     }
 
+    // Some backends deliver both a shortcut and the clipboard event.
+    let has_paste = events.iter().any(|e| matches!(e, Event::Paste(_)));
+    let has_cut = events.contains(&Event::Cut);
+    let has_copy = events.contains(&Event::Copy);
     let mut save_requested = false;
     state.validate_snippet_session(tab_idx);
 
@@ -1557,7 +1561,7 @@ fn handle_keyboard_input(
                     }
                 }
                 Event::Paste(text) => {
-                    doc.insert_text(&text);
+                    doc.paste_text(&text);
                 }
                 Event::Copy => {
                     if let Some(selected) = selected_text(doc) {
@@ -1567,7 +1571,7 @@ fn handle_keyboard_input(
                 Event::Cut => {
                     if let Some(selected) = selected_text(doc) {
                         copy_to_clipboard(ctx, &selected);
-                        doc.backspace();
+                        doc.delete_selections();
                     }
                 }
                 Event::Key { key, pressed: true, modifiers, .. } => {
@@ -1576,6 +1580,8 @@ fn handle_keyboard_input(
 
                     if ctrl {
                         match key {
+                            Key::ArrowLeft => doc.move_left(shift, true),
+                            Key::ArrowRight => doc.move_right(shift, true),
                             Key::Z if shift => {
                                 doc.redo();
                             }
@@ -1590,20 +1596,20 @@ fn handle_keyboard_input(
                                 doc.cursors =
                                     vec![Cursor { anchor: 0, head: end, preferred_col: None }];
                             }
-                            Key::C => {
+                            Key::C if !has_copy => {
                                 if let Some(sel) = selected_text(doc) {
                                     copy_to_clipboard(ctx, &sel);
                                 }
                             }
-                            Key::X => {
+                            Key::X if !has_cut => {
                                 if let Some(sel) = selected_text(doc) {
                                     copy_to_clipboard(ctx, &sel);
-                                    doc.backspace();
+                                    doc.delete_selections();
                                 }
                             }
-                            Key::V => {
+                            Key::V if !has_paste => {
                                 if let Some(text) = read_from_clipboard() {
-                                    doc.insert_text(&text);
+                                    doc.paste_text(&text);
                                 }
                             }
                             Key::S => {
@@ -1635,10 +1641,10 @@ fn handle_keyboard_input(
                                 doc.indent();
                             }
                             Key::ArrowLeft => {
-                                doc.move_left(shift, ctrl);
+                                doc.move_left(shift, false);
                             }
                             Key::ArrowRight => {
-                                doc.move_right(shift, ctrl);
+                                doc.move_right(shift, false);
                             }
                             Key::ArrowUp if modifiers.alt => {
                                 doc.move_lines_up();
@@ -1706,12 +1712,13 @@ fn handle_keyboard_input(
 }
 
 fn selected_text(doc: &EditorDocument) -> Option<String> {
-    let (a, b) = doc.primary_cursor().range();
-    if a == b {
-        None
-    } else {
-        Some(doc.buffer.slice_chars(a, b))
-    }
+    let selections: Vec<_> = doc
+        .cursors
+        .iter()
+        .filter(|cursor| !cursor.is_collapsed())
+        .map(|cursor| cursor.selected_text(&doc.buffer))
+        .collect();
+    (!selections.is_empty()).then(|| selections.join(doc.buffer.line_ending().as_str()))
 }
 
 fn ensure_cursor_visible(doc: &mut EditorDocument, visible_lines: usize) {
@@ -1908,5 +1915,84 @@ mod tests {
             .expect("version delta must send");
         assert_eq!(plan.version, post_ver);
         assert_eq!(plan.changes.len(), 2, "one plan, both edits, in order");
+    }
+}
+
+#[cfg(test)]
+mod input_tests {
+    use super::*;
+
+    fn key(key: Key, modifiers: Modifiers) -> Event {
+        Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers }
+    }
+
+    fn frame(ctx: &egui::Context, state: &mut VsrAppState, events: Vec<Event>) {
+        let input = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(850., 600.))),
+            events,
+            ..Default::default()
+        };
+        let _ = ctx.run(input, |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| show(state, ui, 0, true));
+        });
+    }
+
+    fn editor() -> (egui::Context, VsrAppState) {
+        let ctx = egui::Context::default();
+        crate::fonts::install_fonts(&ctx, None);
+        let mut state = VsrAppState::new(None, crate::LogBuffer::default()).unwrap();
+        state.new_untitled_tab();
+        state.editor_focused = true;
+        (ctx, state)
+    }
+
+    #[test]
+    fn word_navigation_extends_unicode_selection_and_paste_is_literal() {
+        let (ctx, mut state) = editor();
+        frame(&ctx, &mut state, vec![Event::Text("шаг 🔑".into())]);
+        frame(&ctx, &mut state, vec![key(Key::ArrowLeft, Modifiers::CTRL | Modifiers::SHIFT)]);
+        assert_eq!(selected_text(state.active_doc().unwrap()).as_deref(), Some("🔑"));
+        frame(&ctx, &mut state, vec![key(Key::V, Modifiers::CTRL), Event::Paste("(".into())]);
+        assert_eq!(state.active_doc().unwrap().buffer.text(), "шаг (");
+        frame(&ctx, &mut state, vec![key(Key::Z, Modifiers::CTRL)]);
+        assert_eq!(state.active_doc().unwrap().buffer.text(), "шаг 🔑");
+        frame(&ctx, &mut state, vec![key(Key::Y, Modifiers::CTRL)]);
+        assert_eq!(state.active_doc().unwrap().buffer.text(), "шаг (");
+    }
+
+    #[test]
+    fn cut_copies_each_selection_and_leaves_unselected_text_intact() {
+        let mut doc = EditorDocument::from_text(
+            vsr_core::DocumentId::new(1),
+            None,
+            LanguageId::PlainText,
+            "я + 🐾!",
+        );
+        doc.cursors = vec![Cursor::selection(0, 1), Cursor::collapsed(3), Cursor::selection(4, 5)];
+        assert_eq!(selected_text(&doc).as_deref(), Some("я\n🐾"));
+        doc.delete_selections();
+        assert_eq!(doc.buffer.text(), " + !");
+        assert!(doc.undo());
+        assert_eq!(doc.buffer.text(), "я + 🐾!");
+    }
+
+    #[test]
+    fn find_fields_own_input_and_replace_all_is_one_edit() {
+        let (ctx, mut state) = editor();
+        frame(&ctx, &mut state, vec![Event::Text("🌲 один 🌲".into())]);
+        crate::actions::execute_command(&mut state, &ctx, "actions.find");
+        frame(&ctx, &mut state, vec![]);
+        frame(&ctx, &mut state, vec![Event::Text("🌲".into())]);
+        assert_eq!(state.find_bar.total_matches, 2);
+        frame(&ctx, &mut state, vec![key(Key::Enter, Modifiers::NONE)]);
+        assert_eq!(state.active_doc().unwrap().primary_cursor().range(), (7, 8));
+        crate::actions::execute_command(&mut state, &ctx, "editor.action.startFindReplaceAction");
+        frame(&ctx, &mut state, vec![]);
+        frame(&ctx, &mut state, vec![Event::Text("мир".into())]);
+        assert_eq!(state.active_doc().unwrap().buffer.text(), "🌲 один 🌲");
+        frame(&ctx, &mut state, vec![key(Key::Enter, Modifiers::CTRL | Modifiers::COMMAND)]);
+        assert_eq!(state.active_doc().unwrap().buffer.text(), "мир один мир");
+        assert!(state.active_doc_mut().unwrap().undo());
+        assert_eq!(state.active_doc().unwrap().buffer.text(), "🌲 один 🌲");
     }
 }
