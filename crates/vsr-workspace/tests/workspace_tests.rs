@@ -211,6 +211,33 @@ fn search_workspace_supports_regex_word_case_globs_skip_and_cancel() {
 }
 
 #[test]
+fn search_long_unicode_line_preserves_columns_counts_and_replacements() {
+    let dir = TempDir::new().expect("tempdir");
+    let path = dir.path().join("long.txt");
+    let prefix = "界".repeat(300);
+    let line = format!("{prefix}λ λ{}λ", "🦀".repeat(200));
+    fs::write(&path, &line).expect("fixture");
+    let options = SearchOptions::literal("λ");
+    let summary = search_workspace(dir.path(), &options).expect("search");
+    let hit = &summary.results[0];
+    assert_eq!(hit.column, 301);
+    assert_eq!(hit.match_count, 3);
+    assert!(hit.line_text.len() <= 512);
+    assert_eq!(hit.match_ranges.len(), 2);
+    for &(start, end) in &hit.match_ranges {
+        assert_eq!(&hit.line_text[start..end], "λ");
+    }
+    assert!(hit.line_text.starts_with('界'));
+    assert!(hit.line_text.ends_with('🦀'));
+
+    let preview = search_workspace_replace_preview(dir.path(), &options, "Ω").expect("preview");
+    assert_eq!(preview[0].replacement_count, hit.match_count);
+    let applied = apply_workspace_replacements(dir.path(), &options, "Ω").expect("replace");
+    assert_eq!(applied.replacements_applied, hit.match_count);
+    assert_eq!(fs::read_to_string(path).expect("read"), line.replace('λ', "Ω"));
+}
+
+#[test]
 fn recent_workspaces_persist_pin_prune_and_recover() {
     let dir = TempDir::new().expect("tempdir");
     let paths = AppPaths::from_root_dirs(

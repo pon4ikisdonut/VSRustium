@@ -73,8 +73,11 @@ pub struct SearchResult {
     pub column: usize,
     /// Text preview of the line without trailing line endings.
     pub line_text: String,
-    /// Valid UTF-8 byte ranges `(start, end)` within `line_text` identifying each match.
+    /// Valid UTF-8 byte ranges `(start, end)` for the visible portions of matches.
     pub match_ranges: Vec<(usize, usize)>,
+    /// Total matches on the original line, including those outside the preview.
+    #[serde(default)]
+    pub match_count: usize,
 }
 
 /// Summary returned by [`search_workspace`].
@@ -247,15 +250,13 @@ fn is_probably_binary(bytes: &[u8]) -> bool {
     bytes[..sample_len].contains(&0)
 }
 
-fn truncate_utf8_boundary(s: &str, max_bytes: usize) -> &str {
-    if s.len() <= max_bytes {
-        return s;
-    }
-    let mut end = max_bytes;
-    while end > 0 && !s.is_char_boundary(end) {
-        end -= 1;
-    }
-    &s[..end]
+fn preview_window(line: &str, first: regex::Match<'_>) -> std::ops::Range<usize> {
+    let context = MAX_LINE_PREVIEW_BYTES.saturating_sub(first.len()) / 2;
+    let start = first.start().saturating_sub(context);
+    let start =
+        line.ceil_char_boundary(start.min(line.len().saturating_sub(MAX_LINE_PREVIEW_BYTES)));
+    let end = line.floor_char_boundary((start + MAX_LINE_PREVIEW_BYTES).min(line.len()));
+    start..end
 }
 
 /// Perform a parallel content search across `root` using `ignore::WalkBuilder` and `rayon`.
@@ -332,13 +333,10 @@ pub fn search_workspace(root: &Path, options: &SearchOptions) -> Result<SearchSu
                     break;
                 }
 
-                let mut ranges = Vec::new();
-                for m in regex.find_iter(raw_line) {
-                    ranges.push((m.start(), m.end()));
-                }
-                if ranges.is_empty() {
+                let mut matches = regex.find_iter(raw_line);
+                let Some(first) = matches.next() else {
                     continue;
-                }
+                };
 
                 let prev = found_count.fetch_add(1, Ordering::Relaxed);
                 if prev >= max_results {
@@ -346,25 +344,27 @@ pub fn search_workspace(root: &Path, options: &SearchOptions) -> Result<SearchSu
                     break;
                 }
 
-                let first_start = ranges[0].0;
-                let column = raw_line[..first_start].chars().count() + 1;
-                let preview = truncate_utf8_boundary(raw_line, MAX_LINE_PREVIEW_BYTES);
-                let safe_ranges: Vec<(usize, usize)> = ranges
-                    .into_iter()
-                    .filter(|(s, e)| {
-                        *s <= preview.len()
-                            && *e <= preview.len()
-                            && preview.is_char_boundary(*s)
-                            && preview.is_char_boundary(*e)
-                    })
-                    .collect();
+                let column = raw_line[..first.start()].chars().count() + 1;
+                let window = preview_window(raw_line, first);
+                let mut match_ranges = Vec::new();
+                let mut match_count = 0;
+                for m in std::iter::once(first).chain(matches) {
+                    match_count += 1;
+                    if m.start() < window.end || (m.is_empty() && m.start() == window.end) {
+                        match_ranges.push((
+                            m.start() - window.start,
+                            m.end().min(window.end) - window.start,
+                        ));
+                    }
+                }
 
                 matches_in_file.push(SearchResult {
                     path: path.clone(),
                     line: line_idx + 1,
                     column,
-                    line_text: preview.to_owned(),
-                    match_ranges: safe_ranges,
+                    line_text: raw_line[window].to_owned(),
+                    match_ranges,
+                    match_count,
                 });
             }
 

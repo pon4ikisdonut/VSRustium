@@ -323,7 +323,8 @@ fn results(
         let count = group
             .iter()
             .map(|r| match r {
-                Row::Match(hit) => hit.match_ranges.len().max(1),
+                Row::Match(hit) if hit.match_count == 0 => hit.match_ranges.len().max(1),
+                Row::Match(hit) => hit.match_count,
                 Row::Change(change, true) => change.replacement_count,
                 _ => 0,
             })
@@ -455,11 +456,14 @@ fn match_label(p: &ThemePalette, hit: &SearchResult, width: f32) -> LayoutJob {
     let highlighted = TextFormat { background: p.editor_find_match_bg, ..normal.clone() };
     let first = hit.match_ranges.first().map_or(text.len(), |m| m.0);
     let prefix = &text[..first];
-    let mut start = prefix.len() - prefix.trim_start().len();
+    let indent = prefix.len() - prefix.trim_start().len();
+    let mut start = indent;
     // Keep the first hit visible even on long lines or at the minimum sidebar width.
     let context = (width / 22.0) as usize;
     if let Some((offset, _)) = prefix[start..].char_indices().rev().nth(context) {
         start += offset;
+    }
+    if start > indent || hit.column > prefix.chars().count() + 1 {
         job.append("…", 0.0, normal.clone());
     }
     for &(from, to) in &hit.match_ranges {

@@ -171,17 +171,14 @@ mod tests {
         let mut app = VsrAppState::new(None, crate::LogBuffer::default()).expect("app");
         let temp = tempfile::tempdir().expect("workspace");
         let path = temp.path().join("sample.txt");
-        std::fs::write(&path, "abc\nλneedle").expect("fixture");
+        let prefix = "λ".repeat(400);
+        std::fs::write(&path, format!("abc\n{prefix}needle")).expect("fixture");
         app.workspace_root = Some(temp.path().to_owned());
         app.active_view = ActivityView::Search;
         app.search.query = "needle".into();
-        app.search.summary.results.push(vsr_workspace::SearchResult {
-            path,
-            line: 2,
-            column: 2,
-            line_text: "λneedle".into(),
-            match_ranges: vec![(2, 8)],
-        });
+        let options = vsr_workspace::SearchOptions::literal(&app.search.query);
+        app.search.summary =
+            vsr_workspace::search_workspace(temp.path(), &options).expect("search");
         let file = pos2(55.0, 115.0);
         let hit = pos2(68.0, 137.0);
         click(&ctx, &mut app, file);
@@ -189,7 +186,7 @@ mod tests {
         assert!(app.active_doc().is_none());
         click(&ctx, &mut app, file);
         click(&ctx, &mut app, hit);
-        assert_eq!(app.active_doc().expect("opened result").cursors[0].head, 5);
+        assert_eq!(app.active_doc().expect("opened result").cursors[0].head, 404);
     }
 
     #[test]
