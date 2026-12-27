@@ -21,7 +21,7 @@ use crate::cursor::{
 use crate::error::Result;
 use crate::find::{FindEngine, FindMatch, FindOptions};
 use crate::folding::{compute_folding_ranges, FoldRange};
-use crate::history::{EditGroup, EditOp, PendingSyntaxEdit, UndoHistory};
+use crate::history::{EditGroup, EditOp, JournalEntry, PendingSyntaxEdit, UndoHistory};
 use crate::utf8_decoder::{decode_utf8_lossy, BomPolicy, UTF8_BOM};
 
 /// Line-level Git gutter marker.
@@ -107,6 +107,10 @@ pub struct EditorDocument {
     pub malformed_utf8_count: usize,
     /// Queued byte-range edits awaiting incremental syntax reparse.
     pending_syntax_edits: Vec<PendingSyntaxEdit>,
+    /// Exact edit journal for LSP incremental `didChange` synchronization.
+    /// Each entry captures enough information to construct LSP incremental
+    /// changes with correct UTF-16 positions at the time of each sequential edit.
+    journal: Vec<JournalEntry>,
 }
 
 impl EditorDocument {
@@ -132,6 +136,7 @@ impl EditorDocument {
             auto_closing_brackets: true,
             malformed_utf8_count: 0,
             pending_syntax_edits: Vec::new(),
+            journal: Vec::new(),
         }
     }
 
@@ -168,6 +173,7 @@ impl EditorDocument {
             auto_closing_brackets: true,
             malformed_utf8_count: 0,
             pending_syntax_edits: Vec::new(),
+            journal: Vec::new(),
         }
     }
 
@@ -230,6 +236,7 @@ impl EditorDocument {
         if old != new {
             let op = EditOp::new(0, old, new);
             self.pending_syntax_edits.push(PendingSyntaxEdit::from_op(&self.buffer, &op));
+            self.journal.push(JournalEntry::from_op(&self.buffer, &op));
             self.buffer.set_line_ending(ending);
             let before = self.cursors.clone();
             for c in &mut self.cursors {
@@ -344,6 +351,16 @@ impl EditorDocument {
         !self.pending_syntax_edits.is_empty()
     }
 
+    /// Returns and clears the exact edit journal for LSP incremental `didChange`.
+    pub fn take_journal(&mut self) -> Vec<JournalEntry> {
+        std::mem::take(&mut self.journal)
+    }
+
+    /// Returns `true` if the edit journal has entries since the last drain.
+    pub fn has_journal(&self) -> bool {
+        !self.journal.is_empty()
+    }
+
     /// Applies an already-built reverse-ordered batch of [`EditOp`]s as one transaction.
     pub fn apply_ops(&mut self, ops: Vec<EditOp>, new_cursors: Vec<Cursor>, group: EditGroup) {
         if ops.is_empty() || ops.iter().all(EditOp::is_noop) {
@@ -355,6 +372,7 @@ impl EditorDocument {
         for op in &ops {
             if !op.is_noop() {
                 self.pending_syntax_edits.push(PendingSyntaxEdit::from_op(&self.buffer, op));
+                self.journal.push(JournalEntry::from_op(&self.buffer, op));
             }
             op.apply(&mut self.buffer);
         }
@@ -959,8 +977,9 @@ impl EditorDocument {
 
     /// Undoes the last transaction. Returns `true` if state changed.
     pub fn undo(&mut self) -> bool {
-        if let Some((restore, edits)) = self.history.undo_with_edits(&mut self.buffer) {
+        if let Some((restore, edits, journal)) = self.history.undo_with_edits(&mut self.buffer) {
             self.pending_syntax_edits.extend(edits);
+            self.journal.extend(journal);
             self.cursors = restore;
             normalize_cursors(&mut self.cursors, &self.buffer);
             self.version += 1;
@@ -972,8 +991,9 @@ impl EditorDocument {
 
     /// Redoes the last undone transaction. Returns `true` if state changed.
     pub fn redo(&mut self) -> bool {
-        if let Some((restore, edits)) = self.history.redo_with_edits(&mut self.buffer) {
+        if let Some((restore, edits, journal)) = self.history.redo_with_edits(&mut self.buffer) {
             self.pending_syntax_edits.extend(edits);
+            self.journal.extend(journal);
             self.cursors = restore;
             normalize_cursors(&mut self.cursors, &self.buffer);
             self.version += 1;
@@ -1086,5 +1106,190 @@ impl EditorDocument {
     /// Returns the character range matching the full buffer.
     pub fn full_range(&self) -> Range {
         self.buffer.char_range_to_range(0, self.buffer.len_chars())
+    }
+}
+
+#[cfg(test)]
+mod journal_tests {
+    use super::*;
+    use crate::cursor::Cursor;
+
+    #[test]
+    fn journal_captures_single_edit() {
+        let mut doc = EditorDocument::from_text(
+            DocumentId::new(1),
+            None,
+            LanguageId::PlainText,
+            "hello world",
+        );
+        doc.set_cursor_position(Position::new(0, 5));
+        doc.insert_text("!");
+
+        let journal = doc.take_journal();
+        assert_eq!(journal.len(), 1);
+        let entry = &journal[0];
+        assert_eq!(entry.start_char, 5);
+        assert_eq!(entry.old_text, "");
+        assert_eq!(entry.new_text, "!");
+        assert_eq!(entry.start_pos_utf16.line, 0);
+        assert_eq!(entry.start_pos_utf16.character, 5);
+        assert_eq!(entry.end_pos_utf16.line, 0);
+        assert_eq!(entry.end_pos_utf16.character, 5);
+        assert!(!doc.has_journal());
+    }
+
+    #[test]
+    fn journal_captures_multi_edit_batch() {
+        let mut doc =
+            EditorDocument::from_text(DocumentId::new(1), None, LanguageId::PlainText, "abc\ndef");
+        // Two cursors for multi-cursor edit
+        doc.cursors = vec![Cursor::collapsed(1), Cursor::collapsed(5)];
+        doc.insert_text("X");
+
+        let journal = doc.take_journal();
+        assert_eq!(journal.len(), 2);
+        // First op (applied first, at higher char index due to reverse order)
+        assert_eq!(journal[0].start_char, 5);
+        assert_eq!(journal[0].new_text, "X");
+        // Second op
+        assert_eq!(journal[1].start_char, 1);
+        assert_eq!(journal[1].new_text, "X");
+    }
+
+    #[test]
+    fn journal_captures_multibyte_utf16() {
+        let mut doc =
+            EditorDocument::from_text(DocumentId::new(1), None, LanguageId::PlainText, "aé😀b");
+        // 'a' = 1 UTF-16 unit, 'é' = 1 UTF-16 unit, '😀' = 2 UTF-16 units
+        // Insert after 'é' (char index 2, UTF-16 col 2)
+        doc.set_cursor_position(Position::new(0, 2));
+        doc.insert_text("X");
+
+        let journal = doc.take_journal();
+        assert_eq!(journal.len(), 1);
+        let entry = &journal[0];
+        assert_eq!(entry.start_char, 2);
+        // UTF-16 column: 'a' (1) + 'é' (1) = 2
+        assert_eq!(entry.start_pos_utf16.character, 2);
+        assert_eq!(entry.end_pos_utf16.character, 2);
+    }
+
+    #[test]
+    fn journal_captures_surrogate_pair_replacement() {
+        let mut doc =
+            EditorDocument::from_text(DocumentId::new(1), None, LanguageId::PlainText, "a😀b");
+        // Replace '😀' (char indices 1..2, UTF-16 cols 1..3)
+        doc.cursors = vec![Cursor::selection(1, 2)];
+        doc.insert_text("X");
+
+        let journal = doc.take_journal();
+        assert_eq!(journal.len(), 1);
+        let entry = &journal[0];
+        assert_eq!(entry.start_char, 1);
+        assert_eq!(entry.old_text, "😀");
+        assert_eq!(entry.new_text, "X");
+        // Start: 'a' = 1 UTF-16 unit
+        assert_eq!(entry.start_pos_utf16.character, 1);
+        // End: 'a' (1) + '😀' (2) = 3 UTF-16 units
+        assert_eq!(entry.end_pos_utf16.character, 3);
+    }
+
+    #[test]
+    fn journal_captures_undo() {
+        let mut doc =
+            EditorDocument::from_text(DocumentId::new(1), None, LanguageId::PlainText, "hello");
+        doc.set_cursor_position(Position::new(0, 5));
+        doc.insert_text("!");
+        doc.take_journal(); // drain the insert
+
+        doc.undo();
+        let journal = doc.take_journal();
+        assert_eq!(journal.len(), 1);
+        let entry = &journal[0];
+        // Undo removes '!' (inverse of insert)
+        assert_eq!(entry.start_char, 5);
+        assert_eq!(entry.old_text, "!");
+        assert_eq!(entry.new_text, "");
+    }
+
+    #[test]
+    fn journal_captures_redo() {
+        let mut doc =
+            EditorDocument::from_text(DocumentId::new(1), None, LanguageId::PlainText, "hello");
+        doc.set_cursor_position(Position::new(0, 5));
+        doc.insert_text("!");
+        doc.take_journal(); // drain the insert
+        doc.undo();
+        doc.take_journal(); // drain the undo
+
+        doc.redo();
+        let journal = doc.take_journal();
+        assert_eq!(journal.len(), 1);
+        let entry = &journal[0];
+        // Redo re-applies the insert
+        assert_eq!(entry.start_char, 5);
+        assert_eq!(entry.old_text, "");
+        assert_eq!(entry.new_text, "!");
+    }
+
+    #[test]
+    fn journal_drain_is_empty_after_take() {
+        let mut doc =
+            EditorDocument::from_text(DocumentId::new(1), None, LanguageId::PlainText, "test");
+        assert!(!doc.has_journal());
+        doc.set_cursor_position(Position::new(0, 4));
+        doc.insert_text("!");
+        assert!(doc.has_journal());
+        let journal = doc.take_journal();
+        assert_eq!(journal.len(), 1);
+        assert!(!doc.has_journal());
+        assert!(doc.take_journal().is_empty());
+    }
+
+    #[test]
+    fn journal_entries_produce_correct_sequential_utf16_ranges() {
+        // Simulate a multi-line edit with multibyte characters
+        let mut doc = EditorDocument::from_text(
+            DocumentId::new(1),
+            None,
+            LanguageId::PlainText,
+            "héllo\nwor😀d",
+        );
+        // Line 0: "héllo" -> h(1) é(1) l(1) l(1) o(1) = 5 UTF-16 units
+        // Line 1: "wor😀d" -> w(1) o(1) r(1) 😀(2) d(1) = 6 UTF-16 units
+
+        // Replace "é" on line 0 (char index 1, UTF-16 col 1..2)
+        doc.cursors = vec![Cursor::selection(1, 2)];
+        doc.insert_text("e");
+
+        let journal = doc.take_journal();
+        assert_eq!(journal.len(), 1);
+        let entry = &journal[0];
+        assert_eq!(entry.start_pos_utf16.line, 0);
+        assert_eq!(entry.start_pos_utf16.character, 1);
+        assert_eq!(entry.end_pos_utf16.line, 0);
+        assert_eq!(entry.end_pos_utf16.character, 2);
+        assert_eq!(entry.old_text, "é");
+        assert_eq!(entry.new_text, "e");
+    }
+
+    #[test]
+    fn journal_captures_newline_insertion_with_correct_utf16() {
+        let mut doc =
+            EditorDocument::from_text(DocumentId::new(1), None, LanguageId::PlainText, "abc");
+        // Insert newline at position 1 (after 'a')
+        doc.set_cursor_position(Position::new(0, 1));
+        doc.insert_text("\n");
+
+        let journal = doc.take_journal();
+        assert_eq!(journal.len(), 1);
+        let entry = &journal[0];
+        assert_eq!(entry.start_char, 1);
+        assert_eq!(entry.old_text, "");
+        assert_eq!(entry.new_text, "\n");
+        assert_eq!(entry.start_pos_utf16.line, 0);
+        assert_eq!(entry.start_pos_utf16.character, 1);
+        assert_eq!(entry.end_pos_utf16.line, 0);
+        assert_eq!(entry.end_pos_utf16.character, 1);
     }
 }

@@ -49,7 +49,7 @@ pub fn show(state: &mut VsrAppState, ui: &mut Ui) {
                     if is_active {
                         let bar = Rect::from_min_max(
                             rect.left_top(),
-                            pos2(rect.left() + 2.5, rect.bottom()),
+                            pos2(rect.left() + 2.0, rect.bottom()),
                         );
                         ui.painter().rect_filled(
                             bar,
@@ -58,7 +58,7 @@ pub fn show(state: &mut VsrAppState, ui: &mut Ui) {
                         );
                     }
 
-                    let icon_rect = rect.shrink(11.0);
+                    let icon_rect = rect.shrink(12.0);
                     match view {
                         ActivityView::Explorer => {
                             icons::draw_explorer_icon(ui.painter(), icon_rect, fg);

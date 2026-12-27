@@ -13,7 +13,7 @@ use vsr_lsp::ExtensionSource;
 use crate::actions::{
     copy_to_clipboard, execute_command, open_overlay, spawn_git_diff, spawn_git_op, GitOp,
 };
-use crate::state::{ActivityView, Overlay, PanelTab, VsrAppState};
+use crate::state::{ActivityView, Overlay, VsrAppState};
 use crate::theme::language_badge;
 use crate::ui::icons;
 
@@ -39,10 +39,12 @@ fn header_bar(
     title: &str,
     actions: impl FnOnce(&mut Ui),
 ) {
-    egui::Frame::new().fill(p.side_bar_bg).inner_margin(egui::Margin::symmetric(12, 8)).show(
+    // Explicit 35px section header (VS Code sidebar header height).
+    egui::Frame::new().fill(p.side_bar_bg).inner_margin(egui::Margin::symmetric(12, 0)).show(
         ui,
         |ui| {
-            ui.horizontal(|ui| {
+            ui.set_height(35.0);
+            ui.horizontal_centered(|ui| {
                 ui.label(RichText::new(title).size(11.0).strong().color(p.side_bar_fg));
                 ui.with_layout(Layout::right_to_left(Align::Center), actions);
             });
@@ -326,17 +328,53 @@ fn show_search(state: &mut VsrAppState, ui: &mut Ui) {
     header_bar(ui, &p, "SEARCH", |_| {});
 
     let mut trigger = false;
+    let mut preview_trigger = false;
+    let mut apply_trigger = false;
+    let mut toggle_replace = false;
+
     egui::Frame::new().inner_margin(egui::Margin::symmetric(10, 4)).show(ui, |ui| {
-        let resp = ui.add(
-            egui::TextEdit::singleline(&mut state.search.query)
-                .hint_text("Search")
-                .desired_width(f32::INFINITY),
-        );
-        if resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
-            trigger = true;
-        }
-        if resp.changed() {
-            trigger = true;
+        // Search input row with replace toggle button
+        ui.horizontal(|ui| {
+            let resp = ui.add(
+                egui::TextEdit::singleline(&mut state.search.query)
+                    .hint_text("Search")
+                    .desired_width(f32::INFINITY),
+            );
+            if resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                trigger = true;
+            }
+            if resp.changed() {
+                trigger = true;
+                state.invalidate_replace_preview();
+            }
+
+            if ui
+                .small_button(if state.search.show_replace { "−" } else { "+" })
+                .on_hover_text(if state.search.show_replace {
+                    "Hide Replace"
+                } else {
+                    "Replace in Files"
+                })
+                .clicked()
+            {
+                toggle_replace = true;
+            }
+        });
+
+        // Replace input row (shown when show_replace is true)
+        if state.search.show_replace {
+            ui.add_space(2.0);
+            let resp = ui.add(
+                egui::TextEdit::singleline(&mut state.search.replace_text)
+                    .hint_text("Replace")
+                    .desired_width(f32::INFINITY),
+            );
+            if resp.changed() {
+                state.invalidate_replace_preview();
+            }
+            if resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                preview_trigger = true;
+            }
         }
 
         ui.add_space(4.0);
@@ -348,6 +386,7 @@ fn show_search(state: &mut VsrAppState, ui: &mut Ui) {
             {
                 state.search.case_sensitive = !state.search.case_sensitive;
                 trigger = true;
+                state.invalidate_replace_preview();
             }
             if ui
                 .selectable_label(state.search.whole_word, "ab")
@@ -356,6 +395,7 @@ fn show_search(state: &mut VsrAppState, ui: &mut Ui) {
             {
                 state.search.whole_word = !state.search.whole_word;
                 trigger = true;
+                state.invalidate_replace_preview();
             }
             if ui
                 .selectable_label(state.search.use_regex, ".*")
@@ -364,6 +404,7 @@ fn show_search(state: &mut VsrAppState, ui: &mut Ui) {
             {
                 state.search.use_regex = !state.search.use_regex;
                 trigger = true;
+                state.invalidate_replace_preview();
             }
         });
 
@@ -373,17 +414,61 @@ fn show_search(state: &mut VsrAppState, ui: &mut Ui) {
                 .hint_text("files to include (e.g. *.rs)")
                 .desired_width(f32::INFINITY),
         );
+        if inc.changed() {
+            state.invalidate_replace_preview();
+        }
         let exc = ui.add(
             egui::TextEdit::singleline(&mut state.search.exclude_glob)
                 .hint_text("files to exclude")
                 .desired_width(f32::INFINITY),
         );
+        if exc.changed() {
+            state.invalidate_replace_preview();
+        }
         if (inc.lost_focus() || exc.lost_focus()) && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
             trigger = true;
         }
 
+        // Action buttons: Search, Preview, Replace All
+        ui.add_space(6.0);
+        ui.horizontal(|ui| {
+            if ui.small_button("Search").on_hover_text("Search in workspace").clicked() {
+                trigger = true;
+            }
+            if state.search.show_replace {
+                let preview_enabled =
+                    !state.search.query.is_empty() && !state.search.replace_running;
+                if ui
+                    .add_enabled(preview_enabled, egui::Button::new("Preview"))
+                    .on_hover_text("Preview replacements")
+                    .clicked()
+                {
+                    preview_trigger = true;
+                }
+                let apply_enabled =
+                    !state.search.replace_preview.is_empty() && !state.search.replace_running;
+                if ui
+                    .add_enabled(apply_enabled, egui::Button::new("Replace All"))
+                    .on_hover_text("Apply all replacements")
+                    .clicked()
+                {
+                    apply_trigger = true;
+                }
+            }
+        });
+
         if trigger {
             state.trigger_workspace_search();
+        }
+        if preview_trigger {
+            state.trigger_replace_preview();
+        }
+        if apply_trigger {
+            state.trigger_replace_all();
+        }
+        if toggle_replace {
+            state.search.show_replace = !state.search.show_replace;
+            state.invalidate_replace_preview();
         }
 
         ui.add_space(6.0);
@@ -401,9 +486,127 @@ fn show_search(state: &mut VsrAppState, ui: &mut Ui) {
                     .color(p.muted_fg),
             );
         }
+
+        // Replace status messages
+        if state.search.show_replace {
+            ui.add_space(4.0);
+            if let Some(err) = &state.search.replace_error {
+                ui.colored_label(p.error_fg, err);
+            } else if state.search.replace_running {
+                ui.label(RichText::new("Working...").size(11.5).color(p.muted_fg));
+            } else if let Some(applied) = &state.search.replace_applied {
+                let modified = applied.files_modified;
+                let replacements = applied.replacements_applied;
+                let applied_count = applied
+                    .results
+                    .iter()
+                    .filter(|r| {
+                        matches!(r.outcome, vsr_workspace::ReplaceFileOutcome::Applied { .. })
+                    })
+                    .count();
+                let conflict_count = applied
+                    .results
+                    .iter()
+                    .filter(|r| {
+                        matches!(
+                            r.outcome,
+                            vsr_workspace::ReplaceFileOutcome::Modified(_)
+                                | vsr_workspace::ReplaceFileOutcome::Deleted
+                        )
+                    })
+                    .count();
+                let error_count = applied
+                    .results
+                    .iter()
+                    .filter(|r| matches!(r.outcome, vsr_workspace::ReplaceFileOutcome::Error(_)))
+                    .count();
+                let partial = applied.cancelled
+                    || (applied_count > 0 && (conflict_count > 0 || error_count > 0));
+                let mut parts =
+                    vec![format!("Replaced {replacements} occurrence(s) in {modified} file(s)")];
+                if applied.cancelled {
+                    parts.push("cancelled".to_owned());
+                }
+                if conflict_count > 0 {
+                    parts.push(format!("{conflict_count} conflict(s)"));
+                }
+                if error_count > 0 {
+                    parts.push(format!("{error_count} error(s)"));
+                }
+                if partial {
+                    parts.push("(partial apply)".to_owned());
+                }
+                let label = parts.join(" — ");
+                let color = if conflict_count > 0 || error_count > 0 {
+                    p.git_modified
+                } else if applied.cancelled {
+                    p.warning_fg
+                } else {
+                    p.muted_fg
+                };
+                ui.label(RichText::new(label).size(11.5).color(color));
+            } else if !state.search.replace_preview.is_empty() {
+                let total: usize =
+                    state.search.replace_preview.iter().map(|p| p.replacement_count).sum();
+                ui.label(
+                    RichText::new(format!(
+                        "Preview: {total} replacement(s) in {} line(s)",
+                        state.search.replace_preview.len()
+                    ))
+                    .size(11.5)
+                    .color(p.muted_fg),
+                );
+            }
+        }
     });
 
     let root = state.workspace_root.clone();
+
+    // Show replace preview rows (old/new) when preview is available
+    if state.search.show_replace && !state.search.replace_preview.is_empty() {
+        ui.add_space(6.0);
+        ui.label(RichText::new("PREVIEW").size(10.5).strong().color(p.muted_fg));
+        ScrollArea::vertical().auto_shrink([false, false]).max_height(200.0).show(ui, |ui| {
+            let mut grouped_preview: BTreeMap<PathBuf, Vec<_>> = BTreeMap::new();
+            for preview in &state.search.replace_preview {
+                grouped_preview.entry(preview.path.clone()).or_default().push(preview.clone());
+            }
+            for (path, previews) in &grouped_preview {
+                let rel = root
+                    .as_ref()
+                    .and_then(|r| path.strip_prefix(r).ok())
+                    .map(|r| r.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| path.to_string_lossy().into_owned());
+                ui.collapsing(
+                    RichText::new(format!("{rel}  ({})", previews.len()))
+                        .size(11.5)
+                        .color(p.side_bar_fg),
+                    |ui| {
+                        for preview in previews {
+                            // Old line (red strikethrough style)
+                            let old_label =
+                                format!("-{}: {}", preview.line, preview.old_line.trim());
+                            ui.label(
+                                RichText::new(old_label)
+                                    .size(10.5)
+                                    .monospace()
+                                    .color(p.git_deleted),
+                            );
+                            // New line (green)
+                            let new_label =
+                                format!("+{}: {}", preview.line, preview.new_line.trim());
+                            ui.label(
+                                RichText::new(new_label).size(10.5).monospace().color(p.git_added),
+                            );
+                        }
+                    },
+                );
+            }
+        });
+        ui.add_space(4.0);
+    }
+
+    // Show search results
     let mut grouped: BTreeMap<PathBuf, Vec<_>> = BTreeMap::new();
     for res in &state.search.summary.results {
         grouped.entry(res.path.clone()).or_default().push(res.clone());
@@ -664,102 +867,167 @@ fn show_debug(state: &mut VsrAppState, ui: &mut Ui) {
     let p = state.palette.clone();
     header_bar(ui, &p, "RUN AND DEBUG", |_| {});
 
-    egui::Frame::new()
-        .inner_margin(egui::Margin::symmetric(12, 8))
-        .show(ui, |ui| {
-            ui.label(RichText::new("DAP Session Foundation").size(12.0).strong().color(p.foreground));
+    egui::Frame::new().inner_margin(egui::Margin::symmetric(12, 8)).show(ui, |ui| {
+        ui.label(RichText::new("Debug Session").size(12.0).strong().color(p.foreground));
+        ui.label(RichText::new(&state.debug.status_message).size(11.5).color(p.muted_fg));
+        ui.add_space(8.0);
+
+        ui.label(RichText::new("Adapter command").size(11.0).color(p.muted_fg));
+        ui.add(
+            egui::TextEdit::singleline(&mut state.debug.selected_adapter)
+                .desired_width(f32::INFINITY),
+        );
+
+        ui.add_space(4.0);
+        ui.label(RichText::new("Program path").size(11.0).color(p.muted_fg));
+        ui.add(
+            egui::TextEdit::singleline(&mut state.debug.program_path)
+                .hint_text("./target/debug/my-app")
+                .desired_width(f32::INFINITY),
+        );
+
+        ui.add_space(4.0);
+        ui.label(RichText::new("Arguments").size(11.0).color(p.muted_fg));
+        ui.add(
+            egui::TextEdit::singleline(&mut state.debug.args_text)
+                .hint_text("arg1 arg2 --flag")
+                .desired_width(f32::INFINITY),
+        );
+
+        ui.add_space(6.0);
+        ui.horizontal(|ui| {
+            let adapter_found = vsr_lsp::find_in_path(&state.debug.selected_adapter).is_some();
+            let can_start = adapter_found && !state.debug.program_path.trim().is_empty();
+            if ui.add_enabled(can_start, egui::Button::new("▶ Start")).clicked() {
+                state.start_debug_session();
+            }
+            if ui.button("■ Stop").clicked() {
+                state.stop_debug_session();
+            }
+        });
+
+        // Debug control toolbar (shown when session is active)
+        if state.debug.running || state.debug.dap_state == Some(vsr_lsp::DapState::Stopped) {
+            ui.add_space(8.0);
+            ui.label(RichText::new("DEBUG CONTROLS").size(10.5).strong().color(p.muted_fg));
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing.x = 4.0;
+                if ui.small_button("⏵ Continue").on_hover_text("Continue (F5)").clicked() {
+                    state.debug_control("continue");
+                }
+                if ui.small_button("⏭ Next").on_hover_text("Step Over (F10)").clicked() {
+                    state.debug_control("next");
+                }
+                if ui.small_button("⏬ Step In").on_hover_text("Step Into (F11)").clicked() {
+                    state.debug_control("stepIn");
+                }
+                if ui.small_button("⏫ Step Out").on_hover_text("Step Out (Shift+F11)").clicked() {
+                    state.debug_control("stepOut");
+                }
+                if ui.small_button("⏸ Pause").on_hover_text("Pause").clicked() {
+                    state.debug_control("pause");
+                }
+            });
+        }
+
+        ui.add_space(10.0);
+        ui.label(RichText::new("DETECTED ADAPTERS").size(10.5).strong().color(p.muted_fg));
+        for entry in vsr_lsp::discover_debug_adapters() {
+            let ok = entry.is_available();
+            let color = if ok { p.git_added } else { p.muted_fg };
+            let label = if ok { "found" } else { "missing" };
+            ui.horizontal(|ui| {
+                if ui
+                    .selectable_label(
+                        state.debug.selected_adapter == entry.spec.command,
+                        RichText::new(entry.spec.command).size(12.0).monospace(),
+                    )
+                    .clicked()
+                {
+                    state.debug.selected_adapter = entry.spec.command.to_owned();
+                }
+                ui.label(RichText::new(format!("({label})")).size(11.0).color(color));
+            });
+        }
+
+        // Threads / Stack / Variables display
+        if !state.debug.threads.is_empty() || !state.debug.stack_frames.is_empty() {
+            ui.add_space(10.0);
+            ui.label(RichText::new("CALL STACK").size(10.5).strong().color(p.muted_fg));
+            for frame in &state.debug.stack_frames {
+                let selected = state.debug.selected_frame == Some(frame.id);
+                let label = format!(
+                    "{} {}:{}",
+                    frame.name,
+                    frame
+                        .source_path
+                        .as_ref()
+                        .and_then(|p| p.file_name())
+                        .map(|n| n.to_string_lossy().into_owned())
+                        .unwrap_or_default(),
+                    frame.line
+                );
+                if ui
+                    .selectable_label(selected, RichText::new(label).size(11.5).monospace())
+                    .clicked()
+                {
+                    state.debug.selected_frame = Some(frame.id);
+                    state.dap_host.request_scopes(frame.id);
+                }
+            }
+
+            if !state.debug.scopes.is_empty() {
+                ui.add_space(6.0);
+                ui.label(RichText::new("VARIABLES").size(10.5).strong().color(p.muted_fg));
+                for scope in &state.debug.scopes {
+                    ui.label(
+                        RichText::new(format!("▸ {}", scope.name))
+                            .size(11.5)
+                            .strong()
+                            .color(p.side_bar_fg),
+                    );
+                    if let Some(vars) = state.debug.variables.get(&scope.variables_reference) {
+                        for var in vars {
+                            let kind_suffix =
+                                var.kind.as_ref().map(|k| format!(" : {k}")).unwrap_or_default();
+                            ui.label(
+                                RichText::new(format!(
+                                    "  {} = {}{}",
+                                    var.name, var.value, kind_suffix
+                                ))
+                                .size(11.0)
+                                .monospace()
+                                .color(p.muted_fg),
+                            );
+                        }
+                    }
+                }
+            }
+        }
+
+        ui.add_space(10.0);
+        ui.label(RichText::new("BREAKPOINTS").size(10.5).strong().color(p.muted_fg));
+        let mut bp_count = 0;
+        for tab in &state.tabs {
+            if let crate::state::TabContent::Editor(doc) = &tab.content {
+                for &line in &doc.breakpoints {
+                    bp_count += 1;
+                    ui.label(
+                        RichText::new(format!("{} : {}", doc.display_name(), line + 1))
+                            .size(11.5)
+                            .monospace(),
+                    );
+                }
+            }
+        }
+        if bp_count == 0 {
             ui.label(
-                RichText::new(&state.debug.status_message)
+                RichText::new("Click the editor gutter to toggle breakpoints.")
                     .size(11.5)
                     .color(p.muted_fg),
             );
-            ui.add_space(8.0);
-
-            ui.label(RichText::new("Adapter command").size(11.0).color(p.muted_fg));
-            ui.add(
-                egui::TextEdit::singleline(&mut state.debug.selected_adapter)
-                    .desired_width(f32::INFINITY),
-            );
-
-            ui.add_space(4.0);
-            ui.label(RichText::new("Program path").size(11.0).color(p.muted_fg));
-            ui.add(
-                egui::TextEdit::singleline(&mut state.debug.program_path)
-                    .hint_text("./target/debug/my-app")
-                    .desired_width(f32::INFINITY),
-            );
-
-            ui.add_space(6.0);
-            ui.horizontal(|ui| {
-                let adapter_found = vsr_lsp::find_in_path(&state.debug.selected_adapter).is_some();
-                if ui.button("Start").clicked() {
-                    if !adapter_found {
-                        let msg = format!(
-                            "Adapter '{}' not found on PATH (install lldb-dap/codelldb/debugpy).",
-                            state.debug.selected_adapter
-                        );
-                        state.debug.status_message = msg.clone();
-                        state.debug.console_lines.push(msg);
-                    } else {
-                        let msg = format!(
-                            "Adapter '{}' detected. Full interactive DAP step UI is planned for Phase 2.",
-                            state.debug.selected_adapter
-                        );
-                        state.debug.status_message = msg.clone();
-                        state.debug.console_lines.push(msg);
-                        state.panel_visible = true;
-                        state.active_panel_tab = PanelTab::DebugConsole;
-                    }
-                }
-                if ui.button("Stop").clicked() {
-                    state.debug.running = false;
-                    state.debug.status_message = "Stopped".to_owned();
-                }
-            });
-
-            ui.add_space(10.0);
-            ui.label(RichText::new("DETECTED ADAPTERS").size(10.5).strong().color(p.muted_fg));
-            for entry in vsr_lsp::discover_debug_adapters() {
-                let ok = entry.is_available();
-                let color = if ok { p.git_added } else { p.muted_fg };
-                let label = if ok { "found" } else { "missing" };
-                ui.horizontal(|ui| {
-                    if ui
-                        .selectable_label(
-                            state.debug.selected_adapter == entry.spec.command,
-                            RichText::new(entry.spec.command).size(12.0).monospace(),
-                        )
-                        .clicked()
-                    {
-                        state.debug.selected_adapter = entry.spec.command.to_owned();
-                    }
-                    ui.label(RichText::new(format!("({label})")).size(11.0).color(color));
-                });
-            }
-
-            ui.add_space(10.0);
-            ui.label(RichText::new("BREAKPOINTS").size(10.5).strong().color(p.muted_fg));
-            let mut bp_count = 0;
-            for tab in &state.tabs {
-                if let crate::state::TabContent::Editor(doc) = &tab.content {
-                    for &line in &doc.breakpoints {
-                        bp_count += 1;
-                        ui.label(
-                            RichText::new(format!("{} : {}", doc.display_name(), line + 1))
-                                .size(11.5)
-                                .monospace(),
-                        );
-                    }
-                }
-            }
-            if bp_count == 0 {
-                ui.label(
-                    RichText::new("Click the editor gutter to toggle breakpoints.")
-                        .size(11.5)
-                        .color(p.muted_fg),
-                );
-            }
-        });
+        }
+    });
 }
 
 fn show_extensions(state: &mut VsrAppState, ui: &mut Ui) {

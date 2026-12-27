@@ -22,11 +22,13 @@ pub fn show(state: &mut VsrAppState, ui: &mut Ui) {
         .stroke(Stroke::new(1.0_f32, p.panel_border))
         .inner_margin(egui::Margin::ZERO)
         .show(ui, |ui| {
-            // Tab strip
-            egui::Frame::new().fill(p.panel_bg).inner_margin(egui::Margin::symmetric(12, 4)).show(
+            // Tab strip: explicit 35px header (VS Code panel title height).
+            egui::Frame::new().fill(p.panel_bg).inner_margin(egui::Margin::symmetric(12, 0)).show(
                 ui,
                 |ui| {
-                    ui.horizontal(|ui| {
+                    ui.set_height(35.0);
+                    let strip_rect = ui.max_rect();
+                    ui.horizontal_centered(|ui| {
                         ui.spacing_mut().item_spacing.x = 18.0;
                         let (errs, warns) = state.total_diagnostics();
                         let problems_label = if errs + warns > 0 {
@@ -56,13 +58,15 @@ pub fn show(state: &mut VsrAppState, ui: &mut Ui) {
                                 .sense(Sense::click()),
                             );
                             if active {
-                                let r = resp.rect;
-                                ui.painter().line_segment(
-                                    [
-                                        pos2(r.left(), r.bottom() + 2.0),
-                                        pos2(r.right(), r.bottom() + 2.0),
-                                    ],
-                                    Stroke::new(1.5_f32, p.panel_title_active_border),
+                                // 1px active underline pinned to the bottom of the 35px strip.
+                                let underline = Rect::from_min_max(
+                                    pos2(resp.rect.left(), strip_rect.bottom() - 1.0),
+                                    pos2(resp.rect.right(), strip_rect.bottom()),
+                                );
+                                ui.painter().rect_filled(
+                                    underline,
+                                    CornerRadius::ZERO,
+                                    p.panel_title_active_border,
                                 );
                             }
                             if resp.clicked() {
@@ -105,6 +109,8 @@ pub fn show(state: &mut VsrAppState, ui: &mut Ui) {
     if close_panel {
         state.panel_visible = false;
         state.terminal_focused = false;
+        state.debug_console_focused = false;
+        state.debug_console_repl_id = None;
     }
 }
 
@@ -528,9 +534,43 @@ fn show_output(state: &mut VsrAppState, ui: &mut Ui) {
 
 fn show_debug_console(state: &mut VsrAppState, ui: &mut Ui) {
     let p = state.palette.clone();
+
+    // Console output area
     ScrollArea::vertical().stick_to_bottom(true).auto_shrink([false, false]).show(ui, |ui| {
         for line in &state.debug.console_lines {
-            ui.label(RichText::new(line).monospace().size(11.5).color(p.foreground));
+            let color = if line.starts_with("[error]") {
+                p.error_fg
+            } else if line.starts_with("> ") {
+                p.accent_foreground
+            } else if line.starts_with("[event]") || line.starts_with("[info]") {
+                p.muted_fg
+            } else {
+                p.foreground
+            };
+            ui.label(RichText::new(line).monospace().size(11.5).color(color));
+        }
+    });
+
+    ui.separator();
+
+    // REPL input row
+    ui.horizontal(|ui| {
+        ui.label(RichText::new(">").size(12.0).monospace().color(p.accent_foreground));
+        let resp = ui.add(
+            egui::TextEdit::singleline(&mut state.debug.console_input)
+                .hint_text("Enter expression to evaluate (REPL)...")
+                .desired_width(f32::INFINITY),
+        );
+        // Remember the REPL widget id so the app shell can derive actual REPL
+        // keyboard focus from egui each frame.
+        state.debug_console_repl_id = Some(resp.id);
+        if resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+            state.evaluate_debug_expression();
+        }
+        if resp.clicked() {
+            state.debug_console_focused = true;
+            state.editor_focused = false;
+            state.terminal_focused = false;
         }
     });
 }

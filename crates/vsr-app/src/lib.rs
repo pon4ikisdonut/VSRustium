@@ -2,9 +2,11 @@
 
 pub mod actions;
 pub mod app;
+pub mod dap_host;
 pub mod fonts;
 pub mod log_buffer;
 pub mod lsp_host;
+pub mod snippets;
 pub mod state;
 pub mod theme;
 pub mod ui;
@@ -48,5 +50,42 @@ mod tests {
         state.close_tab(id);
         assert!(state.tabs.is_empty());
         assert_eq!(state.active_tab, None);
+    }
+
+    #[test]
+    fn snippet_tab_handler_expands_and_finishes_at_zero() {
+        let mut state = VsrAppState::new(None, LogBuffer::default()).expect("state init");
+        state.snippets = std::collections::BTreeMap::from([(
+            "rust-fn".to_owned(),
+            vsr_config::Snippet {
+                prefix: vsr_config::SnippetPrefix::Single("fn".to_owned()),
+                body: vsr_config::SnippetBody::Line("fn ${1:name}$0".to_owned()),
+                description: None,
+                scope: Some("rust".to_owned()),
+            },
+        )]);
+        state.new_untitled_tab();
+        {
+            let doc = state.active_doc_mut().expect("active editor");
+            doc.language = vsr_core::LanguageId::Rust;
+            doc.insert_text("fn");
+        }
+
+        assert!(state.handle_snippet_tab(0, false));
+        assert_eq!(state.active_doc().expect("active editor").buffer.text(), "fn name");
+        assert!(state.snippet_session.is_some());
+        assert!(state.handle_snippet_tab(0, false));
+        assert!(state.snippet_session.is_none());
+        assert_eq!(state.active_doc().expect("active editor").buffer.text(), "fn name");
+
+        // Reverse Tab without an active session is a dedent fallback, not a
+        // second snippet expansion.
+        {
+            let doc = state.active_doc_mut().expect("active editor");
+            doc.replace_all_text("fn");
+            doc.cursors = vec![vsr_editor::Cursor::collapsed(2)];
+        }
+        assert!(!state.handle_snippet_tab(0, true));
+        assert_eq!(state.active_doc().expect("active editor").buffer.text(), "fn");
     }
 }

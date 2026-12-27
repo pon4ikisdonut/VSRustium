@@ -1,9 +1,9 @@
 use serde_json::json;
 use vsr_config::{
-    builtin_themes, find_theme, load_snippets_dir, load_snippets_from_json, load_theme_from_json,
-    parse_hex_color, parse_jsonc_value, strip_jsonc, AutoSave, ColorTheme, KeyChord, KeyEventSpec,
-    KeybindingMatcher, LineNumbers, Modifiers, Rgba, Settings, SettingsPatch, TelemetryLevel,
-    ThemeKind, WordWrap,
+    builtin_themes, find_theme, load_snippets_dir, load_snippets_from_json, load_theme_from_file,
+    load_theme_from_json, parse_hex_color, parse_jsonc_value, strip_jsonc, AutoSave, ColorTheme,
+    KeyChord, KeyEventSpec, KeybindingMatcher, LineNumbers, Modifiers, Rgba, Settings,
+    SettingsPatch, TelemetryLevel, ThemeKind, WordWrap,
 };
 use vsr_core::CommandId;
 
@@ -121,6 +121,51 @@ fn partial_update_rejects_bad_types_and_out_of_range_values() {
 }
 
 #[test]
+fn minimap_settings_defaults_patch_validation_and_roundtrip() {
+    let defaults = Settings::default();
+    assert_eq!(defaults.editor_minimap_max_column, 120);
+    assert_eq!(defaults.editor_minimap_scale, 1);
+
+    let patch = SettingsPatch::from_jsonc(
+        r#"{
+            "editor.minimap.maxColumn": 80,
+            "editor.minimap.scale": 3,
+        }"#,
+    )
+    .expect("parse minimap patch");
+    let wire = serde_json::to_value(&patch).expect("serialize minimap patch");
+    assert_eq!(wire["editor.minimap.maxColumn"], json!(80));
+    assert_eq!(wire["editor.minimap.scale"], json!(3));
+    let decoded: SettingsPatch = serde_json::from_value(wire).expect("reload minimap patch");
+    assert_eq!(decoded, patch);
+
+    let mut settings = defaults;
+    settings.apply_patch(patch).expect("apply minimap patch");
+    assert_eq!(settings.editor_minimap_max_column, 80);
+    assert_eq!(settings.editor_minimap_scale, 3);
+
+    let saved = settings.to_json_pretty().expect("serialize settings");
+    let reloaded = Settings::from_jsonc(&saved).expect("reload settings");
+    assert_eq!(reloaded.editor_minimap_max_column, 80);
+    assert_eq!(reloaded.editor_minimap_scale, 3);
+
+    // VS Code normalizes maxColumn to 1..=10000 and scale to 1..=3.
+    let minimum = Settings::from_jsonc(r#"{ "editor.minimap.maxColumn": 1 }"#)
+        .expect("minimum maxColumn is valid");
+    assert_eq!(minimum.editor_minimap_max_column, 1);
+    assert!(Settings::from_jsonc(r#"{ "editor.minimap.maxColumn": 0 }"#).is_err());
+    assert!(Settings::from_jsonc(r#"{ "editor.minimap.maxColumn": 10001 }"#).is_err());
+    assert!(Settings::from_jsonc(r#"{ "editor.minimap.maxColumn": -1 }"#).is_err());
+    assert!(Settings::from_jsonc(r#"{ "editor.minimap.scale": 1.5 }"#).is_err());
+
+    let mut unchanged = Settings::default();
+    let bad_scale =
+        SettingsPatch::from_jsonc(r#"{ "editor.minimap.scale": 4 }"#).expect("parse invalid scale");
+    assert!(unchanged.apply_patch(bad_scale).is_err());
+    assert_eq!(unchanged.editor_minimap_scale, 1);
+}
+
+#[test]
 fn settings_save_and_load_file() {
     let tmp = tempfile::tempdir().expect("tempdir");
     let path = tmp.path().join("User").join("settings.json");
@@ -218,6 +263,162 @@ fn load_real_vscode_theme_jsonc() {
 }
 
 #[test]
+fn theme_file_includes_merge_relative_base_before_child_overrides() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let nested = tmp.path().join("nested");
+    std::fs::create_dir(&nested).expect("mkdir nested");
+
+    let grandbase_path = tmp.path().join("grandbase.json");
+    let base_path = tmp.path().join("base.json");
+    let child_path = nested.join("child.json");
+    std::fs::write(
+        &grandbase_path,
+        r##"{
+            "name": "Grandbase",
+            "type": "dark",
+            "colors": {
+                "editor.background": "#010101",
+                "sideBar.background": "#020202",
+                "editor.foreground": "#030303"
+            },
+            "tokenColors": [
+                { "scope": "string", "settings": { "foreground": "#040404" } },
+                { "scope": "comment", "settings": { "foreground": "#050505" } }
+            ]
+        }"##,
+    )
+    .expect("write grandbase");
+    std::fs::write(
+        &base_path,
+        r##"{
+            "name": "Base",
+            "include": "./grandbase.json",
+            "colors": {
+                "editor.background": "#101010",
+                "sideBar.background": "#202020"
+            },
+            "tokenColors": [
+                { "scope": "comment", "settings": { "foreground": "#404040", "fontStyle": "italic" } }
+            ]
+        }"##,
+    )
+    .expect("write base");
+    std::fs::write(
+        &child_path,
+        r##"{
+            "name": "Child",
+            "include": "../base.json",
+            "colors": {
+                "editor.background": "#606060",
+                "activityBar.background": "#707070"
+            },
+            "tokenColors": [
+                { "scope": "comment", "settings": { "foreground": "#808080" } }
+            ]
+        }"##,
+    )
+    .expect("write child");
+
+    let theme = load_theme_from_file(&child_path).expect("load included theme");
+    assert_eq!(theme.name, "Child");
+    assert_eq!(theme.colors.editor_bg, "#606060");
+    assert_eq!(theme.colors.side_bar_bg, "#202020");
+    assert_eq!(theme.colors.editor_fg, "#030303");
+    assert_eq!(theme.colors.activity_bar_bg, "#707070");
+    assert_eq!(theme.raw_color("editor.background"), Some("#606060"));
+    assert_eq!(theme.raw_color("sideBar.background"), Some("#202020"));
+    assert_eq!(theme.token_colors.comment, "#808080");
+    assert_eq!(theme.token_colors.string, "#040404");
+    assert!(theme.token_colors.styles.comment.italic);
+    assert_eq!(theme.raw_token_rules.len(), 4);
+    assert_eq!(theme.raw_token_rules[0].foreground.as_deref(), Some("#040404"));
+    assert_eq!(theme.raw_token_rules[3].foreground.as_deref(), Some("#808080"));
+}
+
+#[test]
+fn theme_file_include_cycles_are_reported() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let a_path = tmp.path().join("a.json");
+    let b_path = tmp.path().join("b.json");
+    std::fs::write(&a_path, r#"{ "include": "b.json" }"#).expect("write a");
+    std::fs::write(&b_path, r#"{ "include": "a.json" }"#).expect("write b");
+
+    let error = load_theme_from_file(&a_path).expect_err("cycle should fail");
+    let message = error.to_string();
+    assert!(message.contains("cycle"), "unexpected error: {message}");
+    assert!(message.contains("a.json"), "missing cycle path: {message}");
+    assert!(message.contains("b.json"), "missing cycle path: {message}");
+}
+
+#[test]
+fn theme_file_include_missing_file_has_path_context() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let child_path = tmp.path().join("child.json");
+    std::fs::write(&child_path, r#"{ "include": "missing/base.json" }"#).expect("write child");
+
+    let error = load_theme_from_file(&child_path).expect_err("missing include should fail");
+    let message = error.to_string();
+    assert!(message.contains("include"), "unexpected error: {message}");
+    assert!(message.contains("missing"), "missing resolved path: {message}");
+    assert!(message.contains("base.json"), "missing include name: {message}");
+}
+
+#[test]
+fn vscode_color_mappings_cover_existing_typed_fields() {
+    let builtin = ColorTheme::dark_modern();
+    let builtin_expected = [
+        ("commandCenter.background", "#242424"),
+        ("commandCenter.border", "#3C3C3C"),
+        ("sideBarSectionHeader.background", "#181818"),
+        ("panelTitle.activeForeground", "#CCCCCC"),
+        ("panelTitle.inactiveForeground", "#9D9D9D"),
+        ("panelTitle.activeBorder", "#0078D4"),
+        ("editorHint.foreground", "#EEEEEEB3"),
+        ("editorBracketHighlight.foreground1", "#FFD700"),
+        ("editorBracketHighlight.foreground2", "#DA70D6"),
+        ("editorBracketHighlight.foreground3", "#179FFF"),
+        ("scrollbarSlider.background", "#79797966"),
+        ("scrollbarSlider.hoverBackground", "#646464B3"),
+    ];
+    for (key, expected) in builtin_expected {
+        assert_eq!(builtin.raw_color(key), Some(expected), "built-in raw color {key}");
+    }
+
+    let json = r##"{
+        "name": "Mapped Colors",
+        "type": "dark",
+        "colors": {
+            "commandCenter.background": "#101010",
+            "commandCenter.border": "#111111",
+            "sideBarSectionHeader.background": "#121212",
+            "panelTitle.activeForeground": "#131313",
+            "panelTitle.inactiveForeground": "#141414",
+            "panelTitle.activeBorder": "#151515",
+            "editorHint.foreground": "#161616",
+            "editorBracketHighlight.foreground1": "#171717",
+            "editorBracketHighlight.foreground2": "#181818",
+            "editorBracketHighlight.foreground3": "#191919",
+            "scrollbarSlider.background": "#1A1A1A80",
+            "scrollbarSlider.hoverBackground": "#1B1B1BB3",
+        }
+    }"##;
+    let theme = load_theme_from_json(json).expect("load theme with mapped colors");
+
+    assert_eq!(theme.colors.command_center_bg, "#101010");
+    assert_eq!(theme.colors.command_center_border, "#111111");
+    assert_eq!(theme.colors.side_bar_section_header_bg, "#121212");
+    assert_eq!(theme.colors.panel_title_active_fg, "#131313");
+    assert_eq!(theme.colors.panel_title_inactive_fg, "#141414");
+    assert_eq!(theme.colors.panel_title_active_border, "#151515");
+    assert_eq!(theme.colors.hint_fg, "#161616");
+    assert_eq!(theme.colors.bracket_pair_1, "#171717");
+    assert_eq!(theme.colors.bracket_pair_2, "#181818");
+    assert_eq!(theme.colors.bracket_pair_3, "#191919");
+    assert_eq!(theme.colors.scrollbar_slider_bg, "#1A1A1A80");
+    assert_eq!(theme.colors.scrollbar_slider_hover_bg, "#1B1B1BB3");
+}
+
+#[test]
 fn keybindings_parse_match_and_override() {
     let mut matcher = KeybindingMatcher::with_defaults();
     let ctrl_shift_p =
@@ -256,6 +457,49 @@ fn keybindings_parse_match_and_override() {
     );
 
     assert!(KeyChord::parse("ctrl+").is_err() || KeyChord::parse("ctrl++").is_ok());
+}
+
+#[test]
+fn advanced_lsp_default_keybindings_use_editor_context() {
+    use vsr_config::ContextKeys;
+
+    let matcher = KeybindingMatcher::with_defaults();
+    let editor = ContextKeys::new().with_bool("editorTextFocus", true);
+    let terminal =
+        ContextKeys::new().with_bool("editorTextFocus", false).with_bool("terminalFocus", true);
+    let cases = [
+        (KeyEventSpec::new(Modifiers::none(), "f2"), "editor.action.rename"),
+        (
+            KeyEventSpec::new(Modifiers { ctrl: true, ..Modifiers::none() }, "."),
+            "editor.action.quickFix",
+        ),
+        (
+            KeyEventSpec::new(Modifiers { shift: true, ..Modifiers::none() }, "f12"),
+            "editor.action.findReferences",
+        ),
+        (
+            KeyEventSpec::new(Modifiers { ctrl: true, shift: true, ..Modifiers::none() }, "o"),
+            "workbench.action.gotoSymbol",
+        ),
+    ];
+    for (event, command) in cases {
+        assert_eq!(
+            matcher.match_chords_with_context(std::slice::from_ref(&event), &editor),
+            Some(&CommandId::from_static(command))
+        );
+    }
+    // All advanced LSP commands must not fire while a terminal owns the keyboard.
+    for event in [
+        KeyEventSpec::new(Modifiers::none(), "f2"),
+        KeyEventSpec::new(Modifiers { ctrl: true, ..Modifiers::none() }, "."),
+        KeyEventSpec::new(Modifiers { shift: true, ..Modifiers::none() }, "f12"),
+        KeyEventSpec::new(Modifiers { ctrl: true, shift: true, ..Modifiers::none() }, "o"),
+    ] {
+        assert_eq!(
+            matcher.match_chords_with_context(std::slice::from_ref(&event), &terminal),
+            None
+        );
+    }
 }
 
 #[test]
@@ -482,4 +726,377 @@ fn theme_font_style_parsing() {
     assert!(theme.token_colors.styles.type_name.underline);
     assert!(theme.raw_token_rules[1].parsed_style.bold);
     assert!(ColorTheme::dark_modern().token_colors.styles.comment.italic);
+}
+
+#[test]
+fn semantic_token_selector_parsing_subset() {
+    use vsr_config::theme::SemanticTokenSelector as S;
+
+    let sel = S::parse("variable").expect("parse simple token type");
+    assert_eq!(sel.language, None);
+    assert_eq!(sel.token_type.as_deref(), Some("variable"));
+    assert!(sel.modifiers.is_empty());
+    assert!(sel.excluded_modifiers.is_empty());
+
+    let sel = S::parse("variable.readonly").expect("parse token type + modifier");
+    assert_eq!(sel.language, None);
+    assert_eq!(sel.token_type.as_deref(), Some("variable"));
+    assert_eq!(sel.modifiers, vec!["readonly".to_owned()]);
+
+    let sel = S::parse("java.variable.readonly").expect("parse language + token + modifier");
+    assert_eq!(sel.language.as_deref(), Some("java"));
+    assert_eq!(sel.token_type.as_deref(), Some("variable"));
+    assert_eq!(sel.modifiers, vec!["readonly".to_owned()]);
+
+    let sel = S::parse("rust.macro").expect("parse language + token");
+    assert_eq!(sel.language.as_deref(), Some("rust"));
+    assert_eq!(sel.token_type.as_deref(), Some("macro"));
+
+    let sel = S::parse("*.declaration").expect("parse language wildcard");
+    assert_eq!(sel.language, None);
+    assert_eq!(sel.token_type.as_deref(), Some("declaration"));
+
+    let sel = S::parse("*").expect("parse match-all");
+    assert_eq!(sel.language, None);
+    assert_eq!(sel.token_type, None);
+
+    let sel = S::parse("variable.!readonly").expect("parse excluded modifier");
+    assert_eq!(sel.token_type.as_deref(), Some("variable"));
+    assert!(sel.modifiers.is_empty());
+    assert_eq!(sel.excluded_modifiers, vec!["readonly".to_owned()]);
+
+    // Malformed selectors parse to None.
+    assert!(S::parse("").is_none());
+    assert!(S::parse("   ").is_none());
+    assert!(S::parse(".").is_none());
+    assert!(S::parse("a..b").is_none());
+    assert!(S::parse("!readonly").is_none());
+    assert!(S::parse("variable.!").is_none());
+}
+
+#[test]
+fn semantic_token_colors_parse_preserve_raw_values_and_resolve() {
+    use vsr_config::theme::SemanticTokenColor;
+
+    let json = r##"{
+        "name": "Semantic Dark",
+        "type": "dark",
+        "semanticTokenColors": {
+            "variable": "#111111",
+            "variable.readonly": { "foreground": "#222222", "fontStyle": "italic" },
+            "*.declaration": "#333333",
+            "rust.macro": null
+        }
+    }"##;
+
+    let theme = load_theme_from_json(json).expect("load theme");
+
+    // Raw JSON values are preserved exactly.
+    assert_eq!(theme.raw_semantic_token_colors["variable"], json!("#111111"));
+    assert_eq!(
+        theme.raw_semantic_token_colors["variable.readonly"],
+        json!({ "foreground": "#222222", "fontStyle": "italic" })
+    );
+    assert_eq!(theme.raw_semantic_token_colors["*.declaration"], json!("#333333"));
+    assert_eq!(theme.raw_semantic_token_colors["rust.macro"], json!(null));
+
+    assert_eq!(
+        theme.semantic_token_color(None, "variable", &[]),
+        Some(SemanticTokenColor::Foreground("#111111".to_owned()))
+    );
+    assert_eq!(
+        theme.semantic_token_color(None, "variable", &["readonly"]),
+        Some(SemanticTokenColor::Settings {
+            foreground: Some("#222222".to_owned()),
+            font_style: Some("italic".to_owned()),
+        })
+    );
+    assert_eq!(
+        theme.semantic_token_color(Some("java"), "declaration", &[]),
+        Some(SemanticTokenColor::Foreground("#333333".to_owned()))
+    );
+    assert_eq!(
+        theme.semantic_token_color(Some("rust"), "macro", &[]),
+        Some(SemanticTokenColor::Clear)
+    );
+    // Language-specific rule does not match a different language.
+    assert_eq!(theme.semantic_token_color(Some("python"), "macro", &[]), None);
+    assert_eq!(theme.semantic_token_color(None, "function", &[]), None);
+}
+
+#[test]
+fn semantic_token_selector_precedence_is_specificity_based_and_order_independent() {
+    use vsr_config::theme::SemanticTokenColor;
+
+    // Same rules, different JSON key orders must resolve identically.
+    let rules_a = r##"{
+        "variable": "#000001",
+        "variable.readonly": "#000002",
+        "rust.variable": "#000004",
+        "*.declaration": "#000003"
+    }"##;
+    let rules_b = r##"{
+        "*.declaration": "#000003",
+        "rust.variable": "#000004",
+        "variable.readonly": "#000002",
+        "variable": "#000001"
+    }"##;
+    let load = |rules: &str| {
+        let json = format!(r#"{{"name":"P","semanticTokenColors":{rules}}}"#);
+        load_theme_from_json(&json).expect("load theme")
+    };
+    let theme_a = load(rules_a);
+    let theme_b = load(rules_b);
+    assert_eq!(theme_a.raw_semantic_token_colors, theme_b.raw_semantic_token_colors);
+
+    for theme in [&theme_a, &theme_b] {
+        // Exact language beats exact token + more modifiers: (1,1,0) > (0,1,1).
+        assert_eq!(
+            theme.semantic_token_color(Some("rust"), "variable", &["readonly"]),
+            Some(SemanticTokenColor::Foreground("#000004".to_owned()))
+        );
+        // Token + modifier beats plain token type.
+        assert_eq!(
+            theme.semantic_token_color(Some("python"), "variable", &["readonly"]),
+            Some(SemanticTokenColor::Foreground("#000002".to_owned()))
+        );
+        // Plain token type matches when no modifier is present.
+        assert_eq!(
+            theme.semantic_token_color(Some("python"), "variable", &[]),
+            Some(SemanticTokenColor::Foreground("#000001".to_owned()))
+        );
+        // Language-wildcard selector matches any language.
+        assert_eq!(
+            theme.semantic_token_color(Some("python"), "declaration", &[]),
+            Some(SemanticTokenColor::Foreground("#000003".to_owned()))
+        );
+        assert_eq!(theme.semantic_token_color(Some("python"), "other", &[]), None);
+    }
+}
+
+#[test]
+fn semantic_token_selector_ties_break_deterministically() {
+    use vsr_config::theme::SemanticTokenColor;
+
+    let json = r##"{
+        "semanticTokenColors": {
+            "variable.readonly": "#00000a",
+            "variable.!static": "#00000b"
+        }
+    }"##;
+    let theme = load_theme_from_json(json).expect("load theme");
+
+    // Both selectors have specificity (0,1,1) and both match; the
+    // lexicographically smaller selector string ("variable.!static" <
+    // "variable.readonly") wins, independent of JSON order.
+    assert_eq!(
+        theme.semantic_token_color(None, "variable", &["readonly"]),
+        Some(SemanticTokenColor::Foreground("#00000b".to_owned()))
+    );
+    // With `static` present, `variable.!static` is excluded and the other rule wins.
+    assert_eq!(
+        theme.semantic_token_color(None, "variable", &["readonly", "static"]),
+        Some(SemanticTokenColor::Foreground("#00000a".to_owned()))
+    );
+}
+
+#[test]
+fn semantic_token_colors_include_inheritance_merges_and_resolves() {
+    use vsr_config::theme::SemanticTokenColor;
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let base_path = tmp.path().join("base.json");
+    let child_path = tmp.path().join("child.json");
+    std::fs::write(
+        &base_path,
+        r##"{
+            "name": "Base",
+            "semanticTokenColors": {
+                "variable": "#101010",
+                "rust.variable": "#202020"
+            }
+        }"##,
+    )
+    .expect("write base");
+    std::fs::write(
+        &child_path,
+        r##"{
+            "name": "Child",
+            "include": "./base.json",
+            "semanticTokenColors": {
+                "variable": "#303030",
+                "python.variable": "#404040"
+            }
+        }"##,
+    )
+    .expect("write child");
+
+    let theme = load_theme_from_file(&child_path).expect("load child theme");
+    assert_eq!(theme.raw_semantic_token_colors.len(), 3);
+    // Child overrides the same selector key from the base theme.
+    assert_eq!(theme.raw_semantic_token_colors["variable"], json!("#303030"));
+    assert_eq!(theme.raw_semantic_token_colors["rust.variable"], json!("#202020"));
+    assert_eq!(theme.raw_semantic_token_colors["python.variable"], json!("#404040"));
+
+    assert_eq!(
+        theme.semantic_token_color(None, "variable", &[]),
+        Some(SemanticTokenColor::Foreground("#303030".to_owned()))
+    );
+    // The base theme's more specific rule still beats the child's less specific one.
+    assert_eq!(
+        theme.semantic_token_color(Some("rust"), "variable", &[]),
+        Some(SemanticTokenColor::Foreground("#202020".to_owned()))
+    );
+    assert_eq!(
+        theme.semantic_token_color(Some("python"), "variable", &[]),
+        Some(SemanticTokenColor::Foreground("#404040".to_owned()))
+    );
+}
+
+#[test]
+fn semantic_token_colors_malformed_entries_are_preserved_but_ignored() {
+    use vsr_config::theme::SemanticTokenColor;
+
+    let json = r##"{
+        "semanticTokenColors": {
+            "variable": "#101010",
+            "function": 42,
+            "type": true,
+            "namespace": ["#101010"],
+            "bad..selector": "#202020",
+            "": "#303030",
+            "constant": { "foreground": 123 }
+        }
+    }"##;
+
+    // Malformed entries must not fail the whole theme load.
+    let theme = load_theme_from_json(json).expect("load theme with malformed entries");
+
+    // Raw values are preserved exactly, including malformed ones.
+    assert_eq!(theme.raw_semantic_token_colors["function"], json!(42));
+    assert_eq!(theme.raw_semantic_token_colors["type"], json!(true));
+    assert_eq!(theme.raw_semantic_token_colors["namespace"], json!(["#101010"]));
+    assert_eq!(theme.raw_semantic_token_colors["bad..selector"], json!("#202020"));
+    assert_eq!(theme.raw_semantic_token_colors[""], json!("#303030"));
+    assert_eq!(theme.raw_semantic_token_colors["constant"], json!({ "foreground": 123 }));
+
+    // Well-formed entries still resolve.
+    assert_eq!(
+        theme.semantic_token_color(None, "variable", &[]),
+        Some(SemanticTokenColor::Foreground("#101010".to_owned()))
+    );
+    // Malformed values and malformed selectors never match during resolution.
+    assert_eq!(theme.semantic_token_color(None, "function", &[]), None);
+    assert_eq!(theme.semantic_token_color(None, "type", &[]), None);
+    assert_eq!(theme.semantic_token_color(None, "namespace", &[]), None);
+    assert_eq!(theme.semantic_token_color(None, "constant", &[]), None);
+}
+
+#[test]
+fn terminal_focus_does_not_match_editor_only_default_chords() {
+    use vsr_config::ContextKeys;
+
+    let matcher = KeybindingMatcher::with_defaults();
+
+    let term_ctx =
+        ContextKeys::new().with_bool("editorTextFocus", false).with_bool("terminalFocus", true);
+    let editor_ctx =
+        ContextKeys::new().with_bool("editorTextFocus", true).with_bool("terminalFocus", false);
+
+    // Editor-only chords must NOT match when terminal is focused.
+    let ctrl_z = KeyEventSpec::new(Modifiers { ctrl: true, ..Modifiers::none() }, "z");
+    let ctrl_y = KeyEventSpec::new(Modifiers { ctrl: true, ..Modifiers::none() }, "y");
+    let ctrl_shift_z =
+        KeyEventSpec::new(Modifiers { ctrl: true, shift: true, ..Modifiers::none() }, "z");
+    let ctrl_a = KeyEventSpec::new(Modifiers { ctrl: true, ..Modifiers::none() }, "a");
+    let ctrl_s = KeyEventSpec::new(Modifiers { ctrl: true, ..Modifiers::none() }, "s");
+    let ctrl_f = KeyEventSpec::new(Modifiers { ctrl: true, ..Modifiers::none() }, "f");
+    let ctrl_h = KeyEventSpec::new(Modifiers { ctrl: true, ..Modifiers::none() }, "h");
+
+    assert_eq!(
+        matcher.match_chords_with_context(std::slice::from_ref(&ctrl_z), &term_ctx),
+        None,
+        "ctrl+z should not match when terminalFocus is true"
+    );
+    assert_eq!(
+        matcher.match_chords_with_context(std::slice::from_ref(&ctrl_y), &term_ctx),
+        None,
+        "ctrl+y should not match when terminalFocus is true"
+    );
+    assert_eq!(
+        matcher.match_chords_with_context(std::slice::from_ref(&ctrl_shift_z), &term_ctx),
+        None,
+        "ctrl+shift+z should not match when terminalFocus is true"
+    );
+    assert_eq!(
+        matcher.match_chords_with_context(std::slice::from_ref(&ctrl_a), &term_ctx),
+        None,
+        "ctrl+a should not match when terminalFocus is true"
+    );
+    assert_eq!(
+        matcher.match_chords_with_context(std::slice::from_ref(&ctrl_s), &term_ctx),
+        None,
+        "ctrl+s should not match when terminalFocus is true (XOFF must reach terminal)"
+    );
+    assert_eq!(
+        matcher.match_chords_with_context(std::slice::from_ref(&ctrl_f), &term_ctx),
+        None,
+        "ctrl+f should not match when terminalFocus is true"
+    );
+    assert_eq!(
+        matcher.match_chords_with_context(std::slice::from_ref(&ctrl_h), &term_ctx),
+        None,
+        "ctrl+h should not match when terminalFocus is true"
+    );
+
+    // The same chords MUST match when the editor is focused.
+    assert_eq!(
+        matcher.match_chords_with_context(std::slice::from_ref(&ctrl_z), &editor_ctx),
+        Some(&CommandId::from_static("undo"))
+    );
+    assert_eq!(
+        matcher.match_chords_with_context(std::slice::from_ref(&ctrl_y), &editor_ctx),
+        Some(&CommandId::from_static("redo"))
+    );
+    assert_eq!(
+        matcher.match_chords_with_context(std::slice::from_ref(&ctrl_shift_z), &editor_ctx),
+        Some(&CommandId::from_static("redo"))
+    );
+    assert_eq!(
+        matcher.match_chords_with_context(std::slice::from_ref(&ctrl_a), &editor_ctx),
+        Some(&CommandId::from_static("editor.action.selectAll"))
+    );
+    assert_eq!(
+        matcher.match_chords_with_context(std::slice::from_ref(&ctrl_s), &editor_ctx),
+        Some(&CommandId::from_static("workbench.action.files.save"))
+    );
+    assert_eq!(
+        matcher.match_chords_with_context(std::slice::from_ref(&ctrl_f), &editor_ctx),
+        Some(&CommandId::from_static("actions.find"))
+    );
+    assert_eq!(
+        matcher.match_chords_with_context(std::slice::from_ref(&ctrl_h), &editor_ctx),
+        Some(&CommandId::from_static("editor.action.startFindReplaceAction"))
+    );
+}
+
+#[test]
+fn resolve_semantic_token_color_free_function_matches_method() {
+    use std::collections::BTreeMap;
+    use vsr_config::theme::{resolve_semantic_token_color, SemanticTokenColor};
+
+    let mut rules = BTreeMap::new();
+    rules.insert("variable".to_owned(), json!("#101010"));
+    rules.insert("*".to_owned(), json!("#202020"));
+
+    assert_eq!(
+        resolve_semantic_token_color(&rules, None, "variable", &[]),
+        Some(SemanticTokenColor::Foreground("#101010".to_owned()))
+    );
+    // `*` match-all rule is less specific than an exact token type.
+    assert_eq!(
+        resolve_semantic_token_color(&rules, Some("rust"), "function", &[]),
+        Some(SemanticTokenColor::Foreground("#202020".to_owned()))
+    );
+    assert_eq!(resolve_semantic_token_color(&BTreeMap::new(), None, "variable", &[]), None);
 }

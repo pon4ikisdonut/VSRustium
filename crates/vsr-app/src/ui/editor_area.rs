@@ -11,6 +11,57 @@ use crate::state::{TabContent, VsrAppState};
 use crate::theme::language_badge;
 use crate::ui::{code_editor, icons, settings_view};
 
+/// Minimum width of an editor tab in logical pixels (fit/shrink floor).
+pub const MIN_TAB_WIDTH: f32 = 80.0;
+/// Maximum width of an editor tab in logical pixels.
+pub const MAX_TAB_WIDTH: f32 = 240.0;
+/// Assumed average glyph advance for a tab title at 12.5px.
+const TAB_TITLE_CHAR_WIDTH: f32 = 7.4;
+/// Horizontal chrome around a tab title (badge, padding, close button).
+const TAB_TITLE_CHROME_WIDTH: f32 = 54.0;
+
+/// Fit-to-content width of a single editor tab title, clamped to
+/// [`MIN_TAB_WIDTH`]..=[`MAX_TAB_WIDTH`].
+fn fit_tab_width(title: &str) -> f32 {
+    (title.chars().count() as f32 * TAB_TITLE_CHAR_WIDTH + TAB_TITLE_CHROME_WIDTH)
+        .clamp(MIN_TAB_WIDTH, MAX_TAB_WIDTH)
+}
+
+/// Pure fit/shrink layout for the editor tab strip.
+///
+/// `titles` are the tab titles in strip order and `available_width` is the
+/// width available to the strip (excluding the split-editor button). Returns
+/// one width per tab.
+///
+/// Each tab first fits its content clamped to [`MIN_TAB_WIDTH`]..=[`MAX_TAB_WIDTH`]
+/// (short titles can be ~80px wide, long titles cap at 240px). When the total
+/// fit width exceeds `available_width`, tabs shrink proportionally to their
+/// shrinkable width but never below [`MIN_TAB_WIDTH`]; any remaining overflow
+/// is handled by the horizontal scroll area.
+pub fn editor_tab_widths<S: AsRef<str>>(titles: &[S], available_width: f32) -> Vec<f32> {
+    let fit: Vec<f32> = titles.iter().map(|t| fit_tab_width(t.as_ref())).collect();
+    if fit.is_empty() {
+        return fit;
+    }
+    let total: f32 = fit.iter().sum();
+    if total <= available_width {
+        return fit;
+    }
+    let min_total = MIN_TAB_WIDTH * fit.len() as f32;
+    let target = available_width.max(min_total);
+    let excess = total - target;
+    let shrinkable: f32 = fit.iter().map(|w| w - MIN_TAB_WIDTH).sum();
+    if shrinkable <= 0.0 {
+        return fit;
+    }
+    fit.into_iter()
+        .map(|w| {
+            let share = (w - MIN_TAB_WIDTH) / shrinkable * excess;
+            (w - share).max(MIN_TAB_WIDTH)
+        })
+        .collect()
+}
+
 /// Renders the central editor area (tabs, breadcrumbs, active view or Welcome tab).
 pub fn show(state: &mut VsrAppState, ui: &mut Ui) {
     let p = state.palette.clone();
@@ -88,14 +139,17 @@ fn show_tab_bar(state: &mut VsrAppState, ui: &mut Ui) {
                             ui.spacing_mut().item_spacing.x = 0.0;
                             let ptr_pos = ui.input(|i| i.pointer.interact_pos());
                             let ptr_released = ui.input(|i| i.pointer.primary_released());
-                            for tab in &state.tabs {
+                            let titles: Vec<String> =
+                                state.tabs.iter().map(|t| t.title()).collect();
+                            let tab_widths =
+                                editor_tab_widths(&titles, (bar_rect.width() - 36.0).max(80.0));
+                            for (tab_idx, tab) in state.tabs.iter().enumerate() {
                                 let active = state.active_tab == Some(tab.id);
-                                let title = tab.title();
+                                let title = &titles[tab_idx];
+                                let tab_w = tab_widths[tab_idx];
                                 let dirty = tab.is_dirty();
                                 let file_path = tab.file_path().map(|p| p.to_path_buf());
                                 let (badge, badge_col) = language_badge(tab.language());
-
-                                let tab_w = (title.len() as f32 * 7.4 + 54.0).clamp(110.0, 240.0);
                                 let (rect, resp) = ui.allocate_exact_size(
                                     vec2(tab_w, 35.0),
                                     Sense::click_and_drag(),
@@ -127,7 +181,7 @@ fn show_tab_bar(state: &mut VsrAppState, ui: &mut Ui) {
                                 if active {
                                     let top_accent = Rect::from_min_max(
                                         rect.left_top(),
-                                        pos2(rect.right(), rect.top() + 2.0),
+                                        pos2(rect.right(), rect.top() + 1.0),
                                     );
                                     ui.painter().rect_filled(
                                         top_accent,
@@ -314,11 +368,11 @@ fn show_active_content(
     };
     let lang_label = state.tabs[tab_idx].language().display_name();
 
-    egui::Frame::new().fill(p.editor_bg).inner_margin(egui::Margin::symmetric(14, 3)).show(
+    egui::Frame::new().fill(p.editor_bg).inner_margin(egui::Margin::symmetric(14, 0)).show(
         ui,
         |ui| {
-            ui.set_height(16.0);
-            ui.horizontal(|ui| {
+            ui.set_height(22.0);
+            ui.horizontal_centered(|ui| {
                 ui.label(RichText::new(breadcrumb_text).size(11.5).color(p.breadcrumb_fg));
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     ui.label(RichText::new(lang_label).size(11.0).color(p.muted_fg));
@@ -326,6 +380,83 @@ fn show_active_content(
             });
         },
     );
+
+    // External modification conflict banner
+    if let Some(path) = state.tabs[tab_idx].file_path().map(std::path::Path::to_path_buf) {
+        if let Some(conflict) = state.conflict_state(&path).cloned() {
+            let is_dirty = state.tabs[tab_idx].is_dirty();
+            let (msg, color) = match &conflict {
+                crate::state::ConflictState::Modified(_) => {
+                    if is_dirty {
+                        (
+                            "File was modified externally. Your buffer has unsaved changes. \
+                             Use 'Overwrite anyway' to save over the external changes, \
+                             or 'Dismiss' to keep your changes and re-check on next save."
+                                .to_owned(),
+                            p.git_modified,
+                        )
+                    } else {
+                        (
+                            "File was modified externally. Reload to discard your changes, \
+                             or save to overwrite."
+                                .to_owned(),
+                            p.git_modified,
+                        )
+                    }
+                }
+                crate::state::ConflictState::Deleted => (
+                    "File was deleted externally. Reload is unavailable; saving will fail."
+                        .to_owned(),
+                    p.error_fg,
+                ),
+                crate::state::ConflictState::Error(e) => {
+                    (format!("Conflict check failed: {e}"), p.error_fg)
+                }
+            };
+            egui::Frame::new()
+                .fill(if p.is_dark {
+                    egui::Color32::from_rgba_unmultiplied(0x9E, 0x6A, 0x03, 40)
+                } else {
+                    egui::Color32::from_rgba_unmultiplied(0xFF, 0xF0, 0xC0, 255)
+                })
+                .inner_margin(egui::Margin::symmetric(10, 4))
+                .show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new(msg).size(11.5).color(color));
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            if ui.small_button("Dismiss").clicked() {
+                                state.clear_conflict(&path);
+                            }
+                            if is_dirty {
+                                // For dirty buffers, offer an explicit overwrite action
+                                // that refreshes the snapshot and permits save.
+                                if matches!(
+                                    conflict,
+                                    crate::state::ConflictState::Modified(_)
+                                ) && ui
+                                    .small_button("Overwrite anyway")
+                                    .on_hover_text(
+                                        "Refresh snapshot and allow saving over external changes"
+                                    )
+                                    .clicked()
+                                {
+                                    state.overwrite_conflict_anyway(&path);
+                                }
+                            } else {
+                                // Reload is only available for clean buffers
+                                if ui
+                                    .small_button("Reload")
+                                    .on_hover_text("Reload from disk")
+                                    .clicked()
+                                {
+                                    state.reload_clean_buffer(&path);
+                                }
+                            }
+                        });
+                    });
+                });
+        }
+    }
 
     enum KindTag {
         Editor,
@@ -614,5 +745,62 @@ fn show_welcome(state: &mut VsrAppState, ui: &mut Ui) {
     }
     if let Some(folder) = open_recent {
         state.open_folder(&folder);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn short_titles_fit_near_minimum_width() {
+        let widths = editor_tab_widths(&["a.rs"], 1000.0);
+        assert_eq!(widths.len(), 1);
+        // 4 chars * 7.4 + 54 = 83.6, inside [80, 240].
+        assert!((widths[0] - 83.6).abs() < 0.01);
+
+        let widths = editor_tab_widths(&["a"], 1000.0);
+        // 1 char * 7.4 + 54 = 61.4, clamped up to the 80px floor.
+        assert!((widths[0] - MIN_TAB_WIDTH).abs() < 0.01);
+    }
+
+    #[test]
+    fn long_titles_cap_at_maximum_width() {
+        let title = "a".repeat(100);
+        let widths = editor_tab_widths(&[title], 10_000.0);
+        assert!((widths[0] - MAX_TAB_WIDTH).abs() < 0.01);
+    }
+
+    #[test]
+    fn fitting_tabs_are_not_shrunk() {
+        let titles = vec!["a.rs".to_owned(), "b.rs".to_owned()];
+        let widths = editor_tab_widths(&titles, 1000.0);
+        assert!((widths[0] - 83.6).abs() < 0.01);
+        assert!((widths[1] - 83.6).abs() < 0.01);
+    }
+
+    #[test]
+    fn tabs_shrink_proportionally_to_fit_available_width() {
+        let titles = vec!["a".repeat(60), "b".repeat(60)]; // each fits at 240px
+        let widths = editor_tab_widths(&titles, 300.0);
+        assert!((widths.iter().sum::<f32>() - 300.0).abs() < 0.01);
+        assert!(widths.iter().all(|w| *w >= MIN_TAB_WIDTH));
+        assert!((widths[0] - 150.0).abs() < 0.01);
+        assert!((widths[1] - 150.0).abs() < 0.01);
+    }
+
+    #[test]
+    fn tabs_never_shrink_below_minimum_width() {
+        let titles = vec!["a".repeat(60), "b".repeat(60)];
+        // 100px is below the 2 * 80px floor: both tabs stay at the floor and
+        // the remaining overflow is left to the horizontal scroll area.
+        let widths = editor_tab_widths(&titles, 100.0);
+        assert!(widths.iter().all(|w| (*w - MIN_TAB_WIDTH).abs() < 0.01));
+    }
+
+    #[test]
+    fn empty_titles_yield_no_widths() {
+        let widths: Vec<f32> = editor_tab_widths(&[] as &[&str], 500.0);
+        assert!(widths.is_empty());
     }
 }

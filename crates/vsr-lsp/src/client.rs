@@ -330,6 +330,9 @@ impl LspClient {
     }
 
     /// Sends `textDocument/didChange` with incremental ranged edits.
+    ///
+    /// Note: `TextEdit` uses Unicode scalar `Position`. For correct UTF-16
+    /// positions as required by the LSP spec, use [`did_change_incremental_utf16`].
     pub async fn did_change_incremental(
         &self,
         uri: &str,
@@ -341,6 +344,33 @@ impl LspClient {
             .map(|edit| {
                 json!({
                     "range": LspRange::from(edit.range),
+                    "text": edit.new_text
+                })
+            })
+            .collect();
+        self.notify(
+            "textDocument/didChange",
+            json!({
+                "textDocument": { "uri": uri, "version": version },
+                "contentChanges": content_changes
+            }),
+        )
+        .await
+    }
+
+    /// Sends `textDocument/didChange` with incremental ranged edits using
+    /// UTF-16 code-unit positions (`LspTextEdit`).
+    pub async fn did_change_incremental_utf16(
+        &self,
+        uri: &str,
+        version: i32,
+        changes: &[crate::types::LspTextEdit],
+    ) -> Result<(), LspError> {
+        let content_changes: Vec<Value> = changes
+            .iter()
+            .map(|edit| {
+                json!({
+                    "range": edit.range,
                     "text": edit.new_text
                 })
             })

@@ -1,4 +1,4 @@
-//! VS Code-style top title bar (~34px) with menus, Command Center pill, and layout toggles.
+//! VS Code-style top title bar (~35px) with menus, Command Center pill, and layout toggles.
 
 use egui::{pos2, vec2, Align, CornerRadius, Layout, RichText, Sense, Stroke, StrokeKind, Ui};
 
@@ -17,7 +17,7 @@ pub fn show(state: &mut VsrAppState, ui: &mut Ui) {
         .stroke(Stroke::new(1.0_f32, p.title_bar_border))
         .inner_margin(egui::Margin::symmetric(8, 0))
         .show(ui, |ui| {
-            ui.set_height(34.0);
+            ui.set_height(35.0);
             ui.horizontal_centered(|ui| {
                 // Compact brand mark (crisp vector accent square with "VS")
                 let (mark_rect, _) = ui.allocate_exact_size(vec2(20.0, 20.0), Sense::hover());

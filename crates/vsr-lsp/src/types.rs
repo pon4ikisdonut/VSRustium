@@ -82,6 +82,37 @@ impl From<LspRange> for Range {
     }
 }
 
+/// An LSP incremental text edit with UTF-16 code-unit positions.
+///
+/// Unlike `vsr_core::TextEdit` (which uses Unicode scalar `Position`),
+/// this type uses `LspRange`/`LspPosition` with UTF-16 code-unit columns
+/// as required by the LSP specification for `textDocument/didChange`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LspTextEdit {
+    pub range: LspRange,
+    pub new_text: String,
+}
+
+impl LspTextEdit {
+    /// Creates a new `LspTextEdit`.
+    #[must_use]
+    pub fn new(range: LspRange, new_text: impl Into<String>) -> Self {
+        Self { range, new_text: new_text.into() }
+    }
+
+    /// Creates an insertion edit at `pos` (UTF-16 position).
+    #[must_use]
+    pub fn insert(pos: LspPosition, text: impl Into<String>) -> Self {
+        Self::new(LspRange { start: pos, end: pos }, text)
+    }
+
+    /// Creates a deletion edit covering `range` (UTF-16 positions).
+    #[must_use]
+    pub fn delete(range: LspRange) -> Self {
+        Self::new(range, String::new())
+    }
+}
+
 /// LSP diagnostic item matching `textDocument/publishDiagnostics`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LspDiagnostic {
@@ -641,5 +672,52 @@ mod tests {
         }]));
         assert_eq!(syms.len(), 1);
         assert_eq!(syms[0].name, "main");
+    }
+
+    #[test]
+    fn lsp_text_edit_constructs_with_utf16_positions() {
+        let edit = LspTextEdit::new(
+            LspRange {
+                start: LspPosition { line: 0, character: 5 },
+                end: LspPosition { line: 0, character: 8 },
+            },
+            "X",
+        );
+        assert_eq!(edit.range.start.line, 0);
+        assert_eq!(edit.range.start.character, 5);
+        assert_eq!(edit.range.end.line, 0);
+        assert_eq!(edit.range.end.character, 8);
+        assert_eq!(edit.new_text, "X");
+    }
+
+    #[test]
+    fn lsp_text_edit_insert_and_delete() {
+        let insert = LspTextEdit::insert(LspPosition { line: 1, character: 2 }, "hello");
+        assert_eq!(insert.range.start, insert.range.end);
+        assert_eq!(insert.new_text, "hello");
+
+        let range = LspRange {
+            start: LspPosition { line: 0, character: 0 },
+            end: LspPosition { line: 0, character: 5 },
+        };
+        let delete = LspTextEdit::delete(range);
+        assert_eq!(delete.range, range);
+        assert_eq!(delete.new_text, "");
+    }
+
+    #[test]
+    fn lsp_text_edit_serializes_to_json() {
+        let edit = LspTextEdit::new(
+            LspRange {
+                start: LspPosition { line: 0, character: 1 },
+                end: LspPosition { line: 0, character: 3 },
+            },
+            "ab",
+        );
+        let json = serde_json::to_value(&edit).unwrap();
+        assert_eq!(json["range"]["start"]["line"], 0);
+        assert_eq!(json["range"]["start"]["character"], 1);
+        assert_eq!(json["range"]["end"]["character"], 3);
+        assert_eq!(json["new_text"], "ab");
     }
 }

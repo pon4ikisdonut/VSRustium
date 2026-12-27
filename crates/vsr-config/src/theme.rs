@@ -1,7 +1,8 @@
 use crate::jsonc::parse_jsonc;
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 use std::collections::BTreeMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use vsr_core::{Result, VsrError};
 
 /// Parsed RGBA color tuple (`0..=255`).
@@ -288,6 +289,236 @@ pub struct TokenColorRule {
     pub parsed_style: TokenStyle,
 }
 
+/// Standard LSP semantic token modifier names used to disambiguate selectors.
+///
+/// See [`SemanticTokenSelector::parse`]. This is a documented subset, not an
+/// exhaustive list of every modifier a language server may emit.
+pub const KNOWN_TOKEN_MODIFIERS: &[&str] =
+    &["declaration", "definition", "readonly", "static", "abstract", "deprecated", "documentation"];
+
+/// Parsed value of a `semanticTokenColors` entry.
+///
+/// Raw JSON values are preserved verbatim in
+/// [`ColorTheme::raw_semantic_token_colors`]; this enum is the lenient parsed
+/// view produced during resolution. Entries with malformed values (numbers,
+/// booleans, arrays, objects without recognized keys) parse to `None` and are
+/// ignored during resolution.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum SemanticTokenColor {
+    /// Foreground color string, e.g. `"#ff0000"` or `"#ff000080"`.
+    Foreground(String),
+    /// Object form: `{ "foreground": "#...", "fontStyle": "bold italic" }`.
+    Settings {
+        foreground: Option<String>,
+        #[serde(rename = "fontStyle")]
+        font_style: Option<String>,
+    },
+    /// `null`: explicitly clears the color for the matching token.
+    Clear,
+}
+
+/// Parsed VS Code semantic token selector (`[language.]tokenType[.modifier...]`).
+///
+/// Supported deterministic subset (not full VS Code parity):
+/// - `tokenType` — e.g. `variable`, `function`
+/// - `tokenType.modifier` — e.g. `variable.readonly`
+/// - `tokenType.!modifier` — excluded modifier, e.g. `variable.!readonly`
+/// - `languageId.tokenType...` — e.g. `java.variable`, `rust.macro`
+/// - `*.tokenType...` — explicit language wildcard, e.g. `*.declaration`
+/// - `*` — matches every token (language and token type wildcard)
+///
+/// Note: after an explicit `*` language wildcard, the next segment is always
+/// the token type (so `*.declaration` selects token type `declaration` in any
+/// language); modifier-only selectors without a token type are unsupported.
+///
+/// Disambiguation rule: after splitting on `.`, if the second segment is a known
+/// standard modifier name (see [`KNOWN_TOKEN_MODIFIERS`], ignoring a leading `!`)
+/// the first segment is the token type and the remaining segments are modifiers;
+/// otherwise (with at least two segments) the first segment is the language id
+/// and the second is the token type. Once language and token type are fixed, all
+/// remaining segments are modifiers regardless of the known list. A leading `!`
+/// on a modifier segment marks it as excluded.
+///
+/// Malformed selectors (empty string, empty segments such as `a..b`, a token
+/// type starting with `!`, a bare `!`) parse to `None`; such raw entries are
+/// preserved but never match during resolution.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct SemanticTokenSelector {
+    /// Language id, or `None` for any language (wildcard).
+    pub language: Option<String>,
+    /// Token type, or `None` for any token type (wildcard, e.g. selector `*`).
+    pub token_type: Option<String>,
+    /// Modifiers that must be present on the token.
+    pub modifiers: Vec<String>,
+    /// Modifiers that must be absent (`!modifier` in the selector).
+    pub excluded_modifiers: Vec<String>,
+}
+
+impl SemanticTokenSelector {
+    /// Parses a selector string; returns `None` for malformed selectors.
+    #[must_use]
+    pub fn parse(selector: &str) -> Option<Self> {
+        let selector = selector.trim();
+        if selector.is_empty() {
+            return None;
+        }
+        let segments: Vec<&str> = selector.split('.').collect();
+        if segments.iter().any(|segment| segment.is_empty()) {
+            return None;
+        }
+
+        let mut language = None;
+        let mut rest: &[&str] = &segments;
+        if segments[0] == "*" {
+            // Explicit language wildcard; consume it. A bare `*` matches all.
+            rest = &segments[1..];
+            if rest.is_empty() {
+                return Some(Self {
+                    language: None,
+                    token_type: None,
+                    modifiers: Vec::new(),
+                    excluded_modifiers: Vec::new(),
+                });
+            }
+        } else if rest.len() >= 2 && is_known_modifier(rest[1].strip_prefix('!').unwrap_or(rest[1]))
+        {
+            // `tokenType.modifier...` (or `tokenType.!modifier...`) — the first
+            // segment stays the token type.
+        } else if rest.len() >= 2 {
+            // `languageId.tokenType...`
+            language = Some(rest[0].to_owned());
+            rest = &rest[1..];
+        }
+
+        // `rest[0]` is the token type (`*` = wildcard); the rest are modifiers.
+        let token_type_segment = rest[0];
+        if token_type_segment.starts_with('!') {
+            return None;
+        }
+        let token_type =
+            if token_type_segment == "*" { None } else { Some(token_type_segment.to_owned()) };
+
+        let mut modifiers = Vec::new();
+        let mut excluded_modifiers = Vec::new();
+        for segment in &rest[1..] {
+            if let Some(negated) = segment.strip_prefix('!') {
+                if negated.is_empty() {
+                    return None;
+                }
+                excluded_modifiers.push(negated.to_owned());
+            } else {
+                modifiers.push((*segment).to_owned());
+            }
+        }
+
+        Some(Self { language, token_type, modifiers, excluded_modifiers })
+    }
+
+    /// Specificity tuple `(language, token_type, modifier_count)`; higher wins.
+    ///
+    /// An exact language id beats a wildcard language, an exact token type
+    /// beats a wildcard token type, and more modifier clauses beat fewer.
+    #[must_use]
+    pub fn specificity(&self) -> (u8, u8, usize) {
+        (
+            u8::from(self.language.is_some()),
+            u8::from(self.token_type.is_some()),
+            self.modifiers.len() + self.excluded_modifiers.len(),
+        )
+    }
+
+    /// Whether this selector matches the given token description.
+    ///
+    /// `language` is the query language id (`None` = unknown/any language, which
+    /// only wildcard-language selectors match). All required `modifiers` must be
+    /// present in the query and no `excluded_modifiers` may be present.
+    #[must_use]
+    pub fn matches(&self, language: Option<&str>, token_type: &str, modifiers: &[&str]) -> bool {
+        if let Some(expected) = &self.language {
+            match language {
+                Some(query) if query == expected => {}
+                _ => return false,
+            }
+        }
+        if let Some(expected) = &self.token_type {
+            if expected != token_type {
+                return false;
+            }
+        }
+        if self.modifiers.iter().any(|m| !modifiers.iter().any(|q| q == m)) {
+            return false;
+        }
+        !self.excluded_modifiers.iter().any(|m| modifiers.iter().any(|q| q == m))
+    }
+}
+
+fn is_known_modifier(segment: &str) -> bool {
+    KNOWN_TOKEN_MODIFIERS.contains(&segment)
+}
+
+/// Resolves the semantic token color for a token using the deterministic
+/// precedence rules of [`SemanticTokenSelector`] over raw `semanticTokenColors`
+/// entries (selector string → raw JSON value).
+///
+/// Precedence (independent of JSON map order):
+/// 1. Only entries with a parseable selector and a well-formed value
+///    (`SemanticTokenColor`) participate; malformed entries are skipped.
+/// 2. A rule matches when its language/token type are wildcard or equal, all
+///    its required modifiers are present, and none of its excluded modifiers
+///    are present.
+/// 3. The matching rule with the highest [`SemanticTokenSelector::specificity`]
+///    wins: exact language > wildcard language, then exact token type >
+///    wildcard token type, then more modifier clauses.
+/// 4. Ties are broken by the lexicographically smallest selector string (the
+///    map is a `BTreeMap`, so iteration order is sorted), making the result
+///    fully deterministic regardless of JSON key order or `include` order.
+#[must_use]
+pub fn resolve_semantic_token_color(
+    rules: &BTreeMap<String, Value>,
+    language: Option<&str>,
+    token_type: &str,
+    modifiers: &[&str],
+) -> Option<SemanticTokenColor> {
+    let mut best: Option<((u8, u8, usize), SemanticTokenColor)> = None;
+    for (selector_str, value) in rules {
+        let Some(selector) = SemanticTokenSelector::parse(selector_str) else {
+            continue;
+        };
+        if !selector.matches(language, token_type, modifiers) {
+            continue;
+        }
+        let Some(color) = parse_semantic_token_color_value(value) else {
+            continue;
+        };
+        let specificity = selector.specificity();
+        let is_better = best.as_ref().is_none_or(|(best_spec, _)| specificity > *best_spec);
+        if is_better {
+            best = Some((specificity, color));
+        }
+    }
+    best.map(|(_, color)| color)
+}
+
+fn parse_semantic_token_color_value(value: &Value) -> Option<SemanticTokenColor> {
+    match value {
+        Value::String(color) => Some(SemanticTokenColor::Foreground(color.clone())),
+        Value::Null => Some(SemanticTokenColor::Clear),
+        Value::Object(map) => {
+            let foreground = map.get("foreground").and_then(Value::as_str).map(str::to_owned);
+            let font_style = map.get("fontStyle").and_then(Value::as_str).map(str::to_owned);
+            if map.is_empty() || foreground.is_some() || font_style.is_some() {
+                Some(SemanticTokenColor::Settings { foreground, font_style })
+            } else {
+                // Object without recognized keys: malformed, ignored.
+                None
+            }
+        }
+        // Numbers, booleans, arrays: malformed, ignored.
+        _ => None,
+    }
+}
+
 /// A complete VS Code-compatible color theme.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ColorTheme {
@@ -298,6 +529,14 @@ pub struct ColorTheme {
     pub token_colors: TokenColors,
     pub raw_colors: BTreeMap<String, String>,
     pub raw_token_rules: Vec<TokenColorRule>,
+    /// Raw `semanticTokenColors` entries keyed by their selector string,
+    /// preserved exactly as written (including malformed values). Entries from
+    /// `include`d base themes are merged in; a child theme overrides the same
+    /// selector key. Cross-selector precedence is resolved deterministically by
+    /// [`resolve_semantic_token_color`], so a base theme's more specific rule
+    /// still beats a child theme's less specific rule.
+    #[serde(default)]
+    pub raw_semantic_token_colors: BTreeMap<String, Value>,
 }
 
 impl ColorTheme {
@@ -402,6 +641,7 @@ impl ColorTheme {
             raw_colors: build_raw_colors(&colors),
             colors,
             raw_token_rules: Vec::new(),
+            raw_semantic_token_colors: BTreeMap::new(),
         }
     }
 
@@ -506,6 +746,7 @@ impl ColorTheme {
             raw_colors: build_raw_colors(&colors),
             colors,
             raw_token_rules: Vec::new(),
+            raw_semantic_token_colors: BTreeMap::new(),
         }
     }
 
@@ -638,6 +879,7 @@ impl ColorTheme {
             raw_colors: build_raw_colors(&colors),
             colors,
             raw_token_rules: Vec::new(),
+            raw_semantic_token_colors: BTreeMap::new(),
         }
     }
 
@@ -770,6 +1012,7 @@ impl ColorTheme {
             raw_colors: build_raw_colors(&colors),
             colors,
             raw_token_rules: Vec::new(),
+            raw_semantic_token_colors: BTreeMap::new(),
         }
     }
 
@@ -783,6 +1026,24 @@ impl ColorTheme {
     #[must_use]
     pub fn rgba(hex: &str) -> Rgba {
         parse_hex_color(hex).unwrap_or(Rgba::rgb(204, 204, 204))
+    }
+
+    /// Resolves the semantic token color for a token described by its language
+    /// id (`None` = unknown/any), token type, and modifiers, using
+    /// [`resolve_semantic_token_color`] over [`ColorTheme::raw_semantic_token_colors`].
+    #[must_use]
+    pub fn semantic_token_color(
+        &self,
+        language: Option<&str>,
+        token_type: &str,
+        modifiers: &[&str],
+    ) -> Option<SemanticTokenColor> {
+        resolve_semantic_token_color(
+            &self.raw_semantic_token_colors,
+            language,
+            token_type,
+            modifiers,
+        )
     }
 }
 
@@ -823,6 +1084,8 @@ fn build_raw_colors(c: &ThemeColors) -> BTreeMap<String, String> {
         ("titleBar.activeBackground", &c.title_bar_bg),
         ("titleBar.activeForeground", &c.title_bar_fg),
         ("titleBar.border", &c.title_bar_border),
+        ("commandCenter.background", &c.command_center_bg),
+        ("commandCenter.border", &c.command_center_border),
         ("activityBar.background", &c.activity_bar_bg),
         ("activityBar.foreground", &c.activity_bar_fg),
         ("activityBar.inactiveForeground", &c.activity_bar_inactive_fg),
@@ -833,6 +1096,7 @@ fn build_raw_colors(c: &ThemeColors) -> BTreeMap<String, String> {
         ("sideBar.background", &c.side_bar_bg),
         ("sideBar.foreground", &c.side_bar_fg),
         ("sideBar.border", &c.side_bar_border),
+        ("sideBarSectionHeader.background", &c.side_bar_section_header_bg),
         ("editorGroupHeader.tabsBackground", &c.tab_bar_bg),
         ("tab.activeBackground", &c.tab_active_bg),
         ("tab.activeForeground", &c.tab_active_fg),
@@ -845,10 +1109,17 @@ fn build_raw_colors(c: &ThemeColors) -> BTreeMap<String, String> {
         ("editorCursor.foreground", &c.editor_cursor),
         ("editor.selectionBackground", &c.editor_selection_bg),
         ("editor.lineHighlightBackground", &c.editor_line_highlight_bg),
+        ("editorHint.foreground", &c.hint_fg),
+        ("editorBracketHighlight.foreground1", &c.bracket_pair_1),
+        ("editorBracketHighlight.foreground2", &c.bracket_pair_2),
+        ("editorBracketHighlight.foreground3", &c.bracket_pair_3),
         ("editorLineNumber.foreground", &c.editor_line_number_fg),
         ("editorLineNumber.activeForeground", &c.editor_line_number_active_fg),
         ("panel.background", &c.panel_bg),
         ("panel.border", &c.panel_border),
+        ("panelTitle.activeForeground", &c.panel_title_active_fg),
+        ("panelTitle.inactiveForeground", &c.panel_title_inactive_fg),
+        ("panelTitle.activeBorder", &c.panel_title_active_border),
         ("terminal.background", &c.terminal_bg),
         ("terminal.foreground", &c.terminal_fg),
         ("statusBar.background", &c.status_bar_bg),
@@ -857,6 +1128,8 @@ fn build_raw_colors(c: &ThemeColors) -> BTreeMap<String, String> {
         ("input.background", &c.input_bg),
         ("input.foreground", &c.input_fg),
         ("input.border", &c.input_border),
+        ("scrollbarSlider.background", &c.scrollbar_slider_bg),
+        ("scrollbarSlider.hoverBackground", &c.scrollbar_slider_hover_bg),
     ];
     entries.into_iter().map(|(k, v)| (k.to_owned(), v.clone())).collect()
 }
@@ -889,9 +1162,13 @@ struct RawVsCodeTheme {
     #[serde(rename = "type", default)]
     theme_type: Option<String>,
     #[serde(default)]
+    include: Option<String>,
+    #[serde(default)]
     colors: BTreeMap<String, String>,
     #[serde(rename = "tokenColors", default)]
     token_colors: Vec<RawTokenColor>,
+    #[serde(rename = "semanticTokenColors", default)]
+    semantic_token_colors: Option<BTreeMap<String, Value>>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -920,23 +1197,124 @@ struct RawTokenSettings {
 }
 
 /// Loads a real VS Code theme JSON/JSONC file string, parsing `colors` and `tokenColors`.
+///
+/// `include` chains require a file path for relative resolution, so use
+/// [`load_theme_from_file`] when loading a theme with an `include` property.
 pub fn load_theme_from_json(json: &str) -> Result<ColorTheme> {
     let raw: RawVsCodeTheme = parse_jsonc(json)?;
+    if raw.include.is_some() {
+        return Err(VsrError::Config(
+            "Theme include requires file-based loading; use load_theme_from_file".to_owned(),
+        ));
+    }
 
-    let kind = match raw.theme_type.as_deref().map(str::to_ascii_lowercase).as_deref() {
+    let mut theme = builtin_theme_for_kind(theme_kind_from_type(raw.theme_type.as_deref()));
+    apply_raw_theme(&mut theme, raw);
+    Ok(theme)
+}
+
+/// Loads a VS Code theme JSON/JSONC file from disk, resolving relative `include` chains.
+pub fn load_theme_from_file(path: &Path) -> Result<ColorTheme> {
+    let mut stack = Vec::new();
+    let canonical = std::fs::canonicalize(path).map_err(|e| VsrError::io_path(path, e))?;
+    load_theme_from_canonical_file(&canonical, &mut stack)
+}
+
+fn load_theme_from_canonical_file(path: &Path, stack: &mut Vec<PathBuf>) -> Result<ColorTheme> {
+    if let Some(start) = stack.iter().position(|entry| entry.as_path() == path) {
+        let mut cycle = stack[start..].to_vec();
+        cycle.push(path.to_path_buf());
+        return Err(VsrError::Config(format!(
+            "Theme include cycle detected: {}",
+            format_theme_path_chain(&cycle)
+        )));
+    }
+
+    let raw = std::fs::read_to_string(path).map_err(|e| VsrError::io_path(path, e))?;
+    let raw: RawVsCodeTheme = parse_jsonc(&raw)?;
+    stack.push(path.to_path_buf());
+    let result = load_raw_theme_file(raw, path, stack);
+    let _ = stack.pop();
+    result
+}
+
+fn load_raw_theme_file(
+    raw: RawVsCodeTheme,
+    path: &Path,
+    stack: &mut Vec<PathBuf>,
+) -> Result<ColorTheme> {
+    let include = raw.include.clone();
+    let mut theme = if let Some(include) = include.as_deref() {
+        let include = include.trim();
+        if include.is_empty() {
+            return Err(VsrError::Config(format!(
+                "Theme include in '{}' is empty",
+                path.display()
+            )));
+        }
+        let include_path = resolve_theme_include(path, include);
+        let canonical_include = std::fs::canonicalize(&include_path).map_err(|e| {
+            VsrError::Config(format!(
+                "Unable to load theme include '{include}' from '{}' (resolved to '{}'): {e}",
+                path.display(),
+                include_path.display()
+            ))
+        })?;
+        load_theme_from_canonical_file(&canonical_include, stack)?
+    } else {
+        builtin_theme_for_kind(theme_kind_from_type(raw.theme_type.as_deref()))
+    };
+
+    apply_raw_theme(&mut theme, raw);
+    Ok(theme)
+}
+
+fn resolve_theme_include(parent_file: &Path, include: &str) -> PathBuf {
+    let include = Path::new(include);
+    if include.is_absolute() {
+        return include.to_path_buf();
+    }
+    match parent_file.parent() {
+        Some(parent) => parent.join(include),
+        None => include.to_path_buf(),
+    }
+}
+
+fn format_theme_path_chain(paths: &[PathBuf]) -> String {
+    paths.iter().map(|path| path.display().to_string()).collect::<Vec<_>>().join(" -> ")
+}
+
+fn theme_kind_from_type(theme_type: Option<&str>) -> ThemeKind {
+    match theme_type.map(str::to_ascii_lowercase).as_deref() {
         Some("light") => ThemeKind::Light,
         Some("hc") | Some("hcblack") | Some("highcontrast") => ThemeKind::HighContrastDark,
         Some("hclight") | Some("highcontrastlight") => ThemeKind::HighContrastLight,
         _ => ThemeKind::Dark,
-    };
+    }
+}
 
-    let mut theme = match kind {
+fn builtin_theme_for_kind(kind: ThemeKind) -> ColorTheme {
+    match kind {
         ThemeKind::Light | ThemeKind::HighContrastLight => ColorTheme::light_modern(),
         ThemeKind::HighContrastDark => ColorTheme::high_contrast_dark(),
         ThemeKind::Dark => ColorTheme::dark_modern(),
-    };
+    }
+}
 
-    if let Some(name) = raw.name {
+fn apply_raw_theme(theme: &mut ColorTheme, raw: RawVsCodeTheme) {
+    let RawVsCodeTheme {
+        name,
+        theme_type,
+        include: _,
+        colors,
+        token_colors,
+        semantic_token_colors,
+    } = raw;
+    if theme_type.is_some() {
+        theme.kind = theme_kind_from_type(theme_type.as_deref());
+    }
+
+    if let Some(name) = name {
         theme.id = name
             .to_ascii_lowercase()
             .chars()
@@ -945,12 +1323,18 @@ pub fn load_theme_from_json(json: &str) -> Result<ColorTheme> {
         theme.name = name;
     }
 
-    for (key, value) in &raw.colors {
+    for (key, value) in &colors {
         theme.raw_colors.insert(key.clone(), value.clone());
         apply_vscode_color(&mut theme.colors, key, value);
     }
 
-    for entry in raw.token_colors {
+    if let Some(semantic_token_colors) = semantic_token_colors {
+        for (selector, value) in semantic_token_colors {
+            theme.raw_semantic_token_colors.insert(selector, value);
+        }
+    }
+
+    for entry in token_colors {
         let scopes = match entry.scope {
             Some(RawScope::Single(s)) => s
                 .split(',')
@@ -979,14 +1363,6 @@ pub fn load_theme_from_json(json: &str) -> Result<ColorTheme> {
             parsed_style,
         });
     }
-
-    Ok(theme)
-}
-
-/// Loads a VS Code theme JSON/JSONC file from disk.
-pub fn load_theme_from_file(path: &Path) -> Result<ColorTheme> {
-    let raw = std::fs::read_to_string(path).map_err(|e| VsrError::io_path(path, e))?;
-    load_theme_from_json(&raw)
 }
 
 fn apply_vscode_color(c: &mut ThemeColors, key: &str, value: &str) {
@@ -997,6 +1373,8 @@ fn apply_vscode_color(c: &mut ThemeColors, key: &str, value: &str) {
         "titleBar.activeBackground" => c.title_bar_bg = v(),
         "titleBar.activeForeground" => c.title_bar_fg = v(),
         "titleBar.border" => c.title_bar_border = v(),
+        "commandCenter.background" => c.command_center_bg = v(),
+        "commandCenter.border" => c.command_center_border = v(),
         "activityBar.background" => c.activity_bar_bg = v(),
         "activityBar.foreground" => c.activity_bar_fg = v(),
         "activityBar.inactiveForeground" => c.activity_bar_inactive_fg = v(),
@@ -1007,6 +1385,7 @@ fn apply_vscode_color(c: &mut ThemeColors, key: &str, value: &str) {
         "sideBar.background" => c.side_bar_bg = v(),
         "sideBar.foreground" => c.side_bar_fg = v(),
         "sideBar.border" => c.side_bar_border = v(),
+        "sideBarSectionHeader.background" => c.side_bar_section_header_bg = v(),
         "list.hoverBackground" => c.list_hover_bg = v(),
         "list.activeSelectionBackground" => c.list_active_selection_bg = v(),
         "list.activeSelectionForeground" => c.list_active_selection_fg = v(),
@@ -1022,6 +1401,10 @@ fn apply_vscode_color(c: &mut ThemeColors, key: &str, value: &str) {
         "editorCursor.foreground" => c.editor_cursor = v(),
         "editor.selectionBackground" => c.editor_selection_bg = v(),
         "editor.lineHighlightBackground" => c.editor_line_highlight_bg = v(),
+        "editorHint.foreground" => c.hint_fg = v(),
+        "editorBracketHighlight.foreground1" => c.bracket_pair_1 = v(),
+        "editorBracketHighlight.foreground2" => c.bracket_pair_2 = v(),
+        "editorBracketHighlight.foreground3" => c.bracket_pair_3 = v(),
         "editorGutter.background" => c.editor_gutter_bg = v(),
         "editorLineNumber.foreground" => c.editor_line_number_fg = v(),
         "editorLineNumber.activeForeground" => c.editor_line_number_active_fg = v(),
@@ -1032,6 +1415,9 @@ fn apply_vscode_color(c: &mut ThemeColors, key: &str, value: &str) {
         "editorInfo.foreground" => c.info_fg = v(),
         "panel.background" => c.panel_bg = v(),
         "panel.border" => c.panel_border = v(),
+        "panelTitle.activeForeground" => c.panel_title_active_fg = v(),
+        "panelTitle.inactiveForeground" => c.panel_title_inactive_fg = v(),
+        "panelTitle.activeBorder" => c.panel_title_active_border = v(),
         "terminal.background" => c.terminal_bg = v(),
         "terminal.foreground" => c.terminal_fg = v(),
         "terminalCursor.foreground" => c.terminal_cursor = v(),
@@ -1042,6 +1428,8 @@ fn apply_vscode_color(c: &mut ThemeColors, key: &str, value: &str) {
         "input.background" => c.input_bg = v(),
         "input.foreground" => c.input_fg = v(),
         "input.border" => c.input_border = v(),
+        "scrollbarSlider.background" => c.scrollbar_slider_bg = v(),
+        "scrollbarSlider.hoverBackground" => c.scrollbar_slider_hover_bg = v(),
         _ => {}
     }
 }

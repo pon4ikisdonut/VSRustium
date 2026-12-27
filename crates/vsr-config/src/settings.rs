@@ -126,6 +126,12 @@ pub struct Settings {
     #[serde(rename = "editor.minimap.enabled", default = "default_true")]
     pub editor_minimap_enabled: bool,
 
+    #[serde(rename = "editor.minimap.maxColumn", default = "default_editor_minimap_max_column")]
+    pub editor_minimap_max_column: usize,
+
+    #[serde(rename = "editor.minimap.scale", default = "default_editor_minimap_scale")]
+    pub editor_minimap_scale: u8,
+
     #[serde(rename = "editor.renderWhitespace", default)]
     pub editor_render_whitespace: RenderWhitespace,
 
@@ -193,6 +199,14 @@ const fn default_tab_size() -> usize {
     4
 }
 
+const fn default_editor_minimap_max_column() -> usize {
+    120
+}
+
+const fn default_editor_minimap_scale() -> u8 {
+    1
+}
+
 const fn default_true() -> bool {
     true
 }
@@ -209,6 +223,8 @@ impl Default for Settings {
             editor_word_wrap: WordWrap::default(),
             editor_line_numbers: LineNumbers::default(),
             editor_minimap_enabled: true,
+            editor_minimap_max_column: default_editor_minimap_max_column(),
+            editor_minimap_scale: default_editor_minimap_scale(),
             editor_render_whitespace: RenderWhitespace::default(),
             editor_cursor_blinking: CursorBlinking::default(),
             editor_bracket_pair_colorization_enabled: true,
@@ -274,6 +290,12 @@ pub struct SettingsPatch {
 
     #[serde(rename = "editor.minimap.enabled", default, skip_serializing_if = "Option::is_none")]
     pub editor_minimap_enabled: Option<bool>,
+
+    #[serde(rename = "editor.minimap.maxColumn", default, skip_serializing_if = "Option::is_none")]
+    pub editor_minimap_max_column: Option<usize>,
+
+    #[serde(rename = "editor.minimap.scale", default, skip_serializing_if = "Option::is_none")]
+    pub editor_minimap_scale: Option<u8>,
 
     #[serde(rename = "editor.renderWhitespace", default, skip_serializing_if = "Option::is_none")]
     pub editor_render_whitespace: Option<RenderWhitespace>,
@@ -370,6 +392,20 @@ impl SettingsPatch {
                 )));
             }
         }
+        if let Some(max_column) = self.editor_minimap_max_column {
+            if !(1..=10_000).contains(&max_column) {
+                return Err(VsrError::Config(format!(
+                    "editor.minimap.maxColumn must be between 1 and 10000 (got {max_column})"
+                )));
+            }
+        }
+        if let Some(scale) = self.editor_minimap_scale {
+            if !(1..=3).contains(&scale) {
+                return Err(VsrError::Config(format!(
+                    "editor.minimap.scale must be 1, 2, or 3 (got {scale})"
+                )));
+            }
+        }
         if let Some(size) = self.terminal_integrated_font_size {
             if !size.is_finite() || !(6.0..=72.0).contains(&size) {
                 return Err(VsrError::Config(format!(
@@ -430,6 +466,12 @@ impl Settings {
         }
         if let Some(v) = patch.editor_minimap_enabled {
             self.editor_minimap_enabled = v;
+        }
+        if let Some(v) = patch.editor_minimap_max_column {
+            self.editor_minimap_max_column = v;
+        }
+        if let Some(v) = patch.editor_minimap_scale {
+            self.editor_minimap_scale = v;
         }
         if let Some(v) = patch.editor_render_whitespace {
             self.editor_render_whitespace = v;

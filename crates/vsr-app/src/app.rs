@@ -1,19 +1,42 @@
 //! `eframe::App` shell wiring global shortcuts, theme visuals, async drainage, and layout panels.
 
+use std::path::Path;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
-use egui::{Context, Key};
+use egui::{Context, Event, Key};
+use vsr_config::{
+    ContextKeys, KeyChord, KeyEventSpec, KeybindingMatcher, Modifiers as KeybindingModifiers,
+};
 
 use crate::actions::execute_command;
 use crate::fonts::install_fonts;
-use crate::state::VsrAppState;
+use crate::state::{Overlay, PanelTab, VsrAppState};
 use crate::theme::apply_egui_visuals;
 use crate::ui::{activity_bar, editor_area, overlays, panel, sidebar, status_bar, title_bar};
+
+const KEY_CHORD_TIMEOUT: Duration = Duration::from_secs(2);
+
+// These shortcuts existed before the default keybinding table was complete. Defaults
+// always take precedence; this list is only a compatibility fallback for the others.
+const LEGACY_FALLBACK_SHORTCUTS: &[(&str, &str)] = &[
+    ("ctrl+shift+m", "workbench.actions.view.problems"),
+    ("ctrl+shift+`", "workbench.action.terminal.new"),
+    ("ctrl+\\", "workbench.action.splitEditor"),
+    ("ctrl+=", "workbench.action.zoomIn"),
+    ("ctrl+-", "workbench.action.zoomOut"),
+    ("ctrl+0", "workbench.action.zoomReset"),
+    ("ctrl+q", "workbench.action.quit"),
+    ("alt+z", "editor.action.toggleWordWrap"),
+];
 
 /// Top-level `eframe::App` holding the headless [`VsrAppState`].
 pub struct VsrApp {
     pub state: VsrAppState,
     last_theme_name: String,
+    default_keybindings: KeybindingMatcher,
+    pending_chords: Vec<KeyEventSpec>,
+    pending_chord_since: Option<Instant>,
 }
 
 impl VsrApp {
@@ -34,98 +57,77 @@ impl VsrApp {
 
         apply_egui_visuals(&cc.egui_ctx, &state.palette);
         let last_theme_name = state.theme.name.clone();
-        Self { state, last_theme_name }
+        Self {
+            state,
+            last_theme_name,
+            default_keybindings: KeybindingMatcher::with_defaults(),
+            pending_chords: Vec::new(),
+            pending_chord_since: None,
+        }
     }
 
     fn handle_global_shortcuts(&mut self, ctx: &Context) {
-        let mut cmd: Option<&'static str> = None;
+        if self.pending_chord_since.is_some_and(|since| since.elapsed() > KEY_CHORD_TIMEOUT) {
+            self.pending_chords.clear();
+            self.pending_chord_since = None;
+        }
 
-        ctx.input(|i| {
-            let ctrl = i.modifiers.command || i.modifiers.ctrl;
-            let shift = i.modifiers.shift;
+        let events = ctx.input(|input| input.events.clone());
+        let mut consumed = vec![false; events.len()];
 
-            if i.key_pressed(Key::F1) {
-                cmd = Some("workbench.action.showCommands");
-            } else if i.key_pressed(Key::F11) {
-                cmd = Some("workbench.action.toggleFullScreen");
-            } else if i.key_pressed(Key::F12) {
-                cmd = Some("editor.action.revealDefinition");
-            } else if i.modifiers.shift && i.modifiers.alt && i.key_pressed(Key::F) {
-                cmd = Some("editor.action.formatDocument");
-            } else if ctrl && shift && i.key_pressed(Key::P) {
-                cmd = Some("workbench.action.showCommands");
-            } else if ctrl && shift && i.key_pressed(Key::E) {
-                cmd = Some("workbench.view.explorer");
-            } else if ctrl && shift && i.key_pressed(Key::F) {
-                cmd = Some("workbench.view.search");
-            } else if ctrl && shift && i.key_pressed(Key::G) {
-                cmd = Some("workbench.view.scm");
-            } else if ctrl && shift && i.key_pressed(Key::D) {
-                cmd = Some("workbench.view.debug");
-            } else if ctrl && shift && i.key_pressed(Key::X) {
-                cmd = Some("workbench.view.extensions");
-            } else if ctrl && shift && i.key_pressed(Key::M) {
-                cmd = Some("workbench.actions.view.problems");
-            } else if ctrl && shift && i.key_pressed(Key::K) {
-                cmd = Some("editor.action.deleteLines");
-            } else if ctrl && shift && i.key_pressed(Key::A) {
-                cmd = Some("editor.action.blockComment");
-            } else if ctrl && shift && i.key_pressed(Key::Enter) {
-                cmd = Some("editor.action.insertLineBefore");
-            } else if ctrl && shift && i.key_pressed(Key::Backtick) {
-                cmd = Some("workbench.action.terminal.new");
-            } else if ctrl && shift && i.key_pressed(Key::S) {
-                cmd = Some("workbench.action.files.saveAs");
-            } else if ctrl && i.key_pressed(Key::Space) {
-                cmd = Some("editor.action.triggerSuggest");
-            } else if ctrl && i.key_pressed(Key::L) {
-                cmd = Some("editor.action.selectLine");
-            } else if ctrl && i.key_pressed(Key::Enter) {
-                cmd = Some("editor.action.insertLineAfter");
-            } else if ctrl && i.key_pressed(Key::P) {
-                cmd = Some("workbench.action.quickOpen");
-            } else if ctrl && i.key_pressed(Key::B) {
-                cmd = Some("workbench.action.toggleSidebarVisibility");
-            } else if ctrl && i.key_pressed(Key::J) {
-                cmd = Some("workbench.action.togglePanel");
-            } else if ctrl && i.key_pressed(Key::Backtick) {
-                cmd = Some("workbench.action.terminal.toggleTerminal");
-            } else if ctrl && i.key_pressed(Key::Comma) {
-                cmd = Some("workbench.action.openSettings");
-            } else if ctrl && i.key_pressed(Key::N) {
-                cmd = Some("workbench.action.files.newUntitledFile");
-            } else if ctrl && i.key_pressed(Key::O) {
-                cmd = Some("workbench.action.files.openFile");
-            } else if ctrl && i.key_pressed(Key::W) {
-                cmd = Some("workbench.action.closeActiveEditor");
-            } else if ctrl && i.key_pressed(Key::G) {
-                cmd = Some("workbench.action.gotoLine");
-            } else if ctrl && i.key_pressed(Key::F) {
-                cmd = Some("actions.find");
-            } else if ctrl && i.key_pressed(Key::H) {
-                cmd = Some("editor.action.startFindReplaceAction");
-            } else if ctrl && i.key_pressed(Key::Backslash) {
-                cmd = Some("workbench.action.splitEditor");
-            } else if ctrl && i.key_pressed(Key::Equals) {
-                cmd = Some("workbench.action.zoomIn");
-            } else if ctrl && i.key_pressed(Key::Minus) {
-                cmd = Some("workbench.action.zoomOut");
-            } else if ctrl && i.key_pressed(Key::Num0) {
-                cmd = Some("workbench.action.zoomReset");
-            } else if ctrl && i.key_pressed(Key::Q) {
-                cmd = Some("workbench.action.quit");
-            } else if i.modifiers.alt && i.key_pressed(Key::Z) {
-                cmd = Some("editor.action.toggleWordWrap");
+        for (index, event) in events.iter().enumerate() {
+            let Event::Key { key, pressed: true, modifiers, .. } = event else {
+                continue;
+            };
+
+            let candidates = key_event_specs(*key, *modifiers);
+            let context = context_keys(&self.state);
+            let pending = self.pending_chords.clone();
+            let Some(dispatch) =
+                find_dispatch(&self.state.keybindings, &pending, &candidates, &context)
+            else {
+                self.pending_chords.clear();
+                self.pending_chord_since = None;
+                if let Some(command) =
+                    legacy_command(&candidates, &self.state.keybindings, &self.default_keybindings)
+                {
+                    execute_command(&mut self.state, ctx, command);
+                    mark_consumed(&events, &mut consumed, index);
+                } else if should_consume_inactive_editor_chord(
+                    &candidates,
+                    &self.default_keybindings,
+                    &context,
+                ) {
+                    // The editor widget has legacy editing handlers of its own. Do not
+                    // let an unbound or inactive default chord bypass the matcher, but
+                    // leave terminal/find/overlay input alone.
+                    mark_consumed(&events, &mut consumed, index);
+                }
+                continue;
+            };
+
+            match dispatch {
+                Dispatch::Command(command) => {
+                    self.pending_chords.clear();
+                    self.pending_chord_since = None;
+                    execute_command(&mut self.state, ctx, &command);
+                    mark_consumed(&events, &mut consumed, index);
+                }
+                Dispatch::Prefix(sequence) => {
+                    self.pending_chords = sequence;
+                    self.pending_chord_since = Some(Instant::now());
+                    mark_consumed(&events, &mut consumed, index);
+                }
             }
-        });
+        }
 
-        if let Some(c) = cmd {
-            execute_command(&mut self.state, ctx, c);
+        if consumed.iter().any(|value| *value) {
+            ctx.input_mut(|input| retain_unconsumed_events(&mut input.events, &consumed));
         }
 
         // Escape closes floating find bar when no modal overlay is active
         if self.state.find_bar.open
-            && matches!(self.state.overlay, crate::state::Overlay::None)
+            && matches!(self.state.overlay, Overlay::None)
             && ctx.input(|i| i.key_pressed(Key::Escape))
         {
             self.state.find_bar.open = false;
@@ -134,9 +136,328 @@ impl VsrApp {
     }
 }
 
+#[derive(Debug, PartialEq, Eq)]
+enum Dispatch {
+    Command(String),
+    Prefix(Vec<KeyEventSpec>),
+}
+
+/// Finds an exact binding or an active prefix for the current chord candidates.
+///
+/// A pending prefix is tried first. If it cannot be completed, the current chord is
+/// also considered on its own so a failed chord does not swallow a new shortcut.
+fn find_dispatch(
+    matcher: &KeybindingMatcher,
+    pending: &[KeyEventSpec],
+    candidates: &[KeyEventSpec],
+    context: &ContextKeys,
+) -> Option<Dispatch> {
+    for candidate in candidates {
+        let sequence = chord_sequence(pending, candidate);
+        if let Some(command) = matched_command(matcher, &sequence, context) {
+            return Some(Dispatch::Command(command));
+        }
+    }
+
+    if !pending.is_empty() {
+        for candidate in candidates {
+            if let Some(command) =
+                matched_command(matcher, std::slice::from_ref(candidate), context)
+            {
+                return Some(Dispatch::Command(command));
+            }
+        }
+    }
+
+    for candidate in candidates {
+        let sequence = chord_sequence(pending, candidate);
+        if matcher.has_prefix_with_context(&sequence, context) {
+            return Some(Dispatch::Prefix(sequence));
+        }
+    }
+
+    if !pending.is_empty() {
+        for candidate in candidates {
+            if matcher.has_prefix_with_context(std::slice::from_ref(candidate), context) {
+                return Some(Dispatch::Prefix(vec![candidate.clone()]));
+            }
+        }
+    }
+
+    None
+}
+
+fn matched_command(
+    matcher: &KeybindingMatcher,
+    sequence: &[KeyEventSpec],
+    context: &ContextKeys,
+) -> Option<String> {
+    matcher.match_chords_with_context(sequence, context).map(|command| command.as_str().to_owned())
+}
+
+fn chord_sequence(pending: &[KeyEventSpec], candidate: &KeyEventSpec) -> Vec<KeyEventSpec> {
+    let mut sequence = Vec::with_capacity(pending.len() + 1);
+    sequence.extend_from_slice(pending);
+    sequence.push(candidate.clone());
+    sequence
+}
+
+/// Converts an egui key and its modifiers to the configuration crate's representation.
+///
+/// Egui's `command` is treated as Ctrl for the existing VS Code-style shortcuts, while
+/// `mac_cmd` is preserved as `meta`. Dispatch also tries platform aliases where needed.
+fn key_event_spec(key: Key, modifiers: egui::Modifiers) -> KeyEventSpec {
+    KeyEventSpec::new(
+        KeybindingModifiers {
+            ctrl: modifiers.ctrl || modifiers.command,
+            shift: modifiers.shift,
+            alt: modifiers.alt,
+            meta: modifiers.mac_cmd,
+        },
+        keybinding_key(key),
+    )
+}
+
+fn key_event_specs(key: Key, modifiers: egui::Modifiers) -> Vec<KeyEventSpec> {
+    let key_name = keybinding_key(key);
+    let mut specs = Vec::new();
+
+    if modifiers.mac_cmd && !modifiers.ctrl {
+        // On macOS Cmd is both egui's `command` and `mac_cmd`. Existing defaults use
+        // Ctrl, whereas custom bindings may explicitly use Cmd/meta; try both without
+        // inventing a Ctrl+Cmd chord that the user did not press.
+        specs.push(KeyEventSpec::new(
+            KeybindingModifiers {
+                ctrl: true,
+                shift: modifiers.shift,
+                alt: modifiers.alt,
+                meta: false,
+            },
+            key_name.clone(),
+        ));
+        specs.push(KeyEventSpec::new(
+            KeybindingModifiers {
+                ctrl: false,
+                shift: modifiers.shift,
+                alt: modifiers.alt,
+                meta: true,
+            },
+            key_name,
+        ));
+    } else {
+        specs.push(key_event_spec(key, modifiers));
+        if modifiers.mac_cmd {
+            let alternate = KeyEventSpec::new(
+                KeybindingModifiers {
+                    ctrl: modifiers.ctrl,
+                    shift: modifiers.shift,
+                    alt: modifiers.alt,
+                    meta: true,
+                },
+                key_name,
+            );
+            if !specs.contains(&alternate) {
+                specs.push(alternate);
+            }
+        }
+    }
+
+    specs
+}
+
+/// Uses VS Code spellings for punctuation, where egui's `Key::name` is descriptive.
+fn keybinding_key(key: Key) -> String {
+    let name = match key {
+        Key::ArrowDown => "down",
+        Key::ArrowLeft => "left",
+        Key::ArrowRight => "right",
+        Key::ArrowUp => "up",
+        Key::Escape => "esc",
+        Key::Space => "space",
+        Key::Colon => ":",
+        Key::Comma => ",",
+        Key::Minus => "-",
+        Key::Period => ".",
+        Key::Plus => "+",
+        Key::Equals => "=",
+        Key::Semicolon => ";",
+        Key::Backslash => "\\",
+        Key::Slash => "/",
+        Key::Pipe => "|",
+        Key::Questionmark => "?",
+        Key::Exclamationmark => "!",
+        Key::OpenBracket => "[",
+        Key::CloseBracket => "]",
+        Key::OpenCurlyBracket => "{",
+        Key::CloseCurlyBracket => "}",
+        Key::Backtick => "`",
+        Key::Quote => "'",
+        _ => return key.name().to_ascii_lowercase(),
+    };
+    name.to_owned()
+}
+
+/// Builds the context keys understood by VS Code-style `when` expressions.
+fn context_keys(state: &VsrAppState) -> ContextKeys {
+    let lsp_picker_open = state.signature_help.as_ref().is_some_and(|state| state.open)
+        || state.references_picker.is_some()
+        || state.rename_picker.is_some()
+        || state.code_action_picker.is_some()
+        || state.document_symbol_picker.is_some();
+    let overlay_open = !matches!(state.overlay, Overlay::None) || lsp_picker_open;
+    let terminal_focus = state.terminal_focused
+        && state.panel_visible
+        && state.active_panel_tab == PanelTab::Terminal
+        && !overlay_open;
+    let debug_console_focus = state.debug_console_focused
+        && state.panel_visible
+        && state.active_panel_tab == PanelTab::DebugConsole
+        && !overlay_open;
+    let editor_focus = state.editor_focused
+        && !state.terminal_focused
+        && !debug_console_focus
+        && !state.find_bar.open
+        && !overlay_open
+        && state.active_doc().is_some();
+    let in_quick_open = matches!(state.overlay, Overlay::QuickOpen | Overlay::CommandPalette);
+
+    let mut keys = ContextKeys::new()
+        .with_bool("editorTextFocus", editor_focus)
+        .with_bool("terminalFocus", terminal_focus)
+        .with_bool("debugConsoleFocus", debug_console_focus)
+        .with_bool("findWidgetVisible", state.find_bar.open)
+        .with_bool("inQuickOpen", in_quick_open)
+        .with_bool("inCommandsPicker", matches!(state.overlay, Overlay::CommandPalette))
+        .with_bool("overlayVisible", overlay_open)
+        .with_bool("lspPickerVisible", lsp_picker_open)
+        .with_bool("sideBarVisible", state.sidebar_visible)
+        .with_bool("panelVisible", state.panel_visible)
+        .with_bool(
+            "terminalPanelVisible",
+            state.panel_visible && state.active_panel_tab == PanelTab::Terminal,
+        );
+
+    keys.set_str(
+        "activePanelTab",
+        match state.active_panel_tab {
+            PanelTab::Terminal => "terminal",
+            PanelTab::Problems => "problems",
+            PanelTab::Output => "output",
+            PanelTab::DebugConsole => "debugConsole",
+        },
+    );
+
+    // Always define resource keys, including for untitled/settings tabs, so a
+    // previous tab cannot leave stale values in a when-clause evaluation.
+    for key in [
+        "activeEditor",
+        "editorLangId",
+        "resourceLangId",
+        "resourceScheme",
+        "resourcePath",
+        "resourceFilename",
+        "resourceExtname",
+        "resourceDirname",
+    ] {
+        keys.set_str(key, "");
+    }
+
+    if let Some(tab) = state.active_tab_ref() {
+        let language = tab.language();
+        keys.set_str("editorLangId", language.as_str());
+        keys.set_str("resourceLangId", language.as_str());
+        let title = tab.title();
+        keys.set_str("activeEditor", title.clone());
+        if let Some(path) = tab.file_path() {
+            set_resource_context(&mut keys, path);
+        } else {
+            keys.set_str("resourceScheme", "untitled");
+            keys.set_str("resourceFilename", title.clone());
+            keys.set_str("resourcePath", title);
+        }
+    }
+
+    keys
+}
+
+fn set_resource_context(keys: &mut ContextKeys, path: &Path) {
+    keys.set_str("resourceScheme", "file");
+    keys.set_str("resourcePath", path.to_string_lossy().into_owned());
+    if let Some(filename) = path.file_name() {
+        keys.set_str("resourceFilename", filename.to_string_lossy().into_owned());
+    }
+    if let Some(extension) = path.extension() {
+        keys.set_str("resourceExtname", format!(".{}", extension.to_string_lossy()));
+    }
+    if let Some(parent) = path.parent() {
+        keys.set_str("resourceDirname", parent.to_string_lossy().into_owned());
+    }
+}
+
+/// Returns a legacy command only when no default or custom rule owns the chord.
+fn legacy_command(
+    candidates: &[KeyEventSpec],
+    matcher: &KeybindingMatcher,
+    defaults: &KeybindingMatcher,
+) -> Option<&'static str> {
+    if candidates.iter().any(|candidate| {
+        let sequence = std::slice::from_ref(candidate);
+        has_rule_or_prefix(matcher, sequence) || has_rule_or_prefix(defaults, sequence)
+    }) {
+        return None;
+    }
+
+    candidates.iter().find_map(|candidate| {
+        LEGACY_FALLBACK_SHORTCUTS.iter().find_map(|&(key, command)| {
+            let chord = KeyChord::parse(key).ok()?;
+            chord.matches(candidate).then_some(command)
+        })
+    })
+}
+
+fn has_rule_or_prefix(matcher: &KeybindingMatcher, sequence: &[KeyEventSpec]) -> bool {
+    matcher.match_chords(sequence).is_some() || matcher.has_prefix(sequence)
+}
+
+fn should_consume_inactive_editor_chord(
+    candidates: &[KeyEventSpec],
+    defaults: &KeybindingMatcher,
+    context: &ContextKeys,
+) -> bool {
+    context.is_truthy("editorTextFocus")
+        && candidates
+            .iter()
+            .any(|candidate| has_rule_or_prefix(defaults, std::slice::from_ref(candidate)))
+}
+
+/// Marks a consumed key and its immediately following text input, if egui emitted one.
+fn mark_consumed(events: &[Event], consumed: &mut [bool], index: usize) {
+    if index >= consumed.len() {
+        return;
+    }
+    consumed[index] = true;
+    if matches!(events.get(index + 1), Some(Event::Text(_))) {
+        consumed[index + 1] = true;
+    }
+}
+
+/// Derives whether the Debug Console REPL input actually holds keyboard focus,
+/// using egui's focus state rather than merely the visible panel tab.
+fn derive_debug_console_focus(state: &VsrAppState, ctx: &Context) -> bool {
+    state.panel_visible
+        && state.active_panel_tab == PanelTab::DebugConsole
+        && state.debug_console_repl_id.is_some_and(|id| ctx.memory(|mem| mem.focused() == Some(id)))
+}
+
+fn retain_unconsumed_events(events: &mut Vec<Event>, consumed: &[bool]) {
+    let mut consumed = consumed.iter();
+    events.retain(|_| !consumed.next().copied().unwrap_or(false));
+}
+
 impl eframe::App for VsrApp {
     fn update(&mut self, ctx: &Context, _frame: &mut eframe::Frame) {
         self.state.drain_async_messages();
+        self.state.drain_dap_messages();
 
         if self.state.theme.name != self.last_theme_name {
             apply_egui_visuals(ctx, &self.state.palette);
@@ -147,7 +468,7 @@ impl eframe::App for VsrApp {
 
         // Top Title Bar / Command Center
         egui::TopBottomPanel::top("vsr_title_bar")
-            .exact_height(34.0)
+            .exact_height(35.0)
             .frame(egui::Frame::NONE)
             .show(ctx, |ui| {
                 title_bar::show(&mut self.state, ui);
@@ -204,10 +525,248 @@ impl eframe::App for VsrApp {
 
         // Floating overlays (Command Palette, Quick Open, Theme Picker, Modals)
         overlays::show(&mut self.state, ctx);
+
+        // Derive Debug Console REPL focus from egui's actual keyboard focus
+        // instead of inferring it from the visible panel tab. This keeps
+        // `debugConsoleFocus` truthful, so `editorTextFocus` (and therefore
+        // F2 / Ctrl+. / references / symbols / find, ...) works whenever the
+        // editor really has focus even with the Debug Console tab open.
+        self.state.debug_console_focused = derive_debug_console_focus(&self.state, ctx);
     }
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
         self.state.terminal_manager.close_all();
         self.state.lsp_host.shutdown_all();
+        self.state.dap_host.shutdown();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use vsr_config::eval_when;
+
+    fn ctrl_key(key: &str) -> KeyEventSpec {
+        KeyEventSpec::new(KeybindingModifiers { ctrl: true, ..KeybindingModifiers::none() }, key)
+    }
+
+    fn key_event(key: Key, pressed: bool) -> Event {
+        Event::Key {
+            key,
+            physical_key: None,
+            pressed,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        }
+    }
+
+    #[test]
+    fn egui_keys_match_vscode_chords() {
+        let ctrl = egui::Modifiers { ctrl: true, command: true, ..egui::Modifiers::default() };
+        let backtick = key_event_spec(Key::Backtick, ctrl);
+        assert_eq!(backtick.key, "`");
+        assert!(KeyChord::parse("ctrl+`").expect("valid backtick chord").matches(&backtick));
+
+        let equals = key_event_spec(Key::Equals, ctrl);
+        assert!(KeyChord::parse("ctrl+=").expect("valid equals chord").matches(&equals));
+
+        let up = key_event_spec(
+            Key::ArrowUp,
+            egui::Modifiers { alt: true, ..egui::Modifiers::default() },
+        );
+        assert!(KeyChord::parse("alt+up").expect("valid arrow chord").matches(&up));
+
+        let escape = key_event_spec(Key::Escape, egui::Modifiers::default());
+        assert!(KeyChord::parse("escape").expect("valid escape chord").matches(&escape));
+    }
+
+    #[test]
+    fn mac_command_has_ctrl_and_meta_representations() {
+        let modifiers =
+            egui::Modifiers { command: true, mac_cmd: true, ..egui::Modifiers::default() };
+        assert!(key_event_spec(Key::P, modifiers).modifiers.meta);
+        let specs = key_event_specs(Key::P, modifiers);
+        assert!(specs.iter().any(|spec| spec.modifiers.ctrl && !spec.modifiers.meta));
+        assert!(specs.iter().any(|spec| !spec.modifiers.ctrl && spec.modifiers.meta));
+    }
+
+    #[test]
+    fn dispatch_honors_context_and_multi_chord_prefixes() {
+        let mut matcher = KeybindingMatcher::with_defaults();
+        matcher
+            .extend_from_jsonc(
+                r#"[{"key":"ctrl+e ctrl+d","command":"editor.action.formatDocument","when":"editorTextFocus && editorLangId == 'rust'"}]"#,
+            )
+            .expect("valid custom binding");
+        let first = ctrl_key("e");
+        let second = ctrl_key("d");
+        let rust_editor =
+            ContextKeys::new().with_bool("editorTextFocus", true).with_str("editorLangId", "rust");
+        let terminal =
+            ContextKeys::new().with_bool("editorTextFocus", false).with_bool("terminalFocus", true);
+
+        assert_eq!(
+            find_dispatch(&matcher, &[], std::slice::from_ref(&first), &rust_editor),
+            Some(Dispatch::Prefix(vec![first.clone()]))
+        );
+        assert_eq!(find_dispatch(&matcher, &[], std::slice::from_ref(&first), &terminal), None);
+        assert_eq!(
+            find_dispatch(
+                &matcher,
+                std::slice::from_ref(&first),
+                std::slice::from_ref(&second),
+                &rust_editor,
+            ),
+            Some(Dispatch::Command("editor.action.formatDocument".to_owned()))
+        );
+    }
+
+    #[test]
+    fn legacy_fallback_yields_to_custom_rules() {
+        let defaults = KeybindingMatcher::with_defaults();
+        let problems = KeyEventSpec::new(
+            KeybindingModifiers { ctrl: true, shift: true, ..KeybindingModifiers::none() },
+            "m",
+        );
+        assert_eq!(
+            legacy_command(std::slice::from_ref(&problems), &defaults, &defaults),
+            Some("workbench.actions.view.problems")
+        );
+
+        let mut custom = defaults.clone();
+        custom
+            .extend_from_jsonc(
+                r#"[{"key":"ctrl+shift+m","command":"workbench.action.openSettings","when":"terminalFocus"}]"#,
+            )
+            .expect("valid custom binding");
+        assert_eq!(legacy_command(&[problems], &custom, &defaults), None);
+    }
+
+    #[test]
+    fn inactive_default_chords_are_consumed_only_for_editor_focus() {
+        let defaults = KeybindingMatcher::with_defaults();
+        let slash = ctrl_key("/");
+        let editor = ContextKeys::new().with_bool("editorTextFocus", true);
+        let terminal =
+            ContextKeys::new().with_bool("editorTextFocus", false).with_bool("terminalFocus", true);
+        assert!(should_consume_inactive_editor_chord(
+            std::slice::from_ref(&slash),
+            &defaults,
+            &editor,
+        ));
+        assert!(!should_consume_inactive_editor_chord(&[slash], &defaults, &terminal));
+    }
+
+    #[test]
+    fn resource_context_uses_vscode_names() {
+        let mut keys = ContextKeys::new();
+        set_resource_context(&mut keys, Path::new("/tmp/main.rs"));
+        assert!(eval_when(
+            "resourceScheme == 'file' && resourceExtname == '.rs' && resourceFilename == 'main.rs'",
+            &keys,
+        ));
+    }
+
+    #[test]
+    fn consumed_key_removes_adjacent_text_but_preserves_other_events() {
+        let events = vec![
+            key_event(Key::A, true),
+            Event::Text("a".to_owned()),
+            key_event(Key::A, false),
+            Event::Text("b".to_owned()),
+        ];
+        let mut consumed = vec![false; events.len()];
+        mark_consumed(&events, &mut consumed, 0);
+        assert_eq!(consumed, vec![true, true, false, false]);
+
+        let mut remaining = events;
+        retain_unconsumed_events(&mut remaining, &consumed);
+        assert_eq!(remaining, vec![key_event(Key::A, false), Event::Text("b".to_owned())]);
+    }
+
+    fn state_with_open_editor() -> VsrAppState {
+        let mut state =
+            VsrAppState::new(None, crate::log_buffer::LogBuffer::default()).expect("state init");
+        let doc = vsr_editor::EditorDocument::from_bytes(
+            vsr_core::DocumentId(1),
+            Some(std::path::PathBuf::from("/tmp/main.rs")),
+            b"fn main() {}",
+        );
+        state.tabs.push(crate::state::EditorTab {
+            id: 1,
+            content: crate::state::TabContent::Editor(Box::new(doc)),
+        });
+        state.active_tab = Some(1);
+        state
+    }
+
+    #[test]
+    fn debug_console_tab_visible_keeps_editor_text_focus() {
+        // Regression: merely having the Debug Console tab visible used to
+        // disable editorTextFocus, breaking F2 / Ctrl+. / references / etc.
+        let mut state = state_with_open_editor();
+        state.panel_visible = true;
+        state.active_panel_tab = PanelTab::DebugConsole;
+        state.editor_focused = true;
+        state.terminal_focused = false;
+        state.debug_console_focused = false;
+
+        let keys = context_keys(&state);
+        assert!(keys.is_truthy("editorTextFocus"));
+        assert!(!keys.is_truthy("debugConsoleFocus"));
+    }
+
+    #[test]
+    fn repl_focus_disables_editor_text_focus() {
+        let mut state = state_with_open_editor();
+        state.panel_visible = true;
+        state.active_panel_tab = PanelTab::DebugConsole;
+        state.editor_focused = false;
+        state.terminal_focused = false;
+        state.debug_console_focused = true;
+
+        let keys = context_keys(&state);
+        assert!(!keys.is_truthy("editorTextFocus"));
+        assert!(keys.is_truthy("debugConsoleFocus"));
+    }
+
+    #[test]
+    fn terminal_focus_behavior_preserved() {
+        let mut state = state_with_open_editor();
+        state.panel_visible = true;
+        state.active_panel_tab = PanelTab::Terminal;
+        state.editor_focused = false;
+        state.terminal_focused = true;
+        state.debug_console_focused = false;
+
+        let keys = context_keys(&state);
+        assert!(keys.is_truthy("terminalFocus"));
+        assert!(!keys.is_truthy("editorTextFocus"));
+        assert!(!keys.is_truthy("debugConsoleFocus"));
+    }
+
+    #[test]
+    fn debug_console_focus_derived_from_egui_focus() {
+        let mut state = state_with_open_editor();
+        state.panel_visible = true;
+        state.active_panel_tab = PanelTab::DebugConsole;
+        let repl_id = egui::Id::new("vsr_debug_console_repl");
+        state.debug_console_repl_id = Some(repl_id);
+        let ctx = egui::Context::default();
+
+        // No egui focus yet -> REPL not focused.
+        assert!(!derive_debug_console_focus(&state, &ctx));
+
+        ctx.memory_mut(|mem| mem.request_focus(repl_id));
+        assert!(derive_debug_console_focus(&state, &ctx));
+
+        // Switching to another panel tab clears it even if egui focus lingers.
+        state.active_panel_tab = PanelTab::Terminal;
+        assert!(!derive_debug_console_focus(&state, &ctx));
+
+        // Hiding the panel clears it too.
+        state.active_panel_tab = PanelTab::DebugConsole;
+        state.panel_visible = false;
+        assert!(!derive_debug_console_focus(&state, &ctx));
     }
 }

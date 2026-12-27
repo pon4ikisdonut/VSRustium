@@ -1,4 +1,5 @@
-//! Floating overlays: Command Palette, Quick Open, Theme Picker, Go To Line, About, FS modals.
+//! Floating overlays: Command Palette, Quick Open, Theme Picker, Go To Line, About, FS modals,
+//! and LSP pickers (References, Document Symbols, Rename, Code Actions).
 
 use std::path::PathBuf;
 
@@ -7,10 +8,28 @@ use vsr_config::builtin_themes;
 use vsr_core::{builtin_commands, NotificationLevel};
 
 use crate::actions::execute_command;
-use crate::state::{Overlay, VsrAppState};
+use crate::state::{CodeActionOutcome, Overlay, RenamePickerPhase, VsrAppState};
 
 /// Renders whichever overlay is currently open.
 pub fn show(state: &mut VsrAppState, ctx: &Context) {
+    // LSP pickers take priority over the generic overlay system
+    if state.references_picker.is_some() {
+        show_references_picker(state, ctx);
+        return;
+    }
+    if state.document_symbol_picker.is_some() {
+        show_document_symbol_picker(state, ctx);
+        return;
+    }
+    if state.rename_picker.is_some() {
+        show_rename_picker(state, ctx);
+        return;
+    }
+    if state.code_action_picker.is_some() {
+        show_code_action_picker(state, ctx);
+        return;
+    }
+
     let overlay = state.overlay.clone();
     if matches!(overlay, Overlay::None) {
         return;
@@ -95,7 +114,7 @@ fn show_command_palette(state: &mut VsrAppState, ctx: &Context) {
             (state.overlay_selected_idx + commands.len() - 1) % commands.len();
     }
 
-    palette_window(ctx, &p, "command_palette", 560.0, |ui| {
+    palette_window(ctx, &p, "command_palette", 600.0, |ui| {
         let resp = ui.add(
             egui::TextEdit::singleline(&mut state.overlay_query)
                 .hint_text("> Type a command to run...")
@@ -157,7 +176,7 @@ fn show_quick_open(state: &mut VsrAppState, ctx: &Context) {
 
     let mut open_path: Option<PathBuf> = None;
 
-    palette_window(ctx, &p, "quick_open", 560.0, |ui| {
+    palette_window(ctx, &p, "quick_open", 600.0, |ui| {
         let resp = ui.add(
             egui::TextEdit::singleline(&mut state.overlay_query)
                 .hint_text("Search files by name...")
@@ -633,5 +652,617 @@ fn show_confirm_quit(state: &mut VsrAppState, ctx: &Context) {
             state.overlay = Overlay::None;
         }
         Decision::None => {}
+    }
+}
+
+// === LSP Pickers ===
+
+/// Helper to extract a display name from a file URI.
+fn uri_display_name(uri: &str) -> String {
+    crate::lsp_host::file_uri_to_path(uri)
+        .and_then(|p| {
+            p.file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .or_else(|| Some(p.to_string_lossy().into_owned()))
+        })
+        .unwrap_or_else(|| uri.to_owned())
+}
+
+/// Renders the References picker with click/keyboard jump to locations.
+fn show_references_picker(state: &mut VsrAppState, ctx: &Context) {
+    let p = state.palette.clone();
+    let Some(picker) = state.references_picker.clone() else {
+        return;
+    };
+
+    if ctx.input(|i| i.key_pressed(Key::Escape)) {
+        state.references_picker = None;
+        return;
+    }
+
+    let mut selected_idx = 0usize;
+    let mut jump_to: Option<vsr_lsp::LspLocation> = None;
+
+    // Keyboard navigation
+    if !picker.loading && !picker.locations.is_empty() {
+        if ctx.input(|i| i.key_pressed(Key::ArrowDown)) {
+            selected_idx = (selected_idx + 1) % picker.locations.len();
+        }
+        if ctx.input(|i| i.key_pressed(Key::ArrowUp)) {
+            selected_idx = (selected_idx + picker.locations.len() - 1) % picker.locations.len();
+        }
+        if ctx.input(|i| i.key_pressed(Key::Enter)) {
+            jump_to = Some(picker.locations[selected_idx].clone());
+        }
+    }
+
+    palette_window(ctx, &p, "references_picker", 600.0, |ui| {
+        ui.horizontal(|ui| {
+            ui.label(RichText::new("References").size(13.0).strong().color(p.foreground));
+            if picker.loading {
+                ui.spinner();
+                ui.label(RichText::new("Loading…").size(11.0).color(p.muted_fg));
+            } else {
+                ui.label(
+                    RichText::new(format!("{} result(s)", picker.locations.len()))
+                        .size(11.0)
+                        .color(p.muted_fg),
+                );
+            }
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if ui.small_button("×").clicked() {
+                    state.references_picker = None;
+                }
+            });
+        });
+        ui.add_space(6.0);
+
+        if let Some(err) = &picker.error {
+            ui.colored_label(p.error_fg, err);
+            ui.add_space(4.0);
+        }
+
+        if picker.loading {
+            ui.label(
+                RichText::new("Requesting references from language server…")
+                    .size(12.0)
+                    .color(p.muted_fg),
+            );
+        } else if picker.locations.is_empty() {
+            ui.label(RichText::new("No references found.").size(12.0).color(p.muted_fg));
+        } else {
+            ScrollArea::vertical().max_height(320.0).show(ui, |ui| {
+                for (idx, loc) in picker.locations.iter().enumerate() {
+                    let selected = idx == selected_idx;
+                    let file_name = uri_display_name(&loc.uri);
+                    let label = format!("{}:{}", file_name, loc.range.start.line + 1);
+                    let detail = format!(
+                        "  line {}, col {}",
+                        loc.range.start.line + 1,
+                        loc.range.start.character + 1
+                    );
+                    let row = ui.horizontal(|ui| {
+                        let resp = ui.selectable_label(
+                            selected,
+                            RichText::new(&label).size(12.5).monospace(),
+                        );
+                        ui.label(RichText::new(&detail).size(11.0).color(p.muted_fg));
+                        resp
+                    });
+                    if row.inner.clicked() {
+                        jump_to = Some(loc.clone());
+                    }
+                }
+            });
+        }
+    });
+
+    if let Some(loc) = jump_to {
+        state.references_picker = None;
+        if let Some(path) = crate::lsp_host::file_uri_to_path(&loc.uri) {
+            state.open_file_at(
+                &path,
+                loc.range.start.line.saturating_add(1),
+                loc.range.start.character.saturating_add(1),
+            );
+        }
+    }
+}
+
+/// Flattens a hierarchical document symbol tree for display.
+fn flatten_symbols(
+    symbols: &[vsr_lsp::LspDocumentSymbol],
+    depth: usize,
+    out: &mut Vec<(usize, vsr_lsp::LspDocumentSymbol)>,
+) {
+    for symbol in symbols {
+        out.push((depth, symbol.clone()));
+        if !symbol.children.is_empty() {
+            flatten_symbols(&symbol.children, depth + 1, out);
+        }
+    }
+}
+
+/// Renders the Document Symbol picker with click/keyboard jump.
+fn show_document_symbol_picker(state: &mut VsrAppState, ctx: &Context) {
+    let p = state.palette.clone();
+    let Some(picker) = state.document_symbol_picker.clone() else {
+        return;
+    };
+
+    if ctx.input(|i| i.key_pressed(Key::Escape)) {
+        state.document_symbol_picker = None;
+        return;
+    }
+
+    let mut flat: Vec<(usize, vsr_lsp::LspDocumentSymbol)> = Vec::new();
+    flatten_symbols(&picker.symbols, 0, &mut flat);
+
+    let mut selected_idx = 0usize;
+    let mut jump_to: Option<vsr_lsp::LspDocumentSymbol> = None;
+
+    // Keyboard navigation
+    if !picker.loading && !flat.is_empty() {
+        if ctx.input(|i| i.key_pressed(Key::ArrowDown)) {
+            selected_idx = (selected_idx + 1) % flat.len();
+        }
+        if ctx.input(|i| i.key_pressed(Key::ArrowUp)) {
+            selected_idx = (selected_idx + flat.len() - 1) % flat.len();
+        }
+        if ctx.input(|i| i.key_pressed(Key::Enter)) {
+            jump_to = Some(flat[selected_idx].1.clone());
+        }
+    }
+
+    palette_window(ctx, &p, "document_symbol_picker", 600.0, |ui| {
+        ui.horizontal(|ui| {
+            ui.label(RichText::new("Document Symbols").size(13.0).strong().color(p.foreground));
+            if picker.loading {
+                ui.spinner();
+                ui.label(RichText::new("Loading…").size(11.0).color(p.muted_fg));
+            } else {
+                ui.label(
+                    RichText::new(format!("{} symbol(s)", flat.len())).size(11.0).color(p.muted_fg),
+                );
+            }
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if ui.small_button("×").clicked() {
+                    state.document_symbol_picker = None;
+                }
+            });
+        });
+        ui.add_space(6.0);
+
+        if let Some(err) = &picker.error {
+            ui.colored_label(p.error_fg, err);
+            ui.add_space(4.0);
+        }
+
+        if picker.loading {
+            ui.label(
+                RichText::new("Requesting document symbols from language server…")
+                    .size(12.0)
+                    .color(p.muted_fg),
+            );
+        } else if flat.is_empty() {
+            ui.label(
+                RichText::new("No symbols found in this document.").size(12.0).color(p.muted_fg),
+            );
+        } else {
+            ScrollArea::vertical().max_height(320.0).show(ui, |ui| {
+                for (idx, (depth, symbol)) in flat.iter().enumerate() {
+                    let selected = idx == selected_idx;
+                    let indent = "  ".repeat(*depth);
+                    let kind_label = symbol_kind_label(symbol.kind);
+                    let label = format!(
+                        "{}{} [{}]  line {}",
+                        indent,
+                        symbol.name,
+                        kind_label,
+                        symbol.selection_range.start.line + 1
+                    );
+                    let row = ui.horizontal(|ui| {
+                        let resp = ui.selectable_label(
+                            selected,
+                            RichText::new(&label).size(12.5).monospace(),
+                        );
+                        if let Some(detail) = &symbol.detail {
+                            ui.label(RichText::new(detail).size(10.5).color(p.muted_fg));
+                        }
+                        resp
+                    });
+                    if row.inner.clicked() {
+                        jump_to = Some(symbol.clone());
+                    }
+                }
+            });
+        }
+    });
+
+    if let Some(symbol) = jump_to {
+        let path = picker.path.clone();
+        state.document_symbol_picker = None;
+        state.open_file_at(
+            &path,
+            symbol.selection_range.start.line.saturating_add(1),
+            symbol.selection_range.start.character.saturating_add(1),
+        );
+    }
+}
+
+/// Maps an LSP SymbolKind number to a short display label.
+fn symbol_kind_label(kind: u32) -> &'static str {
+    match kind {
+        1 => "File",
+        2 => "Module",
+        3 => "Namespace",
+        4 => "Package",
+        5 => "Class",
+        6 => "Method",
+        7 => "Property",
+        8 => "Field",
+        9 => "Constructor",
+        10 => "Enum",
+        11 => "Interface",
+        12 => "Function",
+        13 => "Variable",
+        14 => "Constant",
+        15 => "String",
+        16 => "Number",
+        17 => "Boolean",
+        18 => "Array",
+        19 => "Object",
+        20 => "Key",
+        21 => "Null",
+        22 => "EnumMember",
+        23 => "Struct",
+        24 => "Event",
+        25 => "Operator",
+        26 => "TypeParameter",
+        _ => "Symbol",
+    }
+}
+
+/// Renders the Rename picker with Input / Loading / Preview phases.
+/// This is the LSP symbol rename, distinct from the filesystem rename overlay.
+fn show_rename_picker(state: &mut VsrAppState, ctx: &Context) {
+    let p = state.palette.clone();
+    let Some(picker) = state.rename_picker.clone() else {
+        return;
+    };
+
+    if ctx.input(|i| i.key_pressed(Key::Escape)) {
+        state.rename_picker = None;
+        return;
+    }
+
+    let mut request_rename: Option<String> = None;
+    let mut apply_rename = false;
+    let mut cancel = false;
+
+    palette_window(ctx, &p, "rename_picker", 480.0, |ui| {
+        ui.horizontal(|ui| {
+            ui.label(RichText::new("Rename Symbol").size(13.0).strong().color(p.foreground));
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if ui.small_button("×").clicked() {
+                    cancel = true;
+                }
+            });
+        });
+        ui.add_space(6.0);
+
+        match picker.phase {
+            RenamePickerPhase::Input => {
+                ui.label(RichText::new("Enter new name:").size(12.0).color(p.muted_fg));
+                ui.add_space(4.0);
+                if let Some(rp) = state.rename_picker.as_mut() {
+                    let resp = ui.add(
+                        egui::TextEdit::singleline(&mut rp.new_name)
+                            .hint_text("New symbol name…")
+                            .desired_width(f32::INFINITY),
+                    );
+                    if state.overlay_focus_requested {
+                        resp.request_focus();
+                        state.overlay_focus_requested = false;
+                    }
+                }
+                if ctx.input(|i| i.key_pressed(Key::Enter)) {
+                    let name = state.rename_picker.as_ref().unwrap().new_name.clone();
+                    if !name.trim().is_empty() {
+                        request_rename = Some(name);
+                    }
+                }
+                ui.add_space(6.0);
+                ui.horizontal(|ui| {
+                    if ui.button("Rename").clicked() {
+                        let name = state.rename_picker.as_ref().unwrap().new_name.clone();
+                        if !name.trim().is_empty() {
+                            request_rename = Some(name);
+                        }
+                    }
+                    if ui.button("Cancel").clicked() {
+                        cancel = true;
+                    }
+                });
+                if let Some(err) = &picker.error {
+                    ui.add_space(4.0);
+                    ui.colored_label(p.error_fg, err);
+                }
+            }
+            RenamePickerPhase::Loading => {
+                ui.horizontal(|ui| {
+                    ui.spinner();
+                    ui.label(
+                        RichText::new(format!(
+                            "Computing rename preview for '{}'…",
+                            picker.new_name
+                        ))
+                        .size(12.0)
+                        .color(p.muted_fg),
+                    );
+                });
+            }
+            RenamePickerPhase::Preview => {
+                ui.label(
+                    RichText::new(format!("Preview rename to '{}':", picker.new_name))
+                        .size(12.0)
+                        .strong()
+                        .color(p.foreground),
+                );
+                ui.add_space(4.0);
+                if let Some(edit) = &picker.edit {
+                    ScrollArea::vertical().max_height(200.0).show(ui, |ui| {
+                        for doc in &edit.documents {
+                            let file_name = doc
+                                .path
+                                .file_name()
+                                .map(|n| n.to_string_lossy().into_owned())
+                                .unwrap_or_else(|| doc.path.display().to_string());
+                            ui.label(
+                                RichText::new(format!("  {file_name}:"))
+                                    .size(11.5)
+                                    .monospace()
+                                    .color(p.accent),
+                            );
+                            for edit_item in &doc.edits {
+                                let old_text = doc
+                                    .original_text
+                                    .chars()
+                                    .skip(edit_item.range.start.character)
+                                    .take(
+                                        edit_item
+                                            .range
+                                            .end
+                                            .character
+                                            .saturating_sub(edit_item.range.start.character),
+                                    )
+                                    .collect::<String>();
+                                ui.label(
+                                    RichText::new(format!(
+                                        "    line {}: replace '{}' with '{}'",
+                                        edit_item.range.start.line + 1,
+                                        old_text,
+                                        edit_item.new_text
+                                    ))
+                                    .size(10.5)
+                                    .monospace()
+                                    .color(p.muted_fg),
+                                );
+                            }
+                        }
+                    });
+                }
+                ui.add_space(8.0);
+                ui.horizontal(|ui| {
+                    if ui.button("Apply Rename").clicked() {
+                        apply_rename = true;
+                    }
+                    if ui.button("Cancel").clicked() {
+                        cancel = true;
+                    }
+                });
+                if let Some(err) = &picker.error {
+                    ui.add_space(4.0);
+                    ui.colored_label(p.error_fg, err);
+                }
+            }
+        }
+    });
+
+    if cancel {
+        state.rename_picker = None;
+        return;
+    }
+    if let Some(name) = request_rename {
+        state.request_rename(name);
+        return;
+    }
+    if apply_rename {
+        match state.apply_rename() {
+            Ok(()) => {
+                state.toast(NotificationLevel::Info, "Rename applied");
+            }
+            Err(err) => {
+                state.toast(NotificationLevel::Error, format!("Rename failed: {err}"));
+            }
+        }
+    }
+}
+
+/// Renders the Code Action picker with visible command-only actions.
+fn show_code_action_picker(state: &mut VsrAppState, ctx: &Context) {
+    let p = state.palette.clone();
+    let Some(picker) = state.code_action_picker.clone() else {
+        return;
+    };
+
+    if ctx.input(|i| i.key_pressed(Key::Escape)) {
+        state.code_action_picker = None;
+        return;
+    }
+
+    let mut selected_idx = 0usize;
+    let mut apply_idx: Option<usize> = None;
+
+    // Keyboard navigation
+    if !picker.loading && !picker.actions.is_empty() {
+        if ctx.input(|i| i.key_pressed(Key::ArrowDown)) {
+            selected_idx = (selected_idx + 1) % picker.actions.len();
+        }
+        if ctx.input(|i| i.key_pressed(Key::ArrowUp)) {
+            selected_idx = (selected_idx + picker.actions.len() - 1) % picker.actions.len();
+        }
+        if ctx.input(|i| i.key_pressed(Key::Enter)) {
+            apply_idx = Some(selected_idx);
+        }
+    }
+
+    palette_window(ctx, &p, "code_action_picker", 600.0, |ui| {
+        ui.horizontal(|ui| {
+            ui.label(RichText::new("Code Actions").size(13.0).strong().color(p.foreground));
+            if picker.loading {
+                ui.spinner();
+                ui.label(RichText::new("Loading…").size(11.0).color(p.muted_fg));
+            } else {
+                ui.label(
+                    RichText::new(format!("{} action(s)", picker.actions.len()))
+                        .size(11.0)
+                        .color(p.muted_fg),
+                );
+            }
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if ui.small_button("×").clicked() {
+                    state.code_action_picker = None;
+                }
+            });
+        });
+        ui.add_space(6.0);
+
+        if let Some(err) = &picker.error {
+            ui.colored_label(p.error_fg, err);
+            ui.add_space(4.0);
+        }
+
+        if picker.loading {
+            ui.label(
+                RichText::new("Requesting code actions from language server…")
+                    .size(12.0)
+                    .color(p.muted_fg),
+            );
+        } else if picker.actions.is_empty() {
+            ui.label(RichText::new("No code actions available.").size(12.0).color(p.muted_fg));
+        } else {
+            ScrollArea::vertical().max_height(320.0).show(ui, |ui| {
+                for (idx, action) in picker.actions.iter().enumerate() {
+                    let selected = idx == selected_idx;
+                    let mut badges = String::new();
+                    if action.is_preferred {
+                        badges.push_str(" [preferred]");
+                    }
+                    if let Some(kind) = &action.kind {
+                        badges.push_str(&format!(" [{kind}]"));
+                    }
+                    if action.edit.is_none() && action.command.is_some() {
+                        badges.push_str(" [command]");
+                    }
+                    if let Some(err) = &action.error {
+                        badges.push_str(&format!(" [error: {err}]"));
+                    }
+                    let label = format!("{}{}", action.title, badges);
+                    let row = ui.horizontal(|ui| {
+                        ui.selectable_label(selected, RichText::new(&label).size(12.5))
+                    });
+                    if row.inner.clicked() {
+                        apply_idx = Some(idx);
+                    }
+                }
+            });
+        }
+    });
+
+    if let Some(idx) = apply_idx {
+        match state.apply_code_action(idx) {
+            Ok(CodeActionOutcome::Applied) => {
+                state.code_action_picker = None;
+                state.toast(NotificationLevel::Info, "Code action applied");
+            }
+            Ok(CodeActionOutcome::CommandOnly(cmd)) => {
+                // Command-only actions surface the command JSON to the user
+                state.code_action_picker = None;
+                let cmd_str =
+                    serde_json::to_string_pretty(&cmd).unwrap_or_else(|_| format!("{cmd:?}"));
+                state.toast(
+                    NotificationLevel::Info,
+                    format!("Command-only action (no edit): {cmd_str}"),
+                );
+            }
+            Ok(CodeActionOutcome::AppliedAndCommand(cmd)) => {
+                state.code_action_picker = None;
+                let cmd_str =
+                    serde_json::to_string_pretty(&cmd).unwrap_or_else(|_| format!("{cmd:?}"));
+                state.toast(
+                    NotificationLevel::Info,
+                    format!("Code action applied; command: {cmd_str}"),
+                );
+            }
+            Err(err) => {
+                state.toast(NotificationLevel::Error, format!("Code action failed: {err}"));
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use vsr_core::{Position, Range};
+    use vsr_lsp::LspDocumentSymbol;
+
+    #[test]
+    fn symbol_kind_label_maps_known_kinds() {
+        assert_eq!(symbol_kind_label(12), "Function");
+        assert_eq!(symbol_kind_label(13), "Variable");
+        assert_eq!(symbol_kind_label(5), "Class");
+        assert_eq!(symbol_kind_label(6), "Method");
+        assert_eq!(symbol_kind_label(999), "Symbol");
+    }
+
+    #[test]
+    fn flatten_symbols_produces_depth_first_list() {
+        let child = LspDocumentSymbol {
+            name: "child_fn".to_owned(),
+            detail: None,
+            kind: 12,
+            range: Range::new(Position::new(1, 0), Position::new(1, 10)),
+            selection_range: Range::new(Position::new(1, 3), Position::new(1, 11)),
+            children: Vec::new(),
+        };
+        let parent = LspDocumentSymbol {
+            name: "parent_fn".to_owned(),
+            detail: Some("fn parent()".to_owned()),
+            kind: 12,
+            range: Range::new(Position::new(0, 0), Position::new(2, 1)),
+            selection_range: Range::new(Position::new(0, 3), Position::new(0, 12)),
+            children: vec![child],
+        };
+        let mut flat = Vec::new();
+        flatten_symbols(&[parent], 0, &mut flat);
+        assert_eq!(flat.len(), 2);
+        assert_eq!(flat[0].0, 0); // depth 0
+        assert_eq!(flat[0].1.name, "parent_fn");
+        assert_eq!(flat[1].0, 1); // depth 1
+        assert_eq!(flat[1].1.name, "child_fn");
+    }
+
+    #[test]
+    fn uri_display_name_extracts_file_name() {
+        let name = uri_display_name("file:///home/user/project/src/main.rs");
+        assert_eq!(name, "main.rs");
+    }
+
+    #[test]
+    fn uri_display_name_handles_invalid_uri() {
+        let name = uri_display_name("not-a-file-uri");
+        assert_eq!(name, "not-a-file-uri");
     }
 }

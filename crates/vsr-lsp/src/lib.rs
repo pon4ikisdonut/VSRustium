@@ -15,9 +15,9 @@ pub mod types;
 pub use client::{path_to_file_uri, LspClient};
 pub use codec::{encode_frame, LspFrameCodec, LspFrameReader, LspFrameWriter};
 pub use dap::{
-    discover_debug_adapters, DapBreakpoint, DapEvaluateResult, DapEvent, DapLaunchConfig, DapScope,
-    DapSession, DapStackFrame, DapState, DapThread, DapVariable, DebugAdapterSpec,
-    DiscoveredDebugAdapter, DEFAULT_DEBUG_ADAPTERS,
+    discover_debug_adapters, DapBreakpoint, DapBreakpointSpec, DapEvaluateResult, DapEvent,
+    DapLaunchConfig, DapScope, DapSession, DapStackFrame, DapState, DapThread, DapVariable,
+    DebugAdapterSpec, DiscoveredDebugAdapter, DEFAULT_DEBUG_ADAPTERS,
 };
 pub use error::{DiagnosticsMap, ExtensionError, LspError};
 pub use extensions::{
@@ -33,6 +33,6 @@ pub use types::{
     core_diagnostic_to_lsp_json, extract_hover_text, lsp_diagnostic_to_core, parse_lsp_text_edit,
     parse_lsp_text_edits, LspCodeAction, LspCompletionItem, LspDiagnostic, LspDocumentSymbol,
     LspHover, LspLocation, LspParameterInfo, LspPosition, LspRange, LspSignatureHelp,
-    LspSignatureInfo, LspStatus, LspWorkspaceEdit, PublishDiagnosticsParams, ShutdownOutcome,
-    TextDocumentSyncKind,
+    LspSignatureInfo, LspStatus, LspTextEdit, LspWorkspaceEdit, PublishDiagnosticsParams,
+    ShutdownOutcome, TextDocumentSyncKind,
 };

@@ -277,52 +277,105 @@ impl UndoHistory {
     /// Undoes the most recent transaction, restoring buffer text and returning the
     /// cursor selections prior to that transaction.
     pub fn undo(&mut self, buffer: &mut TextBuffer) -> Option<Vec<Cursor>> {
-        self.undo_with_edits(buffer).map(|(cursors, _)| cursors)
+        self.undo_with_edits(buffer).map(|(cursors, _, _)| cursors)
     }
 
     /// Undoes the most recent transaction, invoking `on_op` with the buffer state
     /// right before each reverted op so callers can record exact byte-range deltas.
+    ///
+    /// Returns `(cursors, pending_syntax_edits, journal_entries)` where
+    /// `journal_entries` capture exact edits for LSP incremental `didChange`.
     pub fn undo_with_edits(
         &mut self,
         buffer: &mut TextBuffer,
-    ) -> Option<(Vec<Cursor>, Vec<PendingSyntaxEdit>)> {
+    ) -> Option<(Vec<Cursor>, Vec<PendingSyntaxEdit>, Vec<JournalEntry>)> {
         let tx = self.undo_stack.pop()?;
         let mut edits = Vec::with_capacity(tx.ops.len());
+        let mut journal = Vec::with_capacity(tx.ops.len());
         for op in tx.ops.iter().rev() {
             let inv = op.inverse();
             edits.push(PendingSyntaxEdit::from_op(buffer, &inv));
+            journal.push(JournalEntry::from_op(buffer, &inv));
             inv.apply(buffer);
         }
         self.current_revision = tx.revision_before;
         self.coalesce_broken = true;
         let restore = tx.selections_before.clone();
         self.redo_stack.push(tx);
-        Some((restore, edits))
+        Some((restore, edits, journal))
     }
 
     /// Redoes the most recently undone transaction, re-applying its ops and
     /// returning the cursor selections after that transaction.
     pub fn redo(&mut self, buffer: &mut TextBuffer) -> Option<Vec<Cursor>> {
-        self.redo_with_edits(buffer).map(|(cursors, _)| cursors)
+        self.redo_with_edits(buffer).map(|(cursors, _, _)| cursors)
     }
 
     /// Redoes the most recently undone transaction while capturing exact
-    /// byte-range [`PendingSyntaxEdit`] deltas for incremental tree-sitter reparsing.
+    /// byte-range [`PendingSyntaxEdit`] deltas for incremental tree-sitter reparsing
+    /// and [`JournalEntry`] deltas for LSP incremental `didChange`.
     pub fn redo_with_edits(
         &mut self,
         buffer: &mut TextBuffer,
-    ) -> Option<(Vec<Cursor>, Vec<PendingSyntaxEdit>)> {
+    ) -> Option<(Vec<Cursor>, Vec<PendingSyntaxEdit>, Vec<JournalEntry>)> {
         let tx = self.redo_stack.pop()?;
         let mut edits = Vec::with_capacity(tx.ops.len());
+        let mut journal = Vec::with_capacity(tx.ops.len());
         for op in &tx.ops {
             edits.push(PendingSyntaxEdit::from_op(buffer, op));
+            journal.push(JournalEntry::from_op(buffer, op));
             op.apply(buffer);
         }
         self.current_revision = tx.revision_after;
         self.coalesce_broken = true;
         let restore = tx.selections_after.clone();
         self.undo_stack.push(tx);
-        Some((restore, edits))
+        Some((restore, edits, journal))
+    }
+}
+
+/// An exact document edit captured for LSP incremental `didChange` synchronization.
+///
+/// Captured immediately before the edit is applied to the buffer, so all
+/// positions are relative to the document state at that sequential point.
+/// This allows constructing LSP incremental changes with correct UTF-16
+/// positions without approximating or recomputing edits later.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct JournalEntry {
+    /// Start character index in the buffer at the time of this edit.
+    pub start_char: usize,
+    /// Exact text removed by this edit.
+    pub old_text: String,
+    /// Exact text inserted by this edit.
+    pub new_text: String,
+    /// UTF-16 `(line, character)` start position at the time of this edit.
+    pub start_pos_utf16: vsr_core::Position,
+    /// UTF-16 `(line, character)` end position at the time of this edit
+    /// (start advanced by `old_text`).
+    pub end_pos_utf16: vsr_core::Position,
+}
+
+impl JournalEntry {
+    /// Captures a journal entry from an `EditOp` against the buffer state
+    /// immediately before the op is applied.
+    pub fn from_op(buffer: &TextBuffer, op: &EditOp) -> Self {
+        let start_char = op.start_char;
+        let old_len_chars = op.old_text.chars().count();
+        let end_char = start_char + old_len_chars;
+
+        let start_pos = buffer.char_to_pos(start_char);
+        let end_pos = buffer.char_to_pos(end_char);
+
+        let start_utf16_col = buffer.char_col_to_utf16_col(start_pos.line, start_pos.character);
+        let end_utf16_col = buffer.char_col_to_utf16_col(end_pos.line, end_pos.character);
+
+        Self {
+            start_char,
+            old_text: op.old_text.clone(),
+            new_text: op.new_text.clone(),
+            start_pos_utf16: vsr_core::Position::new(start_pos.line, start_utf16_col),
+            end_pos_utf16: vsr_core::Position::new(end_pos.line, end_utf16_col),
+        }
     }
 }
 

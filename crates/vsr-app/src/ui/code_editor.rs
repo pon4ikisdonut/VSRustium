@@ -7,9 +7,10 @@ use egui::{
     Shape, Stroke, StrokeKind, Ui,
 };
 use vsr_config::{LineNumbers, RenderWhitespace, WordWrap};
-use vsr_core::{DiagnosticSeverity, NotificationLevel, Position};
+use vsr_core::{DiagnosticSeverity, LanguageId, NotificationLevel, Position};
 use vsr_editor::{
-    colorize_brackets_in_lines, BracketColorSpan, Cursor, EditorDocument, FindEngine, GitDiffMarker,
+    colorize_brackets_in_lines, BracketColorSpan, Cursor, EditorDocument, FindEngine,
+    GitDiffMarker, JournalEntry,
 };
 use vsr_syntax::HighlightKind;
 
@@ -17,8 +18,97 @@ use crate::actions::{copy_to_clipboard, read_from_clipboard};
 use crate::state::{TabContent, VsrAppState};
 use crate::theme::ThemePalette;
 
-/// Minimap width in logical pixels when enabled.
-const MINIMAP_WIDTH: f32 = 88.0;
+/// Fraction of the editor monospace cell width used by one minimap column at
+/// scale 1. Minimap glyphs render ~10x smaller than editor text; at the default
+/// 14pt font this yields ~0.84px per column, matching the previous fixed
+/// per-character minimap rendering.
+const MINIMAP_COLUMN_CELL_RATIO: f32 = 0.1;
+
+/// Horizontal padding around minimap content (left inset + right margin).
+const MINIMAP_H_PADDING: f32 = 12.0;
+
+/// Clamp bounds keeping the minimap usable at extreme settings.
+const MINIMAP_MIN_WIDTH: f32 = 48.0;
+const MINIMAP_MAX_WIDTH: f32 = 320.0;
+
+/// Pure geometry: width in logical pixels of one minimap character column,
+/// derived from the editor monospace cell width and `editor.minimap.scale`.
+/// Scale is clamped to `1..=4` (settings store it as a `u8`; VS Code's default
+/// is 1). The result never drops below a visible fraction of a pixel.
+#[must_use]
+pub fn minimap_column_width(char_width: f32, scale: u8) -> f32 {
+    let scale = f32::from(scale).clamp(1.0, 4.0);
+    (char_width * MINIMAP_COLUMN_CELL_RATIO * scale).max(0.25)
+}
+
+/// Pure geometry: total minimap width in logical pixels, derived from the
+/// editor monospace cell width, `editor.minimap.maxColumn` (default 120), and
+/// `editor.minimap.scale` (default 1). The minimap shows up to `max_column`
+/// characters per line; `max_column` of 0 is treated as 1. The result is
+/// clamped to [`MINIMAP_MIN_WIDTH`]..=[`MINIMAP_MAX_WIDTH`] so the editor keeps
+/// a usable viewport at extreme settings.
+#[must_use]
+pub fn minimap_width(char_width: f32, max_column: usize, scale: u8) -> f32 {
+    let content =
+        max_column.max(1) as f32 * minimap_column_width(char_width, scale) + MINIMAP_H_PADDING;
+    content.clamp(MINIMAP_MIN_WIDTH, MINIMAP_MAX_WIDTH)
+}
+
+/// LSP `didChange` payload planned for a single editor frame.
+struct PlannedLspChange {
+    /// Document version to send (the post-edit version).
+    version: u64,
+    /// Incremental UTF-16 ranged edits rebuilt from the drained journal.
+    changes: Vec<vsr_lsp::LspTextEdit>,
+    /// Full document text, used by the full-sync fallback in
+    /// [`crate::lsp_host::LspHost::did_change_incremental`] when the server does
+    /// not advertise incremental sync or the journal is empty.
+    full_text: String,
+}
+
+/// Plans the LSP `didChange` notification for one editor frame.
+///
+/// `version_before` is the document version captured at the top of [`show`],
+/// *before* keyboard input is handled. App-level commands (undo/redo, comment
+/// toggle, delete/line commands) may mutate the document **before** that
+/// capture, so their journal entries are drained while `post_ver ==
+/// version_before`. Those entries must still be reported — the server has not
+/// seen them — so a nonempty drained journal triggers a notification even
+/// without a version delta. Returns `None` only when there is nothing to send
+/// (no version change and an empty journal), which guarantees at most one
+/// notification per frame: when a command edit and keyboard input land in the
+/// same frame, both are covered by a single plan whose journal entries are
+/// applied to the server in sequential order.
+fn plan_lsp_did_change(
+    version_before: u64,
+    post_ver: u64,
+    journal_entries: &[JournalEntry],
+    full_text: Option<&str>,
+) -> Option<PlannedLspChange> {
+    if post_ver == version_before && journal_entries.is_empty() {
+        return None;
+    }
+    let full_text = full_text?.to_owned();
+    let changes = journal_entries
+        .iter()
+        .map(|entry| {
+            vsr_lsp::LspTextEdit::new(
+                vsr_lsp::LspRange {
+                    start: vsr_lsp::LspPosition {
+                        line: entry.start_pos_utf16.line as u32,
+                        character: entry.start_pos_utf16.character as u32,
+                    },
+                    end: vsr_lsp::LspPosition {
+                        line: entry.end_pos_utf16.line as u32,
+                        character: entry.end_pos_utf16.character as u32,
+                    },
+                },
+                entry.new_text.clone(),
+            )
+        })
+        .collect();
+    Some(PlannedLspChange { version: post_ver, changes, full_text })
+}
 
 /// Renders the custom code editor for `state.tabs[tab_idx]`.
 pub fn show(state: &mut VsrAppState, ui: &mut Ui, tab_idx: usize, is_primary: bool) {
@@ -26,14 +116,32 @@ pub fn show(state: &mut VsrAppState, ui: &mut Ui, tab_idx: usize, is_primary: bo
     let font_size = state.settings.editor_font_size.clamp(9.0, 36.0);
     let line_height = (font_size * 1.48).round();
     let font_id = FontId::monospace(font_size);
+    // Measure monospace cell width reliably from egui font layout
+    let char_width = ui.fonts(|f| f.glyph_width(&font_id, 'M')).max(font_size * 0.56);
     let show_minimap = state.settings.editor_minimap_enabled;
     let line_numbers_mode = state.settings.editor_line_numbers;
     let render_ws = state.settings.editor_render_whitespace;
     let tab_size = state.settings.editor_tab_size.max(1);
     let ctx = ui.ctx().clone();
 
+    if is_primary {
+        state.validate_snippet_session(tab_idx);
+    }
+
     let avail_rect = ui.available_rect_before_wrap();
-    let minimap_w = if show_minimap && avail_rect.width() > 300.0 { MINIMAP_WIDTH } else { 0.0 };
+    // Minimap geometry derives from `editor.minimap.maxColumn`/`scale` (defaults
+    // 120 and 1); the minimap never takes more than half the available width.
+    let minimap_cell_w = minimap_column_width(char_width, state.settings.editor_minimap_scale);
+    let minimap_w = if show_minimap && avail_rect.width() > 300.0 {
+        minimap_width(
+            char_width,
+            state.settings.editor_minimap_max_column,
+            state.settings.editor_minimap_scale,
+        )
+        .min(avail_rect.width() * 0.5)
+    } else {
+        0.0
+    };
     let editor_rect = Rect::from_min_max(
         avail_rect.left_top(),
         pos2(avail_rect.right() - minimap_w, avail_rect.bottom()),
@@ -51,6 +159,7 @@ pub fn show(state: &mut VsrAppState, ui: &mut Ui, tab_idx: usize, is_primary: bo
                 ui.memory_mut(|m| m.request_focus(editor_id));
                 state.editor_focused = true;
                 state.terminal_focused = false;
+                state.debug_console_focused = false;
             }
         }
     }
@@ -58,11 +167,9 @@ pub fn show(state: &mut VsrAppState, ui: &mut Ui, tab_idx: usize, is_primary: bo
     let has_focus = is_primary
         && state.editor_focused
         && !state.terminal_focused
+        && !state.debug_console_focused
         && !state.find_bar.open
         && matches!(state.overlay, crate::state::Overlay::None);
-
-    // Measure monospace cell width reliably from egui font layout
-    let char_width = ui.fonts(|f| f.glyph_width(&font_id, 'M')).max(font_size * 0.56);
 
     // Draw background
     let painter = ui.painter_at(editor_rect);
@@ -175,25 +282,40 @@ pub fn show(state: &mut VsrAppState, ui: &mut Ui, tab_idx: usize, is_primary: bo
     }
 
     // Drain pending syntax edits for true incremental Tree-sitter reparse & send LSP didChange
-    let (pending_syntax_edits, post_ver, doc_path_opt, updated_text_opt) = {
+    let (pending_syntax_edits, journal_entries, post_ver, doc_path_opt, updated_text_opt) = {
         if let Some(TabContent::Editor(doc)) = state.tabs.get_mut(tab_idx).map(|t| &mut t.content) {
             let edits = doc.take_pending_syntax_edits();
+            let journal = doc.take_journal();
             let v = doc.version;
             let p_opt = doc.path.clone();
-            let t_opt = if v != version_before || !edits.is_empty() {
+            let t_opt = if v != version_before || !edits.is_empty() || !journal.is_empty() {
                 Some(doc.buffer.text())
             } else {
                 None
             };
-            (edits, v, p_opt, t_opt)
+            (edits, journal, v, p_opt, t_opt)
         } else {
-            (Vec::new(), doc_ver, None, None)
+            (Vec::new(), Vec::new(), doc_ver, None, None)
         }
     };
 
-    if post_ver != version_before {
-        if let (Some(path), Some(text)) = (&doc_path_opt, &updated_text_opt) {
-            state.lsp_host.did_change(path, doc_lang, post_ver as i32, text.clone());
+    // Send LSP didChange whenever the drained journal is nonempty or the
+    // version actually changed; `plan_lsp_did_change` returns `None` otherwise,
+    // so no duplicate notification is ever sent.
+    if let Some(path) = &doc_path_opt {
+        if let Some(plan) = plan_lsp_did_change(
+            version_before,
+            post_ver,
+            &journal_entries,
+            updated_text_opt.as_deref(),
+        ) {
+            state.lsp_host.did_change_incremental(
+                path,
+                doc_lang,
+                plan.version as i32,
+                plan.changes,
+                plan.full_text,
+            );
         }
     }
 
@@ -585,6 +707,7 @@ pub fn show(state: &mut VsrAppState, ui: &mut Ui, tab_idx: usize, is_primary: bo
                 paint_highlighted_line(
                     &text_painter,
                     &p,
+                    doc_lang,
                     &line_str,
                     adj_line_start,
                     adj_line_end,
@@ -739,7 +862,7 @@ pub fn show(state: &mut VsrAppState, ui: &mut Ui, tab_idx: usize, is_primary: bo
 
     // Minimap (right edge, toggleable, click/drag to scroll)
     if minimap_w > 0.0 {
-        paint_minimap(state, ui, tab_idx, minimap_rect, visible_lines, line_height);
+        paint_minimap(state, ui, tab_idx, minimap_rect, visible_lines, line_height, minimap_cell_w);
     }
 
     // Floating Find / Replace bar (top-right inside editor)
@@ -755,6 +878,19 @@ pub fn show(state: &mut VsrAppState, ui: &mut Ui, tab_idx: usize, is_primary: bo
     // Floating LSP Hover documentation popover
     if is_primary && state.hover_popup.is_some() {
         show_hover_popup(state, ui, editor_rect);
+    }
+
+    // Floating LSP Signature Help popup
+    if is_primary && state.signature_help.as_ref().is_some_and(|s| s.open) {
+        show_signature_help_popup(
+            state,
+            ui,
+            tab_idx,
+            editor_rect,
+            gutter_w,
+            line_height,
+            first_line,
+        );
     }
 
     // Keep repainting smoothly for cursor blink when focused
@@ -836,6 +972,7 @@ fn show_completion_popup(
         });
 
     if let Some(insert) = accept {
+        state.invalidate_snippet_session();
         if let Some(TabContent::Editor(doc)) = state.tabs.get_mut(tab_idx).map(|t| &mut t.content) {
             doc.insert_text(&insert);
         }
@@ -881,10 +1018,209 @@ fn show_hover_popup(state: &mut VsrAppState, ui: &mut Ui, editor_rect: Rect) {
     }
 }
 
+fn show_signature_help_popup(
+    state: &mut VsrAppState,
+    ui: &mut Ui,
+    tab_idx: usize,
+    editor_rect: Rect,
+    gutter_w: f32,
+    line_height: f32,
+    first_line: usize,
+) {
+    let p = state.palette.clone();
+    let Some(mut sig_state) = state.signature_help.clone() else {
+        return;
+    };
+    if sig_state.loading {
+        // Show a small loading indicator near the cursor
+        let cursor_line = state
+            .tabs
+            .get(tab_idx)
+            .and_then(|t| match &t.content {
+                TabContent::Editor(d) => Some(d.cursor_position().line),
+                _ => None,
+            })
+            .unwrap_or(first_line);
+        let y = (editor_rect.top()
+            + ((cursor_line.saturating_sub(first_line) + 1) as f32) * line_height)
+            .clamp(editor_rect.top() + 8.0, editor_rect.bottom() - 40.0);
+        let pos = pos2(editor_rect.left() + gutter_w + 24.0, y);
+        egui::Area::new(ui.id().with("lsp_signature_help_loading"))
+            .fixed_pos(pos)
+            .order(egui::Order::Foreground)
+            .show(ui.ctx(), |ui| {
+                egui::Frame::new()
+                    .fill(p.side_bar_bg)
+                    .stroke(Stroke::new(1.0_f32, p.border))
+                    .corner_radius(CornerRadius::same(4))
+                    .inner_margin(egui::Margin::same(6))
+                    .show(ui, |ui| {
+                        ui.label(
+                            egui::RichText::new("Loading signature help…")
+                                .size(11.0)
+                                .color(p.muted_fg),
+                        );
+                    });
+            });
+        return;
+    }
+    let Some(help) = sig_state.help.clone() else {
+        if sig_state.error.is_some() || !sig_state.open {
+            state.signature_help = None;
+        }
+        return;
+    };
+    if help.signatures.is_empty() {
+        state.signature_help = None;
+        return;
+    }
+
+    // Keyboard handling: Escape dismisses, arrows navigate signatures
+    let mut close = ui.input(|i| i.key_pressed(Key::Escape));
+    if ui.input(|i| i.key_pressed(Key::ArrowDown)) && help.signatures.len() > 1 {
+        sig_state.help.as_mut().unwrap().active_signature =
+            (help.active_signature + 1) % help.signatures.len();
+    }
+    if ui.input(|i| i.key_pressed(Key::ArrowUp)) && help.signatures.len() > 1 {
+        let len = help.signatures.len();
+        sig_state.help.as_mut().unwrap().active_signature = (help.active_signature + len - 1) % len;
+    }
+
+    let active_sig_idx = help.active_signature.min(help.signatures.len() - 1);
+    let active_sig = &help.signatures[active_sig_idx];
+    let active_param = help.active_parameter.min(active_sig.parameters.len().saturating_sub(1));
+
+    // Position near the editor cursor (below the current line)
+    let cursor_line = state
+        .tabs
+        .get(tab_idx)
+        .and_then(|t| match &t.content {
+            TabContent::Editor(d) => Some(d.cursor_position().line),
+            _ => None,
+        })
+        .unwrap_or(first_line);
+    let y = (editor_rect.top()
+        + ((cursor_line.saturating_sub(first_line) + 1) as f32) * line_height)
+        .clamp(
+            editor_rect.top() + 8.0,
+            (editor_rect.bottom() - 200.0).max(editor_rect.top() + 8.0),
+        );
+    let pos = pos2(editor_rect.left() + gutter_w + 24.0, y);
+
+    egui::Area::new(ui.id().with("lsp_signature_help_popup"))
+        .fixed_pos(pos)
+        .order(egui::Order::Foreground)
+        .show(ui.ctx(), |ui| {
+            egui::Frame::new()
+                .fill(p.side_bar_bg)
+                .stroke(Stroke::new(1.0_f32, p.focus_border))
+                .corner_radius(CornerRadius::same(4))
+                .inner_margin(egui::Margin::same(6))
+                .show(ui, |ui| {
+                    ui.set_max_width(520.0);
+                    // Header: signature navigation
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            egui::RichText::new("Signature Help")
+                                .size(10.5)
+                                .strong()
+                                .color(p.accent),
+                        );
+                        if help.signatures.len() > 1 {
+                            ui.label(
+                                egui::RichText::new(format!(
+                                    "  ({}/{})",
+                                    active_sig_idx + 1,
+                                    help.signatures.len()
+                                ))
+                                .size(10.0)
+                                .color(p.muted_fg),
+                            );
+                        }
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if ui.small_button("×").clicked() {
+                                close = true;
+                            }
+                        });
+                    });
+                    ui.add_space(4.0);
+                    // Active signature label
+                    ui.label(
+                        egui::RichText::new(&active_sig.label)
+                            .monospace()
+                            .size(12.0)
+                            .color(p.foreground),
+                    );
+                    // Parameters with active one highlighted
+                    if !active_sig.parameters.is_empty() {
+                        ui.add_space(4.0);
+                        ui.horizontal_wrapped(|ui| {
+                            for (param_idx, param) in active_sig.parameters.iter().enumerate() {
+                                let is_active = param_idx == active_param;
+                                let text =
+                                    egui::RichText::new(&param.label).monospace().size(11.5).color(
+                                        if is_active { p.accent_foreground } else { p.muted_fg },
+                                    );
+                                if is_active {
+                                    let (rect, _) = ui.allocate_exact_size(
+                                        egui::vec2(
+                                            ui.fonts(|f| {
+                                                f.glyph_width(&egui::FontId::monospace(11.5), 'M')
+                                                    * param.label.chars().count() as f32
+                                            }),
+                                            18.0,
+                                        ),
+                                        egui::Sense::hover(),
+                                    );
+                                    ui.painter().rect_filled(rect, CornerRadius::same(2), p.accent);
+                                    ui.painter().text(
+                                        rect.center(),
+                                        Align2::CENTER_CENTER,
+                                        &param.label,
+                                        egui::FontId::monospace(11.5),
+                                        p.accent_foreground,
+                                    );
+                                } else {
+                                    ui.label(text);
+                                }
+                                if param_idx + 1 < active_sig.parameters.len() {
+                                    ui.label(
+                                        egui::RichText::new(", ")
+                                            .monospace()
+                                            .size(11.5)
+                                            .color(p.muted_fg),
+                                    );
+                                }
+                            }
+                        });
+                    }
+                    // Documentation
+                    if let Some(doc) = &active_sig.documentation {
+                        ui.add_space(4.0);
+                        ui.label(egui::RichText::new(doc).size(11.0).color(p.muted_fg));
+                    }
+                    // Active parameter documentation
+                    if let Some(param) = active_sig.parameters.get(active_param) {
+                        if let Some(doc) = &param.documentation {
+                            ui.add_space(2.0);
+                            ui.label(egui::RichText::new(doc).size(10.5).color(p.accent));
+                        }
+                    }
+                });
+        });
+
+    if close {
+        state.signature_help = None;
+    } else {
+        state.signature_help = Some(sig_state);
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn paint_highlighted_line(
     painter: &Painter,
     p: &ThemePalette,
+    lang: LanguageId,
     line: &str,
     line_byte_start: usize,
     line_byte_end: usize,
@@ -946,6 +1282,11 @@ fn paint_highlighted_line(
         if rel_e > rel_s {
             let color = if span.kind == HighlightKind::Plain {
                 p.editor_fg
+            } else if let Some(semantic) = p.semantic_highlight_color(lang, span.kind) {
+                // Theme `semanticTokenColors` override for the LSP token type
+                // this kind maps to. `HighlightSpan` carries no token
+                // modifiers, so resolution used an empty modifier set.
+                semantic
             } else {
                 p.highlight_color(span.kind)
             };
@@ -1114,6 +1455,7 @@ fn paint_minimap(
     rect: Rect,
     visible_lines: usize,
     line_height: f32,
+    column_width: f32,
 ) {
     let p = state.palette.clone();
     let painter = ui.painter_at(rect);
@@ -1141,8 +1483,12 @@ fn paint_minimap(
             continue;
         }
         let indent = line.len().saturating_sub(line.trim_start().len());
-        let x0 = rect.left() + 6.0 + (indent as f32 * 0.6).min(24.0);
-        let w = (trimmed_len as f32 * 0.85).min(rect.width() - (x0 - rect.left()) - 6.0);
+        // Indent and line length use the same derived column width as the
+        // minimap geometry, so `editor.minimap.maxColumn` columns fit exactly.
+        let x0 = rect.left() + 6.0 + (indent as f32 * column_width).min(rect.width() * 0.25);
+        let w = (trimmed_len as f32 * column_width)
+            .min(rect.width() - (x0 - rect.left()) - 6.0)
+            .max(1.0);
         let y = rect.top() + (i as f32) * scale_y;
         let col = if line.trim_start().starts_with("//") || line.trim_start().starts_with('#') {
             p.tok_comment.linear_multiply(0.65)
@@ -1262,145 +1608,192 @@ fn handle_keyboard_input(
     }
 
     let mut save_requested = false;
-    let Some(TabContent::Editor(doc)) = state.tabs.get_mut(tab_idx).map(|t| &mut t.content) else {
-        return;
-    };
+    state.validate_snippet_session(tab_idx);
 
     for event in events {
-        match event {
-            Event::Text(text) => {
-                // Skip control chars produced alongside Ctrl shortcuts
-                if !text.is_empty() && !text.chars().all(char::is_control) {
-                    doc.insert_text(&text);
-                    state.cursor_blink_epoch = std::time::Instant::now();
-                }
-            }
-            Event::Paste(text) => {
-                doc.insert_text(&text);
-                state.cursor_blink_epoch = std::time::Instant::now();
-            }
-            Event::Copy => {
-                if let Some(selected) = selected_text(doc) {
-                    copy_to_clipboard(ctx, &selected);
-                }
-            }
-            Event::Cut => {
-                if let Some(selected) = selected_text(doc) {
-                    copy_to_clipboard(ctx, &selected);
-                    doc.backspace();
-                }
-            }
-            Event::Key { key, pressed: true, modifiers, .. } => {
-                let ctrl = modifiers.command || modifiers.ctrl;
-                let shift = modifiers.shift;
+        state.validate_snippet_session(tab_idx);
 
-                if ctrl {
-                    match key {
-                        Key::Z if shift => {
-                            doc.redo();
-                        }
-                        Key::Z => {
-                            doc.undo();
-                        }
-                        Key::Y => {
-                            doc.redo();
-                        }
-                        Key::A => {
-                            let end = doc.buffer.len_chars();
-                            doc.cursors =
-                                vec![Cursor { anchor: 0, head: end, preferred_col: None }];
-                        }
-                        Key::C => {
-                            if let Some(sel) = selected_text(doc) {
-                                copy_to_clipboard(ctx, &sel);
-                            }
-                        }
-                        Key::X => {
-                            if let Some(sel) = selected_text(doc) {
-                                copy_to_clipboard(ctx, &sel);
-                                doc.backspace();
-                            }
-                        }
-                        Key::V => {
-                            if let Some(text) = read_from_clipboard() {
-                                doc.insert_text(&text);
-                            }
-                        }
-                        Key::S => {
-                            save_requested = true;
-                        }
-                        Key::Slash => {
-                            doc.toggle_line_comment();
-                        }
-                        Key::D => {
-                            doc.add_next_occurrence();
-                        }
-                        _ => {}
+        // The completion popup is painted after keyboard editing. Leave its
+        // Tab event untouched so it can accept the selected completion instead
+        // of indenting or expanding a snippet.
+        if let Event::Key { key: Key::Tab, pressed: true, modifiers, .. } = &event {
+            let ctrl = modifiers.command || modifiers.ctrl;
+            if !ctrl {
+                let completion_open =
+                    state.completion_popup.open && !state.completion_popup.items.is_empty();
+                if completion_open {
+                    continue;
+                }
+                let clipboard = read_from_clipboard().unwrap_or_default();
+                if state.handle_snippet_tab_with_clipboard(tab_idx, modifiers.shift, &clipboard) {
+                    if let Some(TabContent::Editor(doc)) =
+                        state.tabs.get_mut(tab_idx).map(|t| &mut t.content)
+                    {
+                        ensure_cursor_visible(doc, visible_lines);
                     }
+                    state.validate_snippet_session(tab_idx);
                     state.cursor_blink_epoch = std::time::Instant::now();
                     continue;
                 }
+            }
+        }
 
-                match key {
-                    Key::Enter => {
-                        doc.insert_newline();
+        // Keep the document borrow scoped to one event. Snippet handling above
+        // needs to mutate other VsrAppState fields between events.
+        let mut cursors_before_edit: Option<Vec<vsr_editor::Cursor>> = None;
+        {
+            let Some(TabContent::Editor(doc)) = state.tabs.get_mut(tab_idx).map(|t| &mut t.content)
+            else {
+                return;
+            };
+            let cursors_before = doc.cursors.clone();
+            let version_before = doc.version;
+            match event {
+                Event::Text(text) => {
+                    // Skip control chars produced alongside Ctrl shortcuts
+                    if !text.is_empty() && !text.chars().all(char::is_control) {
+                        doc.insert_text(&text);
                     }
-                    Key::Backspace => {
+                }
+                Event::Paste(text) => {
+                    doc.insert_text(&text);
+                }
+                Event::Copy => {
+                    if let Some(selected) = selected_text(doc) {
+                        copy_to_clipboard(ctx, &selected);
+                    }
+                }
+                Event::Cut => {
+                    if let Some(selected) = selected_text(doc) {
+                        copy_to_clipboard(ctx, &selected);
                         doc.backspace();
                     }
-                    Key::Delete => {
-                        doc.delete_forward();
-                    }
-                    Key::Tab if shift => {
-                        doc.dedent();
-                    }
-                    Key::Tab => {
-                        doc.indent();
-                    }
-                    Key::ArrowLeft => {
-                        doc.move_left(shift, ctrl);
-                    }
-                    Key::ArrowRight => {
-                        doc.move_right(shift, ctrl);
-                    }
-                    Key::ArrowUp if modifiers.alt => {
-                        doc.move_lines_up();
-                    }
-                    Key::ArrowDown if modifiers.alt => {
-                        doc.move_lines_down();
-                    }
-                    Key::ArrowUp => {
-                        doc.move_vertical(-1, shift);
-                    }
-                    Key::ArrowDown => {
-                        doc.move_vertical(1, shift);
-                    }
-                    Key::PageUp => {
-                        doc.move_vertical(-(visible_lines as isize), shift);
-                    }
-                    Key::PageDown => {
-                        doc.move_vertical(visible_lines as isize, shift);
-                    }
-                    Key::Home => {
-                        let line = doc.cursor_position().line;
-                        let target = doc.buffer.line_to_char(line);
-                        let anchor = if shift { doc.primary_cursor().anchor } else { target };
-                        doc.cursors = vec![Cursor { anchor, head: target, preferred_col: None }];
-                    }
-                    Key::End => {
-                        let line = doc.cursor_position().line;
-                        let line_len = doc.buffer.line_content(line).chars().count();
-                        let target = doc.buffer.line_to_char(line) + line_len;
-                        let anchor = if shift { doc.primary_cursor().anchor } else { target };
-                        doc.cursors = vec![Cursor { anchor, head: target, preferred_col: None }];
-                    }
-                    _ => {}
                 }
-                ensure_cursor_visible(doc, visible_lines);
-                state.cursor_blink_epoch = std::time::Instant::now();
+                Event::Key { key, pressed: true, modifiers, .. } => {
+                    let ctrl = modifiers.command || modifiers.ctrl;
+                    let shift = modifiers.shift;
+
+                    if ctrl {
+                        match key {
+                            Key::Z if shift => {
+                                doc.redo();
+                            }
+                            Key::Z => {
+                                doc.undo();
+                            }
+                            Key::Y => {
+                                doc.redo();
+                            }
+                            Key::A => {
+                                let end = doc.buffer.len_chars();
+                                doc.cursors =
+                                    vec![Cursor { anchor: 0, head: end, preferred_col: None }];
+                            }
+                            Key::C => {
+                                if let Some(sel) = selected_text(doc) {
+                                    copy_to_clipboard(ctx, &sel);
+                                }
+                            }
+                            Key::X => {
+                                if let Some(sel) = selected_text(doc) {
+                                    copy_to_clipboard(ctx, &sel);
+                                    doc.backspace();
+                                }
+                            }
+                            Key::V => {
+                                if let Some(text) = read_from_clipboard() {
+                                    doc.insert_text(&text);
+                                }
+                            }
+                            Key::S => {
+                                save_requested = true;
+                            }
+                            Key::Slash => {
+                                doc.toggle_line_comment();
+                            }
+                            Key::D => {
+                                doc.add_next_occurrence();
+                            }
+                            _ => {}
+                        }
+                    } else {
+                        match key {
+                            Key::Enter => {
+                                doc.insert_newline();
+                            }
+                            Key::Backspace => {
+                                doc.backspace();
+                            }
+                            Key::Delete => {
+                                doc.delete_forward();
+                            }
+                            Key::Tab if shift => {
+                                doc.dedent();
+                            }
+                            Key::Tab => {
+                                doc.indent();
+                            }
+                            Key::ArrowLeft => {
+                                doc.move_left(shift, ctrl);
+                            }
+                            Key::ArrowRight => {
+                                doc.move_right(shift, ctrl);
+                            }
+                            Key::ArrowUp if modifiers.alt => {
+                                doc.move_lines_up();
+                            }
+                            Key::ArrowDown if modifiers.alt => {
+                                doc.move_lines_down();
+                            }
+                            Key::ArrowUp => {
+                                doc.move_vertical(-1, shift);
+                            }
+                            Key::ArrowDown => {
+                                doc.move_vertical(1, shift);
+                            }
+                            Key::PageUp => {
+                                doc.move_vertical(-(visible_lines as isize), shift);
+                            }
+                            Key::PageDown => {
+                                doc.move_vertical(visible_lines as isize, shift);
+                            }
+                            Key::Home => {
+                                let line = doc.cursor_position().line;
+                                let target = doc.buffer.line_to_char(line);
+                                let anchor =
+                                    if shift { doc.primary_cursor().anchor } else { target };
+                                doc.cursors =
+                                    vec![Cursor { anchor, head: target, preferred_col: None }];
+                            }
+                            Key::End => {
+                                let line = doc.cursor_position().line;
+                                let line_len = doc.buffer.line_content(line).chars().count();
+                                let target = doc.buffer.line_to_char(line) + line_len;
+                                let anchor =
+                                    if shift { doc.primary_cursor().anchor } else { target };
+                                doc.cursors =
+                                    vec![Cursor { anchor, head: target, preferred_col: None }];
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                _ => {}
             }
-            _ => {}
+            if doc.version != version_before {
+                cursors_before_edit = Some(cursors_before);
+            }
         }
+
+        if let Some(cursors_before) = cursors_before_edit {
+            state.update_snippet_session_after_edit(tab_idx, &cursors_before);
+        }
+
+        if let Some(TabContent::Editor(doc)) = state.tabs.get_mut(tab_idx).map(|t| &mut t.content) {
+            ensure_cursor_visible(doc, visible_lines);
+        }
+        state.validate_snippet_session(tab_idx);
+        state.cursor_blink_epoch = std::time::Instant::now();
     }
 
     let _ = Modifiers::NONE;
@@ -1500,6 +1893,7 @@ fn show_find_bar(state: &mut VsrAppState, ui: &mut Ui, tab_idx: usize, editor_re
     if close {
         state.find_bar.open = false;
         state.editor_focused = true;
+        state.debug_console_focused = false;
         return;
     }
 
@@ -1631,4 +2025,156 @@ fn floor_char_boundary(s: &str, mut idx: usize) -> usize {
         idx -= 1;
     }
     idx
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Monospace cell width of the default 14pt editor font (~8.4px).
+    const DEFAULT_CHAR_WIDTH: f32 = 8.4;
+
+    #[test]
+    fn minimap_column_width_scales_with_cell_width_and_scale() {
+        // Default scale 1: ~10% of the editor cell width (~0.84px at 14pt).
+        assert!((minimap_column_width(DEFAULT_CHAR_WIDTH, 1) - 0.84).abs() < 1e-6);
+        // Scale doubles the column width.
+        assert!((minimap_column_width(DEFAULT_CHAR_WIDTH, 2) - 1.68).abs() < 1e-6);
+        // Larger editor font => wider minimap columns.
+        assert!(minimap_column_width(16.8, 1) > minimap_column_width(DEFAULT_CHAR_WIDTH, 1));
+        // Degenerate inputs stay visible and scale 0 clamps to 1.
+        assert_eq!(minimap_column_width(0.0, 1), 0.25);
+        assert_eq!(
+            minimap_column_width(DEFAULT_CHAR_WIDTH, 0),
+            minimap_column_width(DEFAULT_CHAR_WIDTH, 1)
+        );
+        // Scale is clamped to 4.
+        assert_eq!(
+            minimap_column_width(DEFAULT_CHAR_WIDTH, 255),
+            minimap_column_width(DEFAULT_CHAR_WIDTH, 4)
+        );
+    }
+
+    #[test]
+    fn minimap_width_derives_from_max_column_and_scale() {
+        // Default settings (maxColumn=120, scale=1): 120 * 0.84 + 12 padding.
+        let w = minimap_width(DEFAULT_CHAR_WIDTH, 120, 1);
+        assert!((w - (120.0 * 0.84 + 12.0)).abs() < 1e-4, "width was {w}");
+        // Fewer columns => narrower minimap, monotonic in max_column.
+        let narrow = minimap_width(DEFAULT_CHAR_WIDTH, 60, 1);
+        assert!(narrow < w);
+        assert!((narrow - (60.0 * 0.84 + 12.0)).abs() < 1e-4);
+        // Scale grows the content width linearly.
+        let scaled = minimap_width(DEFAULT_CHAR_WIDTH, 120, 2);
+        assert!((scaled - (120.0 * 1.68 + 12.0)).abs() < 1e-4);
+        assert!(scaled > w);
+    }
+
+    #[test]
+    fn minimap_width_respects_default_settings_values() {
+        let settings = vsr_config::Settings::default();
+        assert_eq!(settings.editor_minimap_max_column, 120);
+        assert_eq!(settings.editor_minimap_scale, 1);
+        let w = minimap_width(
+            DEFAULT_CHAR_WIDTH,
+            settings.editor_minimap_max_column,
+            settings.editor_minimap_scale,
+        );
+        assert!((w - 112.8).abs() < 1e-4, "default width was {w}");
+    }
+
+    #[test]
+    fn minimap_width_clamps_to_usable_bounds() {
+        // max_column 0 is treated as 1 column, then clamped up to the minimum.
+        assert_eq!(minimap_width(DEFAULT_CHAR_WIDTH, 0, 1), MINIMAP_MIN_WIDTH);
+        // Huge max_column clamps to the maximum so the editor keeps space.
+        assert_eq!(minimap_width(DEFAULT_CHAR_WIDTH, usize::MAX, 1), MINIMAP_MAX_WIDTH);
+        assert_eq!(minimap_width(DEFAULT_CHAR_WIDTH, 100_000, 4), MINIMAP_MAX_WIDTH);
+        // Every result stays within the bounds.
+        for max_column in [0, 1, 10, 120, 1_000, usize::MAX] {
+            for scale in [0, 1, 2, 255] {
+                let w = minimap_width(DEFAULT_CHAR_WIDTH, max_column, scale);
+                assert!((MINIMAP_MIN_WIDTH..=MINIMAP_MAX_WIDTH).contains(&w));
+            }
+        }
+    }
+
+    /// Regression: app-level commands (undo/redo, comment toggle, delete/line
+    /// commands) mutate the document *before* `show()` captures
+    /// `version_before`. The journal is then drained while `post_ver ==
+    /// version_before`, and the notification must still be sent — otherwise the
+    /// server never sees the command's edits (LSP desync).
+    #[test]
+    fn command_edit_before_version_capture_still_sends_did_change() {
+        let mut doc = EditorDocument::from_text(
+            vsr_core::DocumentId(1),
+            Some(std::path::PathBuf::from("/tmp/command.rs")),
+            vsr_core::LanguageId::Rust,
+            "fn main() {}\n",
+        );
+        // Simulate an app-level command edit running before the frame's capture.
+        doc.insert_text("// comment\n");
+        let version_before = doc.version; // captured after the command ran
+                                          // `show()` drains the journal unconditionally...
+        let journal = doc.take_journal();
+        let post_ver = doc.version;
+        assert!(!journal.is_empty(), "command edit must journal");
+        assert_eq!(post_ver, version_before, "no keyboard input this frame");
+        // ...and a nonempty journal must still produce a notification.
+        let plan = plan_lsp_did_change(
+            version_before,
+            post_ver,
+            &journal,
+            Some(doc.buffer.text().as_str()),
+        )
+        .expect("nonempty journal must be sent even without a version delta");
+        assert_eq!(plan.version, post_ver);
+        assert_eq!(plan.changes.len(), journal.len());
+        assert_eq!(plan.full_text, doc.buffer.text());
+    }
+
+    #[test]
+    fn idle_frame_without_edits_sends_nothing() {
+        // Guard against duplicate notifications: no version delta and an empty
+        // journal must plan no notification.
+        let doc = EditorDocument::from_text(
+            vsr_core::DocumentId(1),
+            Some(std::path::PathBuf::from("/tmp/idle.rs")),
+            vsr_core::LanguageId::Rust,
+            "fn main() {}\n",
+        );
+        assert!(
+            plan_lsp_did_change(doc.version, doc.version, &[], Some("fn main() {}\n")).is_none()
+        );
+    }
+
+    #[test]
+    fn command_edit_plus_keyboard_input_sends_single_combined_plan() {
+        // A command edit before the capture plus keyboard input in the same
+        // frame must produce exactly one plan covering both journal entries in
+        // sequential order — no duplicate notification.
+        let mut doc = EditorDocument::from_text(
+            vsr_core::DocumentId(1),
+            Some(std::path::PathBuf::from("/tmp/combined.rs")),
+            vsr_core::LanguageId::Rust,
+            "fn main() {}\n",
+        );
+        doc.insert_text("// cmd\n"); // app-level command before the capture
+        let version_before = doc.version;
+        doc.insert_text("x"); // keyboard input handled inside show()
+        let journal = doc.take_journal();
+        let post_ver = doc.version;
+        assert!(post_ver > version_before);
+        assert_eq!(journal.len(), 2, "both edits must be journaled");
+        let plan = plan_lsp_did_change(
+            version_before,
+            post_ver,
+            &journal,
+            Some(doc.buffer.text().as_str()),
+        )
+        .expect("version delta must send");
+        assert_eq!(plan.version, post_ver);
+        assert_eq!(plan.changes.len(), 2, "one plan, both edits, in order");
+        assert_eq!(plan.full_text, doc.buffer.text());
+    }
 }

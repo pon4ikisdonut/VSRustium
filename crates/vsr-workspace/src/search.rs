@@ -1,15 +1,18 @@
 use crate::error::{Result, WorkspaceError};
 use crate::glob::GlobFilter;
-use crate::lock::read_modify_write_if_some_locked;
+use crate::lock::{coordination_lock_path, read_modify_write_if_some_locked, FileLockGuard};
+use crate::snapshot::{check_external_modification, ExternalChangeStatus, FileSnapshot};
 use ignore::WalkBuilder;
 use rayon::prelude::*;
 use regex::{NoExpand, Regex, RegexBuilder};
 use serde::{Deserialize, Serialize};
-use std::fs::File;
-use std::io::Read;
+use std::collections::BTreeMap;
+use std::fs::{File, OpenOptions};
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
+use uuid::Uuid;
 
 /// Default hard cap on returned search matches.
 pub const DEFAULT_MAX_SEARCH_RESULTS: usize = 5_000;
@@ -108,6 +111,46 @@ pub struct ReplaceApplySummary {
     pub files_modified: usize,
     pub replacements_applied: usize,
     pub skipped_files: Vec<PathBuf>,
+}
+
+/// Per-file outcome of [`apply_workspace_replacements_checked`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ReplaceFileOutcome {
+    /// Replacements were applied and the file was atomically rewritten.
+    Applied {
+        /// Number of replacements written to this file.
+        replacements: usize,
+    },
+    /// File matched expectations but contains no matches; left untouched.
+    NoMatches,
+    /// File is binary or not valid UTF-8; left untouched.
+    Skipped,
+    /// File does not exist on disk. Nothing was written and the file was NOT recreated,
+    /// even when the regex matches the empty string.
+    Deleted,
+    /// File content differs from the expected [`FileSnapshot`]; carries the fresh snapshot.
+    Modified(FileSnapshot),
+    /// I/O or locking failure while processing this file; no write was performed.
+    Error(String),
+}
+
+/// Per-file result produced by [`apply_workspace_replacements_checked`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReplaceFileResult {
+    pub path: PathBuf,
+    pub outcome: ReplaceFileOutcome,
+}
+
+/// Summary returned by [`apply_workspace_replacements_checked`].
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CheckedReplaceApplySummary {
+    /// Structured per-file outcomes, sorted by path.
+    pub results: Vec<ReplaceFileResult>,
+    pub files_modified: usize,
+    pub replacements_applied: usize,
+    /// Whether cancellation was observed; when true, `results` may be a partial summary.
+    #[serde(default)]
+    pub cancelled: bool,
 }
 
 fn compile_search_regex(options: &SearchOptions) -> Result<Regex> {
@@ -590,4 +633,181 @@ pub fn apply_workspace_replacements(
     }
 
     Ok(summary)
+}
+
+/// Like [`apply_workspace_replacements`], but refuses to overwrite files that changed
+/// externally after preview.
+///
+/// `expected` maps file paths (as produced by the workspace walk, i.e. `root`-joined) to the
+/// [`FileSnapshot`] captured when the preview was shown. Only these expected/previewed paths are
+/// processed; walking the workspace never adds new targets. For every expected file, including
+/// one externally deleted after preview, the per-file coordination lock is held across the whole
+/// check -> read -> replace -> atomic rename cycle:
+///
+/// - [`ExternalChangeStatus::Modified`] / [`ExternalChangeStatus::Deleted`] relative to the
+///   expected snapshot yield [`ReplaceFileOutcome::Modified`] / [`ReplaceFileOutcome::Deleted`]
+///   and no write is performed.
+/// - A file that disappears before it is read yields [`ReplaceFileOutcome::Deleted`]; it is
+///   never recreated, even for regexes that match the empty string.
+/// - Files without an expected snapshot are never processed.
+///
+/// If `options.cancel` is set, processing stops between files and the returned summary has
+/// [`CheckedReplaceApplySummary::cancelled`] set to `true`; its results contain only completed
+/// per-file outcomes, making a partial result observable to the caller.
+///
+/// Hard setup failures (invalid regex/globs, missing root) return `Err`; per-file failures are
+/// reported as [`ReplaceFileOutcome::Error`].
+pub fn apply_workspace_replacements_checked(
+    root: &Path,
+    options: &SearchOptions,
+    replacement: &str,
+    expected: &BTreeMap<PathBuf, FileSnapshot>,
+) -> Result<CheckedReplaceApplySummary> {
+    if !root.is_dir() {
+        return Err(WorkspaceError::NotADirectory(root.to_path_buf()));
+    }
+
+    let mut summary = CheckedReplaceApplySummary::default();
+    let cancel = options.cancel.as_deref();
+    if options.query.is_empty() {
+        summary.cancelled = cancel.is_some_and(|flag| flag.load(Ordering::Relaxed));
+        return Ok(summary);
+    }
+
+    let regex = compile_search_regex(options)?;
+    // Preserve setup validation for glob options, but do not use them to add targets: the
+    // preview snapshot map is the sole authority for checked replacements.
+    let _include = GlobFilter::from_patterns(&options.include_globs, false)?;
+    let _exclude = GlobFilter::from_patterns(&options.exclude_globs, false)?;
+
+    if cancel.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
+        summary.cancelled = true;
+        return Ok(summary);
+    }
+
+    for (path, snapshot) in expected {
+        if cancel.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
+            summary.cancelled = true;
+            break;
+        }
+        let outcome = match apply_checked_to_file(path, options, &regex, replacement, snapshot) {
+            Ok(outcome) => outcome,
+            Err(err) => ReplaceFileOutcome::Error(err.to_string()),
+        };
+        if let ReplaceFileOutcome::Applied { replacements } = &outcome {
+            summary.files_modified += 1;
+            summary.replacements_applied += *replacements;
+        }
+        summary.results.push(ReplaceFileResult { path: path.clone(), outcome });
+        if cancel.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
+            summary.cancelled = true;
+            break;
+        }
+    }
+
+    // Also observe cancellation that arrives while the final file is being processed.
+    if cancel.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
+        summary.cancelled = true;
+    }
+    Ok(summary)
+}
+
+/// Checked single-file replacement cycle. The coordination lock is held for the entire
+/// snapshot check, read, and atomic write so no cooperating writer can slip in between.
+fn apply_checked_to_file(
+    path: &Path,
+    options: &SearchOptions,
+    regex: &Regex,
+    replacement: &str,
+    expected: &FileSnapshot,
+) -> Result<ReplaceFileOutcome> {
+    let lock_path = coordination_lock_path(path);
+    let _guard = FileLockGuard::lock_exclusive(&lock_path)?;
+
+    match check_external_modification(path, expected)? {
+        ExternalChangeStatus::Unchanged => {}
+        ExternalChangeStatus::Modified(fresh) => {
+            return Ok(ReplaceFileOutcome::Modified(fresh));
+        }
+        ExternalChangeStatus::Deleted => return Ok(ReplaceFileOutcome::Deleted),
+    }
+
+    let bytes = match std::fs::read(path) {
+        Ok(bytes) => bytes,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            // Never recreate a deleted file, even for empty-matching regexes.
+            return Ok(ReplaceFileOutcome::Deleted);
+        }
+        Err(source) => {
+            return Err(WorkspaceError::IoPath { path: path.to_path_buf(), source });
+        }
+    };
+
+    if is_probably_binary(&bytes) {
+        return Ok(ReplaceFileOutcome::Skipped);
+    }
+    let Ok(text) = std::str::from_utf8(&bytes) else {
+        return Ok(ReplaceFileOutcome::Skipped);
+    };
+    let matches = regex.find_iter(text).count();
+    if matches == 0 {
+        return Ok(ReplaceFileOutcome::NoMatches);
+    }
+    let updated = if options.is_regex {
+        regex.replace_all(text, replacement).into_owned()
+    } else {
+        regex.replace_all(text, NoExpand(replacement)).into_owned()
+    };
+    atomic_write_while_locked(path, updated.as_bytes())?;
+    Ok(ReplaceFileOutcome::Applied { replacements: matches })
+}
+
+/// Atomically replace `path` with `content` while the caller already holds the coordination
+/// lock.
+///
+/// Mirrors the private write cycle in [`crate::lock`]; re-acquiring the lock here (e.g. via
+/// [`crate::atomic_write`]) could self-deadlock on platforms with per-handle lock semantics.
+fn atomic_write_while_locked(path: &Path, content: &[u8]) -> Result<()> {
+    let parent =
+        path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or_else(|| Path::new("."));
+
+    std::fs::create_dir_all(parent)
+        .map_err(|source| WorkspaceError::IoPath { path: parent.to_path_buf(), source })?;
+
+    let existing_perms = std::fs::metadata(path).ok().map(|m| m.permissions());
+    let file_name = path.file_name().and_then(|n| n.to_str()).unwrap_or("file");
+    let tmp_path = parent.join(format!(".{file_name}.{}.vsrtmp", Uuid::new_v4()));
+
+    let write_res = (|| -> Result<()> {
+        let mut tmp = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp_path)
+            .map_err(|source| WorkspaceError::IoPath { path: tmp_path.clone(), source })?;
+
+        tmp.write_all(content)
+            .map_err(|source| WorkspaceError::IoPath { path: tmp_path.clone(), source })?;
+        tmp.sync_all()
+            .map_err(|source| WorkspaceError::IoPath { path: tmp_path.clone(), source })?;
+
+        if let Some(perms) = existing_perms {
+            let _ = tmp.set_permissions(perms);
+        }
+        drop(tmp);
+
+        std::fs::rename(&tmp_path, path)
+            .map_err(|source| WorkspaceError::IoPath { path: path.to_path_buf(), source })?;
+
+        // Best-effort directory fsync for durability on POSIX filesystems.
+        if let Ok(dir) = File::open(parent) {
+            let _ = dir.sync_all();
+        }
+        Ok(())
+    })();
+
+    if write_res.is_err() {
+        let _ = std::fs::remove_file(&tmp_path);
+    }
+
+    write_res
 }

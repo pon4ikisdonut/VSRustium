@@ -163,13 +163,13 @@ impl KeybindingMatcher {
     /// Returns the default VS Code-compatible keybindings for VSRustium.
     #[must_use]
     pub fn with_defaults() -> Self {
-        let defaults: [(&str, &str, Option<&str>); 40] = [
+        let defaults: [(&str, &str, Option<&str>); 43] = [
             ("ctrl+shift+p", "workbench.action.showCommands", None),
             ("f1", "workbench.action.showCommands", None),
             ("ctrl+p", "workbench.action.quickOpen", None),
             ("ctrl+g", "workbench.action.gotoLine", None),
-            ("ctrl+shift+o", "workbench.action.gotoSymbol", None),
-            ("ctrl+s", "workbench.action.files.save", None),
+            ("ctrl+shift+o", "workbench.action.gotoSymbol", Some("editorTextFocus")),
+            ("ctrl+s", "workbench.action.files.save", Some("!terminalFocus")),
             ("ctrl+shift+s", "workbench.action.files.saveAs", None),
             ("ctrl+o", "workbench.action.files.openFile", None),
             ("ctrl+n", "workbench.action.files.newUntitledFile", None),
@@ -183,8 +183,8 @@ impl KeybindingMatcher {
             ("ctrl+shift+g", "workbench.view.scm", None),
             ("ctrl+shift+d", "workbench.view.debug", None),
             ("ctrl+shift+x", "workbench.view.extensions", None),
-            ("ctrl+f", "actions.find", None),
-            ("ctrl+h", "editor.action.startFindReplaceAction", None),
+            ("ctrl+f", "actions.find", Some("editorTextFocus")),
+            ("ctrl+h", "editor.action.startFindReplaceAction", Some("editorTextFocus")),
             ("ctrl+/", "editor.action.commentLine", Some("editorTextFocus")),
             ("ctrl+shift+a", "editor.action.blockComment", Some("editorTextFocus")),
             ("ctrl+shift+k", "editor.action.deleteLines", Some("editorTextFocus")),
@@ -196,12 +196,15 @@ impl KeybindingMatcher {
             ("ctrl+shift+enter", "editor.action.insertLineBefore", Some("editorTextFocus")),
             ("ctrl+d", "editor.action.addSelectionToNextFindMatch", Some("editorTextFocus")),
             ("ctrl+space", "editor.action.triggerSuggest", Some("editorTextFocus")),
+            ("ctrl+.", "editor.action.quickFix", Some("editorTextFocus")),
             ("f12", "editor.action.revealDefinition", Some("editorTextFocus")),
+            ("f2", "editor.action.rename", Some("editorTextFocus")),
+            ("shift+f12", "editor.action.findReferences", Some("editorTextFocus")),
             ("shift+alt+f", "editor.action.formatDocument", Some("editorTextFocus")),
-            ("ctrl+z", "undo", None),
-            ("ctrl+y", "redo", None),
-            ("ctrl+shift+z", "redo", None),
-            ("ctrl+a", "editor.action.selectAll", None),
+            ("ctrl+z", "undo", Some("editorTextFocus")),
+            ("ctrl+y", "redo", Some("editorTextFocus")),
+            ("ctrl+shift+z", "redo", Some("editorTextFocus")),
+            ("ctrl+a", "editor.action.selectAll", Some("editorTextFocus")),
             ("ctrl+k ctrl+t", "workbench.action.selectTheme", None),
             ("f11", "workbench.action.toggleFullScreen", None),
         ];

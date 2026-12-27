@@ -132,6 +132,48 @@ pub struct DapBreakpoint {
     pub message: Option<String>,
 }
 
+/// Source breakpoint requested by the client, with optional DAP conditions.
+///
+/// `condition` is a debuggee expression evaluated when the line is hit,
+/// `hit_condition` is a hit-count expression (e.g. `>= 3`), and `log_message`
+/// turns the breakpoint into a logpoint whose message is printed when hit.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DapBreakpointSpec {
+    pub line: usize,
+    pub condition: Option<String>,
+    pub hit_condition: Option<String>,
+    pub log_message: Option<String>,
+}
+
+impl DapBreakpointSpec {
+    /// Creates a plain breakpoint at `line` with no conditions.
+    #[must_use]
+    pub fn new(line: usize) -> Self {
+        Self { line, condition: None, hit_condition: None, log_message: None }
+    }
+
+    /// Sets a debuggee expression condition evaluated on each hit.
+    #[must_use]
+    pub fn with_condition(mut self, condition: impl Into<String>) -> Self {
+        self.condition = Some(condition.into());
+        self
+    }
+
+    /// Sets a hit-count condition (e.g. `">= 3"`).
+    #[must_use]
+    pub fn with_hit_condition(mut self, hit_condition: impl Into<String>) -> Self {
+        self.hit_condition = Some(hit_condition.into());
+        self
+    }
+
+    /// Sets a logpoint message printed when the line is hit.
+    #[must_use]
+    pub fn with_log_message(mut self, log_message: impl Into<String>) -> Self {
+        self.log_message = Some(log_message.into());
+        self
+    }
+}
+
 /// Debuggee thread descriptor.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DapThread {
@@ -331,13 +373,25 @@ impl DapSession {
         Ok(body)
     }
 
-    /// Sends DAP `setBreakpoints` for a single source file.
+    /// Sends DAP `setBreakpoints` for a single source file (plain line breakpoints).
     pub async fn set_breakpoints(
         &self,
         source_path: &Path,
         lines: &[usize],
     ) -> Result<Vec<DapBreakpoint>, LspError> {
-        let breakpoints: Vec<Value> = lines.iter().map(|line| json!({ "line": line })).collect();
+        let specs: Vec<DapBreakpointSpec> =
+            lines.iter().map(|line| DapBreakpointSpec::new(*line)).collect();
+        self.set_breakpoints_spec(source_path, &specs).await
+    }
+
+    /// Sends DAP `setBreakpoints` with optional `condition`, `hitCondition`, and
+    /// `logMessage` per breakpoint (logpoints when `log_message` is set).
+    pub async fn set_breakpoints_spec(
+        &self,
+        source_path: &Path,
+        specs: &[DapBreakpointSpec],
+    ) -> Result<Vec<DapBreakpoint>, LspError> {
+        let breakpoints: Vec<Value> = specs.iter().map(breakpoint_spec_to_json).collect();
         let body = self
             .request(
                 "setBreakpoints",
@@ -347,27 +401,7 @@ impl DapSession {
                 }),
             )
             .await?;
-        let parsed = body
-            .get("breakpoints")
-            .and_then(Value::as_array)
-            .map(|arr| {
-                arr.iter()
-                    .map(|bp| DapBreakpoint {
-                        id: bp.get("id").and_then(Value::as_i64),
-                        verified: bp.get("verified").and_then(Value::as_bool).unwrap_or(false),
-                        line: usize::try_from(bp.get("line").and_then(Value::as_u64).unwrap_or(0))
-                            .unwrap_or(0),
-                        source_path: bp
-                            .get("source")
-                            .and_then(|s| s.get("path"))
-                            .and_then(Value::as_str)
-                            .map(PathBuf::from),
-                        message: bp.get("message").and_then(Value::as_str).map(ToString::to_string),
-                    })
-                    .collect()
-            })
-            .unwrap_or_default();
-        Ok(parsed)
+        Ok(parse_dap_breakpoints(&body))
     }
 
     /// Requests the current thread list.
@@ -506,8 +540,13 @@ impl DapSession {
     }
 
     /// Steps over (`next`) for `thread_id`.
-    pub async fn next(&self, thread_id: i64) -> Result<Value, LspError> {
+    pub async fn step_over(&self, thread_id: i64) -> Result<Value, LspError> {
         self.request("next", json!({ "threadId": thread_id })).await
+    }
+
+    /// Alias for [`DapSession::step_over`] (`next`).
+    pub async fn next(&self, thread_id: i64) -> Result<Value, LspError> {
+        self.step_over(thread_id).await
     }
 
     /// Steps into (`stepIn`) for `thread_id`.
@@ -518,6 +557,11 @@ impl DapSession {
     /// Steps out (`stepOut`) for `thread_id`.
     pub async fn step_out(&self, thread_id: i64) -> Result<Value, LspError> {
         self.request("stepOut", json!({ "threadId": thread_id })).await
+    }
+
+    /// Pauses execution of `thread_id`; the adapter reports a `stopped` event.
+    pub async fn pause(&self, thread_id: i64) -> Result<Value, LspError> {
+        self.request("pause", json!({ "threadId": thread_id })).await
     }
 
     /// Requests graceful adapter disconnect.
@@ -531,12 +575,7 @@ impl DapSession {
         let (tx, rx) = oneshot::channel();
         self.pending.lock().await.insert(seq, tx);
 
-        let payload = serde_json::to_vec(&json!({
-            "seq": seq,
-            "type": "request",
-            "command": command,
-            "arguments": arguments
-        }))?;
+        let payload = encode_dap_request(seq, command, arguments)?;
 
         let sender = self.writer_tx.lock().await.clone();
         let Some(writer_tx) = sender else {
@@ -589,6 +628,54 @@ impl DapSession {
     }
 }
 
+/// Serializes a DAP request envelope (`seq`, `type`, `command`, `arguments`).
+fn encode_dap_request(seq: i64, command: &str, arguments: Value) -> Result<Vec<u8>, LspError> {
+    Ok(serde_json::to_vec(&json!({
+        "seq": seq,
+        "type": "request",
+        "command": command,
+        "arguments": arguments
+    }))?)
+}
+
+/// Serializes one client-requested breakpoint, omitting unset optional fields.
+fn breakpoint_spec_to_json(spec: &DapBreakpointSpec) -> Value {
+    let mut obj = json!({ "line": spec.line });
+    if let Some(condition) = &spec.condition {
+        obj["condition"] = Value::String(condition.clone());
+    }
+    if let Some(hit_condition) = &spec.hit_condition {
+        obj["hitCondition"] = Value::String(hit_condition.clone());
+    }
+    if let Some(log_message) = &spec.log_message {
+        obj["logMessage"] = Value::String(log_message.clone());
+    }
+    obj
+}
+
+/// Parses the `breakpoints` array of a DAP `setBreakpoints` response body.
+fn parse_dap_breakpoints(body: &Value) -> Vec<DapBreakpoint> {
+    body.get("breakpoints")
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .map(|bp| DapBreakpoint {
+                    id: bp.get("id").and_then(Value::as_i64),
+                    verified: bp.get("verified").and_then(Value::as_bool).unwrap_or(false),
+                    line: usize::try_from(bp.get("line").and_then(Value::as_u64).unwrap_or(0))
+                        .unwrap_or(0),
+                    source_path: bp
+                        .get("source")
+                        .and_then(|s| s.get("path"))
+                        .and_then(Value::as_str)
+                        .map(PathBuf::from),
+                    message: bp.get("message").and_then(Value::as_str).map(ToString::to_string),
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
 async fn handle_dap_message(
     payload: &[u8],
     pending: &DapPendingMap,
@@ -628,5 +715,171 @@ async fn handle_dap_message(
             let _ = events_tx.try_send(DapEvent { event, body });
         }
         _ => {}
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn breakpoint_spec_json_omits_unset_optional_fields() {
+        let spec = DapBreakpointSpec::new(42);
+        let obj = breakpoint_spec_to_json(&spec);
+        assert_eq!(obj, json!({ "line": 42 }));
+        assert!(obj.get("condition").is_none());
+        assert!(obj.get("hitCondition").is_none());
+        assert!(obj.get("logMessage").is_none());
+    }
+
+    #[test]
+    fn breakpoint_spec_json_includes_conditions_and_log_message() {
+        let spec = DapBreakpointSpec::new(7)
+            .with_condition("x > 1")
+            .with_hit_condition(">= 3")
+            .with_log_message("hit {x}");
+        let obj = breakpoint_spec_to_json(&spec);
+        assert_eq!(
+            obj,
+            json!({
+                "line": 7,
+                "condition": "x > 1",
+                "hitCondition": ">= 3",
+                "logMessage": "hit {x}"
+            })
+        );
+    }
+
+    #[test]
+    fn parse_breakpoints_handles_full_and_minimal_entries() {
+        let body = json!({
+            "breakpoints": [
+                {
+                    "id": 1,
+                    "verified": true,
+                    "line": 3,
+                    "source": { "path": "/tmp/main.rs" },
+                    "message": "conditional"
+                },
+                { "line": 7 }
+            ]
+        });
+        let parsed = parse_dap_breakpoints(&body);
+        assert_eq!(parsed.len(), 2);
+        assert_eq!(parsed[0].id, Some(1));
+        assert!(parsed[0].verified);
+        assert_eq!(parsed[0].line, 3);
+        assert_eq!(parsed[0].source_path, Some(PathBuf::from("/tmp/main.rs")));
+        assert_eq!(parsed[0].message.as_deref(), Some("conditional"));
+        assert_eq!(parsed[1].id, None);
+        assert!(!parsed[1].verified);
+        assert_eq!(parsed[1].line, 7);
+        assert_eq!(parsed[1].source_path, None);
+        assert_eq!(parsed[1].message, None);
+    }
+
+    #[test]
+    fn parse_breakpoints_defaults_on_missing_or_invalid_body() {
+        assert!(parse_dap_breakpoints(&json!({})).is_empty());
+        assert!(parse_dap_breakpoints(&json!({ "breakpoints": "nope" })).is_empty());
+        assert!(parse_dap_breakpoints(&Value::Null).is_empty());
+    }
+
+    #[test]
+    fn encode_request_builds_dap_envelope() {
+        let payload = encode_dap_request(5, "pause", json!({ "threadId": 1 })).expect("encode");
+        let msg: Value = serde_json::from_slice(&payload).expect("parse payload");
+        assert_eq!(msg["seq"], 5);
+        assert_eq!(msg["type"], "request");
+        assert_eq!(msg["command"], "pause");
+        assert_eq!(msg["arguments"], json!({ "threadId": 1 }));
+    }
+
+    #[tokio::test]
+    async fn handle_message_routes_success_response_to_pending_request() {
+        let pending: DapPendingMap = Arc::new(Mutex::new(HashMap::new()));
+        let (tx, rx) = oneshot::channel();
+        pending.lock().await.insert(9, tx);
+        let (events_tx, _events_rx) = mpsc::channel(4);
+        let state = Arc::new(Mutex::new(DapState::Ready));
+
+        let payload = serde_json::to_vec(&json!({
+            "seq": 1,
+            "type": "response",
+            "request_seq": 9,
+            "success": true,
+            "command": "threads",
+            "body": { "threads": [] }
+        }))
+        .expect("serialize");
+        handle_dap_message(&payload, &pending, &events_tx, &state).await;
+
+        let body = rx.await.expect("response delivered").expect("success body");
+        assert_eq!(body, json!({ "threads": [] }));
+        assert!(pending.lock().await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn handle_message_routes_failure_response_as_rpc_error() {
+        let pending: DapPendingMap = Arc::new(Mutex::new(HashMap::new()));
+        let (tx, rx) = oneshot::channel();
+        pending.lock().await.insert(3, tx);
+        let (events_tx, _events_rx) = mpsc::channel(4);
+        let state = Arc::new(Mutex::new(DapState::Ready));
+
+        let payload = serde_json::to_vec(&json!({
+            "seq": 1,
+            "type": "response",
+            "request_seq": 3,
+            "success": false,
+            "command": "pause",
+            "message": "not paused"
+        }))
+        .expect("serialize");
+        handle_dap_message(&payload, &pending, &events_tx, &state).await;
+
+        let err = rx.await.expect("response delivered").expect_err("failure expected");
+        assert!(matches!(err, LspError::Rpc { message, .. } if message == "not paused"));
+    }
+
+    #[tokio::test]
+    async fn handle_message_updates_state_and_forwards_events() {
+        let pending: DapPendingMap = Arc::new(Mutex::new(HashMap::new()));
+        let (events_tx, mut events_rx) = mpsc::channel(4);
+        let state = Arc::new(Mutex::new(DapState::Running));
+
+        let stopped = serde_json::to_vec(&json!({
+            "seq": 1,
+            "type": "event",
+            "event": "stopped",
+            "body": { "reason": "pause" }
+        }))
+        .expect("serialize");
+        handle_dap_message(&stopped, &pending, &events_tx, &state).await;
+        assert_eq!(*state.lock().await, DapState::Stopped);
+        let event = events_rx.recv().await.expect("stopped event forwarded");
+        assert_eq!(event.event, "stopped");
+        assert_eq!(event.body["reason"], "pause");
+
+        let terminated = serde_json::to_vec(&json!({
+            "seq": 2,
+            "type": "event",
+            "event": "terminated",
+            "body": {}
+        }))
+        .expect("serialize");
+        handle_dap_message(&terminated, &pending, &events_tx, &state).await;
+        assert_eq!(*state.lock().await, DapState::Terminated);
+    }
+
+    #[tokio::test]
+    async fn handle_message_ignores_malformed_payloads() {
+        let pending: DapPendingMap = Arc::new(Mutex::new(HashMap::new()));
+        let (events_tx, mut events_rx) = mpsc::channel(4);
+        let state = Arc::new(Mutex::new(DapState::Ready));
+
+        handle_dap_message(b"not json", &pending, &events_tx, &state).await;
+        assert!(events_rx.try_recv().is_err());
+        assert_eq!(*state.lock().await, DapState::Ready);
     }
 }

@@ -144,6 +144,34 @@ pub fn show(state: &mut VsrAppState, ui: &mut Ui) {
                     }
                 });
 
+                setting_row(ui, &p, "Editor: Minimap Max Column", "Maximum column at which the minimap may be shown.", |ui| {
+                    if ui
+                        .add(egui::DragValue::new(&mut state.settings.editor_minimap_max_column).range(1..=10_000))
+                        .changed()
+                    {
+                        changed = true;
+                    }
+                });
+
+                setting_row(ui, &p, "Editor: Minimap Scale", "Controls the rendering scale of the minimap.", |ui| {
+                    egui::ComboBox::from_id_salt("settings_minimap_scale")
+                        .selected_text(state.settings.editor_minimap_scale.to_string())
+                        .show_ui(ui, |ui| {
+                            for opt in [1u8, 2, 3] {
+                                if ui
+                                    .selectable_value(
+                                        &mut state.settings.editor_minimap_scale,
+                                        opt,
+                                        opt.to_string(),
+                                    )
+                                    .changed()
+                                {
+                                    changed = true;
+                                }
+                            }
+                        });
+                });
+
                 setting_row(ui, &p, "Editor: Format On Save", "Format a file on save.", |ui| {
                     if ui.checkbox(&mut state.settings.editor_format_on_save, "Enabled").changed() {
                         changed = true;

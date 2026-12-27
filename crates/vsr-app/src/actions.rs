@@ -213,11 +213,14 @@ pub fn execute_command(state: &mut VsrAppState, ctx: &Context, command_id: &str)
         "editor.action.triggerSuggest" => {
             if let Some(doc) = state.active_doc() {
                 if let Some(path) = &doc.path {
-                    let pos = doc.cursor_position();
-                    let lang = doc.language;
-                    let p = path.clone();
-                    state.lsp_host.ensure_started(lang);
-                    state.lsp_host.request_completion(&p, lang, pos);
+                    if let Some(pos) =
+                        crate::lsp_host::position_to_lsp(&doc.buffer, doc.cursor_position())
+                    {
+                        let lang = doc.language;
+                        let p = path.clone();
+                        state.lsp_host.ensure_started(lang);
+                        state.lsp_host.request_completion(&p, lang, pos);
+                    }
                 }
             }
         }
@@ -305,12 +308,12 @@ pub fn execute_command(state: &mut VsrAppState, ctx: &Context, command_id: &str)
             if let Some(doc) = state.active_doc() {
                 if let Some(path) = &doc.path {
                     if state.lsp_host.client(doc.language).is_some() {
-                        let p = path.clone();
-                        state.lsp_host.request_goto_definition(
-                            &p,
-                            doc.language,
-                            doc.cursor_position(),
-                        );
+                        if let Some(pos) =
+                            crate::lsp_host::position_to_lsp(&doc.buffer, doc.cursor_position())
+                        {
+                            let p = path.clone();
+                            state.lsp_host.request_goto_definition(&p, doc.language, pos);
+                        }
                     } else {
                         state.toast(
                             NotificationLevel::Info,
@@ -319,6 +322,30 @@ pub fn execute_command(state: &mut VsrAppState, ctx: &Context, command_id: &str)
                     }
                 }
             }
+        }
+        "editor.action.findReferences" => {
+            state.request_references();
+        }
+        "editor.action.rename" => {
+            let existing_name = state.rename_picker.as_ref().and_then(|picker| {
+                (picker.phase == crate::state::RenamePickerPhase::Input
+                    && !picker.new_name.trim().is_empty())
+                .then(|| picker.new_name.clone())
+            });
+            if let Some(new_name) = existing_name {
+                state.request_rename(new_name);
+            } else {
+                state.begin_rename();
+            }
+        }
+        "editor.action.quickFix" => {
+            state.request_code_actions();
+        }
+        "workbench.action.gotoSymbol" => {
+            state.request_document_symbols();
+        }
+        "editor.action.triggerSignatureHelp" => {
+            state.request_signature_help();
         }
         "git.refresh" => {
             state.spawn_git_status();

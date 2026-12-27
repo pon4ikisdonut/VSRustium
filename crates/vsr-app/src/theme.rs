@@ -1,11 +1,156 @@
 //! Maps `vsr-config::ColorTheme` into cached `egui::Color32` values, `egui::Visuals`,
 //! syntax token colors, and crisp language badges.
+//!
+//! Semantic token colors (`semanticTokenColors`) are resolved once per theme for
+//! every `(LanguageId, HighlightKind)` pair the syntax highlighter can actually
+//! emit. The highlighter's `HighlightSpan` carries only a normalized
+//! [`HighlightKind`] — no LSP token modifiers — so resolution always queries with
+//! an empty modifier list and modifier-qualified selectors (e.g.
+//! `variable.readonly`) intentionally never match. See [`semantic_token_type`].
+
+use std::collections::HashMap;
 
 use egui::{Color32, Context, CornerRadius, Stroke, Visuals};
-use vsr_config::{parse_hex_color, ColorTheme, Rgba, ThemeKind};
+use vsr_config::{parse_hex_color, ColorTheme, Rgba, SemanticTokenColor, ThemeKind};
 use vsr_core::{DiagnosticSeverity, LanguageId};
 use vsr_git::GitFileState;
 use vsr_syntax::HighlightKind;
+
+/// Every [`LanguageId`] variant, for pre-resolving semantic token colors.
+const ALL_LANGUAGES: &[LanguageId] = &[
+    LanguageId::Rust,
+    LanguageId::TypeScript,
+    LanguageId::JavaScript,
+    LanguageId::Tsx,
+    LanguageId::Jsx,
+    LanguageId::Json,
+    LanguageId::Jsonc,
+    LanguageId::Toml,
+    LanguageId::Yaml,
+    LanguageId::Python,
+    LanguageId::Go,
+    LanguageId::C,
+    LanguageId::Cpp,
+    LanguageId::Html,
+    LanguageId::Css,
+    LanguageId::Markdown,
+    LanguageId::Shell,
+    LanguageId::Sql,
+    LanguageId::PlainText,
+];
+
+/// Every [`HighlightKind`] variant, for pre-resolving semantic token colors.
+const ALL_HIGHLIGHT_KINDS: &[HighlightKind] = &[
+    HighlightKind::Keyword,
+    HighlightKind::ControlKeyword,
+    HighlightKind::Type,
+    HighlightKind::Function,
+    HighlightKind::Method,
+    HighlightKind::Variable,
+    HighlightKind::Parameter,
+    HighlightKind::Property,
+    HighlightKind::Field,
+    HighlightKind::Constant,
+    HighlightKind::Number,
+    HighlightKind::String,
+    HighlightKind::Escape,
+    HighlightKind::Comment,
+    HighlightKind::Operator,
+    HighlightKind::Punctuation,
+    HighlightKind::Attribute,
+    HighlightKind::Macro,
+    HighlightKind::Lifetime,
+    HighlightKind::Namespace,
+    HighlightKind::Tag,
+    HighlightKind::Regex,
+    HighlightKind::Embedded,
+    HighlightKind::Plain,
+];
+
+/// Maps a [`LanguageId`] to its VS Code language identifier (the same strings
+/// used by `semanticTokenColors` selectors such as `rust.variable`).
+#[must_use]
+pub const fn language_id_str(lang: LanguageId) -> &'static str {
+    match lang {
+        LanguageId::Rust => "rust",
+        LanguageId::TypeScript => "typescript",
+        LanguageId::JavaScript => "javascript",
+        LanguageId::Tsx => "typescriptreact",
+        LanguageId::Jsx => "javascriptreact",
+        LanguageId::Json => "json",
+        LanguageId::Jsonc => "jsonc",
+        LanguageId::Toml => "toml",
+        LanguageId::Yaml => "yaml",
+        LanguageId::Python => "python",
+        LanguageId::Go => "go",
+        LanguageId::C => "c",
+        LanguageId::Cpp => "cpp",
+        LanguageId::Html => "html",
+        LanguageId::Css => "css",
+        LanguageId::Markdown => "markdown",
+        LanguageId::Shell => "shellscript",
+        LanguageId::Sql => "sql",
+        LanguageId::PlainText => "plaintext",
+    }
+}
+
+/// Maps a [`HighlightKind`] to the LSP semantic token type a theme's
+/// `semanticTokenColors` selector would use for it.
+///
+/// This is a documented correspondence, not invented metadata: the highlighter
+/// only ever reports these kinds, and each mapping picks the standard LSP token
+/// type with the same meaning (`Field`/`Constant` have no dedicated LSP type, so
+/// they map to `property`/`variable` exactly as VS Code does). Kinds without a
+/// standard LSP token type (`Escape`, `Punctuation`, `Lifetime`, `Tag`,
+/// `Embedded`, `Plain`) return `None` and never receive semantic overrides.
+///
+/// Modifiers are never part of this mapping: `HighlightSpan` has no modifier
+/// information, so resolution uses an empty modifier set.
+#[must_use]
+pub const fn semantic_token_type(kind: HighlightKind) -> Option<&'static str> {
+    match kind {
+        HighlightKind::Keyword | HighlightKind::ControlKeyword => Some("keyword"),
+        HighlightKind::Type => Some("type"),
+        HighlightKind::Function => Some("function"),
+        HighlightKind::Method => Some("method"),
+        HighlightKind::Variable | HighlightKind::Constant => Some("variable"),
+        HighlightKind::Parameter => Some("parameter"),
+        HighlightKind::Property | HighlightKind::Field => Some("property"),
+        HighlightKind::Number => Some("number"),
+        HighlightKind::String => Some("string"),
+        HighlightKind::Comment => Some("comment"),
+        HighlightKind::Operator => Some("operator"),
+        HighlightKind::Attribute => Some("decorator"),
+        HighlightKind::Macro => Some("macro"),
+        HighlightKind::Namespace => Some("namespace"),
+        HighlightKind::Regex => Some("regexp"),
+        HighlightKind::Escape
+        | HighlightKind::Punctuation
+        | HighlightKind::Lifetime
+        | HighlightKind::Tag
+        | HighlightKind::Embedded
+        | HighlightKind::Plain => None,
+    }
+}
+
+/// Resolves a single semantic color override for `(language, token type)` with an
+/// empty modifier list. Returns `None` when no rule matches, when the matching
+/// rule is `null` (VS Code "clear": fall back to TextMate coloring), when the
+/// rule only sets `fontStyle` (styles are not rendered), or when the value is
+/// malformed.
+fn resolve_semantic_color32(
+    theme: &ColorTheme,
+    lang: LanguageId,
+    token_type: &str,
+) -> Option<Color32> {
+    match theme.semantic_token_color(Some(language_id_str(lang)), token_type, &[]) {
+        Some(SemanticTokenColor::Foreground(hex))
+        | Some(SemanticTokenColor::Settings { foreground: Some(hex), .. }) => {
+            parse_hex_color(&hex).map(rgba_to_color32)
+        }
+        _ => None,
+    }
+}
 
 /// Converts a hex color string to `Color32`, falling back to `fallback`.
 pub fn hex_to_color32(hex: &str, fallback: Color32) -> Color32 {
@@ -154,6 +299,14 @@ pub struct ThemePalette {
     pub tok_regex: Color32,
     pub tok_embedded: Color32,
     pub tok_plain: Color32,
+
+    /// Pre-resolved `semanticTokenColors` overrides keyed by `(language, kind)`.
+    ///
+    /// Populated by [`ThemePalette::from_theme`] via
+    /// [`ColorTheme::semantic_token_color`] with an empty modifier list (the
+    /// highlighter supplies no modifiers). A missing entry means no rule
+    /// matched, so rendering falls back to the regular TextMate token color.
+    semantic_colors: HashMap<(LanguageId, HighlightKind), Color32>,
 }
 
 impl ThemePalette {
@@ -174,6 +327,21 @@ impl ThemePalette {
         } else {
             Color32::from_rgba_unmultiplied(foreground.r(), foreground.g(), foreground.b(), 170)
         };
+
+        // Pre-resolve semantic token color overrides for every language/kind the
+        // highlighter can emit, so per-frame rendering does zero selector
+        // parsing. Modifiers are always empty (see module docs).
+        let mut semantic_colors = HashMap::new();
+        for &lang in ALL_LANGUAGES {
+            for &kind in ALL_HIGHLIGHT_KINDS {
+                let Some(token_type) = semantic_token_type(kind) else {
+                    continue;
+                };
+                if let Some(color) = resolve_semantic_color32(theme, lang, token_type) {
+                    semantic_colors.insert((lang, kind), color);
+                }
+            }
+        }
 
         Self {
             id: theme.id.clone(),
@@ -360,7 +528,25 @@ impl ThemePalette {
             tok_regex: hex_to_color32(&t.regex, foreground),
             tok_embedded: hex_to_color32(&t.embedded, foreground),
             tok_plain: hex_to_color32(&t.plain, foreground),
+            semantic_colors,
         }
+    }
+
+    /// Returns the pre-resolved `semanticTokenColors` override for a syntax
+    /// highlight `kind` in document language `lang`, if the theme defines one.
+    ///
+    /// `None` means no `semanticTokenColors` rule matched (including explicit
+    /// `null` clears and `fontStyle`-only rules); callers should then use
+    /// [`ThemePalette::highlight_color`]. Because the highlighter reports no
+    /// token modifiers, modifier-qualified selectors such as `variable.readonly`
+    /// never match — full LSP semantic-token parity is not possible with the
+    /// current highlighting data model.
+    pub fn semantic_highlight_color(
+        &self,
+        lang: LanguageId,
+        kind: HighlightKind,
+    ) -> Option<Color32> {
+        self.semantic_colors.get(&(lang, kind)).copied()
     }
 
     /// Maps a [`HighlightKind`] to its cached foreground color.
@@ -486,5 +672,171 @@ pub const fn language_badge(lang: LanguageId) -> (&'static str, Color32) {
         LanguageId::Shell => ("SH", Color32::from_rgb(0x89, 0xE0, 0x51)),
         LanguageId::Sql => ("SQ", Color32::from_rgb(0xE3, 0x8C, 0x00)),
         LanguageId::PlainText => ("TX", Color32::from_rgb(0x8C, 0x8C, 0x8C)),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn theme_with_semantic_rules(rules: &[(&str, serde_json::Value)]) -> ColorTheme {
+        let mut theme = ColorTheme::dark_modern();
+        theme.raw_semantic_token_colors =
+            rules.iter().map(|(selector, value)| ((*selector).to_owned(), value.clone())).collect();
+        theme
+    }
+
+    #[test]
+    fn language_ids_match_vscode_identifiers() {
+        assert_eq!(language_id_str(LanguageId::Rust), "rust");
+        assert_eq!(language_id_str(LanguageId::Tsx), "typescriptreact");
+        assert_eq!(language_id_str(LanguageId::Jsx), "javascriptreact");
+        assert_eq!(language_id_str(LanguageId::Shell), "shellscript");
+        assert_eq!(language_id_str(LanguageId::PlainText), "plaintext");
+    }
+
+    #[test]
+    fn semantic_token_type_mapping_is_conservative() {
+        assert_eq!(semantic_token_type(HighlightKind::Function), Some("function"));
+        assert_eq!(semantic_token_type(HighlightKind::Variable), Some("variable"));
+        // LSP has no dedicated field/constant token types; VS Code uses
+        // property/variable respectively.
+        assert_eq!(semantic_token_type(HighlightKind::Field), Some("property"));
+        assert_eq!(semantic_token_type(HighlightKind::Constant), Some("variable"));
+        assert_eq!(semantic_token_type(HighlightKind::Regex), Some("regexp"));
+        // Kinds without a standard LSP token type get no semantic override.
+        for kind in [
+            HighlightKind::Escape,
+            HighlightKind::Punctuation,
+            HighlightKind::Lifetime,
+            HighlightKind::Tag,
+            HighlightKind::Embedded,
+            HighlightKind::Plain,
+        ] {
+            assert_eq!(semantic_token_type(kind), None, "{kind:?} should not map");
+        }
+    }
+
+    #[test]
+    fn semantic_override_applied_for_matching_language_and_kind() {
+        let theme = theme_with_semantic_rules(&[("variable", json!("#FF0000"))]);
+        let palette = ThemePalette::from_theme(&theme);
+        let red = Color32::from_rgb(0xFF, 0x00, 0x00);
+        assert_eq!(
+            palette.semantic_highlight_color(LanguageId::Rust, HighlightKind::Variable),
+            Some(red)
+        );
+        assert_eq!(
+            palette.semantic_highlight_color(LanguageId::Python, HighlightKind::Variable),
+            Some(red),
+            "wildcard-language selector matches every language"
+        );
+        // Other kinds keep their regular TextMate colors.
+        assert_eq!(
+            palette.semantic_highlight_color(LanguageId::Rust, HighlightKind::Function),
+            None
+        );
+        assert_eq!(palette.tok_function, palette.highlight_color(HighlightKind::Function));
+    }
+
+    #[test]
+    fn semantic_override_language_specific_selector() {
+        let theme = theme_with_semantic_rules(&[("rust.variable", json!("#00FF00"))]);
+        let palette = ThemePalette::from_theme(&theme);
+        let green = Color32::from_rgb(0x00, 0xFF, 0x00);
+        assert_eq!(
+            palette.semantic_highlight_color(LanguageId::Rust, HighlightKind::Variable),
+            Some(green)
+        );
+        assert_eq!(
+            palette.semantic_highlight_color(LanguageId::Python, HighlightKind::Variable),
+            None
+        );
+    }
+
+    #[test]
+    fn semantic_settings_object_foreground_is_used() {
+        let theme = theme_with_semantic_rules(&[(
+            "function",
+            json!({ "foreground": "#123456", "fontStyle": "bold" }),
+        )]);
+        let palette = ThemePalette::from_theme(&theme);
+        assert_eq!(
+            palette.semantic_highlight_color(LanguageId::Rust, HighlightKind::Function),
+            Some(Color32::from_rgb(0x12, 0x34, 0x56))
+        );
+    }
+
+    #[test]
+    fn semantic_clear_fontstyle_only_and_malformed_values_fall_back() {
+        let theme = theme_with_semantic_rules(&[
+            ("comment", json!(null)),
+            ("number", json!({ "fontStyle": "italic" })),
+            ("string", json!(42)),
+            ("operator", json!("not-a-hex-color")),
+        ]);
+        let palette = ThemePalette::from_theme(&theme);
+        for kind in [
+            HighlightKind::Comment,
+            HighlightKind::Number,
+            HighlightKind::String,
+            HighlightKind::Operator,
+        ] {
+            assert_eq!(
+                palette.semantic_highlight_color(LanguageId::Rust, kind),
+                None,
+                "{kind:?} should fall back to TextMate coloring"
+            );
+        }
+    }
+
+    #[test]
+    fn semantic_modifier_selectors_resolve_with_empty_modifiers() {
+        // Documented limitation: HighlightSpan carries no LSP modifiers, so
+        // resolution always queries with an empty modifier set.
+        // A required-modifier selector (`variable.readonly`) can therefore
+        // never match:
+        let required = theme_with_semantic_rules(&[("variable.readonly", json!("#00FF00"))]);
+        let palette = ThemePalette::from_theme(&required);
+        assert_eq!(
+            palette.semantic_highlight_color(LanguageId::Rust, HighlightKind::Variable),
+            None
+        );
+        assert_eq!(
+            palette.semantic_highlight_color(LanguageId::Rust, HighlightKind::Constant),
+            None
+        );
+        // An excluded-modifier selector (`variable.!readonly`) does match,
+        // because the query genuinely has no `readonly` modifier — correct
+        // VS Code semantics for a modifier-less token.
+        let excluded = theme_with_semantic_rules(&[("variable.!readonly", json!("#0000FF"))]);
+        let palette = ThemePalette::from_theme(&excluded);
+        let blue = Color32::from_rgb(0x00, 0x00, 0xFF);
+        assert_eq!(
+            palette.semantic_highlight_color(LanguageId::Rust, HighlightKind::Variable),
+            Some(blue)
+        );
+        assert_eq!(
+            palette.semantic_highlight_color(LanguageId::Rust, HighlightKind::Constant),
+            Some(blue)
+        );
+    }
+
+    #[test]
+    fn builtin_themes_have_no_semantic_overrides() {
+        for theme in vsr_config::builtin_themes() {
+            let palette = ThemePalette::from_theme(&theme);
+            for &lang in ALL_LANGUAGES {
+                for &kind in ALL_HIGHLIGHT_KINDS {
+                    assert_eq!(
+                        palette.semantic_highlight_color(lang, kind),
+                        None,
+                        "builtin theme {} should not override {lang:?}/{kind:?}",
+                        theme.name
+                    );
+                }
+            }
+        }
     }
 }

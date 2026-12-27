@@ -1,18 +1,20 @@
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::Path;
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
-use std::time::Duration;
+use std::thread;
+use std::time::{Duration, Instant};
 use tempfile::TempDir;
 use vsr_core::AppPaths;
 use vsr_workspace::{
-    apply_workspace_replacements, atomic_write, check_external_modification, create_dir,
-    create_file, delete_entry, fuzzy_filter_files, index_workspace_files,
-    propagate_git_status_dirs, read_file_locked, read_modify_write_locked, rename_entry,
-    search_workspace, search_workspace_replace_preview, should_ignore_watch_path,
-    DeleteConfirmation, ExternalChangeStatus, FileSnapshot, FileTree, GlobFilter, RecentWorkspaces,
-    SearchOptions, WatchEventKind, WorkspaceError, WorkspaceWatcher,
+    apply_workspace_replacements, apply_workspace_replacements_checked, atomic_write,
+    check_external_modification, coordination_lock_path, create_dir, create_file, delete_entry,
+    fuzzy_filter_files, index_workspace_files, propagate_git_status_dirs, read_file_locked,
+    read_modify_write_locked, rename_entry, search_workspace, search_workspace_replace_preview,
+    should_ignore_watch_path, DeleteConfirmation, ExternalChangeStatus, FileLockGuard,
+    FileSnapshot, FileTree, GlobFilter, RecentWorkspaces, ReplaceFileOutcome, SearchOptions,
+    WatchEventKind, WorkspaceError, WorkspaceWatcher,
 };
 
 #[test]
@@ -359,4 +361,206 @@ fn workspace_replace_preview_and_apply_preserve_literal_and_regex_semantics() {
     assert_eq!(summary.replacements_applied, 1);
     assert_eq!(fs::read_to_string(&f2).expect("read f2"), "fn baz_bar() {}\n");
     assert_eq!(fs::read_to_string(&f3).expect("read f3"), "nothing matches here\n");
+}
+
+#[test]
+fn checked_replace_refuses_modified_and_deleted_expected_files() {
+    let dir = TempDir::new().expect("tempdir");
+    let root = dir.path();
+    let modified = root.join("modified.rs");
+    let deleted = root.join("deleted.rs");
+    let clean = root.join("clean.rs");
+
+    fs::write(&modified, "let old_val = 1;\n").expect("write modified");
+    fs::write(&deleted, "let old_val = 2;\n").expect("write deleted");
+    fs::write(&clean, "let old_val = 3;\n").expect("write clean");
+
+    // Simulate preview-time snapshots.
+    let mut expected = BTreeMap::new();
+    expected.insert(modified.clone(), FileSnapshot::capture(&modified).expect("snap modified"));
+    expected.insert(deleted.clone(), FileSnapshot::capture(&deleted).expect("snap deleted"));
+    expected.insert(clean.clone(), FileSnapshot::capture(&clean).expect("snap clean"));
+
+    // External changes after preview.
+    fs::write(&modified, "let old_val = 999;\n").expect("external modify");
+    fs::remove_file(&deleted).expect("external delete");
+
+    let opts = SearchOptions::literal("old_val");
+    let summary =
+        apply_workspace_replacements_checked(root, &opts, "new_val", &expected).expect("apply");
+
+    let outcome_of = |path: &Path| {
+        summary
+            .results
+            .iter()
+            .find(|r| r.path == path)
+            .expect("per-file result present")
+            .outcome
+            .clone()
+    };
+    assert!(matches!(outcome_of(&modified), ReplaceFileOutcome::Modified(_)));
+    assert_eq!(outcome_of(&deleted), ReplaceFileOutcome::Deleted);
+    assert!(matches!(outcome_of(&clean), ReplaceFileOutcome::Applied { replacements: 1 }));
+
+    // Externally modified content is untouched; the deleted file is NOT recreated.
+    assert_eq!(fs::read_to_string(&modified).expect("read modified"), "let old_val = 999;\n");
+    assert!(!deleted.exists());
+    assert_eq!(fs::read_to_string(&clean).expect("read clean"), "let new_val = 3;\n");
+    assert_eq!(summary.files_modified, 1);
+    assert_eq!(summary.replacements_applied, 1);
+}
+
+#[test]
+fn checked_replace_empty_match_regex_never_recreates_deleted_file() {
+    let dir = TempDir::new().expect("tempdir");
+    let root = dir.path();
+    let file = root.join("gone.rs");
+    fs::write(&file, "abc\n").expect("write");
+    let snap = FileSnapshot::capture(&file).expect("snap");
+    fs::remove_file(&file).expect("delete");
+
+    let mut expected = BTreeMap::new();
+    expected.insert(file.clone(), snap);
+
+    // `x*` matches the empty string, so a naive read-modify-write over missing content
+    // would recreate the file. The checked variant must refuse and report `Deleted`.
+    let opts = SearchOptions { query: "x*".to_owned(), is_regex: true, ..SearchOptions::default() };
+    let summary = apply_workspace_replacements_checked(root, &opts, "y", &expected).expect("apply");
+    assert_eq!(summary.results.len(), 1);
+    assert_eq!(summary.results[0].path, file);
+    assert_eq!(summary.results[0].outcome, ReplaceFileOutcome::Deleted);
+    assert!(!file.exists());
+    assert_eq!(summary.files_modified, 0);
+    assert_eq!(summary.replacements_applied, 0);
+}
+
+#[test]
+fn checked_replace_matches_preview_literal_and_regex_semantics() {
+    let dir = TempDir::new().expect("tempdir");
+    let root = dir.path();
+    let f1 = root.join("a.rs");
+    let f2 = root.join("b.rs");
+
+    fs::write(&f1, "let old_val = 1;\nlet old_val2 = old_val;\n").expect("write f1");
+    fs::write(&f2, "fn foo_bar() {}\n").expect("write f2");
+
+    // Literal apply does NOT expand `$1`, matching the preview.
+    let lit_opts =
+        SearchOptions { query: "old_val".to_owned(), whole_word: true, ..SearchOptions::default() };
+    let previews = search_workspace_replace_preview(root, &lit_opts, "new_$1").expect("preview");
+    assert_eq!(previews.len(), 2);
+
+    let mut expected = BTreeMap::new();
+    expected.insert(f1.clone(), FileSnapshot::capture(&f1).expect("snap f1"));
+    let summary = apply_workspace_replacements_checked(root, &lit_opts, "new_$1", &expected)
+        .expect("literal apply");
+    assert_eq!(summary.files_modified, 1);
+    assert_eq!(summary.replacements_applied, 2);
+    assert_eq!(
+        fs::read_to_string(&f1).expect("read f1"),
+        "let new_$1 = 1;\nlet old_val2 = new_$1;\n"
+    );
+    // b.rs had no literal match and was left untouched.
+    assert_eq!(fs::read_to_string(&f2).expect("read f2"), "fn foo_bar() {}\n");
+
+    // Regex apply expands `${1}` capture groups, matching the preview.
+    let re_opts = SearchOptions {
+        query: r"foo_(\w+)".to_owned(),
+        is_regex: true,
+        ..SearchOptions::default()
+    };
+    let previews =
+        search_workspace_replace_preview(root, &re_opts, "baz_${1}").expect("regex preview");
+    assert_eq!(previews.len(), 1);
+
+    let mut expected = BTreeMap::new();
+    expected.insert(f2.clone(), FileSnapshot::capture(&f2).expect("snap f2"));
+    let summary = apply_workspace_replacements_checked(root, &re_opts, "baz_${1}", &expected)
+        .expect("regex apply");
+    assert_eq!(summary.files_modified, 1);
+    assert_eq!(summary.replacements_applied, 1);
+    assert_eq!(fs::read_to_string(&f2).expect("read f2"), "fn baz_bar() {}\n");
+}
+
+#[test]
+fn checked_replace_leaves_unpreviewed_walked_files_untouched() {
+    let dir = TempDir::new().expect("tempdir");
+    let root = dir.path();
+    let previewed = root.join("previewed.rs");
+    let unpreviewed = root.join("unpreviewed.rs");
+
+    fs::write(&previewed, "old_val\n").expect("write previewed");
+    fs::write(&unpreviewed, "old_val\n").expect("write unpreviewed");
+
+    let mut expected = BTreeMap::new();
+    expected.insert(previewed.clone(), FileSnapshot::capture(&previewed).expect("snapshot"));
+
+    let summary = apply_workspace_replacements_checked(
+        root,
+        &SearchOptions::literal("old_val"),
+        "new_val",
+        &expected,
+    )
+    .expect("checked apply");
+
+    assert_eq!(summary.results.len(), 1);
+    assert_eq!(summary.results[0].path, previewed);
+    assert_eq!(fs::read_to_string(&previewed).expect("read previewed"), "new_val\n");
+    assert_eq!(
+        fs::read_to_string(&unpreviewed).expect("read unpreviewed"),
+        "old_val\n",
+        "a file absent from the preview snapshots must never be modified"
+    );
+    assert!(!summary.cancelled);
+}
+
+#[test]
+fn checked_replace_exposes_cancelled_partial_results() {
+    let dir = TempDir::new().expect("tempdir");
+    let root = dir.path();
+    let first = root.join("a.rs");
+    let second = root.join("b.rs");
+    let third = root.join("c.rs");
+
+    let mut expected = BTreeMap::new();
+    for file in [&first, &second, &third] {
+        fs::write(file, "old_val\n").expect("write expected file");
+        expected.insert(file.clone(), FileSnapshot::capture(file).expect("snapshot"));
+    }
+
+    let cancel = Arc::new(AtomicBool::new(false));
+    // Keep the checked operation from finishing while the test cancels it after the first write.
+    let second_lock =
+        FileLockGuard::lock_exclusive(&coordination_lock_path(&second)).expect("lock second");
+    let thread_root = root.to_path_buf();
+    let thread_expected = expected.clone();
+    let thread_cancel = Arc::clone(&cancel);
+    let handle = thread::spawn(move || {
+        let options = SearchOptions {
+            query: "old_val".to_owned(),
+            cancel: Some(thread_cancel),
+            ..SearchOptions::default()
+        };
+        apply_workspace_replacements_checked(&thread_root, &options, "new_val", &thread_expected)
+    });
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while fs::read_to_string(&first).expect("read first") != "new_val\n" {
+        assert!(Instant::now() < deadline, "first expected file was not processed");
+        thread::sleep(Duration::from_millis(10));
+    }
+    cancel.store(true, Ordering::SeqCst);
+    drop(second_lock);
+
+    let summary = handle.join().expect("checked replace thread").expect("checked apply");
+    assert!(summary.cancelled, "cancellation must be visible to the caller");
+    assert!(
+        summary.results.len() < expected.len(),
+        "a cancelled summary must contain only the completed partial results"
+    );
+    assert_eq!(
+        fs::read_to_string(&third).expect("read third"),
+        "old_val\n",
+        "processing must stop after cancellation"
+    );
 }

@@ -1,25 +1,37 @@
 //! Headless-constructible application state shared by the GUI loop and `--smoke-test`.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 use tokio::runtime::Runtime;
 use tokio::sync::mpsc;
-use vsr_config::{find_theme, ColorTheme, KeybindingMatcher, Settings};
-use vsr_core::{AppPaths, Diagnostic, DocumentId, LanguageId, LspServerState, NotificationLevel};
-use vsr_editor::{EditorDocument, FindOptions, GitDiffMarker};
+use vsr_config::{find_theme, ColorTheme, KeybindingMatcher, Settings, Snippet, SnippetContext};
+use vsr_core::{
+    AppPaths, Diagnostic, DocumentId, LanguageId, LspServerState, NotificationLevel, Position,
+    Range, TextEdit,
+};
+use vsr_editor::{EditorDocument, FindOptions, GitDiffMarker, TextBuffer};
 use vsr_git::{FileDiff, GitFileState, GitStatus, GutterMark, GutterMarkKind};
-use vsr_lsp::{discover_available_servers, DiscoveredServer, ExtensionRegistry};
+use vsr_lsp::{
+    discover_available_servers, DapLaunchConfig, DapScope, DapStackFrame, DapState, DapThread,
+    DapVariable, DiscoveredServer, ExtensionRegistry, LspCodeAction, LspDocumentSymbol,
+    LspLocation, LspSignatureHelp, LspWorkspaceEdit,
+};
 use vsr_syntax::SyntaxHighlighter;
 use vsr_terminal::TerminalManager;
 use vsr_workspace::{
-    FileTree, RecentWorkspaces, SearchSummary, WorkspaceWatcherHandle,
-    DEFAULT_MAX_RECENT_WORKSPACES,
+    apply_workspace_replacements_checked, check_external_modification,
+    search_workspace_replace_preview, CheckedReplaceApplySummary, ExternalChangeStatus,
+    FileSnapshot, FileTree, RecentWorkspaces, ReplacePreview, SearchOptions, SearchSummary,
+    WorkspaceWatcherHandle, DEFAULT_MAX_RECENT_WORKSPACES,
 };
 
 use crate::log_buffer::LogBuffer;
+use crate::snippets::{
+    apply_expansion, cycle_snippet_tabstop, find_snippet_match, SnippetCycleResult, SnippetSession,
+};
 use crate::theme::ThemePalette;
 
 /// Active view shown in the Primary Side Bar.
@@ -197,8 +209,42 @@ pub struct WorkspaceSearchState {
     pub running: bool,
     pub summary: SearchSummary,
     pub error: Option<String>,
-    pub cancel_flag: Option<Arc<AtomicBool>>,
+    /// Cancellation flag for the workspace search operation.
+    pub search_cancel_flag: Option<Arc<AtomicBool>>,
     pub last_generation: u64,
+    // Replace-in-Files
+    pub replace_text: String,
+    pub show_replace: bool,
+    pub replace_preview: Vec<ReplacePreview>,
+    pub replace_running: bool,
+    pub replace_applied: Option<CheckedReplaceApplySummary>,
+    pub replace_error: Option<String>,
+    pub replace_generation: u64,
+    /// Generation counter for the replace *apply* operation. Invalidating the
+    /// preview never bumps this counter, so an in-flight Replace All runs to
+    /// completion and its (possibly partial or cancelled) summary is always
+    /// surfaced instead of being silently dropped.
+    pub replace_apply_generation: u64,
+    /// Whether a replace apply is currently in flight.
+    pub replace_apply_running: bool,
+    /// Cancellation flag for the replace preview operation.
+    pub replace_preview_cancel_flag: Option<Arc<AtomicBool>>,
+    /// Cancellation flag for the replace apply operation.
+    pub replace_apply_cancel_flag: Option<Arc<AtomicBool>>,
+    /// File snapshots captured when the preview was generated, used as
+    /// `expected` snapshots for the checked apply.
+    pub expected_snapshots: BTreeMap<PathBuf, FileSnapshot>,
+}
+
+/// Non-destructive conflict state for a file that was modified/deleted externally.
+#[derive(Debug, Clone)]
+pub enum ConflictState {
+    /// File was modified externally; carries the fresh snapshot from disk.
+    Modified(FileSnapshot),
+    /// File was deleted externally.
+    Deleted,
+    /// An error occurred while checking the file state.
+    Error(String),
 }
 
 /// A transient toast / status message shown briefly.
@@ -212,22 +258,234 @@ pub struct StatusToast {
 /// Messages sent from background Tokio tasks back to the UI thread.
 pub enum AsyncMessage {
     FileIndexReady(Vec<PathBuf>),
-    SearchFinished { generation: u64, result: Result<SearchSummary, String> },
+    SearchFinished {
+        generation: u64,
+        result: Result<SearchSummary, String>,
+    },
+    ReplacePreviewFinished {
+        generation: u64,
+        result: Result<(Vec<ReplacePreview>, BTreeMap<PathBuf, FileSnapshot>), String>,
+    },
+    ReplaceApplied {
+        generation: u64,
+        result: Result<CheckedReplaceApplySummary, String>,
+    },
     GitRepoDiscovered(Option<PathBuf>),
     GitStatusReady(Result<GitStatus, String>),
     GitBranchesReady(Vec<vsr_git::BranchInfo>),
-    GitBlameReady { path: PathBuf, lines: Vec<vsr_git::BlameLine> },
-    GitDiffReady { path: PathBuf, rel_path: String, staged: bool, result: Result<FileDiff, String> },
-    GitGutterReady { path: PathBuf, marks: Vec<GutterMark> },
-    GitActionDone { ok: bool, message: String },
+    GitBlameReady {
+        path: PathBuf,
+        lines: Vec<vsr_git::BlameLine>,
+    },
+    GitDiffReady {
+        path: PathBuf,
+        rel_path: String,
+        staged: bool,
+        result: Result<FileDiff, String>,
+    },
+    GitGutterReady {
+        path: PathBuf,
+        marks: Vec<GutterMark>,
+    },
+    GitActionDone {
+        ok: bool,
+        message: String,
+    },
     WatcherChanged(Vec<PathBuf>),
-    LspStateChanged { language: LanguageId, state: LspServerState },
-    LspClientReady { language: LanguageId, server_name: String, client: Arc<vsr_lsp::LspClient> },
+    LspStateChanged {
+        language: LanguageId,
+        state: LspServerState,
+    },
+    LspClientReady {
+        language: LanguageId,
+        server_name: String,
+        client: Arc<vsr_lsp::LspClient>,
+    },
     LspDiagnosticsBatch(Vec<(PathBuf, Vec<Diagnostic>)>),
-    LspHoverReady { path: PathBuf, pos: vsr_core::Position, text: String },
-    LspCompletionReady { path: PathBuf, items: Vec<vsr_lsp::LspCompletionItem> },
+    LspHoverReady {
+        path: PathBuf,
+        pos: vsr_core::Position,
+        text: String,
+    },
+    LspCompletionReady {
+        path: PathBuf,
+        items: Vec<vsr_lsp::LspCompletionItem>,
+    },
     LspGotoDefReady(Option<vsr_lsp::LspLocation>),
-    LspFormattingReady { path: PathBuf, edits: Vec<vsr_core::TextEdit> },
+    LspFormattingReady {
+        path: PathBuf,
+        edits: Vec<vsr_core::TextEdit>,
+    },
+    LspSignatureHelpReady {
+        request_id: u64,
+        path: PathBuf,
+        document_version: u64,
+        result: Result<Option<LspSignatureHelp>, String>,
+    },
+    LspReferencesReady {
+        request_id: u64,
+        path: PathBuf,
+        document_version: u64,
+        result: Result<Vec<LspLocation>, String>,
+    },
+    LspRenameReady {
+        request_id: u64,
+        path: PathBuf,
+        document_version: u64,
+        new_name: String,
+        result: Result<Option<LspWorkspaceEdit>, String>,
+    },
+    LspCodeActionReady {
+        request_id: u64,
+        path: PathBuf,
+        document_version: u64,
+        result: Result<Vec<LspCodeAction>, String>,
+    },
+    LspDocumentSymbolReady {
+        request_id: u64,
+        path: PathBuf,
+        document_version: u64,
+        result: Result<Vec<LspDocumentSymbol>, String>,
+    },
+}
+
+/// The advanced LSP operation associated with a pending request.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LspRequestKind {
+    SignatureHelp,
+    References,
+    Rename,
+    CodeAction,
+    DocumentSymbol,
+}
+
+/// Metadata retained until an advanced LSP response arrives. `document_version`
+/// is the editor's monotonic `u64` version, not the wire `i32` version.
+#[derive(Debug, Clone)]
+pub struct PendingLspRequest {
+    pub request_id: u64,
+    pub kind: LspRequestKind,
+    pub path: PathBuf,
+    pub document_version: u64,
+    /// Versions of all open editors when the request was issued. Responses are
+    /// rejected if any of these documents changed while the request was running.
+    pub expected_versions: HashMap<PathBuf, u64>,
+    pub new_name: Option<String>,
+}
+
+/// A workspace edit whose ranges have been converted to editor coordinates and
+/// validated against a snapshot of every target document.
+#[derive(Debug, Clone, Default)]
+pub struct ValidatedWorkspaceEdit {
+    pub documents: Vec<ValidatedDocumentEdit>,
+}
+
+/// One validated document in a [`ValidatedWorkspaceEdit`].
+#[derive(Debug, Clone)]
+pub struct ValidatedDocumentEdit {
+    pub path: PathBuf,
+    pub expected_version: Option<u64>,
+    pub expected_snapshot: Option<FileSnapshot>,
+    pub original_text: String,
+    pub updated_text: String,
+    /// Editor-coordinate edits, retained for previews and tests.
+    pub edits: Vec<TextEdit>,
+}
+
+/// Signature-help response state for the next UI layer.
+#[derive(Debug, Clone)]
+pub struct SignatureHelpState {
+    pub request_id: u64,
+    pub path: PathBuf,
+    pub document_version: u64,
+    pub open: bool,
+    pub loading: bool,
+    pub help: Option<LspSignatureHelp>,
+    pub error: Option<String>,
+}
+
+/// References picker. Locations use editor (Unicode scalar) coordinates.
+#[derive(Debug, Clone)]
+pub struct ReferencesPickerState {
+    pub request_id: u64,
+    pub path: PathBuf,
+    pub document_version: u64,
+    pub loading: bool,
+    pub locations: Vec<LspLocation>,
+    pub error: Option<String>,
+}
+
+/// Rename input/loading/preview state. The optional edit is a validated plan;
+/// applying it revalidates the current buffers before changing anything.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RenamePickerPhase {
+    Input,
+    Loading,
+    Preview,
+}
+
+#[derive(Debug, Clone)]
+pub struct RenamePickerState {
+    pub path: PathBuf,
+    pub document_version: u64,
+    pub new_name: String,
+    pub request_id: Option<u64>,
+    pub phase: RenamePickerPhase,
+    pub edit: Option<ValidatedWorkspaceEdit>,
+    pub error: Option<String>,
+}
+
+/// A code action with any workspace edit already converted and validated.
+/// Command-only actions remain in this list with `edit == None` and their
+/// original command JSON in `command`.
+#[derive(Debug, Clone)]
+pub struct CodeActionItem {
+    pub title: String,
+    pub kind: Option<String>,
+    pub is_preferred: bool,
+    pub edit: Option<ValidatedWorkspaceEdit>,
+    pub command: Option<serde_json::Value>,
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+pub struct CodeActionPickerState {
+    pub request_id: u64,
+    pub path: PathBuf,
+    pub document_version: u64,
+    pub loading: bool,
+    pub actions: Vec<CodeActionItem>,
+    pub error: Option<String>,
+}
+
+/// Result of applying a code action. Command JSON is returned to the UI rather
+/// than discarded when an action has no workspace edit.
+#[derive(Debug, Clone, PartialEq)]
+pub enum CodeActionOutcome {
+    Applied,
+    CommandOnly(serde_json::Value),
+    AppliedAndCommand(serde_json::Value),
+}
+
+/// Document-symbol picker. Symbol ranges use editor (Unicode scalar) coordinates.
+#[derive(Debug, Clone)]
+pub struct DocumentSymbolPickerState {
+    pub request_id: u64,
+    pub path: PathBuf,
+    pub document_version: u64,
+    pub loading: bool,
+    pub symbols: Vec<LspDocumentSymbol>,
+    pub error: Option<String>,
+}
+
+struct ActiveLspContext {
+    path: PathBuf,
+    language: LanguageId,
+    version: u64,
+    buffer: TextBuffer,
+    cursor: Position,
+    selection: Range,
+    diagnostics: Vec<Diagnostic>,
 }
 
 /// Floating autocomplete popup state triggered by `Ctrl+Space` or `.`/`::`.
@@ -247,7 +505,7 @@ pub struct HoverPopupState {
     pub text: String,
 }
 
-/// Persistent Run & Debug panel state (wired to `vsr-lsp::DapSession` foundation).
+/// Persistent Run & Debug panel state (wired to live `DapHost` session).
 #[derive(Debug, Clone, Default)]
 pub struct DebugPanelState {
     pub selected_adapter: String,
@@ -256,6 +514,24 @@ pub struct DebugPanelState {
     pub status_message: String,
     pub running: bool,
     pub console_lines: Vec<String>,
+    /// Current REPL input text in the Debug Console.
+    pub console_input: String,
+    /// DAP session lifecycle state.
+    pub dap_state: Option<DapState>,
+    /// Current debug threads.
+    pub threads: Vec<DapThread>,
+    /// Currently selected thread ID.
+    pub selected_thread: Option<i64>,
+    /// Stack frames for the selected thread.
+    pub stack_frames: Vec<DapStackFrame>,
+    /// Currently selected stack frame ID.
+    pub selected_frame: Option<i64>,
+    /// Scopes for the selected frame.
+    pub scopes: Vec<DapScope>,
+    /// Variables keyed by variables_reference.
+    pub variables: HashMap<i64, Vec<DapVariable>>,
+    /// Expanded variable references (for nested display).
+    pub expanded_vars: std::collections::BTreeSet<i64>,
 }
 
 /// Full application state — decoupled from `eframe::App` so it can be constructed headlessly.
@@ -277,8 +553,10 @@ pub struct VsrAppState {
     pub recent_workspaces: RecentWorkspaces,
     pub watcher: Option<WorkspaceWatcherHandle>,
 
-    // Editor & syntax
+    // Editor, syntax & snippets
     pub highlighter: SyntaxHighlighter,
+    pub snippets: BTreeMap<String, Snippet>,
+    pub snippet_session: Option<SnippetSession>,
     pub tabs: Vec<EditorTab>,
     pub active_tab: Option<u64>,
     pub secondary_tab: Option<u64>,
@@ -292,6 +570,10 @@ pub struct VsrAppState {
     pub editor_focused: bool,
     pub cursor_blink_epoch: std::time::Instant,
     pub workspace_diagnostics: HashMap<PathBuf, Vec<Diagnostic>>,
+    /// Captured FileSnapshot for each open file path, used to detect external modifications.
+    pub file_snapshots: HashMap<PathBuf, FileSnapshot>,
+    /// Non-destructive conflict state for files modified/deleted externally.
+    pub conflict_states: HashMap<PathBuf, ConflictState>,
 
     // Layout chrome
     pub sidebar_visible: bool,
@@ -329,14 +611,31 @@ pub struct VsrAppState {
     // Terminal
     pub terminal_manager: TerminalManager,
     pub terminal_focused: bool,
+    /// Egui Id of the Debug Console REPL input while it is visible. Used to
+    /// derive actual REPL keyboard focus each frame (see `debug_console_focused`).
+    pub debug_console_repl_id: Option<egui::Id>,
+    /// Whether the Debug Console REPL input actually holds keyboard focus.
+    /// Derived from egui focus in `VsrApp::update` rather than inferred from the
+    /// visible panel tab, so `debugConsoleFocus` reflects reality and editor
+    /// shortcuts (F2, Ctrl+., references, ...) keep working while the Debug
+    /// Console tab is merely open.
+    pub debug_console_focused: bool,
     pub terminal_last_size: (u16, u16),
     pub terminal_selection: Option<TerminalSelection>,
     pub terminal_selecting: bool,
 
     // LSP, DAP & Extensions
     pub lsp_host: crate::lsp_host::LspHost,
+    pub dap_host: crate::dap_host::DapHost,
     pub completion_popup: CompletionPopupState,
     pub hover_popup: Option<HoverPopupState>,
+    /// Pending advanced LSP requests, keyed by the host-generated request ID.
+    pub pending_lsp_requests: HashMap<u64, PendingLspRequest>,
+    pub signature_help: Option<SignatureHelpState>,
+    pub references_picker: Option<ReferencesPickerState>,
+    pub rename_picker: Option<RenamePickerState>,
+    pub code_action_picker: Option<CodeActionPickerState>,
+    pub document_symbol_picker: Option<DocumentSymbolPickerState>,
     pub discovered_servers: Vec<DiscoveredServer>,
     pub lsp_states: HashMap<LanguageId, LspServerState>,
     pub debug: DebugPanelState,
@@ -349,6 +648,8 @@ pub struct VsrAppState {
     // Async bridge
     pub async_tx: mpsc::UnboundedSender<AsyncMessage>,
     pub async_rx: mpsc::UnboundedReceiver<AsyncMessage>,
+    pub dap_tx: mpsc::UnboundedSender<crate::dap_host::DapHostMessage>,
+    pub dap_rx: mpsc::UnboundedReceiver<crate::dap_host::DapHostMessage>,
     pub repaint_cb: Option<Arc<dyn Fn() + Send + Sync>>,
 }
 
@@ -392,6 +693,17 @@ impl VsrAppState {
             }
         }
 
+        let snippets = match vsr_config::load_snippets_dir(&paths.snippets_dir()) {
+            Ok(snippets) => {
+                log_buffer.push_info("snippets", format!("Loaded {} snippet(s)", snippets.len()));
+                snippets
+            }
+            Err(err) => {
+                log_buffer.push_error("snippets", format!("Snippet load error: {err}"));
+                BTreeMap::new()
+            }
+        };
+
         let recent_workspaces = RecentWorkspaces::load_or_default(&paths.recent_workspaces_path());
         let discovered_servers = discover_available_servers();
         let mut lsp_states = HashMap::new();
@@ -411,13 +723,15 @@ impl VsrAppState {
         let vscode_settings_detected = AppPaths::detect_vscode_settings();
 
         let (async_tx, async_rx) = mpsc::unbounded_channel();
+        let (dap_tx, dap_rx) = mpsc::unbounded_channel();
         let lsp_host = crate::lsp_host::LspHost::new(Arc::clone(&runtime), async_tx.clone());
+        let dap_host = crate::dap_host::DapHost::new(Arc::clone(&runtime), dap_tx.clone());
 
         let debug = DebugPanelState {
             selected_adapter: detect_default_dap_adapter(),
-            status_message: "Idle — DAP session foundation ready".to_owned(),
+            status_message: "Idle — DAP session ready".to_owned(),
             console_lines: vec![
-                "VSRustium Debug Console (DAP framing foundation)".to_owned(),
+                "VSRustium Debug Console (live DAP)".to_owned(),
                 "Configure a program path in Run & Debug and click Start.".to_owned(),
             ],
             ..DebugPanelState::default()
@@ -441,6 +755,8 @@ impl VsrAppState {
             watcher: None,
 
             highlighter: SyntaxHighlighter::new(),
+            snippets,
+            snippet_session: None,
             tabs: Vec::new(),
             active_tab: None,
             secondary_tab: None,
@@ -454,6 +770,8 @@ impl VsrAppState {
             editor_focused: true,
             cursor_blink_epoch: std::time::Instant::now(),
             workspace_diagnostics: HashMap::new(),
+            file_snapshots: HashMap::new(),
+            conflict_states: HashMap::new(),
 
             sidebar_visible: true,
             sidebar_width: 260.0,
@@ -486,13 +804,22 @@ impl VsrAppState {
 
             terminal_manager: TerminalManager::new(),
             terminal_focused: false,
+            debug_console_repl_id: None,
+            debug_console_focused: false,
             terminal_last_size: (24, 80),
             terminal_selection: None,
             terminal_selecting: false,
 
             lsp_host,
+            dap_host,
             completion_popup: CompletionPopupState::default(),
             hover_popup: None,
+            pending_lsp_requests: HashMap::new(),
+            signature_help: None,
+            references_picker: None,
+            rename_picker: None,
+            code_action_picker: None,
+            document_symbol_picker: None,
             discovered_servers,
             lsp_states,
             debug,
@@ -504,6 +831,8 @@ impl VsrAppState {
 
             async_tx,
             async_rx,
+            dap_tx,
+            dap_rx,
             repaint_cb: None,
         };
 
@@ -533,6 +862,7 @@ impl VsrAppState {
     /// Registers an optional repaint callback (called from background tasks/PTY threads).
     pub fn set_repaint_callback(&mut self, cb: Arc<dyn Fn() + Send + Sync>) {
         self.lsp_host.set_repaint_callback(Arc::clone(&cb));
+        self.dap_host.set_repaint_callback(Arc::clone(&cb));
         self.repaint_cb = Some(cb);
     }
 
@@ -579,6 +909,17 @@ impl VsrAppState {
             );
             return;
         }
+
+        // Invalidate any replace preview/apply state from a previous root.
+        self.invalidate_replace_preview();
+        // Also cancel any in-flight workspace search from a previous root.
+        if let Some(flag) = self.search.search_cancel_flag.take() {
+            flag.store(true, Ordering::Relaxed);
+        }
+        self.search.last_generation += 1;
+        self.search.running = false;
+        self.search.summary = SearchSummary::default();
+        self.search.error = None;
 
         let excludes = self.settings.active_exclude_globs();
         match FileTree::new(&canonical, &excludes) {
@@ -736,6 +1077,48 @@ impl VsrAppState {
         });
     }
 
+    /// Builds identical `SearchOptions` for search, preview, and apply.
+    /// The `cancel` flag is set by the caller.
+    pub fn build_search_options(&self, cancel: Option<Arc<AtomicBool>>) -> SearchOptions {
+        let include_globs = split_globs(&self.search.include_glob);
+        let mut exclude_globs = self.settings.active_exclude_globs();
+        exclude_globs.extend(split_globs(&self.search.exclude_glob));
+
+        SearchOptions {
+            query: self.search.query.clone(),
+            case_sensitive: self.search.case_sensitive,
+            whole_word: self.search.whole_word,
+            is_regex: self.search.use_regex,
+            include_globs,
+            exclude_globs,
+            cancel,
+            ..SearchOptions::default()
+        }
+    }
+
+    /// Invalidates any in-flight or displayed replace preview. Called when the
+    /// query, options, root, or replacement text changes.
+    ///
+    /// Only the replace *preview* is cancelled here. An in-flight Replace All
+    /// is deliberately allowed to run to completion: its apply generation and
+    /// cancel flag are left untouched so the final summary — including a
+    /// partial or `cancelled` one — is always surfaced instead of the message
+    /// being dropped by a generation mismatch. The busy flag stays set while an
+    /// apply is in flight so the sidebar keeps its inputs disabled.
+    pub fn invalidate_replace_preview(&mut self) {
+        self.search.replace_generation += 1;
+        if let Some(flag) = self.search.replace_preview_cancel_flag.take() {
+            flag.store(true, Ordering::Relaxed);
+        }
+        self.search.replace_preview.clear();
+        self.search.replace_applied = None;
+        self.search.replace_error = None;
+        self.search.expected_snapshots.clear();
+        if !self.search.replace_apply_running {
+            self.search.replace_running = false;
+        }
+    }
+
     /// Runs workspace-wide parallel content search on Tokio's blocking pool.
     pub fn trigger_workspace_search(&mut self) {
         let Some(root) = self.workspace_root.clone() else {
@@ -743,7 +1126,7 @@ impl VsrAppState {
             return;
         };
 
-        if let Some(prev) = self.search.cancel_flag.take() {
+        if let Some(prev) = self.search.search_cancel_flag.take() {
             prev.store(true, Ordering::Relaxed);
         }
 
@@ -755,26 +1138,13 @@ impl VsrAppState {
         }
 
         let cancel = Arc::new(AtomicBool::new(false));
-        self.search.cancel_flag = Some(Arc::clone(&cancel));
+        self.search.search_cancel_flag = Some(Arc::clone(&cancel));
         self.search.last_generation += 1;
         let generation = self.search.last_generation;
         self.search.running = true;
         self.search.error = None;
 
-        let include_globs = split_globs(&self.search.include_glob);
-        let mut exclude_globs = self.settings.active_exclude_globs();
-        exclude_globs.extend(split_globs(&self.search.exclude_glob));
-
-        let opts = vsr_workspace::SearchOptions {
-            query: self.search.query.clone(),
-            case_sensitive: self.search.case_sensitive,
-            whole_word: self.search.whole_word,
-            is_regex: self.search.use_regex,
-            include_globs,
-            exclude_globs,
-            cancel: Some(cancel),
-            ..vsr_workspace::SearchOptions::default()
-        };
+        let opts = self.build_search_options(Some(cancel));
 
         let tx = self.async_tx.clone();
         let repaint = self.repaint_cb.clone();
@@ -791,8 +1161,306 @@ impl VsrAppState {
         });
     }
 
+    /// Spawns an async workspace-wide replace preview. Captures FileSnapshots
+    /// for all previewed files so the apply can use checked replacements.
+    pub fn trigger_replace_preview(&mut self) {
+        let Some(root) = self.workspace_root.clone() else {
+            return;
+        };
+
+        if self.search.query.is_empty() {
+            self.search.replace_preview.clear();
+            self.search.replace_error = None;
+            return;
+        }
+
+        if let Some(prev) = self.search.replace_preview_cancel_flag.take() {
+            prev.store(true, Ordering::Relaxed);
+        }
+
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.search.replace_preview_cancel_flag = Some(Arc::clone(&cancel));
+        self.search.replace_generation += 1;
+        let generation = self.search.replace_generation;
+        self.search.replace_running = true;
+        self.search.replace_error = None;
+        self.search.replace_applied = None;
+
+        let opts = self.build_search_options(Some(cancel));
+        let replacement = self.search.replace_text.clone();
+
+        let tx = self.async_tx.clone();
+        let repaint = self.repaint_cb.clone();
+        self.runtime.spawn(async move {
+            let res = tokio::task::spawn_blocking(move || {
+                let previews = search_workspace_replace_preview(&root, &opts, &replacement)
+                    .map_err(|e| e.to_string())?;
+                // Capture expected snapshots at preview computation time,
+                // not at message-drain time.
+                let mut snapshots = BTreeMap::new();
+                for preview in &previews {
+                    if let Ok(snap) = FileSnapshot::capture(&preview.path) {
+                        snapshots.insert(preview.path.clone(), snap);
+                    }
+                }
+                Ok::<_, String>((previews, snapshots))
+            })
+            .await
+            .map_err(|e| e.to_string())
+            .and_then(|r| r);
+            let _ = tx.send(AsyncMessage::ReplacePreviewFinished { generation, result: res });
+            if let Some(cb) = &repaint {
+                cb();
+            }
+        });
+    }
+
+    /// Spawns an async workspace-wide replace apply using checked replacements
+    /// with expected snapshots captured at preview time.
+    ///
+    /// Conservatively refuses to apply while any dirty editor under the root exists.
+    pub fn trigger_replace_all(&mut self) {
+        let Some(root) = self.workspace_root.clone() else {
+            return;
+        };
+
+        // Conservatively refuse while any dirty editor is open under the root.
+        if self.has_dirty_editor_under_root() {
+            self.search.replace_error = Some(
+                "Cannot replace while dirty editors are open. Save or close them first.".to_owned(),
+            );
+            return;
+        }
+
+        if self.search.query.is_empty() || self.search.replace_preview.is_empty() {
+            self.search.replace_error =
+                Some("Run a preview first; there is nothing to apply.".to_owned());
+            return;
+        }
+
+        // Never supersede an in-flight apply: its ReplaceApplied message must
+        // always be surfaced, even when it reports a partial/cancelled apply.
+        if self.search.replace_apply_running {
+            self.search.replace_error = Some("A replace apply is already in progress.".to_owned());
+            return;
+        }
+
+        if let Some(prev) = self.search.replace_apply_cancel_flag.take() {
+            prev.store(true, Ordering::Relaxed);
+        }
+
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.search.replace_apply_cancel_flag = Some(Arc::clone(&cancel));
+        self.search.replace_apply_generation += 1;
+        let generation = self.search.replace_apply_generation;
+        self.search.replace_apply_running = true;
+        self.search.replace_running = true;
+        self.search.replace_error = None;
+
+        let opts = self.build_search_options(Some(cancel));
+        let replacement = self.search.replace_text.clone();
+        let expected = self.search.expected_snapshots.clone();
+
+        let tx = self.async_tx.clone();
+        let repaint = self.repaint_cb.clone();
+        self.runtime.spawn(async move {
+            let res = tokio::task::spawn_blocking(move || {
+                apply_workspace_replacements_checked(&root, &opts, &replacement, &expected)
+            })
+            .await
+            .map_err(|e| e.to_string())
+            .and_then(|r| r.map_err(|e| e.to_string()));
+            let _ = tx.send(AsyncMessage::ReplaceApplied { generation, result: res });
+            if let Some(cb) = &repaint {
+                cb();
+            }
+        });
+    }
+
+    /// Returns `true` if any open editor tab under the workspace root is dirty.
+    pub fn has_dirty_editor_under_root(&self) -> bool {
+        let Some(root) = &self.workspace_root else {
+            return false;
+        };
+        self.tabs.iter().any(|tab| {
+            if !tab.is_dirty() {
+                return false;
+            }
+            match tab.file_path() {
+                Some(p) => p.starts_with(root),
+                None => true, // untitled buffers are conservatively treated as under-root
+            }
+        })
+    }
+
+    /// Captures a FileSnapshot for `path` and stores it. Called when opening files.
+    pub fn capture_file_snapshot(&mut self, path: &Path) {
+        if let Ok(snapshot) = FileSnapshot::capture(path) {
+            self.file_snapshots.insert(path.to_path_buf(), snapshot);
+            self.conflict_states.remove(path);
+        }
+    }
+
+    /// Refreshes the stored FileSnapshot for `path` after a successful save.
+    pub fn refresh_file_snapshot(&mut self, path: &Path) {
+        self.capture_file_snapshot(path);
+    }
+
+    /// Removes the snapshot and conflict state for a closed file.
+    pub fn remove_file_snapshot(&mut self, path: &Path) {
+        self.file_snapshots.remove(path);
+        self.conflict_states.remove(path);
+    }
+
+    /// Checks whether `path` has been modified or deleted externally relative to
+    /// its captured snapshot. Updates `conflict_states` accordingly.
+    /// Returns `true` if a conflict was detected.
+    pub fn check_file_conflict(&mut self, path: &Path) -> bool {
+        let Some(snapshot) = self.file_snapshots.get(path).copied() else {
+            return false;
+        };
+        match check_external_modification(path, &snapshot) {
+            Ok(ExternalChangeStatus::Unchanged) => {
+                self.conflict_states.remove(path);
+                false
+            }
+            Ok(ExternalChangeStatus::Modified(fresh)) => {
+                self.conflict_states.insert(path.to_path_buf(), ConflictState::Modified(fresh));
+                true
+            }
+            Ok(ExternalChangeStatus::Deleted) => {
+                self.conflict_states.insert(path.to_path_buf(), ConflictState::Deleted);
+                true
+            }
+            Err(err) => {
+                self.conflict_states
+                    .insert(path.to_path_buf(), ConflictState::Error(err.to_string()));
+                true
+            }
+        }
+    }
+
+    /// Checks all open file paths for external modifications. Called from WatcherChanged.
+    pub fn check_open_file_conflicts(&mut self, changed_paths: &[PathBuf]) {
+        let open_paths: Vec<PathBuf> =
+            self.tabs.iter().filter_map(|t| t.file_path().map(Path::to_path_buf)).collect();
+        for path in &open_paths {
+            // Only check files that were actually changed by the watcher, or all open files
+            // if the watcher batch is empty (conservative).
+            if changed_paths.is_empty() || changed_paths.iter().any(|p| p == path) {
+                self.check_file_conflict(path);
+            }
+        }
+    }
+
+    /// Reloads a clean (non-dirty) buffer from disk. Never auto-reloads dirty content.
+    /// Returns `true` if the reload succeeded.
+    pub fn reload_clean_buffer(&mut self, path: &Path) -> bool {
+        // Find the tab for this path
+        let Some(tab_idx) = self.tabs.iter().position(|t| t.file_path() == Some(path)) else {
+            return false;
+        };
+        // Never reload dirty buffers
+        if self.tabs[tab_idx].is_dirty() {
+            return false;
+        }
+        let Ok(bytes) = std::fs::read(path) else {
+            return false;
+        };
+        let doc_id = {
+            let TabContent::Editor(doc) = &mut self.tabs[tab_idx].content else {
+                return false;
+            };
+            doc.id
+        };
+        let mut new_doc = EditorDocument::from_bytes(doc_id, Some(path.to_path_buf()), &bytes);
+        // Preserve settings
+        if let TabContent::Editor(doc) = &mut self.tabs[tab_idx].content {
+            new_doc.tab_size = doc.tab_size;
+            new_doc.insert_spaces = doc.insert_spaces;
+            new_doc.auto_closing_brackets = doc.auto_closing_brackets;
+            // LSP versions must stay monotonic across the reload: the server has
+            // already seen `doc.version`, so the reloaded buffer continues at
+            // `doc.version + 1` instead of restarting at 1 (which would regress
+            // the wire version and desync the server, e.g. after Replace All).
+            new_doc.version = doc.version.saturating_add(1);
+        }
+        self.tabs[tab_idx].content = TabContent::Editor(Box::new(new_doc));
+        self.capture_file_snapshot(path);
+        self.invalidate_snippet_session();
+        let (lang, version, text) = {
+            let TabContent::Editor(doc) = &self.tabs[tab_idx].content else {
+                return false;
+            };
+            (doc.language, doc.version as i32, doc.buffer.text())
+        };
+        self.lsp_host.did_change(path, lang, version, text);
+        true
+    }
+
+    /// Returns the conflict state for `path`, if any.
+    pub fn conflict_state(&self, path: &Path) -> Option<&ConflictState> {
+        self.conflict_states.get(path)
+    }
+
+    /// Clears the conflict state for `path` (e.g. after user confirmation to overwrite).
+    pub fn clear_conflict(&mut self, path: &Path) {
+        self.conflict_states.remove(path);
+    }
+
+    /// Explicitly allows overwriting a file that was modified externally.
+    /// Refreshes the snapshot to the current on-disk state and clears the
+    /// conflict so the next save will proceed. Only applicable for `Modified`
+    /// conflicts (not `Deleted` or `Error`).
+    pub fn overwrite_conflict_anyway(&mut self, path: &Path) -> bool {
+        match self.conflict_states.get(path) {
+            Some(ConflictState::Modified(_)) => {
+                // Refresh snapshot to current disk state so save proceeds.
+                self.capture_file_snapshot(path);
+                self.conflict_states.remove(path);
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// Reloads clean (non-dirty) open buffers that were modified by a workspace apply.
+    /// Only reloads buffers whose paths appear in the apply summary with an
+    /// `Applied` outcome. Never touches dirty buffers.
+    fn reload_clean_buffers_after_apply(&mut self, summary: &CheckedReplaceApplySummary) {
+        let modified_paths: std::collections::BTreeSet<PathBuf> = summary
+            .results
+            .iter()
+            .filter(|r| matches!(r.outcome, vsr_workspace::ReplaceFileOutcome::Applied { .. }))
+            .map(|r| r.path.clone())
+            .collect();
+        let paths: Vec<PathBuf> = self
+            .tabs
+            .iter()
+            .filter_map(|t| {
+                let path = t.file_path()?.to_path_buf();
+                if !t.is_dirty() && modified_paths.contains(&path) {
+                    Some(path)
+                } else {
+                    None
+                }
+            })
+            .collect();
+        for path in paths {
+            self.reload_clean_buffer(&path);
+        }
+    }
+
+    /// Respawns the file index if a workspace root is set.
+    fn spawn_file_index_if_root(&self) {
+        if let Some(root) = &self.workspace_root {
+            self.spawn_file_index(root);
+        }
+    }
+
     /// Creates a new untitled editor tab and activates it.
     pub fn new_untitled_tab(&mut self) -> u64 {
+        self.invalidate_snippet_session();
         let doc_id = DocumentId(self.next_doc_id);
         self.next_doc_id += 1;
         let name = format!("Untitled-{}", self.next_untitled_num);
@@ -820,6 +1488,7 @@ impl VsrAppState {
             matches!(&tab.content, TabContent::Editor(doc) if doc.path.as_deref() == Some(canonical.as_path()))
         }) {
             let id = existing.id;
+            self.invalidate_snippet_session();
             self.active_tab = Some(id);
             self.editor_focused = true;
             return Some(id);
@@ -854,9 +1523,11 @@ impl VsrAppState {
         let doc_lang = doc.language;
         let doc_ver = doc.version as i32;
         let doc_text = doc.buffer.text();
+        self.invalidate_snippet_session();
         self.tabs.push(EditorTab { id: tab_id, content: TabContent::Editor(Box::new(doc)) });
         self.active_tab = Some(tab_id);
         self.editor_focused = true;
+        self.capture_file_snapshot(&canonical);
         self.spawn_git_gutter(&canonical);
         self.lsp_host.ensure_started(doc_lang);
         self.lsp_host.did_open(&canonical, doc_lang, doc_ver, doc_text);
@@ -883,6 +1554,7 @@ impl VsrAppState {
 
     /// Opens or focuses the interactive Settings tab.
     pub fn open_settings_tab(&mut self) {
+        self.invalidate_snippet_session();
         if let Some(existing) = self.tabs.iter().find(|t| matches!(t.content, TabContent::Settings))
         {
             self.active_tab = Some(existing.id);
@@ -898,6 +1570,7 @@ impl VsrAppState {
 
     /// Opens or focuses a Git diff tab.
     pub fn open_diff_tab(&mut self, path: PathBuf, rel_path: String, staged: bool, diff: FileDiff) {
+        self.invalidate_snippet_session();
         if let Some(existing) = self.tabs.iter_mut().find(|t| {
             matches!(&t.content, TabContent::Diff { rel_path: r, staged: s, .. } if r == &rel_path && *s == staged)
         }) {
@@ -914,6 +1587,9 @@ impl VsrAppState {
 
     /// Closes a tab immediately, updating active and secondary pane selections.
     pub fn close_tab(&mut self, tab_id: u64) {
+        if self.active_tab == Some(tab_id) || self.secondary_tab == Some(tab_id) {
+            self.invalidate_snippet_session();
+        }
         let Some(pos) = self.tabs.iter().position(|t| t.id == tab_id) else {
             return;
         };
@@ -921,6 +1597,7 @@ impl VsrAppState {
         if let TabContent::Editor(doc) = removed.content {
             if let Some(path) = &doc.path {
                 self.lsp_host.did_close(path, doc.language);
+                self.remove_file_snapshot(path);
             }
             self.highlighter.remove_document(doc.id);
         }
@@ -949,6 +1626,7 @@ impl VsrAppState {
 
     /// Closes all tabs except `keep_id` (skipping dirty tabs by prompting only if needed).
     pub fn close_other_tabs(&mut self, keep_id: u64) {
+        self.invalidate_snippet_session();
         let ids: Vec<u64> =
             self.tabs.iter().filter(|t| t.id != keep_id && !t.is_dirty()).map(|t| t.id).collect();
         for id in ids {
@@ -1009,19 +1687,227 @@ impl VsrAppState {
         }
     }
 
+    /// Ends snippet tabstop navigation without changing the document.
+    pub fn invalidate_snippet_session(&mut self) {
+        self.snippet_session = None;
+    }
+
+    /// Called after an editor edit to reconcile the active snippet session.
+    ///
+    /// If the edit was within the active tabstop, the session remains alive with
+    /// shifted tabstop offsets. Otherwise, the session is invalidated.
+    /// `cursors_before` must be the cursor state immediately before the edit.
+    pub fn update_snippet_session_after_edit(
+        &mut self,
+        tab_idx: usize,
+        cursors_before: &[vsr_editor::Cursor],
+    ) {
+        let Some(mut session) = self.snippet_session.take() else {
+            return;
+        };
+        let Some(tab) = self.tabs.get(tab_idx) else {
+            self.snippet_session = Some(session);
+            return;
+        };
+        if self.active_tab != Some(tab.id) || tab.id != session.tab_id {
+            return; // Session is for a different tab; drop it.
+        }
+        let TabContent::Editor(doc) = &tab.content else {
+            return; // Not an editor tab; drop the session.
+        };
+        if session.on_edit(doc, cursors_before) {
+            self.snippet_session = Some(session);
+        }
+        // If on_edit returns false, the session is dropped (invalidated).
+    }
+
+    /// Validates that a snippet session still belongs to the given tab and
+    /// document. Version and cursor mismatches are handled by edit
+    /// reconciliation (`update_snippet_session_after_edit` and
+    /// `cycle_snippet_tabstop`), not by invalidation here.
+    pub fn validate_snippet_session(&mut self, tab_idx: usize) {
+        let Some(session) = self.snippet_session.clone() else {
+            return;
+        };
+        let valid = self.tabs.get(tab_idx).is_some_and(|tab| {
+            if self.active_tab != Some(tab.id) || tab.id != session.tab_id {
+                return false;
+            }
+            match &tab.content {
+                TabContent::Editor(doc) => doc.id == session.doc_id,
+                _ => false,
+            }
+        });
+        if !valid {
+            self.snippet_session = None;
+        }
+    }
+
+    /// Validates the session belonging to the currently active tab. This is
+    /// called before each UI frame so direct tab-switch code cannot leave a
+    /// stale session behind.
+    pub fn validate_active_snippet_session(&mut self) {
+        let Some(session) = self.snippet_session.clone() else {
+            return;
+        };
+        if self.active_tab != Some(session.tab_id) {
+            self.snippet_session = None;
+            return;
+        }
+        let Some(tab_idx) = self.tabs.iter().position(|tab| tab.id == session.tab_id) else {
+            self.snippet_session = None;
+            return;
+        };
+        self.validate_snippet_session(tab_idx);
+    }
+
+    /// Handles Tab/Shift+Tab for snippet expansion or tabstop navigation.
+    /// Returns `false` when the editor should perform its normal indent/dedent.
+    pub fn handle_snippet_tab(&mut self, tab_idx: usize, reverse: bool) -> bool {
+        self.handle_snippet_tab_with_clipboard(tab_idx, reverse, "")
+    }
+
+    /// Handles Tab with clipboard text available to `$CLIPBOARD` expansion.
+    pub fn handle_snippet_tab_with_clipboard(
+        &mut self,
+        tab_idx: usize,
+        reverse: bool,
+        clipboard: &str,
+    ) -> bool {
+        self.validate_snippet_session(tab_idx);
+        if self.completion_popup.open && !self.completion_popup.items.is_empty() {
+            return false;
+        }
+        let Some(tab_id) = self.tabs.get(tab_idx).map(|tab| tab.id) else {
+            return false;
+        };
+        if self.active_tab != Some(tab_id) {
+            self.snippet_session = None;
+            return false;
+        }
+
+        if let Some(mut session) = self.snippet_session.take() {
+            let result = {
+                let Some(TabContent::Editor(doc)) =
+                    self.tabs.get_mut(tab_idx).map(|tab| &mut tab.content)
+                else {
+                    return false;
+                };
+                cycle_snippet_tabstop(&mut session, doc, reverse)
+            };
+            return match result {
+                SnippetCycleResult::Moved => {
+                    self.snippet_session = Some(session);
+                    true
+                }
+                SnippetCycleResult::Finished => {
+                    self.snippet_session = None;
+                    true
+                }
+                SnippetCycleResult::Fallback => {
+                    self.snippet_session = None;
+                    false
+                }
+            };
+        }
+
+        // Shift+Tab is only for navigating an existing snippet backwards.
+        // With no active session it must retain the editor's dedent behavior.
+        if reverse {
+            return false;
+        }
+
+        let (matched, line_start_char, ctx) = {
+            let Some(tab) = self.tabs.get(tab_idx) else {
+                return false;
+            };
+            let TabContent::Editor(doc) = &tab.content else {
+                return false;
+            };
+            let cursor = doc.primary_cursor();
+            if doc.cursors.len() != 1 || !cursor.is_collapsed() {
+                return false;
+            }
+            let position = doc.cursor_position();
+            let line = doc.buffer.line_content(position.line);
+            let line_start_char = doc.buffer.line_to_char(position.line);
+            let Some(matched) =
+                find_snippet_match(&self.snippets, &line, position.character, doc.language)
+            else {
+                return false;
+            };
+            let ctx = SnippetContext::from_file(
+                doc.path.as_deref(),
+                position.line.saturating_add(1),
+                clipboard,
+            );
+            (matched, line_start_char, ctx)
+        };
+
+        let session = {
+            let Some(TabContent::Editor(doc)) =
+                self.tabs.get_mut(tab_idx).map(|tab| &mut tab.content)
+            else {
+                return false;
+            };
+            apply_expansion(doc, tab_id, &matched, line_start_char, &ctx)
+        };
+        let Some(session) = session else {
+            return false;
+        };
+        self.snippet_session = if session.tabstops.is_empty() { None } else { Some(session) };
+        true
+    }
+
     /// Saves a tab's document atomically using `vsr-workspace::atomic_write`.
+    ///
+    /// Before saving, checks for external modification. If the file was modified
+    /// or deleted externally, blocks the overwrite and sets a conflict state.
     pub fn save_tab(&mut self, tab_id: u64) -> bool {
         let trim_trailing =
             self.settings.files_trim_trailing_whitespace || self.settings.editor_format_on_save;
         let final_newline = self.settings.files_insert_final_newline;
 
+        // Extract path and display name without holding a borrow across conflict checks
+        let (path, name) = {
+            let Some(tab) = self.tabs.iter().find(|t| t.id == tab_id) else {
+                return false;
+            };
+            let TabContent::Editor(doc) = &tab.content else {
+                return false;
+            };
+            let Some(path) = doc.path.clone() else {
+                return false;
+            };
+            (path, doc.display_name())
+        };
+
+        // Check for external modification before saving. If there's no snapshot
+        // (e.g. file was never captured), capture one now.
+        if !self.file_snapshots.contains_key(&path) {
+            self.capture_file_snapshot(&path);
+        }
+        if self.check_file_conflict(&path) {
+            let conflict_msg = match self.conflict_states.get(&path) {
+                Some(ConflictState::Modified(_)) => {
+                    format!("{name} was modified externally. Reload or confirm overwrite.")
+                }
+                Some(ConflictState::Deleted) => {
+                    format!("{name} was deleted externally. Cannot save over a deleted file.")
+                }
+                Some(ConflictState::Error(e)) => {
+                    format!("{name}: conflict check failed: {e}")
+                }
+                None => format!("{name}: external modification detected."),
+            };
+            self.toast(NotificationLevel::Error, conflict_msg);
+            return false;
+        }
+
         let Some(tab) = self.tabs.iter_mut().find(|t| t.id == tab_id) else {
             return false;
         };
         let TabContent::Editor(doc) = &mut tab.content else {
-            return false;
-        };
-        let Some(path) = doc.path.clone() else {
             return false;
         };
 
@@ -1033,9 +1919,9 @@ impl VsrAppState {
         match vsr_workspace::atomic_write(&path, &bytes) {
             Ok(()) => {
                 doc.mark_saved();
-                let name = doc.display_name();
                 let lang = doc.language;
                 self.toast(NotificationLevel::Info, format!("Saved {name}"));
+                self.refresh_file_snapshot(&path);
                 self.lsp_host.did_save(&path, lang);
                 self.spawn_git_status();
                 self.spawn_git_gutter(&path);
@@ -1064,6 +1950,7 @@ impl VsrAppState {
                 doc.mark_saved();
                 let name = doc.display_name();
                 self.toast(NotificationLevel::Info, format!("Saved {name}"));
+                self.refresh_file_snapshot(&dest);
                 self.spawn_git_status();
                 self.spawn_git_gutter(&dest);
                 true
@@ -1096,6 +1983,18 @@ impl VsrAppState {
 
     /// Synchronizes tab size, spaces, and auto-closing brackets to open editor tabs.
     pub fn apply_settings_to_open_docs(&mut self) {
+        // Settings changes (e.g. exclude globs) affect search/replace results,
+        // so invalidate any stale replace preview/apply state.
+        self.invalidate_replace_preview();
+        // Also cancel any in-flight workspace search since exclude globs changed.
+        if let Some(flag) = self.search.search_cancel_flag.take() {
+            flag.store(true, Ordering::Relaxed);
+        }
+        self.search.last_generation += 1;
+        self.search.running = false;
+        self.search.summary = SearchSummary::default();
+        self.search.error = None;
+
         for tab in &mut self.tabs {
             if let TabContent::Editor(doc) = &mut tab.content {
                 doc.tab_size = self.settings.editor_tab_size;
@@ -1114,8 +2013,579 @@ impl VsrAppState {
         }
     }
 
+    fn active_lsp_context(&self) -> Option<ActiveLspContext> {
+        let doc = self.active_doc()?;
+        let selection = doc
+            .core_selections()
+            .first()
+            .map(|selection| selection.range())
+            .unwrap_or_else(|| Range::empty_at(doc.cursor_position()));
+        Some(ActiveLspContext {
+            path: doc.path.clone()?,
+            language: doc.language,
+            version: doc.version,
+            buffer: doc.buffer.clone(),
+            cursor: doc.cursor_position(),
+            selection,
+            diagnostics: doc.diagnostics.clone(),
+        })
+    }
+
+    fn open_document_versions(&self) -> HashMap<PathBuf, u64> {
+        self.tabs
+            .iter()
+            .filter_map(|tab| match &tab.content {
+                TabContent::Editor(doc) => {
+                    doc.path.as_ref().map(|path| (path.clone(), doc.version))
+                }
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn prepare_pending_request(
+        &mut self,
+        kind: LspRequestKind,
+        path: &Path,
+    ) -> HashMap<PathBuf, u64> {
+        // Only the newest request of a given kind/path can drive its picker.
+        self.pending_lsp_requests
+            .retain(|_, pending| !(pending.kind == kind && pending.path == path));
+        self.open_document_versions()
+    }
+
+    fn wire_version(version: u64) -> i32 {
+        i32::try_from(version).unwrap_or(i32::MAX)
+    }
+
+    /// Requests signature help for the active editor. The cursor is converted
+    /// from scalar columns to UTF-16 before crossing the LSP client boundary.
+    pub fn request_signature_help(&mut self) -> Option<u64> {
+        let context = self.active_lsp_context()?;
+        let Some(pos) = crate::lsp_host::position_to_lsp(&context.buffer, context.cursor) else {
+            self.toast(NotificationLevel::Error, "Signature help position is outside the document");
+            return None;
+        };
+        self.lsp_host.ensure_started(context.language);
+        let expected_versions =
+            self.prepare_pending_request(LspRequestKind::SignatureHelp, &context.path);
+        let request_id = self.lsp_host.request_signature_help(
+            &context.path,
+            context.language,
+            pos,
+            context.version,
+        );
+        self.pending_lsp_requests.insert(
+            request_id,
+            PendingLspRequest {
+                request_id,
+                kind: LspRequestKind::SignatureHelp,
+                path: context.path.clone(),
+                document_version: context.version,
+                expected_versions,
+                new_name: None,
+            },
+        );
+        self.signature_help = Some(SignatureHelpState {
+            request_id,
+            path: context.path,
+            document_version: context.version,
+            open: true,
+            loading: true,
+            help: None,
+            error: None,
+        });
+        Some(request_id)
+    }
+
+    /// Requests references for the active editor and opens a picker on response.
+    pub fn request_references(&mut self) -> Option<u64> {
+        let context = self.active_lsp_context()?;
+        let Some(pos) = crate::lsp_host::position_to_lsp(&context.buffer, context.cursor) else {
+            self.toast(NotificationLevel::Error, "Reference position is outside the document");
+            return None;
+        };
+        self.lsp_host.ensure_started(context.language);
+        let expected_versions =
+            self.prepare_pending_request(LspRequestKind::References, &context.path);
+        let request_id = self.lsp_host.request_references(
+            &context.path,
+            context.language,
+            pos,
+            true,
+            context.version,
+        );
+        self.pending_lsp_requests.insert(
+            request_id,
+            PendingLspRequest {
+                request_id,
+                kind: LspRequestKind::References,
+                path: context.path.clone(),
+                document_version: context.version,
+                expected_versions,
+                new_name: None,
+            },
+        );
+        self.references_picker = Some(ReferencesPickerState {
+            request_id,
+            path: context.path,
+            document_version: context.version,
+            loading: true,
+            locations: Vec::new(),
+            error: None,
+        });
+        Some(request_id)
+    }
+
+    /// Enters rename input mode. The UI calls [`VsrAppState::request_rename`]
+    /// with the confirmed new name; no empty rename is sent to a server.
+    pub fn begin_rename(&mut self) -> bool {
+        let (path, version) = {
+            let Some(doc) = self.active_doc() else {
+                return false;
+            };
+            let Some(path) = doc.path.clone() else {
+                self.toast(NotificationLevel::Info, "Rename requires a file-backed editor");
+                return false;
+            };
+            (path, doc.version)
+        };
+        self.pending_lsp_requests
+            .retain(|_, pending| !(pending.kind == LspRequestKind::Rename && pending.path == path));
+        self.rename_picker = Some(RenamePickerState {
+            path,
+            document_version: version,
+            new_name: String::new(),
+            request_id: None,
+            phase: RenamePickerPhase::Input,
+            edit: None,
+            error: None,
+        });
+        true
+    }
+
+    /// Requests a rename preview for the active editor using `new_name`.
+    pub fn request_rename(&mut self, new_name: impl Into<String>) -> Option<u64> {
+        let new_name = new_name.into();
+        if new_name.trim().is_empty() {
+            if let Some(picker) = &mut self.rename_picker {
+                picker.error = Some("Rename name cannot be empty".to_owned());
+            }
+            return None;
+        }
+        let context = self.active_lsp_context()?;
+        let Some(pos) = crate::lsp_host::position_to_lsp(&context.buffer, context.cursor) else {
+            self.toast(NotificationLevel::Error, "Rename position is outside the document");
+            return None;
+        };
+        self.lsp_host.ensure_started(context.language);
+        let expected_versions = self.prepare_pending_request(LspRequestKind::Rename, &context.path);
+        let request_id = self.lsp_host.request_rename(
+            &context.path,
+            context.language,
+            pos,
+            new_name.clone(),
+            context.version,
+        );
+        self.pending_lsp_requests.insert(
+            request_id,
+            PendingLspRequest {
+                request_id,
+                kind: LspRequestKind::Rename,
+                path: context.path.clone(),
+                document_version: context.version,
+                expected_versions,
+                new_name: Some(new_name.clone()),
+            },
+        );
+        self.rename_picker = Some(RenamePickerState {
+            path: context.path,
+            document_version: context.version,
+            new_name,
+            request_id: Some(request_id),
+            phase: RenamePickerPhase::Loading,
+            edit: None,
+            error: None,
+        });
+        Some(request_id)
+    }
+
+    /// Requests code actions for the active selection and its diagnostics.
+    pub fn request_code_actions(&mut self) -> Option<u64> {
+        let context = self.active_lsp_context()?;
+        let Some(range) = crate::lsp_host::range_to_lsp(&context.buffer, context.selection) else {
+            self.toast(NotificationLevel::Error, "Code-action range is outside the document");
+            return None;
+        };
+        // Diagnostics stored by the editor use scalar coordinates. Convert a
+        // copy for the wire request without mutating the editor's diagnostics.
+        let diagnostics = context
+            .diagnostics
+            .iter()
+            .filter_map(|diagnostic| {
+                let range = crate::lsp_host::range_to_lsp(&context.buffer, diagnostic.range)?;
+                let mut diagnostic = diagnostic.clone();
+                diagnostic.range = range;
+                Some(diagnostic)
+            })
+            .collect();
+        self.lsp_host.ensure_started(context.language);
+        let expected_versions =
+            self.prepare_pending_request(LspRequestKind::CodeAction, &context.path);
+        let request_id = self.lsp_host.request_code_action(
+            &context.path,
+            context.language,
+            range,
+            diagnostics,
+            context.version,
+        );
+        self.pending_lsp_requests.insert(
+            request_id,
+            PendingLspRequest {
+                request_id,
+                kind: LspRequestKind::CodeAction,
+                path: context.path.clone(),
+                document_version: context.version,
+                expected_versions,
+                new_name: None,
+            },
+        );
+        self.code_action_picker = Some(CodeActionPickerState {
+            request_id,
+            path: context.path,
+            document_version: context.version,
+            loading: true,
+            actions: Vec::new(),
+            error: None,
+        });
+        Some(request_id)
+    }
+
+    /// Requests the active document's symbol tree for the symbol picker.
+    pub fn request_document_symbols(&mut self) -> Option<u64> {
+        let context = self.active_lsp_context()?;
+        self.lsp_host.ensure_started(context.language);
+        let expected_versions =
+            self.prepare_pending_request(LspRequestKind::DocumentSymbol, &context.path);
+        let request_id = self.lsp_host.request_document_symbols(
+            &context.path,
+            context.language,
+            context.version,
+        );
+        self.pending_lsp_requests.insert(
+            request_id,
+            PendingLspRequest {
+                request_id,
+                kind: LspRequestKind::DocumentSymbol,
+                path: context.path.clone(),
+                document_version: context.version,
+                expected_versions,
+                new_name: None,
+            },
+        );
+        self.document_symbol_picker = Some(DocumentSymbolPickerState {
+            request_id,
+            path: context.path,
+            document_version: context.version,
+            loading: true,
+            symbols: Vec::new(),
+            error: None,
+        });
+        Some(request_id)
+    }
+
+    fn open_tab_index(&self, path: &Path) -> Option<usize> {
+        let canonical = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+        self.tabs.iter().position(|tab| {
+            tab.file_path().is_some_and(|candidate| candidate == path || candidate == canonical)
+        })
+    }
+
+    fn buffer_for_path(&self, path: &Path) -> Option<TextBuffer> {
+        if let Some(index) = self.open_tab_index(path) {
+            if let TabContent::Editor(doc) = &self.tabs[index].content {
+                return Some(doc.buffer.clone());
+            }
+        }
+        let bytes = std::fs::read(path).ok()?;
+        let text = String::from_utf8(bytes).ok()?;
+        Some(TextBuffer::from_text(&text))
+    }
+
+    fn location_from_lsp_for_path(&self, location: &LspLocation) -> Option<LspLocation> {
+        let path = crate::lsp_host::file_uri_to_path(&location.uri)?;
+        let buffer = self.buffer_for_path(&path)?;
+        crate::lsp_host::location_from_lsp(&buffer, location)
+    }
+
+    /// Converts and validates a raw LSP workspace edit against current open
+    /// buffers (or fresh UTF-8 snapshots for unopened files). No state is mutated.
+    /// `expected_versions` is the open-document version snapshot from request time.
+    pub fn validate_workspace_edit(
+        &self,
+        edit: &LspWorkspaceEdit,
+        expected_versions: &HashMap<PathBuf, u64>,
+    ) -> Result<ValidatedWorkspaceEdit, String> {
+        let convert_edits =
+            |buffer: &TextBuffer, edits: &[TextEdit]| -> Result<Vec<TextEdit>, String> {
+                edits
+                    .iter()
+                    .map(|edit| {
+                        let range = crate::lsp_host::range_from_lsp(buffer, edit.range)
+                            .ok_or_else(|| "LSP edit has an invalid UTF-16 range".to_owned())?;
+                        Ok(TextEdit::new(range, edit.new_text.clone()))
+                    })
+                    .collect()
+            };
+        let mut documents = Vec::new();
+        for (uri, raw_edits) in &edit.changes {
+            if raw_edits.is_empty() {
+                continue;
+            }
+            let path = crate::lsp_host::file_uri_to_path(uri)
+                .ok_or_else(|| format!("Unsupported workspace edit URI: {uri}"))?;
+            if let Some(tab_index) = self.open_tab_index(&path) {
+                let TabContent::Editor(doc) = &self.tabs[tab_index].content else {
+                    return Err(format!(
+                        "Workspace edit target is not an editor: {}",
+                        path.display()
+                    ));
+                };
+                if let Some(expected) = doc
+                    .path
+                    .as_ref()
+                    .and_then(|open_path| expected_versions.get(open_path))
+                    .or_else(|| expected_versions.get(&path))
+                {
+                    if *expected != doc.version {
+                        return Err(format!("Stale workspace edit for {}", path.display()));
+                    }
+                }
+                let buffer = doc.buffer.clone();
+                let original_text = buffer.text();
+                let edits = convert_edits(&buffer, raw_edits)?;
+                let updated_text = crate::lsp_host::apply_char_text_edits(&buffer, &edits)?;
+                documents.push(ValidatedDocumentEdit {
+                    path: doc.path.clone().unwrap_or(path),
+                    expected_version: Some(doc.version),
+                    expected_snapshot: None,
+                    original_text,
+                    updated_text,
+                    edits,
+                });
+            } else {
+                // A document that was open at request time but has since closed
+                // must not be silently replaced from an unrelated disk snapshot.
+                if expected_versions.contains_key(&path) {
+                    return Err(format!("Stale workspace edit for closed {}", path.display()));
+                }
+                let before = FileSnapshot::capture(&path)
+                    .map_err(|err| format!("Cannot snapshot {}: {err}", path.display()))?;
+                let bytes = std::fs::read(&path)
+                    .map_err(|err| format!("Cannot read {}: {err}", path.display()))?;
+                let after = FileSnapshot::capture(&path)
+                    .map_err(|err| format!("Cannot snapshot {}: {err}", path.display()))?;
+                if before != after {
+                    return Err(format!("File changed while validating {}", path.display()));
+                }
+                let text = String::from_utf8(bytes).map_err(|_| {
+                    format!("Workspace edit target is not UTF-8: {}", path.display())
+                })?;
+                let buffer = TextBuffer::from_text(&text);
+                let edits = convert_edits(&buffer, raw_edits)?;
+                let updated_text = crate::lsp_host::apply_char_text_edits(&buffer, &edits)?;
+                documents.push(ValidatedDocumentEdit {
+                    path,
+                    expected_version: None,
+                    expected_snapshot: Some(after),
+                    original_text: text,
+                    updated_text,
+                    edits,
+                });
+            }
+        }
+        documents.sort_by(|a, b| a.path.cmp(&b.path));
+        if documents.windows(2).any(|pair| pair[0].path == pair[1].path) {
+            return Err("Workspace edit contains duplicate target documents".to_owned());
+        }
+        Ok(ValidatedWorkspaceEdit { documents })
+    }
+
+    /// Applies a previously validated plan only if every target still has the
+    /// exact version/snapshot and text used to build it. This second check is
+    /// what makes a delayed rename/code-action confirmation safe.
+    pub fn apply_validated_workspace_edit(
+        &mut self,
+        plan: &ValidatedWorkspaceEdit,
+    ) -> Result<(), String> {
+        if plan.documents.is_empty() {
+            return Err("Workspace edit contains no document edits".to_owned());
+        }
+        for document in &plan.documents {
+            if let Some(tab_index) = self.open_tab_index(&document.path) {
+                let TabContent::Editor(doc) = &self.tabs[tab_index].content else {
+                    return Err("Workspace edit target is no longer an editor".to_owned());
+                };
+                if document.expected_version != Some(doc.version)
+                    || doc.buffer.text() != document.original_text
+                {
+                    return Err(format!("Stale workspace edit for {}", document.path.display()));
+                }
+            } else {
+                let Some(expected) = document.expected_snapshot else {
+                    return Err("Workspace edit has no file snapshot".to_owned());
+                };
+                let current = FileSnapshot::capture(&document.path)
+                    .map_err(|err| format!("Cannot snapshot {}: {err}", document.path.display()))?;
+                if current != expected {
+                    return Err(format!("Stale workspace edit for {}", document.path.display()));
+                }
+                let bytes = std::fs::read(&document.path)
+                    .map_err(|err| format!("Cannot read {}: {err}", document.path.display()))?;
+                if bytes != document.original_text.as_bytes() {
+                    return Err(format!("Stale workspace edit for {}", document.path.display()));
+                }
+            }
+        }
+
+        for document in &plan.documents {
+            if let Some(tab_index) = self.open_tab_index(&document.path) {
+                let notification = {
+                    let tab = &mut self.tabs[tab_index];
+                    let TabContent::Editor(doc) = &mut tab.content else {
+                        return Err("Workspace edit target is no longer an editor".to_owned());
+                    };
+                    if doc.buffer.text() == document.updated_text {
+                        None
+                    } else {
+                        doc.replace_all_text(&document.updated_text);
+                        let journal = doc.take_journal();
+                        let changes: Vec<vsr_lsp::LspTextEdit> = journal
+                            .iter()
+                            .map(|entry| {
+                                vsr_lsp::LspTextEdit::new(
+                                    vsr_lsp::LspRange {
+                                        start: vsr_lsp::LspPosition {
+                                            line: entry.start_pos_utf16.line as u32,
+                                            character: entry.start_pos_utf16.character as u32,
+                                        },
+                                        end: vsr_lsp::LspPosition {
+                                            line: entry.end_pos_utf16.line as u32,
+                                            character: entry.end_pos_utf16.character as u32,
+                                        },
+                                    },
+                                    entry.new_text.clone(),
+                                )
+                            })
+                            .collect();
+                        Some((
+                            document.path.clone(),
+                            doc.language,
+                            Self::wire_version(doc.version),
+                            doc.buffer.text(),
+                            changes,
+                        ))
+                    }
+                };
+                if let Some((path, language, version, text, changes)) = notification {
+                    self.lsp_host.did_change_incremental(&path, language, version, changes, text);
+                }
+            } else {
+                vsr_workspace::atomic_write(&document.path, document.updated_text.as_bytes())
+                    .map_err(|err| format!("Cannot write {}: {err}", document.path.display()))?;
+                self.capture_file_snapshot(&document.path);
+            }
+        }
+        self.spawn_file_index_if_root();
+        self.spawn_git_status();
+        Ok(())
+    }
+
+    /// Applies the confirmed rename preview, or records a stale/error state.
+    pub fn apply_rename(&mut self) -> Result<(), String> {
+        let picker =
+            self.rename_picker.clone().ok_or_else(|| "No rename picker is active".to_owned())?;
+        if picker.phase != RenamePickerPhase::Preview {
+            return Err("Rename preview is not ready".to_owned());
+        }
+        let plan =
+            picker.edit.clone().ok_or_else(|| "Rename preview has no workspace edit".to_owned())?;
+        match self.apply_validated_workspace_edit(&plan) {
+            Ok(()) => {
+                self.rename_picker = None;
+                Ok(())
+            }
+            Err(err) => {
+                if let Some(picker) = &mut self.rename_picker {
+                    picker.error = Some(err.clone());
+                }
+                Err(err)
+            }
+        }
+    }
+
+    /// Applies a code action by picker index. Command-only actions return their
+    /// command JSON to the UI; they are never treated as successful no-ops.
+    pub fn apply_code_action(&mut self, index: usize) -> Result<CodeActionOutcome, String> {
+        let picker = self
+            .code_action_picker
+            .clone()
+            .ok_or_else(|| "No code-action picker is active".to_owned())?;
+        let item = picker
+            .actions
+            .get(index)
+            .cloned()
+            .ok_or_else(|| "Code-action index is out of range".to_owned())?;
+        if let Some(plan) = item.edit.clone() {
+            if let Err(err) = self.apply_validated_workspace_edit(&plan) {
+                if let Some(picker) = &mut self.code_action_picker {
+                    picker.error = Some(err.clone());
+                }
+                return Err(err);
+            }
+            self.code_action_picker = None;
+            return Ok(match item.command {
+                Some(command) => CodeActionOutcome::AppliedAndCommand(command),
+                None => CodeActionOutcome::Applied,
+            });
+        }
+        if let Some(command) = item.command {
+            return Ok(CodeActionOutcome::CommandOnly(command));
+        }
+        Err(item.error.unwrap_or_else(|| "Code action has no edit or command".to_owned()))
+    }
+
+    fn take_current_lsp_request(
+        &mut self,
+        request_id: u64,
+        path: &Path,
+        document_version: u64,
+        kind: LspRequestKind,
+    ) -> Option<PendingLspRequest> {
+        let pending = self.pending_lsp_requests.get(&request_id)?;
+        if pending.path != path
+            || pending.document_version != document_version
+            || pending.kind != kind
+        {
+            return None;
+        }
+        let current_version = self.open_tab_index(path).and_then(|index| {
+            if let TabContent::Editor(doc) = &self.tabs[index].content {
+                Some(doc.version)
+            } else {
+                None
+            }
+        });
+        if current_version != Some(document_version) {
+            self.pending_lsp_requests.remove(&request_id);
+            return None;
+        }
+        self.pending_lsp_requests.remove(&request_id)
+    }
+
     /// Drains all completed background messages from Tokio tasks.
     pub fn drain_async_messages(&mut self) {
+        self.validate_active_snippet_session();
         let now = std::time::Instant::now();
         if let Some(toast) = &self.status_toast {
             if now >= toast.expires_at {
@@ -1140,6 +2610,57 @@ impl VsrAppState {
                         }
                         Err(err) => {
                             self.search.error = Some(err);
+                        }
+                    }
+                }
+                AsyncMessage::ReplacePreviewFinished { generation, result } => {
+                    if generation != self.search.replace_generation {
+                        continue;
+                    }
+                    // The preview is done; the busy flag stays set only if an
+                    // apply is still in flight.
+                    self.search.replace_running = self.search.replace_apply_running;
+                    if let Some(flag) = self.search.replace_preview_cancel_flag.take() {
+                        flag.store(true, Ordering::Relaxed);
+                    }
+                    match result {
+                        Ok((previews, snapshots)) => {
+                            self.search.expected_snapshots = snapshots;
+                            self.search.replace_preview = previews;
+                            self.search.replace_error = None;
+                        }
+                        Err(err) => {
+                            self.search.replace_error = Some(err);
+                        }
+                    }
+                }
+                AsyncMessage::ReplaceApplied { generation, result } => {
+                    if generation != self.search.replace_apply_generation {
+                        // Superseded by a newer apply; only that case may drop
+                        // the message. Invalidating the preview never bumps the
+                        // apply generation, so an in-flight apply always lands.
+                        continue;
+                    }
+                    self.search.replace_apply_running = false;
+                    // Keep the busy flag set if a preview is still running.
+                    self.search.replace_running = self.search.replace_preview_cancel_flag.is_some();
+                    if let Some(flag) = self.search.replace_apply_cancel_flag.take() {
+                        flag.store(true, Ordering::Relaxed);
+                    }
+                    match result {
+                        Ok(summary) => {
+                            self.search.replace_applied = Some(summary.clone());
+                            self.search.replace_error = None;
+                            // Clear preview and snapshots after apply
+                            self.search.replace_preview.clear();
+                            self.search.expected_snapshots.clear();
+                            // Reload clean open buffers that were actually modified
+                            self.reload_clean_buffers_after_apply(&summary);
+                            self.spawn_file_index_if_root();
+                            self.spawn_git_status();
+                        }
+                        Err(err) => {
+                            self.search.replace_error = Some(err);
                         }
                     }
                 }
@@ -1239,7 +2760,9 @@ impl VsrAppState {
                         self.spawn_git_gutter(&doc_path);
                     }
                 }
-                AsyncMessage::WatcherChanged(_) => {
+                AsyncMessage::WatcherChanged(changed_paths) => {
+                    // Check open files for external modifications
+                    self.check_open_file_conflicts(&changed_paths);
                     if let (Some(root), Some(tree)) =
                         (self.workspace_root.clone(), &mut self.file_tree)
                     {
@@ -1282,14 +2805,23 @@ impl VsrAppState {
                 }
                 AsyncMessage::LspDiagnosticsBatch(updates) => {
                     for (path, diags) in updates {
-                        self.workspace_diagnostics.insert(path.clone(), diags.clone());
-                        if let Some(TabContent::Editor(doc)) = self
-                            .tabs
-                            .iter_mut()
-                            .find(|t| t.file_path() == Some(path.as_path()))
-                            .map(|t| &mut t.content)
-                        {
-                            doc.set_diagnostics(diags);
+                        let buffer = self.buffer_for_path(&path);
+                        let converted = diags
+                            .into_iter()
+                            .filter_map(|mut diagnostic| {
+                                let range = crate::lsp_host::range_from_lsp(
+                                    buffer.as_ref()?,
+                                    diagnostic.range,
+                                )?;
+                                diagnostic.range = range;
+                                Some(diagnostic)
+                            })
+                            .collect::<Vec<_>>();
+                        self.workspace_diagnostics.insert(path.clone(), converted.clone());
+                        if let Some(tab_index) = self.open_tab_index(&path) {
+                            if let TabContent::Editor(doc) = &mut self.tabs[tab_index].content {
+                                doc.set_diagnostics(converted);
+                            }
                         }
                     }
                 }
@@ -1302,31 +2834,643 @@ impl VsrAppState {
                 }
                 AsyncMessage::LspGotoDefReady(Some(loc)) => {
                     if let Some(path) = crate::lsp_host::file_uri_to_path(&loc.uri) {
-                        self.open_file_at(
-                            &path,
-                            loc.range.start.line + 1,
-                            loc.range.start.character + 1,
-                        );
+                        if let Some(converted) = self.location_from_lsp_for_path(&loc) {
+                            self.open_file_at(
+                                &path,
+                                converted.range.start.line.saturating_add(1),
+                                converted.range.start.character.saturating_add(1),
+                            );
+                        } else {
+                            self.toast(
+                                NotificationLevel::Error,
+                                "Definition returned an invalid target range",
+                            );
+                        }
                     }
                 }
                 AsyncMessage::LspGotoDefReady(None) => {
                     self.toast(NotificationLevel::Info, "No definition found");
                 }
                 AsyncMessage::LspFormattingReady { path, edits } => {
-                    if let Some(TabContent::Editor(doc)) = self
-                        .tabs
-                        .iter_mut()
-                        .find(|t| t.file_path() == Some(path.as_path()))
-                        .map(|t| &mut t.content)
-                    {
-                        let text = doc.buffer.text();
-                        let updated = crate::lsp_host::apply_text_edits(&text, edits);
-                        if updated != text {
-                            doc.replace_all_text(&updated);
+                    if let Some(tab_index) = self.open_tab_index(&path) {
+                        let updated = {
+                            let TabContent::Editor(doc) = &self.tabs[tab_index].content else {
+                                continue;
+                            };
+                            let buffer = doc.buffer.clone();
+                            let converted = edits
+                                .iter()
+                                .map(|edit| {
+                                    crate::lsp_host::range_from_lsp(&buffer, edit.range)
+                                        .map(|range| TextEdit::new(range, edit.new_text.clone()))
+                                        .ok_or_else(|| {
+                                            "Formatting returned an invalid UTF-16 range".to_owned()
+                                        })
+                                })
+                                .collect::<Result<Vec<_>, _>>();
+                            converted.and_then(|converted| {
+                                crate::lsp_host::apply_char_text_edits(&buffer, &converted)
+                            })
+                        };
+                        match updated {
+                            Ok(updated) => {
+                                let notification = {
+                                    let TabContent::Editor(doc) = &mut self.tabs[tab_index].content
+                                    else {
+                                        continue;
+                                    };
+                                    if doc.buffer.text() == updated {
+                                        None
+                                    } else {
+                                        doc.replace_all_text(&updated);
+                                        let journal = doc.take_journal();
+                                        let changes: Vec<vsr_lsp::LspTextEdit> = journal
+                                            .iter()
+                                            .map(|entry| {
+                                                vsr_lsp::LspTextEdit::new(
+                                                    vsr_lsp::LspRange {
+                                                        start: vsr_lsp::LspPosition {
+                                                            line: entry.start_pos_utf16.line as u32,
+                                                            character: entry
+                                                                .start_pos_utf16
+                                                                .character
+                                                                as u32,
+                                                        },
+                                                        end: vsr_lsp::LspPosition {
+                                                            line: entry.end_pos_utf16.line as u32,
+                                                            character: entry.end_pos_utf16.character
+                                                                as u32,
+                                                        },
+                                                    },
+                                                    entry.new_text.clone(),
+                                                )
+                                            })
+                                            .collect();
+                                        Some((
+                                            doc.language,
+                                            Self::wire_version(doc.version),
+                                            doc.buffer.text(),
+                                            changes,
+                                        ))
+                                    }
+                                };
+                                if let Some((language, version, text, changes)) = notification {
+                                    self.lsp_host.did_change_incremental(
+                                        &path, language, version, changes, text,
+                                    );
+                                }
+                            }
+                            Err(err) => self.toast(NotificationLevel::Error, err),
                         }
                     }
                 }
+                AsyncMessage::LspSignatureHelpReady {
+                    request_id,
+                    path,
+                    document_version,
+                    result,
+                } => {
+                    let Some(_) = self.take_current_lsp_request(
+                        request_id,
+                        &path,
+                        document_version,
+                        LspRequestKind::SignatureHelp,
+                    ) else {
+                        if let Some(state) = &mut self.signature_help {
+                            if state.request_id == request_id && state.loading {
+                                state.loading = false;
+                                state.open = false;
+                                state.error = Some("Signature-help request is stale".to_owned());
+                            }
+                        }
+                        continue;
+                    };
+                    let Some(mut state) = self.signature_help.clone() else {
+                        continue;
+                    };
+                    if state.request_id != request_id {
+                        continue;
+                    }
+                    state.loading = false;
+                    match result {
+                        Ok(help) => {
+                            state.open = help.is_some();
+                            state.help = help;
+                            state.error = None;
+                        }
+                        Err(err) => {
+                            state.open = false;
+                            state.error = Some(err);
+                        }
+                    }
+                    self.signature_help = Some(state);
+                }
+                AsyncMessage::LspReferencesReady { request_id, path, document_version, result } => {
+                    let Some(_) = self.take_current_lsp_request(
+                        request_id,
+                        &path,
+                        document_version,
+                        LspRequestKind::References,
+                    ) else {
+                        if let Some(picker) = &mut self.references_picker {
+                            if picker.request_id == request_id && picker.loading {
+                                picker.loading = false;
+                                picker.error = Some("References request is stale".to_owned());
+                            }
+                        }
+                        continue;
+                    };
+                    let Some(mut picker) = self.references_picker.clone() else {
+                        continue;
+                    };
+                    if picker.request_id != request_id {
+                        continue;
+                    }
+                    picker.loading = false;
+                    match result {
+                        Ok(locations) => {
+                            let total = locations.len();
+                            picker.locations = locations
+                                .iter()
+                                .filter_map(|location| self.location_from_lsp_for_path(location))
+                                .collect();
+                            picker.error = (picker.locations.len() != total)
+                                .then(|| "Some references had invalid target ranges".to_owned());
+                        }
+                        Err(err) => {
+                            picker.locations.clear();
+                            picker.error = Some(err);
+                        }
+                    }
+                    self.references_picker = Some(picker);
+                }
+                AsyncMessage::LspRenameReady {
+                    request_id,
+                    path,
+                    document_version,
+                    new_name,
+                    result,
+                } => {
+                    let Some(pending) = self.take_current_lsp_request(
+                        request_id,
+                        &path,
+                        document_version,
+                        LspRequestKind::Rename,
+                    ) else {
+                        if let Some(picker) = &mut self.rename_picker {
+                            if picker.request_id == Some(request_id)
+                                && picker.phase == RenamePickerPhase::Loading
+                            {
+                                picker.phase = RenamePickerPhase::Input;
+                                picker.error = Some("Rename request is stale".to_owned());
+                            }
+                        }
+                        continue;
+                    };
+                    let Some(mut picker) = self.rename_picker.clone() else {
+                        continue;
+                    };
+                    if picker.request_id != Some(request_id) {
+                        continue;
+                    }
+                    let new_name = pending.new_name.unwrap_or(new_name);
+                    picker.new_name = new_name;
+                    match result {
+                        Ok(Some(workspace_edit)) => {
+                            match self.validate_workspace_edit(
+                                &workspace_edit,
+                                &pending.expected_versions,
+                            ) {
+                                Ok(plan) if !plan.documents.is_empty() => {
+                                    picker.phase = RenamePickerPhase::Preview;
+                                    picker.edit = Some(plan);
+                                    picker.error = None;
+                                }
+                                Ok(_) => {
+                                    picker.phase = RenamePickerPhase::Input;
+                                    picker.edit = None;
+                                    picker.error =
+                                        Some("Rename returned no workspace edits".to_owned());
+                                }
+                                Err(err) => {
+                                    picker.phase = RenamePickerPhase::Input;
+                                    picker.edit = None;
+                                    picker.error = Some(err);
+                                }
+                            }
+                        }
+                        Ok(None) => {
+                            picker.phase = RenamePickerPhase::Input;
+                            picker.edit = None;
+                            picker.error = Some("Rename returned no workspace edit".to_owned());
+                        }
+                        Err(err) => {
+                            picker.phase = RenamePickerPhase::Input;
+                            picker.edit = None;
+                            picker.error = Some(err);
+                        }
+                    }
+                    self.rename_picker = Some(picker);
+                }
+                AsyncMessage::LspCodeActionReady { request_id, path, document_version, result } => {
+                    let Some(pending) = self.take_current_lsp_request(
+                        request_id,
+                        &path,
+                        document_version,
+                        LspRequestKind::CodeAction,
+                    ) else {
+                        if let Some(picker) = &mut self.code_action_picker {
+                            if picker.request_id == request_id && picker.loading {
+                                picker.loading = false;
+                                picker.error = Some("Code-action request is stale".to_owned());
+                            }
+                        }
+                        continue;
+                    };
+                    let Some(mut picker) = self.code_action_picker.clone() else {
+                        continue;
+                    };
+                    if picker.request_id != request_id {
+                        continue;
+                    }
+                    picker.loading = false;
+                    match result {
+                        Ok(actions) => {
+                            picker.actions = actions
+                                .into_iter()
+                                .map(|action| {
+                                    let (edit, error) = match action.edit {
+                                        Some(workspace_edit) => {
+                                            match self.validate_workspace_edit(
+                                                &workspace_edit,
+                                                &pending.expected_versions,
+                                            ) {
+                                                Ok(plan) if !plan.documents.is_empty() => {
+                                                    (Some(plan), None)
+                                                }
+                                                Ok(_) => (
+                                                    None,
+                                                    Some(
+                                                        "Code action returned no edits".to_owned(),
+                                                    ),
+                                                ),
+                                                Err(err) => (None, Some(err)),
+                                            }
+                                        }
+                                        None => (None, None),
+                                    };
+                                    CodeActionItem {
+                                        title: action.title,
+                                        kind: action.kind,
+                                        is_preferred: action.is_preferred,
+                                        edit,
+                                        command: action.command,
+                                        error,
+                                    }
+                                })
+                                .collect();
+                            picker.error = None;
+                        }
+                        Err(err) => {
+                            picker.actions.clear();
+                            picker.error = Some(err);
+                        }
+                    }
+                    self.code_action_picker = Some(picker);
+                }
+                AsyncMessage::LspDocumentSymbolReady {
+                    request_id,
+                    path,
+                    document_version,
+                    result,
+                } => {
+                    let Some(_) = self.take_current_lsp_request(
+                        request_id,
+                        &path,
+                        document_version,
+                        LspRequestKind::DocumentSymbol,
+                    ) else {
+                        if let Some(picker) = &mut self.document_symbol_picker {
+                            if picker.request_id == request_id && picker.loading {
+                                picker.loading = false;
+                                picker.error = Some("Document-symbol request is stale".to_owned());
+                            }
+                        }
+                        continue;
+                    };
+                    let Some(mut picker) = self.document_symbol_picker.clone() else {
+                        continue;
+                    };
+                    if picker.request_id != request_id {
+                        continue;
+                    }
+                    picker.loading = false;
+                    match result {
+                        Ok(symbols) => {
+                            if let Some(buffer) = self.buffer_for_path(&path) {
+                                picker.symbols = symbols
+                                    .iter()
+                                    .filter_map(|symbol| {
+                                        crate::lsp_host::document_symbol_from_lsp(&buffer, symbol)
+                                    })
+                                    .collect();
+                                picker.error = None;
+                            } else {
+                                picker.symbols.clear();
+                                picker.error =
+                                    Some("Document symbol target is unavailable".to_owned());
+                            }
+                        }
+                        Err(err) => {
+                            picker.symbols.clear();
+                            picker.error = Some(err);
+                        }
+                    }
+                    self.document_symbol_picker = Some(picker);
+                }
             }
+        }
+    }
+
+    /// Drains all DAP host messages from background tasks into DebugPanelState.
+    /// Messages carry a generation ID; stale messages are discarded.
+    pub fn drain_dap_messages(&mut self) {
+        let current_gen = self.dap_host.generation();
+        while let Ok(msg) = self.dap_rx.try_recv() {
+            let generation = match &msg {
+                crate::dap_host::DapHostMessage::StateChanged { generation, .. }
+                | crate::dap_host::DapHostMessage::Event { generation, .. }
+                | crate::dap_host::DapHostMessage::BreakpointsSet { generation, .. }
+                | crate::dap_host::DapHostMessage::ThreadsReady { generation, .. }
+                | crate::dap_host::DapHostMessage::StackTraceReady { generation, .. }
+                | crate::dap_host::DapHostMessage::ScopesReady { generation, .. }
+                | crate::dap_host::DapHostMessage::VariablesReady { generation, .. }
+                | crate::dap_host::DapHostMessage::EvaluateReady { generation, .. }
+                | crate::dap_host::DapHostMessage::ControlResult { generation, .. }
+                | crate::dap_host::DapHostMessage::Error { generation, .. }
+                | crate::dap_host::DapHostMessage::Terminated { generation } => *generation,
+            };
+            // Discard stale messages from previous sessions. All message types,
+            // including Terminated, are generation-checked so an old session
+            // cannot clobber a newer session's state.
+            if generation != current_gen {
+                continue;
+            }
+            match msg {
+                crate::dap_host::DapHostMessage::StateChanged { state, .. } => {
+                    self.debug.dap_state = Some(state);
+                    self.debug.running = matches!(state, DapState::Running | DapState::Stopped);
+                    self.debug.status_message = format!("DAP state: {state:?}");
+                    if state == DapState::Ready {
+                        // Session is initialized; sync editor breakpoints now.
+                        self.sync_all_breakpoints();
+                        self.dap_host.request_threads();
+                    }
+                }
+                crate::dap_host::DapHostMessage::Event { event, .. } => {
+                    self.debug
+                        .console_lines
+                        .push(format!("[event] {}: {}", event.event, event.body));
+                    match event.event.as_str() {
+                        "stopped" => {
+                            self.debug.dap_state = Some(DapState::Stopped);
+                            self.debug.running = true;
+                            // Request threads and stack trace when stopped.
+                            self.dap_host.request_threads();
+                            if let Some(tid) = self.debug.selected_thread {
+                                self.dap_host.request_stack_trace(tid);
+                            }
+                        }
+                        "continued" => {
+                            self.debug.dap_state = Some(DapState::Running);
+                            self.debug.stack_frames.clear();
+                            self.debug.scopes.clear();
+                            self.debug.variables.clear();
+                        }
+                        "terminated" | "exited" => {
+                            self.debug.dap_state = Some(DapState::Terminated);
+                            self.debug.running = false;
+                            self.debug.status_message = "Debug session terminated".to_owned();
+                        }
+                        "output" => {
+                            if let Some(output) = event.body.get("output").and_then(|v| v.as_str())
+                            {
+                                self.debug.console_lines.push(output.trim_end().to_owned());
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                crate::dap_host::DapHostMessage::BreakpointsSet {
+                    source_path,
+                    breakpoints,
+                    ..
+                } => {
+                    self.debug.console_lines.push(format!(
+                        "Breakpoints set in {}: {} verified",
+                        source_path.display(),
+                        breakpoints.iter().filter(|b| b.verified).count()
+                    ));
+                }
+                crate::dap_host::DapHostMessage::ThreadsReady { threads, .. } => {
+                    self.debug.threads = threads;
+                    if self.debug.selected_thread.is_none() {
+                        if let Some(t) = self.debug.threads.first() {
+                            self.debug.selected_thread = Some(t.id);
+                            self.dap_host.request_stack_trace(t.id);
+                        }
+                    }
+                }
+                crate::dap_host::DapHostMessage::StackTraceReady { thread_id, frames, .. } => {
+                    if self.debug.selected_thread == Some(thread_id) {
+                        self.debug.stack_frames = frames;
+                        if let Some(frame) = self.debug.stack_frames.first() {
+                            self.debug.selected_frame = Some(frame.id);
+                            self.dap_host.request_scopes(frame.id);
+                        }
+                    }
+                }
+                crate::dap_host::DapHostMessage::ScopesReady { frame_id, scopes, .. } => {
+                    if self.debug.selected_frame == Some(frame_id) {
+                        self.debug.scopes = scopes;
+                        // Auto-fetch variables for the first scope.
+                        if let Some(scope) = self.debug.scopes.first() {
+                            if scope.variables_reference > 0 {
+                                self.dap_host.request_variables(scope.variables_reference);
+                            }
+                        }
+                    }
+                }
+                crate::dap_host::DapHostMessage::VariablesReady {
+                    variables_reference,
+                    variables,
+                    ..
+                } => {
+                    self.debug.variables.insert(variables_reference, variables);
+                }
+                crate::dap_host::DapHostMessage::EvaluateReady { expression, result, .. } => {
+                    let result_str = match &result.kind {
+                        Some(kind) => format!("{expression} => {result:?} ({kind})"),
+                        None => format!("{expression} => {result:?}"),
+                    };
+                    self.debug.console_lines.push(result_str);
+                }
+                crate::dap_host::DapHostMessage::ControlResult { command, result, .. } => {
+                    match result {
+                        Ok(()) => {
+                            self.debug.console_lines.push(format!("[{command}] OK"));
+                        }
+                        Err(err) => {
+                            self.debug.console_lines.push(format!("[{command}] ERROR: {err}"));
+                        }
+                    }
+                }
+                crate::dap_host::DapHostMessage::Error { message, .. } => {
+                    self.debug.console_lines.push(format!("[error] {message}"));
+                    self.debug.status_message = message;
+                }
+                crate::dap_host::DapHostMessage::Terminated { .. } => {
+                    self.debug.dap_state = Some(DapState::Terminated);
+                    self.debug.running = false;
+                    self.debug.status_message = "Debug session ended".to_owned();
+                    self.debug.threads.clear();
+                    self.debug.stack_frames.clear();
+                    self.debug.scopes.clear();
+                    self.debug.variables.clear();
+                }
+            }
+        }
+    }
+
+    /// Starts a DAP debug session using the configured adapter and program.
+    pub fn start_debug_session(&mut self) {
+        let adapter_name = self.debug.selected_adapter.clone();
+        let program = self.debug.program_path.trim().to_owned();
+        if program.is_empty() {
+            self.debug.status_message = "Program path is required".to_owned();
+            self.debug.console_lines.push("[error] Program path is required".to_owned());
+            return;
+        }
+
+        // Find the adapter spec.
+        let adapters = vsr_lsp::discover_debug_adapters();
+        let spec = adapters.iter().find(|a| a.spec.command == adapter_name);
+        let Some(discovered) = spec else {
+            self.debug.status_message = format!("Adapter '{adapter_name}' not found");
+            self.debug.console_lines.push(format!("[error] Adapter '{adapter_name}' not found"));
+            return;
+        };
+        if !discovered.is_available() {
+            self.debug.status_message = format!("Adapter '{adapter_name}' not available on PATH");
+            self.debug
+                .console_lines
+                .push(format!("[error] Adapter '{adapter_name}' not available on PATH"));
+            return;
+        }
+
+        let args: Vec<String> =
+            self.debug.args_text.split_whitespace().map(ToOwned::to_owned).collect();
+        let cwd = self.workspace_root.clone();
+        let config = DapLaunchConfig {
+            name: format!("Debug {}", program),
+            program: PathBuf::from(&program),
+            args,
+            cwd,
+            stop_on_entry: false,
+            env: Vec::new(),
+        };
+
+        self.debug.status_message = format!("Starting {adapter_name}...");
+        self.debug.console_lines.push(format!("Starting debug session with {adapter_name}"));
+        self.debug.console_lines.push(format!("Program: {program}"));
+        self.panel_visible = true;
+        self.active_panel_tab = PanelTab::DebugConsole;
+        self.dap_host.start_session(&discovered.spec, config);
+        // Sync existing editor breakpoints once the session is established.
+        // They will be re-synced when the session reaches Ready state.
+        self.sync_all_breakpoints();
+    }
+
+    /// Stops the current DAP debug session.
+    pub fn stop_debug_session(&mut self) {
+        self.dap_host.shutdown_session();
+        self.debug.status_message = "Stopping...".to_owned();
+        self.debug.console_lines.push("[info] Stopping debug session".to_owned());
+    }
+
+    /// Evaluates an expression in the debuggee (Debug Console REPL).
+    pub fn evaluate_debug_expression(&mut self) {
+        let expr = self.debug.console_input.trim().to_owned();
+        if expr.is_empty() {
+            return;
+        }
+        self.debug.console_lines.push(format!("> {expr}"));
+        self.debug.console_input.clear();
+        let frame_id = self.debug.selected_frame;
+        self.dap_host.evaluate(&expr, frame_id, Some("repl"));
+    }
+
+    /// Sends a debug control command (continue, next, stepIn, stepOut, pause).
+    pub fn debug_control(&mut self, command: &str) {
+        let Some(tid) = self.debug.selected_thread else {
+            self.debug.console_lines.push(format!("[error] No thread selected for {command}"));
+            return;
+        };
+        match command {
+            "continue" => self.dap_host.continue_exec(tid),
+            "next" => self.dap_host.step_over(tid),
+            "stepIn" => self.dap_host.step_in(tid),
+            "stepOut" => self.dap_host.step_out(tid),
+            "pause" => self.dap_host.pause(tid),
+            _ => {
+                self.debug.console_lines.push(format!("[error] Unknown command: {command}"));
+            }
+        }
+    }
+
+    /// Synchronizes editor breakpoints to the DAP session for a given file.
+    /// Editor lines are zero-based; DAP lines are one-based.
+    pub fn sync_breakpoints_for_file(&mut self, path: &Path) {
+        if !self.dap_host.has_session() {
+            return;
+        }
+        let mut lines: Vec<usize> = self
+            .tabs
+            .iter()
+            .filter_map(|tab| match &tab.content {
+                TabContent::Editor(doc) if doc.path.as_deref() == Some(path) => {
+                    Some(doc.breakpoints.iter().map(|l| l + 1).collect::<Vec<usize>>())
+                }
+                _ => None,
+            })
+            .flatten()
+            .collect();
+        lines.sort_unstable();
+        lines.dedup();
+        self.dap_host.set_breakpoints(path, &lines);
+    }
+
+    /// Synchronizes all open editor breakpoints to the DAP session.
+    pub fn sync_all_breakpoints(&mut self) {
+        if !self.dap_host.has_session() {
+            return;
+        }
+        let paths: Vec<PathBuf> = self
+            .tabs
+            .iter()
+            .filter_map(|tab| match &tab.content {
+                TabContent::Editor(doc) => {
+                    if doc.breakpoints.is_empty() {
+                        None
+                    } else {
+                        doc.path.clone()
+                    }
+                }
+                _ => None,
+            })
+            .collect();
+        for path in paths {
+            self.sync_breakpoints_for_file(&path);
         }
     }
 
@@ -1459,4 +3603,742 @@ fn detect_default_dap_adapter() -> String {
         }
     }
     "lldb-dap".to_owned()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn build_search_options_produces_identical_options() {
+        let mut state = VsrAppState::new(None, LogBuffer::default()).expect("state init");
+        state.search.query = "foo".to_owned();
+        state.search.case_sensitive = true;
+        state.search.whole_word = false;
+        state.search.use_regex = true;
+        state.search.include_glob = "*.rs,*.toml".to_owned();
+        state.search.exclude_glob = "target".to_owned();
+
+        let opts1 = state.build_search_options(None);
+        let opts2 = state.build_search_options(None);
+
+        assert_eq!(opts1.query, opts2.query);
+        assert_eq!(opts1.case_sensitive, opts2.case_sensitive);
+        assert_eq!(opts1.whole_word, opts2.whole_word);
+        assert_eq!(opts1.is_regex, opts2.is_regex);
+        assert_eq!(opts1.include_globs, opts2.include_globs);
+        assert_eq!(opts1.exclude_globs, opts2.exclude_globs);
+        assert!(opts1.include_globs.contains(&"*.rs".to_owned()));
+        assert!(opts1.include_globs.contains(&"*.toml".to_owned()));
+        assert!(opts1.exclude_globs.contains(&"target".to_owned()));
+    }
+
+    #[test]
+    fn invalidate_replace_preview_clears_state() {
+        let mut state = VsrAppState::new(None, LogBuffer::default()).expect("state init");
+        state.search.replace_preview = vec![ReplacePreview {
+            path: PathBuf::from("/tmp/test.rs"),
+            line: 1,
+            old_line: "old".to_owned(),
+            new_line: "new".to_owned(),
+            replacement_count: 1,
+        }];
+        state.search.replace_applied = Some(CheckedReplaceApplySummary::default());
+        state.search.replace_error = Some("error".to_owned());
+        state
+            .search
+            .expected_snapshots
+            .insert(PathBuf::from("/tmp/test.rs"), FileSnapshot::from_bytes(b"old", 0));
+        let gen_before = state.search.replace_generation;
+
+        state.invalidate_replace_preview();
+
+        assert!(state.search.replace_preview.is_empty());
+        assert!(state.search.replace_applied.is_none());
+        assert!(state.search.replace_error.is_none());
+        assert!(state.search.expected_snapshots.is_empty());
+        assert_eq!(state.search.replace_generation, gen_before + 1);
+    }
+
+    #[test]
+    fn invalidate_during_apply_keeps_apply_alive() {
+        let mut state = VsrAppState::new(None, LogBuffer::default()).expect("state init");
+        // Simulate an in-flight Replace All.
+        let apply_flag = Arc::new(AtomicBool::new(false));
+        state.search.replace_apply_cancel_flag = Some(Arc::clone(&apply_flag));
+        state.search.replace_apply_running = true;
+        state.search.replace_running = true;
+        state.search.replace_preview = vec![ReplacePreview {
+            path: PathBuf::from("/tmp/test.rs"),
+            line: 1,
+            old_line: "old".to_owned(),
+            new_line: "new".to_owned(),
+            replacement_count: 1,
+        }];
+        let apply_gen_before = state.search.replace_apply_generation;
+
+        state.invalidate_replace_preview();
+
+        // The preview is invalidated, but the in-flight apply is untouched.
+        assert!(state.search.replace_preview.is_empty());
+        assert!(state.search.replace_apply_running);
+        assert!(state.search.replace_running);
+        assert_eq!(state.search.replace_apply_generation, apply_gen_before);
+        assert!(!apply_flag.load(Ordering::Relaxed));
+    }
+
+    #[test]
+    fn replace_applied_after_invalidate_is_surfaced() {
+        let mut state = VsrAppState::new(None, LogBuffer::default()).expect("state init");
+        // Simulate an in-flight Replace All whose preview got invalidated.
+        state.search.replace_apply_running = true;
+        state.search.replace_running = true;
+        state.invalidate_replace_preview();
+        assert!(state.search.replace_apply_running);
+
+        // The apply completes with a partial/cancelled summary; it must not be
+        // dropped by a generation mismatch.
+        let summary = CheckedReplaceApplySummary {
+            cancelled: true,
+            files_modified: 2,
+            replacements_applied: 5,
+            ..Default::default()
+        };
+        let generation = state.search.replace_apply_generation;
+        state
+            .async_tx
+            .send(AsyncMessage::ReplaceApplied { generation, result: Ok(summary) })
+            .expect("send apply result");
+        state.drain_async_messages();
+
+        let applied = state.search.replace_applied.expect("apply summary must be surfaced");
+        assert!(applied.cancelled);
+        assert_eq!(applied.files_modified, 2);
+        assert_eq!(applied.replacements_applied, 5);
+        assert!(!state.search.replace_apply_running);
+        assert!(!state.search.replace_running);
+    }
+
+    #[test]
+    fn replace_applied_with_stale_generation_is_dropped() {
+        let mut state = VsrAppState::new(None, LogBuffer::default()).expect("state init");
+        state.search.replace_apply_running = true;
+        state.search.replace_running = true;
+        // A newer apply superseded this one.
+        state.search.replace_apply_generation += 1;
+
+        state
+            .async_tx
+            .send(AsyncMessage::ReplaceApplied {
+                generation: state.search.replace_apply_generation - 1,
+                result: Ok(CheckedReplaceApplySummary::default()),
+            })
+            .expect("send apply result");
+        state.drain_async_messages();
+
+        assert!(state.search.replace_applied.is_none());
+        assert!(state.search.replace_apply_running);
+    }
+
+    #[test]
+    fn trigger_replace_all_refuses_while_apply_in_flight() {
+        let mut state = VsrAppState::new(None, LogBuffer::default()).expect("state init");
+        state.workspace_root = Some(std::env::temp_dir());
+        state.search.query = "foo".to_owned();
+        state.search.replace_preview = vec![ReplacePreview {
+            path: PathBuf::from("/tmp/test.rs"),
+            line: 1,
+            old_line: "old".to_owned(),
+            new_line: "new".to_owned(),
+            replacement_count: 1,
+        }];
+        state.search.replace_apply_running = true;
+        state.search.replace_running = true;
+
+        state.trigger_replace_all();
+
+        assert!(state.search.replace_error.is_some());
+    }
+
+    #[test]
+    fn capture_and_remove_file_snapshot() {
+        let mut state = VsrAppState::new(None, LogBuffer::default()).expect("state init");
+        let path = PathBuf::from("/tmp/nonexistent_test_file.rs");
+
+        // Capture on nonexistent file should not insert
+        state.capture_file_snapshot(&path);
+        assert!(!state.file_snapshots.contains_key(&path));
+
+        // Create a real temp file and capture
+        let tmp_dir = std::env::temp_dir();
+        let real_path = tmp_dir.join("vsr_test_snapshot.rs");
+        std::fs::write(&real_path, b"hello world").expect("write temp file");
+
+        state.capture_file_snapshot(&real_path);
+        assert!(state.file_snapshots.contains_key(&real_path));
+
+        // Refresh should update
+        std::fs::write(&real_path, b"hello rust").expect("rewrite temp file");
+        state.refresh_file_snapshot(&real_path);
+        assert!(state.file_snapshots.contains_key(&real_path));
+
+        // Remove should clean up
+        state.remove_file_snapshot(&real_path);
+        assert!(!state.file_snapshots.contains_key(&real_path));
+
+        let _ = std::fs::remove_file(&real_path);
+    }
+
+    #[test]
+    fn check_file_conflict_detects_modification() {
+        let mut state = VsrAppState::new(None, LogBuffer::default()).expect("state init");
+        let tmp_dir = std::env::temp_dir();
+        let path = tmp_dir.join("vsr_test_conflict.rs");
+        std::fs::write(&path, b"original content").expect("write temp file");
+
+        state.capture_file_snapshot(&path);
+        assert!(!state.check_file_conflict(&path));
+        assert!(state.conflict_states.is_empty());
+
+        // Modify the file externally
+        std::fs::write(&path, b"externally modified content").expect("rewrite temp file");
+
+        assert!(state.check_file_conflict(&path));
+        assert!(matches!(state.conflict_states.get(&path), Some(ConflictState::Modified(_))));
+
+        // Clear conflict
+        state.clear_conflict(&path);
+        assert!(!state.conflict_states.contains_key(&path));
+
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn check_file_conflict_detects_deletion() {
+        let mut state = VsrAppState::new(None, LogBuffer::default()).expect("state init");
+        let tmp_dir = std::env::temp_dir();
+        let path = tmp_dir.join("vsr_test_deleted.rs");
+        std::fs::write(&path, b"content").expect("write temp file");
+
+        state.capture_file_snapshot(&path);
+
+        // Delete the file externally
+        std::fs::remove_file(&path).expect("delete temp file");
+
+        assert!(state.check_file_conflict(&path));
+        assert!(matches!(state.conflict_states.get(&path), Some(ConflictState::Deleted)));
+    }
+
+    #[test]
+    fn has_dirty_editor_under_root_detects_dirty_tabs() {
+        let mut state = VsrAppState::new(None, LogBuffer::default()).expect("state init");
+
+        // No workspace root — should return false
+        assert!(!state.has_dirty_editor_under_root());
+
+        // Create a workspace root and a dirty tab
+        let tmp_dir = std::env::temp_dir();
+        state.workspace_root = Some(tmp_dir.clone());
+
+        let tab_id = state.new_untitled_tab();
+        assert!(!state.has_dirty_editor_under_root()); // not dirty yet
+
+        // Make it dirty
+        if let Some(doc) = state.active_doc_mut() {
+            doc.insert_text("hello");
+        }
+        assert!(state.has_dirty_editor_under_root());
+
+        state.close_tab(tab_id);
+        assert!(!state.has_dirty_editor_under_root());
+    }
+
+    #[test]
+    fn reload_clean_buffer_never_reloads_dirty() {
+        let mut state = VsrAppState::new(None, LogBuffer::default()).expect("state init");
+        let tmp_dir = std::env::temp_dir();
+        let path = tmp_dir.join("vsr_test_reload.rs");
+        std::fs::write(&path, b"original").expect("write temp file");
+
+        state.open_file(&path);
+        let tab_id = state.active_tab.expect("active tab");
+
+        // Make the buffer dirty
+        if let Some(doc) = state.active_doc_mut() {
+            doc.insert_text(" modified");
+        }
+        assert!(state.tabs.iter().find(|t| t.id == tab_id).expect("tab").is_dirty());
+
+        // External modification
+        std::fs::write(&path, b"external change").expect("rewrite temp file");
+
+        // Reload should fail for dirty buffer
+        assert!(!state.reload_clean_buffer(&path));
+
+        // Mark as saved (clean)
+        if let Some(doc) = state.active_doc_mut() {
+            doc.mark_saved();
+        }
+        assert!(!state.tabs.iter().find(|t| t.id == tab_id).expect("tab").is_dirty());
+
+        // Now reload should succeed
+        assert!(state.reload_clean_buffer(&path));
+        let doc = state.active_doc().expect("active doc");
+        assert_eq!(doc.buffer.text(), "external change");
+
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// Regression: `reload_clean_buffer` used to recreate the document at
+    /// version 1 even though the LSP server had already seen higher versions,
+    /// regressing the wire version and desyncing the server. The reloaded
+    /// buffer must continue the version sequence at old version + 1.
+    #[test]
+    fn reload_clean_buffer_keeps_lsp_version_monotonic() {
+        let (_dir, mut state, path) = state_with_plain_text("hello");
+        let path = std::fs::canonicalize(&path).expect("canonicalize temp path");
+        {
+            let doc = state.active_doc_mut().expect("active doc");
+            doc.insert_text(" world");
+            doc.insert_text("!");
+            doc.mark_saved();
+        }
+        let version_before = state.active_doc().expect("active doc").version;
+        assert!(version_before > 1, "edits must bump the version");
+
+        // External modification on disk, then reload the clean buffer.
+        std::fs::write(&path, b"hello from disk").expect("rewrite temp file");
+        assert!(state.reload_clean_buffer(&path));
+
+        let doc = state.active_doc().expect("active doc");
+        assert_eq!(doc.buffer.text(), "hello from disk");
+        assert_eq!(
+            doc.version,
+            version_before.saturating_add(1),
+            "reload must continue the LSP version sequence, not restart at 1"
+        );
+    }
+
+    /// Regression: Replace All rewrites clean open buffers on disk and reloads
+    /// them via `reload_clean_buffers_after_apply`; the reload must preserve
+    /// the monotonic LSP version just like a manual reload.
+    #[test]
+    fn reload_after_replace_all_keeps_lsp_version_monotonic() {
+        let (_dir, mut state, path) = state_with_plain_text("hello hello");
+        let path = std::fs::canonicalize(&path).expect("canonicalize temp path");
+        {
+            let doc = state.active_doc_mut().expect("active doc");
+            doc.insert_text("!");
+            doc.mark_saved();
+        }
+        let version_before = state.active_doc().expect("active doc").version;
+
+        // Simulate Replace All rewriting the file on disk.
+        std::fs::write(&path, b"goodbye").expect("rewrite temp file");
+        let summary = CheckedReplaceApplySummary {
+            results: vec![vsr_workspace::ReplaceFileResult {
+                path: path.clone(),
+                outcome: vsr_workspace::ReplaceFileOutcome::Applied { replacements: 2 },
+            }],
+            files_modified: 1,
+            replacements_applied: 2,
+            cancelled: false,
+        };
+        state.reload_clean_buffers_after_apply(&summary);
+
+        let doc = state.active_doc().expect("active doc");
+        assert_eq!(doc.buffer.text(), "goodbye");
+        assert_eq!(
+            doc.version,
+            version_before.saturating_add(1),
+            "post-Replace-All reload must not regress the LSP version"
+        );
+    }
+
+    fn state_with_plain_text(text: &str) -> (tempfile::TempDir, VsrAppState, PathBuf) {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("plain.txt");
+        std::fs::write(&path, text).expect("write test document");
+        let mut state = VsrAppState::new(None, LogBuffer::default()).expect("state init");
+        state.open_file(&path);
+        (dir, state, path)
+    }
+
+    fn insert_test_pending(
+        state: &mut VsrAppState,
+        request_id: u64,
+        kind: LspRequestKind,
+        path: &Path,
+        document_version: u64,
+    ) {
+        let expected_versions = state.open_document_versions();
+        state.pending_lsp_requests.insert(
+            request_id,
+            PendingLspRequest {
+                request_id,
+                kind,
+                path: path.to_path_buf(),
+                document_version,
+                expected_versions,
+                new_name: None,
+            },
+        );
+    }
+
+    #[test]
+    fn advanced_lsp_request_ids_and_stale_responses() {
+        let (_dir, mut state, path) = state_with_plain_text("hello");
+        let first = state.request_document_symbols().expect("first request id");
+        let second = state.request_document_symbols().expect("second request id");
+        assert!(second > first);
+        let requested_version = state.pending_lsp_requests[&second].document_version;
+        state.active_doc_mut().expect("active doc").insert_text(" changed");
+        state
+            .async_tx
+            .send(AsyncMessage::LspDocumentSymbolReady {
+                request_id: second,
+                path: path.clone(),
+                document_version: requested_version,
+                result: Ok(Vec::new()),
+            })
+            .expect("send stale response");
+        state.drain_async_messages();
+        assert!(!state.pending_lsp_requests.contains_key(&second));
+        assert!(state.document_symbol_picker.as_ref().is_some_and(|picker| picker
+            .error
+            .as_deref()
+            .is_some_and(|error| error.contains("stale"))));
+    }
+
+    #[test]
+    fn advanced_lsp_command_dispatch_transitions_pickers() {
+        let (_dir, mut state, _path) = state_with_plain_text("hello");
+        let ctx = egui::Context::default();
+        crate::actions::execute_command(&mut state, &ctx, "editor.action.findReferences");
+        assert!(state.references_picker.is_some());
+        crate::actions::execute_command(&mut state, &ctx, "editor.action.quickFix");
+        assert!(state.code_action_picker.is_some());
+        crate::actions::execute_command(&mut state, &ctx, "workbench.action.gotoSymbol");
+        assert!(state.document_symbol_picker.is_some());
+
+        crate::actions::execute_command(&mut state, &ctx, "editor.action.rename");
+        assert!(state
+            .rename_picker
+            .as_ref()
+            .is_some_and(|picker| picker.phase == RenamePickerPhase::Input));
+        if let Some(picker) = &mut state.rename_picker {
+            picker.new_name = "renamed".to_owned();
+        }
+        crate::actions::execute_command(&mut state, &ctx, "editor.action.rename");
+        assert!(state.rename_picker.as_ref().is_some_and(|picker| picker.phase
+            == RenamePickerPhase::Loading
+            && picker.request_id.is_some()));
+    }
+
+    #[test]
+    fn workspace_edits_convert_utf16_and_reject_stale_apply() {
+        let (_dir, mut state, path) = state_with_plain_text("a😀b\n");
+        let raw_edit = TextEdit::new(Range::new(Position::new(0, 1), Position::new(0, 3)), "X");
+        let mut changes = HashMap::new();
+        changes.insert(vsr_lsp::path_to_file_uri(&path), vec![raw_edit]);
+        let workspace_edit = LspWorkspaceEdit { changes };
+        let expected = state.open_document_versions();
+        let plan = state
+            .validate_workspace_edit(&workspace_edit, &expected)
+            .expect("valid workspace edit");
+        assert_eq!(plan.documents[0].updated_text, "aXb\n");
+        assert_eq!(plan.documents[0].edits[0].range.start.character, 1);
+        assert_eq!(plan.documents[0].edits[0].range.end.character, 2);
+        state.apply_validated_workspace_edit(&plan).expect("apply plan");
+        assert_eq!(state.active_doc().expect("active doc").buffer.text(), "aXb\n");
+
+        let stale_plan = state
+            .validate_workspace_edit(&workspace_edit, &state.open_document_versions())
+            .expect("second valid plan");
+        state.active_doc_mut().expect("active doc").insert_text("!");
+        let before = state.active_doc().expect("active doc").buffer.text();
+        assert!(state.apply_validated_workspace_edit(&stale_plan).is_err());
+        assert_eq!(state.active_doc().expect("active doc").buffer.text(), before);
+    }
+
+    #[test]
+    fn returned_locations_and_symbols_use_editor_columns() {
+        let (_dir, mut state, path) = state_with_plain_text("a😀b\n");
+        let version = state.active_doc().expect("active doc").version;
+        let wire_range = Range::new(Position::new(0, 1), Position::new(0, 3));
+        let uri = vsr_lsp::path_to_file_uri(&path);
+
+        insert_test_pending(&mut state, 91, LspRequestKind::References, &path, version);
+        state.references_picker = Some(ReferencesPickerState {
+            request_id: 91,
+            path: path.clone(),
+            document_version: version,
+            loading: true,
+            locations: Vec::new(),
+            error: None,
+        });
+        state
+            .async_tx
+            .send(AsyncMessage::LspReferencesReady {
+                request_id: 91,
+                path: path.clone(),
+                document_version: version,
+                result: Ok(vec![LspLocation { uri: uri.clone(), range: wire_range }]),
+            })
+            .expect("send references");
+        state.drain_async_messages();
+        let locations = &state.references_picker.as_ref().expect("references picker").locations;
+        assert_eq!(locations[0].range.start.character, 1);
+        assert_eq!(locations[0].range.end.character, 2);
+
+        insert_test_pending(&mut state, 92, LspRequestKind::DocumentSymbol, &path, version);
+        state.document_symbol_picker = Some(DocumentSymbolPickerState {
+            request_id: 92,
+            path: path.clone(),
+            document_version: version,
+            loading: true,
+            symbols: Vec::new(),
+            error: None,
+        });
+        let symbol = LspDocumentSymbol {
+            name: "emoji".to_owned(),
+            detail: None,
+            kind: 13,
+            range: wire_range,
+            selection_range: wire_range,
+            children: Vec::new(),
+        };
+        state
+            .async_tx
+            .send(AsyncMessage::LspDocumentSymbolReady {
+                request_id: 92,
+                path,
+                document_version: version,
+                result: Ok(vec![symbol]),
+            })
+            .expect("send symbols");
+        state.drain_async_messages();
+        let symbols = &state.document_symbol_picker.as_ref().expect("symbol picker").symbols;
+        assert_eq!(symbols[0].selection_range.start.character, 1);
+        assert_eq!(symbols[0].selection_range.end.character, 2);
+    }
+
+    #[test]
+    fn command_only_code_actions_are_preserved() {
+        let (_dir, mut state, path) = state_with_plain_text("hello");
+        let version = state.active_doc().expect("active doc").version;
+        insert_test_pending(&mut state, 77, LspRequestKind::CodeAction, &path, version);
+        state.code_action_picker = Some(CodeActionPickerState {
+            request_id: 77,
+            path: path.clone(),
+            document_version: version,
+            loading: true,
+            actions: Vec::new(),
+            error: None,
+        });
+        let command = serde_json::json!({"command": "test.command", "arguments": []});
+        let action = LspCodeAction {
+            title: "Run test command".to_owned(),
+            kind: None,
+            is_preferred: false,
+            edit: None,
+            command: Some(command.clone()),
+        };
+        state
+            .async_tx
+            .send(AsyncMessage::LspCodeActionReady {
+                request_id: 77,
+                path,
+                document_version: version,
+                result: Ok(vec![action]),
+            })
+            .expect("send code action");
+        state.drain_async_messages();
+        let picker = state.code_action_picker.as_ref().expect("code action picker");
+        assert_eq!(picker.actions.len(), 1);
+        assert!(picker.actions[0].edit.is_none());
+        assert_eq!(picker.actions[0].command, Some(command.clone()));
+        assert_eq!(state.apply_code_action(0), Ok(CodeActionOutcome::CommandOnly(command)));
+    }
+
+    #[test]
+    fn dap_state_starts_idle() {
+        let state = VsrAppState::new(None, LogBuffer::default()).expect("state init");
+        assert!(!state.debug.running);
+        assert!(state.debug.dap_state.is_none());
+        assert!(state.debug.threads.is_empty());
+        assert!(state.debug.stack_frames.is_empty());
+        assert!(state.debug.console_input.is_empty());
+        assert!(!state.dap_host.has_session());
+    }
+
+    #[test]
+    fn debug_panel_state_defaults_are_consistent() {
+        let debug = DebugPanelState::default();
+        assert!(!debug.running);
+        assert!(debug.dap_state.is_none());
+        assert!(debug.threads.is_empty());
+        assert!(debug.stack_frames.is_empty());
+        assert!(debug.scopes.is_empty());
+        assert!(debug.variables.is_empty());
+        assert!(debug.console_input.is_empty());
+        assert!(debug.selected_thread.is_none());
+        assert!(debug.selected_frame.is_none());
+    }
+
+    #[test]
+    fn evaluate_debug_expression_requires_non_empty_input() {
+        let mut state = VsrAppState::new(None, LogBuffer::default()).expect("state init");
+        let lines_before = state.debug.console_lines.len();
+        state.debug.console_input = "   ".to_owned();
+        state.evaluate_debug_expression();
+        // Empty/whitespace input should not add a console line.
+        assert_eq!(state.debug.console_lines.len(), lines_before);
+        assert_eq!(state.debug.console_input, "   ");
+    }
+
+    #[test]
+    fn evaluate_debug_expression_echoes_input() {
+        let mut state = VsrAppState::new(None, LogBuffer::default()).expect("state init");
+        state.debug.console_input = "1 + 1".to_owned();
+        state.evaluate_debug_expression();
+        assert!(state.debug.console_lines.iter().any(|l| l == "> 1 + 1"));
+        assert!(state.debug.console_input.is_empty());
+    }
+
+    #[test]
+    fn debug_control_requires_selected_thread() {
+        let mut state = VsrAppState::new(None, LogBuffer::default()).expect("state init");
+        let lines_before = state.debug.console_lines.len();
+        state.debug_control("continue");
+        assert_eq!(state.debug.console_lines.len(), lines_before + 1);
+        assert!(state.debug.console_lines.last().is_some_and(|l| l.contains("No thread selected")));
+    }
+
+    #[test]
+    fn sync_breakpoints_for_file_noops_without_session() {
+        let mut state = VsrAppState::new(None, LogBuffer::default()).expect("state init");
+        let path = PathBuf::from("/tmp/test.rs");
+        // Should not panic or add console lines when no session exists.
+        let lines_before = state.debug.console_lines.len();
+        state.sync_breakpoints_for_file(&path);
+        assert_eq!(state.debug.console_lines.len(), lines_before);
+    }
+
+    #[test]
+    fn sync_all_breakpoints_noops_without_session() {
+        let mut state = VsrAppState::new(None, LogBuffer::default()).expect("state init");
+        let lines_before = state.debug.console_lines.len();
+        state.sync_all_breakpoints();
+        assert_eq!(state.debug.console_lines.len(), lines_before);
+    }
+
+    #[test]
+    fn stop_debug_session_updates_status() {
+        let mut state = VsrAppState::new(None, LogBuffer::default()).expect("state init");
+        state.stop_debug_session();
+        assert_eq!(state.debug.status_message, "Stopping...");
+        assert!(state.debug.console_lines.iter().any(|l| l.contains("Stopping debug session")));
+    }
+
+    #[test]
+    fn independent_cancellation_flags_exist() {
+        let state = VsrAppState::new(None, LogBuffer::default()).expect("state init");
+        // All three cancellation flags should default to None (independent).
+        assert!(state.search.search_cancel_flag.is_none());
+        assert!(state.search.replace_preview_cancel_flag.is_none());
+        assert!(state.search.replace_apply_cancel_flag.is_none());
+    }
+
+    #[test]
+    fn overwrite_conflict_anyway_refreshes_snapshot_and_clears() {
+        let mut state = VsrAppState::new(None, LogBuffer::default()).expect("state init");
+        let tmp_dir = std::env::temp_dir();
+        let path = tmp_dir.join("vsr_test_overwrite.rs");
+        std::fs::write(&path, b"original content").expect("write temp file");
+
+        state.capture_file_snapshot(&path);
+
+        // Simulate external modification
+        std::fs::write(&path, b"externally modified").expect("rewrite temp file");
+        assert!(state.check_file_conflict(&path));
+        assert!(matches!(state.conflict_states.get(&path), Some(ConflictState::Modified(_))));
+
+        // Overwrite anyway should refresh snapshot and clear conflict
+        assert!(state.overwrite_conflict_anyway(&path));
+        assert!(!state.conflict_states.contains_key(&path));
+        // Snapshot should now match current disk state
+        assert!(!state.check_file_conflict(&path));
+
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn overwrite_conflict_anyway_fails_for_deleted() {
+        let mut state = VsrAppState::new(None, LogBuffer::default()).expect("state init");
+        let tmp_dir = std::env::temp_dir();
+        let path = tmp_dir.join("vsr_test_overwrite_deleted.rs");
+        std::fs::write(&path, b"content").expect("write temp file");
+
+        state.capture_file_snapshot(&path);
+        std::fs::remove_file(&path).expect("delete temp file");
+        assert!(state.check_file_conflict(&path));
+        assert!(matches!(state.conflict_states.get(&path), Some(ConflictState::Deleted)));
+
+        // Overwrite anyway should NOT work for Deleted conflicts
+        assert!(!state.overwrite_conflict_anyway(&path));
+        assert!(state.conflict_states.contains_key(&path));
+    }
+
+    #[test]
+    fn open_folder_invalidates_replace_preview() {
+        let mut state = VsrAppState::new(None, LogBuffer::default()).expect("state init");
+        let tmp_dir = std::env::temp_dir();
+
+        // Set up some replace preview state
+        state.search.replace_preview = vec![ReplacePreview {
+            path: PathBuf::from("/tmp/test.rs"),
+            line: 1,
+            old_line: "old".to_owned(),
+            new_line: "new".to_owned(),
+            replacement_count: 1,
+        }];
+        state.search.replace_applied = Some(CheckedReplaceApplySummary::default());
+        state.search.replace_error = Some("error".to_owned());
+        state
+            .search
+            .expected_snapshots
+            .insert(PathBuf::from("/tmp/test.rs"), FileSnapshot::from_bytes(b"old", 0));
+        let gen_before = state.search.replace_generation;
+
+        state.open_folder(&tmp_dir);
+
+        assert!(state.search.replace_preview.is_empty());
+        assert!(state.search.replace_applied.is_none());
+        assert!(state.search.replace_error.is_none());
+        assert!(state.search.expected_snapshots.is_empty());
+        // Generation must have increased (open_folder invalidates, and
+        // apply_settings_to_open_docs may invalidate again via settings merge).
+        assert!(state.search.replace_generation > gen_before);
+    }
+
+    #[test]
+    fn apply_settings_to_open_docs_invalidates_replace_preview() {
+        let mut state = VsrAppState::new(None, LogBuffer::default()).expect("state init");
+
+        // Set up some replace preview state
+        state.search.replace_preview = vec![ReplacePreview {
+            path: PathBuf::from("/tmp/test.rs"),
+            line: 1,
+            old_line: "old".to_owned(),
+            new_line: "new".to_owned(),
+            replacement_count: 1,
+        }];
+        let gen_before = state.search.replace_generation;
+
+        state.apply_settings_to_open_docs();
+
+        assert!(state.search.replace_preview.is_empty());
+        assert_eq!(state.search.replace_generation, gen_before + 1);
+    }
 }
