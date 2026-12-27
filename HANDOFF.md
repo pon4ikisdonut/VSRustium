@@ -10,6 +10,14 @@
 
 This section supersedes older task lists and historic test counts below. The target is a lightweight native Rust workbench with VS Code Dark Modern appearance and editing workflows. Exclude AI features, assistants, chat, Copilot commands and related UI. Keep ordinary language servers, diagnostics, completions and debugging. Commit verified changes in small groups and keep this section current. Development commits are local until publication is requested.
 
+### Local changes after 0.1.4
+
+- Open a conflicted row in Source Control or use Git → Open Merge Editor. Standard Git and diff3 markers support per-hunk current, incoming or both choices. Changes are undoable. Save and stage separately. No three-way result pane yet.
+- Settings now includes breadcrumbs and local history. Emmet handles text and HTML attributes. Markdown renders pipe tables up to 12 columns without alignment. Tasks merge workspace defaults and host overrides. Test PowerShell execution on Windows.
+- Extensions → More Actions → Install from Folder accepts local declarative packages up to 32 MiB and 2048 entries. No Marketplace, VSIX, JavaScript host or automatic activation of every contribution type.
+- File → Open Notebook Editor works on an open nbformat 4 document up to 4 MiB. Apply Cell updates the JSON buffer and preserves saved outputs, which can become stale. Esc drops unapplied edits. No kernel. Terminal → New SSH Terminal launches local OpenSSH for user@host. Workspace files and language servers remain local.
+- Linux passed 350 tests and strict Clippy. Modal tests cover Escape and isolation from the editor. No live SSH connection or cross-platform tests in this batch. The previous release CI passed.
+
 ### Release 0.1.4
 
 - Ten built-in themes. Ctrl+K Ctrl+T previews with arrows, Esc rolls back, selection updates JSONC. Check Orchid and Glacier for dark/light regressions.

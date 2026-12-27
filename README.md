@@ -30,7 +30,12 @@ Run `vsr-app .` in your project directory. For the standalone binary, run `chmod
 
 The interface is drawn with Rust’s `egui` and `eframe`. The text editor uses a Ropey buffer and Tree-sitter syntax highlighting. Familiar shortcuts, JSONC configuration, local Git, terminals, language servers and debugging work today. Some language servers require their own runtimes.
 
-The VS Code Extension Host, Marketplace installation, remote development and notebooks are still missing. VSRustium can read local extension manifests and themes.
+The development branch adds several workflows beyond the 0.1.4 downloads.
+
+- Click a conflict in **Source Control → Merge Changes** to compare both sides. Accept one side or both, then save and stage the file.
+- Open an `.ipynb` file and choose **File → Open Notebook Editor**. Review saved text outputs and apply cell edits before saving. There is no live kernel yet.
+- Choose **Terminal → New SSH Terminal** and enter `user@host`. This uses OpenSSH and keeps workspace files local.
+- Use **Extensions → More Actions → Install from Folder** for local declarative packages such as themes. Marketplace installation and the JavaScript Extension Host are still missing.
 
 ## What you can do
 
