@@ -3,10 +3,8 @@
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 
-use egui::{
-    pos2, vec2, Align, CornerRadius, Layout, Rect, RichText, ScrollArea, Sense, Stroke, Ui,
-};
-use vsr_core::{LanguageId, NotificationLevel};
+use egui::{pos2, vec2, Align, Layout, Rect, RichText, ScrollArea, Sense, Stroke, Ui};
+use vsr_core::NotificationLevel;
 use vsr_git::GitFileChange;
 use vsr_lsp::ExtensionSource;
 
@@ -14,23 +12,29 @@ use crate::actions::{
     copy_to_clipboard, execute_command, open_overlay, spawn_git_diff, spawn_git_op, GitOp,
 };
 use crate::state::{ActivityView, Overlay, VsrAppState};
-use crate::theme::language_badge;
 use crate::ui::icons;
 
 /// Renders the active Primary Side Bar view.
 pub fn show(state: &mut VsrAppState, ui: &mut Ui) {
-    let p = state.palette.clone();
-    egui::Frame::new()
-        .fill(p.side_bar_bg)
-        .stroke(Stroke::new(1.0_f32, p.side_bar_border))
-        .inner_margin(egui::Margin::ZERO)
-        .show(ui, |ui| match state.active_view {
-            ActivityView::Explorer => show_explorer(state, ui),
-            ActivityView::Search => show_search(state, ui),
-            ActivityView::SourceControl => show_source_control(state, ui),
-            ActivityView::Debug => show_debug(state, ui),
-            ActivityView::Extensions => show_extensions(state, ui),
-        });
+    // Reserve the entire panel, even if a view contains only narrow labels.
+    // The SidePanel uses the allocated width as its width on the next frame.
+    let (_, mut rect) = ui.allocate_space(ui.available_size());
+    ui.painter().rect_filled(rect, 0, state.palette.side_bar_bg);
+    ui.painter().vline(
+        rect.right() - 0.5,
+        rect.y_range(),
+        Stroke::new(1.0_f32, state.palette.side_bar_border),
+    );
+    rect.max.x -= 1.0;
+    let mut body = ui.new_child(egui::UiBuilder::new().max_rect(rect));
+    body.set_clip_rect(rect.intersect(ui.clip_rect()));
+    match state.active_view {
+        ActivityView::Explorer => show_explorer(state, &mut body),
+        ActivityView::Search => show_search(state, &mut body),
+        ActivityView::SourceControl => show_source_control(state, &mut body),
+        ActivityView::Debug => show_debug(state, &mut body),
+        ActivityView::Extensions => show_extensions(state, &mut body),
+    }
 }
 
 fn header_bar(
@@ -39,288 +43,697 @@ fn header_bar(
     title: &str,
     actions: impl FnOnce(&mut Ui),
 ) {
-    // Explicit 35px section header (VS Code sidebar header height).
-    egui::Frame::new().fill(p.side_bar_bg).inner_margin(egui::Margin::symmetric(12, 0)).show(
-        ui,
-        |ui| {
-            ui.set_height(35.0);
-            ui.horizontal_centered(|ui| {
-                ui.label(RichText::new(title).size(11.0).strong().color(p.side_bar_fg));
-                ui.with_layout(Layout::right_to_left(Align::Center), actions);
-            });
-        },
+    let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 35.0), Sense::hover());
+    ui.painter().text(
+        rect.left_center() + vec2(20.0, 0.0),
+        egui::Align2::LEFT_CENTER,
+        title,
+        egui::FontId::proportional(11.0),
+        p.side_bar_fg,
     );
+    let mut bar = ui.new_child(
+        egui::UiBuilder::new()
+            .id_salt(title)
+            .max_rect(rect.shrink2(vec2(8.0, 0.0)))
+            .layout(Layout::right_to_left(Align::Center)),
+    );
+    bar.spacing_mut().item_spacing.x = 0.0;
+    actions(&mut bar);
+}
+
+const ROW: f32 = 22.0;
+const INDENT: f32 = 8.0;
+
+#[derive(Clone, Default)]
+struct ExplorerView {
+    collapsed: bool,
+    hide_outline: bool,
+    hide_timeline: bool,
+    outline: bool,
+    timeline: bool,
+    last_file: Option<PathBuf>,
+    selected_dir: Option<PathBuf>,
+}
+
+fn explorer_button(
+    ui: &mut Ui,
+    p: &crate::theme::ThemePalette,
+    icon: char,
+    tip: &str,
+) -> egui::Response {
+    let (rect, resp) = ui.allocate_exact_size(vec2(22.0, 22.0), Sense::click());
+    if resp.hovered() || resp.is_pointer_button_down_on() {
+        ui.painter().rect_filled(rect.shrink(1.0), 4, p.list_hover_bg);
+    }
+    icons::codicon(ui.painter(), rect.center(), icon, 16.0, p.side_bar_fg);
+    resp.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(tip)
+}
+
+fn section_header(
+    ui: &mut Ui,
+    p: &crate::theme::ThemePalette,
+    title: &str,
+    expanded: bool,
+    toolbar_width: f32,
+    divider: bool,
+) -> (Rect, bool) {
+    let (_, rect) = ui.allocate_space(vec2(ui.available_width(), ROW));
+    let mut label = rect;
+    label.max.x -= toolbar_width;
+    let resp = ui
+        .interact(label, ui.id().with(("section", title, divider)), Sense::click())
+        .on_hover_cursor(egui::CursorIcon::PointingHand);
+    let painter = ui.painter();
+    painter.rect_filled(rect, 0, p.side_bar_section_header_bg);
+    if divider {
+        painter.hline(rect.x_range(), rect.top() + 0.5, Stroke::new(1.0_f32, p.side_bar_border));
+    }
+    icons::codicon(
+        painter,
+        rect.left_center() + vec2(10.0, 0.0),
+        if expanded { '\u{eab4}' } else { '\u{eab6}' },
+        16.0,
+        p.side_bar_fg,
+    );
+    label.min.x += 20.0;
+    let mut text = ui.new_child(
+        egui::UiBuilder::new().max_rect(label).layout(Layout::left_to_right(Align::Center)),
+    );
+    text.add(
+        egui::Label::new(RichText::new(title).size(11.0).strong().color(p.side_bar_fg))
+            .truncate()
+            .sense(Sense::hover())
+            .selectable(false),
+    );
+    (rect, resp.clicked())
 }
 
 fn show_explorer(state: &mut VsrAppState, ui: &mut Ui) {
     let p = state.palette.clone();
-    let ctx = ui.ctx().clone();
-    let mut open_folder_cmd = false;
-    let mut refresh = false;
-    let mut collapse_all = false;
-    let mut new_file_root: Option<PathBuf> = None;
-    let mut new_dir_root: Option<PathBuf> = None;
-
+    let id = ui.id().with(("explorer", &state.workspace_root));
+    let mut view = ui.data_mut(|d| d.remove_temp::<ExplorerView>(id)).unwrap_or_default();
+    ui.spacing_mut().item_spacing.y = 0.0;
     header_bar(ui, &p, "EXPLORER", |ui| {
-        if let Some(root) = state.workspace_root.clone() {
-            ui.spacing_mut().item_spacing.x = 4.0;
-            if ui.small_button("−").on_hover_text("Collapse Folders").clicked() {
-                collapse_all = true;
-            }
-            if ui.small_button("R").on_hover_text("Refresh Explorer").clicked() {
-                refresh = true;
-            }
-            if ui.small_button("+D").on_hover_text("New Folder").clicked() {
-                new_dir_root = Some(root.clone());
-            }
-            if ui.small_button("+F").on_hover_text("New File").clicked() {
-                new_file_root = Some(root);
-            }
+        let more = explorer_button(ui, &p, '\u{ea7c}', "Views and More Actions…");
+        let popup = more.id.with("views");
+        if more.clicked() {
+            ui.memory_mut(|m| m.toggle_popup(popup));
         }
+        egui::popup::popup_below_widget(
+            ui,
+            popup,
+            &more,
+            egui::popup::PopupCloseBehavior::CloseOnClick,
+            |ui| {
+                ui.set_min_width(170.0);
+                if ui.selectable_label(!view.hide_outline, "Outline").clicked() {
+                    view.hide_outline = !view.hide_outline;
+                }
+                if ui.selectable_label(!view.hide_timeline, "Timeline").clicked() {
+                    view.hide_timeline = !view.hide_timeline;
+                }
+                ui.separator();
+                if ui.button("Open Folder…").clicked() {
+                    execute_command(state, ui.ctx(), "workbench.action.files.openFolder");
+                }
+            },
+        );
     });
 
-    if let Some(parent_dir) = new_file_root {
-        open_overlay(state, Overlay::CreateEntry { parent_dir, is_dir: false });
+    let root = state.workspace_root.clone();
+    let title = root
+        .as_deref()
+        .map(|dir| dir.file_name().unwrap_or(dir.as_os_str()).to_string_lossy().to_uppercase())
+        .unwrap_or_else(|| "NO FOLDER OPENED".into());
+    let active = state.active_tab_ref().and_then(|tab| tab.file_path());
+    let changed = active != view.last_file.as_deref();
+    if changed {
+        view.last_file = active.map(PathBuf::from);
     }
-    if let Some(parent_dir) = new_dir_root {
-        open_overlay(state, Overlay::CreateEntry { parent_dir, is_dir: true });
-    }
-
-    if state.workspace_root.is_none() {
-        ui.add_space(12.0);
-        egui::Frame::new().inner_margin(egui::Margin::symmetric(14, 4)).show(ui, |ui| {
-            ui.label(
-                RichText::new("You have not yet opened a folder.").size(12.0).color(p.muted_fg),
-            );
-            ui.add_space(8.0);
-            let btn = egui::Button::new(RichText::new("Open Folder").color(p.accent_foreground))
-                .fill(p.accent)
-                .min_size(vec2(ui.available_width(), 26.0));
-            if ui.add(btn).clicked() {
-                open_folder_cmd = true;
-            }
-        });
-        if open_folder_cmd {
-            execute_command(state, &ctx, "workbench.action.files.openFolder");
-        }
-        return;
+    if changed || state.editor_focused {
+        view.selected_dir = None;
     }
 
-    let root_path = state.workspace_root.clone();
-    if refresh {
-        if let (Some(root), Some(tree)) = (&root_path, &mut state.file_tree) {
-            if let Err(err) = tree.refresh_dir(root) {
-                state.toast(NotificationLevel::Error, format!("Refresh failed: {err}"));
-            }
-            state.spawn_file_index(root);
-        }
-        state.spawn_git_status();
+    let tool_width = if root.is_some() && ui.rect_contains_pointer(ui.available_rect_before_wrap())
+    {
+        4.0 * ROW + 8.0
+    } else {
+        0.0
+    };
+    let (rect, clicked) = section_header(ui, &p, &title, !view.collapsed, tool_width, false);
+    if clicked {
+        view.collapsed = !view.collapsed;
     }
-    if collapse_all {
-        if let Some(tree) = &mut state.file_tree {
-            let expanded_dirs: Vec<PathBuf> = tree
-                .visible_rows()
-                .into_iter()
-                .filter(|r| r.is_dir && r.expanded)
-                .map(|r| r.path)
-                .collect();
-            for d in expanded_dirs {
-                tree.collapse(&d);
-            }
-        }
-    }
-
-    let root_name = root_path
-        .as_ref()
-        .and_then(|r| r.file_name())
-        .map(|n| n.to_string_lossy().to_uppercase())
-        .unwrap_or_else(|| "WORKSPACE".to_owned());
-
-    egui::Frame::new()
-        .fill(p.side_bar_section_header_bg)
-        .inner_margin(egui::Margin::symmetric(10, 4))
-        .show(ui, |ui| {
-            ui.set_width(ui.available_width());
-            ui.label(RichText::new(root_name).size(11.0).strong().color(p.side_bar_fg));
-        });
-
-    let active_file = state.active_tab_ref().and_then(|t| t.file_path().map(PathBuf::from));
-    let rows = state.file_tree.as_ref().map(|t| t.visible_rows()).unwrap_or_default();
-
-    let mut toggle_dir: Option<PathBuf> = None;
-    let mut open_file: Option<PathBuf> = None;
-    let mut next_overlay: Option<Overlay> = None;
-
-    let row_height = 22.0;
-    ScrollArea::vertical().auto_shrink([false, false]).show_rows(
-        ui,
-        row_height,
-        rows.len(),
-        |ui, row_range| {
-            for idx in row_range {
-                let row = &rows[idx];
-                let (rect, resp) =
-                    ui.allocate_exact_size(vec2(ui.available_width(), row_height), Sense::click());
-                let is_active = !row.is_dir && active_file.as_deref() == Some(row.path.as_path());
-                if is_active {
-                    ui.painter().rect_filled(rect, CornerRadius::ZERO, p.list_active_selection_bg);
-                } else if resp.hovered() {
-                    ui.painter().rect_filled(rect, CornerRadius::ZERO, p.list_hover_bg);
+    if let Some(dir) = root.as_deref().filter(|_| tool_width > 0.0) {
+        let mut bar = ui.new_child(
+            egui::UiBuilder::new()
+                .id_salt("folder_actions")
+                .max_rect(rect.shrink2(vec2(6.0, 0.0)))
+                .layout(Layout::right_to_left(Align::Center)),
+        );
+        bar.spacing_mut().item_spacing.x = 0.0;
+        if explorer_button(&mut bar, &p, '\u{eac5}', "Collapse Folders in Explorer").clicked() {
+            if let Some(tree) = state.file_tree.as_mut() {
+                let mut dirs = Vec::new();
+                collect_expanded(tree.root(), &mut dirs);
+                for path in dirs {
+                    tree.collapse(&path);
                 }
+            }
+            view.selected_dir = None;
+        }
+        if explorer_button(&mut bar, &p, '\u{eb37}', "Refresh Explorer").clicked() {
+            if let Some(tree) = &mut state.file_tree {
+                if let Err(err) = tree.refresh_dir(dir) {
+                    state.toast(NotificationLevel::Error, format!("Refresh failed: {err}"));
+                }
+            }
+            state.spawn_file_index(dir);
+            state.spawn_git_status();
+        }
+        for (glyph, tip, is_dir) in
+            [('\u{ea80}', "New Folder…", true), ('\u{ea7f}', "New File…", false)]
+        {
+            if explorer_button(&mut bar, &p, glyph, tip).clicked() {
+                let parent = view
+                    .selected_dir
+                    .as_deref()
+                    .or_else(|| view.last_file.as_deref()?.parent())
+                    .filter(|path| path.starts_with(dir) && path.is_dir())
+                    .unwrap_or(dir);
+                open_overlay(state, Overlay::CreateEntry { parent_dir: parent.to_owned(), is_dir });
+                view.collapsed = false;
+            }
+        }
+    }
 
-                let indent = 10.0 + (row.depth as f32) * 14.0;
-                let mut x = rect.left() + indent;
+    let header_count = usize::from(!view.hide_outline) + usize::from(!view.hide_timeline);
+    let body_count = usize::from(!view.hide_outline && view.outline)
+        + usize::from(!view.hide_timeline && view.timeline);
+    let available = (ui.available_height() - header_count as f32 * ROW).max(0.0);
+    let body_h = if view.collapsed {
+        available / body_count.max(1) as f32
+    } else {
+        (available * 0.26).min(220.0)
+    };
+    if !view.collapsed {
+        let h = available - body_count as f32 * body_h;
+        let mut body = explorer_body(ui, "files", h);
+        if let Some(dir) = root.as_deref() {
+            explorer_tree(state, &mut body, dir, &mut view, changed || clicked);
+        } else {
+            ScrollArea::vertical().show(&mut body, |ui| {
+                egui::Frame::new().inner_margin(egui::Margin::symmetric(20, 12)).show(ui, |ui| {
+                    ui.label(
+                        RichText::new("You have not yet opened a folder.")
+                            .size(13.0)
+                            .color(p.side_bar_fg),
+                    );
+                    ui.add_space(12.0);
+                    let (rect, resp) =
+                        ui.allocate_exact_size(vec2(ui.available_width(), 26.0), Sense::click());
+                    ui.painter().rect_filled(
+                        rect,
+                        2,
+                        if resp.hovered() { p.accent_hover } else { p.accent },
+                    );
+                    ui.painter().text(
+                        rect.center(),
+                        egui::Align2::CENTER_CENTER,
+                        "Open Folder",
+                        egui::FontId::proportional(13.0),
+                        p.accent_foreground,
+                    );
+                    if resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+                        execute_command(state, ui.ctx(), "workbench.action.files.openFolder");
+                    }
+                });
+            });
+        }
+    }
+    if !view.hide_outline {
+        if section_header(ui, &p, "OUTLINE", view.outline, 0.0, true).1 {
+            view.outline = !view.outline;
+            ui.ctx().request_discard("Resize Explorer outline");
+        }
+        if view.outline {
+            show_outline(state, &mut explorer_body(ui, "outline", body_h));
+        }
+    }
+    if !view.hide_timeline {
+        if section_header(ui, &p, "TIMELINE", view.timeline, 0.0, true).1 {
+            view.timeline = !view.timeline;
+            ui.ctx().request_discard("Resize Explorer timeline");
+        }
+        if view.timeline {
+            show_timeline(state, &mut explorer_body(ui, "timeline", body_h));
+        }
+    }
+    ui.data_mut(|d| d.insert_temp(id, view));
+}
 
-                // Chevron for directories
-                if row.is_dir {
-                    icons::draw_chevron(
-                        ui.painter(),
-                        pos2(x + 5.0, rect.center().y),
-                        8.0,
-                        row.expanded,
-                        p.side_bar_fg,
+fn explorer_body(ui: &mut Ui, id: &str, height: f32) -> Ui {
+    let (_, rect) = ui.allocate_space(vec2(ui.available_width(), height));
+    let mut body = ui.new_child(egui::UiBuilder::new().id_salt(id).max_rect(rect));
+    body.set_clip_rect(ui.clip_rect().intersect(rect));
+    body
+}
+
+fn collect_expanded(node: &vsr_workspace::FileNode, paths: &mut Vec<PathBuf>) {
+    for dir in node.children.iter().take_while(|n| n.is_dir) {
+        if dir.expanded {
+            paths.push(dir.path.clone());
+        }
+        collect_expanded(dir, paths);
+    }
+}
+
+/// Keep contiguous siblings together, so even a directory with 100,000 files
+/// needs just one slice. Only expanded folders split a run of sibling rows.
+#[derive(Default)]
+struct TreeRows<'a> {
+    slices: Vec<(usize, usize, &'a [vsr_workspace::FileNode])>,
+    len: usize,
+}
+
+impl<'a> TreeRows<'a> {
+    fn append(&mut self, children: &'a [vsr_workspace::FileNode], depth: usize) {
+        let mut start = 0;
+        for (index, dir) in children.iter().take_while(|node| node.is_dir).enumerate() {
+            if dir.expanded && !dir.children.is_empty() {
+                let siblings = &children[start..=index];
+                self.slices.push((self.len, depth, siblings));
+                self.len += siblings.len();
+                self.append(&dir.children, depth + 1);
+                start = index + 1;
+            }
+        }
+        if start < children.len() {
+            self.slices.push((self.len, depth, &children[start..]));
+            self.len += children.len() - start;
+        }
+    }
+
+    fn row(&self, index: usize) -> (usize, &'a vsr_workspace::FileNode) {
+        let i = self.slices.partition_point(|(start, _, _)| *start <= index);
+        let (start, depth, nodes) = self.slices[i - 1];
+        (depth, &nodes[index - start])
+    }
+}
+
+// Dark Modern uses brighter colors for gutter marks than for file decorations.
+fn decoration_color(p: &crate::theme::ThemePalette, badge: &str) -> egui::Color32 {
+    use egui::Color32;
+    match badge {
+        "!" => p.git_conflict,
+        "U" => p.git_untracked,
+        "I" => p.muted_fg,
+        "D" => p.git_deleted,
+        "A" if p.is_dark && p.git_added == Color32::from_rgb(0x2e, 0xa0, 0x43) => {
+            Color32::from_rgb(0x81, 0xb8, 0x8b)
+        }
+        "A" => p.git_added,
+        _ if p.is_dark && p.git_modified == Color32::from_rgb(0x00, 0x78, 0xd4) => {
+            Color32::from_rgb(0xe2, 0xc0, 0x8d)
+        }
+        _ => p.git_modified,
+    }
+}
+
+fn explorer_tree(
+    state: &mut VsrAppState,
+    ui: &mut Ui,
+    root: &std::path::Path,
+    view: &mut ExplorerView,
+    reveal: bool,
+) {
+    let Some(tree) = state.file_tree.as_mut() else { return };
+    let active = view.last_file.as_deref();
+    if let Some(path) = active.filter(|path| reveal && path.starts_with(root)) {
+        let parents = path.ancestors().skip(1).take_while(|dir| *dir != root).collect::<Vec<_>>();
+        for dir in parents.into_iter().rev() {
+            if !matches!(tree.expand(dir), Ok(true)) {
+                break;
+            }
+        }
+    }
+
+    let mut rows = TreeRows::default();
+    rows.append(&tree.root().children, 0);
+    let mut scroll = ScrollArea::vertical().id_salt(root).auto_shrink([false, false]);
+    if let Some(path) = active.filter(|path| reveal && path.starts_with(root)) {
+        let index = rows.slices.iter().find_map(|(start, _, nodes)| {
+            nodes.iter().position(|node| node.path == path).map(|pos| start + pos)
+        });
+        if let Some(index) = index {
+            let y = index as f32 * ROW;
+            let height = ui.available_height();
+            let id = ui.make_persistent_id(egui::Id::new(root));
+            let offset = egui::scroll_area::State::load(ui.ctx(), id).unwrap_or_default().offset.y;
+            if y < offset || y + ROW > offset + height {
+                scroll = scroll.vertical_scroll_offset((y - height * 0.5).max(0.0));
+            }
+        }
+    }
+    let mut toggle_dir = None;
+    let mut open_file = None;
+    let mut next_overlay = None;
+    let p = &state.palette;
+    let guides = ui.rect_contains_pointer(ui.available_rect_before_wrap());
+    let ctx = ui.ctx().clone();
+    scroll.show_rows(ui, ROW, rows.len, |ui, range| {
+        for idx in range {
+            let (depth, row) = rows.row(idx);
+            let (_, rect) = ui.allocate_space(vec2(ui.available_width(), ROW));
+            let resp = ui.interact(rect, ui.id().with(&row.path), Sense::click());
+            let selected = view.selected_dir.as_deref().or(active) == Some(row.path.as_path());
+            let painter = ui.painter();
+            if selected {
+                let color =
+                    if state.editor_focused { p.list_hover_bg } else { p.list_active_selection_bg };
+                painter.rect_filled(rect, 0, color);
+            } else if resp.hovered() || resp.context_menu_opened() {
+                painter.rect_filled(rect, 0, p.list_hover_bg);
+            }
+
+            let base = rect.left() + 16.0;
+            if guides {
+                for level in 0..depth {
+                    painter.vline(
+                        base + level as f32 * INDENT + 0.5,
+                        rect.y_range(),
+                        Stroke::new(1.0_f32, p.side_bar_fg.gamma_multiply(0.2)),
                     );
                 }
-                x += 14.0;
+            }
 
-                // Folder or language badge icon
-                let icon_rect =
-                    Rect::from_center_size(pos2(x + 7.0, rect.center().y), vec2(15.0, 14.0));
-                if row.is_dir {
-                    let folder_col = if p.is_dark {
-                        egui::Color32::from_rgb(0xC0, 0x95, 0x53)
-                    } else {
-                        egui::Color32::from_rgb(0x9A, 0x70, 0x2F)
-                    };
-                    icons::draw_folder_icon(ui.painter(), icon_rect, row.expanded, folder_col);
-                } else {
-                    let lang = LanguageId::from_path(&row.path);
-                    let (badge, col) = language_badge(lang);
-                    icons::draw_file_badge(ui.painter(), icon_rect, badge, col);
-                }
-                x += 20.0;
+            let x = base + depth as f32 * INDENT;
+            let cy = rect.center().y;
+            let name_x = if row.is_dir {
+                icons::codicon(
+                    painter,
+                    pos2(x, cy),
+                    if row.expanded { '\u{eab4}' } else { '\u{eab6}' },
+                    16.0,
+                    p.side_bar_fg,
+                );
+                x + 10.0
+            } else {
+                icons::file_icon(painter, pos2(x + 16.0, cy), &row.path, 16.0, p.side_bar_fg);
+                x + 28.0
+            };
 
-                // Git status badge lookup (files + propagated parent dirs)
-                let rel_key = root_path
-                    .as_ref()
-                    .and_then(|r| row.path.strip_prefix(r).ok())
-                    .map(|rel| rel.to_string_lossy().replace('\\', "/"));
-                let git_state = if !row.is_dir {
-                    rel_key.as_deref().and_then(|k| state.git_status_map.get(k)).copied()
-                } else {
-                    None
-                };
-                let dir_badge =
-                    if row.is_dir { state.git_dir_badges.get(&row.path).cloned() } else { None };
-
-                let text_col = if is_active {
-                    p.list_active_selection_fg
-                } else if let Some(gs) = git_state {
-                    p.git_state_color(gs)
-                } else if dir_badge.is_some() {
-                    p.git_modified
-                } else if row.is_hidden {
-                    p.muted_fg
-                } else {
-                    p.side_bar_fg
-                };
-
-                let has_badge = git_state.is_some() || dir_badge.is_some();
-                let max_name_w = (rect.right() - x - if has_badge { 22.0 } else { 6.0 }).max(20.0);
-                let name_clip =
-                    Rect::from_min_max(pos2(x, rect.top()), pos2(x + max_name_w, rect.bottom()));
-                ui.painter().with_clip_rect(name_clip).text(
-                    pos2(x, rect.center().y),
+            let git = if row.is_dir {
+                None
+            } else {
+                row.path.strip_prefix(state.git_repo_root.as_deref().unwrap_or(root)).ok().and_then(
+                    |path| {
+                        let key = path.to_string_lossy();
+                        #[cfg(windows)]
+                        let key = key.replace('\\', "/");
+                        state.git_status_map.get(&*key).copied()
+                    },
+                )
+            };
+            let badge = if row.is_dir {
+                state.git_dir_badges.get(&row.path).map(String::as_str)
+            } else {
+                git.map(|status| status.short_label())
+            }
+            .map(|label| decoration_color(p, label));
+            let text_color = if selected && !state.editor_focused {
+                p.list_active_selection_fg
+            } else {
+                badge.unwrap_or(p.side_bar_fg)
+            };
+            let right = rect.right() - if badge.is_some() { 28.0 } else { 6.0 };
+            if name_x < right {
+                let clip = Rect::from_min_max(pos2(name_x, rect.top()), pos2(right, rect.bottom()));
+                painter.with_clip_rect(clip).text(
+                    pos2(name_x, cy),
                     egui::Align2::LEFT_CENTER,
                     &row.name,
-                    egui::FontId::proportional(12.5),
-                    text_col,
+                    egui::FontId::proportional(13.0),
+                    text_color,
                 );
-
-                if let Some(gs) = git_state {
-                    ui.painter().text(
-                        pos2(rect.right() - 10.0, rect.center().y),
-                        egui::Align2::RIGHT_CENTER,
-                        gs.short_label(),
-                        egui::FontId::monospace(10.5),
-                        p.git_state_color(gs),
-                    );
-                } else if let Some(badge) = dir_badge {
-                    ui.painter().text(
-                        pos2(rect.right() - 10.0, rect.center().y),
-                        egui::Align2::RIGHT_CENTER,
-                        badge,
-                        egui::FontId::monospace(10.0),
-                        p.git_modified,
-                    );
+            }
+            let center = pos2(rect.right() - 15.0, cy);
+            if let Some(status) = git {
+                painter.text(
+                    center,
+                    egui::Align2::CENTER_CENTER,
+                    status.short_label(),
+                    egui::FontId::proportional(12.0),
+                    badge.unwrap_or(p.side_bar_fg),
+                );
+            } else if let Some(color) = badge {
+                painter.circle_filled(center, 3.5, color);
+            }
+            if resp.clicked() {
+                if row.is_dir {
+                    toggle_dir = Some(row.path.clone());
+                } else {
+                    open_file = Some(row.path.clone());
+                    view.selected_dir = None;
                 }
-
-                if resp.clicked() {
-                    if row.is_dir {
-                        toggle_dir = Some(row.path.clone());
-                    } else {
-                        open_file = Some(row.path.clone());
-                    }
-                }
-
-                resp.context_menu(|ui| {
-                    if row.is_dir {
-                        if ui.button("New File...").clicked() {
-                            next_overlay = Some(Overlay::CreateEntry {
-                                parent_dir: row.path.clone(),
-                                is_dir: false,
-                            });
-                            ui.close_menu();
-                        }
-                        if ui.button("New Folder...").clicked() {
-                            next_overlay = Some(Overlay::CreateEntry {
-                                parent_dir: row.path.clone(),
-                                is_dir: true,
-                            });
-                            ui.close_menu();
-                        }
-                        ui.separator();
-                    }
-                    if ui.button("Rename...").clicked() {
-                        next_overlay = Some(Overlay::RenameEntry { path: row.path.clone() });
+            }
+            resp.context_menu(|ui| {
+                if row.is_dir {
+                    if ui.button("New File...").clicked() {
+                        next_overlay = Some(Overlay::CreateEntry {
+                            parent_dir: row.path.clone(),
+                            is_dir: false,
+                        });
                         ui.close_menu();
                     }
-                    if ui.button("Delete...").clicked() {
-                        next_overlay = Some(Overlay::ConfirmDelete {
-                            path: row.path.clone(),
-                            is_dir: row.is_dir,
+                    if ui.button("New Folder...").clicked() {
+                        next_overlay = Some(Overlay::CreateEntry {
+                            parent_dir: row.path.clone(),
+                            is_dir: true,
                         });
                         ui.close_menu();
                     }
                     ui.separator();
-                    if ui.button("Copy Path").clicked() {
-                        copy_to_clipboard(&ctx, &row.path.to_string_lossy());
+                }
+                if ui.button("Rename...").clicked() {
+                    next_overlay = Some(Overlay::RenameEntry { path: row.path.clone() });
+                    ui.close_menu();
+                }
+                if ui.button("Delete...").clicked() {
+                    next_overlay =
+                        Some(Overlay::ConfirmDelete { path: row.path.clone(), is_dir: row.is_dir });
+                    ui.close_menu();
+                }
+                ui.separator();
+                if ui.button("Copy Path").clicked() {
+                    copy_to_clipboard(&ctx, &row.path.to_string_lossy());
+                    ui.close_menu();
+                }
+                if let Ok(rel) = row.path.strip_prefix(root) {
+                    if ui.button("Copy Relative Path").clicked() {
+                        copy_to_clipboard(&ctx, &rel.to_string_lossy());
                         ui.close_menu();
                     }
-                    if let Some(root) = &root_path {
-                        if let Ok(rel) = row.path.strip_prefix(root) {
-                            if ui.button("Copy Relative Path").clicked() {
-                                copy_to_clipboard(&ctx, &rel.to_string_lossy());
-                                ui.close_menu();
-                            }
-                        }
-                    }
-                });
-            }
-        },
-    );
+                }
+            });
 
+            resp.on_hover_ui(|ui| {
+                ui.label(row.path.to_string_lossy());
+            });
+        }
+    });
     if let Some(dir) = toggle_dir {
-        if let Some(tree) = &mut state.file_tree {
-            let _ = tree.toggle_expand(&dir);
+        match tree.toggle_expand(&dir) {
+            Ok(_) => {
+                view.selected_dir = Some(dir);
+                state.editor_focused = false;
+                state.terminal_focused = false;
+            }
+            Err(err) => {
+                state.toast(NotificationLevel::Error, format!("Could not open folder: {err}"))
+            }
         }
     }
-    if let Some(file) = open_file {
-        state.open_file(&file);
+    if let Some(path) = open_file {
+        state.terminal_focused = false;
+        state.open_file(&path);
     }
-    if let Some(ov) = next_overlay {
-        open_overlay(state, ov);
+    if let Some(overlay) = next_overlay {
+        open_overlay(state, overlay);
     }
+}
+
+// Keep one result per panel. A new key drops the previous receiver, so stale
+// replies cannot replace the current file's history or document symbols.
+type PanelData<T> = std::sync::Arc<std::sync::OnceLock<Result<Vec<T>, String>>>;
+
+fn panel_data<T: Send + Sync + 'static, F>(
+    state: &VsrAppState,
+    ui: &Ui,
+    key: egui::Id,
+    fetch: impl FnOnce() -> F,
+) -> PanelData<T>
+where
+    F: std::future::Future<Output = Result<Vec<T>, String>> + Send + 'static,
+{
+    let id = ui.id().with("data");
+    if let Some((old, rows)) = ui.data(|d| d.get_temp::<(egui::Id, PanelData<T>)>(id)) {
+        if old == key {
+            return rows;
+        }
+    }
+    let data = PanelData::<T>::default();
+    ui.data_mut(|d| d.insert_temp(id, (key, data.clone())));
+    let pending = std::sync::Arc::downgrade(&data);
+    let future = fetch();
+    let ctx = ui.ctx().clone();
+    state.runtime.spawn(async move {
+        tokio::time::sleep(std::time::Duration::from_millis(220)).await;
+        if pending.strong_count() == 0 {
+            return;
+        }
+        let result = future.await;
+        if let Some(output) = pending.upgrade() {
+            let _ = output.set(result);
+            ctx.request_repaint();
+        }
+    });
+    data
+}
+
+fn panel_message(ui: &mut Ui, message: &str) {
+    egui::Frame::new().inner_margin(egui::Margin::symmetric(20, 6)).show(ui, |ui| {
+        ui.label(RichText::new(message).size(13.0));
+    });
+}
+
+fn panel_rows<T>(ui: &mut Ui, data: &PanelData<T>, empty: &str, mut draw: impl FnMut(&mut Ui, &T)) {
+    match data.get() {
+        None => panel_message(ui, "Loading…"),
+        Some(Err(message)) => panel_message(ui, message),
+        Some(Ok(rows)) if rows.is_empty() => panel_message(ui, empty),
+        Some(Ok(rows)) => {
+            ScrollArea::vertical().auto_shrink([false, false]).show_rows(
+                ui,
+                ROW,
+                rows.len(),
+                |ui, range| {
+                    for row in &rows[range] {
+                        draw(ui, row);
+                    }
+                },
+            );
+        }
+    }
+}
+
+fn panel_row(
+    ui: &mut Ui,
+    p: &crate::theme::ThemePalette,
+    depth: usize,
+    glyph: char,
+    label: &str,
+) -> egui::Response {
+    let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), ROW), Sense::click());
+    if resp.hovered() {
+        ui.painter().rect_filled(rect, 0, p.list_hover_bg);
+    }
+    let center = rect.left_center() + vec2(20.0 + depth as f32 * INDENT, 0.0);
+    icons::codicon(ui.painter(), center, glyph, 16.0, p.side_bar_fg);
+    ui.painter().with_clip_rect(rect).text(
+        center + vec2(12.0, 0.0),
+        egui::Align2::LEFT_CENTER,
+        label,
+        egui::FontId::proportional(13.0),
+        p.side_bar_fg,
+    );
+    resp.on_hover_cursor(egui::CursorIcon::PointingHand)
+}
+
+fn show_outline(state: &mut VsrAppState, ui: &mut Ui) {
+    let Some(doc) = state.active_doc() else {
+        return panel_message(ui, "Open a file to see its symbols.");
+    };
+    let Some(path) = doc.path.as_ref() else {
+        return panel_message(ui, "Save this file to see its symbols.");
+    };
+    let Some(client) = state.lsp_host.client(doc.language) else {
+        return panel_message(ui, "No symbol provider is available for this file.");
+    };
+    let key = egui::Id::new((doc.id, doc.version, path, std::sync::Arc::as_ptr(&client)));
+    let data = panel_data(state, ui, key, || {
+        let uri = vsr_lsp::path_to_file_uri(path);
+        async move {
+            fn flatten(
+                rows: &mut Vec<(usize, vsr_lsp::LspDocumentSymbol)>,
+                symbols: Vec<vsr_lsp::LspDocumentSymbol>,
+                depth: usize,
+            ) {
+                for mut symbol in symbols {
+                    let children = std::mem::take(&mut symbol.children);
+                    rows.push((depth, symbol));
+                    flatten(rows, children, depth + 1);
+                }
+            }
+            let symbols = client.document_symbol(&uri).await.map_err(|e| e.to_string())?;
+            let mut rows = Vec::new();
+            flatten(&mut rows, symbols, 0);
+            Ok(rows)
+        }
+    });
+    let mut jump = None;
+    panel_rows(ui, &data, "No symbols found in this file.", |ui, (depth, symbol)| {
+        let glyph = match symbol.kind {
+            2..=4 => '\u{ea8b}',
+            5 => '\u{eb5b}',
+            6 | 9 | 12 => '\u{ea8c}',
+            10 => '\u{ea95}',
+            23 => '\u{ea91}',
+            _ => '\u{ea88}',
+        };
+        if panel_row(ui, &state.palette, *depth, glyph, &symbol.name).clicked() {
+            jump = crate::lsp_host::position_from_lsp(&doc.buffer, symbol.selection_range.start);
+        }
+    });
+    if let Some(pos) = jump {
+        let path = path.clone();
+        state.terminal_focused = false;
+        state.open_file_at(&path, pos.line + 1, pos.character + 1);
+    }
+}
+
+fn show_timeline(state: &VsrAppState, ui: &mut Ui) {
+    let Some(path) = state.active_tab_ref().and_then(|tab| tab.file_path()) else {
+        return panel_message(ui, "Open a file to see its history.");
+    };
+    let Some(root) = state.git_repo_root.as_ref().filter(|dir| path.starts_with(dir)) else {
+        return panel_message(ui, "This file is outside the current Git repository.");
+    };
+    let key = egui::Id::new((path, &state.git_status.head_oid));
+    let data = panel_data(state, ui, key, || {
+        let relative = path.strip_prefix(root).unwrap_or(path).to_owned();
+        let repo = root.clone();
+        async move {
+            vsr_git::GitService::new()
+                .file_history(&repo, &relative, 50)
+                .await
+                .map_err(|err| err.to_string())
+        }
+    });
+    panel_rows(ui, &data, "No commits found for this file.", |ui, commit| {
+        let resp = panel_row(ui, &state.palette, 0, '\u{eafc}', &commit.subject);
+        if resp.clicked() {
+            copy_to_clipboard(ui.ctx(), &commit.hash);
+        }
+        resp.on_hover_ui(|ui| {
+            ui.label(&commit.subject);
+            ui.label(format!("{} · {}", commit.short_hash, commit.author_name));
+            if let Some(date) = chrono::DateTime::from_timestamp(commit.timestamp, 0) {
+                ui.label(date.with_timezone(&chrono::Local).format("%Y-%m-%d %H:%M").to_string());
+            }
+            ui.label("Click to copy commit ID");
+        });
+    });
 }
 
 fn show_search(state: &mut VsrAppState, ui: &mut Ui) {
@@ -1147,4 +1560,94 @@ fn show_extensions(state: &mut VsrAppState, ui: &mut Ui) {
             }
         }
     });
+}
+
+#[cfg(test)]
+mod explorer_tests {
+    use super::*;
+    use vsr_workspace::FileTree;
+
+    #[test]
+    fn sibling_ranges_match_the_workspace_tree_across_expand_and_collapse() {
+        let temp = tempfile::tempdir().expect("create test workspace");
+        let root = temp.path();
+        for dir in ["one/sub", "two", "three"] {
+            std::fs::create_dir_all(root.join(dir)).expect("create folder");
+        }
+        for file in ["one/sub/nested", "one/test", "two/file", "aaa", "bbb"] {
+            std::fs::write(root.join(file), "data").expect("write fixture");
+        }
+        let mut tree = FileTree::new(root, &[]).expect("create tree");
+        for name in ["one", "one/sub", "two", "three", "one", "two"] {
+            tree.toggle_expand(&root.join(name)).expect("toggle");
+            let mut rows = TreeRows::default();
+            rows.append(&tree.root().children, 0);
+            let visible = tree.visible_rows();
+            assert_eq!(rows.len, visible.len());
+            for (idx, expected) in visible.iter().enumerate() {
+                let (depth, node) = rows.row(idx);
+                assert_eq!(depth, expected.depth);
+                assert_eq!(node.path, expected.path);
+            }
+        }
+        let mut expanded = vec![];
+        collect_expanded(tree.root(), &mut expanded);
+        assert!(expanded.contains(&root.join("one/sub")));
+    }
+
+    #[test]
+    fn sidebar_width_is_stable_and_folder_actions_do_not_toggle_the_root() {
+        let temp = tempfile::tempdir().expect("create workspace");
+        let root = temp.path();
+        let dir = root.join("dir");
+        std::fs::create_dir(&dir).expect("create subdirectory");
+        let mut app = VsrAppState::new(None, crate::LogBuffer::default()).expect("app");
+        app.workspace_root = Some(root.to_owned());
+        app.file_tree = Some(FileTree::new(root, &[]).expect("create tree"));
+        let ctx = egui::Context::default();
+        crate::fonts::install_fonts(&ctx, None);
+        let frame = |app: &mut VsrAppState, events| {
+            let input = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(900.0, 600.0))),
+                events,
+                ..Default::default()
+            };
+            let _ = ctx.run(input, |ctx| {
+                let panel = egui::SidePanel::left("sidebar")
+                    .frame(egui::Frame::NONE)
+                    .default_width(260.0)
+                    .show(ctx, |ui| show(app, ui));
+                assert_eq!(panel.response.rect.width(), 260.0);
+            });
+        };
+        let click = |app: &mut VsrAppState, x, y| {
+            let pos = pos2(x, y);
+            frame(app, vec![egui::Event::PointerMoved(pos)]);
+            for pressed in [true, false] {
+                frame(
+                    app,
+                    vec![egui::Event::PointerButton {
+                        pos,
+                        button: egui::PointerButton::Primary,
+                        pressed,
+                        modifiers: egui::Modifiers::NONE,
+                    }],
+                );
+            }
+        };
+        click(&mut app, 40.0, 46.0);
+        click(&mut app, 40.0, 68.0);
+        assert!(!app.file_tree.as_ref().expect("tree").root().children[0].expanded);
+        click(&mut app, 40.0, 46.0);
+        click(&mut app, 40.0, 68.0);
+        assert!(app.file_tree.as_ref().expect("tree").root().children[0].expanded);
+        click(&mut app, 242.0, 46.0);
+        assert!(!app.file_tree.as_ref().expect("tree").root().children[0].expanded);
+        click(&mut app, 40.0, 68.0);
+        assert!(app.file_tree.as_ref().expect("tree").root().children[0].expanded);
+        click(&mut app, 176.0, 46.0);
+        assert!(
+            matches!(app.overlay, Overlay::CreateEntry {parent_dir, is_dir: false} if parent_dir == dir)
+        );
+    }
 }

@@ -248,6 +248,29 @@ async fn end_to_end_git_repo_workflow() {
     assert!(brs[0].is_current);
 }
 
+#[tokio::test]
+async fn file_history_tracks_only_the_literal_path_and_follows_renames() {
+    let repo = init_temp_repo();
+    let root = repo.path();
+    let path = Path::new("renamed [a].txt");
+    fs::write(root.join("first.txt"), "hello\n").expect("write file");
+    stage_all(root).await.expect("stage");
+    commit(root, "first").await.expect("commit");
+    fs::rename(root.join("first.txt"), root.join(path)).expect("rename file");
+    stage_all(root).await.expect("stage rename");
+    commit(root, "rename").await.expect("commit");
+    fs::write(root.join("renamed a.txt"), "different\n").expect("write another file");
+    stage_all(root).await.expect("stage other");
+    commit(root, "unrelated").await.expect("commit");
+    let service = GitService::new();
+    let log = service.file_history(root, path, 50).await.expect("history");
+    assert_eq!(log.len(), 2);
+    assert_eq!(log[0].subject, "rename");
+    assert_eq!(log[1].subject, "first");
+    assert_eq!(service.file_history(root, path, 1).await.expect("limited").len(), 1);
+    assert!(service.file_history(root, Path::new("../file"), 50).await.is_err());
+}
+
 #[test]
 fn parse_blame_porcelain_reuses_cached_commit_metadata_and_handles_uncommitted() {
     let raw = b"\

@@ -296,18 +296,42 @@ impl GitService {
 
     /// Fetch up to `limit` most recent commits on the current branch.
     pub async fn recent_commits(&self, repo_root: &Path, limit: usize) -> Result<Vec<CommitInfo>> {
+        self.commit_log(repo_root, None, limit).await
+    }
+
+    /// Fetch history for one literal repository-relative file, following renames.
+    pub async fn file_history(
+        &self,
+        repo_root: &Path,
+        rel_path: &Path,
+        limit: usize,
+    ) -> Result<Vec<CommitInfo>> {
+        validate_rel_path(rel_path)?;
+        self.commit_log(repo_root, Some(rel_path), limit).await
+    }
+
+    async fn commit_log(
+        &self,
+        repo_root: &Path,
+        rel_path: Option<&Path>,
+        limit: usize,
+    ) -> Result<Vec<CommitInfo>> {
         if limit == 0 {
             return Ok(Vec::new());
         }
         let limit_str = limit.to_string();
-        let args = [
+        let mut args = vec![
             OsStr::new("-c"),
             OsStr::new("core.quotepath=false"),
+            OsStr::new("--literal-pathspecs"),
             OsStr::new("log"),
             OsStr::new("-n"),
             OsStr::new(&limit_str),
             OsStr::new("--format=%H%x1f%h%x1f%an%x1f%ae%x1f%at%x1f%s%x1e"),
         ];
+        if let Some(path) = rel_path {
+            args.extend([OsStr::new("--follow"), OsStr::new("--"), path.as_os_str()]);
+        }
         match self.run_raw(repo_root, &args, &[]).await {
             Ok(out) => Ok(parse_log_output(&out.stdout)),
             // Newly initialized repo with no commits yet.
