@@ -221,6 +221,7 @@ fn builtin_themes_have_exact_vscode_palettes_and_hex_parsing() {
     assert_eq!(parse_hex_color("#1F1F1F"), Some(Rgba::rgb(31, 31, 31)));
     assert_eq!(parse_hex_color("#EA5C0055"), Some(Rgba::new(234, 92, 0, 85)));
     assert_eq!(parse_hex_color("invalid"), None);
+    assert_eq!(parse_hex_color("#猫"), None);
 }
 
 #[test]

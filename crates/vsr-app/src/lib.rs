@@ -3,6 +3,7 @@
 pub mod actions;
 pub mod app;
 pub mod dap_host;
+mod custom_themes;
 mod emmet;
 pub mod fonts;
 mod history;

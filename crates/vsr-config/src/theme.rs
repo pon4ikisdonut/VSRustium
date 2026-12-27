@@ -30,6 +30,9 @@ impl Rgba {
 #[must_use]
 pub fn parse_hex_color(hex: &str) -> Option<Rgba> {
     let s = hex.trim().strip_prefix('#')?;
+    if !s.is_ascii() {
+        return None;
+    }
     match s.len() {
         3 => {
             let r = u8::from_str_radix(&s[0..1], 16).ok()?;

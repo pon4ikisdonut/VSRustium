@@ -126,6 +126,7 @@ const MENUS: &[(&str, Key, &[Item])] = &[
                         "Ctrl+K Ctrl+S",
                     ),
                     Command("Color Theme", "workbench.action.selectTheme", "Ctrl+K Ctrl+T"),
+                    Command("Import Color Theme...", "workbench.action.importColorTheme", ""),
                 ],
             ),
             Separator,

@@ -230,6 +230,17 @@ pub fn execute_command(state: &mut VsrAppState, ctx: &Context, command_id: &str)
             state.open_settings_tab();
         }
         "workbench.action.openGlobalKeybindings" => crate::keybindings::open(state),
+        "workbench.action.importColorTheme" => {
+            if let Some(label) = crate::custom_themes::pick(state) {
+                match crate::ui::settings_view::save_theme(state, ctx, &label) {
+                    Ok(()) => state.set_theme(&label),
+                    Err(e) => state.toast(
+                        NotificationLevel::Error,
+                        format!("Imported {label} but could not save selection: {e}"),
+                    ),
+                }
+            }
+        }
         "workbench.action.selectTheme" => {
             open_overlay(state, Overlay::ThemePicker);
         }

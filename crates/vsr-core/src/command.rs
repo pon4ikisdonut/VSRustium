@@ -194,6 +194,12 @@ pub fn builtin_commands() -> Vec<CommandDescriptor> {
             Some("Preferences"),
             Some("Ctrl+K Ctrl+T")
         ),
+        cmd!(
+            "workbench.action.importColorTheme",
+            "Import Color Theme...",
+            Some("Preferences"),
+            None
+        ),
         // Editor Actions
         cmd!("editor.action.formatDocument", "Format Document", None, Some("Shift+Alt+F")),
         cmd!("editor.action.commentLine", "Toggle Line Comment", None, Some("Ctrl+/")),
