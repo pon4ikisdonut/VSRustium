@@ -17,6 +17,9 @@ struct Session {
     workspace: Option<PathBuf>,
     active: Option<u64>,
     secondary: Option<u64>,
+    // Older checkpoints always put the active tab on the left.
+    #[serde(default)]
+    right_pane_active: bool,
     tabs: Vec<(u64, Tab)>,
 }
 
@@ -173,6 +176,7 @@ pub(crate) fn fingerprint(state: &VsrAppState) -> u64 {
     state.active_tab.hash(&mut hash);
     state.secondary_tab.hash(&mut hash);
     state.split_editor.hash(&mut hash);
+    state.right_pane_active.hash(&mut hash);
     for tab in &state.tabs {
         tab.id.hash(&mut hash);
         if let TabContent::Editor(doc) = &tab.content {
@@ -248,6 +252,7 @@ fn persist(state: &VsrAppState, keep_edits: bool) -> Result<()> {
         workspace: state.workspace_id().cloned(),
         active: state.active_tab,
         secondary: state.secondary_tab.filter(|_| state.split_editor),
+        right_pane_active: state.split_editor && state.right_pane_active,
         tabs,
     })?;
     atomic_write(&path, &bytes)?;
@@ -343,9 +348,15 @@ pub fn restore(state: &mut VsrAppState) -> Result<usize> {
             secondary = state.active_tab;
         }
     }
-    state.active_tab = explicit.or(active).or(state.active_tab);
-    state.secondary_tab = secondary.filter(|id| Some(*id) != state.active_tab);
+    // Restore the two physical positions before following a startup file.
+    // A shared ID represents a mirror. A missing tab must not create one.
+    state.active_tab = active.or(state.active_tab);
+    state.secondary_tab = secondary.filter(|_| active.is_some());
     state.split_editor = state.secondary_tab.is_some();
+    state.right_pane_active = state.split_editor && session.right_pane_active;
+    if let Some(id) = explicit {
+        state.select_tab(id);
+    }
     state.editor_focused = state.active_doc().is_some();
     Ok(restored)
 }
@@ -404,6 +415,74 @@ mod tests {
         assert!(doc.undo());
         assert_eq!(doc.buffer.text(), "disk");
         assert_eq!(fs::read_to_string(path)?, "disk");
+        Ok(())
+    }
+
+    #[test]
+    fn restores_split_side_and_reads_legacy_checkpoints_with_explicit_file() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let left = dir.path().join("left.txt");
+        let right = dir.path().join("right.txt");
+        fs::write(&left, "left")?;
+        fs::write(&right, "right")?;
+        let mut state = window(dir.path())?;
+        state.open_file(&right).unwrap();
+        state.toggle_split();
+        state.open_file(&left).unwrap();
+        state.focus_other_pane();
+        let path = session_path(&state);
+        state.session_lock = Some(acquire(&state)?);
+        save(&state)?;
+        let mut reopened = window(dir.path())?;
+        assert_eq!(restore(&mut reopened)?, 2);
+        assert!(reopened.right_pane_active);
+        assert_eq!(reopened.active_doc().unwrap().buffer.text(), "right");
+        assert_eq!(reopened.split_tabs(), Some([reopened.tabs[1].id, reopened.tabs[0].id]));
+
+        let mut legacy: serde_json::Value = serde_json::from_slice(&fs::read(&path)?)?;
+        legacy.as_object_mut().unwrap().remove("right_pane_active");
+        fs::write(&path, serde_json::to_vec(&legacy)?)?;
+        let mut old = window(dir.path())?;
+        assert_eq!(restore(&mut old)?, 2);
+        assert!(!old.right_pane_active);
+        assert_eq!(old.split_tabs(), Some([old.tabs[0].id, old.tabs[1].id]));
+        let mut explicit = window(dir.path())?;
+        let chosen = explicit.open_file(&left).unwrap();
+        restore(&mut explicit)?;
+        assert_eq!(explicit.active_tab, Some(chosen));
+        assert!(explicit.right_pane_active);
+        assert_eq!(explicit.split_tabs(), Some([explicit.tabs[1].id, chosen]));
+        assert_eq!(explicit.tabs.len(), 2);
+
+        fs::remove_file(&right)?;
+        let mut missing = window(dir.path())?;
+        assert_eq!(restore(&mut missing)?, 1);
+        assert!(!missing.split_editor && !missing.right_pane_active);
+        assert_eq!(missing.active_doc().unwrap().buffer.text(), "left");
+        Ok(())
+    }
+
+    #[test]
+    fn mirrored_draft_checkpoints_focus_without_duplicating_documents() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let mut state = window(dir.path())?;
+        state.new_untitled_tab();
+        state.active_doc_mut().unwrap().insert_text("one draft");
+        state.toggle_split();
+        let before = fingerprint(&state);
+        state.focus_other_pane();
+        assert_ne!(before, fingerprint(&state));
+        state.session_lock = Some(acquire(&state)?);
+        save(&state)?;
+        let mut reopened = window(dir.path())?;
+        assert_eq!(restore(&mut reopened)?, 1);
+        assert!(reopened.right_pane_active);
+        let id = reopened.active_tab.unwrap();
+        assert_eq!(reopened.split_tabs(), Some([id, id]));
+        assert_eq!(reopened.active_doc().unwrap().buffer.text(), "one draft");
+        reopened.request_close_tab(id);
+        assert!(!reopened.split_editor && !reopened.right_pane_active);
+        assert!(reopened.has_dirty_tabs());
         Ok(())
     }
 

@@ -7,7 +7,7 @@ use super::{cached, token_color, MINIMAP_H_PADDING};
 use crate::theme::ThemePalette;
 
 const VERTICAL: f32 = 14.0;
-const HORIZONTAL: f32 = 12.0;
+pub(super) const HORIZONTAL: f32 = 12.0;
 
 pub(super) struct Layout {
     pub editor: Rect,

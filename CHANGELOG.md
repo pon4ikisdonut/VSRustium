@@ -28,6 +28,8 @@ Estimated non-AI workflow coverage is **67.5%**, up **15 percentage points** fro
 
 ### Fixed
 
+- Map clicks, selections and gutter actions to the displayed row after wrapping or folding. A rapid click in another pane no longer selects an unrelated word.
+- Keep both documents in place when switching panes. Click a pane to direct edits and saves to it. Restore the focused side after a restart.
 - Keep dynamic node:test results through delayed file events when the declaring file is unchanged. Drop cached results when the source changes or disappears.
 - Use Discover for saved JavaScript and TypeScript tests even with automatic refresh off. Static discovery executes no project code. Running tests still requires trust.
 - Run all matching descendants of a selected node:test suite. Keep sibling suites separate when a name contains the tree separator.

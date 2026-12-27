@@ -71,10 +71,7 @@ impl History {
             if let Some(current) = self.current.replace(id) {
                 to.push_back(current);
             }
-            state.invalidate_snippet_session();
-            state.active_tab = Some(id);
-            state.editor_focused = state.active_doc().is_some();
-            state.terminal_focused = false;
+            state.select_tab(id);
         }
     }
 }

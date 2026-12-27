@@ -4,6 +4,7 @@
 
 mod find;
 mod overview;
+mod rows;
 mod sticky;
 
 use std::sync::{Arc, OnceLock};
@@ -13,7 +14,7 @@ use egui::{
     Shape, Stroke, StrokeKind, Ui,
 };
 use vsr_config::{LineNumbers, RenderWhitespace, WordWrap};
-use vsr_core::{DiagnosticSeverity, LanguageId, Position};
+use vsr_core::{DiagnosticSeverity, LanguageId};
 use vsr_editor::{
     colorize_brackets_in_lines, BracketColorSpan, Cursor, CursorBoundary, EditorDocument,
     GitDiffMarker, JournalEntry,
@@ -235,7 +236,7 @@ pub fn show(state: &mut VsrAppState, ui: &mut Ui, tab_idx: usize, is_primary: bo
     };
     let layout = overview::Layout::new(avail_rect, minimap_w.round());
     let editor_rect = layout.editor;
-    let pane = ui.id().with(("editor-pane", is_primary));
+    let pane = ui.id().with("editor-pane");
 
     let response = ui.allocate_rect(avail_rect, Sense::click_and_drag());
     let editor_id = ui.id().with(("vsr_code_editor", tab_idx, is_primary));
@@ -274,17 +275,26 @@ pub fn show(state: &mut VsrAppState, ui: &mut Ui, tab_idx: usize, is_primary: bo
         LineNumbers::Off => 40.0,
         _ => (44.0 + digits as f32 * char_width).round(),
     };
-    let visible_lines = (editor_rect.height() / line_height).ceil() as usize + 1;
+    let wrap_cols = if matches!(resource.editor_word_wrap, WordWrap::Off) {
+        usize::MAX
+    } else {
+        ((editor_rect.width() - gutter_w - 22.0) / char_width).floor().max(1.) as usize
+    };
+    let geometry = rows::Geometry {
+        editor: editor_rect,
+        gutter: gutter_w,
+        line_height,
+        cell: char_width,
+        wrap_cols,
+    };
     let first_line = doc.scroll.first_visible_line.min(total_lines - 1);
     let (doc_id, doc_ver, doc_lang) = (doc.id, doc.version, doc.language);
 
     // Mouse wheel scroll inside editor
-    if ui.rect_contains_pointer(avail_rect) {
-        let scroll_delta = ui.input(|i| i.smooth_scroll_delta);
-        if scroll_delta.y.abs() > 0.1 || scroll_delta.x.abs() > 0.1 {
-            if let Some(TabContent::Editor(doc)) =
-                state.tabs.get_mut(tab_idx).map(|t| &mut t.content)
-            {
+    if let Some(TabContent::Editor(doc)) = state.tabs.get_mut(tab_idx).map(|t| &mut t.content) {
+        if ui.rect_contains_pointer(avail_rect) {
+            let scroll_delta = ui.input(|i| i.smooth_scroll_delta);
+            if scroll_delta.y.abs() > 0.1 || scroll_delta.x.abs() > 0.1 {
                 let max_offset = (total_lines.saturating_sub(1) as f32) * line_height;
                 if (doc.scroll.offset_y / line_height).floor() as usize != first_line {
                     doc.scroll.offset_y = first_line as f32 * line_height;
@@ -295,44 +305,27 @@ pub fn show(state: &mut VsrAppState, ui: &mut Ui, tab_idx: usize, is_primary: bo
                 doc.scroll.offset_x = (doc.scroll.offset_x - scroll_delta.x).max(0.0);
             }
         }
+        if wrap_cols != usize::MAX {
+            doc.scroll.offset_x = 0.;
+        }
     }
 
     let text_origin_x = editor_rect.left() + gutter_w;
-    let first_line = state
-        .tabs
-        .get(tab_idx)
-        .and_then(|t| match &t.content {
-            TabContent::Editor(d) => {
-                Some(d.scroll.first_visible_line.min(total_lines.saturating_sub(1)))
-            }
-            _ => None,
-        })
-        .unwrap_or(first_line);
-
-    let scroll_x = state
-        .tabs
-        .get(tab_idx)
-        .and_then(|t| match &t.content {
-            TabContent::Editor(d) => Some(d.scroll.offset_x),
-            _ => None,
-        })
-        .unwrap_or(0.0);
 
     // Handle pointer clicks, double-clicks, drags, and gutter breakpoint clicks
+    let drag_end = response.drag_stopped_by(egui::PointerButton::Primary);
     if is_primary
-        && (response.is_pointer_button_down_on() || response.clicked() || response.dragged())
+        && (response.is_pointer_button_down_on()
+            || response.clicked()
+            || response.dragged()
+            || drag_end)
     {
-        handle_pointer_interaction(
-            state,
-            ui,
-            tab_idx,
-            editor_rect,
-            gutter_w,
-            line_height,
-            char_width,
-            first_line,
-            scroll_x,
-        );
+        let TabContent::Editor(doc) = &mut state.tabs[tab_idx].content else { return };
+        // Input precedes edits. Resolve the hit against that geometry, then
+        // paint the new projection if a click changed a fold or selection.
+        let mut view = rows::View::new(ui, pane, &state.runtime, doc, geometry, first_line);
+        view.pin(ui, pane, &mut state.highlighter, doc, &resource, geometry);
+        handle_pointer_interaction(state, ui, tab_idx, geometry, &view, drag_end);
     }
 
     // Handle keyboard editing when focused (and track edits for LSP didChange + incremental syntax)
@@ -360,7 +353,7 @@ pub fn show(state: &mut VsrAppState, ui: &mut Ui, tab_idx: usize, is_primary: bo
             })
         })
     {
-        handle_keyboard_input(state, ui, &ctx, tab_idx, visible_lines);
+        handle_keyboard_input(state, ui, &ctx, tab_idx, geometry.page_rows());
         if let Some(TabContent::Editor(doc)) = state.tabs.get_mut(tab_idx).map(|t| &mut t.content) {
             if matches!(resource.editor_word_wrap, WordWrap::Off) {
                 reveal_column(doc, editor_rect.width() - gutter_w - 12., char_width, tab_size);
@@ -429,13 +422,14 @@ pub fn show(state: &mut VsrAppState, ui: &mut Ui, tab_idx: usize, is_primary: bo
 
     // Compute byte offsets after input. For large files the highlighter sees
     // only a bounded slice and its spans are relative to that slice.
-    let Some(TabContent::Editor(doc)) = state.tabs.get(tab_idx).map(|t| &t.content) else {
+    let Some(TabContent::Editor(doc)) = state.tabs.get_mut(tab_idx).map(|t| &mut t.content) else {
         return;
     };
     let total_lines = doc.buffer.len_lines();
     let scroll_x = doc.scroll.offset_x;
+    let mut view = rows::View::new(ui, pane, &state.runtime, doc, geometry, first_line);
     let first_line = doc.scroll.first_visible_line.min(total_lines - 1);
-    let last = (first_line + visible_lines).min(total_lines);
+    let last = view.rows.last().map_or(first_line, |row| row.line) + 1;
     // If the entire file fits the miniature, share one bounded token query
     // between both views. Larger maps highlight only their sampled prefixes.
     let map_syntax = minimap_w > 0.0
@@ -483,16 +477,9 @@ pub fn show(state: &mut VsrAppState, ui: &mut Ui, tab_idx: usize, is_primary: bo
     let mut sticky_scroll_target = None;
     let mut max_line_visual_w: f32 = 0.0;
     let rainbow_enabled = resource.editor_bracket_pair_colorization_enabled;
-    let word_wrap_on = !matches!(resource.editor_word_wrap, WordWrap::Off);
-    let wrap_cols = if word_wrap_on {
-        ((editor_rect.width() - gutter_w - 22.0) / char_width).floor().max(20.0) as usize
-    } else {
-        usize::MAX
-    };
 
     if let Some(TabContent::Editor(doc)) = state.tabs.get(tab_idx).map(|t| &t.content) {
-        let gutter_rect =
-            Rect::from_min_max(editor_rect.left_top(), pos2(text_origin_x, editor_rect.bottom()));
+        let gutter_rect = geometry.gutter_rect();
         painter.rect_filled(gutter_rect, CornerRadius::ZERO, p.editor_gutter_bg);
 
         let text_area_rect =
@@ -513,38 +500,7 @@ pub fn show(state: &mut VsrAppState, ui: &mut Ui, tab_idx: usize, is_primary: bo
         );
         // Unfolded chevrons appear only on gutter hover, like the default folding controls.
         let show_folds = ui.rect_contains_pointer(gutter_rect);
-        let folds = if show_folds || !doc.folded_lines.is_empty() {
-            cached_scan(
-                ui,
-                &state.runtime,
-                pane.with("folds"),
-                version,
-                &doc.buffer,
-                move |buffer| vsr_editor::compute_folding_ranges(buffer, doc_lang),
-            )
-        } else {
-            None
-        };
-        let folds = folds.as_deref().map_or(&[][..], Vec::as_slice);
-        let fold_at = |line| {
-            folds.binary_search_by_key(&line, |r| r.start_line).ok().map(|idx| folds[idx].end_line)
-        };
-
-        // Build visible line indices skipping folded bodies
-        let mut display_lines: Vec<usize> = Vec::with_capacity(visible_lines);
-        let mut scan_line = first_line;
-        while display_lines.len() < visible_lines && scan_line < total_lines {
-            display_lines.push(scan_line);
-            if doc.folded_lines.contains(&scan_line) {
-                if let Some(end_line) = fold_at(scan_line) {
-                    scan_line = (end_line + 1).max(scan_line + 1);
-                    continue;
-                }
-            }
-            scan_line += 1;
-        }
-
-        let last_rendered_line = display_lines.last().copied().unwrap_or(first_line) + 1;
+        let last_rendered_line = last;
         let mut diagnostics = std::collections::HashMap::new();
         for diag in &doc.diagnostics {
             let line = diag.range.start.line;
@@ -565,23 +521,8 @@ pub fn show(state: &mut VsrAppState, ui: &mut Ui, tab_idx: usize, is_primary: bo
             },
         );
 
-        let headers = resource.editor_sticky_scroll_enabled.then(|| {
-            sticky::prepare(
-                ui,
-                pane,
-                version,
-                doc,
-                &mut state.highlighter,
-                &display_lines,
-                &resource,
-                sticky::row_limit(editor_rect.height(), line_height),
-            )
-        });
-        let headers = sticky::unobscured(
-            headers.as_deref().map_or(&[][..], Vec::as_slice),
-            &display_lines,
-            doc,
-        );
+        view.pin(ui, pane, &mut state.highlighter, doc, &resource, geometry);
+        let headers = view.headers();
         let body_top = editor_rect.top() + headers.len() as f32 * line_height;
         // Clip the body instead of painting over its text. This also works
         // with translucent editor and gutter backgrounds in custom themes.
@@ -600,11 +541,8 @@ pub fn show(state: &mut VsrAppState, ui: &mut Ui, tab_idx: usize, is_primary: bo
                 (elapsed_ms / 530).is_multiple_of(2)
             };
 
-        let mut screen_row = 0usize;
-        for &line_idx in &display_lines {
-            if screen_row >= visible_lines {
-                break;
-            }
+        for (screen_row, &row) in view.rows.iter().enumerate() {
+            let line_idx = row.line;
             let y_top = editor_rect.top() + (screen_row as f32) * line_height;
             let text_row_rect = Rect::from_min_max(
                 pos2(text_origin_x, y_top),
@@ -612,7 +550,7 @@ pub fn show(state: &mut VsrAppState, ui: &mut Ui, tab_idx: usize, is_primary: bo
             );
 
             // Active line highlight
-            if line_idx == active_line {
+            if line_idx == active_line && row.owns(primary_pos.character) {
                 if let Some(border) = active_border {
                     text_painter.rect_stroke(
                         text_row_rect,
@@ -665,7 +603,7 @@ pub fn show(state: &mut VsrAppState, ui: &mut Ui, tab_idx: usize, is_primary: bo
             }
 
             // Breakpoint indicator dot
-            if doc.breakpoints.contains(&line_idx) {
+            if row.start == 0 && doc.breakpoints.contains(&line_idx) {
                 painter.circle_filled(
                     pos2(editor_rect.left() + 9.0, y_top + line_height * 0.5),
                     4.5,
@@ -682,7 +620,7 @@ pub fn show(state: &mut VsrAppState, ui: &mut Ui, tab_idx: usize, is_primary: bo
                     DiagnosticSeverity::Information => 2,
                     DiagnosticSeverity::Hint => 3,
                 });
-            if let Some(sev) = line_diag_sev {
+            if let Some(sev) = line_diag_sev.filter(|_| row.start == 0) {
                 painter.circle_filled(
                     pos2(editor_rect.left() + 18.0, y_top + line_height * 0.5),
                     3.0,
@@ -691,40 +629,44 @@ pub fn show(state: &mut VsrAppState, ui: &mut Ui, tab_idx: usize, is_primary: bo
             }
 
             // Line number
-            if let Some(num_str) = line_number(line_numbers_mode, line_idx, active_line) {
-                let ln_col = if line_idx == active_line {
-                    p.editor_line_number_active_fg
-                } else {
-                    p.editor_line_number_fg
-                };
-                painter.text(
-                    pos2(text_origin_x - 16.0, y_top + line_height * 0.5),
-                    Align2::RIGHT_CENTER,
-                    num_str,
-                    font_id.clone(),
-                    ln_col,
-                );
-            }
+            if row.start == 0 {
+                if let Some(num_str) = line_number(line_numbers_mode, line_idx, active_line) {
+                    let ln_col = if line_idx == active_line {
+                        p.editor_line_number_active_fg
+                    } else {
+                        p.editor_line_number_fg
+                    };
+                    painter.text(
+                        pos2(text_origin_x - 16.0, y_top + line_height * 0.5),
+                        Align2::RIGHT_CENTER,
+                        num_str,
+                        font_id.clone(),
+                        ln_col,
+                    );
+                }
 
-            // Folding chevron
-            if (show_folds || doc.folded_lines.contains(&line_idx)) && fold_at(line_idx).is_some() {
-                let folded = doc.folded_lines.contains(&line_idx);
-                crate::ui::icons::draw_chevron(
-                    &painter,
-                    pos2(text_origin_x - 9.0, y_top + line_height * 0.5),
-                    14.0,
-                    !folded,
-                    p.muted_fg,
-                );
+                // Folding chevron
+                if (show_folds || doc.folded_lines.contains(&line_idx))
+                    && view.fold_end(line_idx).is_some()
+                {
+                    let folded = doc.folded_lines.contains(&line_idx);
+                    crate::ui::icons::draw_chevron(
+                        &painter,
+                        pos2(text_origin_x - 9.0, y_top + line_height * 0.5),
+                        14.0,
+                        !folded,
+                        p.muted_fg,
+                    );
+                }
             }
 
             // Avoid materializing a minified document just to paint one row.
-            let line_char_start = doc.buffer.line_to_char(line_idx);
-            let line_byte_start = doc.buffer.line_to_byte(line_idx);
-            let full_len = doc.buffer.line_len_chars(line_idx);
+            let line_char_start = doc.buffer.line_to_char(line_idx) + row.start;
+            let line_byte_start = doc.buffer.char_to_byte(line_char_start);
+            let full_len = row.end - row.start;
             let base_x = text_origin_x + 6.0 - scroll_x;
-            let col_limit = if word_wrap_on {
-                wrap_cols * (visible_lines - screen_row)
+            let col_limit = if wrap_cols != usize::MAX {
+                full_len
             } else {
                 ((editor_rect.right() - base_x) / char_width).ceil() as usize + 1
             };
@@ -738,13 +680,16 @@ pub fn show(state: &mut VsrAppState, ui: &mut Ui, tab_idx: usize, is_primary: bo
                     continue;
                 }
                 let line_end_char = line_char_start + line_char_len;
-                if s_end <= line_char_start || s_start > line_end_char {
+                if s_end <= line_char_start
+                    || s_start > line_end_char
+                    || (!row.last && s_start == line_end_char)
+                {
                     continue;
                 }
                 let col_a = s_start.saturating_sub(line_char_start).min(line_char_len);
                 let col_b = s_end.saturating_sub(line_char_start).min(line_char_len);
                 let x_a = base_x + visual_col_offset(&line_str, col_a, tab_size) * char_width;
-                let x_b = if s_end > line_end_char {
+                let x_b = if s_end > line_end_char && row.last {
                     base_x
                         + (visual_col_offset(&line_str, line_char_len, tab_size) + 0.6) * char_width
                 } else {
@@ -811,7 +756,8 @@ pub fn show(state: &mut VsrAppState, ui: &mut Ui, tab_idx: usize, is_primary: bo
             }
 
             // Indentation guides
-            let leading_spaces = count_leading_visual_spaces(&line_str, tab_size);
+            let leading_spaces =
+                if row.start == 0 { count_leading_visual_spaces(&line_str, tab_size) } else { 0 };
             let mut indent_col = (scroll_x / char_width) as usize / tab_size * tab_size;
             while indent_col + tab_size <= leading_spaces && indent_col < col_limit {
                 let gx = base_x + (indent_col as f32) * char_width;
@@ -837,7 +783,7 @@ pub fn show(state: &mut VsrAppState, ui: &mut Ui, tab_idx: usize, is_primary: bo
 
             let from = rainbow_spans.partition_point(|b| b.line < line_idx);
             let until = rainbow_spans.partition_point(|b| b.line <= line_idx);
-            let line_rows = paint_highlighted_line(
+            paint_highlighted_row(
                 &text_painter,
                 &p,
                 doc_lang,
@@ -852,12 +798,12 @@ pub fn show(state: &mut VsrAppState, ui: &mut Ui, tab_idx: usize, is_primary: bo
                 tab_size,
                 &font_id,
                 render_ws,
-                wrap_cols,
-                visible_lines - screen_row,
+                row.start,
             );
 
             // Folded body "..." pill on folded header line
-            if fold_at(line_idx).is_some() && doc.folded_lines.contains(&line_idx) {
+            if row.last && doc.folded_lines.contains(&line_idx) && view.fold_end(line_idx).is_some()
+            {
                 let pill_x = base_x + line_vis_w + 8.0;
                 let pill_rect = Rect::from_min_size(
                     pos2(pill_x, y_top + 2.0),
@@ -884,9 +830,22 @@ pub fn show(state: &mut VsrAppState, ui: &mut Ui, tab_idx: usize, is_primary: bo
 
             // Diagnostic squiggly underlines
             for diag in line_diagnostics {
-                let c_start = diag.range.start.character.min(line_char_len);
+                if (!row.last && diag.range.start.character >= row.end)
+                    || (diag.range.end.line == line_idx
+                        && diag.range.end.character <= row.start
+                        && diag.range.start.character < row.start)
+                {
+                    continue;
+                }
+                let c_start =
+                    diag.range.start.character.saturating_sub(row.start).min(line_char_len);
                 let c_end = if diag.range.end.line == line_idx {
-                    diag.range.end.character.max(c_start + 1).min(line_char_len.max(1))
+                    diag.range
+                        .end
+                        .character
+                        .saturating_sub(row.start)
+                        .max(c_start + 1)
+                        .min(line_char_len.max(1))
                 } else {
                     line_char_len.max(c_start + 1)
                 };
@@ -906,7 +865,7 @@ pub fn show(state: &mut VsrAppState, ui: &mut Ui, tab_idx: usize, is_primary: bo
             }
 
             // Inline Git Blame annotation on active line
-            if state.git_blame_enabled && line_idx == active_line {
+            if row.last && state.git_blame_enabled && line_idx == active_line {
                 if let Some(doc_path) = &doc.path {
                     if let Some(blame_lines) = state.git_blame_cache.get(doc_path) {
                         if let Some(bl) = blame_lines.iter().find(|b| b.line == line_idx + 1) {
@@ -928,7 +887,10 @@ pub fn show(state: &mut VsrAppState, ui: &mut Ui, tab_idx: usize, is_primary: bo
             // Cursor(s)
             if cursor_on && has_focus {
                 for cur in &doc.cursors {
-                    if cur.head >= line_char_start && cur.head <= line_char_start + line_char_len {
+                    if cur.head >= line_char_start
+                        && cur.head <= line_char_start + line_char_len
+                        && (row.last || cur.head < line_char_start + line_char_len)
+                    {
                         let col = cur.head - line_char_start;
                         let cx = base_x + visual_col_offset(&line_str, col, tab_size) * char_width;
                         text_painter.line_segment(
@@ -938,7 +900,6 @@ pub fn show(state: &mut VsrAppState, ui: &mut Ui, tab_idx: usize, is_primary: bo
                     }
                 }
             }
-            screen_row += line_rows;
         }
         sticky_scroll_target = sticky::paint(
             ui,
@@ -1383,7 +1344,7 @@ fn token_color(p: &ThemePalette, lang: LanguageId, kind: HighlightKind) -> Color
 /// One galley per row keeps fractional advances consistent across token boundaries.
 /// Brackets get their final colour before layout, avoiding doubled glyphs.
 #[allow(clippy::too_many_arguments)]
-fn paint_highlighted_line(
+fn paint_highlighted_row(
     painter: &Painter,
     p: &ThemePalette,
     lang: LanguageId,
@@ -1398,43 +1359,23 @@ fn paint_highlighted_line(
     tab_size: usize,
     font_id: &FontId,
     render_ws: RenderWhitespace,
-    wrap_cols: usize,
-    remaining_rows: usize,
-) -> usize {
+    char_start: usize,
+) {
     let first = spans.partition_point(|s| s.byte_end <= line_byte_start);
     let mut spans = spans[first..].iter().peekable();
     let mut brackets = rainbow.iter().peekable();
     let mut job = egui::text::LayoutJob::default();
     let mut col = 0;
-    let mut row = 0;
     let mut skipped_columns = 0;
-    let draw = |job: egui::text::LayoutJob, row: usize, skipped: usize| {
-        if job.text.is_empty() {
-            return;
-        }
-        let galley = painter.layout_job(job);
-        let y = top + row as f32 * line_height + (line_height - galley.size().y) * 0.5;
-        painter.galley(pos2(base_x + skipped as f32 * char_width, y), galley, p.editor_fg);
-    };
     for (index, (byte, ch)) in line.char_indices().enumerate() {
-        if col >= wrap_cols {
-            draw(std::mem::take(&mut job), row, skipped_columns);
-            row += 1;
-            if row >= remaining_rows {
-                return row;
-            }
-            col = 0;
-        }
-        if base_x + col as f32 * char_width > painter.clip_rect().right() && wrap_cols == usize::MAX
-        {
+        let index = index + char_start;
+        if base_x + col as f32 * char_width > painter.clip_rect().right() {
             break;
         }
         // End can put thousands of glyphs to the left of the viewport.
         // Preserve logical columns and syntax offsets, skip offscreen layout.
-        let count = if ch == '\t' { tab_size - col % tab_size } else { 1 };
-        if wrap_cols == usize::MAX
-            && base_x + (col + count) as f32 * char_width < painter.clip_rect().left() - char_width
-        {
+        let count = rows::cell_width(ch, col, tab_size);
+        if base_x + (col + count) as f32 * char_width < painter.clip_rect().left() - char_width {
             col += count;
             skipped_columns = col;
             continue;
@@ -1477,14 +1418,17 @@ fn paint_highlighted_line(
         if matches!(render_ws, RenderWhitespace::All) && ch.is_whitespace() {
             for i in col..col + count {
                 let x = base_x + (i as f32 + 0.5) * char_width;
-                let y = top + (row as f32 + 0.5) * line_height;
+                let y = top + 0.5 * line_height;
                 painter.circle_filled(pos2(x, y), 1.0, p.editor_whitespace_fg);
             }
         }
         col += count;
     }
-    draw(job, row, skipped_columns);
-    row + 1
+    if !job.text.is_empty() {
+        let galley = painter.layout_job(job);
+        let y = top + (line_height - galley.size().y) * 0.5;
+        painter.galley(pos2(base_x + skipped_columns as f32 * char_width, y), galley, p.editor_fg);
+    }
 }
 
 fn paint_squiggle(painter: &Painter, x_start: f32, x_end: f32, y_base: f32, color: Color32) {
@@ -1504,25 +1448,24 @@ fn paint_squiggle(painter: &Painter, x_start: f32, x_end: f32, y_base: f32, colo
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 fn handle_pointer_interaction(
     state: &mut VsrAppState,
-    ui: &mut Ui,
+    ui: &Ui,
     tab_idx: usize,
-    editor_rect: Rect,
-    gutter_w: f32,
-    line_height: f32,
-    char_width: f32,
-    first_line: usize,
-    scroll_x: f32,
+    geometry: rows::Geometry,
+    view: &rows::View,
+    drag_end: bool,
 ) {
-    let tab_size = state.tab_options(tab_idx).editor_tab_size.max(1);
+    let rows::Geometry {
+        editor: editor_rect, gutter: gutter_w, line_height, cell: char_width, ..
+    } = geometry;
     let Some(TabContent::Editor(doc)) = state.tabs.get_mut(tab_idx).map(|t| &mut t.content) else {
         return;
     };
 
     let primary_clicked = ui.input(|i| i.pointer.primary_clicked());
     let primary_down = ui.input(|i| i.pointer.primary_down());
+    let primary_pressed = ui.input(|i| i.pointer.primary_pressed());
     let double_clicked =
         ui.input(|i| i.pointer.button_double_clicked(egui::PointerButton::Primary));
     let shift = ui.input(|i| i.modifiers.shift);
@@ -1534,14 +1477,25 @@ fn handle_pointer_interaction(
     }
 
     let line_offset = ((pos.y - editor_rect.top()) / line_height).floor().max(0.0) as usize;
-    let target_line = (first_line + line_offset).min(doc.buffer.len_lines().saturating_sub(1));
-
-    // Gutter click toggles breakpoint or fold
-    if primary_clicked && pos.x < editor_rect.left() + gutter_w {
+    // Pinned headers own their clicks. A drag that started in the body must
+    // not accidentally select the text hidden beneath them.
+    let click_id = egui::Id::new("vsr-last-editor-click");
+    if line_offset < view.headers().len() {
+        if primary_clicked {
+            ui.data_mut(|data| data.remove::<egui::Id>(click_id));
+        }
+        return;
+    }
+    let row = view.rows.get(line_offset).copied();
+    if pos.x < editor_rect.left() + gutter_w {
+        let Some(row) = row.filter(|_| primary_clicked) else { return };
+        ui.data_mut(|data| data.remove::<egui::Id>(click_id));
         if pos.x >= editor_rect.left() + gutter_w - 16.0 {
-            doc.toggle_fold(target_line);
+            if row.start == 0 && view.fold_end(row.line).is_some() {
+                doc.toggle_fold(row.line);
+            }
         } else {
-            doc.toggle_breakpoint(target_line);
+            doc.toggle_breakpoint(row.line);
             if let Some(path) = doc.path.clone() {
                 state.sync_breakpoints_for_file(&path);
             }
@@ -1549,28 +1503,37 @@ fn handle_pointer_interaction(
         return;
     }
 
-    let text_x = editor_rect.left() + gutter_w + 6.0 - scroll_x;
-    let col_visual = ((pos.x - text_x) / char_width).round().max(0.0) as usize;
-    let line_str = doc.buffer.line_content(target_line);
-    let target_col = visual_col_to_char_col(&line_str, col_visual, tab_size);
-    let target_char = doc.buffer.pos_to_char(Position { line: target_line, character: target_col });
+    let text_x = editor_rect.left() + gutter_w + 6.0 - doc.scroll.offset_x;
+    let target_char = if let Some(row) = row {
+        row.hit(&doc.buffer, (pos.x - text_x) / char_width, doc.tab_size.max(1))
+    } else if let Some(last) = view.rows.last() {
+        // Below EOF, never send the caret into a final collapsed block.
+        doc.buffer.line_to_char(last.line) + last.end
+    } else {
+        return;
+    };
 
-    if double_clicked {
+    // The window-wide click count is time-based. Select a word only when
+    // both clicks targeted the same character in the same physical pane.
+    let repeat = primary_clicked
+        && ui.data_mut(|data| {
+            let hit = ui.id().with((doc.id, doc.version, target_char));
+            let same = data.get_temp::<egui::Id>(click_id) == Some(hit);
+            data.insert_temp(click_id, hit);
+            same
+        });
+    if double_clicked && repeat {
         let (ws, we) = vsr_editor::word_range_at(&doc.buffer, target_char);
         doc.cursors = vec![Cursor { anchor: ws, head: we, preferred_col: None }];
-        state.cursor_blink_epoch = std::time::Instant::now();
-    } else if primary_clicked {
-        if shift {
-            let anchor = doc.primary_cursor().anchor;
-            doc.cursors = vec![Cursor { anchor, head: target_char, preferred_col: None }];
-        } else {
-            doc.cursors = vec![Cursor::collapsed(target_char)];
-        }
-        state.cursor_blink_epoch = std::time::Instant::now();
-    } else if primary_down && pos.x >= editor_rect.left() + gutter_w {
+    } else if (primary_pressed || primary_clicked) && !shift {
+        doc.cursors = vec![Cursor::collapsed(target_char)];
+    } else if primary_down || primary_clicked || drag_end {
         let anchor = doc.primary_cursor().anchor;
         doc.cursors = vec![Cursor { anchor, head: target_char, preferred_col: None }];
+    } else {
+        return;
     }
+    state.cursor_blink_epoch = std::time::Instant::now();
 }
 
 fn handle_keyboard_input(
@@ -1800,8 +1763,8 @@ fn ensure_cursor_visible(doc: &mut EditorDocument, visible_lines: usize) {
     let line = doc.cursor_position().line;
     if line < doc.scroll.first_visible_line {
         doc.scroll.first_visible_line = line;
-    } else if line >= doc.scroll.first_visible_line + visible_lines.saturating_sub(1) {
-        doc.scroll.first_visible_line = line.saturating_sub(visible_lines.saturating_sub(2));
+    } else if line >= doc.scroll.first_visible_line + visible_lines {
+        doc.scroll.first_visible_line = line.saturating_sub(visible_lines.saturating_sub(1));
     }
 }
 
@@ -1817,7 +1780,7 @@ fn reveal_column(doc: &mut EditorDocument, width: f32, cell: f32, tab_size: usiz
     let col = line
         .chars()
         .take(pos.character)
-        .fold(0, |col, ch| col + if ch == '\t' { tab_size - col % tab_size } else { 1 });
+        .fold(0, |col, ch| col + rows::cell_width(ch, col, tab_size));
     let x = col as f32 * cell;
     doc.scroll.offset_x = doc.scroll.offset_x.clamp((x - right).max(0.), x);
 }
@@ -1828,28 +1791,9 @@ fn visual_col_offset(line: &str, char_col: usize, tab_size: usize) -> f32 {
         if i >= char_col {
             break;
         }
-        if ch == '\t' {
-            col += tab_size - (col % tab_size);
-        } else {
-            col += 1;
-        }
+        col += rows::cell_width(ch, col, tab_size);
     }
     col as f32
-}
-
-fn visual_col_to_char_col(line: &str, target_visual: usize, tab_size: usize) -> usize {
-    let mut vis = 0usize;
-    for (i, ch) in line.chars().enumerate() {
-        if vis >= target_visual {
-            return i;
-        }
-        if ch == '\t' {
-            vis += tab_size - (vis % tab_size);
-        } else {
-            vis += 1;
-        }
-    }
-    line.chars().count()
 }
 
 fn count_leading_visual_spaces(line: &str, tab_size: usize) -> usize {
@@ -2038,6 +1982,92 @@ mod input_tests {
         (ctx, state)
     }
 
+    fn pointer(pos: egui::Pos2, pressed: bool) -> Event {
+        Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: Modifiers::NONE,
+        }
+    }
+
+    fn click(ctx: &egui::Context, state: &mut VsrAppState, pos: egui::Pos2) {
+        frame(ctx, state, vec![Event::PointerMoved(pos)]);
+        for pressed in [true, false] {
+            frame(ctx, state, vec![pointer(pos, pressed)]);
+        }
+    }
+
+    #[test]
+    fn clicks_below_a_fold_edit_and_break_only_on_the_painted_line() {
+        let (ctx, mut state) = editor();
+        state.settings.editor_font_size = 14.;
+        state.settings.editor_sticky_scroll_enabled = false;
+        state.settings.editor_word_wrap = WordWrap::Off;
+        state.settings.editor_line_numbers = LineNumbers::Off;
+        let doc = state.active_doc_mut().unwrap();
+        doc.language = LanguageId::Rust;
+        doc.replace_all_text("prefix\nfn f() {\n    hidden();\n}\nvisible\nlast");
+        doc.scroll.first_visible_line = 1;
+        doc.folded_lines.insert(1);
+        click(&ctx, &mut state, pos2(22., 36.));
+        let doc = state.active_doc().unwrap();
+        assert_eq!(doc.breakpoints.iter().copied().collect::<Vec<_>>(), [4]);
+        assert!(doc.folded_lines.contains(&1));
+        click(&ctx, &mut state, pos2(52., 36.));
+        frame(&ctx, &mut state, vec![Event::Text("ok ".into())]);
+        let doc = state.active_doc().unwrap();
+        assert_eq!(doc.buffer.line_content(2), "    hidden();");
+        assert_eq!(doc.buffer.line_content(4), "ok visible");
+        assert_eq!(doc.cursor_position().line, 4);
+    }
+
+    #[test]
+    fn pointer_on_wrapped_continuation_and_drag_use_the_same_character_boundary() {
+        let (ctx, mut state) = editor();
+        state.settings.editor_font_size = 14.;
+        state.settings.editor_word_wrap = WordWrap::On;
+        state.settings.editor_line_numbers = LineNumbers::Off;
+        state.settings.editor_sticky_scroll_enabled = false;
+        let doc = state.active_doc_mut().unwrap();
+        doc.replace_all_text(&format!("{}\nnext", "Ж".repeat(260)));
+        doc.scroll.offset_x = 80.;
+        let end = pos2(52., 36.);
+        click(&ctx, &mut state, end);
+        let doc = state.active_doc().unwrap();
+        let boundary = doc.primary_cursor().head;
+        assert_eq!(doc.scroll.offset_x, 0.);
+        assert_eq!(doc.cursor_position().line, 0);
+        assert!((10..260).contains(&boundary));
+        let start = pos2(52., 16.);
+        frame(&ctx, &mut state, vec![Event::PointerMoved(start), pointer(start, true)]);
+        frame(&ctx, &mut state, vec![Event::PointerMoved(end)]);
+        frame(&ctx, &mut state, vec![pointer(end, false)]);
+        assert_eq!(state.active_doc().unwrap().primary_cursor().range(), (0, boundary));
+        frame(&ctx, &mut state, vec![Event::Text("ok".into())]);
+        let doc = state.active_doc().unwrap();
+        assert_eq!(doc.buffer.line_content(0), format!("ok{}", "Ж".repeat(260 - boundary)));
+        assert_eq!(doc.buffer.line_content(1), "next");
+    }
+
+    #[test]
+    fn unwrapped_click_accounts_for_both_scroll_offsets() {
+        let (ctx, mut state) = editor();
+        state.settings.editor_font_size = 14.;
+        state.settings.editor_word_wrap = WordWrap::Off;
+        state.settings.editor_line_numbers = LineNumbers::Off;
+        state.settings.editor_sticky_scroll_enabled = false;
+        let doc = state.active_doc_mut().unwrap();
+        doc.replace_all_text(&format!("a\nb\nc\n{}", "z".repeat(230)));
+        doc.scroll.first_visible_line = 2;
+        frame(&ctx, &mut state, vec![]);
+        let cell = ctx.fonts(|fonts| fonts.glyph_width(&FontId::monospace(14.), 'M').round());
+        state.active_doc_mut().unwrap().scroll.offset_x = 10. * cell;
+        click(&ctx, &mut state, pos2(54., 36.));
+        let pos = state.active_doc().unwrap().cursor_position();
+        assert_eq!((pos.line, pos.character), (3, 10));
+    }
+
     #[test]
     fn modified_home_and_end_extend_selection_and_reveal_both_axes() {
         let (ctx, mut state) = editor();
@@ -2091,22 +2121,7 @@ mod input_tests {
         doc.replace_all_text("impl T {\n\n    fn run() {\n        a();\n        b();\n        c();\n        d();\n    }\n}\n");
         doc.scroll.first_visible_line = 3;
         doc.cursors = vec![Cursor::selection(0, 4)];
-        let click = |state: &mut VsrAppState, pos| {
-            frame(&ctx, state, vec![Event::PointerMoved(pos)]);
-            for pressed in [true, false] {
-                frame(
-                    &ctx,
-                    state,
-                    vec![Event::PointerButton {
-                        pos,
-                        button: egui::PointerButton::Primary,
-                        pressed,
-                        modifiers: Modifiers::NONE,
-                    }],
-                );
-            }
-        };
-        click(&mut state, pos2(23., 36.));
+        click(&ctx, &mut state, pos2(23., 36.));
         let doc = state.active_doc().unwrap();
         assert_eq!(doc.scroll.first_visible_line, 1);
         assert_eq!(doc.scroll.offset_y, 19.);
@@ -2114,16 +2129,16 @@ mod input_tests {
         assert_eq!(selected_text(doc).as_deref(), Some("impl"));
 
         state.active_doc_mut().unwrap().scroll.first_visible_line = 3;
-        click(&mut state, pos2(153., 56.));
+        click(&ctx, &mut state, pos2(153., 56.));
         assert_eq!(state.active_doc().unwrap().cursor_position().line, 5);
-        click(&mut state, pos2(126., 16.));
+        click(&ctx, &mut state, pos2(126., 16.));
         let doc = state.active_doc().unwrap();
         assert_eq!(doc.scroll.first_visible_line, 0);
         assert_eq!(doc.cursor_position().line, 5);
 
         state.settings.editor_sticky_scroll_enabled = false;
         state.active_doc_mut().unwrap().scroll.first_visible_line = 3;
-        click(&mut state, pos2(179., 16.));
+        click(&ctx, &mut state, pos2(179., 16.));
         assert_eq!(state.active_doc().unwrap().cursor_position().line, 3);
     }
 

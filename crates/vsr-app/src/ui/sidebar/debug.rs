@@ -446,9 +446,7 @@ fn breakpoints(state: &mut VsrAppState, ui: &mut Ui, p: &ThemePalette) {
     }
     if let Some((id, line)) = target {
         state.invalidate_snippet_session();
-        state.active_tab = Some(id);
-        controls::take_keyboard(state);
-        state.editor_focused = true;
+        state.select_tab(id);
         if let Some(doc) = state.active_doc_mut() {
             doc.set_cursor_position(vsr_core::Position { line, character: 0 });
             doc.scroll.first_visible_line = line.saturating_sub(5);

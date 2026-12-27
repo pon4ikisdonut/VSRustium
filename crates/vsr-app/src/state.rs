@@ -35,6 +35,7 @@ use crate::snippets::{
 use crate::theme::ThemePalette;
 
 mod saving;
+mod split;
 
 /// Active view shown in the Primary Side Bar.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -675,8 +676,10 @@ pub struct VsrAppState {
     pub tabs: Vec<EditorTab>,
     closed_files: Vec<(PathBuf, Position)>,
     pub active_tab: Option<u64>,
+    /// The tab in the unfocused pane. Mirrors share an ID, buffer and undo history.
     pub secondary_tab: Option<u64>,
     pub split_editor: bool,
+    pub(crate) right_pane_active: bool,
     pub diff_side_by_side: bool,
     pub dragged_tab_id: Option<u64>,
     pub next_tab_id: u64,
@@ -900,6 +903,7 @@ impl VsrAppState {
             active_tab: None,
             secondary_tab: None,
             split_editor: false,
+            right_pane_active: false,
             diff_side_by_side: false,
             dragged_tab_id: None,
             next_tab_id: 1,
@@ -1682,7 +1686,6 @@ impl VsrAppState {
 
     /// Creates a new untitled editor tab and activates it.
     pub fn new_untitled_tab(&mut self) -> u64 {
-        self.invalidate_snippet_session();
         let doc_id = DocumentId(self.next_doc_id);
         self.next_doc_id += 1;
         let name = format!("Untitled-{}", self.next_untitled_num);
@@ -1698,9 +1701,7 @@ impl VsrAppState {
         let tab_id = self.next_tab_id;
         self.next_tab_id += 1;
         self.tabs.push(EditorTab { id: tab_id, content: TabContent::Editor(Box::new(doc)) });
-        self.active_tab = Some(tab_id);
-        self.terminal_focused = false;
-        self.editor_focused = true;
+        self.select_tab(tab_id);
         tab_id
     }
 
@@ -1711,9 +1712,7 @@ impl VsrAppState {
             matches!(&tab.content, TabContent::Editor(doc) if doc.path.as_deref() == Some(canonical.as_path()))
         }) {
             let id = existing.id;
-            self.invalidate_snippet_session();
-            self.active_tab = Some(id);
-            self.editor_focused = true;
+            self.select_tab(id);
             return Some(id);
         }
 
@@ -1743,11 +1742,8 @@ impl VsrAppState {
         self.lsp_host.ensure_started(doc_lang);
         // Newly starting servers receive didOpen for matching tabs on LspClientReady.
         self.lsp_host.did_open_lazy(&canonical, doc_lang, doc_ver, || doc.buffer.text());
-        self.invalidate_snippet_session();
         self.tabs.push(EditorTab { id: tab_id, content: TabContent::Editor(Box::new(doc)) });
-        self.active_tab = Some(tab_id);
-        self.terminal_focused = false;
-        self.editor_focused = true;
+        self.select_tab(tab_id);
         self.file_snapshots.insert(canonical.clone(), snapshot);
         self.conflict_states.remove(&canonical);
         self.spawn_git_gutter(&canonical);
@@ -1789,26 +1785,21 @@ impl VsrAppState {
 
     /// Opens the Welcome editor or focuses the existing instance.
     pub fn open_welcome_tab(&mut self) {
-        self.invalidate_snippet_session();
         let id = self.tabs.iter().find(|t| matches!(t.content, TabContent::Welcome)).map(|t| t.id);
-        self.active_tab = Some(id.unwrap_or_else(|| {
+        let id = id.unwrap_or_else(|| {
             let id = self.next_tab_id;
             self.next_tab_id += 1;
             self.tabs.push(EditorTab { id, content: TabContent::Welcome });
             id
-        }));
-        self.terminal_focused = false;
-        self.editor_focused = false;
+        });
+        self.select_tab(id);
     }
 
     /// Opens or focuses the interactive Settings tab.
     pub fn open_settings_tab(&mut self) {
-        self.invalidate_snippet_session();
-        self.terminal_focused = false;
-        self.editor_focused = false;
         if let Some(existing) = self.tabs.iter().find(|t| matches!(t.content, TabContent::Settings))
         {
-            self.active_tab = Some(existing.id);
+            self.select_tab(existing.id);
             return;
         }
         self.raw_settings_draft =
@@ -1816,24 +1807,24 @@ impl VsrAppState {
         let id = self.next_tab_id;
         self.next_tab_id += 1;
         self.tabs.push(EditorTab { id, content: TabContent::Settings });
-        self.active_tab = Some(id);
+        self.select_tab(id);
     }
 
     /// Opens or focuses a Git diff tab.
     pub fn open_diff_tab(&mut self, path: PathBuf, rel_path: String, staged: bool, diff: FileDiff) {
-        self.invalidate_snippet_session();
         if let Some(existing) = self.tabs.iter_mut().find(|t| {
             matches!(&t.content, TabContent::Diff { path: p, staged: s, .. } if p == &path && *s == staged)
         }) {
             existing.content = TabContent::Diff { path, rel_path, staged, diff };
-            self.active_tab = Some(existing.id);
+            let id = existing.id;
+            self.select_tab(id);
             return;
         }
         let id = self.next_tab_id;
         self.next_tab_id += 1;
         self.tabs
             .push(EditorTab { id, content: TabContent::Diff { path, rel_path, staged, diff } });
-        self.active_tab = Some(id);
+        self.select_tab(id);
     }
 
     /// Closes a tab immediately, updating active and secondary pane selections.
@@ -1859,19 +1850,19 @@ impl VsrAppState {
             self.highlighter.remove_document(doc.id);
         }
         if self.active_tab == Some(tab_id) {
-            self.active_tab = if self.tabs.is_empty() {
-                None
+            // On close, prefer the currently visible neighbor.
+            let other = self.secondary_tab.filter(|id| self.split_editor && *id != tab_id);
+            self.join_editors();
+            if let Some(next) =
+                other.or_else(|| self.tabs.get(pos).or(self.tabs.last()).map(|t| t.id))
+            {
+                self.select_tab(next);
             } else {
-                let next_idx = pos.min(self.tabs.len() - 1);
-                Some(self.tabs[next_idx].id)
-            };
-            self.editor_focused = self.active_doc().is_some();
-        }
-        if self.secondary_tab == Some(tab_id) {
-            self.secondary_tab = None;
-        }
-        if self.tabs.is_empty() {
-            self.split_editor = false;
+                self.active_tab = None;
+                self.editor_focused = false;
+            }
+        } else if self.secondary_tab == Some(tab_id) {
+            self.join_editors();
         }
     }
 
@@ -1894,6 +1885,11 @@ impl VsrAppState {
 
     /// Requests closing a tab, prompting for confirmation if it has unsaved changes.
     pub fn request_close_tab(&mut self, tab_id: u64) {
+        // Closing just one view of a mirror leaves the shared buffer open.
+        if self.split_tabs() == Some([tab_id, tab_id]) {
+            self.join_editors();
+            return;
+        }
         self.request_close_tabs(vec![tab_id]);
     }
 
@@ -1913,8 +1909,7 @@ impl VsrAppState {
     pub fn close_other_tabs(&mut self, keep_id: u64) {
         self.invalidate_snippet_session();
         let ids = self.tabs.iter().rev().filter(|t| t.id != keep_id).map(|t| t.id).collect();
-        self.active_tab = Some(keep_id);
-        self.editor_focused = self.active_doc().is_some();
+        self.select_tab(keep_id);
         self.request_close_tabs(ids);
     }
 

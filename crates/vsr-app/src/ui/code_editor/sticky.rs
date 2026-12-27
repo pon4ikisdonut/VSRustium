@@ -6,7 +6,7 @@ use vsr_core::LanguageId;
 use vsr_editor::{EditorDocument, TextBuffer};
 use vsr_syntax::{lex_highlight_range, HighlightSpan, SyntaxHighlighter};
 
-use super::{line_number, paint_highlighted_line, FULL_SYNTAX_LIMIT};
+use super::{line_number, paint_highlighted_row, rows::Row, FULL_SYNTAX_LIMIT};
 use crate::{folder_settings::Options, theme::ThemePalette};
 
 const MAX_ROWS: usize = 5;
@@ -128,11 +128,16 @@ pub(super) fn prepare(
     version: Id,
     doc: &EditorDocument,
     highlighter: &mut SyntaxHighlighter,
-    visible: &[usize],
+    rows: &[Row],
     options: &Options,
     max_rows: usize,
 ) -> std::sync::Arc<Vec<Header>> {
-    let visible = &visible[..visible.len().min(max_rows + 1)];
+    let mut lines = [0; MAX_ROWS + 1];
+    let visible = &mut lines[..rows.len().min(max_rows + 1)];
+    for (line, row) in visible.iter_mut().zip(rows) {
+        *line = row.line;
+    }
+    let visible = &*visible;
     let tab_size = options.editor_tab_size.max(1);
     super::cached(ui, pane.with("sticky"), version.with((visible, tab_size)), || {
         if visible.len() < 2 || visible[0] == 0 || doc.language == LanguageId::PlainText {
@@ -147,19 +152,20 @@ pub(super) fn prepare(
 /// Never cover the caret when navigating or extending a selection upward.
 pub(super) fn unobscured<'a>(
     rows: &'a [Header],
-    visible: &[usize],
+    visible: &[Row],
     doc: &EditorDocument,
 ) -> &'a [Header] {
     let count = rows
         .iter()
         .zip(visible)
-        .take_while(|(row, &line)| {
+        .take_while(|(row, visual)| {
             if doc.folded_lines.contains(&row.line) {
                 return false;
             }
-            let start = doc.buffer.line_to_char(line);
-            let next = doc.buffer.line_to_char(line + 1);
-            !doc.cursors.iter().any(|cursor| (start..next).contains(&cursor.head))
+            let start = doc.buffer.line_to_char(visual.line);
+            !doc.cursors
+                .iter()
+                .any(|cursor| cursor.head.checked_sub(start).is_some_and(|col| visual.owns(col)))
         })
         .count();
     &rows[..count]
@@ -217,7 +223,7 @@ pub(super) fn paint(
                 },
             );
         }
-        paint_highlighted_line(
+        paint_highlighted_row(
             &text_painter,
             p,
             doc.language,
@@ -232,8 +238,7 @@ pub(super) fn paint(
             options.editor_tab_size.max(1),
             font,
             options.editor_render_whitespace,
-            usize::MAX,
-            1,
+            0,
         );
     }
     painter.rect_filled(
@@ -262,6 +267,12 @@ mod tests {
         assert_eq!(rows[1].text, "    def метод(self):");
         assert!(!rows[1].spans.is_empty());
         assert!(headers(&doc, &mut syntax, &[4, 5], 4, Some(source)).is_empty());
+        let visible = visible.map(|line| Row {
+            line,
+            start: 0,
+            end: doc.buffer.line_len_chars(line),
+            last: true,
+        });
         doc.cursors.push(Cursor::selection(0, doc.buffer.line_to_char(2)));
         assert_eq!(unobscured(&rows, &visible, &doc).len(), 1);
         doc.folded_lines.insert(0);

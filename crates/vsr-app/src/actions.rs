@@ -160,12 +160,7 @@ pub fn execute_command(state: &mut VsrAppState, ctx: &Context, command_id: &str)
             state.full_screen = !state.full_screen;
             ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(state.full_screen));
         }
-        "workbench.action.splitEditor" => {
-            state.split_editor = !state.split_editor;
-            if state.split_editor && state.secondary_tab.is_none() {
-                state.secondary_tab = state.active_tab;
-            }
-        }
+        "workbench.action.splitEditor" => state.toggle_split(),
         "workbench.action.zoomIn" => {
             state.settings.editor_font_size = (state.settings.editor_font_size + 1.0).min(36.0);
         }

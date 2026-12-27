@@ -61,14 +61,7 @@ impl Item {
                     );
                 }
             }
-            Action::Tab(id) => {
-                if state.active_tab != Some(id) {
-                    state.invalidate_snippet_session();
-                }
-                state.active_tab = Some(id);
-                state.terminal_focused = false;
-                state.editor_focused = state.active_doc().is_some();
-            }
+            Action::Tab(id) => state.select_tab(id),
             Action::File(path, Some(pos)) => {
                 state.open_file_at(&path, pos.line + 1, pos.character + 1)
             }
