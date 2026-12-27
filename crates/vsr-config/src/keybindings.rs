@@ -180,6 +180,11 @@ impl KeybindingMatcher {
             ("ctrl+n", "workbench.action.files.newUntitledFile", None),
             ("ctrl+w", "workbench.action.closeActiveEditor", None),
             ("ctrl+b", "workbench.action.toggleSidebarVisibility", None),
+            (
+                "ctrl+shift+b",
+                "workbench.action.tasks.build",
+                Some("!terminalFocus && !overlayVisible"),
+            ),
             ("ctrl+j", "workbench.action.togglePanel", None),
             ("ctrl+`", "workbench.action.terminal.toggleTerminal", None),
             ("ctrl+,", "workbench.action.openSettings", None),

@@ -52,6 +52,12 @@ pub fn show(state: &mut VsrAppState, ctx: &Context) {
 
     match overlay {
         Overlay::None => {}
+        Overlay::Tasks => {
+            crate::tasks::show(state, ctx);
+            if !crate::tasks::is_open(ctx) {
+                state.overlay = Overlay::None;
+            }
+        }
         Overlay::CommandPalette
         | Overlay::QuickOpen
         | Overlay::ThemePicker

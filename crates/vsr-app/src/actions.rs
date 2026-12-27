@@ -10,6 +10,12 @@ use crate::state::{ActivityView, AsyncMessage, Overlay, PanelTab, VsrAppState};
 /// Executes a VS Code-style command ID against [`VsrAppState`].
 pub fn execute_command(state: &mut VsrAppState, ctx: &Context, command_id: &str) {
     match command_id {
+        "workbench.action.tasks.runTask" | "workbench.action.tasks.build" => {
+            crate::tasks::open(state, ctx, command_id == "workbench.action.tasks.build");
+            if crate::tasks::is_open(ctx) {
+                state.overlay = Overlay::Tasks;
+            }
+        }
         "workbench.action.files.newUntitledFile" => {
             ctx.memory_mut(|m| m.stop_text_input());
             state.new_untitled_tab();

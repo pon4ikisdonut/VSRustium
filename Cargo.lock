@@ -3932,6 +3932,7 @@ dependencies = [
  "egui",
  "image",
  "rfd",
+ "serde",
  "serde_json",
  "tempfile",
  "tokio",

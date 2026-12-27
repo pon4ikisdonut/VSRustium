@@ -221,6 +221,8 @@ const MENUS: &[(&str, Key, &[Item])] = &[
         Key::T,
         &[
             Command("New Terminal", "workbench.action.terminal.new", "Ctrl+Shift+`"),
+            Command("Run Task...", "workbench.action.tasks.runTask", ""),
+            Command("Run Build Task", "workbench.action.tasks.build", "Ctrl+Shift+B"),
             Command("Toggle Terminal", "workbench.action.terminal.toggleTerminal", "Ctrl+`"),
         ],
     ),

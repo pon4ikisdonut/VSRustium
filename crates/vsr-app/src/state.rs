@@ -64,6 +64,7 @@ pub enum Overlay {
     QuickOpen,
     ThemePicker,
     BranchPicker,
+    Tasks,
     GoToLine,
     About,
     CreateEntry {

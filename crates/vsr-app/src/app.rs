@@ -72,6 +72,9 @@ impl VsrApp {
     }
 
     fn handle_global_shortcuts(&mut self, ctx: &Context) {
+        if matches!(self.state.overlay, Overlay::Tasks) {
+            return;
+        }
         if self.pending_chord_since.is_some_and(|since| since.elapsed() > KEY_CHORD_TIMEOUT) {
             self.pending_chords.clear();
             self.pending_chord_since = None;

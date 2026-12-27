@@ -10,6 +10,7 @@ pub mod log_buffer;
 pub mod lsp_host;
 pub mod snippets;
 pub mod state;
+mod tasks;
 pub mod theme;
 pub mod ui;
 

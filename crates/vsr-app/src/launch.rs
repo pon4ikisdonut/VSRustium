@@ -218,7 +218,11 @@ fn resolve_config(
     ))
 }
 
-fn expand_variables(text: &str, root: &Path, file: Option<&Path>) -> Result<String, String> {
+pub(crate) fn expand_variables(
+    text: &str,
+    root: &Path,
+    file: Option<&Path>,
+) -> Result<String, String> {
     let mut output = String::new();
     let mut rest = text;
     while let Some((prefix, tail)) = rest.split_once("${") {
