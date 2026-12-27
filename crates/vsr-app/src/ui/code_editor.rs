@@ -163,7 +163,8 @@ fn plan_lsp_did_change(
 /// Renders the custom code editor for `state.tabs[tab_idx]`.
 pub fn show(state: &mut VsrAppState, ui: &mut Ui, tab_idx: usize, is_primary: bool) {
     let p = state.palette.clone();
-    let font_size = state.settings.editor_font_size.clamp(9.0, 36.0);
+    let resource = state.tab_options(tab_idx);
+    let font_size = resource.editor_font_size.clamp(9.0, 36.0);
     let line_height = (font_size * 1.35).round();
     let font_id = FontId::monospace(font_size);
     // egui snaps the advance of each glyph to a physical pixel. Match it
@@ -172,10 +173,10 @@ pub fn show(state: &mut VsrAppState, ui: &mut Ui, tab_idx: usize, is_primary: bo
         let ppp = f.pixels_per_point();
         (f.glyph_width(&font_id, 'M') * ppp).round().max(1.0) / ppp
     });
-    let show_minimap = state.settings.editor_minimap_enabled;
-    let line_numbers_mode = state.settings.editor_line_numbers;
-    let render_ws = state.settings.editor_render_whitespace;
-    let tab_size = state.settings.editor_tab_size.max(1);
+    let show_minimap = resource.editor_minimap_enabled;
+    let line_numbers_mode = resource.editor_line_numbers;
+    let render_ws = resource.editor_render_whitespace;
+    let tab_size = resource.editor_tab_size.max(1);
     let ctx = ui.ctx().clone();
 
     if is_primary {
@@ -185,14 +186,10 @@ pub fn show(state: &mut VsrAppState, ui: &mut Ui, tab_idx: usize, is_primary: bo
     let avail_rect = ui.available_rect_before_wrap();
     // Minimap geometry derives from `editor.minimap.maxColumn`/`scale` (defaults
     // 120 and 1); cap the map on narrow panes to keep the code readable.
-    let minimap_cell_w = minimap_column_width(char_width, state.settings.editor_minimap_scale);
+    let minimap_cell_w = minimap_column_width(char_width, resource.editor_minimap_scale);
     let minimap_w = if show_minimap && avail_rect.width() > 300.0 {
-        minimap_width(
-            char_width,
-            state.settings.editor_minimap_max_column,
-            state.settings.editor_minimap_scale,
-        )
-        .min(avail_rect.width() * 0.20)
+        minimap_width(char_width, resource.editor_minimap_max_column, resource.editor_minimap_scale)
+            .min(avail_rect.width() * 0.20)
     } else {
         0.0
     };
@@ -436,8 +433,8 @@ pub fn show(state: &mut VsrAppState, ui: &mut Ui, tab_idx: usize, is_primary: bo
     let mut hover_diag_tooltip: Option<String> = None;
     let mut unfold_line_clicked: Option<usize> = None;
     let mut max_line_visual_w: f32 = 0.0;
-    let rainbow_enabled = state.settings.editor_bracket_pair_colorization_enabled;
-    let word_wrap_on = !matches!(state.settings.editor_word_wrap, WordWrap::Off);
+    let rainbow_enabled = resource.editor_bracket_pair_colorization_enabled;
+    let word_wrap_on = !matches!(resource.editor_word_wrap, WordWrap::Off);
     let wrap_cols = if word_wrap_on {
         ((editor_rect.width() - gutter_w - 22.0) / char_width).floor().max(20.0) as usize
     } else {
@@ -523,7 +520,7 @@ pub fn show(state: &mut VsrAppState, ui: &mut Ui, tab_idx: usize, is_primary: bo
 
         // Blink calculation (solid every other 530ms)
         let cursor_on =
-            if matches!(state.settings.editor_cursor_blinking, vsr_config::CursorBlinking::Solid) {
+            if matches!(resource.editor_cursor_blinking, vsr_config::CursorBlinking::Solid) {
                 true
             } else {
                 let elapsed_ms = state.cursor_blink_epoch.elapsed().as_millis();
@@ -894,7 +891,7 @@ pub fn show(state: &mut VsrAppState, ui: &mut Ui, tab_idx: usize, is_primary: bo
             doc,
             &p,
             &layout,
-            &state.settings,
+            &resource,
             minimap_cell_w,
             line_height,
             text_origin_x + 6.0,
@@ -1424,7 +1421,7 @@ fn handle_pointer_interaction(
     first_line: usize,
     scroll_x: f32,
 ) {
-    let tab_size = state.settings.editor_tab_size.max(1);
+    let tab_size = state.tab_options(tab_idx).editor_tab_size.max(1);
     let Some(TabContent::Editor(doc)) = state.tabs.get_mut(tab_idx).map(|t| &mut t.content) else {
         return;
     };

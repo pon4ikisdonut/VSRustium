@@ -1,0 +1,289 @@
+//! Workspace-wide settings stay separate from the resource options of individual folders.
+//! A folder is read on first use and after a settings change, never during editor painting.
+
+use crate::state::{TabContent, VsrAppState};
+use anyhow::{ensure, Context, Result};
+use serde_json::Value;
+use std::collections::HashMap;
+use std::fs;
+use std::io::{self, Read};
+use std::path::{Path, PathBuf};
+use vsr_config::{
+    parse_jsonc_value, AutoClosingBrackets, CursorBlinking, LineNumbers, RenderWhitespace,
+    Settings, SettingsPatch, WordWrap,
+};
+use vsr_core::NotificationLevel;
+use vsr_editor::EditorDocument;
+
+const FOLDER_FILE: &str = ".vscode/settings.json";
+const MAX_FOLDER_BYTES: u64 = 1024 * 1024;
+
+#[cfg(test)]
+mod tests;
+
+#[derive(Clone, Copy, Default, PartialEq, Eq, Debug)]
+pub(crate) enum Scope {
+    #[default]
+    User,
+    /// An ordinary single-folder project.
+    Workspace,
+    /// The "settings" member inside a .code-workspace document.
+    SavedWorkspace,
+    /// Resource-scoped keys only. Never let a folder switch themes or select a terminal.
+    Folder,
+}
+
+impl Scope {
+    pub(crate) fn supports(self, key: &str) -> bool {
+        match self {
+            Self::User => true,
+            Self::Workspace | Self::SavedWorkspace => key != "update.mode",
+            Self::Folder => matches!(
+                key,
+                "editor.fontSize"
+                    | "editor.tabSize"
+                    | "editor.insertSpaces"
+                    | "editor.autoClosingBrackets"
+                    | "editor.lineNumbers"
+                    | "editor.wordWrap"
+                    | "editor.minimap.enabled"
+                    | "editor.minimap.maxColumn"
+                    | "editor.minimap.scale"
+                    | "editor.renderWhitespace"
+                    | "editor.cursorBlinking"
+                    | "editor.bracketPairColorization.enabled"
+                    | "editor.formatOnSave"
+                    | "files.trimTrailingWhitespace"
+                    | "files.insertFinalNewline"
+            ),
+        }
+    }
+
+    fn patch(self, mut layer: Value) -> Result<SettingsPatch> {
+        let map = layer.as_object_mut().context("Expected a JSON settings object")?;
+        map.retain(|key, _| self.supports(key));
+        Ok(serde_json::from_value(layer)?)
+    }
+
+    pub(crate) fn apply(self, base: &mut Settings, layer: Value) -> Result<()> {
+        base.apply_patch(self.patch(layer)?)?;
+        Ok(())
+    }
+}
+
+pub(crate) fn apply_workspace(base: &mut Settings, path: &Path) -> Result<()> {
+    let source = fs::read_to_string(path)?;
+    let mut workspace = parse_jsonc_value(&source)?;
+    if let Some(layer) = workspace.get_mut("settings") {
+        Scope::SavedWorkspace.apply(base, layer.take())?;
+    }
+    Ok(())
+}
+
+pub(crate) fn read_folder(path: &Path) -> Result<String> {
+    let meta = match path.metadata() {
+        Ok(meta) => meta,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(String::new()),
+        Err(e) => return Err(e.into()),
+    };
+    ensure!(meta.is_file(), "Expected a regular settings file");
+    let mut text = String::new();
+    fs::File::open(path)?.take(MAX_FOLDER_BYTES + 1).read_to_string(&mut text)?;
+    validate_folder_size(&text)?;
+    Ok(text)
+}
+
+pub(crate) fn validate_folder_size(text: &str) -> Result<()> {
+    ensure!(text.len() as u64 <= MAX_FOLDER_BYTES, "Folder settings exceed 1 MiB");
+    Ok(())
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Options {
+    pub editor_font_size: f32,
+    pub editor_tab_size: usize,
+    pub editor_line_numbers: LineNumbers,
+    pub editor_word_wrap: WordWrap,
+    pub editor_minimap_enabled: bool,
+    pub editor_minimap_max_column: usize,
+    pub editor_minimap_scale: u8,
+    pub editor_render_whitespace: RenderWhitespace,
+    pub editor_cursor_blinking: CursorBlinking,
+    pub editor_bracket_pair_colorization_enabled: bool,
+    insert_spaces: bool,
+    close_brackets: bool,
+    trim_trailing: bool,
+    final_newline: bool,
+}
+
+impl Options {
+    pub(crate) fn resolve(base: &Settings, patch: Option<&SettingsPatch>) -> Self {
+        // Keep inheritance live when a command changes zoom, wrap or the minimap.
+        // Select scalar fields directly without cloning all settings on each frame.
+        macro_rules! field {
+            ($key:ident) => {
+                patch.and_then(|p| p.$key).unwrap_or(base.$key)
+            };
+        }
+        Self {
+            editor_font_size: field!(editor_font_size),
+            editor_tab_size: field!(editor_tab_size),
+            editor_line_numbers: field!(editor_line_numbers),
+            editor_word_wrap: field!(editor_word_wrap),
+            editor_minimap_enabled: field!(editor_minimap_enabled),
+            editor_minimap_max_column: field!(editor_minimap_max_column),
+            editor_minimap_scale: field!(editor_minimap_scale),
+            editor_render_whitespace: field!(editor_render_whitespace),
+            editor_cursor_blinking: field!(editor_cursor_blinking),
+            editor_bracket_pair_colorization_enabled: field!(
+                editor_bracket_pair_colorization_enabled
+            ),
+            insert_spaces: field!(editor_insert_spaces),
+            close_brackets: field!(editor_auto_closing_brackets) != AutoClosingBrackets::Never,
+            trim_trailing: field!(files_trim_trailing_whitespace) || field!(editor_format_on_save),
+            final_newline: field!(files_insert_final_newline),
+        }
+    }
+    pub fn apply(self, doc: &mut EditorDocument) {
+        doc.tab_size = self.editor_tab_size;
+        doc.insert_spaces = self.insert_spaces;
+        doc.auto_closing_brackets = self.close_brackets;
+    }
+
+    pub fn save_rules(self) -> (bool, bool) {
+        (self.trim_trailing, self.final_newline)
+    }
+}
+
+#[derive(Default)]
+pub(crate) struct Cache {
+    // Disjoint canonical roots. Cache only folder overrides, never inherited values.
+    roots: HashMap<PathBuf, SettingsPatch>,
+}
+
+impl Cache {
+    fn load(root: &Path) -> Result<SettingsPatch> {
+        let text = read_folder(&root.join(FOLDER_FILE))?;
+        let patch = Scope::Folder.patch(parse_jsonc_value(&text)?)?;
+        patch.validate()?;
+        Ok(patch)
+    }
+
+    fn get(&self, path: &Path) -> Option<&SettingsPatch> {
+        if self.roots.is_empty() {
+            return None;
+        }
+        path.ancestors().find_map(|dir| self.roots.get(dir))
+    }
+}
+
+impl VsrAppState {
+    pub(crate) fn workspace_settings(&self) -> Result<Settings> {
+        let mut settings = Settings::load_from_file(&self.paths.settings_path())?;
+        if let Some(file) = &self.workspace_file {
+            apply_workspace(&mut settings, file)?;
+        } else if self.folders.len() <= 1 {
+            if let Some(root) = &self.workspace_root {
+                let path = root.join(FOLDER_FILE);
+                if path.is_file() {
+                    Scope::Workspace
+                        .apply(&mut settings, parse_jsonc_value(&fs::read_to_string(path)?)?)?;
+                }
+            }
+        }
+        Ok(settings)
+    }
+
+    pub(crate) fn reload_workspace_settings(&mut self) {
+        self.settings = self.workspace_settings().unwrap_or_else(|err| {
+            self.toast(
+                NotificationLevel::Warning,
+                format!("Could not load workspace settings: {err}"),
+            );
+            Settings::load_from_file(&self.paths.settings_path()).unwrap_or_default()
+        });
+        let theme = self.settings.workbench_color_theme.clone();
+        self.set_theme(&theme);
+        self.apply_settings_to_open_docs();
+    }
+
+    pub(crate) fn resource_options(&mut self, path: &Path) -> Options {
+        if self.workspace_file.is_none() && self.folders.len() <= 1 {
+            return Options::resolve(&self.settings, None);
+        }
+        if let Some(patch) = self.folder_settings.get(path) {
+            return Options::resolve(&self.settings, Some(patch));
+        }
+        let Some((root, name)) = self.folders.iter().find(|(root, _)| path.starts_with(root))
+        else {
+            return Options::resolve(&self.settings, None);
+        };
+        let root = root.clone();
+        let patch = match Cache::load(&root) {
+            Ok(patch) => patch,
+            Err(error) => {
+                self.toast(
+                    NotificationLevel::Warning,
+                    format!("Folder settings ({name}): {error}"),
+                );
+                SettingsPatch::default()
+            }
+        };
+        let options = Options::resolve(&self.settings, Some(&patch));
+        self.folder_settings.roots.insert(root, patch);
+        options
+    }
+
+    pub(crate) fn tab_options(&self, index: usize) -> Options {
+        let Some(TabContent::Editor(doc)) = self.tabs.get(index).map(|t| &t.content) else {
+            return Options::resolve(&self.settings, None);
+        };
+        let patch = doc.path.as_deref().and_then(|path| self.folder_settings.get(path));
+        let mut result = Options::resolve(&self.settings, patch);
+        // The status bar can change indentation for just one open document.
+        result.editor_tab_size = doc.tab_size;
+        result
+    }
+
+    pub(crate) fn apply_resource_settings(&mut self) {
+        self.folder_settings.roots.clear();
+        self.apply_to_tabs(None);
+    }
+
+    fn apply_to_tabs(&mut self, only: Option<&Path>) {
+        for index in 0..self.tabs.len() {
+            let TabContent::Editor(doc) = &self.tabs[index].content else { continue };
+            if only.is_some_and(|root| doc.path.as_ref().is_none_or(|p| !p.starts_with(root))) {
+                continue;
+            }
+            let options = match doc.path.clone() {
+                Some(path) => self.resource_options(&path),
+                None => Options::resolve(&self.settings, None),
+            };
+            if let TabContent::Editor(doc) = &mut self.tabs[index].content {
+                options.apply(doc);
+            }
+        }
+    }
+
+    pub(crate) fn reload_changed_settings(&mut self, changed: &[PathBuf]) {
+        for path in changed {
+            if Some(path) == self.workspace_file.as_ref() {
+                self.reload_workspace_settings();
+                return;
+            }
+            if !path.ends_with(FOLDER_FILE) {
+                continue;
+            }
+            let Some(root) = path.parent().and_then(Path::parent) else { continue };
+            if self.workspace_file.is_none() && self.folders.len() <= 1 {
+                if self.workspace_root.as_deref() == Some(root) {
+                    self.reload_workspace_settings();
+                    return;
+                }
+            } else if self.folder_settings.roots.remove(root).is_some() {
+                self.apply_to_tabs(Some(root));
+            }
+        }
+    }
+}

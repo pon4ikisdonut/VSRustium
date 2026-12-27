@@ -614,6 +614,7 @@ pub struct VsrAppState {
     pub runtime: Arc<Runtime>,
     pub paths: AppPaths,
     pub settings: Settings,
+    pub(crate) folder_settings: crate::folder_settings::Cache,
     /// One-shot request from the Open User Settings (JSON) command.
     pub settings_json_requested: bool,
     pub raw_settings_draft: String,
@@ -837,6 +838,7 @@ impl VsrAppState {
             runtime,
             paths,
             settings,
+            folder_settings: Default::default(),
             raw_settings_draft,
             settings_json_requested: false,
             raw_settings_error: None,
@@ -1095,17 +1097,7 @@ impl VsrAppState {
         self.lsp_host.set_workspace_root(canonical.clone());
         self.lsp_host.set_folders(&self.folders);
 
-        let merged = self.workspace_settings().unwrap_or_else(|err| {
-            self.toast(
-                NotificationLevel::Warning,
-                format!("Could not load workspace settings: {err}"),
-            );
-            vsr_config::Settings::load_from_file(&self.paths.settings_path()).unwrap_or_default()
-        });
-        let theme_name = merged.workbench_color_theme.clone();
-        self.settings = merged;
-        self.set_theme(&theme_name);
-        self.apply_settings_to_open_docs();
+        self.reload_workspace_settings();
         self.record_workspace();
         self.log_buffer.push_info("workspace", format!("Opened folder {}", canonical.display()));
 
@@ -1753,12 +1745,7 @@ impl VsrAppState {
         let doc_id = DocumentId(self.next_doc_id);
         self.next_doc_id += 1;
         let mut doc = EditorDocument::from_bytes(doc_id, Some(canonical.clone()), &bytes);
-        doc.tab_size = self.settings.editor_tab_size;
-        doc.insert_spaces = self.settings.editor_insert_spaces;
-        doc.auto_closing_brackets = !matches!(
-            self.settings.editor_auto_closing_brackets,
-            vsr_config::AutoClosingBrackets::Never
-        );
+        self.resource_options(&canonical).apply(&mut doc);
         if let Some(diags) = self.workspace_diagnostics.get(&canonical) {
             doc.set_diagnostics(diags.clone());
         }
@@ -2182,10 +2169,6 @@ impl VsrAppState {
     }
 
     pub(crate) fn save_tab_inner(&mut self, tab_id: u64, announce: bool) -> bool {
-        let trim_trailing =
-            self.settings.files_trim_trailing_whitespace || self.settings.editor_format_on_save;
-        let final_newline = self.settings.files_insert_final_newline;
-
         // Extract path and display name without holding a borrow across conflict checks
         let (path, name) = {
             let Some(tab) = self.tabs.iter().find(|t| t.id == tab_id) else {
@@ -2221,6 +2204,7 @@ impl VsrAppState {
             self.toast(NotificationLevel::Error, conflict_msg);
             return false;
         }
+        let (trim_trailing, final_newline) = self.resource_options(&path).save_rules();
         crate::history::record(self, &path);
 
         let Some(tab) = self.tabs.iter_mut().find(|t| t.id == tab_id) else {
@@ -2258,6 +2242,13 @@ impl VsrAppState {
 
     /// Saves the active tab to a specific path (Save As).
     pub fn save_tab_as(&mut self, tab_id: u64, dest: PathBuf) -> bool {
+        // Resolve only the parent. Canonicalizing a destination symlink would change the write target.
+        let dest = dest
+            .parent()
+            .zip(dest.file_name())
+            .and_then(|(parent, name)| parent.canonicalize().ok().map(|dir| dir.join(name)))
+            .unwrap_or(dest);
+        let options = self.resource_options(&dest);
         crate::history::record(self, &dest);
         let Some(tab) = self.tabs.iter_mut().find(|t| t.id == tab_id) else {
             return false;
@@ -2265,11 +2256,16 @@ impl VsrAppState {
         let TabContent::Editor(doc) = &mut tab.content else {
             return false;
         };
+        let (trim, newline) = options.save_rules();
+        if trim || newline {
+            doc.apply_save_whitespace_rules(trim, newline);
+        }
         let bytes = doc.to_save_bytes();
         match vsr_workspace::atomic_write(&dest, &bytes) {
             Ok(()) => {
                 doc.language = LanguageId::from_path(&dest);
                 doc.path = Some(dest.clone());
+                options.apply(doc);
                 doc.mark_saved();
                 let name = doc.display_name();
                 self.toast(NotificationLevel::Info, format!("Saved {name}"));
@@ -2319,16 +2315,7 @@ impl VsrAppState {
         self.search.summary = SearchSummary::default();
         self.search.error = None;
 
-        for tab in &mut self.tabs {
-            if let TabContent::Editor(doc) = &mut tab.content {
-                doc.tab_size = self.settings.editor_tab_size;
-                doc.insert_spaces = self.settings.editor_insert_spaces;
-                doc.auto_closing_brackets = !matches!(
-                    self.settings.editor_auto_closing_brackets,
-                    vsr_config::AutoClosingBrackets::Never
-                );
-            }
-        }
+        self.apply_resource_settings();
         if let Some(root) = self.workspace_root.clone() {
             if let Some(tree) = &mut self.file_tree {
                 let _ = tree.set_exclude_patterns(&self.settings.active_exclude_globs());
@@ -3110,6 +3097,7 @@ impl VsrAppState {
                     if !session.ptr_eq(&Arc::downgrade(&self.watcher_session)) {
                         continue;
                     }
+                    self.reload_changed_settings(&paths);
                     // Check open files for external modifications
                     self.check_open_file_conflicts(&paths);
                     if let (Some(root), Some(tree)) =

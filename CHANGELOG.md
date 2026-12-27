@@ -8,6 +8,7 @@
 - Pick tasks from every folder or the saved workspace. Resolve named variables, check the preview and authorize an individual run. Reopen the picker if its input changes.
 - Select folder-qualified launch configurations, including those in a saved workspace. Review and approve the resolved program before launching it.
 - Open and save local JSONC `.code-workspace` files. Browse, watch, search and replace across named folders.
+- Edit workspace and per-folder settings separately. Apply indentation, display and whitespace rules to each file using its own folder.
 - Discover and run Cargo, unittest and pytest tests in a tree. Track Cargo targets independently, run groups, repeat failures, jump to sources and see test diagnostics alongside language server errors.
 - Search Open VSX and install extensions from the registry or local VSIX files in the background. Running extension code requires a separate action.
 - Check Open VSX package hashes, review newer versions, disable or enable local extensions, and uninstall with confirmation. A failed replacement attempts to restore the previous package.

@@ -90,7 +90,7 @@ Set `"update.mode": "manual"` in **User** settings for on-demand checks or `"non
 
 These four workflows each earn half a point. Build the current branch to try them. The downloadable 0.1.6 packages predate these changes.
 
-**Multi-root workspaces** — Open a folder, choose **File → Add Folder to Workspace** and then **Save Workspace As**. Save again after changing the folder list. Open the saved file with **File → Open Workspace from File** or `vsr-app project.code-workspace`. Right-click a root in Explorer to remove it without deleting files. Quick Open, search and replace span all folders. Only distinct, non-overlapping local folders are supported. Git, debugging and folder settings use the first folder.
+**Multi-root workspaces** — Open a folder, choose **File → Add Folder to Workspace** and then **Save Workspace As**. Save again after changing the folder list. Open the saved file with **File → Open Workspace from File** or `vsr-app project.code-workspace`. Right-click a root in Explorer to remove it without deleting files. Quick Open, search and replace span all folders. Only distinct, non-overlapping local folders are supported.
 
 **Test Explorer** — Use the activity bar or **Terminal → Test Explorer**. Choose Cargo, Python unittest or pytest, check the active folder and interpreter, and confirm trust before **Discover**. Discovery runs project code. Install pytest in the selected Python environment. Cargo package and target names distinguish identically named Rust tests. Expand the tree, filter, run a test or a group, or rerun failures even when hidden by the filter. Double-click to visit a source location. Failures with a location also appear in Problems. The last eight summaries are kept until the folder or provider changes.
 
@@ -263,7 +263,7 @@ make release         # build optimized vsr-app binary
 
 ## Configuration and paths
 
-Open Settings with `Ctrl+,` and choose User or Workspace. Edit the controls or the JSONC document and press `Ctrl+S` to save the selected scope. Workspace settings in `.vscode/settings.json` override user settings.
+Open Settings with `Ctrl+,`, choose a scope, edit the controls or the JSONC document and press `Ctrl+S`. In a single folder, `.vscode/settings.json` overrides user settings. For a saved workspace, choose **Workspace** to edit the `settings` object in the `.code-workspace` file. Select a folder to change its editor options and whitespace rules. Folder settings apply to files in that folder, including the destination of Save As. They cannot select a theme, terminal or update policy for the whole window.
 
 Auto Save defaults to `off`. Set `files.autoSave` to `afterDelay`, `onFocusChange` or `onWindowChange`. The delay defaults to 1000 ms and is controlled by `files.autoSaveDelay`. Auto Save skips untitled documents and stops if a file has changed on disk.
 

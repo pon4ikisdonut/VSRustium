@@ -42,20 +42,6 @@ fn read(path: &Path) -> Result<Folders> {
 }
 
 impl VsrAppState {
-    pub(crate) fn workspace_settings(&self) -> Result<vsr_config::Settings> {
-        let mut settings = vsr_config::Settings::load_from_file(&self.paths.settings_path())?;
-        if let Some(file) = &self.workspace_file {
-            let value = vsr_config::parse_jsonc_value(&std::fs::read_to_string(file)?)?;
-            if let Some(layer) = value.get("settings").filter(|v| v.is_object()) {
-                settings.apply_patch(vsr_config::SettingsPatch::from_jsonc(&layer.to_string())?)?;
-            }
-        }
-        if let Some(root) = &self.workspace_root {
-            settings.merge_from_file(&root.join(".vscode/settings.json"))?;
-        }
-        Ok(settings)
-    }
-
     pub(crate) fn roots(&self) -> Vec<PathBuf> {
         if self.folders.is_empty() {
             return self.workspace_root.iter().cloned().collect();
@@ -102,6 +88,7 @@ impl VsrAppState {
             Ok(text.as_bytes().to_vec())
         })?;
         self.workspace_file = Some(path.canonicalize()?);
+        self.reload_workspace_settings();
         self.reload_launch_profiles();
         self.record_workspace();
         self.toast(NotificationLevel::Info, format!("Saved {}", path.display()));
