@@ -16,6 +16,11 @@ export VSRUSTIUM_USER_DATA_DIR="$verify/profile"
 [[ "$("$binary" --version)" == "VSRustium $VERSION" ]]
 "$binary" --smoke-test
 
+# Exercise the actual binary on a private X11 display before packaging it.
+DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+    xvfb xauth xdotool libgl1-mesa-dri libglx-mesa0 libxkbcommon-x11-0 fonts-dejavu-core
+bash scripts/check-linux-desktop.sh "$binary"
+
 python3 scripts/package-deb.py "$binary"
 deb="vsrustium_${VERSION}_amd64.deb"
 install -m 755 "$binary" "$out/vsr-app"
