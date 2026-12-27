@@ -704,6 +704,7 @@ pub struct VsrAppState {
     pub full_screen: bool,
     pub hot_exit_enabled: bool,
     pub(crate) session_lock: Option<vsr_workspace::FileLockGuard>,
+    /// True only after the user explicitly chooses to discard changes on exit.
     pub should_quit: bool,
 
     // Overlays & quick inputs

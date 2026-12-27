@@ -10,6 +10,7 @@ from contextlib import contextmanager
 import json
 import os
 from pathlib import Path
+import signal
 import subprocess
 import sys
 import tempfile
@@ -78,6 +79,17 @@ def prefix(text):
     time.sleep(0.12)
 
 
+@contextmanager
+def queued_input(proc):
+    # Queue real X11 events while only our test editor is stopped. This models
+    # a slow UI frame that receives typing, a group switch and Save together.
+    proc.send_signal(signal.SIGSTOP)
+    try:
+        yield
+    finally:
+        proc.send_signal(signal.SIGCONT)
+
+
 def backups(profile, target):
     files = list((profile / "data/sessions-v1").glob("*.json"))
     if len(files) != 1:
@@ -106,6 +118,17 @@ with tempfile.TemporaryDirectory(prefix="vsr-desktop-") as temp:
     sibling = work / "sibling.txt"
     sibling.write_bytes(b"independent\n")
     target.write_bytes(contents(""))
+
+    def check_files(proc, left, right, description):
+        try:
+            wait_for(proc, lambda: target.read_bytes() == contents(left)
+                     and sibling.read_bytes() == right, description)
+        except TimeoutError as error:
+            raise AssertionError(
+                f"{description}: left={target.read_bytes()!r}, right={sibling.read_bytes()!r}, "
+                f"backups={backups(profile, target)!r}, {backups(profile, sibling)!r}"
+            ) from error
+
     with editor(root, profile, target) as proc:
         prefix("edited ")
         key("ctrl+s")
@@ -132,25 +155,26 @@ with tempfile.TemporaryDirectory(prefix="vsr-desktop-") as temp:
         key("Return")
         wait_for(proc, lambda: backups(profile, sibling) == [],
                  "Quick Open added the second document to this workspace")
-        prefix("right ")
-        key("ctrl+1")
-        prefix("left ")
-        key("ctrl+s")
-        wait_for(proc, lambda: target.read_bytes() == contents("left rescued edited "),
-                 "Ctrl+1 and Save wrote the left document only")
-        if sibling.read_bytes() != b"independent\n":
-            raise RuntimeError("Saving the left editor also changed its neighbor")
+        with queued_input(proc):
+            prefix("right ")
+            key("ctrl+1")
+            prefix("left ")
+            key("ctrl+s")
+        check_files(proc, "left rescued edited ", b"independent\n",
+                    "Ctrl+1 and Save wrote the left document only")
+        wait_for(proc, lambda: backups(profile, sibling) == ["right independent\n"]
+                 and backups(profile, target) == [],
+                 "queued typing stayed in the right draft after saving the left file")
         key("ctrl+2")
         key("ctrl+s")
-        wait_for(proc, lambda: sibling.read_bytes() == b"right independent\n",
-                 "Ctrl+2 and Save wrote the right document only")
+        check_files(proc, "left rescued edited ", b"right independent\n",
+                    "Ctrl+2 and Save wrote the right document only")
         # Click the physical panes to exercise the same routing as the keyboard.
         for x, edit in [(515, "one "), (1090, "two ")]:
             xdo("mousemove", "--window", xdo("getwindowfocus"), x, 116, "click", "1")
             prefix(edit)
         key("ctrl+k")
         key("s")
-        wait_for(proc, lambda: target.read_bytes() == contents("one left rescued edited ")
-                 and sibling.read_bytes() == b"two right independent\n",
-                 "mouse clicks kept both panes in place and Save All wrote both documents")
+        check_files(proc, "one left rescued edited ", b"two right independent\n",
+                    "mouse clicks kept both panes in place and Save All wrote both documents")
 PY

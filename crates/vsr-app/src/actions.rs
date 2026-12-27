@@ -480,7 +480,8 @@ pub fn execute_command(state: &mut VsrAppState, ctx: &Context, command_id: &str)
             {
                 state.overlay = Overlay::ConfirmQuit;
             } else {
-                state.should_quit = !state.has_dirty_tabs();
+                // A last edit can arrive before the native Close. Only an
+                // explicit "Don't Save" may bypass that final dirty check.
                 ctx.send_viewport_cmd(egui::ViewportCommand::Close);
             }
         }

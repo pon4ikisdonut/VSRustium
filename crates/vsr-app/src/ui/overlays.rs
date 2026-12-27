@@ -516,7 +516,6 @@ fn show_confirm_quit(state: &mut VsrAppState, ctx: &Context) {
         Decision::SaveAll => {
             state.overlay = Overlay::None;
             if save_all(state) {
-                state.should_quit = true;
                 ctx.send_viewport_cmd(egui::ViewportCommand::Close);
             }
         }

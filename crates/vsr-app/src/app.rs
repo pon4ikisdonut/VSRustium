@@ -16,6 +16,7 @@ use crate::theme::apply_egui_visuals;
 use crate::ui::{activity_bar, editor_area, overlays, panel, sidebar, status_bar, title_bar};
 
 mod autosave;
+mod input_queue;
 
 const KEY_CHORD_TIMEOUT: Duration = Duration::from_secs(2);
 
@@ -39,6 +40,7 @@ pub struct VsrApp {
     default_keybindings: KeybindingMatcher,
     pending_chords: Vec<KeyEventSpec>,
     pending_chord_since: Option<Instant>,
+    input: input_queue::OrderedInput,
     desktop: bool,
     session_remote: bool,
     session_root: Option<std::path::PathBuf>,
@@ -126,6 +128,7 @@ impl VsrApp {
             default_keybindings: KeybindingMatcher::with_defaults(),
             pending_chords: Vec::new(),
             pending_chord_since: None,
+            input: input_queue::OrderedInput::default(),
             saved_session: 0,
             last_checkpoint: Instant::now(),
             autosave: autosave::Tracker::default(),
@@ -532,7 +535,12 @@ fn mark_consumed(events: &[Event], consumed: &mut [bool], index: usize) {
         return;
     }
     consumed[index] = true;
-    if matches!(events.get(index + 1), Some(Event::Text(_))) {
+    // egui-winit emits no paired text for Ctrl/Cmd. Text immediately after
+    // such a shortcut belongs to the next edit, even without a key release.
+    if matches!(events.get(index), Some(Event::Key { modifiers, .. })
+        if !(modifiers.command || modifiers.ctrl || modifiers.mac_cmd))
+        && matches!(events.get(index + 1), Some(Event::Text(_)))
+    {
         consumed[index + 1] = true;
     }
 }
@@ -551,18 +559,14 @@ fn retain_unconsumed_events(events: &mut Vec<Event>, consumed: &[bool]) {
 }
 
 impl eframe::App for VsrApp {
+    fn raw_input_hook(&mut self, _ctx: &Context, input: &mut egui::RawInput) {
+        self.input.prepare(input, &self.state.keybindings);
+    }
+
     fn update(&mut self, ctx: &Context, _frame: &mut eframe::Frame) {
         // Apply watched settings changes before deciding whether closing is safe.
         self.state.drain_async_messages();
         self.sync_workspace();
-        if ctx.input(|i| i.viewport().close_requested())
-            && !self.state.should_quit
-            && self.state.has_dirty_tabs()
-            && (!self.state.hot_exit_enabled || crate::session::save(&self.state).is_err())
-        {
-            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
-            self.state.overlay = Overlay::ConfirmQuit;
-        }
         self.checkpoint(ctx);
         crate::host::poll(&mut self.state, ctx);
         crate::marketplace::poll_background(&mut self.state, ctx);
@@ -659,6 +663,7 @@ impl eframe::App for VsrApp {
         if let Some(wait) = self.autosave.update(&mut self.state, focused, editor, Instant::now()) {
             ctx.request_repaint_after(wait);
         }
+        self.input.finish(ctx, &mut self.state);
     }
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {

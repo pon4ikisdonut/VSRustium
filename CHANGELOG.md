@@ -31,6 +31,7 @@ Estimated non-AI workflow coverage is **67.5%**, up **15 percentage points** fro
 
 ### Fixed
 
+- Fast typing followed by a group switch or Save could send text to the wrong file or write an older version. The editor now applies queued edits in order, including when the window closes.
 - Save All now asks for a path for each unsaved document. Cancellation or a conflicting destination stops the batch and leaves the remaining drafts open.
 - Map clicks, selections and gutter actions to the displayed row after wrapping or folding. A rapid click in another pane no longer selects an unrelated word.
 - Keep both documents in place when switching panes. Click a pane to direct edits and saves to it. Restore the focused side after a restart.
