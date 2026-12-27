@@ -148,10 +148,21 @@ jobs:
     name: Release Build (Linux)
     runs-on: ubuntu-latest
     needs: check
+    # Only run on push to main when the commit message contains [BUILD].
+    # Ordinary pushes and pull requests skip this job entirely.
+    if: >-
+      github.event_name == 'push' &&
+      contains(github.event.head_commit.message, '[BUILD]')
+    # Needed to push the version-bump commit back to main.
+    permissions:
+      contents: write
 
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+        with:
+          # Full history so git commit/push works reliably.
+          fetch-depth: 0
 
       - name: Install system dependencies
         run: |
@@ -179,11 +190,40 @@ jobs:
       - name: Cache Cargo artifacts
         uses: Swatinem/rust-cache@v2
 
+      # Bump the workspace patch version in Cargo.toml. This also causes
+      # cargo to update Cargo.lock during the build below (no --locked).
+      - name: Bump patch version
+        id: bump
+        run: |
+          NEW_VERSION=$(python3 scripts/bump-version.py)
+          echo "new_version=$NEW_VERSION" >> "$GITHUB_OUTPUT"
+
+      # Build WITHOUT --locked so cargo updates Cargo.lock for the new
+      # workspace version. If the build fails, we never reach the commit
+      # step, so the repo is not bumped on failure.
       - name: Build release binary
-        run: cargo build --release -p vsr-app --locked
+        run: cargo build --release -p vsr-app
 
       - name: Verify release binary CLI
         run: |
           ./target/release/vsr-app --version
           ./target/release/vsr-app --smoke-test
           ls -lh ./target/release/vsr-app
+
+      - name: Upload release binary artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: vsr-app-release-${{ steps.bump.outputs.new_version }}
+          path: ./target/release/vsr-app
+
+      # Commit only Cargo.toml and Cargo.lock. The [skip ci] marker
+      # prevents GitHub Actions from triggering another workflow run on
+      # this push, avoiding an infinite loop. Never force-push: if the
+      # remote rejects the push (e.g. non-fast-forward), the step fails.
+      - name: Commit and push version bump
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add Cargo.toml Cargo.lock
+          git commit -m "chore: bump version to ${{ steps.bump.outputs.new_version }} [skip ci]"
+          git push origin HEAD:main

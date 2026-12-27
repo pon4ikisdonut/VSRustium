@@ -175,7 +175,24 @@ GitHub Actions (`.github/workflows/ci.yml`) runs on every push and pull request 
 3. `cargo test --workspace`
 4. Independent `cargo check -p <crate> --locked` for every crate (preventing workspace feature unification from hiding missing feature declarations)
 5. Headless `vsr-app --version` and `vsr-app --smoke-test`
-6. Release build (`cargo build --release -p vsr-app --locked`) and smoke check
+
+### `[BUILD]` release flow
+
+When a push to `main` has `[BUILD]` in the commit message, the `check` job runs first, and if it passes, a `release-build` job:
+
+1. Bumps the workspace patch version via `scripts/bump-version.py` (e.g. `0.1.0` → `0.1.1`) — only the root `Cargo.toml` `[workspace.package].version` is changed; crate manifests use `version.workspace = true` and are untouched.
+2. Builds the release binary (`cargo build --release -p vsr-app`, without `--locked` so `Cargo.lock` is updated for the new version) and smoke-tests it (`--version`, `--smoke-test`).
+3. Uploads the release binary as a workflow artifact (`vsr-app-release-X.Y.Z`).
+4. Commits **only** `Cargo.toml` and `Cargo.lock` with message `chore: bump version to X.Y.Z [skip ci]` and pushes to `main`.
+
+Ordinary pushes (without `[BUILD]`) and pull requests skip the release job entirely.
+
+**Requirements & safety notes:**
+
+- The `release-build` job needs `contents: write` permission to push the version commit.
+- The `[skip ci]` marker in the bump commit message tells GitHub Actions to ignore that push, preventing an infinite workflow loop.
+- The version is committed and pushed **only after** the release build and smoke test pass, so a failed build never bumps the repo.
+- The push is never forced; if the remote rejects it (e.g. non-fast-forward), the job fails and reports the error.
 
 ---
 
