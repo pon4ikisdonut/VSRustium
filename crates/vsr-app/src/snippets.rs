@@ -14,6 +14,7 @@ use vsr_editor::{normalize_line_endings, Cursor, EditGroup, EditOp, EditorDocume
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SnippetTabstop {
     pub index: usize,
+    pub source_order: usize,
     pub start_char: usize,
     pub end_char: usize,
 }
@@ -25,6 +26,7 @@ pub struct SnippetSession {
     pub doc_id: DocumentId,
     /// Document version immediately after expansion or the last tabstop move.
     pub version: u64,
+    revision: u64,
     /// Navigation-ordered tabstops, including the final `$0` when navigable.
     pub tabstops: Vec<SnippetTabstop>,
     pub current: usize,
@@ -167,6 +169,7 @@ pub fn expand_snippet_for_document(
         .into_iter()
         .map(|stop| SnippetTabstop {
             index: stop.index,
+            source_order: stop.source_order,
             start_char: stop.start_char,
             end_char: stop.end_char,
         })
@@ -215,7 +218,7 @@ pub fn apply_expansion(
         .map(|stop| {
             let stop_start = start.saturating_add(stop.start_char).min(insertion_end);
             let stop_end = start.saturating_add(stop.end_char).min(insertion_end).max(stop_start);
-            SnippetTabstop { index: stop.index, start_char: stop_start, end_char: stop_end }
+            SnippetTabstop { start_char: stop_start, end_char: stop_end, ..stop }
         })
         .collect();
 
@@ -225,11 +228,11 @@ pub fn apply_expansion(
     if has_navigable_stop && !tabstops.iter().any(|stop| stop.index == 0) {
         tabstops.push(SnippetTabstop {
             index: 0,
+            source_order: tabstops.len(),
             start_char: insertion_end,
             end_char: insertion_end,
         });
     }
-    tabstops.sort_by_key(|stop| (stop.index == 0, stop.index, stop.start_char, stop.end_char));
 
     let initial_stop = if has_navigable_stop {
         tabstops.iter().position(|stop| stop.index != 0)
@@ -253,6 +256,7 @@ pub fn apply_expansion(
         tab_id,
         doc_id: doc.id,
         version: doc.version,
+        revision: doc.history.current_revision(),
         tabstops: if has_navigable_stop { tabstops } else { Vec::new() },
         current: 0,
         expected_cursors: doc.cursors.clone(),
@@ -276,46 +280,65 @@ impl SnippetSession {
     /// was moved away, or the document identity changed).
     ///
     /// `cursors_before` must be the cursor state immediately before the edit.
-    pub fn on_edit(&mut self, doc: &EditorDocument, cursors_before: &[Cursor]) -> bool {
-        if self.doc_id != doc.id {
+    pub fn on_edit(&mut self, doc: &mut EditorDocument, cursors_before: &[Cursor]) -> bool {
+        if self.doc_id != doc.id || self.expected_cursors != cursors_before {
             return false;
         }
-
         if self.version == doc.version {
-            // No content change; only cursor movement. Invalidate if the
-            // cursor moved away from the expected state.
             return self.expected_cursors == doc.cursors;
         }
-
-        // A content edit happened. Check whether it was within the active
-        // tabstop by verifying the cursor was on the active tabstop before
-        // the edit.
-        let current_stop = &self.tabstops[self.current];
-        let expected_cursor = cursor_for_tabstop(current_stop);
-        let cursor_before_matches =
-            cursors_before.len() == 1 && cursors_before[0].range() == expected_cursor.range();
-
-        if !cursor_before_matches {
-            // The edit did not start from the active tabstop selection.
+        if self.version.checked_add(1) != Some(doc.version) || doc.cursors.len() != 1 {
+            return false;
+        }
+        let Some(active) = self.tabstops.get(self.current) else { return false };
+        let Some(op) = doc.history.last_single_edit(self.revision) else { return false };
+        let removed = op.old_text.chars().count();
+        let delta = op.new_text.chars().count() as isize - removed as isize;
+        if active.index == 0
+            || op.start_char < active.start_char
+            || op.start_char + removed > active.end_char
+            || doc.primary_cursor().start() < active.start_char
+            || doc.primary_cursor().end() > active.end_char.saturating_add_signed(delta)
+        {
             return false;
         }
 
-        let start = current_stop.start_char;
-        let original_len = current_stop.end_char - start;
-        let cursor_after = doc.primary_cursor();
-        let new_len = cursor_after.head.saturating_sub(start);
-        let delta = new_len as isize - original_len as isize;
-
-        // Shift all subsequent tabstops by the edit delta.
-        for stop in &mut self.tabstops[self.current + 1..] {
-            stop.start_char = (stop.start_char as isize + delta).max(0) as usize;
-            stop.end_char = (stop.end_char as isize + delta).max(0) as usize;
+        // Equal indices are contiguous and stable in navigation order. The
+        // primary (leftmost) occurrence already changed, so every mirror's
+        // current position includes exactly one delta.
+        let index = active.index;
+        let group = &self.tabstops[self.current..];
+        let group = &group[..group.partition_point(|stop| stop.index == index)];
+        let relative = op.start_char - active.start_char;
+        let mirrors: Vec<_> = group[1..]
+            .iter()
+            .rev()
+            .map(|stop| {
+                EditOp::new(
+                    stop.start_char.saturating_add_signed(delta) + relative,
+                    op.old_text.clone(),
+                    op.new_text.clone(),
+                )
+            })
+            .collect();
+        if !mirrors.is_empty() && !doc.apply_linked_edits(&mirrors) {
+            return false;
         }
 
-        // Update the active tabstop's end to reflect the new text length.
-        self.tabstops[self.current].end_char = start + new_len;
-
-        // Update session state to match the new document.
+        // Source order distinguishes coincident empty fields and handles
+        // out-of-order indices, including a final cursor before a mirror.
+        let orders: Vec<_> = group.iter().map(|stop| stop.source_order).collect();
+        for stop in &mut self.tabstops {
+            let preceding = orders.partition_point(|order| *order < stop.source_order);
+            let shift = preceding as isize * delta;
+            stop.start_char = stop.start_char.saturating_add_signed(shift);
+            stop.end_char = stop.end_char.saturating_add_signed(if stop.index == index {
+                shift + delta
+            } else {
+                shift
+            });
+        }
+        self.revision = doc.history.current_revision();
         self.version = doc.version;
         self.expected_cursors = doc.cursors.clone();
 
@@ -345,10 +368,16 @@ pub fn cycle_snippet_tabstop(
         return SnippetCycleResult::Fallback;
     }
 
+    let index = session.tabstops[session.current].index;
     let next = if reverse {
-        session.current.checked_sub(1)
+        session.current.checked_sub(1).map(|previous| {
+            let previous_index = session.tabstops[previous].index;
+            session.tabstops[..=previous].partition_point(|stop| stop.index != previous_index)
+        })
     } else {
-        session.current.checked_add(1).filter(|index| *index < session.tabstops.len())
+        let next = session.current
+            + session.tabstops[session.current..].partition_point(|stop| stop.index == index);
+        (next < session.tabstops.len()).then_some(next)
     };
     let Some(next) = next else {
         return SnippetCycleResult::Fallback;
@@ -359,13 +388,7 @@ pub fn cycle_snippet_tabstop(
     }
 
     session.current = next;
-    let start = doc.buffer.clamp_char(stop.start_char);
-    let end = doc.buffer.clamp_char(stop.end_char).max(start);
-    doc.cursors = vec![cursor_for_tabstop(&SnippetTabstop {
-        index: stop.index,
-        start_char: start,
-        end_char: end,
-    })];
+    doc.cursors = vec![cursor_for_tabstop(&stop)];
     doc.history.break_coalesce();
     session.expected_cursors = doc.cursors.clone();
 
@@ -511,7 +534,7 @@ mod tests {
         let cursors_before = doc.cursors.clone();
         doc.insert_text("NEW");
         assert_eq!(doc.buffer.text(), "NEW/second/");
-        assert!(session.on_edit(&doc, &cursors_before), "on_edit should keep session alive");
+        assert!(session.on_edit(&mut doc, &cursors_before), "on_edit should keep session alive");
 
         // Tab should navigate to $2, not fall back to indent
         assert_eq!(cycle_snippet_tabstop(&mut session, &mut doc, false), SnippetCycleResult::Moved);
@@ -541,7 +564,7 @@ mod tests {
         let cursors_before = doc.cursors.clone();
         doc.insert_text("XXXXX");
         assert_eq!(doc.buffer.text(), "XXXXX/bbb/ccc/");
-        assert!(session.on_edit(&doc, &cursors_before), "on_edit should keep session alive");
+        assert!(session.on_edit(&mut doc, &cursors_before), "on_edit should keep session alive");
 
         // $2 and $3 should have shifted by +2
         let second_after = session.tabstops[1].clone();
@@ -570,7 +593,7 @@ mod tests {
         let cursors_before = doc.cursors.clone();
         doc.insert_text("prefix ");
         assert_eq!(doc.buffer.text(), "prefix first/second/");
-        assert!(!session.on_edit(&doc, &cursors_before), "on_edit should invalidate session");
+        assert!(!session.on_edit(&mut doc, &cursors_before), "on_edit should invalidate session");
 
         // Tab should fall back (session is stale)
         assert_eq!(
@@ -598,5 +621,137 @@ mod tests {
             cycle_snippet_tabstop(&mut session, &mut other_doc, false),
             SnippetCycleResult::Fallback
         );
+    }
+
+    fn expanded(body: &str) -> (EditorDocument, SnippetSession) {
+        let registry = BTreeMap::from([snippet("test", "go", body, None)]);
+        let matched = find_snippet_match(&registry, "go", 2, LanguageId::Rust).expect("match");
+        let mut doc = EditorDocument::from_text(DocumentId(1), None, LanguageId::Rust, "go");
+        doc.cursors = vec![Cursor::collapsed(2)];
+        let ctx = SnippetContext::from_file(None, 1, "");
+        let session = apply_expansion(&mut doc, 42, &matched, 0, &ctx).expect("expansion");
+        (doc, session)
+    }
+
+    fn edit(doc: &mut EditorDocument, session: &mut SnippetSession, text: &str) {
+        let before = doc.cursors.clone();
+        doc.insert_text(text);
+        assert!(session.on_edit(doc, &before));
+    }
+
+    #[test]
+    fn mirrors_track_unicode_replacements_typing_and_reverse_navigation() {
+        let (mut doc, mut session) = expanded("🌍$2/$1/${1:name}/$2/$0$1");
+        assert_eq!(doc.buffer.text(), "🌍/name/name//name");
+        assert_eq!(doc.primary_cursor().range(), (2, 6));
+        edit(&mut doc, &mut session, "Ж");
+        edit(&mut doc, &mut session, "😀");
+        assert_eq!(doc.buffer.text(), "🌍/Ж😀/Ж😀//Ж😀");
+        assert_eq!(cycle_snippet_tabstop(&mut session, &mut doc, false), SnippetCycleResult::Moved);
+        assert_eq!(doc.primary_cursor().head, 1);
+        edit(&mut doc, &mut session, "abc");
+        assert_eq!(cycle_snippet_tabstop(&mut session, &mut doc, true), SnippetCycleResult::Moved);
+        assert_eq!(doc.primary_cursor().range(), (5, 7));
+        edit(&mut doc, &mut session, "x");
+        assert_eq!(doc.buffer.text(), "🌍abc/x/x/abc/x");
+        assert_eq!(cycle_snippet_tabstop(&mut session, &mut doc, false), SnippetCycleResult::Moved);
+        assert_eq!(doc.primary_cursor().range(), (1, 4));
+        assert_eq!(
+            cycle_snippet_tabstop(&mut session, &mut doc, false),
+            SnippetCycleResult::Finished
+        );
+        assert_eq!(doc.primary_cursor().head, doc.buffer.len_chars() - 1);
+    }
+
+    #[test]
+    fn coincident_empty_fields_preserve_source_order_and_implicit_end() {
+        let (mut doc, mut session) = expanded("$2$1$1$2$1");
+        edit(&mut doc, &mut session, "aa");
+        let before = doc.cursors.clone();
+        doc.backspace();
+        assert!(session.on_edit(&mut doc, &before));
+        assert_eq!(doc.buffer.text(), "aaa");
+        assert_eq!(cycle_snippet_tabstop(&mut session, &mut doc, false), SnippetCycleResult::Moved);
+        edit(&mut doc, &mut session, "x");
+        assert_eq!(doc.buffer.text(), "xaaxa");
+        assert_eq!(
+            cycle_snippet_tabstop(&mut session, &mut doc, false),
+            SnippetCycleResult::Finished
+        );
+        assert_eq!(doc.primary_cursor().head, 5);
+    }
+
+    #[test]
+    fn mirrored_edit_undo_redo_and_journal_are_atomic() {
+        let (mut doc, mut session) = expanded("${1:x}$1$1");
+        doc.take_journal();
+        doc.take_pending_syntax_edits();
+        edit(&mut doc, &mut session, "🌍x");
+        assert_eq!(doc.buffer.text(), "🌍x🌍x🌍x");
+        assert_eq!(doc.history.undo_len(), 2);
+        let entries = doc.take_journal();
+        assert_eq!(
+            entries.iter().map(|e| e.start_pos_utf16.character).collect::<Vec<_>>(),
+            [0, 4, 3]
+        );
+        assert_eq!(doc.take_pending_syntax_edits().len(), 3);
+        let before = doc.cursors.clone();
+        assert!(doc.undo());
+        assert!(!session.on_edit(&mut doc, &before));
+        assert_eq!(doc.buffer.text(), "xxx");
+        assert_eq!(doc.primary_cursor().range(), (0, 1));
+        assert!(doc.redo());
+        assert_eq!(doc.buffer.text(), "🌍x🌍x🌍x");
+        assert_eq!(doc.cursors, before);
+    }
+
+    #[test]
+    fn unrelated_edits_do_not_change_mirrors() {
+        let (mut doc, mut session) = expanded("a$1b$1");
+        let before = doc.cursors.clone();
+        doc.backspace();
+        assert!(!session.on_edit(&mut doc, &before));
+        assert_eq!(doc.buffer.text(), "b");
+
+        let (mut doc, mut session) = expanded("${1:x}-$1");
+        let before = doc.cursors.clone();
+        doc.apply_ops(
+            vec![EditOp::insert(3, "!"), EditOp::insert(0, "?")],
+            vec![Cursor::collapsed(1)],
+            EditGroup::Command,
+        );
+        assert!(!session.on_edit(&mut doc, &before));
+        assert_eq!(doc.buffer.text(), "?x-x!");
+    }
+
+    #[test]
+    fn coalesced_typing_before_a_linked_group_keeps_navigation() {
+        let (mut doc, mut session) = expanded("$1/$2$2");
+        for ch in ["a", "b", "c"] {
+            edit(&mut doc, &mut session, ch);
+        }
+        assert_eq!(cycle_snippet_tabstop(&mut session, &mut doc, false), SnippetCycleResult::Moved);
+        edit(&mut doc, &mut session, "d");
+        assert_eq!(doc.buffer.text(), "abc/dd");
+    }
+
+    #[test]
+    fn editor_keeps_same_text_replacement_and_stops_on_external_change() {
+        let mut state = crate::VsrAppState::new(None, crate::LogBuffer::default()).expect("state");
+        state.snippets = BTreeMap::from([snippet("test", "go", "${1:x}-$1", None)]);
+        state.new_untitled_tab();
+        state.active_doc_mut().expect("editor").insert_text("go");
+        assert!(state.handle_snippet_tab(0, false));
+        state.active_doc_mut().expect("editor").insert_text("x");
+        state.validate_snippet_session(0);
+        let doc = state.active_doc_mut().expect("editor");
+        let before = doc.cursors.clone();
+        doc.insert_text("y");
+        state.update_snippet_session_after_edit(0, &before);
+        assert_eq!(state.active_doc().expect("editor").buffer.text(), "xy-xy");
+        state.active_doc_mut().expect("editor").insert_text("z");
+        state.validate_snippet_session(0);
+        assert!(state.snippet_session.is_none());
+        assert_eq!(state.active_doc().expect("editor").buffer.text(), "xyz-xy");
     }
 }

@@ -201,6 +201,35 @@ impl UndoHistory {
         self.undo_stack.len()
     }
 
+    /// Last single replacement after one document edit, including when that
+    /// edit joined a typing burst. Undo and multi-operation commands are excluded.
+    pub fn last_single_edit(&self, previous_revision: u64) -> Option<&EditOp> {
+        let tx = self.undo_stack.last()?;
+        if self.coalesce_broken
+            || self.current_revision <= previous_revision
+            || self.can_redo()
+            || (tx.revision_before == previous_revision && tx.ops.len() != 1)
+        {
+            return None;
+        }
+        // Only single-operation edits can coalesce into an existing transaction.
+        tx.ops.last()
+    }
+
+    /// Join synchronous linked edits to a fresh unsaved transaction.
+    pub(crate) fn append_linked_edits(&mut self, ops: &[EditOp]) -> bool {
+        if self.can_redo() || !self.is_dirty() || self.coalesce_broken {
+            return false;
+        }
+        let Some(tx) = self.undo_stack.last_mut() else { return false };
+        if tx.ops.len() != 1 {
+            return false;
+        }
+        tx.ops.extend_from_slice(ops);
+        self.coalesce_broken = true;
+        true
+    }
+
     /// Number of transactions currently on the redo stack.
     pub fn redo_len(&self) -> usize {
         self.redo_stack.len()

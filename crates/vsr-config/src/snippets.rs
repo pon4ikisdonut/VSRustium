@@ -106,6 +106,8 @@ impl SnippetContext {
 pub struct SnippetTabstop {
     /// Tabstop index (`1`, `2`, ..., with final cursor `$0` sorted last).
     pub index: usize,
+    /// Occurrence order in the snippet body, including coincident empty stops.
+    pub source_order: usize,
     pub start_byte: usize,
     pub end_byte: usize,
     pub start_char: usize,
@@ -127,8 +129,8 @@ pub struct ExpandedSnippet {
 #[must_use]
 pub fn expand_snippet(body: &str, ctx: &SnippetContext) -> ExpandedSnippet {
     let mut out = String::with_capacity(body.len());
-    let mut char_len = 0usize;
-    let mut tabstops = Vec::new();
+    let mut fields = Vec::new();
+    let mut defaults = BTreeMap::new();
     let mut chars = body.chars().peekable();
 
     while let Some(ch) = chars.next() {
@@ -137,18 +139,15 @@ pub fn expand_snippet(body: &str, ctx: &SnippetContext) -> ExpandedSnippet {
                 if matches!(next, '$' | '}' | '\\') {
                     let _ = chars.next();
                     out.push(next);
-                    char_len += 1;
                     continue;
                 }
             }
             out.push('\\');
-            char_len += 1;
             continue;
         }
 
         if ch != '$' {
             out.push(ch);
-            char_len += 1;
             continue;
         }
 
@@ -157,10 +156,9 @@ pub fn expand_snippet(body: &str, ctx: &SnippetContext) -> ExpandedSnippet {
                 let _ = chars.next();
                 let Some(inner) = read_braced(&mut chars) else {
                     out.push_str("${");
-                    char_len += 2;
                     continue;
                 };
-                expand_braced(&inner, ctx, &mut out, &mut char_len, &mut tabstops);
+                expand_braced(&inner, ctx, &mut out, &mut fields, &mut defaults);
             }
             Some(d) if d.is_ascii_digit() => {
                 let mut num = String::new();
@@ -173,15 +171,7 @@ pub fn expand_snippet(body: &str, ctx: &SnippetContext) -> ExpandedSnippet {
                     }
                 }
                 if let Ok(index) = num.parse::<usize>() {
-                    let byte = out.len();
-                    tabstops.push(SnippetTabstop {
-                        index,
-                        start_byte: byte,
-                        end_byte: byte,
-                        start_char: char_len,
-                        end_char: char_len,
-                        default_text: String::new(),
-                    });
+                    fields.push((index, out.len()));
                 }
             }
             Some(c) if c.is_ascii_alphabetic() || c == '_' => {
@@ -195,23 +185,48 @@ pub fn expand_snippet(body: &str, ctx: &SnippetContext) -> ExpandedSnippet {
                     }
                 }
                 if let Some(val) = ctx.resolve_var(&name) {
-                    char_len += val.chars().count();
                     out.push_str(&val);
                 } else {
                     out.push('$');
                     out.push_str(&name);
-                    char_len += 1 + name.chars().count();
                 }
             }
             _ => {
                 out.push('$');
-                char_len += 1;
             }
         }
     }
 
+    // Resolve references after parsing so that a default can also follow its
+    // first reference, as in `$1 ${1:name}`. Preserve source order for ranges
+    // sharing an offset, including adjacent empty placeholders.
+    let mut text = String::with_capacity(out.len());
+    let mut tabstops = Vec::with_capacity(fields.len());
+    let mut previous_byte = 0;
+    let mut char_offset = 0;
+    for (index, byte) in fields {
+        let literal = &out[previous_byte..byte];
+        text.push_str(literal);
+        char_offset += literal.chars().count();
+        let start_byte = text.len();
+        let start_char = char_offset;
+        let default_text = defaults.get(&index).cloned().unwrap_or_default();
+        text.push_str(&default_text);
+        char_offset += default_text.chars().count();
+        tabstops.push(SnippetTabstop {
+            index,
+            source_order: tabstops.len(),
+            start_byte,
+            end_byte: text.len(),
+            start_char,
+            end_char: char_offset,
+            default_text,
+        });
+        previous_byte = byte;
+    }
+    text.push_str(&out[previous_byte..]);
     tabstops.sort_by_key(|ts| if ts.index == 0 { (1, 0) } else { (0, ts.index) });
-    ExpandedSnippet { text: out, tabstops }
+    ExpandedSnippet { text, tabstops }
 }
 
 fn read_braced(chars: &mut std::iter::Peekable<std::str::Chars<'_>>) -> Option<String> {
@@ -245,8 +260,8 @@ fn expand_braced(
     inner: &str,
     ctx: &SnippetContext,
     out: &mut String,
-    char_len: &mut usize,
-    tabstops: &mut Vec<SnippetTabstop>,
+    fields: &mut Vec<(usize, usize)>,
+    defaults: &mut BTreeMap<usize, String>,
 ) {
     let (head, fallback) = match inner.split_once(':') {
         Some((h, f)) => (h, Some(f)),
@@ -254,35 +269,22 @@ fn expand_braced(
     };
 
     if let Ok(index) = head.parse::<usize>() {
-        let default_text = fallback.map(|f| expand_snippet(f, ctx).text).unwrap_or_default();
-        let start_byte = out.len();
-        let start_char = *char_len;
-        let default_chars = default_text.chars().count();
-        out.push_str(&default_text);
-        *char_len += default_chars;
-        tabstops.push(SnippetTabstop {
-            index,
-            start_byte,
-            end_byte: out.len(),
-            start_char,
-            end_char: *char_len,
-            default_text,
-        });
+        if let Some(value) = fallback {
+            defaults.entry(index).or_insert_with(|| expand_snippet(value, ctx).text);
+        }
+        fields.push((index, out.len()));
         return;
     }
 
     if let Some(val) = ctx.resolve_var(head) {
         let text =
             if val.is_empty() { fallback.map(str::to_owned).unwrap_or_default() } else { val };
-        *char_len += text.chars().count();
         out.push_str(&text);
     } else if let Some(f) = fallback {
         let text = expand_snippet(f, ctx).text;
-        *char_len += text.chars().count();
         out.push_str(&text);
     } else {
         let literal = format!("${{{inner}}}");
-        *char_len += literal.chars().count();
         out.push_str(&literal);
     }
 }
@@ -316,4 +318,23 @@ pub fn load_snippets_dir(dir: &Path) -> Result<BTreeMap<String, Snippet>> {
     }
 
     Ok(all)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn repeated_indices_use_first_explicit_default_and_report_exact_offsets() {
+        let ctx = SnippetContext::from_file(None, 1, "🦀");
+        let expanded = expand_snippet("é$1$0${1:$CLIPBOARD}${1:ignored}${1}", &ctx);
+        assert_eq!(expanded.text, "é🦀🦀🦀🦀");
+        for (i, stop) in expanded.tabstops[..4].iter().enumerate() {
+            assert_eq!(stop.index, 1);
+            assert_eq!((stop.start_char, stop.end_char), (1 + i, 2 + i));
+            assert_eq!(&expanded.text[stop.start_byte..stop.end_byte], "🦀");
+        }
+        let final_stop = &expanded.tabstops[4];
+        assert_eq!((final_stop.index, final_stop.start_char, final_stop.source_order), (0, 2, 1));
+    }
 }

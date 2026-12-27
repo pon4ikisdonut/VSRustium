@@ -1712,14 +1712,14 @@ impl VsrAppState {
         let Some(mut session) = self.snippet_session.take() else {
             return;
         };
-        let Some(tab) = self.tabs.get(tab_idx) else {
+        let Some(tab) = self.tabs.get_mut(tab_idx) else {
             self.snippet_session = Some(session);
             return;
         };
         if self.active_tab != Some(tab.id) || tab.id != session.tab_id {
             return; // Session is for a different tab; drop it.
         }
-        let TabContent::Editor(doc) = &tab.content else {
+        let TabContent::Editor(doc) = &mut tab.content else {
             return; // Not an editor tab; drop the session.
         };
         if session.on_edit(doc, cursors_before) {
@@ -1728,22 +1728,28 @@ impl VsrAppState {
         // If on_edit returns false, the session is dropped (invalidated).
     }
 
-    /// Validates that a snippet session still belongs to the given tab and
-    /// document. Version and cursor mismatches are handled by edit
-    /// reconciliation (`update_snippet_session_after_edit` and
-    /// `cycle_snippet_tabstop`), not by invalidation here.
+    /// Keep a single cursor inside the active field, including after a
+    /// same-text replacement or skipping an auto-inserted closing delimiter.
     pub fn validate_snippet_session(&mut self, tab_idx: usize) {
-        let Some(session) = self.snippet_session.clone() else {
+        let Some(session) = self.snippet_session.as_mut() else {
             return;
         };
         let valid = self.tabs.get(tab_idx).is_some_and(|tab| {
             if self.active_tab != Some(tab.id) || tab.id != session.tab_id {
                 return false;
             }
-            match &tab.content {
-                TabContent::Editor(doc) => doc.id == session.doc_id,
-                _ => false,
+            let TabContent::Editor(doc) = &tab.content else { return false };
+            let Some(stop) = session.tabstops.get(session.current) else { return false };
+            if doc.id != session.doc_id
+                || doc.version != session.version
+                || doc.cursors.len() != 1
+                || doc.primary_cursor().start() < stop.start_char
+                || doc.primary_cursor().end() > stop.end_char
+            {
+                return false;
             }
+            session.expected_cursors.clone_from(&doc.cursors);
+            true
         });
         if !valid {
             self.snippet_session = None;
@@ -1754,7 +1760,7 @@ impl VsrAppState {
     /// called before each UI frame so direct tab-switch code cannot leave a
     /// stale session behind.
     pub fn validate_active_snippet_session(&mut self) {
-        let Some(session) = self.snippet_session.clone() else {
+        let Some(session) = self.snippet_session.as_ref() else {
             return;
         };
         if self.active_tab != Some(session.tab_id) {

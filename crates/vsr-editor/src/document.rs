@@ -369,18 +369,47 @@ impl EditorDocument {
             return;
         }
         let before = self.cursors.clone();
-        for op in &ops {
+        self.apply_recorded_ops(&ops);
+        let mut after = new_cursors;
+        normalize_cursors(&mut after, &self.buffer);
+        self.cursors = after.clone();
+        self.history.push(ops, before, after, group, Instant::now());
+        self.version += 1;
+    }
+
+    /// Finish the current edit with linked replacements after the primary
+    /// cursor, preserving its selection and undo step. Input is right-to-left
+    /// in post-edit coordinates. Validate the entire batch before mutation.
+    pub fn apply_linked_edits(&mut self, ops: &[EditOp]) -> bool {
+        let mut boundary = self.buffer.len_chars();
+        for op in ops {
+            let Some(end) = op.start_char.checked_add(op.old_text.chars().count()) else {
+                return false;
+            };
+            if end > boundary
+                || op.start_char < self.primary_cursor().end()
+                || self.buffer.slice_chars(op.start_char, end) != op.old_text
+            {
+                return false;
+            }
+            boundary = op.start_char;
+        }
+        if ops.is_empty() || !self.history.append_linked_edits(ops) {
+            return false;
+        }
+        self.apply_recorded_ops(ops);
+        self.version += 1;
+        true
+    }
+
+    fn apply_recorded_ops(&mut self, ops: &[EditOp]) {
+        for op in ops {
             if !op.is_noop() {
                 self.pending_syntax_edits.push(PendingSyntaxEdit::from_op(&self.buffer, op));
                 self.journal.push(JournalEntry::from_op(&self.buffer, op));
             }
             op.apply(&mut self.buffer);
         }
-        let mut after = new_cursors;
-        normalize_cursors(&mut after, &self.buffer);
-        self.cursors = after.clone();
-        self.history.push(ops, before, after, group, Instant::now());
-        self.version += 1;
     }
 
     /// Inserts `text` at every active cursor (supports multi-cursor, auto-closing
