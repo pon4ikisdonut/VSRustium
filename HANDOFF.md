@@ -10,6 +10,10 @@
 
 This section supersedes older task lists and historic test counts below. The target is a lightweight native Rust workbench with VS Code Dark Modern appearance and editing workflows. Exclude AI features, assistants, chat, Copilot commands and related UI. Keep ordinary language servers, diagnostics, completions and debugging. Commit verified changes in small groups and keep this section current. Development commits are local until publication is requested.
 
+- Debugging — JSONC launch profiles, manual mode, explicit F5 launch/continue, Shift+F5 stop, F9 breakpoints and F10/F11/Shift+F11 stepping. The stdio adapters lldb-dap and debugpy-adapter are supported. TCP, attach and task expansion remain out of scope. An actual debugpy 1.8.23 launch through app state exercised entry stop, stack, continue, output and exit. The isolated debug change passed 114 app and 30 protocol library tests.
+- Mirrored snippet indices now share edits and undo. Independent repeated indices, Unicode and adjacent fields are covered. Complex edits, undo and redo end the snippet session. Nested placeholder defaults remain plain text.
+- The snapshot example captures only the application framebuffer. Run `cargo run -p vsr-app --example workbench_snapshot -- /tmp/editor.png editor` from the repository root on a display. Other views include welcome, panel, palette, quick, search, scm, debug, settings and extensions. Optional width and height follow the view. X11 worked locally this session.
+- Bundled Microsoft Codicons and Seti fonts provide the workbench and file glyphs without a network or Node runtime. See `crates/vsr-app/assets/NOTICE.md` for provenance and licenses.
 - Linux packaging — `make deb` builds an optimized binary and creates `target/deb/vsrustium_<version>_<arch>.deb` with desktop entry, SVG icon and license. Requires Python 3.11+, GNU binutils, tar and gzip. Build on the target distribution to avoid requiring the host glibc. A debug package was unpacked and smoke-tested on Artix, reproducibility checked with different umasks. The host lacks `dpkg-deb`.
 
 ---

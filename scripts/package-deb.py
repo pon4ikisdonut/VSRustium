@@ -77,6 +77,9 @@ def package(binary):
             "usr/share/icons/hicolor/scalable/apps/vsrustium.svg": ASSETS / "vsrustium.svg",
             "usr/share/doc/vsrustium/copyright": ROOT / "LICENSE",
         }
+        for asset in (ROOT / "crates/vsr-app/assets").iterdir():
+            if asset.name.startswith("LICENSE-") or asset.name == "NOTICE.md":
+                files[f"usr/share/doc/vsrustium/{asset.name}"] = asset
         size = 0
         for path, source in files.items():
             destination = data / path

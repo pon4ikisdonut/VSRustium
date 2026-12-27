@@ -78,6 +78,17 @@ pub fn find_ui_font() -> Option<PathBuf> {
 /// Configures `egui` fonts using discovered system fonts, falling back safely to defaults.
 pub fn install_fonts(ctx: &Context, preferred_mono: Option<&str>) -> LoadedFonts {
     let mut defs = FontDefinitions::default();
+    for (family, name, data) in [
+        (
+            crate::ui::icons::CODICON.clone(),
+            "codicon",
+            &include_bytes!("../assets/codicon.ttf")[..],
+        ),
+        (crate::ui::icons::SETI.clone(), "seti", &include_bytes!("../assets/seti.ttf")[..]),
+    ] {
+        defs.font_data.insert(name.to_owned(), Arc::new(FontData::from_static(data)));
+        defs.families.insert(family, vec![name.to_owned()]);
+    }
     let mono_path = find_monospace_font(preferred_mono);
     let ui_path = find_ui_font();
 
