@@ -19,6 +19,7 @@ fn init_temp_repo() -> TempDir {
         assert!(status.success(), "git {args:?} failed");
     };
     run(&["init", "-b", "main"]);
+    run(&["config", "core.autocrlf", "false"]);
     run(&["config", "user.name", "VSR Test"]);
     run(&["config", "user.email", "test@vsrustium.dev"]);
     run(&["config", "commit.gpgsign", "false"]);
