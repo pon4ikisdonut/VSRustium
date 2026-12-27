@@ -28,8 +28,8 @@ pub(crate) fn show(state: &mut VsrAppState, ctx: &Context) {
     let mut detach = false;
     let modal = egui::Modal::new("remote_ssh_terminal".into()).show(ctx, |ui| {
         ui.set_width((ctx.screen_rect().width() - 70.).clamp(170., 420.));
-        ui.heading("Open SSH Terminal");
-        ui.label("The terminal runs on the remote host. Workspace files stay local.");
+        ui.heading("Remote - SSH");
+        ui.label("Enter user@host to open a terminal on the remote host.");
         let input = ui.add(
             egui::TextEdit::singleline(&mut state.overlay_query)
                 .desired_width(f32::INFINITY)
@@ -44,7 +44,7 @@ pub(crate) fn show(state: &mut VsrAppState, ctx: &Context) {
         }
         ui.label("Use an OpenSSH host alias for custom ports or identity files.");
         let buttons=ui.horizontal(|ui| {
-            let connect = ui.add_enabled(options.is_some(), egui::Button::new("Connect")).clicked()
+            let connect = ui.add_enabled(options.is_some(), egui::Button::new("Open Terminal")).clicked()
                 || (input.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)));
             (options.filter(|_| connect), ui.button("Cancel").clicked())
         })

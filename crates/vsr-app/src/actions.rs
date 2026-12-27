@@ -21,7 +21,7 @@ pub fn execute_command(state: &mut VsrAppState, ctx: &Context, command_id: &str)
         }
         "workbench.extensions.installFromFolder" => crate::install::pick(state),
         "jupyter.openNotebook" => open_overlay(state, Overlay::Notebook),
-        "remote.ssh.terminal" => open_overlay(state, Overlay::RemoteSsh),
+        "remote.ssh.terminal" | "remote.ssh.folder" => open_overlay(state, Overlay::RemoteSsh),
         "git.openMergeEditor" => open_overlay(state, Overlay::MergeEditor),
         "editor.emmet.action.expandAbbreviation" => crate::emmet::expand(state),
         "workbench.action.localHistory.restoreViaPicker" => {

@@ -109,6 +109,8 @@ const MENUS: &[(&str, Key, &[Item])] = &[
             Command("Open File...", "workbench.action.files.openFile", "Ctrl+O"),
             Command("Open Notebook Editor", "jupyter.openNotebook", ""),
             Command("Open Folder...", "workbench.action.files.openFolder", "Ctrl+K Ctrl+O"),
+            #[cfg(target_os = "linux")]
+            Command("Open Remote Folder...", "remote.ssh.folder", ""),
             Separator,
             Command("Save", "workbench.action.files.save", "Ctrl+S"),
             Command("Save As...", "workbench.action.files.saveAs", "Ctrl+Shift+S"),
