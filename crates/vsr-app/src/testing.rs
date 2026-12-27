@@ -412,8 +412,17 @@ fn render(state: &mut VsrAppState, ctx: &Context, panel: Option<&mut Ui>) {
 }
 
 fn settings(ui: &mut Ui, state: &mut VsrAppState, model: &mut Explorer) {
-    ui.add(egui::Label::new(model.root.display().to_string()).truncate())
-        .on_hover_text(model.root.display().to_string());
+    let label = state
+        .folders
+        .iter()
+        .find(|(path, _)| path == &model.root)
+        .map(|(_, name)| name.as_str())
+        .or_else(|| model.root.file_name()?.to_str())
+        .unwrap_or("Workspace");
+    let path = crate::tasks::variables::command_path(&model.root)
+        .unwrap_or_else(|_| model.root.to_string_lossy());
+    ui.add(egui::Label::new(egui::RichText::new(label).strong()).truncate())
+        .on_hover_text(path.as_ref());
     ui.add_enabled_ui(model.pending.is_none(), |ui| {
         let mut provider = model.provider;
         egui::ComboBox::from_id_salt("test-profile")
