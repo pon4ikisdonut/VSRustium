@@ -10,6 +10,10 @@
 
 This section supersedes older task lists and historic test counts below. The target is a lightweight native Rust workbench with VS Code Dark Modern appearance and editing workflows. Exclude AI features, assistants, chat, Copilot commands and related UI. Keep ordinary language servers, diagnostics, completions and debugging. Commit verified changes in small groups and keep this section current. Development commits are local until publication is requested.
 
+### Release candidate 0.1.3
+
+The release push includes workbench keyboard and mouse regression tests, literal Git file operations, bounded PTY reader shutdown, multicursor edits, regex replacement, DAP event ordering and LSP server requests. The Linux workspace suite passed 318 tests, along with formatting and strict Clippy. The CI fixes use canonical paths for autosave conflicts and isolated Python mocks for debugger tests. Check the release workflow and GitHub Releases for published artifacts.
+
 ### Verified locally on Artix Linux x86-64, X11
 
 - `cargo test --workspace --locked` passed 301 tests with zero failures and zero ignored. Count only test summaries with zero filtered tests. Four subprocess reports from the file-lock test otherwise inflate the total. The DAP control test now waits for the entry stop before checking session state. It passed 20 consecutive reruns.
