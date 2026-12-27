@@ -16,6 +16,12 @@ use vsr_lsp::{
     DapSession, DapStackFrame, DapState, DapThread, DapVariable, DebugAdapterSpec, LspError,
 };
 
+/// A reviewed debugpy executable and an application-owned test harness.
+pub(crate) struct PythonCode {
+    pub adapter: String,
+    pub code: &'static str,
+}
+
 /// Messages sent from background Tokio tasks back to the UI thread.
 ///
 /// Every variant carries a `generation` ID so the consumer can discard
@@ -104,6 +110,16 @@ impl DapHost {
         config: DapLaunchConfig,
         breakpoints: BTreeMap<PathBuf, Vec<usize>>,
     ) {
+        self.start_configured(spec, config, breakpoints, None);
+    }
+
+    pub(crate) fn start_configured(
+        &mut self,
+        spec: &DebugAdapterSpec,
+        config: DapLaunchConfig,
+        breakpoints: BTreeMap<PathBuf, Vec<usize>>,
+        python: Option<PythonCode>,
+    ) {
         self.shutdown_session();
         let generation = self.generation;
         if !spec.uses_stdio() {
@@ -117,7 +133,8 @@ impl DapHost {
             return;
         }
         let _guard = self.runtime.enter();
-        let session = match DapSession::spawn(spec.command, spec.args) {
+        let command = python.as_ref().map_or(spec.command, |p| p.adapter.as_str());
+        let session = match DapSession::spawn(command, spec.args) {
             Ok(session) => Arc::new(session),
             Err(err) => {
                 let _ = self.tx.send(DapHostMessage::LaunchFailed {
@@ -136,8 +153,15 @@ impl DapHost {
         self.session_task = Some(self.runtime.spawn(async move {
             let (initialized_tx, initialized_rx) = oneshot::channel();
             let mut initialized_tx = Some(initialized_tx);
-            let startup =
-                configure_session(&session, &config, breakpoints, initialized_rx, &tx, generation);
+            let startup = configure_session(
+                &session,
+                config,
+                python.map(|p| p.code),
+                breakpoints,
+                initialized_rx,
+                &tx,
+                generation,
+            );
             tokio::pin!(startup);
             let mut starting = true;
             loop {
@@ -210,40 +234,8 @@ impl DapHost {
 
     /// Sets breakpoints for a source file (plain line breakpoints).
     pub fn set_breakpoints(&self, source_path: &Path, lines: &[usize]) {
-        let Some(session) = self.session.clone() else {
-            let _ = self.tx.send(DapHostMessage::Error {
-                generation: self.generation,
-                message: "no active DAP session".to_string(),
-            });
-            return;
-        };
-        let generation = self.generation;
-        let path = source_path.to_path_buf();
-        let lines = lines.to_vec();
-        let tx = self.tx.clone();
-        let repaint = self.repaint_cb.clone();
-        self.runtime.spawn(async move {
-            let specs: Vec<DapBreakpointSpec> =
-                lines.iter().map(|l| DapBreakpointSpec::new(*l)).collect();
-            match session.set_breakpoints_spec(&path, &specs).await {
-                Ok(bps) => {
-                    let _ = tx.send(DapHostMessage::BreakpointsSet {
-                        generation,
-                        source_path: path,
-                        breakpoints: bps,
-                    });
-                }
-                Err(err) => {
-                    let _ = tx.send(DapHostMessage::Error {
-                        generation,
-                        message: format!("setBreakpoints failed: {err}"),
-                    });
-                }
-            }
-            if let Some(cb) = &repaint {
-                cb();
-            }
-        });
+        let specs: Vec<_> = lines.iter().copied().map(DapBreakpointSpec::new).collect();
+        self.set_breakpoints_spec(source_path, &specs);
     }
 
     /// Sets breakpoints with full specs (conditions, hit conditions, logpoints).
@@ -256,7 +248,13 @@ impl DapHost {
             return;
         };
         let generation = self.generation;
-        let path = source_path.to_path_buf();
+        let path = match adapter_path(&session, source_path) {
+            Ok(path) => path,
+            Err(message) => {
+                let _ = self.tx.send(DapHostMessage::Error { generation, message });
+                return;
+            }
+        };
         let specs = specs.to_vec();
         let tx = self.tx.clone();
         let repaint = self.repaint_cb.clone();
@@ -522,19 +520,39 @@ impl DapHost {
     }
 }
 
+// debugpy verifies verbatim Windows paths but misses stops when Python opens
+// the same file by its ordinary drive or UNC path. Use one spelling throughout.
+fn adapter_path(session: &DapSession, path: &Path) -> Result<PathBuf, String> {
+    if session.is_debugpy() {
+        Ok(PathBuf::from(crate::tasks::variables::command_path(path)?.as_ref()))
+    } else {
+        Ok(path.to_path_buf())
+    }
+}
+
 async fn configure_session(
     session: &DapSession,
-    config: &DapLaunchConfig,
+    mut config: DapLaunchConfig,
+    code: Option<&'static str>,
     breakpoints: BTreeMap<PathBuf, Vec<usize>>,
     initialized: oneshot::Receiver<()>,
     tx: &mpsc::UnboundedSender<DapHostMessage>,
     generation: u64,
 ) -> Result<(), String> {
+    if session.is_debugpy() {
+        config.program = adapter_path(session, &config.program)?;
+        config.cwd = config.cwd.as_deref().map(|p| adapter_path(session, p)).transpose()?;
+    }
     let capabilities =
         session.initialize().await.map_err(|err| format!("initialize failed: {err}"))?;
     let supports_done = capabilities["supportsConfigurationDoneRequest"].as_bool() == Some(true);
-    let launch =
-        async { session.launch(config).await.map_err(|err| format!("launch failed: {err}")) };
+    let launch = async {
+        match code {
+            Some(code) => session.launch_python_code(&config, code).await,
+            None => session.launch(&config).await,
+        }
+        .map_err(|err| format!("launch failed: {err}"))
+    };
     let configure = async {
         if !supports_done && breakpoints.is_empty() {
             return Ok(());
@@ -544,6 +562,7 @@ async fn configure_session(
             .map_err(|_| "Timed out waiting for the adapter's initialized event".to_owned())?
             .map_err(|_| "Adapter disconnected during initialization".to_owned())?;
         for (source_path, lines) in breakpoints {
+            let source_path = adapter_path(session, &source_path)?;
             let breakpoints = session
                 .set_breakpoints(&source_path, &lines)
                 .await

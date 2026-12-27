@@ -3724,15 +3724,28 @@ impl VsrAppState {
             self.debug.report_error(format!("Adapter '{}' not available on PATH", spec.command));
             return;
         }
+        self.launch_debug_target(spec, config, None);
+    }
+
+    pub(crate) fn launch_debug_target(
+        &mut self,
+        spec: &vsr_lsp::DebugAdapterSpec,
+        config: DapLaunchConfig,
+        python: Option<crate::dap_host::PythonCode>,
+    ) {
+        if self.dap_host.has_session() {
+            return;
+        }
         let breakpoints = self.debug_breakpoints();
         self.debug.reset_session();
         self.debug.dap_state = Some(DapState::Initializing);
         self.debug.status_message = format!("Starting {}...", spec.command);
         self.debug.console_lines.push(format!("Starting {} with {}", config.name, spec.command));
-        self.debug.console_lines.push(format!("Program: {}", config.program.display()));
+        let target = if python.is_some() { "Interpreter" } else { "Program" };
+        self.debug.console_lines.push(format!("{target}: {}", config.program.display()));
         self.panel_visible = true;
         self.active_panel_tab = PanelTab::DebugConsole;
-        self.dap_host.start_session_with_breakpoints(spec, config, breakpoints);
+        self.dap_host.start_configured(spec, config, breakpoints, python);
     }
 
     /// Stops the current DAP debug session.

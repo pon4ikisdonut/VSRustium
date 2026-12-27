@@ -350,6 +350,14 @@ impl DapSession {
         &self.adapter_cmd
     }
 
+    /// Covers both the built-in command and an explicitly resolved executable.
+    #[must_use]
+    pub fn is_debugpy(&self) -> bool {
+        Path::new(&self.adapter_cmd)
+            .file_stem()
+            .is_some_and(|name| name.eq_ignore_ascii_case("debugpy-adapter"))
+    }
+
     /// Returns the current lifecycle state.
     pub async fn state(&self) -> DapState {
         self.state.lock().await.state
@@ -384,7 +392,31 @@ impl DapSession {
 
     /// Sends DAP `launch`.
     pub async fn launch(&self, config: &DapLaunchConfig) -> Result<Value, LspError> {
-        let body = self.request("launch", launch_arguments(config, &self.adapter_cmd)).await?;
+        self.launch_target(config, None).await
+    }
+
+    /// Runs a built-in Python snippet under debugpy. `program` is the selected
+    /// interpreter. Variable input belongs in `args`, never in the snippet.
+    pub async fn launch_python_code(
+        &self,
+        config: &DapLaunchConfig,
+        code: &'static str,
+    ) -> Result<Value, LspError> {
+        if !self.is_debugpy() || !config.program.is_absolute() {
+            return Err(LspError::Protocol(
+                "Python code requires debugpy and an absolute interpreter path".into(),
+            ));
+        }
+        self.launch_target(config, Some(code)).await
+    }
+
+    async fn launch_target(
+        &self,
+        config: &DapLaunchConfig,
+        code: Option<&'static str>,
+    ) -> Result<Value, LspError> {
+        let body =
+            self.request("launch", launch_arguments(config, self.is_debugpy(), code)).await?;
         let mut lifecycle = self.state.lock().await;
         if lifecycle.state == DapState::Ready {
             lifecycle.transition(DapState::Running);
@@ -662,12 +694,11 @@ impl DapSession {
     }
 }
 
-fn launch_arguments(config: &DapLaunchConfig, adapter: &str) -> Value {
+fn launch_arguments(config: &DapLaunchConfig, debugpy: bool, code: Option<&str>) -> Value {
     let env: serde_json::Map<String, Value> =
         config.env.iter().map(|(k, v)| (k.clone(), Value::String(v.clone()))).collect();
     let mut args = json!({
         "name": config.name,
-        "program": config.program.to_string_lossy(),
         "args": config.args,
         "stopOnEntry": config.stop_on_entry,
         "env": env
@@ -675,7 +706,14 @@ fn launch_arguments(config: &DapLaunchConfig, adapter: &str) -> Value {
     if let Some(cwd) = &config.cwd {
         args["cwd"] = json!(cwd.to_string_lossy());
     }
-    if adapter == "debugpy-adapter" {
+    if let Some(code) = code {
+        args["python"] = json!([config.program.to_string_lossy()]);
+        args["code"] = json!(code);
+        args["subProcess"] = json!(false);
+    } else {
+        args["program"] = json!(config.program.to_string_lossy());
+    }
+    if debugpy {
         args["console"] = json!("internalConsole");
     }
     args
@@ -791,16 +829,36 @@ mod tests {
             env: vec![("KEY".into(), "x=y".into())],
         };
         assert_eq!(
-            launch_arguments(&config, "debugpy-adapter"),
+            launch_arguments(&config, true, None),
             json!({
                 "name":"Run", "program":"script.py", "args":["a b",""],
                 "stopOnEntry":true, "env":{"KEY":"x=y"}, "console":"internalConsole"
             })
         );
         let config = DapLaunchConfig { cwd: Some(PathBuf::from("project")), ..config };
-        let args = launch_arguments(&config, "lldb-dap");
+        let args = launch_arguments(&config, false, None);
         assert_eq!(args["cwd"], "project");
         assert!(args.get("console").is_none());
+    }
+
+    #[test]
+    fn debugpy_code_keeps_the_interpreter_and_test_id_out_of_the_script() {
+        let config = DapLaunchConfig {
+            name: "Debug Test".into(),
+            program: PathBuf::from("env with spaces/python"),
+            args: vec!["pytest".into(), "debug".into(), "test.py::test_x[a :: --bad]".into()],
+            cwd: Some("test project".into()),
+            stop_on_entry: false,
+            env: vec![],
+        };
+        assert_eq!(
+            launch_arguments(&config, true, Some("import sys")),
+            json!({
+                "name":"Debug Test", "python":["env with spaces/python"], "code":"import sys",
+                "args":["pytest","debug","test.py::test_x[a :: --bad]"], "cwd":"test project",
+                "stopOnEntry":false, "env":{}, "console":"internalConsole", "subProcess":false
+            })
+        );
     }
 
     #[test]

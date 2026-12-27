@@ -5,6 +5,8 @@ import sys
 
 provider, action, *ids = sys.argv[1:]
 sys.argv[1:] = []
+if action == "debug" and (len(ids) != 1 or not ids[0].strip() or ids[0].lstrip().startswith("-")):
+    sys.exit("Debug Test requires one test ID.")
 requested = set(ids)
 root = Path.cwd().resolve()
 
@@ -19,6 +21,8 @@ def source(filename, line):
 
 
 def emit(name, status, filename=None, line=None, failure=None):
+    if action == "debug":
+        return  # The debug console already shows the framework's own output.
     item = {"name": name, "status": status, "source": source(filename, line)}
     if failure:
         item["failure"] = failure
@@ -56,6 +60,8 @@ def run_unittest():
         suite = unittest.TestSuite(case for case in cases(suite) if case.id() in requested)
         if not suite.countTestCases():
             sys.exit("Test not found. Discover again.")
+        if action == "debug" and suite.countTestCases() != 1:
+            sys.exit("Ambiguous test ID. Discover again.")
 
     class Results(unittest.TextTestResult):
         def startTest(self, test):
@@ -124,6 +130,8 @@ def run_pytest():
                 items[:] = [item for item in items if item.nodeid in requested]
 
         def pytest_collection_finish(self, session):
+            if action == "debug" and (len(session.items) != 1 or session.items[0].nodeid not in requested):
+                pytest.exit("Expected one matching test. Discover again.", returncode=4)
             for item in session.items:
                 file, line, _ = item.location
                 source = (session.config.rootpath / file, None if line is None else line + 1)
@@ -153,6 +161,8 @@ def run_pytest():
     options = ["--color=no", "-q"]
     if action == "list":
         options.append("--collect-only")
+    elif action == "debug":
+        options.append("--capture=no")
     return int(pytest.main(options, plugins=[Reporter()]))
 
 

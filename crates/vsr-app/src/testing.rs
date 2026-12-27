@@ -1,6 +1,7 @@
 //! Test Explorer. Discovery and execution both require trust in the active folder.
 mod cargo;
 mod coverage;
+mod debug;
 mod runner;
 #[cfg(test)]
 mod tests;
@@ -223,6 +224,7 @@ struct Explorer {
     lines: Vec<std::ops::Range<usize>>,
     history: VecDeque<String>,
     pending: Option<Pending>,
+    debug_review: Option<debug::Review>,
     coverage: coverage::Panel,
 }
 
@@ -236,6 +238,7 @@ impl Explorer {
     }
 
     fn stop(&mut self) {
+        self.debug_review = None;
         if let Some(cancel) = self.pending.as_mut().and_then(|p| p.cancel.take()) {
             self.status = "Cancelling…";
             let _ = cancel.send(());
@@ -280,6 +283,7 @@ impl Explorer {
         {
             return;
         }
+        self.debug_review = None;
         let runner = Runner {
             root: self.root.clone(),
             provider: self.provider,
@@ -303,6 +307,7 @@ impl Explorer {
 
     fn poll(&mut self, state: &mut VsrAppState) {
         self.reset_if_changed(state);
+        debug::discard_stale(self, state);
         self.coverage.poll();
         let Some(mut pending) = self.pending.take() else { return };
         match pending.result.try_recv() {
@@ -558,6 +563,7 @@ fn draw(ui: &mut Ui, state: &mut VsrAppState, model: &mut Explorer) -> bool {
         model.tree.failed.len()
     ));
     let mut open = model.tree.show(ui, &state.palette, &model.tests, height).or(coverage_source);
+    debug::show(ui, state, model);
     if let Some(id) = model.tree.selected_test() {
         let case = &model.tests[id];
         ui.add(egui::Label::new(id.name.as_ref()).truncate()).on_hover_text(id.name.as_ref());

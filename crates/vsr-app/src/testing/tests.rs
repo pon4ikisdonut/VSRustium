@@ -295,8 +295,7 @@ fn location_must_be_an_existing_file_in_the_active_root() {
     assert!(!Source { line: 0, path: "known.py".into() }.validate(&root, &mut cache));
 }
 
-#[test]
-fn sidebar_discovers_runs_a_group_and_reruns_only_failures() {
+pub(super) fn click(ctx: &Context, app: &mut VsrAppState, label: &str) {
     use egui::{Event, FullOutput, Modifiers, PointerButton, Pos2, RawInput, Rect};
 
     fn frame(ctx: &Context, app: &mut VsrAppState, events: Vec<Event>) -> FullOutput {
@@ -315,38 +314,39 @@ fn sidebar_discovers_runs_a_group_and_reruns_only_failures() {
         )
     }
 
-    fn click(ctx: &Context, app: &mut VsrAppState, label: &str) {
-        frame(ctx, app, Vec::new());
-        let output = frame(ctx, app, Vec::new());
-        let pos = output
-            .shapes
-            .iter()
-            .find_map(|s| match &s.shape {
-                egui::Shape::Text(t) if t.galley.text() == label => {
-                    let center = t.visual_bounding_rect().center();
-                    assert!(s.clip_rect.contains(center), "clipped button {label}");
-                    Some(center)
-                }
-                _ => None,
-            })
-            .unwrap_or_else(|| panic!("missing Test Explorer control {label}"));
-        for pressed in [true, false] {
-            frame(
-                ctx,
-                app,
-                vec![
-                    Event::PointerMoved(pos),
-                    Event::PointerButton {
-                        pos,
-                        button: PointerButton::Primary,
-                        pressed,
-                        modifiers: Modifiers::NONE,
-                    },
-                ],
-            );
-        }
+    frame(ctx, app, Vec::new());
+    let output = frame(ctx, app, Vec::new());
+    let pos = output
+        .shapes
+        .iter()
+        .find_map(|s| match &s.shape {
+            egui::Shape::Text(t) if t.galley.text() == label => {
+                let center = t.visual_bounding_rect().center();
+                assert!(s.clip_rect.contains(center), "clipped button {label}");
+                Some(center)
+            }
+            _ => None,
+        })
+        .unwrap_or_else(|| panic!("missing Test Explorer control {label}"));
+    for pressed in [true, false] {
+        frame(
+            ctx,
+            app,
+            vec![
+                Event::PointerMoved(pos),
+                Event::PointerButton {
+                    pos,
+                    button: PointerButton::Primary,
+                    pressed,
+                    modifiers: Modifiers::NONE,
+                },
+            ],
+        );
     }
+}
 
+#[test]
+fn sidebar_discovers_runs_a_group_and_reruns_only_failures() {
     if !python_available(Provider::Python) {
         return;
     }
