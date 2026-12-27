@@ -1,0 +1,224 @@
+use serde_json::Value;
+
+#[derive(Clone, Copy)]
+pub(super) enum Kind {
+    Check,
+    Number,
+    Text,
+    Theme,
+    Choice(&'static [&'static str]),
+}
+
+use Kind::*;
+
+pub(super) const GROUPS: &[&str] =
+    &["Commonly Used", "Text Editor", "Workbench", "Files", "Terminal"];
+
+pub(super) struct Setting {
+    pub key: &'static str,
+    pub name: &'static str,
+    pub description: &'static str,
+    pub kind: Kind,
+    pub common: bool,
+}
+
+impl Setting {
+    pub fn group(&self) -> usize {
+        match self.key.split('.').next() {
+            Some("workbench") => 2,
+            Some("files") => 3,
+            Some("terminal") => 4,
+            _ => 1,
+        }
+    }
+
+    pub fn matches(&self, query: &str, group: usize, overrides: &Value) -> bool {
+        if group != 0 && self.group() != group {
+            return false;
+        }
+        if query.is_empty() {
+            return group != 0 || self.common;
+        }
+        let haystack = format!("{} {} {}", self.key, self.name, self.description).to_lowercase();
+        query.split_whitespace().all(|term| {
+            if term == "@modified" {
+                overrides.get(self.key).is_some()
+            } else if let Some(key) = term.strip_prefix("@id:") {
+                self.key.eq_ignore_ascii_case(key)
+            } else {
+                haystack.contains(term)
+            }
+        })
+    }
+}
+
+const fn item(
+    key: &'static str,
+    name: &'static str,
+    description: &'static str,
+    kind: Kind,
+    common: bool,
+) -> Setting {
+    Setting { key, name, description, kind, common }
+}
+
+pub(super) const SETTINGS: &[Setting] = &[
+    item(
+        "files.autoSave",
+        "Files: Auto Save",
+        "Controls auto save of editors that have unsaved changes.",
+        Choice(&["off", "afterDelay", "onFocusChange", "onWindowChange"]),
+        true,
+    ),
+    item("editor.fontSize", "Editor: Font Size", "Controls the font size in pixels.", Number, true),
+    item(
+        "editor.fontFamily",
+        "Editor: Font Family",
+        "Controls the font family. Restart to apply changes.",
+        Text,
+        true,
+    ),
+    item(
+        "editor.tabSize",
+        "Editor: Tab Size",
+        "The number of spaces a tab is equal to.",
+        Number,
+        true,
+    ),
+    item(
+        "editor.insertSpaces",
+        "Editor: Insert Spaces",
+        "Insert spaces when pressing Tab.",
+        Check,
+        true,
+    ),
+    item(
+        "editor.wordWrap",
+        "Editor: Word Wrap",
+        "Controls how lines should wrap.",
+        Choice(&["off", "on", "wordWrapColumn", "bounded"]),
+        true,
+    ),
+    item(
+        "editor.lineNumbers",
+        "Editor: Line Numbers",
+        "Controls the display of line numbers.",
+        Choice(&["on", "off", "relative", "interval"]),
+        true,
+    ),
+    item(
+        "editor.minimap.enabled",
+        "Editor › Minimap: Enabled",
+        "Controls whether the minimap is shown.",
+        Check,
+        true,
+    ),
+    item(
+        "editor.minimap.maxColumn",
+        "Editor › Minimap: Max Column",
+        "Limit the width of the minimap to render at most this many columns.",
+        Number,
+        false,
+    ),
+    item(
+        "editor.minimap.scale",
+        "Editor › Minimap: Scale",
+        "Controls the scale of content drawn in the minimap.",
+        Number,
+        false,
+    ),
+    item("editor.formatOnSave", "Editor: Format On Save", "Format a file on save.", Check, true),
+    item(
+        "editor.parameterHints.enabled",
+        "Editor › Parameter Hints: Enabled",
+        "Show parameter hints while typing a function call.",
+        Check,
+        false,
+    ),
+    item(
+        "editor.renderWhitespace",
+        "Editor: Render Whitespace",
+        "Controls how the editor renders whitespace characters.",
+        Choice(&["none", "boundary", "selection", "trailing", "all"]),
+        false,
+    ),
+    item(
+        "editor.cursorBlinking",
+        "Editor: Cursor Blinking",
+        "Controls the cursor animation style.",
+        Choice(&["blink", "smooth", "phase", "expand", "solid"]),
+        false,
+    ),
+    item(
+        "editor.bracketPairColorization.enabled",
+        "Editor › Bracket Pair Colorization: Enabled",
+        "Controls whether bracket pairs are colorized.",
+        Check,
+        false,
+    ),
+    item(
+        "editor.autoClosingBrackets",
+        "Editor: Auto Closing Brackets",
+        "Controls when the editor automatically closes brackets.",
+        Choice(&["always", "languageDefined", "beforeWhitespace", "never"]),
+        false,
+    ),
+    item(
+        "workbench.colorTheme",
+        "Workbench: Color Theme",
+        "Specifies the color theme used in the workbench.",
+        Theme,
+        true,
+    ),
+    item(
+        "workbench.startupEditor",
+        "Workbench: Startup Editor",
+        "Controls which editor is shown at startup.",
+        Choice(&["welcomePage", "none", "newUntitledFile"]),
+        false,
+    ),
+    item(
+        "files.trimTrailingWhitespace",
+        "Files: Trim Trailing Whitespace",
+        "Trim trailing whitespace when saving a file.",
+        Check,
+        false,
+    ),
+    item(
+        "files.insertFinalNewline",
+        "Files: Insert Final Newline",
+        "Insert a final newline when saving a file.",
+        Check,
+        false,
+    ),
+    item(
+        "terminal.integrated.fontSize",
+        "Terminal › Integrated: Font Size",
+        "Controls the font size in pixels of the terminal.",
+        Number,
+        true,
+    ),
+    item(
+        "terminal.integrated.shell",
+        "Terminal › Integrated: Shell",
+        "Path to the shell executable for new terminals.",
+        Text,
+        false,
+    ),
+];
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn search_across_groups_and_by_id() {
+        let custom = serde_json::json!({"editor.fontSize": 14});
+        let count = |q, g| SETTINGS.iter().filter(|s| s.matches(q, g, &custom)).count();
+        assert_eq!(count("font size", 0), 2);
+        assert_eq!(count("font size", 4), 1);
+        assert_eq!(count("@modified font", 0), 1);
+        assert_eq!(count("@id:editor.minimap.scale", 0), 1);
+        assert_eq!(count("minimap", 1), 3);
+        assert_eq!(count("minimap", 3), 0);
+    }
+}

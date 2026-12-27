@@ -24,6 +24,13 @@ pub fn execute_command(state: &mut VsrAppState, ctx: &Context, command_id: &str)
             }
         }
         "workbench.action.files.save" => {
+            if matches!(
+                state.active_tab_ref().map(|t| &t.content),
+                Some(crate::state::TabContent::Settings)
+            ) {
+                crate::ui::settings_view::request_save(ctx);
+                return;
+            }
             if state.active_doc().is_none() {
                 return;
             }
@@ -187,6 +194,7 @@ pub fn execute_command(state: &mut VsrAppState, ctx: &Context, command_id: &str)
             state.active_panel_tab = PanelTab::Problems;
         }
         "workbench.action.openSettings" | "workbench.action.openSettingsJson" => {
+            state.settings_json_requested = command_id == "workbench.action.openSettingsJson";
             state.open_settings_tab();
         }
         "workbench.action.openGlobalKeybindings" => {

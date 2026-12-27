@@ -592,6 +592,8 @@ pub struct VsrAppState {
     pub runtime: Arc<Runtime>,
     pub paths: AppPaths,
     pub settings: Settings,
+    /// One-shot request from the Open User Settings (JSON) command.
+    pub settings_json_requested: bool,
     pub raw_settings_draft: String,
     pub raw_settings_error: Option<String>,
     pub theme: ColorTheme,
@@ -796,6 +798,7 @@ impl VsrAppState {
             paths,
             settings,
             raw_settings_draft,
+            settings_json_requested: false,
             raw_settings_error: None,
             theme,
             palette,
@@ -1649,6 +1652,8 @@ impl VsrAppState {
     /// Opens or focuses the interactive Settings tab.
     pub fn open_settings_tab(&mut self) {
         self.invalidate_snippet_session();
+        self.terminal_focused = false;
+        self.editor_focused = false;
         if let Some(existing) = self.tabs.iter().find(|t| matches!(t.content, TabContent::Settings))
         {
             self.active_tab = Some(existing.id);
