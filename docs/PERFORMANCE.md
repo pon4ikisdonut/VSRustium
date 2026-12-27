@@ -1,6 +1,36 @@
 # Workbench performance
 
-Measurements from one Ryzen 7 7800X3D system with 16 logical CPUs, 63.1 GiB of usable RAM and Rust 1.101.0. Builds used Cargo's release profile. Windows used x86_64 GNU on build 26300. Linux used Debian 12 under WSL2, kernel 6.18.58.1, Xvfb at 1600×1000 and software OpenGL. No language server or extension was required by the text fixture.
+Measurements from one Ryzen 7 7800X3D system with 16 logical CPUs, 63.1 GiB of usable RAM and Rust 1.101.0. Builds used Cargo's release profile. Windows used x86_64 GNU on build 26300 for the local builds and the official x64 MSVC binary for the release launch tests. Linux used Debian 12 under WSL2, kernel 6.18.58.1, Xvfb at 1600×1000 and software OpenGL. No language server or extension was required by the text fixture.
+
+## [0.2.1 release](https://github.com/pon4ikisdonut/VSRustium/releases/tag/v0.2.1)
+
+Measured the shipped [Windows ZIP executable and Linux standalone file](https://github.com/pon4ikisdonut/VSRustium/actions/runs/52180616590) from commit `e1f8f74`. Each row summarizes three processes. Window time ends at the first visible OS handle or X11 window. Indexing and painting may still be in progress. The project scenario uses 1,024 text files totaling 4 MiB.
+
+| Platform | Window | Executable cache | Median | Observed range | Memory | Idle CPU |
+| --- | --- | --- | ---: | ---: | ---: | ---: |
+| Windows MSVC | Empty | Uncontrolled | 245.79 ms | 243.50–245.85 ms | 76.3 MiB | 6.44% |
+| Windows MSVC | Project | Uncontrolled | 260.09 ms | 248.41–287.00 ms | 79.3 MiB | 0.31% |
+| Linux X11 | Empty | Cold | 312.84 ms | 300.40–906.13 ms | 113.0 MiB | 0.00% |
+| Linux X11 | Empty | Warm | 149.28 ms | 130.39–232.17 ms | 113.2 MiB | 0.00% |
+| Linux X11 | Project | Cold | 606.28 ms | 492.92–1136.08 ms | 116.4 MiB | 0.12% |
+| Linux X11 | Project | Warm | 363.22 ms | 362.20–464.56 ms | 116.9 MiB | 0.00% |
+
+Both tools wait five seconds after detecting a window. Windows samples the process working set for five seconds. Linux samples RSS for eight seconds using an ext4 filesystem in WSL2 on an external hard disk. Only the executable pages are controlled on Linux. The file and library caches on the host may stay warm. Idle CPU is relative to one logical core. The Windows and Linux display stacks and memory counters differ.
+
+### Local builds from the release source
+
+The Rust benchmark measures editor and workspace operations independently of the window. Each cell reports median and p95. Both builds used the release profile and a warm filesystem cache.
+
+| Operation | Samples | Windows GNU | Debian WSL2 |
+| --- | ---: | ---: | ---: |
+| Open 8 MiB plus a BOM | 21 | 18.921 / 22.366 ms | 25.022 / 25.957 ms |
+| Insert in a long Unicode line | 501 | 2.500 / 3.400 µs | 3.758 / 4.047 µs |
+| Insert in a short Unicode line | 501 | 1.100 / 2.000 µs | 2.645 / 2.955 µs |
+| Index 1,024 files | 21 | 19.029 / 21.930 ms | 4.288 / 5.277 ms |
+| Filter Quick Open | 21 | 498.000 / 662.500 µs | 294.531 / 320.496 µs |
+| Search 4 MiB | 21 | 29.026 / 31.195 ms | 6.624 / 7.651 ms |
+
+These are standalone observations. Use the paired Windows measurements below to assess the specific file loading and position conversion changes.
 
 ## Editor operations
 
@@ -21,7 +51,7 @@ Opening checks a lossless round trip. Typing measures `EditorDocument::insert_te
 
 Each run opens a new process and a fresh profile with update checks and Hot Exit disabled. “Project” opens the same 1,024 text files as a workspace, without opening each file as a tab. The result covers the editor process alone. Memory and CPU are medians of three run averages. CPU is expressed as a percentage of one logical CPU. A reported zero can mean less than one measurable clock tick.
 
-### Linux
+### Linux development baseline
 
 [Development build](https://github.com/pon4ikisdonut/VSRustium/commit/99a13de), 33,375,624 bytes. Each run waits five seconds after window detection and then samples for eight seconds. The launch detector asks X11 for a visible window belonging to the child PID, with a 10 ms delay between polls.
 

@@ -44,6 +44,8 @@ The goal is a fast native Rust editor for everyday use with familiar VS Code wor
 
 ### U5 — Acceptance tests before enabling automatic installation
 
+- [x] Test manual 0.1.6 → 0.2.1 upgrades, rollbacks and repeat upgrades on Ubuntu 26.04, Arch and Artix, and version switching between separate Windows ZIP directories. Check settings, package ownership on Linux and recovery of a draft on Ubuntu.
+
 - [ ] Mock no update, newer release, skip, snooze, two windows, disabled checks, timeout, 304, 403/429, malformed metadata, missing assets and a newer release appearing during download.
 - [ ] Test invalid signatures, hash mismatch, unexpected archive content, unsupported OS/CPU/glibc, insufficient disk space, cancellation, stale locks, interrupted replacement and rollback. Ensure failed verification executes nothing.
 - [ ] Exercise an upgrade between two signed fixture versions in disposable environments on Windows, Linux standalone, Debian/Ubuntu and Arch/Artix. Confirm the new version, existing settings, themes, extensions, unsaved text, workspace restoration and package ownership.

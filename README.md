@@ -12,7 +12,7 @@ VSRustium is an independent, native reimplementation of the VS Code workbench an
 
 ## Windows x64 portable builds
 
-Download the [Windows x64 ZIP](https://github.com/pon4ikisdonut/VSRustium/releases/download/v0.2.1/vsrustium-0.2.1-windows-x86_64.zip) and its [SHA-256 checksum](https://github.com/pon4ikisdonut/VSRustium/releases/download/v0.2.1/vsrustium-0.2.1-windows-x86_64.zip.sha256). Extract the ZIP and launch `vsr-app.exe`. No installer is required. Settings and recovery files use your Windows user profile. Verify the download with `Get-FileHash .\vsrustium-0.2.1-windows-x86_64.zip -Algorithm SHA256` and compare the result with the checksum before extracting.
+Download the [Windows x64 ZIP](https://github.com/pon4ikisdonut/VSRustium/releases/download/v0.2.1/vsrustium-0.2.1-windows-x86_64.zip) and its [SHA-256 checksum](https://github.com/pon4ikisdonut/VSRustium/releases/download/v0.2.1/vsrustium-0.2.1-windows-x86_64.zip.sha256). Extract the ZIP and launch `vsr-app.exe`. The ZIP uses the Microsoft Visual C++ x64 runtime, including `VCRUNTIME140.dll`. Settings and recovery files use your Windows user profile. Verify the download with `Get-FileHash .\vsrustium-0.2.1-windows-x86_64.zip -Algorithm SHA256` and compare the result with the checksum before extracting.
 
 For development snapshots, select a [packaging run on dev](https://github.com/pon4ikisdonut/VSRustium/actions/workflows/ci.yml?query=branch%3Adev) and look for the Windows x86_64 artifact with the version and commit in its name. Download the artifact while signed in to GitHub. Extract the artifact and then the portable ZIP inside it. Regular checks do not create an archive.
 

@@ -2,7 +2,7 @@
 
 Updated **2026-12-27**. Repository [pon4ikisdonut/VSRustium](https://github.com/pon4ikisdonut/VSRustium). Work on the `dev` branch and track `origin/dev`. Read [TODO.md](TODO.md) for acceptance criteria, [README.md](README.md) for end-user controls and [CHANGELOG.md](CHANGELOG.md) for release history.
 
-Use an absolute `VSRUSTIUM_USER_DATA_DIR` for isolated GUI and test runs on every platform. The active development base is [8cc3c02](https://github.com/pon4ikisdonut/VSRustium/commit/8cc3c02) on `main`. All subsequent work in this cycle targets `dev`. Check for concurrent upstream changes before integrating.
+Use an absolute `VSRUSTIUM_USER_DATA_DIR` for isolated GUI and test runs on every platform. This cycle started from [8cc3c02](https://github.com/pon4ikisdonut/VSRustium/commit/8cc3c02) on `main`. The current development branch is `dev`. Check for concurrent upstream changes before integrating.
 
 ## Start here
 
@@ -12,14 +12,15 @@ The product is a native Rust workbench inspired by VS Code, designed for respons
 
 | Baseline | Verified state |
 | --- | --- |
-| Latest stable release | [v0.1.6](https://github.com/pon4ikisdonut/VSRustium/releases/tag/v0.1.6) at `a195b8a`. Windows x64 portable and Linux x86_64 including Debian and Arch/Artix. |
-| Withheld tag | Preserve the [v0.2.0 tag](https://github.com/pon4ikisdonut/VSRustium/tree/v0.2.0) at 718b766. No GitHub Release was published. A post-tag regex test reproduced an unreviewed cross-line replacement. The 0.2.1 candidate applies only reviewed rows and checks for changes under the save lock. Follow [the release checklist](#stable-release-checklist) for the fresh tag. |
-| Candidate | 0.2.1 on dev includes [two keyboard-accessible groups](https://github.com/pon4ikisdonut/VSRustium/commit/b8bb850) and [profile contrast changes](https://github.com/pon4ikisdonut/VSRustium/commit/6da2714). Its 67.5% [coverage](docs/PARITY.md) includes partial support for local profiles and manual settings sync. Do not publish the previous tag. |
+| Latest stable release | [v0.2.1](https://github.com/pon4ikisdonut/VSRustium/releases/tag/v0.2.1) at [e1f8f74](https://github.com/pon4ikisdonut/VSRustium/commit/e1f8f74241f4430654b07fef6bf12660b05f2c86) on dev. All eight public files matched the SHA-256 digests of the reviewed tag artifacts. No maintainer signature or automatic installation. |
+| Withheld tag | Keep [v0.2.0](https://github.com/pon4ikisdonut/VSRustium/tree/v0.2.0) at 718b766 for history only. A post-tag regression test caught an unreviewed cross-line replacement. No release was published for that tag. Version 0.2.1 limits replacements to the previewed rows and rechecks the file under the write lock. |
+| Release coverage | 0.2.1 covers 67.5% of the [20 non-AI workflows](docs/PARITY.md), up 15 percentage points from 0.1.6. Seven are usable for everyday work and thirteen remain partial. Profiles and manual file sync are two of the partial workflows. |
 | Workbench | [73a105b](https://github.com/pon4ikisdonut/VSRustium/commit/73a105b) uses exact replacement previews. [34ba449](https://github.com/pon4ikisdonut/VSRustium/commit/34ba449) routes keyboard and pointer input to the selected pane and projected row. [4b79207](https://github.com/pon4ikisdonut/VSRustium/commit/4b79207) prompts for untitled files on Save All. |
-| CI | The [0.2.0 candidate](https://github.com/pon4ikisdonut/VSRustium/actions/runs/52164903059) passed ten jobs. The new regression was outside that suite. Repeat the Windows and Linux checks on the fresh commit. [Profile contrast and split screenshots](https://github.com/pon4ikisdonut/VSRustium/actions/runs/52169346912) passed all four source checks. |
-| Local verification | Candidate 718b766 passed 533 Windows GNU and 543 Linux tests with opt-in integrations, before the new regex regression. Both smoke checks found 10 themes, 9 LSP specs and zero installed extensions, with 102 Windows and 103 Linux commands. The Linux desktop check restored independent drafts in two profile windows. |
+| CI | The [release commit](https://github.com/pon4ikisdonut/VSRustium/actions/runs/52178310614) and [annotated tag](https://github.com/pon4ikisdonut/VSRustium/actions/runs/52180616590) each passed all ten checks. Windows x64 MSVC and Linux x86_64 artifacts are built from the same revision. macOS runs source tests only. |
+| Local verification | Version 0.2.1 passed 568 tests on Windows GNU and 578 on Debian 12 under WSL2 with optional providers. Smoke checks found 10 themes, 9 language server specs, 105 Windows commands and 106 Linux commands in clean profiles. X11 checks covered two profiles, grouped editing, rapid input around Save and Quit, Quick Open and stale multi-root replacements. |
 | Environments | Windows x64 GNU, Debian 12 under WSL2 with Xvfb, Docker and FUSE. Visual comparison against VS Code 1.144.1 on Windows included title and tab height, breadcrumb spacing, the active line and editor density. Checked the new profile dialog at 1360×840 and 640×420, including 125% at the narrow size. |
-| Open validation gaps | Native Wayland and macOS visual review, package upgrades on an existing installation, signed public updates, lossy network reconnects and full extension compatibility. Container install tests run the CLI and smoke mode. They do not validate every desktop compositor. |
+| Package checks | Clean installs and AppImage smoke checks passed on Debian 12, Ubuntu 24.04, Arch and Artix. The 0.1.6 → 0.2.1 → 0.1.6 → 0.2.1 cycle preserved settings in separate portable Windows directories and in disposable Ubuntu 26.04, Arch and Artix installations. Ubuntu also recovered and saved a draft on the first upgrade. These were manual operations. |
+| Open validation gaps | Native Wayland and macOS visual review, signed updates, automatic install and rollback, lossy network reconnects and full extension compatibility. A working Xvfb session does not test every compositor. |
 
 The old Phase 2/3 ownership lists, stale task numbers and old test counts have been retired. The [complete historical handoff](https://github.com/pon4ikisdonut/VSRustium/blob/425a6e563267d2bf02c9207663e77bd6caf411e6/HANDOFF.md) remains available for archaeology. There are no standing agent assignments from that snapshot.
 
@@ -42,7 +43,7 @@ git status -sb
 git remote -v
 git fetch origin --tags
 git log -10 --oneline --decorate
-git diff --stat v0.1.6..HEAD
+git diff --stat v0.2.1..HEAD
 rustc --version
 cargo --version
 gh auth status
