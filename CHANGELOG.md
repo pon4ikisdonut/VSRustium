@@ -2,6 +2,14 @@
 
 ## [Unreleased](https://github.com/pon4ikisdonut/VSRustium/compare/v0.2.1...dev)
 
+### Project readiness
+
+The [20-workflow estimate](docs/PARITY.md) remains **67.5%**. The updates below extend existing workflows. The same seven qualify for everyday use and thirteen remain partial.
+
+### Changes on dev
+
+- Preserve comments and per-folder metadata when renaming roots or saving a workspace elsewhere. Refuse writes over changed folder definitions or unsaved workspace JSON.
+
 ## [0.2.1](https://github.com/pon4ikisdonut/VSRustium/compare/v0.1.6...v0.2.1) — 2026-12-27
 
 The [0.2.0 tag](https://github.com/pon4ikisdonut/VSRustium/tree/v0.2.0) was withheld from stable distribution. A regular expression could replace text across line breaks outside the preview. This release fixes that issue. Upgrade before using Replace All across a workspace.

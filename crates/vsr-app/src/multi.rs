@@ -1,7 +1,12 @@
 //! Named local workspace folders with a dedicated recovery identity.
+mod file;
+mod layout;
+
+pub(crate) use file::read;
+
 use crate::VsrAppState;
 use anyhow::{ensure, Result};
-use serde_json::{json, Value};
+use serde_json::Value;
 use std::path::{Path, PathBuf};
 use vsr_core::NotificationLevel;
 
@@ -21,27 +26,6 @@ fn add(folders: &mut Folders, path: &Path, label: Option<&str>) -> Result<()> {
     });
     folders.push((path, name));
     Ok(())
-}
-
-pub(crate) fn read(path: &Path) -> Result<(Folders, SavedFolders)> {
-    let obj = vsr_config::parse_jsonc_value(&std::fs::read_to_string(path)?)?;
-    let list =
-        obj["folders"].as_array().ok_or_else(|| anyhow::anyhow!("Expected folders array"))?;
-    ensure!(!list.is_empty(), "Workspace has no folders");
-    let mut folders = Vec::new();
-    for entry in list {
-        let dir = entry["path"]
-            .as_str()
-            .ok_or_else(|| anyhow::anyhow!("Only local folder paths are supported"))?;
-        add(
-            &mut folders,
-            &path.parent().unwrap_or(Path::new(".")).join(dir),
-            entry["name"].as_str(),
-        )?;
-    }
-    let originals =
-        folders.iter().map(|(path, _)| path.clone()).zip(list.iter().cloned()).collect();
-    Ok((folders, originals))
 }
 
 impl VsrAppState {
@@ -83,65 +67,25 @@ impl VsrAppState {
     }
     fn save_workspace(&mut self, path: &Path) -> Result<()> {
         ensure!(!self.folders.is_empty(), "Open a folder first");
-        use crate::tasks::variables::{command_path, relative};
-        let base = path
-            .parent()
-            .filter(|p| !p.as_os_str().is_empty())
-            .unwrap_or(Path::new("."))
-            .canonicalize()?;
-        let original = match &self.workspace_file {
-            Some(file) => std::fs::read_to_string(file)?,
-            None => "{}".to_owned(),
-        };
-        let same = self
-            .workspace_file
-            .as_ref()
-            .is_some_and(|p| path.canonicalize().as_ref().is_ok_and(|v| p == v));
-        if same {
-            let document = vsr_config::parse_jsonc_value(&original)?;
-            let saved = self.saved_folders.iter().map(|(_, v)| v);
-            ensure!(
-                document["folders"].as_array().is_some_and(|list| list.iter().eq(saved)),
-                "Workspace folders changed on disk. Reopen the workspace or save a new copy."
-            );
-        }
-        let mut folders = vec![];
-        for (folder, label) in &self.folders {
-            let previous = self.saved_folders.iter().find(|(root, _)| root == folder);
-            let mut entry = previous.map(|(_, value)| value.clone()).unwrap_or_else(|| json!({}));
-            if !same || previous.is_none() {
-                let rel = relative(&base, folder);
-                let display = command_path(&rel).map_err(anyhow::Error::msg)?;
-                #[cfg(windows)]
-                let display = display.replace('\\', "/");
-                entry["path"] = json!(display);
-            }
-            let default_label = folder.file_name().unwrap_or(folder.as_os_str()).to_string_lossy();
-            if previous.is_none() || entry.get("name").is_some() || default_label.as_ref() != label
-            {
-                entry["name"] = json!(label);
-            }
-            folders.push(entry);
-        }
-        let text =
-            crate::ui::settings_view::edit_folders(&original, Value::Array(folders.clone()))?;
-        let expected = if same {
-            original.into_bytes()
-        } else {
-            match std::fs::read(path) {
-                Ok(bytes) => bytes,
-                Err(err) if err.kind() == std::io::ErrorKind::NotFound => Vec::new(),
-                Err(err) => return Err(err.into()),
-            }
-        };
-        vsr_workspace::read_modify_write_locked(path, |bytes| {
-            if bytes != expected {
-                return Err(std::io::Error::other("Workspace changed on disk").into());
-            }
-            Ok(text.as_bytes().to_vec())
-        })?;
-        self.workspace_file = Some(path.canonicalize()?);
-        self.saved_folders = self.roots().into_iter().zip(folders).collect();
+        // The configuration can also be open as a regular text editor.
+        // Never replace its backing file or copy an older draft on Save As.
+        let target = file::destination_path(path)?;
+        ensure!(
+            !self.tabs.iter().any(|tab| tab.is_dirty()
+                && tab
+                    .file_path()
+                    .is_some_and(|p| { p == target || self.workspace_file.as_deref() == Some(p) })),
+            "Save or revert the open workspace JSON before saving the workspace."
+        );
+        let saved = file::save(
+            &target,
+            self.workspace_file.as_deref(),
+            &self.saved_folders,
+            &self.folders,
+        )?;
+        self.workspace_file = Some(target.canonicalize()?);
+        self.reload_clean_buffer(&target);
+        self.saved_folders = saved;
         if let Some(tree) = &mut self.file_tree {
             tree.promote_to_workspace();
         }
@@ -240,6 +184,8 @@ pub(crate) fn command(state: &mut VsrAppState, id: &str) {
 
 #[cfg(test)]
 mod tests {
+    mod metadata;
+
     use super::*;
     use std::fs;
     fn isolated(base: &Path) -> Result<VsrAppState> {

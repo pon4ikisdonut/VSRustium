@@ -12,6 +12,7 @@ pub mod git_roots;
 mod history;
 mod host;
 mod install;
+mod jsonc;
 mod keybindings;
 mod launch;
 pub mod log_buffer;

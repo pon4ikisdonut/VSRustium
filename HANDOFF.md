@@ -32,6 +32,12 @@ Quick Open needs a layout pass for its text field before the query arrives. Test
 
 The Search sidebar uses workspace names for display only. Duplicate names have an ordinal. Keep the original absolute paths as click and replacement targets. Preview offsets are cached by generation and change index. A Unicode edit beyond the first screen and a stale second folder are important regression cases.
 
+## Development after 0.2.1
+
+These changes are on `dev`. No new Cargo dependencies are required. See the [changelog](CHANGELOG.md) for the user-facing summary.
+
+- **Workspace files** — `multi/file.rs` binds each folder object to its canonical directory. `multi/layout.rs` patches spans from the shared `jsonc.rs` scanner. A workspace save rechecks source and destination under the destination lock. Keep the BOM, mixed comments, vanished roots, link retargeting and open-editor tests in `multi/tests/metadata.rs`. Changes outside `folders` carry over from disk. A comment inside a deleted object leaves with it.
+
 ## First ten minutes in a new checkout
 
 Clone once if needed. Run subsequent commands from the repository root. Inspect local changes before syncing an existing clone. Preserve unrelated edits and user files.
@@ -136,7 +142,7 @@ The [20-workflow checklist](docs/PARITY.md) gives **67.5%** on `dev`, with 7 eve
 
 ### Regression scenarios for the latest changes
 
-1. **Workspace.** Create two sibling directories with identical file names and a third directory for a JSONC workspace file. Add named roots, a comment and a workspace setting. Open it through File and the CLI. Check Quick Open, edits, external changes, find/replace preview and apply. Remove one root through Explorer, save explicitly, check the directory still exists, then Save As and reopen through Recent. Verify the original file is intact. Folder entries are rewritten as name/path pairs. Check for metadata loss before extending the format. Run `cargo test -p vsr-app --locked roundtrip_and_search_sibling_folders`.
+1. **Workspace.** Create two sibling directories with identical file names and a third directory for a JSONC workspace file. Add named roots, a comment and a workspace setting. Open it through File and the CLI. Check Quick Open, edits, external changes, find/replace preview and apply. Remove one root through Explorer, save explicitly, check the directory still exists, then Save As and reopen through Recent. Verify the original file is intact. Check that surviving objects keep comments and unknown fields. An unsaved open JSONC buffer or a changed folder list must block the write. Run `cargo test -p vsr-app --locked roundtrip_and_search_sibling_folders`.
 2. **Testing.** Use a disposable Cargo package with identical case names in two targets, a Python project with parameterized cases and nested node:test suites. Review trust before executing project code. Verify independent runs, failure filters, cancellation, debugger breakpoints and LCOV line navigation. Modify a JS test on disk, check the refresh and reset trust on folder changes. Run `cargo test -p vsr-app --locked testing::`.
 3. **Extensions.** Open Extensions → Browse Marketplace. Search Open VSX and install a small theme, then repeat with a local VSIX. Close the modal during a download, verify completion in the background and inspect the registry. Ensure duplicate installs, invalid identities, traversal, links and Windows device names fail safely. Installing must never execute Node code. Run `cargo test -p vsr-app --locked vsix`. The online provider is Open VSX. Microsoft Marketplace integration and full extension compatibility are absent.
 4. **Containers.** Use Docker plus the Dev Container CLI on PATH. Open Terminal → Dev Containers in a disposable local repository. Create the default config or edit an existing one. Review scripts before trusting. Start, inspect terminal output, open a shell, enable container terminals and run tests using the separate container option. Confirm the image actually contains the selected tools. Verify return to local terminals and explicit rebuild confirmation. Run `cargo test -p vsr-app --locked containers::`. These unit tests verify command construction and file handling. A real daemon is required for end-to-end testing.

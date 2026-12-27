@@ -92,6 +92,12 @@ The interface is drawn with Rust’s `egui` and `eframe`. The text editor uses a
 
 Profiles and selective settings sync each account for half a point in 0.2.1. Cloud sync, remote extension execution, arbitrary editor groups, a full three-way merge editor, extension test adapters and webviews remain missing. See the [roadmap](TODO.md) for acceptance criteria.
 
+### On dev since 0.2.1
+
+Build `dev` from source to try these changes. The [stable downloads](https://github.com/pon4ikisdonut/VSRustium/releases/tag/v0.2.1) contain the features described in the next section.
+
+**Workspace files** — Rename or remove a folder, then use **Save Workspace** or **Save Workspace As**. Surviving folders retain unknown fields, comments and their original path spelling where possible. Save As updates relative paths when the destination directory changes. Save or revert any open workspace JSON first. If another window changed the folders on disk, reopen the workspace before saving.
+
 ### New in 0.2.1
 
 Workspace Replace All now applies only the lines shown in its preview. Older versions could also replace across a line break. If you use regular expressions across a workspace, upgrade before applying changes.

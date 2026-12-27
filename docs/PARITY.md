@@ -45,6 +45,10 @@ Use an isolated profile and disposable projects for these checks. [HANDOFF.md](.
 | Profiles | 0.5 | Open the same project in two profiles and verify independent settings and recovery. | Profiles use separate windows. No profile migration or full management UI. |
 | Settings Sync | 0.5 | Export editor preferences to a new file, import selected keys into another profile, then reconcile a changed value. | Manual transfer of 13 editor keys through a folder the user synchronizes. No account, transport, background merge or shortcut sync. |
 
+## Changes on dev since 0.2.1
+
+See the [unreleased changes](../CHANGELOG.md) for additions to the workflows above. The current score remains **13.5 out of 20**. Each partial workflow still has at least one important gap.
+
 ## Reassessment
 
 For each release, record the tested revision, the operation that now succeeds, remaining gaps and the prior comparable score. Keep desktop interaction, live service checks, simulated fixtures and platform CI results distinct. Reassess a row only when its end-to-end behavior changes.

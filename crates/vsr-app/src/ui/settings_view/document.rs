@@ -2,11 +2,11 @@
 
 use std::{
     fs, io,
-    ops::Range,
     path::{Path, PathBuf},
 };
 
 use crate::folder_settings::{apply_workspace, read_folder, validate_folder_size, Scope};
+use crate::jsonc::{member_range, top_level_tokens};
 use anyhow::{ensure, Context, Result};
 use serde_json::Value;
 use vsr_config::{parse_jsonc_value, Settings};
@@ -198,69 +198,6 @@ impl Document {
     }
 }
 
-// Return the complete token range, including nested objects and arrays. Duplicate
-// settings members are ambiguous: don't risk changing the wrong one.
-fn member_range(text: &str, key: &str) -> Result<Option<Range<usize>>> {
-    let mut tokens = top_level_tokens(text);
-    tokens.next().context("Missing workspace object")?;
-    let mut found = None;
-    while let Some(name) = tokens.next() {
-        if &text[name.clone()] == "}" {
-            break;
-        }
-        tokens.next().context("Missing colon")?;
-        let span = tokens.next().context("Missing workspace value")?;
-        if serde_json::from_str::<String>(&text[name])? == key {
-            ensure!(found.is_none(), "Duplicate {key} in the workspace");
-            found = Some(span);
-        }
-        tokens.next();
-    }
-    Ok(found)
-}
-
-/// Retain comments and custom keys inside an existing folders array when
-/// renaming labels or rebasing relative paths during Save Workspace As.
-pub(super) fn edit_folder_entries(doc: &Document, folders: &Value) -> Result<Option<String>> {
-    let Some(span) = member_range(&doc.source, "folders")? else { return Ok(None) };
-    let old = doc.overrides["folders"].as_array().context("Expected folders array")?;
-    let new = folders.as_array().context("Expected folders array")?;
-    if old.len() != new.len() {
-        return Ok(None);
-    }
-    let raw = &doc.source[span.clone()];
-    let entries: Vec<_> =
-        top_level_tokens(raw).filter(|r| raw[r.clone()].starts_with('{')).collect();
-    ensure!(entries.len() == old.len(), "Cannot safely edit workspace folders");
-    let mut result = doc.source.clone();
-    // Apply edits in reverse so a replacement cannot shift the following offsets.
-    for ((before, after), range) in old.iter().zip(new).zip(entries).rev() {
-        if before == after {
-            continue;
-        }
-        let mut entry = Document {
-            source: raw[range.clone()].into(),
-            overrides: before.clone(),
-            ..Default::default()
-        };
-        for key in ["name", "path"] {
-            if entry.overrides.get(key) != after.get(key) {
-                member_range(&entry.source, key)?;
-                entry.source = entry.edit(key, after.get(key).cloned())?;
-                entry.overrides = parse_jsonc_value(&entry.source)?;
-            }
-        }
-        if entry.overrides != *after {
-            return Ok(None);
-        }
-        result.replace_range(span.start + range.start..span.start + range.end, &entry.source);
-    }
-    let mut expected = doc.overrides.clone();
-    expected["folders"] = folders.clone();
-    ensure!(parse_jsonc_value(&result)? == expected, "Cannot safely edit workspace folders");
-    Ok(Some(result))
-}
-
 fn replace_settings(source: &str, text: &str, layer: &Value) -> Result<String> {
     let mut expected = parse_jsonc_value(source)?;
     let mut result = source.to_owned();
@@ -283,60 +220,6 @@ fn replace_settings(source: &str, text: &str, layer: &Value) -> Result<String> {
     expected["settings"] = layer.clone();
     ensure!(parse_jsonc_value(&result)? == expected, "Cannot safely edit the workspace settings");
     Ok(result)
-}
-
-// Input has already passed the JSONC parser. Skip trivia and treat nested values as one token.
-fn top_level_tokens(text: &str) -> impl Iterator<Item = std::ops::Range<usize>> + '_ {
-    let bytes = text.as_bytes();
-    let mut i = if text.starts_with('\u{feff}') { 3 } else { 0 };
-    let mut root = true;
-    std::iter::from_fn(move || {
-        let mut start = None;
-        let mut depth = 0;
-        while i < bytes.len() {
-            let at = i;
-            let c = bytes[i];
-            i += 1;
-            match c {
-                b'/' if bytes.get(i) == Some(&b'/') => {
-                    i += text[i..].find('\n').unwrap_or(bytes.len() - i);
-                    continue;
-                }
-                b'/' => {
-                    i += text[i..].find("*/")? + 2;
-                    continue;
-                }
-                b'"' => {
-                    while i < bytes.len() {
-                        i += 1;
-                        match bytes[i - 1] {
-                            b'\\' => i += 1,
-                            b'"' => break,
-                            _ => {}
-                        }
-                    }
-                }
-                b'{' | b'[' if root => root = false,
-                b'{' | b'[' => depth += 1,
-                b'}' | b']' if depth > 0 => depth -= 1,
-                c if c.is_ascii_whitespace() => continue,
-                b'0'..=b'9' | b'-' | b'n' | b't' | b'f' => {
-                    while bytes
-                        .get(i)
-                        .is_some_and(|c| c.is_ascii_alphanumeric() || b".-+".contains(c))
-                    {
-                        i += 1;
-                    }
-                }
-                _ => {}
-            }
-            start.get_or_insert(at);
-            if depth == 0 {
-                return Some(start?..i);
-            }
-        }
-        None
-    })
 }
 
 #[cfg(test)]
