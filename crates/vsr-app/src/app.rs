@@ -133,6 +133,7 @@ impl VsrApp {
             Overlay::MergeEditor
                 | Overlay::RemoteSsh
                 | Overlay::Containers
+                | Overlay::Profiles
                 | Overlay::Testing
                 | Overlay::Marketplace
                 | Overlay::Notebook

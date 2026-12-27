@@ -125,6 +125,7 @@ const MENUS: &[(&str, Key, &[Item])] = &[
                 "Preferences",
                 &[
                     Command("Settings", "workbench.action.openSettings", "Ctrl+,"),
+                    Command("Profiles...", "workbench.profiles.actions.manageProfiles", ""),
                     Command(
                         "Keyboard Shortcuts",
                         "workbench.action.openGlobalKeybindings",

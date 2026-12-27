@@ -1,0 +1,197 @@
+//! Profile identities are encoded as a single portable ASCII filename. No registry,
+//! mutable global or process-wide environment variable is needed to switch windows.
+use super::{AppPaths, Result, VsrError};
+use std::fmt::Write as _;
+use std::fs;
+use std::io::ErrorKind;
+use std::path::Path;
+
+const PROFILES: &str = "profiles-v1";
+// The hex key must fit in one filesystem component even on a 255-byte limit.
+const MAX_BYTES: usize = 120;
+
+fn key(name: &str) -> String {
+    let mut key = String::with_capacity(name.len() * 2);
+    for byte in name.bytes() {
+        let _ = write!(key, "{byte:02x}");
+    }
+    key
+}
+
+fn decode(id: &str) -> Option<String> {
+    if id.len() > MAX_BYTES * 2 || !id.len().is_multiple_of(2) || !id.is_ascii() {
+        return None;
+    }
+    let bytes = (0..id.len())
+        .step_by(2)
+        .map(|i| u8::from_str_radix(&id[i..i + 2], 16).ok())
+        .collect::<Option<Vec<u8>>>()?;
+    let name = String::from_utf8(bytes).ok()?;
+    AppPaths::validate_profile_name(&name).ok()?;
+    (!name.eq_ignore_ascii_case(AppPaths::DEFAULT_PROFILE) && key(&name) == id).then_some(name)
+}
+
+fn ordinary_dir(meta: &fs::Metadata) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        // A junction is a reparse point even when file_type reports a directory.
+        if meta.file_attributes() & 0x400 != 0 {
+            return false;
+        }
+    }
+    meta.is_dir() && !meta.file_type().is_symlink()
+}
+
+// A profile must never silently redirect to a different profile or the default.
+// Inspect the two components owned by the profile code, leaving OS roots alone.
+fn exists(dir: &Path) -> Result<bool> {
+    match fs::symlink_metadata(dir) {
+        Ok(meta) if ordinary_dir(&meta) => Ok(true),
+        Ok(_) => {
+            Err(VsrError::Config(format!("Expected a regular directory at {}", dir.display())))
+        }
+        Err(e) if e.kind() == ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(VsrError::io_path(dir, e)),
+    }
+}
+
+fn make_dir(dir: &Path, exclusive: bool) -> Result<()> {
+    let mut builder = fs::DirBuilder::new();
+    builder.recursive(false);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        builder.mode(0o700);
+    }
+    match builder.create(dir) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == ErrorKind::AlreadyExists && !exclusive && exists(dir)? => Ok(()),
+        Err(e) if e.kind() == ErrorKind::AlreadyExists && exclusive => {
+            Err(VsrError::Config("This profile already exists".into()))
+        }
+        Err(e) => Err(VsrError::io_path(dir, e)),
+    }
+}
+
+impl AppPaths {
+    /// The original config, data and cache paths. This name is reserved in every case.
+    pub const DEFAULT_PROFILE: &'static str = "Default";
+
+    /// Validate display names for both the command line and the profile chooser.
+    pub fn validate_profile_name(name: &str) -> Result<()> {
+        if name.is_empty() || name.trim() != name || name.starts_with('-') || name.ends_with('.') {
+            return Err(VsrError::Config(
+                "Enter a name without surrounding spaces, a leading dash or a trailing dot".into(),
+            ));
+        }
+        if name.len() > MAX_BYTES {
+            return Err(VsrError::Config(format!(
+                "Profile names can use up to {MAX_BYTES} UTF-8 bytes"
+            )));
+        }
+        if name.chars().any(|c| {
+            c.is_control()
+                || matches!(c, '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|'
+                    | '\u{2028}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
+        }) {
+            return Err(VsrError::Config(
+                "Profile names cannot contain path or control characters".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    fn named_profile(&self) -> Option<String> {
+        let id = self.config_dir.file_name()?.to_str()?;
+        let suffix = Path::new(PROFILES).join(id);
+        if !self.profile_roots().iter().all(|p| p.ends_with(&suffix)) {
+            return None;
+        }
+        decode(id)
+    }
+
+    fn profile_roots(&self) -> [&Path; 3] {
+        [&self.config_dir, &self.data_dir, &self.cache_dir]
+    }
+
+    /// The current window's display name, independent of the current workspace.
+    #[must_use]
+    pub fn profile_name(&self) -> String {
+        self.named_profile().unwrap_or_else(|| Self::DEFAULT_PROFILE.to_owned())
+    }
+
+    fn base_paths(&self) -> Self {
+        if self.named_profile().is_none() {
+            return self.clone();
+        }
+        let [config, data, cache] = self
+            .profile_roots()
+            .map(|dir| dir.ancestors().nth(2).expect("checked profile suffix").to_path_buf());
+        Self::from_root_dirs(config, data, cache)
+    }
+
+    /// Open an existing profile or initialize a missing one, as requested by the CLI.
+    pub fn open_profile(&self, name: &str) -> Result<Self> {
+        self.prepare_profile(name, false)
+    }
+
+    /// Reserve a fresh, empty profile. A concurrent creator must receive an error.
+    pub fn create_profile(&self, name: &str) -> Result<Self> {
+        self.prepare_profile(name, true)
+    }
+
+    fn prepare_profile(&self, name: &str, fresh: bool) -> Result<Self> {
+        Self::validate_profile_name(name)?;
+        let base = self.base_paths();
+        if name.eq_ignore_ascii_case(Self::DEFAULT_PROFILE) {
+            if fresh {
+                return Err(VsrError::Config("The Default profile already exists".into()));
+            }
+            return Ok(base);
+        }
+        let id = key(name);
+        let [config, data, cache] = base.profile_roots().map(|p| p.join(PROFILES).join(&id));
+        let paths = Self::from_root_dirs(config, data, cache);
+        // Preflight every root before reserving the config directory. In particular,
+        // refuse to reattach orphaned data when the user requested an empty profile.
+        for root in base.profile_roots() {
+            if !root.is_absolute() {
+                return Err(VsrError::Config("Profiles require absolute application paths".into()));
+            }
+            fs::create_dir_all(root).map_err(|e| VsrError::io_path(root, e))?;
+            let parent = root.join(PROFILES);
+            make_dir(&parent, false)?;
+            if exists(&parent.join(&id))? && fresh {
+                return Err(VsrError::Config("This profile already exists".into()));
+            }
+        }
+        make_dir(&paths.config_dir, fresh)?;
+        // Some platforms use the same local directory for data and caches.
+        make_dir(&paths.data_dir, false)?;
+        make_dir(&paths.cache_dir, false)?;
+        paths.ensure_dirs()?;
+        Ok(paths)
+    }
+
+    /// Enumerate profiles for the chooser. Only canonical IDs in real directories
+    /// are accepted. Listing never creates or modifies a profile.
+    pub fn profile_names(&self) -> Result<Vec<String>> {
+        let parent = self.base_paths().config_dir.join(PROFILES);
+        let mut names = vec![Self::DEFAULT_PROFILE.to_owned()];
+        if exists(&parent)? {
+            for entry in fs::read_dir(&parent).map_err(|e| VsrError::io_path(&parent, e))? {
+                let entry = entry?;
+                let Some(name) = entry.file_name().to_str().and_then(decode) else { continue };
+                if ordinary_dir(&entry.metadata()?) {
+                    names.push(name);
+                }
+            }
+            names[1..].sort();
+        }
+        Ok(names)
+    }
+}
+
+#[cfg(test)]
+mod tests;

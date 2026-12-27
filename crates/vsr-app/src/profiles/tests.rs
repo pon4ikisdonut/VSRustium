@@ -1,0 +1,149 @@
+use super::*;
+use egui::{Event, Modifiers, PointerButton, Pos2, RawInput, Rect};
+
+fn picker() -> Dialog {
+    Dialog {
+        names: vec!["Default".into(), "Backend".into()],
+        selected: "Default".into(),
+        reopen: true,
+        ..Dialog::default()
+    }
+}
+
+#[test]
+fn same_workspace_has_independent_settings_and_recovery_per_profile() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let root = temp.path();
+    let base = AppPaths::from_root_dirs(root.join("config"), root.join("data"), root.join("cache"));
+    base.ensure_dirs()?;
+    let work = base.create_profile("Команда")?;
+    let project = root.join("project");
+    std::fs::create_dir(&project)?;
+    let settings = r#"{"editor.tabSize": 2}"#;
+    std::fs::write(base.settings_path(), settings)?;
+    std::fs::write(work.settings_path(), r#"{"editor.tabSize": 6}"#)?;
+    let window = |paths: &AppPaths| -> Result<VsrAppState> {
+        let mut state = VsrAppState::new_with_paths(
+            Some(project.clone()),
+            crate::LogBuffer::default(),
+            paths.clone(),
+        )?;
+        crate::session::begin(&mut state);
+        Ok(state)
+    };
+    let mut team = window(&work)?;
+    assert_eq!(team.paths.profile_name(), "Команда");
+    assert_eq!(team.settings.editor_tab_size, 6);
+    assert!(team.hot_exit_enabled);
+    team.new_untitled_tab();
+    team.active_doc_mut().expect("untitled file").insert_text("private draft");
+    crate::session::save(&team)?;
+    let personal = window(&base)?;
+    assert_eq!(personal.paths.profile_name(), AppPaths::DEFAULT_PROFILE);
+    assert_eq!(personal.settings.editor_tab_size, 2);
+    assert!(personal.hot_exit_enabled);
+    assert!(personal.active_doc().is_none());
+    assert_eq!(team.workspace_id(), personal.workspace_id());
+    assert!(team.workspace_id().is_some());
+    assert!(!window(&work)?.hot_exit_enabled, "the original window owns recovery");
+    team.settings.editor_tab_size = 3;
+    team.persist_settings();
+    assert_eq!(std::fs::read_to_string(base.settings_path())?, settings);
+    drop(team);
+    let restored = window(&base.open_profile("Команда")?)?;
+    assert_eq!(restored.settings.editor_tab_size, 3);
+    let doc = restored.active_doc().expect("restored draft");
+    assert!(doc.is_dirty());
+    assert_eq!(doc.buffer.text(), "private draft");
+    assert!(personal.active_doc().is_none());
+    Ok(())
+}
+
+#[test]
+fn new_window_receives_a_single_literal_profile_and_workspace() -> Result<()> {
+    let mut dialog = picker();
+    dialog.draft = "工作 A & B".into();
+    let path = Path::new("--test & data/project.code-workspace");
+    let request = dialog.selection(Workspace::Local(path))?;
+    assert!(request.create);
+    let cmd = request.command(Path::new("editor.exe"));
+    assert_eq!(cmd.as_std().get_program(), "editor.exe");
+    assert_eq!(
+        cmd.as_std().get_args().collect::<Vec<_>>(),
+        ["--new-window", "--profile", "工作 A & B", "--", "--test & data/project.code-workspace"]
+    );
+    for kind in [Workspace::Mounted, Workspace::Empty, Workspace::Unsaved] {
+        assert!(dialog.selection(kind)?.workspace.is_none());
+    }
+    dialog.reopen = false;
+    assert!(dialog.selection(Workspace::Local(path))?.workspace.is_none());
+    for invalid in ["DEFAULT", "Backend", "../bad"] {
+        dialog.draft = invalid.into();
+        assert!(dialog.selection(Workspace::Empty).is_err());
+    }
+    Ok(())
+}
+
+fn click(ctx: &Context, dialog: &mut Dialog, target: &str) -> Action {
+    let mut action = Action::None;
+    let mut frame = |events| {
+        let input = RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, egui::vec2(640., 420.))),
+            events,
+            ..RawInput::default()
+        };
+        ctx.run(input, |ctx| {
+            action = egui::Modal::new(egui::Id::new("chooser"))
+                .show(ctx, |ui| dialog.draw(ui, "Default", Workspace::Local(Path::new("project"))))
+                .inner;
+        })
+    };
+    frame(Vec::new());
+    let output = frame(Vec::new());
+    let pos = output
+        .shapes
+        .iter()
+        .find_map(|s| match &s.shape {
+            egui::Shape::Text(t) if t.galley.text() == target => {
+                let pos = t.visual_bounding_rect().center();
+                assert!(s.clip_rect.contains(pos), "{target} should be visible");
+                Some(pos)
+            }
+            _ => None,
+        })
+        .unwrap_or_else(|| panic!("missing {target}"));
+    for pressed in [true, false] {
+        frame(vec![
+            Event::PointerMoved(pos),
+            Event::PointerButton {
+                pos,
+                button: PointerButton::Primary,
+                pressed,
+                modifiers: Modifiers::NONE,
+            },
+        ]);
+    }
+    action
+}
+
+#[test]
+fn narrow_dialog_selects_existing_profile_and_can_omit_the_workspace() {
+    let ctx = Context::default();
+    let mut dialog = picker();
+    click(&ctx, &mut dialog, "Backend");
+    assert_eq!(dialog.selected, "Backend");
+    click(&ctx, &mut dialog, "Reopen the saved workspace or folder");
+    let Action::Open(request) = click(&ctx, &mut dialog, "Open in New Window") else {
+        panic!("expected launch request")
+    };
+    assert!(!request.create);
+    assert_eq!(request.name, "Backend");
+    assert!(request.workspace.is_none());
+    dialog.draft = "Frontend".into();
+    let Action::Open(request) = click(&ctx, &mut dialog, "Create and Open in New Window") else {
+        panic!("expected creation request")
+    };
+    assert!(request.create);
+    assert_eq!(request.name, "Frontend");
+    assert!(matches!(click(&ctx, &mut dialog, "Cancel"), Action::Cancel));
+}

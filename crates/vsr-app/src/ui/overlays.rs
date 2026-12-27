@@ -46,6 +46,7 @@ pub fn show(state: &mut VsrAppState, ctx: &Context) {
     if !matches!(
         overlay,
         Overlay::Containers
+            | Overlay::Profiles
             | Overlay::Testing
             | Overlay::Marketplace
             | Overlay::Notebook
@@ -65,6 +66,7 @@ pub fn show(state: &mut VsrAppState, ctx: &Context) {
         Overlay::Marketplace => crate::marketplace::show(state, ctx),
         Overlay::Testing => crate::testing::show(state, ctx),
         Overlay::Containers => crate::containers::show(state, ctx),
+        Overlay::Profiles => crate::profiles::show(state, ctx),
         Overlay::Notebook => crate::notebook::show(state, ctx),
         Overlay::RemoteSsh => crate::remote::show(state, ctx),
         Overlay::MergeEditor => crate::merge::show(state, ctx),

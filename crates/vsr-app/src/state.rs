@@ -71,6 +71,7 @@ pub enum Overlay {
     Marketplace,
     Testing,
     Containers,
+    Profiles,
     Notebook,
     RemoteSsh,
     MergeEditor,
@@ -759,11 +760,19 @@ impl VsrAppState {
     }
     /// Constructs a fully wired `VsrAppState` without requiring a display server.
     pub fn new(initial_path: Option<PathBuf>, log_buffer: LogBuffer) -> anyhow::Result<Self> {
+        Self::new_with_paths(initial_path, log_buffer, AppPaths::discover())
+    }
+
+    /// All profile-scoped services use the same paths from startup onward.
+    pub fn new_with_paths(
+        initial_path: Option<PathBuf>,
+        log_buffer: LogBuffer,
+        paths: AppPaths,
+    ) -> anyhow::Result<Self> {
         let runtime = Arc::new(
             tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build()?,
         );
 
-        let paths = AppPaths::discover();
         let _ = paths.ensure_dirs();
 
         let settings_path = paths.settings_path();
@@ -3839,8 +3848,12 @@ impl VsrAppState {
     /// Runs a headless end-to-end smoke test validating core, config, syntax, editor, workspace,
     /// terminal manager, and LSP/extension discovery without requiring a display server.
     pub fn run_smoke_test() -> anyhow::Result<String> {
+        Self::run_smoke_test_with_paths(AppPaths::discover())
+    }
+
+    pub fn run_smoke_test_with_paths(paths: AppPaths) -> anyhow::Result<String> {
         let log_buffer = LogBuffer::default();
-        let mut state = Self::new(None, log_buffer)?;
+        let mut state = Self::new_with_paths(None, log_buffer, paths)?;
 
         // Verify Dark+ & Dark Modern themes load cleanly
         state.set_theme("Default Dark+");

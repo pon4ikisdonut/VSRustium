@@ -77,9 +77,9 @@ pub fn show(state: &mut VsrAppState, ui: &mut Ui) {
         (
             2.,
             '\u{eb99}',
-            "Accounts & Profiles",
+            "Profiles",
             &[
-                ("Default Profile", "workbench.action.openSettings"),
+                ("Manage Profiles…", "workbench.profiles.actions.manageProfiles"),
                 ("Open User Settings (JSON)", "workbench.action.openSettingsJson"),
                 ("Keyboard Shortcuts", "workbench.action.openGlobalKeybindings"),
             ][..],
@@ -91,6 +91,7 @@ pub fn show(state: &mut VsrAppState, ui: &mut Ui) {
             &[
                 ("Command Palette…    Ctrl+Shift+P", "workbench.action.showCommands"),
                 ("Settings    Ctrl+,", "workbench.action.openSettings"),
+                ("Profiles…", "workbench.profiles.actions.manageProfiles"),
                 ("Keyboard Shortcuts    Ctrl+K Ctrl+S", "workbench.action.openGlobalKeybindings"),
                 ("Color Theme    Ctrl+K Ctrl+T", "workbench.action.selectTheme"),
                 ("About VSRustium", "workbench.action.showAboutDialog"),
@@ -124,6 +125,13 @@ pub fn show(state: &mut VsrAppState, ui: &mut Ui) {
             egui::PopupCloseBehavior::CloseOnClick,
             |ui| {
                 ui.set_min_width(215.);
+                if tip == "Profiles" {
+                    ui.add(
+                        egui::Label::new(format!("Current: {}", state.paths.profile_name()))
+                            .truncate(),
+                    );
+                    ui.separator();
+                }
                 for &(text, cmd) in items {
                     if ui.selectable_label(false, text).clicked() {
                         command = Some(cmd);

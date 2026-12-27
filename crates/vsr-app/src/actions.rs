@@ -15,6 +15,7 @@ pub fn execute_command(state: &mut VsrAppState, ctx: &Context, command_id: &str)
         "extensions.marketplace" => open_overlay(state, Overlay::Marketplace),
         "workbench.view.testing" => open_overlay(state, Overlay::Testing),
         "remote.containers" => open_overlay(state, Overlay::Containers),
+        "workbench.profiles.actions.manageProfiles" => open_overlay(state, Overlay::Profiles),
         "extensions.runLocal" => crate::host::pick(state),
         "extensions.stopLocal" => {
             state.host = Default::default();

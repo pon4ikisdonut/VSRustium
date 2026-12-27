@@ -21,6 +21,7 @@ mod merge;
 mod multi;
 mod notebook;
 mod preview;
+mod profiles;
 mod remote;
 mod session;
 pub mod snippets;

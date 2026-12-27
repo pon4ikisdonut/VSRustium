@@ -1,3 +1,5 @@
+mod profiles;
+
 use crate::error::{Result, VsrError};
 use std::path::{Path, PathBuf};
 

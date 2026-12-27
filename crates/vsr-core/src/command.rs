@@ -182,6 +182,12 @@ pub fn builtin_commands() -> Vec<CommandDescriptor> {
         ),
         // Preferences & Themes
         cmd!(
+            "workbench.profiles.actions.manageProfiles",
+            "Profiles: Manage Profiles...",
+            Some("Preferences"),
+            None
+        ),
+        cmd!(
             "workbench.action.openSettings",
             "Open Settings (UI)",
             Some("Preferences"),
