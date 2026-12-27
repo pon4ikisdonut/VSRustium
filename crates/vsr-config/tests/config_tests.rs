@@ -186,7 +186,7 @@ fn settings_save_and_load_file() {
 #[test]
 fn builtin_themes_have_exact_vscode_palettes_and_hex_parsing() {
     let themes = builtin_themes();
-    assert_eq!(themes.len(), 4);
+    assert_eq!(themes.len(), 10);
 
     let dm = ColorTheme::dark_modern();
     assert_eq!(dm.colors.side_bar_bg, "#181818");

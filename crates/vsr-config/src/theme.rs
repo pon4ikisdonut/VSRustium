@@ -1134,15 +1134,19 @@ fn build_raw_colors(c: &ThemeColors) -> BTreeMap<String, String> {
     entries.into_iter().map(|(k, v)| (k.to_owned(), v.clone())).collect()
 }
 
+mod palettes;
+
 /// Returns all built-in VS Code-compatible themes.
 #[must_use]
 pub fn builtin_themes() -> Vec<ColorTheme> {
-    vec![
+    let mut themes = vec![
         ColorTheme::dark_modern(),
         ColorTheme::dark_plus(),
         ColorTheme::light_modern(),
         ColorTheme::high_contrast_dark(),
-    ]
+    ];
+    themes.extend(palettes::PALETTES.iter().map(palettes::Palette::theme));
+    themes
 }
 
 /// Finds a built-in theme by display name or ID (case-insensitive), falling back to Dark Modern.
