@@ -134,7 +134,13 @@ mod tests {
         assert_eq!(tick(&mut tracker, &mut state, 1500), None);
         assert_eq!(fs::read_to_string(&path)?, "other program");
         assert!(state.active_doc().unwrap().is_dirty());
-        assert!(state.conflict_state(&path).is_some());
+        // Open tabs use canonical paths (private temp roots on macOS and verbatim paths on Windows).
+        let opened = state.active_doc().unwrap().path.as_deref().unwrap();
+        assert_eq!(opened, path.canonicalize()?);
+        assert!(matches!(
+            state.conflict_state(opened),
+            Some(crate::state::ConflictState::Modified(_))
+        ));
         Ok(())
     }
 
