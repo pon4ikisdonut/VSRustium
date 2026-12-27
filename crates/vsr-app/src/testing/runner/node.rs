@@ -1,5 +1,5 @@
 //! Node's built-in runner. Targets are exact relative file names, never globs.
-mod discovery;
+pub(in crate::testing) mod discovery;
 #[cfg(test)]
 mod tests;
 

@@ -7,7 +7,7 @@ use std::io::{self, Read};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
-use tree_sitter::{Node, Parser};
+use tree_sitter::{Node, ParseOptions, ParseState, Parser};
 use vsr_core::LanguageId;
 
 const FILE_LIMIT: usize = 50_000;
@@ -15,13 +15,13 @@ const SOURCE_LIMIT: u64 = 1024 * 1024;
 const TOTAL_LIMIT: u64 = 16 * SOURCE_LIMIT;
 
 #[derive(Default)]
-pub(super) struct Inventory {
+pub(in crate::testing) struct Inventory {
     pub files: BTreeSet<Arc<str>>,
     pub tests: Cases,
     pub skipped: usize,
 }
 
-fn language(path: &Path) -> Option<LanguageId> {
+pub(in crate::testing) fn language(path: &Path) -> Option<LanguageId> {
     let kind = match path.extension()?.to_str()? {
         "js" | "mjs" | "cjs" => LanguageId::JavaScript,
         "ts" | "mts" | "cts" => LanguageId::TypeScript,
@@ -147,11 +147,18 @@ fn scan_file(
     file: Arc<str>,
     bytes: &[u8],
     budget: &mut usize,
+    cancel: &AtomicBool,
 ) -> io::Result<()> {
     if !bytes.windows(9).any(|w| w == b"node:test") {
         return Ok(());
     }
-    let Some(tree) = parser.parse(bytes, None) else {
+    let mut cancelled = |_: &ParseState| cancel.load(Ordering::Relaxed);
+    let options = ParseOptions::new().progress_callback(&mut cancelled);
+    let mut read = |offset, _| bytes.get(offset..).unwrap_or_default();
+    let Some(tree) = parser.parse_with_options(&mut read, None, Some(options)) else {
+        if cancel.load(Ordering::Relaxed) {
+            return Err(super::cancelled());
+        }
         index.skipped += 1;
         return Ok(());
     };
@@ -159,6 +166,9 @@ fn scan_file(
     let mut cases = Vec::new();
     let mut cursor = tree.walk();
     loop {
+        if cancel.load(Ordering::Relaxed) {
+            return Err(super::cancelled());
+        }
         let node = cursor.node();
         found |= imported(node, bytes);
         if declaration(node, bytes) == Some(false) {
@@ -192,7 +202,7 @@ fn scan_file(
     }
 }
 
-pub(super) fn scan(
+pub(in crate::testing) fn scan(
     root: &Path,
     cancel: &Arc<AtomicBool>,
     selected: &BTreeSet<Arc<str>>,
@@ -242,7 +252,7 @@ pub(super) fn scan(
         let (grammar, _) = vsr_syntax::grammar_spec(lang)
             .ok_or_else(|| io::Error::other("Missing Node source grammar."))?;
         parser.set_language(&grammar).map_err(io::Error::other)?;
-        scan_file(&mut index, &mut parser, file, &bytes, &mut result_budget)?;
+        scan_file(&mut index, &mut parser, file, &bytes, &mut result_budget, cancel)?;
     }
     Ok(index)
 }

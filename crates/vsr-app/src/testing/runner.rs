@@ -1,5 +1,5 @@
 //! Background execution. All provider and target names are separate argv entries.
-mod node;
+pub(super) mod node;
 
 use super::{cargo, Action, Case, Cases, Provider, Status, Target, TestId};
 use serde::Deserialize;

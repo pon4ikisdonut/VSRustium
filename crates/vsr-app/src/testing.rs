@@ -1,4 +1,5 @@
-//! Test Explorer. Discovery and execution both require trust in the active folder.
+//! Test Explorer. Executing project code requires trust in the active folder.
+mod auto;
 mod cargo;
 mod coverage;
 mod debug;
@@ -9,6 +10,7 @@ mod tree;
 
 use crate::state::{Overlay, TabContent, VsrAppState};
 use crate::ui::icons;
+pub(crate) use auto::Watch;
 use egui::{Button, Context, ScrollArea, Ui};
 use runner::{Report, Runner};
 use serde::Deserialize;
@@ -204,6 +206,7 @@ fn publish_diagnostics(state: &mut VsrAppState, tests: &Cases) {
 
 struct Pending {
     action: Action,
+    changed: bool,
     result: oneshot::Receiver<Report>,
     cancel: Option<oneshot::Sender<()>>,
 }
@@ -224,6 +227,7 @@ struct Explorer {
     lines: Vec<std::ops::Range<usize>>,
     history: VecDeque<String>,
     pending: Option<Pending>,
+    auto: auto::Auto,
     debug_review: Option<debug::Review>,
     coverage: coverage::Panel,
 }
@@ -238,6 +242,7 @@ impl Explorer {
     }
 
     fn stop(&mut self) {
+        self.auto.pause();
         self.debug_review = None;
         if let Some(cancel) = self.pending.as_mut().and_then(|p| p.cancel.take()) {
             self.status = "Cancelling…";
@@ -253,7 +258,14 @@ impl Explorer {
         if state.active_root().map_or(!self.root.as_os_str().is_empty(), |root| *root != self.root)
         {
             self.stop();
-            *self = Self::new(state.active_root().cloned().unwrap_or_default());
+            let mut next = Self::new(state.active_root().cloned().unwrap_or_default());
+            next.auto.enabled = self.auto.enabled;
+            if self.provider == Provider::Node {
+                next.provider = Provider::Node;
+                next.in_container = self.in_container;
+                next.route = next.route(state).cloned();
+            }
+            *self = next;
             publish_diagnostics(state, &self.tests);
         } else if self.route.as_ref() != self.route(state) {
             self.stop();
@@ -263,6 +275,7 @@ impl Explorer {
                 in_container: self.in_container,
                 route: self.route(state).cloned(),
                 python: std::mem::take(&mut self.python),
+                auto: auto::Auto::new(self.auto.enabled),
                 coverage: std::mem::take(&mut self.coverage),
                 ..Self::default()
             };
@@ -283,6 +296,7 @@ impl Explorer {
         {
             return;
         }
+        self.auto.pause();
         self.debug_review = None;
         let runner = Runner {
             root: self.root.clone(),
@@ -295,7 +309,8 @@ impl Explorer {
         let (tx, result) = oneshot::channel();
         self.status =
             if matches!(action, Action::Discover) { "Discovering…" } else { "Running…" };
-        self.pending = Some(Pending { action: action.clone(), result, cancel: Some(cancel) });
+        self.pending =
+            Some(Pending { action: action.clone(), changed: false, result, cancel: Some(cancel) });
         self.output.clear();
         self.lines.clear();
         let ctx = ctx.clone();
@@ -312,6 +327,16 @@ impl Explorer {
         let Some(mut pending) = self.pending.take() else { return };
         match pending.result.try_recv() {
             Ok(report) => {
+                if pending.changed && matches!(pending.action, Action::Discover) {
+                    self.status = "Files changed during discovery";
+                    return;
+                }
+                if !pending.changed
+                    && matches!(pending.action, Action::Discover | Action::All)
+                    && !matches!(report.status, "Cancelled" | "Could not run tests")
+                {
+                    self.auto.fresh();
+                }
                 self.receive(pending.action, report);
                 publish_diagnostics(state, &self.tests);
             }
@@ -370,7 +395,11 @@ impl Explorer {
 pub(crate) fn poll(state: &mut VsrAppState, ctx: &Context) {
     let id = egui::Id::new("test-explorer");
     if let Some(stored) = ctx.data(|d| d.get_temp::<Arc<Mutex<Explorer>>>(id)) {
-        stored.lock().unwrap_or_else(|e| e.into_inner()).poll(state);
+        let mut model = stored.lock().unwrap_or_else(|e| e.into_inner());
+        if !auto::visible(state) {
+            model.auto.pause();
+        }
+        model.poll(state);
     }
 }
 
@@ -386,6 +415,7 @@ pub(crate) fn show(state: &mut VsrAppState, ctx: &Context) {
 fn render(state: &mut VsrAppState, ctx: &Context, panel: Option<&mut Ui>) {
     let id = egui::Id::new("test-explorer");
     let stored = ctx.data_mut(|d| d.get_temp_mut_or_default::<Arc<Mutex<Explorer>>>(id).clone());
+    state.test_watch.observe(&stored);
     let mut model = stored.lock().unwrap_or_else(|e| e.into_inner());
     model.poll(state);
     if let Some(ui) = panel {
@@ -457,6 +487,7 @@ fn settings(ui: &mut Ui, state: &mut VsrAppState, model: &mut Explorer) {
                 in_container: model.in_container,
                 route: model.route(state).cloned(),
                 python: std::mem::take(&mut model.python),
+                auto: auto::Auto::new(model.auto.enabled),
                 coverage: std::mem::take(&mut model.coverage),
                 ..Explorer::default()
             };
@@ -468,7 +499,7 @@ fn settings(ui: &mut Ui, state: &mut VsrAppState, model: &mut Explorer) {
             ui.label("Use the existing Dev Container for this folder.");
         }
         if provider == Provider::Node {
-            ui.weak("Discover reads literal names in local files. Run All includes generated tests. Requires Node.js 22.18+.")
+            ui.weak("Discover reads saved files locally. Running tests requires Node.js 22.18+. Run All includes generated tests.")
                 .on_hover_text("Use the built-in node:test module. TypeScript needs erasable types and type stripping enabled.");
             ui.checkbox(&mut model.trusted, "I trust this folder. Running tests executes project code.");
         } else {
@@ -544,6 +575,9 @@ fn draw(ui: &mut Ui, state: &mut VsrAppState, model: &mut Explorer) -> bool {
     }
     settings(ui, state, model);
     actions(ui, state, model);
+    if !close {
+        model.auto_discovery(state, ui);
+    }
     let coverage_source = model.coverage.show(ui, state, &model.root);
     if ui
         .add(

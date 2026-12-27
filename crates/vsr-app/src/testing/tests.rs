@@ -209,7 +209,8 @@ fn container_selection_requires_fresh_trust_and_discards_stale_results() {
     model.trusted = true;
     let (cancel, mut rx) = oneshot::channel();
     let (_sender, result) = oneshot::channel();
-    model.pending = Some(Pending { action: Action::All, result, cancel: Some(cancel) });
+    model.pending =
+        Some(Pending { action: Action::All, changed: false, result, cancel: Some(cancel) });
     app.container_shell.as_mut().unwrap().id = "f".repeat(64);
     model.poll(&mut app);
     assert_eq!(rx.try_recv(), Ok(()));
@@ -269,7 +270,8 @@ fn diagnostics_survive_lsp_and_clear_on_success_or_root_switch() {
     model.trusted = true;
     let (cancel, mut rx) = oneshot::channel();
     let (_sender, result) = oneshot::channel();
-    model.pending = Some(Pending { action: Action::All, result, cancel: Some(cancel) });
+    model.pending =
+        Some(Pending { action: Action::All, changed: false, result, cancel: Some(cancel) });
     app.workspace_root = None;
     model.poll(&mut app);
     assert_eq!(rx.try_recv(), Ok(()));
@@ -295,25 +297,29 @@ fn location_must_be_an_existing_file_in_the_active_root() {
     assert!(!Source { line: 0, path: "known.py".into() }.validate(&root, &mut cache));
 }
 
+pub(super) fn frame(
+    ctx: &Context,
+    app: &mut VsrAppState,
+    events: Vec<egui::Event>,
+) -> egui::FullOutput {
+    use egui::{Pos2, RawInput, Rect};
+    ctx.run(
+        RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, egui::vec2(840., 820.))),
+            events,
+            ..RawInput::default()
+        },
+        |ctx| {
+            egui::SidePanel::left("sidebar")
+                .frame(egui::Frame::NONE)
+                .exact_width(232.)
+                .show(ctx, |ui| sidebar(app, ui));
+        },
+    )
+}
+
 pub(super) fn click(ctx: &Context, app: &mut VsrAppState, label: &str) {
-    use egui::{Event, FullOutput, Modifiers, PointerButton, Pos2, RawInput, Rect};
-
-    fn frame(ctx: &Context, app: &mut VsrAppState, events: Vec<Event>) -> FullOutput {
-        ctx.run(
-            RawInput {
-                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, egui::vec2(840., 820.))),
-                events,
-                ..RawInput::default()
-            },
-            |ctx| {
-                egui::SidePanel::left("sidebar")
-                    .frame(egui::Frame::NONE)
-                    .exact_width(232.)
-                    .show(ctx, |ui| sidebar(app, ui));
-            },
-        )
-    }
-
+    use egui::{Event, Modifiers, PointerButton};
     frame(ctx, app, Vec::new());
     let output = frame(ctx, app, Vec::new());
     let pos = output

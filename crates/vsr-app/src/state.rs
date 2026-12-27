@@ -666,6 +666,7 @@ pub struct VsrAppState {
     pub recent_workspaces: RecentWorkspaces,
     pub watcher: Option<WorkspaceWatcherHandle>,
     watcher_session: Arc<()>,
+    pub(crate) test_watch: crate::testing::Watch,
 
     // Editor, syntax & snippets
     pub highlighter: SyntaxHighlighter,
@@ -889,6 +890,7 @@ impl VsrAppState {
             recent_workspaces,
             watcher: None,
             watcher_session: Arc::default(),
+            test_watch: crate::testing::Watch::default(),
 
             highlighter: SyntaxHighlighter::new(),
             snippets,
@@ -2956,6 +2958,7 @@ impl VsrAppState {
                     if !session.ptr_eq(&Arc::downgrade(&self.watcher_session)) {
                         continue;
                     }
+                    self.test_watch.changed(&paths);
                     self.reload_changed_settings(&paths);
                     // Check open files for external modifications
                     self.check_open_file_conflicts(&paths);

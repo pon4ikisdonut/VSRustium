@@ -1,0 +1,203 @@
+use super::*;
+use crate::testing::tests::{click, frame};
+use crate::testing::{poll, Case, Pending, Report, Status, TestId};
+use std::fs;
+
+const JS: &str = r#"const test = require("node:test");
+require("node:fs").writeFileSync("executed", "bad");
+test("first", () => {});
+"#;
+const TS: &str = r#"import {it} from "node:test";
+const message: string = "safe";
+it("second", () => {});
+"#;
+
+fn setup(base: &Path) -> (Context, VsrAppState, Arc<Mutex<Explorer>>) {
+    let root = base.join("project");
+    fs::create_dir(&root).unwrap();
+    let root = root.canonicalize().unwrap();
+    let paths = vsr_core::AppPaths::from_root_dirs(
+        base.join("config"),
+        base.join("data"),
+        base.join("cache"),
+    );
+    let mut app = VsrAppState::new_with_paths(None, crate::LogBuffer::default(), paths).unwrap();
+    app.workspace_root = Some(root.clone());
+    app.active_view = ActivityView::Testing;
+    let ctx = Context::default();
+    crate::fonts::install_fonts(&ctx, None);
+    let stored = Arc::new(Mutex::new(Explorer { provider: Provider::Node, ..Explorer::new(root) }));
+    ctx.data_mut(|d| d.insert_temp(egui::Id::new("test-explorer"), stored.clone()));
+    (ctx, app, stored)
+}
+
+fn wait_for(
+    ctx: &Context,
+    app: &mut VsrAppState,
+    stored: &Mutex<Explorer>,
+    done: impl Fn(&Explorer) -> bool,
+) {
+    let start = Instant::now();
+    loop {
+        app.drain_async_messages();
+        poll(app, ctx);
+        frame(ctx, app, Vec::new());
+        {
+            let model = stored.lock().unwrap();
+            assert!(model.pending.is_none(), "automatic discovery used an executable runner");
+            if app.watcher.is_some() && model.auto.scan.is_none() && done(&model) {
+                return;
+            }
+            assert!(
+                start.elapsed() < Duration::from_secs(12),
+                "test list timeout: {:?}, {:?}",
+                model.tests.keys(),
+                model.auto.notice
+            );
+        }
+        std::thread::sleep(Duration::from_millis(15));
+    }
+}
+
+#[test]
+fn workspace_events_refresh_untrusted_js_and_ts_without_running_them() {
+    let temp = tempfile::tempdir().unwrap();
+    let (ctx, mut app, stored) = setup(temp.path());
+    let root = app.workspace_root.clone().unwrap();
+    let js = root.join("one.test.cjs");
+    let ts = root.join("two.spec.mts");
+    fs::write(&js, JS).unwrap();
+    fs::write(root.join("large.test.js"), vec![b'x'; 1024 * 1024 + 1]).unwrap();
+    app.open_folder(&root);
+    wait_for(&ctx, &mut app, &stored, |m| m.tests.len() == 1);
+    {
+        let mut model = stored.lock().unwrap();
+        assert!(!model.trusted);
+        assert!(model.auto.notice.as_ref().unwrap().contains("Skipped 1"));
+        let first = model.tests.values_mut().next().unwrap();
+        assert_eq!(first.source.as_ref().unwrap().path, js);
+        first.status = Status::Passed;
+    }
+    fs::write(&ts, TS).unwrap();
+    wait_for(&ctx, &mut app, &stored, |m| m.tests.len() == 2);
+    assert!(stored.lock().unwrap().tests.values().any(|case| case.status == Status::Passed));
+    fs::write(&js, JS.replace("first", "updated")).unwrap();
+    wait_for(&ctx, &mut app, &stored, |m| m.tests.keys().any(|id| id.name.as_ref() == "updated"));
+    assert!(stored.lock().unwrap().tests.values().all(|case| case.status == Status::Ready));
+    fs::remove_file(&js).unwrap();
+    wait_for(&ctx, &mut app, &stored, |m| m.tests.len() == 1);
+    assert_eq!(stored.lock().unwrap().tests.keys().next().unwrap().name.as_ref(), "second");
+
+    click(&ctx, &mut app, "Auto Discover");
+    assert!(!stored.lock().unwrap().auto.enabled);
+    fs::remove_file(&ts).unwrap();
+    wait_for(&ctx, &mut app, &stored, |m| m.auto.stale());
+    assert_eq!(stored.lock().unwrap().tests.len(), 1);
+    click(&ctx, &mut app, "Auto Discover");
+    wait_for(&ctx, &mut app, &stored, |m| m.tests.is_empty() && !m.auto.stale());
+    assert!(!root.join("executed").exists());
+}
+
+#[test]
+fn bursts_supersede_old_replies_and_a_hidden_view_does_no_scanning() {
+    let temp = tempfile::tempdir().unwrap();
+    let (ctx, mut app, stored) = setup(temp.path());
+    let root = app.workspace_root.clone().unwrap();
+    let other = temp.path().join("other");
+    fs::create_dir(&other).unwrap();
+    let other = other.canonicalize().unwrap();
+    let file = root.join("one.test.js");
+    fs::write(&file, JS).unwrap();
+    fs::write(other.join("two.test.ts"), TS).unwrap();
+    let now = Instant::now();
+    let old = Arc::new(AtomicBool::new(false));
+    let (tx, result) = oneshot::channel();
+    {
+        let mut model = stored.lock().unwrap();
+        model.trusted = true;
+        model.auto.fresh();
+        model.auto.scan = Some(Scan { cancel: old.clone(), result });
+        model.files_changed(
+            &[
+                other.join("two.test.ts"),
+                root.join("helper.js"),
+                root.join("node_modules/x.test.js"),
+            ],
+            now,
+        );
+        assert!(!old.load(Ordering::Relaxed));
+        tx.send(Ok((Cases::new(), 33))).unwrap();
+        model.files_changed(std::slice::from_ref(&file), now);
+        assert!(old.load(Ordering::Relaxed));
+        model.files_changed(&[file], now + DEBOUNCE / 2);
+        model.tick_auto(&mut app, &ctx, now + DEBOUNCE);
+        assert!(model.auto.scan.is_none());
+        assert!(model.auto.notice.is_none());
+        model.tick_auto(&mut app, &ctx, now + DEBOUNCE * 2);
+        assert!(model.auto.scan.is_some());
+    }
+    app.active_view = ActivityView::Explorer;
+    poll(&mut app, &ctx);
+    poll(&mut app, &ctx);
+    {
+        let model = stored.lock().unwrap();
+        assert!(model.auto.scan.is_none());
+        assert!(model.auto.due.is_some());
+        assert!(model.tests.is_empty());
+    }
+    app.workspace_root = Some(other.clone());
+    poll(&mut app, &ctx);
+    let mut model = stored.lock().unwrap();
+    assert!(!model.trusted);
+    assert_eq!(model.root, other);
+    assert!(model.provider == Provider::Node && model.auto.enabled);
+    model.tick_auto(&mut app, &ctx, Instant::now());
+    assert!(model.auto.scan.is_none());
+    app.active_view = ActivityView::Testing;
+    model.tick_auto(&mut app, &ctx, Instant::now());
+    let start = Instant::now();
+    while model.auto.scan.is_some() {
+        assert!(start.elapsed() < Duration::from_secs(5));
+        std::thread::sleep(Duration::from_millis(5));
+        model.tick_auto(&mut app, &ctx, Instant::now());
+    }
+    assert_eq!(model.tests.len(), 1);
+    assert_eq!(model.tests.keys().next().unwrap().name.as_ref(), "second");
+    assert!(!root.join("executed").exists());
+}
+
+#[test]
+fn edits_mark_other_providers_stale_and_discard_late_manual_discovery() {
+    let temp = tempfile::tempdir().unwrap();
+    let (ctx, mut app, stored) = setup(temp.path());
+    let root = app.workspace_root.clone().unwrap();
+    app.test_watch.observe(&stored);
+    assert!(!relevant(Provider::Rust, Path::new("Cargo.lock")));
+    for (provider, filename) in [
+        (Provider::Python, "test_sample.py"),
+        (Provider::Pytest, "pyproject.toml"),
+        (Provider::Rust, "src/lib.rs"),
+    ] {
+        let (tx, result) = oneshot::channel();
+        {
+            let mut model = stored.lock().unwrap();
+            model.provider = provider;
+            model.trusted = true;
+            model.auto.fresh();
+            model.pending =
+                Some(Pending { action: Action::Discover, changed: false, result, cancel: None });
+        }
+        app.test_watch.changed(&[root.join(filename)]);
+        let stale = TestId { target: Target::Python, name: "stale".into() };
+        let mut report = Report { status: "Finished", ..Report::default() };
+        report.tests.insert(stale, Case::default());
+        assert!(tx.send(report).is_ok());
+        poll(&mut app, &ctx);
+        frame(&ctx, &mut app, Vec::new());
+        let model = stored.lock().unwrap();
+        assert!(model.auto.stale());
+        assert!(model.pending.is_none() && model.auto.scan.is_none());
+        assert!(model.tests.is_empty());
+        assert_eq!(model.status, "Files changed during discovery");
+    }
+}
