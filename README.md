@@ -26,6 +26,42 @@ sudo apt install ./vsrustium_0.1.5_amd64.deb
 
 Run `vsr-app .` in your project directory. For the standalone binary, run `chmod +x vsr-app` once and launch it with `./vsr-app .`. To rebuild the Arch package from the release, run `makepkg` in [packaging/arch](packaging/arch).
 
+## Build on macOS
+
+These steps build the v0.1.5 desktop executable for Apple Silicon or Intel. Use a native Terminal session. On Apple Silicon, `uname -m` should print `arm64`. On Intel it should print `x86_64`.
+
+**1. Install the build tools.** If the Xcode Command Line Tools are missing, run the following command and finish the installer before continuing.
+
+```sh
+xcode-select --install
+```
+
+**2. Install Rust.** Use [rustup](https://rustup.rs/) and accept the default stable toolchain. If you already have Rust 1.91 or newer, skip the installation.
+
+```sh
+curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh
+. "$HOME/.cargo/env"
+```
+
+**3. Build and verify the release.** Run these commands in the same Terminal window. To build the latest development version instead, omit `--branch v0.1.5`.
+
+```sh
+rustc --version
+git clone --branch v0.1.5 https://github.com/pon4ikisdonut/VSRustium.git
+cd VSRustium
+cargo build --locked --release -p vsr-app
+./target/release/vsr-app --version
+./target/release/vsr-app --smoke-test
+```
+
+Expect `VSRustium 0.1.5` and a line starting with `OK`. If you set `CARGO_TARGET_DIR`, use that directory in place of `target`.
+
+**4. Launch the editor.** The build produces a native executable. It does not create a signed `.app` bundle or a `.dmg` installer. Run the following to open the cloned repository, or replace `.` with the path to another project.
+
+```sh
+./target/release/vsr-app .
+```
+
 ## How close is it to VS Code?
 
 The interface is drawn with Rust’s `egui` and `eframe`. The text editor uses a Ropey buffer and Tree-sitter syntax highlighting. Familiar shortcuts, JSONC configuration, local Git, terminals, language servers and debugging work today. Some language servers require their own runtimes.
