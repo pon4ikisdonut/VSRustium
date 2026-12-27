@@ -1,135 +1,286 @@
-//! 22px bottom Status Bar matching Visual Studio Code.
+//! Compact, width-aware status items and per-editor pickers.
 
-use egui::{vec2, Align, Layout, RichText, Sense, Stroke, Ui};
-use vsr_core::LspServerState;
+use egui::{pos2, vec2, Align2, Color32, FontId, Rect, Response, Sense, Ui};
+use vsr_core::{LanguageId, LineEnding, LspServerState};
+use vsr_editor::EncodingInfo;
 
-use crate::actions::execute_command;
+use crate::actions::{execute_command, spawn_git_op, GitOp};
 use crate::state::{PanelTab, VsrAppState};
 use crate::ui::icons;
 
-/// Renders the bottom status bar.
-pub fn show(state: &mut VsrAppState, ui: &mut Ui) {
-    let p = state.palette.clone();
-    let ctx = ui.ctx().clone();
-    let bar_bg =
-        if state.workspace_root.is_some() { p.status_bar_bg } else { p.status_bar_no_folder_bg };
-    let bar_fg =
-        if state.workspace_root.is_some() { p.status_bar_fg } else { egui::Color32::WHITE };
-
-    let (errors, warnings) = state.total_diagnostics();
-    let mut pending_cmd: Option<&'static str> = None;
-    let mut open_problems = false;
-
-    egui::Frame::new()
-        .fill(bar_bg)
-        .stroke(Stroke::new(1.0_f32, p.status_bar_border))
-        .inner_margin(egui::Margin::symmetric(8, 0))
-        .show(ui, |ui| {
-            ui.set_height(22.0);
-            ui.horizontal_centered(|ui| {
-                ui.spacing_mut().item_spacing.x = 12.0;
-
-                // Left side: Git branch + diagnostics + LSP status
-                if let Some(branch) = &state.git_status.branch {
-                    let resp = ui.horizontal(|ui| {
-                        let (r, _) = ui.allocate_exact_size(vec2(12.0, 12.0), Sense::hover());
-                        icons::draw_git_icon(ui.painter(), r, bar_fg);
-                        let mut label = branch.clone();
-                        if state.git_status.ahead > 0 || state.git_status.behind > 0 {
-                            label = format!(
-                                "{label} ({}↓ {}↑)",
-                                state.git_status.behind, state.git_status.ahead
-                            );
-                        }
-                        ui.add(
-                            egui::Label::new(RichText::new(label).size(11.5).color(bar_fg))
-                                .sense(Sense::click()),
-                        )
-                    });
-                    if resp.inner.on_hover_text("Open Source Control").clicked() {
-                        pending_cmd = Some("workbench.view.scm");
-                    }
-                }
-
-                let diag_resp = ui.add(
-                    egui::Label::new(
-                        RichText::new(format!("E:{errors}  W:{warnings}")).size(11.5).color(bar_fg),
-                    )
-                    .sense(Sense::click()),
-                );
-                if diag_resp.on_hover_text("Show Problems (Ctrl+Shift+M)").clicked() {
-                    open_problems = true;
-                }
-
-                if let Some(doc) = state.active_doc() {
-                    let lsp_label = match state.lsp_states.get(&doc.language) {
-                        Some(LspServerState::Running { .. }) => "LSP: Ready",
-                        Some(LspServerState::Starting) => "LSP: Starting",
-                        Some(LspServerState::Stopped) => "LSP: Available",
-                        Some(LspServerState::Failed { .. }) => "LSP: Error",
-                        Some(LspServerState::Unavailable { .. }) | None => "LSP: Off",
-                    };
-                    ui.label(
-                        RichText::new(lsp_label).size(11.0).color(bar_fg.linear_multiply(0.88)),
-                    );
-                }
-
-                if let Some(toast) = &state.status_toast {
-                    ui.label(RichText::new(&toast.message).size(11.0).color(p.accent_foreground));
-                }
-
-                // Right side: cursor, indent, encoding, EOL, language, theme
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    ui.spacing_mut().item_spacing.x = 12.0;
-
-                    let theme_resp = ui.add(
-                        egui::Label::new(RichText::new(&state.theme.name).size(11.0).color(bar_fg))
-                            .sense(Sense::click()),
-                    );
-                    if theme_resp.on_hover_text("Change Color Theme").clicked() {
-                        pending_cmd = Some("workbench.action.selectTheme");
-                    }
-
-                    if let Some(doc) = state.active_doc() {
-                        let pos = doc.cursor_position();
-                        ui.label(
-                            RichText::new(doc.language.display_name()).size(11.5).color(bar_fg),
-                        );
-                        ui.label(RichText::new(doc.line_ending().label()).size(11.5).color(bar_fg));
-                        ui.label(RichText::new(doc.encoding.label()).size(11.5).color(bar_fg));
-                        let indent = if doc.insert_spaces {
-                            format!("Spaces: {}", doc.tab_size)
-                        } else {
-                            format!("Tab Size: {}", doc.tab_size)
-                        };
-                        ui.label(RichText::new(indent).size(11.5).color(bar_fg));
-                        let sel_info = if doc.cursors.len() > 1 {
-                            format!(
-                                "Ln {}, Col {} ({} cursors)",
-                                pos.line + 1,
-                                pos.character + 1,
-                                doc.cursors.len()
-                            )
-                        } else {
-                            format!("Ln {}, Col {}", pos.line + 1, pos.character + 1)
-                        };
-                        ui.label(RichText::new(sel_info).size(11.5).color(bar_fg));
-                    } else {
-                        ui.label(
-                            RichText::new(format!("VSRustium v{}", env!("CARGO_PKG_VERSION")))
-                                .size(11.0)
-                                .color(bar_fg.linear_multiply(0.8)),
-                        );
-                    }
-                });
-            });
-        });
-
-    if open_problems {
-        state.panel_visible = true;
-        state.active_panel_tab = PanelTab::Problems;
+fn item(ui: &mut Ui, icon: Option<char>, text: &str, color: Color32) -> Response {
+    let galley = ui.painter().layout_no_wrap(text.into(), FontId::proportional(12.), color);
+    let gap = if icon.is_some() && !text.is_empty() { 4. } else { 0. };
+    let width = 12. + galley.size().x.ceil() + if icon.is_some() { 14. + gap } else { 0. };
+    let (r, resp) = ui.allocate_exact_size(vec2(width, 22.), Sense::click());
+    if resp.hovered() {
+        ui.painter().rect_filled(r, 0, color.gamma_multiply(0.13));
     }
-    if let Some(cmd) = pending_cmd {
-        execute_command(state, &ctx, cmd);
+    let mut x = r.left() + 6.;
+    if let Some(icon) = icon {
+        icons::codicon(ui.painter(), pos2(x + 7., r.center().y), icon, 14., color);
+        x += 14. + gap;
+    }
+    ui.painter().galley(pos2(x, r.center().y - galley.size().y / 2.), galley, color);
+    resp.on_hover_cursor(egui::CursorIcon::PointingHand)
+}
+
+fn picker(ui: &Ui, response: Response, title: &str, contents: impl FnOnce(&mut Ui)) {
+    let id = response.id.with(title);
+    if response.clicked() {
+        ui.memory_mut(|m| m.toggle_popup(id));
+    }
+    egui::popup_above_or_below_widget(
+        ui,
+        id,
+        &response.on_hover_text(title),
+        egui::AboveOrBelow::Above,
+        egui::PopupCloseBehavior::CloseOnClick,
+        |ui| {
+            ui.set_width(220.);
+            ui.label(egui::RichText::new(title).size(12.).strong());
+            ui.separator();
+            egui::ScrollArea::vertical().max_height(310.).show(ui, contents);
+        },
+    );
+}
+
+fn change_language(state: &mut VsrAppState, language: LanguageId) {
+    let Some(doc) = state.active_doc_mut() else { return };
+    if doc.language == language {
+        return;
+    }
+    let old = doc.language;
+    doc.language = language;
+    doc.diagnostics.clear();
+    let id = doc.id;
+    let file = doc.path.clone().map(|p| (p, doc.version, doc.buffer.text()));
+    state.highlighter.remove_document(id);
+    state.invalidate_snippet_session();
+    state.signature_help = None;
+    state.completion_popup = Default::default();
+    state.hover_popup = None;
+    if let Some((path, version, text)) = file {
+        state.lsp_host.did_close(&path, old);
+        state.lsp_host.ensure_started(language);
+        state.lsp_host.did_open(&path, language, version as i32, text);
+    }
+}
+
+fn editor_items(ui: &mut Ui, state: &mut VsrAppState, fg: Color32) {
+    let Some(doc) = state.active_doc() else { return };
+    let language = doc.language;
+    let position = doc.cursor_position();
+    let selections: usize = doc.cursors.iter().map(|c| c.len_chars()).sum();
+    let mut location = format!("Ln {}, Col {}", position.line + 1, position.character + 1);
+    if doc.cursors.len() > 1 {
+        location = format!("{} selections", doc.cursors.len());
+    }
+    if selections > 0 {
+        location.push_str(&format!(" ({selections} selected)"));
+    }
+    let encoding = doc.encoding;
+    let ending = doc.line_ending();
+    let indent = if doc.insert_spaces { "Spaces" } else { "Tab Size" };
+    let indent = format!("{indent}: {}", doc.tab_size);
+    let width = ui.available_width();
+    let label = item(ui, Some('\u{eac4}'), language.display_name(), fg);
+    picker(ui, label, "Select Language Mode", |ui| {
+        for &lang in crate::theme::ALL_LANGUAGES {
+            if ui.selectable_label(lang == language, lang.display_name()).clicked() {
+                change_language(state, lang);
+            }
+        }
+    });
+    if width > 395. {
+        let eol = item(ui, None, ending.label(), fg);
+        picker(ui, eol, "Select End of Line Sequence", |ui| {
+            for mode in [LineEnding::Lf, LineEnding::Crlf] {
+                if ui.selectable_label(mode == ending, mode.label()).clicked() {
+                    if let Some(doc) = state.active_doc_mut() {
+                        doc.set_line_ending(mode);
+                    }
+                }
+            }
+        });
+        let enc = item(ui, None, encoding.label(), fg);
+        picker(ui, enc, "Select Encoding for Saving", |ui| {
+            for mode in [EncodingInfo::Utf8, EncodingInfo::Utf8Bom] {
+                if ui.selectable_label(mode == encoding, mode.label()).clicked() {
+                    if let Some(doc) = state.active_doc_mut() {
+                        doc.encoding = mode;
+                    }
+                }
+            }
+        });
+    }
+    if width > 480. {
+        let tab = item(ui, None, &indent, fg);
+        picker(ui, tab, "Select Indentation", |ui| {
+            if let Some(doc) = state.active_doc_mut() {
+                ui.selectable_value(&mut doc.insert_spaces, true, "Indent Using Spaces");
+                ui.selectable_value(&mut doc.insert_spaces, false, "Indent Using Tabs");
+                ui.separator();
+                for n in 1..=8 {
+                    ui.selectable_value(&mut doc.tab_size, n, format!("Tab Size: {n}"));
+                }
+            }
+        });
+    }
+    if ui.available_width() > 120.
+        && item(ui, None, &location, fg).on_hover_text("Go to Line/Column (Ctrl+G)").clicked()
+    {
+        execute_command(state, ui.ctx(), "workbench.action.gotoLine");
+    }
+}
+
+/// Render exactly 22 points, with the editor items right-aligned.
+pub fn show(state: &mut VsrAppState, ui: &mut Ui) {
+    let p = &state.palette;
+    let fg = p.status_bar_fg;
+    let bg =
+        if state.workspace_root.is_some() { p.status_bar_bg } else { p.status_bar_no_folder_bg };
+    let (_, bar) = ui.allocate_space(vec2(ui.available_width(), 22.));
+    ui.painter().rect_filled(bar, 0, bg);
+    ui.painter().hline(
+        bar.x_range(),
+        bar.top() + 0.5,
+        egui::Stroke::new(1.0_f32, p.status_bar_border),
+    );
+    let local = Rect::from_min_size(bar.min, vec2(34., bar.height()));
+    let left_start = pos2(local.right() + 3., bar.top());
+    let local_resp = ui.interact(local, ui.id().with("workspace"), Sense::click());
+    ui.painter().rect_filled(
+        local,
+        0,
+        if local_resp.hovered() { p.focus_border } else { p.accent },
+    );
+    icons::codicon(ui.painter(), local.center(), '\u{eb3a}', 16., p.accent_foreground);
+    picker(ui, local_resp, "Workspace", |ui| {
+        if ui.button("Open Folder…").clicked() {
+            execute_command(state, ui.ctx(), "workbench.action.files.openFolder");
+        }
+        let mut open = None;
+        for folder in state.recent_workspaces.entries().iter().take(10) {
+            if ui
+                .selectable_label(state.workspace_root.as_ref() == Some(&folder.path), &folder.name)
+                .on_hover_text(folder.path.display().to_string())
+                .clicked()
+            {
+                open = Some(folder.path.clone());
+            }
+        }
+        if let Some(folder) = open {
+            state.open_folder(&folder);
+        }
+    });
+    let mut left = ui.new_child(
+        egui::UiBuilder::new()
+            .id_salt("left")
+            .max_rect(Rect::from_min_max(left_start, bar.max))
+            .layout(egui::Layout::left_to_right(egui::Align::Center)),
+    );
+    left.spacing_mut().item_spacing.x = 0.;
+    if let Some(branch) = &state.git_status.branch {
+        let mut label: String = branch.chars().take(24).collect();
+        if label.len() < branch.len() {
+            label.push('…');
+        }
+        if !state.git_status.is_clean() {
+            label.push('*');
+        }
+        let response = item(&mut left, Some('\u{ea68}'), &label, fg);
+        picker(&left, response, "Switch Branch", |ui| {
+            for b in state.git_branches.iter().filter(|b| !b.is_remote) {
+                if ui.selectable_label(b.is_current, &b.name).clicked() && !b.is_current {
+                    spawn_git_op(state, GitOp::Checkout(b.name.clone()));
+                }
+            }
+            if ui.button("Show Source Control").clicked() {
+                execute_command(state, ui.ctx(), "workbench.view.scm");
+            }
+        });
+        let git = &state.git_status;
+        let counts = if git.ahead + git.behind > 0 {
+            format!("{}↓ {}↑", git.behind, git.ahead)
+        } else {
+            String::new()
+        };
+        if item(&mut left, Some('\u{ea77}'), &counts, fg)
+            .on_hover_text("Refresh Source Control")
+            .clicked()
+        {
+            state.spawn_git_status();
+        }
+    }
+    let (errors, warnings) = state.total_diagnostics();
+    let err = item(&mut left, Some('\u{ea87}'), &errors.to_string(), fg)
+        .on_hover_text("Show Problems (Ctrl+Shift+M)");
+    let warn = item(&mut left, Some('\u{ea6c}'), &warnings.to_string(), fg)
+        .on_hover_text("Show Problems (Ctrl+Shift+M)");
+    if err.clicked() || warn.clicked() {
+        execute_command(state, ui.ctx(), "workbench.actions.view.problems");
+    }
+    if let Some(server) = state.active_doc().and_then(|d| state.lsp_states.get(&d.language)) {
+        let tooltip = match server {
+            LspServerState::Running { server_name } => Some(server_name.as_str()),
+            LspServerState::Starting => Some("Starting language server…"),
+            LspServerState::Failed { error } => Some(error.as_str()),
+            _ => None,
+        };
+        if let Some(tip) = tooltip {
+            if item(&mut left, Some('\u{eba2}'), "", fg).on_hover_text(tip).clicked() {
+                state.panel_visible = true;
+                state.active_panel_tab = PanelTab::Output;
+            }
+        }
+    }
+    let mut right = ui.new_child(
+        egui::UiBuilder::new()
+            .id_salt("right")
+            .max_rect(Rect::from_min_max(
+                pos2(left.cursor().left() + 4., bar.top()),
+                bar.max - vec2(5., 0.),
+            ))
+            .layout(egui::Layout::right_to_left(egui::Align::Center)),
+    );
+    right.spacing_mut().item_spacing.x = 0.;
+    let bell = item(
+        &mut right,
+        Some(if state.status_toast.is_some() { '\u{eb9a}' } else { '\u{eaa2}' }),
+        "",
+        fg,
+    );
+    picker(&right, bell, "Notifications", |ui| {
+        let logs = state.log_buffer.snapshot();
+        let mut messages = logs.iter().rev().filter(|l| l.target == "notify").take(20).peekable();
+        if messages.peek().is_none() {
+            ui.label("No new notifications");
+        }
+        for entry in messages {
+            ui.label(egui::RichText::new(&entry.timestamp).weak().small());
+            ui.label(&entry.message);
+            ui.separator();
+        }
+        if ui.button("Show Output").clicked() {
+            state.panel_visible = true;
+            state.active_panel_tab = PanelTab::Output;
+        }
+    });
+    editor_items(&mut right, state, fg);
+    if let Some(toast) = &state.status_toast {
+        let rect = Rect::from_min_max(left.cursor().left_top(), right.cursor().right_bottom());
+        if rect.width() > 20. {
+            ui.painter_at(rect).text(
+                rect.left_center(),
+                Align2::LEFT_CENTER,
+                &toast.message,
+                FontId::proportional(12.),
+                fg,
+            );
+        }
+        ui.ctx().request_repaint_after(
+            toast.expires_at.saturating_duration_since(std::time::Instant::now()),
+        );
     }
 }

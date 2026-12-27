@@ -17,7 +17,7 @@ use vsr_git::GitFileState;
 use vsr_syntax::HighlightKind;
 
 /// Every [`LanguageId`] variant, for pre-resolving semantic token colors.
-const ALL_LANGUAGES: &[LanguageId] = &[
+pub(crate) const ALL_LANGUAGES: &[LanguageId] = &[
     LanguageId::Rust,
     LanguageId::TypeScript,
     LanguageId::JavaScript,

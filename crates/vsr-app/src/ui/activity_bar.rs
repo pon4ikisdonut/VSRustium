@@ -1,152 +1,143 @@
-//! 48px vertical Activity Bar matching Visual Studio Code.
-
-use egui::{
-    pos2, vec2, Align, Align2, Color32, CornerRadius, FontId, Layout, Rect, Sense, Stroke, Ui,
-};
+//! Workbench view switcher with a fixed 48-point icon rail.
 
 use crate::actions::{execute_command, toggle_activity_view};
 use crate::state::{ActivityView, VsrAppState};
 use crate::ui::icons;
+use egui::{pos2, vec2, Align2, FontId, Rect, Sense, Ui};
 
-/// Width of the Activity Bar in logical pixels.
 pub const ACTIVITY_BAR_WIDTH: f32 = 48.0;
 
-/// Renders the left vertical Activity Bar.
 pub fn show(state: &mut VsrAppState, ui: &mut Ui) {
-    let p = state.palette.clone();
-    let ctx = ui.ctx().clone();
-    let git_badge = state.git_status.total_changes();
-    let mut pending_view: Option<ActivityView> = None;
-    let mut pending_cmd: Option<&'static str> = None;
-
-    egui::Frame::new()
-        .fill(p.activity_bar_bg)
-        .stroke(Stroke::new(1.0_f32, p.activity_bar_border))
-        .inner_margin(egui::Margin::ZERO)
-        .show(ui, |ui| {
-            ui.set_width(ACTIVITY_BAR_WIDTH);
-            ui.with_layout(Layout::top_down(Align::Center), |ui| {
-                ui.spacing_mut().item_spacing.y = 0.0;
-
-                let items: &[(ActivityView, &str, usize)] = &[
-                    (ActivityView::Explorer, "Explorer (Ctrl+Shift+E)", 0),
-                    (ActivityView::Search, "Search (Ctrl+Shift+F)", 0),
-                    (ActivityView::SourceControl, "Source Control (Ctrl+Shift+G)", git_badge),
-                    (ActivityView::Debug, "Run and Debug (Ctrl+Shift+D)", 0),
-                    (ActivityView::Extensions, "Extensions (Ctrl+Shift+X)", 0),
-                ];
-
-                for &(view, tooltip, badge) in items {
-                    let is_active = state.sidebar_visible && state.active_view == view;
-                    let (rect, resp) =
-                        ui.allocate_exact_size(vec2(ACTIVITY_BAR_WIDTH, 48.0), Sense::click());
-                    let fg = if is_active || resp.hovered() {
-                        p.activity_bar_fg
-                    } else {
-                        p.activity_bar_inactive_fg
-                    };
-
-                    if is_active {
-                        let bar = Rect::from_min_max(
-                            rect.left_top(),
-                            pos2(rect.left() + 2.0, rect.bottom()),
-                        );
-                        ui.painter().rect_filled(
-                            bar,
-                            CornerRadius::ZERO,
-                            p.activity_bar_active_border,
-                        );
-                    }
-
-                    let icon_rect = rect.shrink(12.0);
-                    match view {
-                        ActivityView::Explorer => {
-                            icons::draw_explorer_icon(ui.painter(), icon_rect, fg);
-                        }
-                        ActivityView::Search => {
-                            icons::draw_search_icon(ui.painter(), icon_rect, fg);
-                        }
-                        ActivityView::SourceControl => {
-                            icons::draw_git_icon(ui.painter(), icon_rect, fg);
-                        }
-                        ActivityView::Debug => {
-                            icons::draw_debug_icon(ui.painter(), icon_rect, fg);
-                        }
-                        ActivityView::Extensions => {
-                            icons::draw_extensions_icon(ui.painter(), icon_rect, fg);
-                        }
-                    }
-
-                    if badge > 0 {
-                        let label = if badge > 99 { "99+".to_owned() } else { badge.to_string() };
-                        let bw = (label.len() as f32 * 6.5 + 7.0).max(16.0);
-                        let badge_rect = Rect::from_center_size(
-                            pos2(rect.right() - 13.0, rect.bottom() - 13.0),
-                            vec2(bw, 15.0),
-                        );
-                        ui.painter().rect_filled(badge_rect, CornerRadius::same(8), p.badge_bg);
-                        ui.painter().text(
-                            badge_rect.center(),
-                            Align2::CENTER_CENTER,
-                            label,
-                            FontId::proportional(9.5),
-                            p.badge_fg,
-                        );
-                    }
-
-                    if resp.on_hover_text(tooltip).clicked() {
-                        pending_view = Some(view);
+    let p = &state.palette;
+    let (_, bar) = ui.allocate_space(ui.available_size());
+    let painter = ui.painter_at(bar);
+    painter.rect_filled(bar, 0, p.activity_bar_bg);
+    painter.vline(
+        bar.right() - 0.5,
+        bar.y_range(),
+        egui::Stroke::new(1.0_f32, p.activity_bar_border),
+    );
+    let slot = bar.height().min(7. * 48.) / 7.;
+    let mut pending = None;
+    let views = [
+        (
+            ActivityView::Explorer,
+            '\u{eaf0}',
+            "Explorer (Ctrl+Shift+E)",
+            state.tabs.iter().filter(|t| t.is_dirty()).count(),
+        ),
+        (ActivityView::Search, '\u{ea6d}', "Search (Ctrl+Shift+F)", 0),
+        (
+            ActivityView::SourceControl,
+            '\u{ea68}',
+            "Source Control (Ctrl+Shift+G)",
+            state.git_status.total_changes(),
+        ),
+        (ActivityView::Debug, '\u{eb91}', "Run and Debug (Ctrl+Shift+D)", 0),
+        (ActivityView::Extensions, '\u{eae6}', "Extensions (Ctrl+Shift+X)", 0),
+    ];
+    for (i, (view, glyph, tip, count)) in views.into_iter().enumerate() {
+        let rect =
+            Rect::from_min_size(bar.min + vec2(0., slot * i as f32), vec2(bar.width(), slot));
+        let resp = ui
+            .interact(rect, ui.id().with(i), Sense::click())
+            .on_hover_cursor(egui::CursorIcon::PointingHand);
+        let active = state.sidebar_visible && view == state.active_view;
+        if active {
+            painter.rect_filled(
+                Rect::from_min_size(rect.min, vec2(2., slot)),
+                0,
+                p.activity_bar_active_border,
+            );
+        }
+        let color =
+            if active || resp.hovered() { p.activity_bar_fg } else { p.activity_bar_inactive_fg };
+        icons::codicon(&painter, rect.center(), glyph, 24., color);
+        if count > 0 {
+            let text = if count > 99 { "99+".to_owned() } else { count.to_string() };
+            let size = vec2((text.len() as f32 * 6. + 7.).max(16.), 16.);
+            let badge =
+                Rect::from_min_size(pos2(rect.right() - 5. - size.x, rect.center().y + 1.), size);
+            painter.rect_filled(badge, 8, p.badge_bg);
+            painter.text(
+                badge.center(),
+                Align2::CENTER_CENTER,
+                text,
+                FontId::proportional(11.),
+                p.badge_fg,
+            );
+        }
+        if resp.on_hover_text(tip).clicked() {
+            pending = Some(view);
+        }
+    }
+    let mut command = None;
+    for (index, glyph, tip, items) in [
+        (
+            2.,
+            '\u{eb99}',
+            "Accounts & Profiles",
+            &[
+                ("Default Profile", "workbench.action.openSettings"),
+                ("Open User Settings (JSON)", "workbench.action.openSettingsJson"),
+                ("Keyboard Shortcuts", "workbench.action.openGlobalKeybindings"),
+            ][..],
+        ),
+        (
+            1.,
+            '\u{eb51}',
+            "Manage",
+            &[
+                ("Command Palette…    Ctrl+Shift+P", "workbench.action.showCommands"),
+                ("Settings    Ctrl+,", "workbench.action.openSettings"),
+                ("Keyboard Shortcuts    Ctrl+K Ctrl+S", "workbench.action.openGlobalKeybindings"),
+                ("Color Theme    Ctrl+K Ctrl+T", "workbench.action.selectTheme"),
+                ("About VSRustium", "workbench.action.showAboutDialog"),
+            ][..],
+        ),
+    ] {
+        let rect = Rect::from_min_size(
+            pos2(bar.left(), bar.bottom() - index * slot),
+            vec2(bar.width(), slot),
+        );
+        let id = ui.id().with(tip);
+        let resp =
+            ui.interact(rect, id, Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand);
+        let popup = id.with("menu");
+        if resp.clicked() || resp.secondary_clicked() {
+            ui.memory_mut(|m| m.toggle_popup(popup));
+        }
+        let active = resp.hovered() || ui.memory(|m| m.is_popup_open(popup));
+        icons::codicon(
+            &painter,
+            rect.center(),
+            glyph,
+            24.,
+            if active { p.activity_bar_fg } else { p.activity_bar_inactive_fg },
+        );
+        egui::popup_above_or_below_widget(
+            ui,
+            popup,
+            &resp.on_hover_text(tip),
+            egui::AboveOrBelow::Above,
+            egui::PopupCloseBehavior::CloseOnClick,
+            |ui| {
+                ui.set_min_width(215.);
+                for &(text, cmd) in items {
+                    if ui.selectable_label(false, text).clicked() {
+                        command = Some(cmd);
                     }
                 }
-
-                // Push Manage/Settings gear icon to the bottom
-                let remaining = ui.available_height();
-                if remaining > 48.0 {
-                    ui.add_space(remaining - 48.0);
-                }
-
-                let (gear_rect, gear_resp) =
-                    ui.allocate_exact_size(vec2(ACTIVITY_BAR_WIDTH, 48.0), Sense::click());
-                let gear_fg = if gear_resp.hovered() {
-                    p.activity_bar_fg
-                } else {
-                    p.activity_bar_inactive_fg
-                };
-                icons::draw_gear_icon(ui.painter(), gear_rect.shrink(12.0), gear_fg);
-                gear_resp.context_menu(|ui| {
-                    if ui.button("Command Palette...   Ctrl+Shift+P").clicked() {
-                        pending_cmd = Some("workbench.action.showCommands");
-                        ui.close_menu();
-                    }
-                    if ui.button("Settings             Ctrl+,").clicked() {
-                        pending_cmd = Some("workbench.action.openSettings");
-                        ui.close_menu();
-                    }
-                    if ui.button("Color Theme...").clicked() {
-                        pending_cmd = Some("workbench.action.selectTheme");
-                        ui.close_menu();
-                    }
-                    if ui.button("Keyboard Shortcuts").clicked() {
-                        pending_cmd = Some("workbench.action.openGlobalKeybindings");
-                        ui.close_menu();
-                    }
-                });
-                if gear_resp.on_hover_text("Manage / Settings (Ctrl+,)").clicked() {
-                    pending_cmd = Some("workbench.action.openSettings");
-                }
-
-                // Subtle separator right edge
-                let _ = Color32::TRANSPARENT;
-            });
-        });
-
-    if let Some(view) = pending_view {
+            },
+        );
+    }
+    if let Some(view) = pending {
         toggle_activity_view(state, view);
         if view == ActivityView::SourceControl {
             state.spawn_git_status();
         }
     }
-    if let Some(cmd) = pending_cmd {
-        execute_command(state, &ctx, cmd);
+    if let Some(command) = command {
+        execute_command(state, ui.ctx(), command);
     }
 }
