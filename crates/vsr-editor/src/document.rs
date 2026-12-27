@@ -11,15 +11,17 @@ use vsr_core::{Diagnostic, DocumentId, LanguageId, LineEnding, Position, Range, 
 use crate::brackets::{find_matching_bracket, BracketMatch};
 use crate::buffer::{normalize_line_endings, TextBuffer};
 use crate::cursor::{
-    auto_close_pair, build_dedent_ops, build_duplicate_lines_down_ops, build_indent_ops,
-    build_move_lines_down_ops, build_move_lines_up_ops, build_toggle_comment_ops,
+    auto_close_pair, build_dedent_ops, build_delete_lines_ops, build_duplicate_lines_down_ops,
+    build_indent_ops, build_join_lines_ops, build_move_lines_down_ops, build_move_lines_up_ops,
+    build_toggle_block_comment_ops, build_toggle_comment_ops, build_transform_case_ops,
     comment_prefix_for_language, is_closing_delim, line_leading_indent, next_word_boundary,
-    normalize_cursors, prev_word_boundary, word_range_at, Cursor,
+    normalize_cursors, prev_word_boundary, selected_line_ranges, word_range_at, CaseTransform,
+    Cursor,
 };
 use crate::error::Result;
 use crate::find::{FindEngine, FindMatch, FindOptions};
 use crate::folding::{compute_folding_ranges, FoldRange};
-use crate::history::{EditGroup, EditOp, UndoHistory};
+use crate::history::{EditGroup, EditOp, PendingSyntaxEdit, UndoHistory};
 use crate::utf8_decoder::{decode_utf8_lossy, BomPolicy, UTF8_BOM};
 
 /// Line-level Git gutter marker.
@@ -103,6 +105,8 @@ pub struct EditorDocument {
     pub auto_closing_brackets: bool,
     /// Cached count of malformed UTF-8 sequences encountered when loading the file.
     pub malformed_utf8_count: usize,
+    /// Queued byte-range edits awaiting incremental syntax reparse.
+    pending_syntax_edits: Vec<PendingSyntaxEdit>,
 }
 
 impl EditorDocument {
@@ -127,6 +131,7 @@ impl EditorDocument {
             insert_spaces: true,
             auto_closing_brackets: true,
             malformed_utf8_count: 0,
+            pending_syntax_edits: Vec::new(),
         }
     }
 
@@ -162,6 +167,7 @@ impl EditorDocument {
             insert_spaces: true,
             auto_closing_brackets: true,
             malformed_utf8_count: 0,
+            pending_syntax_edits: Vec::new(),
         }
     }
 
@@ -221,21 +227,19 @@ impl EditorDocument {
         }
         let old = self.buffer.text();
         let new = normalize_line_endings(&old, ending);
-        self.buffer.set_line_ending(ending);
         if old != new {
+            let op = EditOp::new(0, old, new);
+            self.pending_syntax_edits.push(PendingSyntaxEdit::from_op(&self.buffer, &op));
+            self.buffer.set_line_ending(ending);
             let before = self.cursors.clone();
             for c in &mut self.cursors {
                 c.clamp(&self.buffer);
             }
             let after = self.cursors.clone();
-            self.history.push(
-                vec![EditOp::new(0, old, new)],
-                before,
-                after,
-                EditGroup::Command,
-                Instant::now(),
-            );
+            self.history.push(vec![op], before, after, EditGroup::Command, Instant::now());
             self.version += 1;
+        } else {
+            self.buffer.set_line_ending(ending);
         }
     }
 
@@ -330,6 +334,16 @@ impl EditorDocument {
         false
     }
 
+    /// Returns and clears queued byte-range edits for incremental syntax reparsing.
+    pub fn take_pending_syntax_edits(&mut self) -> Vec<PendingSyntaxEdit> {
+        std::mem::take(&mut self.pending_syntax_edits)
+    }
+
+    /// Returns `true` if incremental syntax edits are queued since the last drain.
+    pub fn has_pending_syntax_edits(&self) -> bool {
+        !self.pending_syntax_edits.is_empty()
+    }
+
     /// Applies an already-built reverse-ordered batch of [`EditOp`]s as one transaction.
     pub fn apply_ops(&mut self, ops: Vec<EditOp>, new_cursors: Vec<Cursor>, group: EditGroup) {
         if ops.is_empty() || ops.iter().all(EditOp::is_noop) {
@@ -339,6 +353,9 @@ impl EditorDocument {
         }
         let before = self.cursors.clone();
         for op in &ops {
+            if !op.is_noop() {
+                self.pending_syntax_edits.push(PendingSyntaxEdit::from_op(&self.buffer, op));
+            }
             op.apply(&mut self.buffer);
         }
         let mut after = new_cursors;
@@ -663,6 +680,212 @@ impl EditorDocument {
         }
     }
 
+    /// Deletes all lines covered by the active cursor(s) (`Ctrl+Shift+K`).
+    pub fn delete_lines(&mut self) {
+        let (ops, new_cursors) = build_delete_lines_ops(&self.buffer, &self.cursors);
+        if !ops.is_empty() {
+            self.apply_ops(ops, new_cursors, EditGroup::Command);
+        }
+    }
+
+    /// Selects the entire current line (including trailing newline when present).
+    /// Calling again extends the selection through the next line (`Ctrl+L`).
+    pub fn select_line(&mut self) {
+        let total_lines = self.buffer.len_lines();
+        let mut next_cursors = Vec::with_capacity(self.cursors.len());
+        for c in &self.cursors {
+            let start_pos = self.buffer.char_to_pos(c.start());
+            let end_pos = self.buffer.char_to_pos(c.end());
+            let sel_start = self.buffer.line_to_char(start_pos.line);
+            let sel_end = if end_pos.line + 1 < total_lines {
+                self.buffer.line_to_char(end_pos.line + 1)
+            } else {
+                self.buffer.len_chars()
+            };
+            next_cursors.push(Cursor::selection(sel_start, sel_end));
+        }
+        self.cursors = next_cursors;
+        normalize_cursors(&mut self.cursors, &self.buffer);
+        self.history.break_coalesce();
+    }
+
+    /// Inserts an indented blank line immediately below the active line(s) (`Ctrl+Enter`).
+    pub fn insert_line_below(&mut self) {
+        let ending = self.buffer.line_ending().as_str();
+        let ranges = selected_line_ranges(&self.buffer, &self.cursors);
+        let mut ops = Vec::with_capacity(ranges.len());
+        let mut new_cursors = Vec::with_capacity(ranges.len());
+        let mut deltas = Vec::with_capacity(ranges.len());
+
+        for &(_, end_line) in ranges.iter().rev() {
+            let indent = line_leading_indent(&self.buffer, end_line);
+            let insert_at =
+                self.buffer.line_to_char(end_line) + self.buffer.line_len_chars(end_line);
+            let inserted = format!("{ending}{indent}");
+            let len = inserted.chars().count();
+            ops.push(EditOp::insert(insert_at, inserted));
+            new_cursors.push(Cursor::collapsed(insert_at + len));
+            deltas.push(len as isize);
+        }
+
+        deltas.reverse();
+        new_cursors.reverse();
+        let mut cumulative: isize = 0;
+        for (idx, delta) in deltas.iter().enumerate() {
+            new_cursors[idx].anchor =
+                (new_cursors[idx].anchor as isize + cumulative).max(0) as usize;
+            new_cursors[idx].head = (new_cursors[idx].head as isize + cumulative).max(0) as usize;
+            cumulative += *delta;
+        }
+        self.apply_ops(ops, new_cursors, EditGroup::Command);
+    }
+
+    /// Inserts an indented blank line immediately above the active line(s) (`Ctrl+Shift+Enter`).
+    pub fn insert_line_above(&mut self) {
+        let ending = self.buffer.line_ending().as_str();
+        let ranges = selected_line_ranges(&self.buffer, &self.cursors);
+        let mut ops = Vec::with_capacity(ranges.len());
+        let mut new_cursors = Vec::with_capacity(ranges.len());
+        let mut deltas = Vec::with_capacity(ranges.len());
+
+        for &(start_line, _) in ranges.iter().rev() {
+            let indent = line_leading_indent(&self.buffer, start_line);
+            let indent_len = indent.chars().count();
+            let insert_at = self.buffer.line_to_char(start_line);
+            let inserted = format!("{indent}{ending}");
+            let len = inserted.chars().count();
+            ops.push(EditOp::insert(insert_at, inserted));
+            new_cursors.push(Cursor::collapsed(insert_at + indent_len));
+            deltas.push(len as isize);
+        }
+
+        deltas.reverse();
+        new_cursors.reverse();
+        let mut cumulative: isize = 0;
+        for (idx, delta) in deltas.iter().enumerate() {
+            new_cursors[idx].anchor =
+                (new_cursors[idx].anchor as isize + cumulative).max(0) as usize;
+            new_cursors[idx].head = (new_cursors[idx].head as isize + cumulative).max(0) as usize;
+            cumulative += *delta;
+        }
+        self.apply_ops(ops, new_cursors, EditGroup::Command);
+    }
+
+    /// Joins selected lines (or current and next line) with a single space (`Ctrl+J` / Join Lines).
+    pub fn join_lines(&mut self) {
+        let (ops, new_cursors) = build_join_lines_ops(&self.buffer, &self.cursors);
+        if !ops.is_empty() {
+            self.apply_ops(ops, new_cursors, EditGroup::Command);
+        }
+    }
+
+    /// Transforms selected text (or word under caret) to upper, lower, or title case.
+    pub fn transform_case(&mut self, transform: CaseTransform) {
+        let (ops, new_cursors) = build_transform_case_ops(&self.buffer, &self.cursors, transform);
+        if !ops.is_empty() {
+            self.apply_ops(ops, new_cursors, EditGroup::Command);
+        }
+    }
+
+    /// Toggles block comments (`/* ... */` or `<!-- ... -->`) using language delimiters (`Shift+Alt+A`).
+    pub fn toggle_block_comment(&mut self) -> bool {
+        let Some((open, close)) = self.language.block_comment_delimiters() else {
+            return false;
+        };
+        let (ops, new_cursors) =
+            build_toggle_block_comment_ops(&self.buffer, &self.cursors, open, close);
+        if !ops.is_empty() {
+            self.apply_ops(ops, new_cursors, EditGroup::Command);
+        }
+        true
+    }
+
+    /// Applies VS Code save whitespace rules (`files.trimTrailingWhitespace` and
+    /// `files.insertFinalNewline`) as a single undoable edit. Returns `true` if modified.
+    pub fn apply_save_whitespace_rules(
+        &mut self,
+        trim_trailing: bool,
+        insert_final_newline: bool,
+    ) -> bool {
+        if !trim_trailing && !insert_final_newline {
+            return false;
+        }
+        let ending = self.buffer.line_ending().as_str();
+        let mut ops = Vec::new();
+        let mut removed_before_line: Vec<(usize, usize, usize)> = Vec::new(); // (line, new_end_col, removed_len)
+
+        if trim_trailing {
+            let total_lines = self.buffer.len_lines();
+            for line in (0..total_lines).rev() {
+                let content = self.buffer.line_content(line);
+                let trimmed = content.trim_end_matches([' ', '\t']);
+                let trimmed_chars = trimmed.chars().count();
+                let full_chars = content.chars().count();
+                if trimmed_chars < full_chars {
+                    let start = self.buffer.line_to_char(line) + trimmed_chars;
+                    let removed =
+                        self.buffer.slice_chars(start, start + (full_chars - trimmed_chars));
+                    ops.push(EditOp::delete(start, removed));
+                    removed_before_line.push((line, trimmed_chars, full_chars - trimmed_chars));
+                }
+            }
+        }
+
+        // Check whether the buffer will end with a newline after trimming.
+        let total_trimmed: usize = removed_before_line.iter().map(|&(_, _, len)| len).sum();
+        let adjusted_len = self.buffer.len_chars().saturating_sub(total_trimmed);
+        let needs_final_newline = if insert_final_newline && adjusted_len > 0 {
+            let last_line = self.buffer.len_lines().saturating_sub(1);
+            let last_ending = self.buffer.line_ending_of(last_line);
+            let last_content = self.buffer.line_content(last_line);
+            let last_trimmed_non_empty = if trim_trailing {
+                !last_content.trim_end_matches([' ', '\t']).is_empty()
+            } else {
+                !last_content.is_empty()
+            };
+            // If the last line becomes empty after trimming and there is a previous
+            // line, ropey guarantees the previous line ends with a line terminator.
+            last_trimmed_non_empty && last_ending.is_empty()
+        } else {
+            false
+        };
+        if needs_final_newline {
+            ops.push(EditOp::insert(adjusted_len, ending));
+        }
+
+        if ops.is_empty() {
+            return false;
+        }
+
+        removed_before_line.reverse();
+        let new_cursors = self
+            .cursors
+            .iter()
+            .map(|c| {
+                let adjust = |idx: usize| -> usize {
+                    let pos = self.buffer.char_to_pos(idx);
+                    let mut delta = 0usize;
+                    for &(line, new_end_col, rem) in &removed_before_line {
+                        if line < pos.line {
+                            delta += rem;
+                        } else if line == pos.line && pos.character > new_end_col {
+                            delta += (pos.character - new_end_col).min(rem);
+                        }
+                    }
+                    idx.saturating_sub(delta)
+                };
+                Cursor {
+                    anchor: adjust(c.anchor),
+                    head: adjust(c.head),
+                    preferred_col: c.preferred_col,
+                }
+            })
+            .collect();
+
+        self.apply_ops(ops, new_cursors, EditGroup::Command);
+        true
+    }
+
     /// Moves cursors left by one char (or one word if `word` is true).
     pub fn move_left(&mut self, extend: bool, word: bool) {
         for c in &mut self.cursors {
@@ -736,7 +959,8 @@ impl EditorDocument {
 
     /// Undoes the last transaction. Returns `true` if state changed.
     pub fn undo(&mut self) -> bool {
-        if let Some(restore) = self.history.undo(&mut self.buffer) {
+        if let Some((restore, edits)) = self.history.undo_with_edits(&mut self.buffer) {
+            self.pending_syntax_edits.extend(edits);
             self.cursors = restore;
             normalize_cursors(&mut self.cursors, &self.buffer);
             self.version += 1;
@@ -748,7 +972,8 @@ impl EditorDocument {
 
     /// Redoes the last undone transaction. Returns `true` if state changed.
     pub fn redo(&mut self) -> bool {
-        if let Some(restore) = self.history.redo(&mut self.buffer) {
+        if let Some((restore, edits)) = self.history.redo_with_edits(&mut self.buffer) {
+            self.pending_syntax_edits.extend(edits);
             self.cursors = restore;
             normalize_cursors(&mut self.cursors, &self.buffer);
             self.version += 1;

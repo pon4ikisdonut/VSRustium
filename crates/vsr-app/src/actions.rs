@@ -53,8 +53,16 @@ pub fn execute_command(state: &mut VsrAppState, ctx: &Context, command_id: &str)
         }
         "workbench.action.closeActiveEditor" => {
             if let Some(id) = state.active_tab {
-                state.close_tab(id);
+                state.request_close_tab(id);
             }
+        }
+        "workbench.action.closeOtherEditors" => {
+            if let Some(id) = state.active_tab {
+                state.close_other_tabs(id);
+            }
+        }
+        "workbench.action.closeSavedEditors" => {
+            state.close_saved_tabs();
         }
         "workbench.action.closeAllEditors" => {
             let ids: Vec<u64> = state.tabs.iter().map(|t| t.id).collect();
@@ -157,18 +165,88 @@ pub fn execute_command(state: &mut VsrAppState, ctx: &Context, command_id: &str)
                 doc.toggle_line_comment();
             }
         }
-        "editor.action.formatDocument" => {
+        "editor.action.blockComment" => {
             if let Some(doc) = state.active_doc_mut() {
-                let text = doc.buffer.text();
-                let formatted = text.lines().map(|l| l.trim_end()).collect::<Vec<_>>().join("\n");
-                let with_nl = if text.ends_with('\n') || formatted.is_empty() {
-                    format!("{formatted}\n")
+                doc.toggle_block_comment();
+            }
+        }
+        "editor.action.deleteLines" => {
+            if let Some(doc) = state.active_doc_mut() {
+                doc.delete_lines();
+            }
+        }
+        "editor.action.selectLine" => {
+            if let Some(doc) = state.active_doc_mut() {
+                doc.select_line();
+            }
+        }
+        "editor.action.insertLineAfter" => {
+            if let Some(doc) = state.active_doc_mut() {
+                doc.insert_line_below();
+            }
+        }
+        "editor.action.insertLineBefore" => {
+            if let Some(doc) = state.active_doc_mut() {
+                doc.insert_line_above();
+            }
+        }
+        "editor.action.joinLines" => {
+            if let Some(doc) = state.active_doc_mut() {
+                doc.join_lines();
+            }
+        }
+        "editor.action.transformToUppercase" => {
+            if let Some(doc) = state.active_doc_mut() {
+                doc.transform_case(vsr_editor::CaseTransform::Upper);
+            }
+        }
+        "editor.action.transformToLowercase" => {
+            if let Some(doc) = state.active_doc_mut() {
+                doc.transform_case(vsr_editor::CaseTransform::Lower);
+            }
+        }
+        "editor.action.addSelectionToNextFindMatch" => {
+            if let Some(doc) = state.active_doc_mut() {
+                doc.add_next_occurrence();
+            }
+        }
+        "editor.action.triggerSuggest" => {
+            if let Some(doc) = state.active_doc() {
+                if let Some(path) = &doc.path {
+                    let pos = doc.cursor_position();
+                    let lang = doc.language;
+                    let p = path.clone();
+                    state.lsp_host.ensure_started(lang);
+                    state.lsp_host.request_completion(&p, lang, pos);
+                }
+            }
+        }
+        "editor.action.formatDocument" => {
+            let lsp_dispatched = if let Some(doc) = state.active_doc() {
+                if let Some(path) = &doc.path {
+                    if state.lsp_host.client(doc.language).is_some() {
+                        let p = path.clone();
+                        state.lsp_host.request_formatting(
+                            &p,
+                            doc.language,
+                            doc.tab_size as u32,
+                            doc.insert_spaces,
+                        );
+                        true
+                    } else {
+                        false
+                    }
                 } else {
-                    formatted
-                };
-                if with_nl != text {
-                    doc.replace_all_text(&with_nl);
-                    state.toast(NotificationLevel::Info, "Formatted whitespace");
+                    false
+                }
+            } else {
+                false
+            };
+            if !lsp_dispatched {
+                if let Some(doc) = state.active_doc_mut() {
+                    if doc.apply_save_whitespace_rules(true, true) {
+                        state.toast(NotificationLevel::Info, "Formatted whitespace");
+                    }
                 }
             }
         }
@@ -224,10 +302,23 @@ pub fn execute_command(state: &mut VsrAppState, ctx: &Context, command_id: &str)
             }
         }
         "editor.action.revealDefinition" => {
-            state.toast(
-                NotificationLevel::Info,
-                "Go to Definition requires an active LSP session (Phase 2 wiring)",
-            );
+            if let Some(doc) = state.active_doc() {
+                if let Some(path) = &doc.path {
+                    if state.lsp_host.client(doc.language).is_some() {
+                        let p = path.clone();
+                        state.lsp_host.request_goto_definition(
+                            &p,
+                            doc.language,
+                            doc.cursor_position(),
+                        );
+                    } else {
+                        state.toast(
+                            NotificationLevel::Info,
+                            "No running LSP server for this language",
+                        );
+                    }
+                }
+            }
         }
         "git.refresh" => {
             state.spawn_git_status();
@@ -240,16 +331,29 @@ pub fn execute_command(state: &mut VsrAppState, ctx: &Context, command_id: &str)
         }
         "git.commit" => {
             let msg = state.git_commit_message.trim().to_owned();
-            if msg.is_empty() {
+            if state.git_amend {
+                let opt = if msg.is_empty() { None } else { Some(msg) };
+                state.git_commit_message.clear();
+                spawn_git_op(state, GitOp::Amend(opt));
+            } else if msg.is_empty() {
                 state.toast(NotificationLevel::Warning, "Enter a commit message first");
             } else {
                 state.git_commit_message.clear();
                 spawn_git_op(state, GitOp::Commit(msg));
             }
         }
+        "git.fetch" => spawn_git_op(state, GitOp::Fetch),
+        "git.pull" => spawn_git_op(state, GitOp::Pull),
+        "git.push" => spawn_git_op(state, GitOp::Push),
+        "git.stash" => spawn_git_op(state, GitOp::StashPush(None)),
+        "git.stashPop" => spawn_git_op(state, GitOp::StashPop),
         "workbench.action.quit" => {
-            state.should_quit = true;
-            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            if state.has_dirty_tabs() {
+                state.overlay = Overlay::ConfirmQuit;
+            } else {
+                state.should_quit = true;
+                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            }
         }
         other => {
             state.toast(NotificationLevel::Info, format!("Command not implemented yet: {other}"));
@@ -284,6 +388,13 @@ pub enum GitOp {
     StageAll,
     UnstageAll,
     Commit(String),
+    Amend(Option<String>),
+    Checkout(String),
+    Fetch,
+    Pull,
+    Push,
+    StashPush(Option<String>),
+    StashPop,
 }
 
 /// Executes a Git mutation on the Tokio runtime and notifies the UI thread on completion.
@@ -321,6 +432,37 @@ pub fn spawn_git_op(state: &VsrAppState, op: GitOp) {
                     (true, format!("Committed {short}"))
                 }
                 Err(e) => (false, format!("Commit failed: {e}")),
+            },
+            GitOp::Amend(msg) => match vsr_git::amend_commit(&repo, msg.as_deref()).await {
+                Ok(oid) => {
+                    let short: String = oid.chars().take(7).collect();
+                    (true, format!("Amended {short}"))
+                }
+                Err(e) => (false, format!("Amend failed: {e}")),
+            },
+            GitOp::Checkout(branch) => match vsr_git::checkout_branch(&repo, &branch).await {
+                Ok(()) => (true, format!("Switched to {branch}")),
+                Err(e) => (false, format!("Checkout failed: {e}")),
+            },
+            GitOp::Fetch => match vsr_git::fetch(&repo).await {
+                Ok(_) => (true, "Fetched remotes".to_owned()),
+                Err(e) => (false, format!("Fetch failed: {e}")),
+            },
+            GitOp::Pull => match vsr_git::pull(&repo).await {
+                Ok(_) => (true, "Pulled latest changes".to_owned()),
+                Err(e) => (false, format!("Pull failed: {e}")),
+            },
+            GitOp::Push => match vsr_git::push(&repo).await {
+                Ok(_) => (true, "Pushed to remote".to_owned()),
+                Err(e) => (false, format!("Push failed: {e}")),
+            },
+            GitOp::StashPush(msg) => match vsr_git::stash_push(&repo, msg.as_deref()).await {
+                Ok(_) => (true, "Stashed changes".to_owned()),
+                Err(e) => (false, format!("Stash failed: {e}")),
+            },
+            GitOp::StashPop => match vsr_git::stash_pop(&repo).await {
+                Ok(_) => (true, "Popped stash".to_owned()),
+                Err(e) => (false, format!("Stash pop failed: {e}")),
             },
         };
         let _ = tx.send(AsyncMessage::GitActionDone { ok, message });

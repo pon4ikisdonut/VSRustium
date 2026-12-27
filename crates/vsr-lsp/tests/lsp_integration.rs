@@ -9,8 +9,11 @@ use tracing_subscriber::{
     registry::LookupSpan,
     Layer, Registry,
 };
-use vsr_core::{DiagnosticSeverity, LanguageId, Position};
-use vsr_lsp::{DapLaunchConfig, DapSession, DapState, LspClient, LspStatus, ShutdownOutcome};
+use vsr_core::{DiagnosticSeverity, LanguageId, Position, Range, TextEdit};
+use vsr_lsp::{
+    discover_debug_adapters, extract_hover_text, DapLaunchConfig, DapSession, DapState, LspClient,
+    LspStatus, ShutdownOutcome, TextDocumentSyncKind,
+};
 
 const MOCK_LSP_PY: &str = r#"
 import json, sys
@@ -47,7 +50,10 @@ while True:
     method = msg.get('method')
     msg_id = msg.get('id')
     if method == 'initialize':
-        send_msg({'jsonrpc': '2.0', 'id': msg_id, 'result': {'capabilities': {'hoverProvider': True}}})
+        send_msg({'jsonrpc': '2.0', 'id': msg_id, 'result': {'capabilities': {'hoverProvider': True, 'textDocumentSync': 2}}})
+    elif method == 'textDocument/didChange':
+        # Echo incremental edit count via publishDiagnostics message
+        pass
     elif method == 'textDocument/didOpen':
         uri = msg['params']['textDocument']['uri']
         send_msg({
@@ -65,11 +71,23 @@ while True:
             }
         })
     elif method == 'textDocument/hover':
-        send_msg({'jsonrpc': '2.0', 'id': msg_id, 'result': {'contents': {'kind': 'markdown', 'value': 'mock hover docs'}}})
+        send_msg({'jsonrpc': '2.0', 'id': msg_id, 'result': {'contents': {'kind': 'markdown', 'value': 'mock hover docs   \r\n\r\n\r\nmore'}}})
     elif method == 'textDocument/completion':
         send_msg({'jsonrpc': '2.0', 'id': msg_id, 'result': {'isIncomplete': False, 'items': [{'label': 'mock_fn'}]}})
     elif method == 'textDocument/definition':
         send_msg({'jsonrpc': '2.0', 'id': msg_id, 'result': [{'uri': 'file:///tmp/def.rs', 'range': {'start': {'line': 2, 'character': 0}, 'end': {'line': 2, 'character': 4}}}]})
+    elif method == 'textDocument/formatting':
+        send_msg({'jsonrpc': '2.0', 'id': msg_id, 'result': [{'range': {'start': {'line': 0, 'character': 0}, 'end': {'line': 0, 'character': 12}}, 'newText': 'fn main() {}\n'}]})
+    elif method == 'textDocument/signatureHelp':
+        send_msg({'jsonrpc': '2.0', 'id': msg_id, 'result': {'activeSignature': 0, 'activeParameter': 0, 'signatures': [{'label': 'fn greet(name: &str)', 'parameters': [{'label': 'name: &str'}]}]}})
+    elif method == 'textDocument/references':
+        send_msg({'jsonrpc': '2.0', 'id': msg_id, 'result': [{'uri': 'file:///tmp/main.rs', 'range': {'start': {'line': 0, 'character': 3}, 'end': {'line': 0, 'character': 7}}}]})
+    elif method == 'textDocument/rename':
+        send_msg({'jsonrpc': '2.0', 'id': msg_id, 'result': {'changes': {'file:///tmp/main.rs': [{'range': {'start': {'line': 0, 'character': 3}, 'end': {'line': 0, 'character': 7}}, 'newText': 'entry'}]}}})
+    elif method == 'textDocument/codeAction':
+        send_msg({'jsonrpc': '2.0', 'id': msg_id, 'result': [{'title': 'Fix warning', 'kind': 'quickfix', 'isPreferred': True}]})
+    elif method == 'textDocument/documentSymbol':
+        send_msg({'jsonrpc': '2.0', 'id': msg_id, 'result': [{'name': 'main', 'kind': 12, 'range': {'start': {'line': 0, 'character': 0}, 'end': {'line': 0, 'character': 12}}, 'selectionRange': {'start': {'line': 0, 'character': 3}, 'end': {'line': 0, 'character': 7}}, 'children': []}]})
     elif method == 'shutdown':
         if mode == 'hang':
             import time
@@ -120,6 +138,13 @@ while True:
         body = {'threads': [{'id': 1, 'name': 'main'}]}
     elif cmd == 'stackTrace':
         body = {'stackFrames': [{'id': 10, 'name': 'main', 'line': 3, 'column': 1}]}
+    elif cmd == 'scopes':
+        body = {'scopes': [{'name': 'Locals', 'variablesReference': 100, 'expensive': False}]}
+    elif cmd == 'variables':
+        body = {'variables': [{'name': 'x', 'value': '42', 'type': 'i32', 'variablesReference': 0}]}
+    elif cmd == 'evaluate':
+        expr = msg['arguments']['expression']
+        body = {'result': f'eval:{expr}', 'type': 'str', 'variablesReference': 0}
     send_msg({'seq': seq, 'type': 'response', 'request_seq': req_seq, 'success': True, 'command': cmd, 'body': body})
     seq += 1
     if cmd == 'launch':
@@ -136,10 +161,19 @@ async fn lsp_roundtrip_diagnostics_and_graceful_eof_shutdown() {
     let caps = client.initialize().await.expect("initialize");
     assert_eq!(caps["capabilities"]["hoverProvider"], true);
     assert_eq!(client.status(), LspStatus::Ready);
+    assert_eq!(client.sync_kind(), TextDocumentSyncKind::Incremental);
 
     let mut diag_rx = client.diagnostics_receiver();
     let uri = "file:///tmp/main.rs";
     client.did_open(uri, LanguageId::Rust, 1, "fn main() {}").await.expect("did_open");
+    client
+        .did_change_incremental(
+            uri,
+            2,
+            &[TextEdit::new(Range::new(Position::new(0, 11), Position::new(0, 11)), " ")],
+        )
+        .await
+        .expect("did_change_incremental");
 
     tokio::time::timeout(Duration::from_secs(3), diag_rx.changed())
         .await
@@ -151,7 +185,7 @@ async fn lsp_roundtrip_diagnostics_and_graceful_eof_shutdown() {
     assert_eq!(diags[0].message, "mock warning");
 
     let hover = client.hover(uri, Position::new(0, 1)).await.expect("hover").expect("some hover");
-    assert_eq!(hover.contents, "mock hover docs");
+    assert_eq!(extract_hover_text(&hover), "mock hover docs\n\nmore");
 
     let items = client.completion(uri, Position::new(0, 2)).await.expect("completion");
     assert_eq!(items.len(), 1);
@@ -160,6 +194,39 @@ async fn lsp_roundtrip_diagnostics_and_graceful_eof_shutdown() {
     let locs = client.goto_definition(uri, Position::new(0, 0)).await.expect("definition");
     assert_eq!(locs.len(), 1);
     assert_eq!(locs[0].uri, "file:///tmp/def.rs");
+
+    let fmt_edits = client.formatting(uri, 4, true).await.expect("formatting");
+    assert_eq!(fmt_edits.len(), 1);
+    assert_eq!(fmt_edits[0].new_text, "fn main() {}\n");
+
+    let sig = client
+        .signature_help(uri, Position::new(0, 8))
+        .await
+        .expect("signature_help")
+        .expect("some sig");
+    assert_eq!(sig.signatures[0].label, "fn greet(name: &str)");
+
+    let refs = client.references(uri, Position::new(0, 3), true).await.expect("references");
+    assert_eq!(refs.len(), 1);
+
+    let rename = client
+        .rename(uri, Position::new(0, 3), "entry")
+        .await
+        .expect("rename")
+        .expect("some workspace edit");
+    assert_eq!(rename.changes[uri][0].new_text, "entry");
+
+    let actions = client
+        .code_action(uri, Range::new(Position::new(0, 0), Position::new(0, 5)), &diags)
+        .await
+        .expect("code_action");
+    assert_eq!(actions.len(), 1);
+    assert!(actions[0].is_preferred);
+    assert_eq!(actions[0].title, "Fix warning");
+
+    let symbols = client.document_symbol(uri).await.expect("document_symbol");
+    assert_eq!(symbols.len(), 1);
+    assert_eq!(symbols[0].name, "main");
 
     let outcome = client.shutdown().await.expect("shutdown");
     assert_eq!(outcome, ShutdownOutcome::ExitedGracefully { exit_code: Some(0) });
@@ -217,6 +284,24 @@ async fn dap_session_roundtrip_reuses_framing_codec() {
     let frames = session.stack_trace(1).await.expect("stackTrace");
     assert_eq!(frames.len(), 1);
     assert_eq!(frames[0].name, "main");
+
+    let scopes = session.scopes(10).await.expect("scopes");
+    assert_eq!(scopes.len(), 1);
+    assert_eq!(scopes[0].name, "Locals");
+
+    let vars = session.variables(100).await.expect("variables");
+    assert_eq!(vars.len(), 1);
+    assert_eq!(vars[0].name, "x");
+    assert_eq!(vars[0].value, "42");
+
+    let eval = session.evaluate("x + 1", Some(10), Some("repl")).await.expect("evaluate");
+    assert_eq!(eval.result, "eval:x + 1");
+
+    let adapters = discover_debug_adapters();
+    assert!(adapters.iter().any(|a| a.spec.id == "codelldb"));
+    assert!(adapters.iter().any(|a| a.spec.id == "lldb-dap"));
+    assert!(adapters.iter().any(|a| a.spec.id == "debugpy"));
+    assert!(adapters.iter().any(|a| a.spec.id == "dlv"));
 
     session.shutdown().await.expect("dap shutdown");
     assert_eq!(session.state().await, DapState::Terminated);

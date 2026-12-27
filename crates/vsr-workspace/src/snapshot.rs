@@ -1,0 +1,129 @@
+use crate::error::{Result, WorkspaceError};
+use serde::{Deserialize, Serialize};
+use std::fs;
+use std::io;
+use std::path::Path;
+use std::time::UNIX_EPOCH;
+
+/// Files above this size skip content hashing in [`check_external_modification`] and compare
+/// `(mtime_unix_nanos, size)` only.
+const MAX_HASH_BYTES: u64 = 16 * 1024 * 1024;
+
+/// Fingerprint of a file on disk used to detect external modifications before saving or reloading.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FileSnapshot {
+    /// Last modification timestamp as nanoseconds since the Unix epoch (0 if unavailable).
+    pub mtime_unix_nanos: u128,
+    /// File length in bytes.
+    pub size: u64,
+    /// Deterministic FNV-1a 64-bit hash of the file bytes (`0` when skipped for huge files).
+    pub fnv1a_hash: u64,
+}
+
+/// Outcome of comparing the live file on disk against a previously captured [`FileSnapshot`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ExternalChangeStatus {
+    /// File content matches the captured snapshot.
+    Unchanged,
+    /// File was modified externally; carries the fresh snapshot.
+    Modified(FileSnapshot),
+    /// File no longer exists on disk.
+    Deleted,
+}
+
+impl FileSnapshot {
+    /// Compute a snapshot from already-loaded bytes and an explicit timestamp.
+    pub fn from_bytes(bytes: &[u8], mtime_unix_nanos: u128) -> Self {
+        Self { mtime_unix_nanos, size: bytes.len() as u64, fnv1a_hash: fnv1a_64_bytes(bytes) }
+    }
+
+    /// Capture the current snapshot of `path` on disk.
+    pub fn capture(path: &Path) -> Result<Self> {
+        let meta = fs::metadata(path).map_err(|source| map_io_err(path, source))?;
+        let size = meta.len();
+        let mtime_unix_nanos = meta
+            .modified()
+            .ok()
+            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+            .map_or(0, |d| d.as_nanos());
+
+        let fnv1a_hash = if size <= MAX_HASH_BYTES {
+            let bytes = fs::read(path).map_err(|source| map_io_err(path, source))?;
+            fnv1a_64_bytes(&bytes)
+        } else {
+            0
+        };
+
+        Ok(Self { mtime_unix_nanos, size, fnv1a_hash })
+    }
+}
+
+/// Check whether `path` has been modified or deleted externally relative to `snapshot`.
+///
+/// For files up to 16 MiB, compares content hashes so:
+/// - A `touch` or identical rewrite is accurately reported as [`ExternalChangeStatus::Unchanged`].
+/// - Fast same-length edits within the same filesystem mtime tick are never missed.
+pub fn check_external_modification(
+    path: &Path,
+    snapshot: &FileSnapshot,
+) -> Result<ExternalChangeStatus> {
+    let meta = match fs::metadata(path) {
+        Ok(m) => m,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {
+            return Ok(ExternalChangeStatus::Deleted);
+        }
+        Err(source) => return Err(map_io_err(path, source)),
+    };
+
+    let size = meta.len();
+    let mtime_unix_nanos = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .map_or(0, |d| d.as_nanos());
+
+    if size <= MAX_HASH_BYTES {
+        let bytes = match fs::read(path) {
+            Ok(b) => b,
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {
+                return Ok(ExternalChangeStatus::Deleted);
+            }
+            Err(source) => return Err(map_io_err(path, source)),
+        };
+        let hash = fnv1a_64_bytes(&bytes);
+        if size == snapshot.size && hash == snapshot.fnv1a_hash {
+            return Ok(ExternalChangeStatus::Unchanged);
+        }
+        return Ok(ExternalChangeStatus::Modified(FileSnapshot {
+            mtime_unix_nanos,
+            size,
+            fnv1a_hash: hash,
+        }));
+    }
+
+    if size == snapshot.size && mtime_unix_nanos == snapshot.mtime_unix_nanos {
+        Ok(ExternalChangeStatus::Unchanged)
+    } else {
+        Ok(ExternalChangeStatus::Modified(FileSnapshot { mtime_unix_nanos, size, fnv1a_hash: 0 }))
+    }
+}
+
+fn map_io_err(path: &Path, source: io::Error) -> WorkspaceError {
+    if source.kind() == io::ErrorKind::NotFound {
+        WorkspaceError::NotFound(path.to_path_buf())
+    } else {
+        WorkspaceError::IoPath { path: path.to_path_buf(), source }
+    }
+}
+
+/// Deterministic FNV-1a 64-bit hash used for snapshots and lock-file naming.
+pub(crate) fn fnv1a_64_bytes(bytes: &[u8]) -> u64 {
+    const OFFSET_BASIS: u64 = 0xcbf2_9ce4_8422_2325;
+    const PRIME: u64 = 0x0100_0000_01b3;
+    let mut hash = OFFSET_BASIS;
+    for &b in bytes {
+        hash ^= u64::from(b);
+        hash = hash.wrapping_mul(PRIME);
+    }
+    hash
+}

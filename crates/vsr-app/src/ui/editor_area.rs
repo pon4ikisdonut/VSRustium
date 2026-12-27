@@ -57,7 +57,12 @@ fn show_tab_bar(state: &mut VsrAppState, ui: &mut Ui) {
     let ctx = ui.ctx().clone();
     let mut select_id: Option<u64> = None;
     let mut close_id: Option<u64> = None;
+    let mut close_others_id: Option<u64> = None;
+    let mut close_saved = false;
+    let mut close_all = false;
+    let mut reorder_req: Option<(u64, u64)> = None;
     let mut toggle_split = false;
+    let root_path = state.workspace_root.clone();
 
     egui::Frame::new()
         .fill(p.tab_bar_bg)
@@ -81,15 +86,40 @@ fn show_tab_bar(state: &mut VsrAppState, ui: &mut Ui) {
                     .show(ui, |ui| {
                         ui.horizontal(|ui| {
                             ui.spacing_mut().item_spacing.x = 0.0;
+                            let ptr_pos = ui.input(|i| i.pointer.interact_pos());
+                            let ptr_released = ui.input(|i| i.pointer.primary_released());
                             for tab in &state.tabs {
                                 let active = state.active_tab == Some(tab.id);
                                 let title = tab.title();
                                 let dirty = tab.is_dirty();
+                                let file_path = tab.file_path().map(|p| p.to_path_buf());
                                 let (badge, badge_col) = language_badge(tab.language());
 
                                 let tab_w = (title.len() as f32 * 7.4 + 54.0).clamp(110.0, 240.0);
-                                let (rect, resp) =
-                                    ui.allocate_exact_size(vec2(tab_w, 35.0), Sense::click());
+                                let (rect, resp) = ui.allocate_exact_size(
+                                    vec2(tab_w, 35.0),
+                                    Sense::click_and_drag(),
+                                );
+
+                                if resp.drag_started() {
+                                    state.dragged_tab_id = Some(tab.id);
+                                }
+                                if let (Some(drag_id), Some(pos)) = (state.dragged_tab_id, ptr_pos)
+                                {
+                                    if drag_id != tab.id && rect.contains(pos) {
+                                        ui.painter().rect_filled(
+                                            Rect::from_min_max(
+                                                rect.left_top(),
+                                                pos2(rect.left() + 2.5, rect.bottom()),
+                                            ),
+                                            CornerRadius::ZERO,
+                                            p.accent,
+                                        );
+                                        if ptr_released {
+                                            reorder_req = Some((drag_id, tab.id));
+                                        }
+                                    }
+                                }
 
                                 let bg = if active { p.tab_active_bg } else { p.tab_inactive_bg };
                                 let fg = if active { p.tab_active_fg } else { p.tab_inactive_fg };
@@ -160,6 +190,49 @@ fn show_tab_bar(state: &mut VsrAppState, ui: &mut Ui) {
                                 } else if resp.clicked() {
                                     select_id = Some(tab.id);
                                 }
+
+                                resp.context_menu(|ui| {
+                                    if ui.button("Close                    Ctrl+W").clicked() {
+                                        close_id = Some(tab.id);
+                                        ui.close_menu();
+                                    }
+                                    if ui.button("Close Others").clicked() {
+                                        close_others_id = Some(tab.id);
+                                        ui.close_menu();
+                                    }
+                                    if ui.button("Close Saved").clicked() {
+                                        close_saved = true;
+                                        ui.close_menu();
+                                    }
+                                    if ui.button("Close All").clicked() {
+                                        close_all = true;
+                                        ui.close_menu();
+                                    }
+                                    if let Some(path) = &file_path {
+                                        ui.separator();
+                                        if ui.button("Copy Path").clicked() {
+                                            crate::actions::copy_to_clipboard(
+                                                &ctx,
+                                                &path.to_string_lossy(),
+                                            );
+                                            ui.close_menu();
+                                        }
+                                        if let Some(root) = &root_path {
+                                            if let Ok(rel) = path.strip_prefix(root) {
+                                                if ui.button("Copy Relative Path").clicked() {
+                                                    crate::actions::copy_to_clipboard(
+                                                        &ctx,
+                                                        &rel.to_string_lossy(),
+                                                    );
+                                                    ui.close_menu();
+                                                }
+                                            }
+                                        }
+                                    }
+                                });
+                            }
+                            if ptr_released && reorder_req.is_none() {
+                                state.dragged_tab_id = None;
                             }
                         });
                     });
@@ -180,12 +253,25 @@ fn show_tab_bar(state: &mut VsrAppState, ui: &mut Ui) {
             });
         });
 
+    if let Some((from, to)) = reorder_req {
+        state.reorder_tab(from, to);
+        state.dragged_tab_id = None;
+    }
     if let Some(id) = select_id {
         state.active_tab = Some(id);
         state.editor_focused = true;
     }
     if let Some(id) = close_id {
-        state.close_tab(id);
+        state.request_close_tab(id);
+    }
+    if let Some(id) = close_others_id {
+        state.close_other_tabs(id);
+    }
+    if close_saved {
+        state.close_saved_tabs();
+    }
+    if close_all {
+        execute_command(state, &ctx, "workbench.action.closeAllEditors");
     }
     if toggle_split {
         execute_command(state, &ctx, "workbench.action.splitEditor");
@@ -259,7 +345,7 @@ fn show_active_content(
             code_editor::show(state, ui, tab_idx, is_primary);
         }
         KindTag::Diff(diff, rel_path, staged) => {
-            show_diff_view(&p, ui, &diff, &rel_path, staged);
+            show_diff_view(&p, ui, &diff, &rel_path, staged, &mut state.diff_side_by_side);
         }
         KindTag::Settings => {
             settings_view::show(state, ui);
@@ -273,6 +359,7 @@ fn show_diff_view(
     diff: &FileDiff,
     rel_path: &str,
     staged: bool,
+    side_by_side: &mut bool,
 ) {
     let added_bg =
         Color32::from_rgba_unmultiplied(0x2E, 0xA0, 0x43, if p.is_dark { 55 } else { 40 });
@@ -281,9 +368,20 @@ fn show_diff_view(
 
     egui::Frame::new().fill(p.editor_bg).inner_margin(egui::Margin::same(10)).show(ui, |ui| {
         let mode = if staged { "Staged Index Diff" } else { "Working Tree Diff" };
-        ui.label(
-            RichText::new(format!("{rel_path}  —  {mode}")).size(13.0).strong().color(p.foreground),
-        );
+        ui.horizontal(|ui| {
+            ui.label(
+                RichText::new(format!("{rel_path}  —  {mode}"))
+                    .size(13.0)
+                    .strong()
+                    .color(p.foreground),
+            );
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                let label = if *side_by_side { "Switch to Inline" } else { "Side-by-Side" };
+                if ui.small_button(label).clicked() {
+                    *side_by_side = !*side_by_side;
+                }
+            });
+        });
         ui.add_space(6.0);
         ScrollArea::both().auto_shrink([false, false]).show(ui, |ui| {
             if diff.hunks.is_empty() {
@@ -296,25 +394,116 @@ fn show_diff_view(
             }
             for hunk in &diff.hunks {
                 ui.label(RichText::new(&hunk.header).monospace().size(12.0).color(p.accent));
-                for line in &hunk.lines {
-                    let (prefix, bg, fg) = match line.kind {
-                        DiffLineKind::Added => ("+", added_bg, p.git_added),
-                        DiffLineKind::Deleted => ("-", deleted_bg, p.git_deleted),
-                        DiffLineKind::Context => (" ", Color32::TRANSPARENT, p.editor_fg),
-                    };
-                    let old_s =
-                        line.old_line.map_or_else(|| "    ".to_owned(), |n| format!("{n:>4}"));
-                    let new_s =
-                        line.new_line.map_or_else(|| "    ".to_owned(), |n| format!("{n:>4}"));
-                    egui::Frame::new().fill(bg).show(ui, |ui| {
-                        ui.set_width(ui.available_width());
-                        ui.label(
-                            RichText::new(format!("{old_s} {new_s} {prefix} {}", line.content))
-                                .monospace()
-                                .size(12.5)
-                                .color(fg),
-                        );
-                    });
+                if *side_by_side {
+                    // Pair deletions and additions side-by-side inside each hunk
+                    let mut dels: Vec<&vsr_git::DiffLine> = Vec::new();
+                    let mut adds: Vec<&vsr_git::DiffLine> = Vec::new();
+                    let flush_pairs =
+                        |ui: &mut Ui,
+                         dels: &mut Vec<&vsr_git::DiffLine>,
+                         adds: &mut Vec<&vsr_git::DiffLine>| {
+                            let pairs = dels.len().max(adds.len());
+                            for i in 0..pairs {
+                                let left = dels.get(i).copied();
+                                let right = adds.get(i).copied();
+                                ui.columns(2, |cols| {
+                                    if let Some(l) = left {
+                                        let ln = l.old_line.map_or_else(
+                                            || "    ".to_owned(),
+                                            |n| format!("{n:>4}"),
+                                        );
+                                        egui::Frame::new().fill(deleted_bg).show(
+                                            &mut cols[0],
+                                            |ui| {
+                                                ui.set_width(ui.available_width());
+                                                ui.label(
+                                                    RichText::new(format!("{ln} - {}", l.content))
+                                                        .monospace()
+                                                        .size(12.0)
+                                                        .color(p.git_deleted),
+                                                );
+                                            },
+                                        );
+                                    } else {
+                                        cols[0].label("");
+                                    }
+                                    if let Some(r) = right {
+                                        let ln = r.new_line.map_or_else(
+                                            || "    ".to_owned(),
+                                            |n| format!("{n:>4}"),
+                                        );
+                                        egui::Frame::new().fill(added_bg).show(
+                                            &mut cols[1],
+                                            |ui| {
+                                                ui.set_width(ui.available_width());
+                                                ui.label(
+                                                    RichText::new(format!("{ln} + {}", r.content))
+                                                        .monospace()
+                                                        .size(12.0)
+                                                        .color(p.git_added),
+                                                );
+                                            },
+                                        );
+                                    } else {
+                                        cols[1].label("");
+                                    }
+                                });
+                            }
+                            dels.clear();
+                            adds.clear();
+                        };
+
+                    for line in &hunk.lines {
+                        match line.kind {
+                            DiffLineKind::Deleted => dels.push(line),
+                            DiffLineKind::Added => adds.push(line),
+                            DiffLineKind::Context => {
+                                flush_pairs(ui, &mut dels, &mut adds);
+                                let old_s = line
+                                    .old_line
+                                    .map_or_else(|| "    ".to_owned(), |n| format!("{n:>4}"));
+                                let new_s = line
+                                    .new_line
+                                    .map_or_else(|| "    ".to_owned(), |n| format!("{n:>4}"));
+                                ui.columns(2, |cols| {
+                                    cols[0].label(
+                                        RichText::new(format!("{old_s}   {}", line.content))
+                                            .monospace()
+                                            .size(12.0)
+                                            .color(p.editor_fg),
+                                    );
+                                    cols[1].label(
+                                        RichText::new(format!("{new_s}   {}", line.content))
+                                            .monospace()
+                                            .size(12.0)
+                                            .color(p.editor_fg),
+                                    );
+                                });
+                            }
+                        }
+                    }
+                    flush_pairs(ui, &mut dels, &mut adds);
+                } else {
+                    for line in &hunk.lines {
+                        let (prefix, bg, fg) = match line.kind {
+                            DiffLineKind::Added => ("+", added_bg, p.git_added),
+                            DiffLineKind::Deleted => ("-", deleted_bg, p.git_deleted),
+                            DiffLineKind::Context => (" ", Color32::TRANSPARENT, p.editor_fg),
+                        };
+                        let old_s =
+                            line.old_line.map_or_else(|| "    ".to_owned(), |n| format!("{n:>4}"));
+                        let new_s =
+                            line.new_line.map_or_else(|| "    ".to_owned(), |n| format!("{n:>4}"));
+                        egui::Frame::new().fill(bg).show(ui, |ui| {
+                            ui.set_width(ui.available_width());
+                            ui.label(
+                                RichText::new(format!("{old_s} {new_s} {prefix} {}", line.content))
+                                    .monospace()
+                                    .size(12.5)
+                                    .color(fg),
+                            );
+                        });
+                    }
                 }
                 ui.add_space(8.0);
             }

@@ -1,8 +1,9 @@
 use crate::error::{Result, WorkspaceError};
 use crate::glob::GlobFilter;
+use crate::lock::read_modify_write_if_some_locked;
 use ignore::WalkBuilder;
 use rayon::prelude::*;
-use regex::{Regex, RegexBuilder};
+use regex::{NoExpand, Regex, RegexBuilder};
 use serde::{Deserialize, Serialize};
 use std::fs::File;
 use std::io::Read;
@@ -88,6 +89,25 @@ pub struct FuzzyFileMatch {
     pub path: PathBuf,
     pub relative_path: String,
     pub score: i64,
+}
+
+/// Preview of a single line change produced by [`search_workspace_replace_preview`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReplacePreview {
+    pub path: PathBuf,
+    /// 1-based line number.
+    pub line: usize,
+    pub old_line: String,
+    pub new_line: String,
+    pub replacement_count: usize,
+}
+
+/// Summary returned by [`apply_workspace_replacements`].
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReplaceApplySummary {
+    pub files_modified: usize,
+    pub replacements_applied: usize,
+    pub skipped_files: Vec<PathBuf>,
 }
 
 fn compile_search_regex(options: &SearchOptions) -> Result<Regex> {
@@ -417,4 +437,157 @@ fn fuzzy_score(candidate: &str, query_lower: &str) -> Option<i64> {
     // Prefer shorter relative paths slightly on ties.
     score -= (candidate.len() as i64) / 8;
     Some(score)
+}
+
+/// Preview workspace-wide search-and-replace line diffs without touching any files on disk.
+///
+/// When `options.is_regex` is `true`, `replacement` supports standard Rust regex capture groups
+/// (e.g. `${1}`). When `false`, `replacement` is treated strictly as literal text (`$...` is
+/// never expanded).
+pub fn search_workspace_replace_preview(
+    root: &Path,
+    options: &SearchOptions,
+    replacement: &str,
+) -> Result<Vec<ReplacePreview>> {
+    if !root.is_dir() {
+        return Err(WorkspaceError::NotADirectory(root.to_path_buf()));
+    }
+    if options.query.is_empty() || options.max_results == 0 {
+        return Ok(Vec::new());
+    }
+
+    let regex = compile_search_regex(options)?;
+    let include = GlobFilter::from_patterns(&options.include_globs, false)?;
+    let exclude = GlobFilter::from_patterns(&options.exclude_globs, false)?;
+
+    let (files, cancelled) = collect_candidate_files(
+        root,
+        &include,
+        &exclude,
+        options.respect_gitignore,
+        Some(options.max_file_size_bytes),
+        None,
+        options.cancel.as_ref(),
+    );
+    if cancelled {
+        return Ok(Vec::new());
+    }
+
+    let mut previews = Vec::new();
+    let cancel = options.cancel.as_deref();
+
+    for path in files {
+        if cancel.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
+            break;
+        }
+        let Ok(bytes) = std::fs::read(&path) else {
+            continue;
+        };
+        if is_probably_binary(&bytes) {
+            continue;
+        }
+        let Ok(text) = std::str::from_utf8(&bytes) else {
+            continue;
+        };
+
+        for (line_idx, raw_line) in text.lines().enumerate() {
+            let count = regex.find_iter(raw_line).count();
+            if count == 0 {
+                continue;
+            }
+            let new_line = if options.is_regex {
+                regex.replace_all(raw_line, replacement).into_owned()
+            } else {
+                regex.replace_all(raw_line, NoExpand(replacement)).into_owned()
+            };
+            previews.push(ReplacePreview {
+                path: path.clone(),
+                line: line_idx + 1,
+                old_line: raw_line.to_owned(),
+                new_line,
+                replacement_count: count,
+            });
+            if previews.len() >= options.max_results {
+                return Ok(previews);
+            }
+        }
+    }
+
+    Ok(previews)
+}
+
+/// Apply workspace-wide replacements across matching files using locked atomic writes.
+///
+/// Each modified file is updated via [`read_modify_write_locked`], keeping the coordination
+/// [`crate::FileLockGuard`] alive for the entire read -> replace -> atomic temp-rename cycle.
+pub fn apply_workspace_replacements(
+    root: &Path,
+    options: &SearchOptions,
+    replacement: &str,
+) -> Result<ReplaceApplySummary> {
+    if !root.is_dir() {
+        return Err(WorkspaceError::NotADirectory(root.to_path_buf()));
+    }
+    if options.query.is_empty() {
+        return Ok(ReplaceApplySummary::default());
+    }
+
+    let regex = compile_search_regex(options)?;
+    let include = GlobFilter::from_patterns(&options.include_globs, false)?;
+    let exclude = GlobFilter::from_patterns(&options.exclude_globs, false)?;
+
+    let (files, cancelled) = collect_candidate_files(
+        root,
+        &include,
+        &exclude,
+        options.respect_gitignore,
+        Some(options.max_file_size_bytes),
+        None,
+        options.cancel.as_ref(),
+    );
+    if cancelled {
+        return Ok(ReplaceApplySummary::default());
+    }
+
+    let mut summary = ReplaceApplySummary::default();
+    let cancel = options.cancel.as_deref();
+
+    for path in files {
+        if cancel.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
+            break;
+        }
+
+        let mut count_in_file = 0usize;
+        let mut skipped = false;
+        let wrote = read_modify_write_if_some_locked(&path, |bytes| {
+            if is_probably_binary(bytes) {
+                skipped = true;
+                return Ok(None);
+            }
+            let Ok(text) = std::str::from_utf8(bytes) else {
+                skipped = true;
+                return Ok(None);
+            };
+            let matches = regex.find_iter(text).count();
+            if matches == 0 {
+                return Ok(None);
+            }
+            count_in_file = matches;
+            let updated = if options.is_regex {
+                regex.replace_all(text, replacement).into_owned()
+            } else {
+                regex.replace_all(text, NoExpand(replacement)).into_owned()
+            };
+            Ok(Some(updated.into_bytes()))
+        })?;
+
+        if skipped {
+            summary.skipped_files.push(path);
+        } else if wrote && count_in_file > 0 {
+            summary.files_modified += 1;
+            summary.replacements_applied += count_in_file;
+        }
+    }
+
+    Ok(summary)
 }

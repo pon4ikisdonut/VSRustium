@@ -2,7 +2,7 @@
 
 A native, pure-Rust desktop code editor inspired by Visual Studio Code — built with `eframe`/`egui`, `ropey`, `tree-sitter`, `portable-pty`, `vt100`, and `tokio` — with zero Electron, zero Node.js runtime, and `unsafe_code = "forbid"` enforced across the workspace via `[workspace.lints.rust]`.
 
-> **Status:** Early v0.1 foundation. VSRustium delivers the core workbench shell, rope-backed editor, syntax highlighting, workspace explorer/search, native Git integration, integrated PTY terminal, and async LSP/DAP foundations. It is **not** yet a drop-in replacement for VS Code's full Extension Host ecosystem; see the honest comparison and roadmap below.
+> **Status:** Early v0.1 (Phase 2 parity pass complete, 104 tests passing). VSRustium delivers the VS Code Dark Modern workbench shell, virtualized rope-backed editor with soft wrap / folding / rainbow brackets, 13 Tree-sitter 0.25 grammars + lexical fallback, workspace explorer/search, native Git integration (incl. branch switch, amend, stash, fetch/pull/push, inline blame, side-by-side diff), multi-tab PTY terminal with scrollback/bracketed paste/selection, live LSP client integration, and DAP/extension foundations. It is **not** yet a drop-in replacement for VS Code's full Extension Host ecosystem; see the honest comparison and roadmap below.
 
 ---
 
@@ -45,7 +45,7 @@ flowchart TD
 | `vsr-core` | Shared primitives (`DocumentId`, `Position`, `Range`, `Selection`, `TextEdit`, `LanguageId`, `Diagnostic`), VS Code-style command registry (`CommandId`), `VsrError`, `AppPaths`, async `VsrEvent` enums. |
 | `vsr-config` | JSONC `settings.json` parser with lossless unknown-key round-tripping and explicit omitted/`null`/supplied partial update semantics; built-in VS Code themes (`Default Dark Modern`, `Default Dark+`, `Default Light Modern`, `Default High Contrast Dark`) plus external theme JSON loader; `keybindings.json` and snippet parsers. |
 | `vsr-editor` | `ropey::Rope`-backed `TextBuffer`, incremental UTF-8 byte decoder, grouped undo/redo transactions, multi-cursor selections, bracket pair matching, find/replace (literal/case/word/regex), code folding ranges, `EditorDocument`. |
-| `vsr-syntax` | `tree-sitter` 0.25 syntax highlighting engine (Rust, JS/JSX, TS/TSX, JSON/JSONC, Python, HTML, CSS, TOML, Go, C) with safe UTF-8 boundaries, nested capture precedence, viewport range queries, incremental reparsing, and lexical fallback (YAML, SQL, Shell, Markdown, C++, PlainText). |
+| `vsr-syntax` | `tree-sitter` 0.25 syntax highlighting engine (Rust, JS/JSX, TS/TSX, JSON/JSONC, Python, HTML, CSS, TOML, Go, C, C++, Bash/Shell, YAML) with incremental `InputEdit` reparsing, safe UTF-8 boundaries, nested capture precedence, viewport range queries, and lexical fallback (SQL, Markdown, PlainText). |
 | `vsr-workspace` | Lazy sorted file explorer tree, `globset` `files.exclude` matching, OS-locked atomic file writes (`fs2`), parallel workspace search (`ignore` + `rayon`), `notify` filesystem watcher, recent folders persistence. |
 | `vsr-git` | Non-blocking `git` subprocess service (no shell invocation, no `libgit2`/`openssl-sys` dependency): repo discovery, `porcelain=v2 -z` status, stage/unstage/discard/commit, branches, log, unified diffs, and editor gutter diff marks. |
 | `vsr-terminal` | Real PTY shell sessions via `portable-pty` parsed with `vt100` (256-color/RGB cells, cursor, resize, clean shutdown) managed in multi-tab `TerminalManager`. |
@@ -60,15 +60,15 @@ flowchart TD
 | --- | --- | --- | --- |
 | Runtime & UI | Native Rust binary (`eframe`/`egui`), no Electron/JS | Electron (Chromium + Node.js) | Custom GPU glyph atlas / shaping & Wayland polish |
 | Layout & Themes | Title Bar/Command Center, Activity Bar, Sidebar, Editor Tabs, Breadcrumbs, Bottom Panel, Status Bar; 4 built-in themes + JSON theme loader | Full workbench, customizable layouts, marketplace themes | Multi-window detach, full grid split layouts, icon themes |
-| Editor Core | `ropey` buffer, virtual viewport, undo/redo, multi-cursor, bracket matching, find/replace, folding, minimap | Monaco Editor | Soft-wrap layout engine, inline ghost text/inlay hints, sticky scroll |
-| Syntax Highlighting | `tree-sitter` grammars + lexical fallback (viewport-scoped) | TextMate grammars + semantic tokens | More bundled grammars, LSP semantic tokens overlay, TextMate fallback |
-| Explorer & Search | Lazy tree, `files.exclude`, atomic locked save, parallel search (`ignore`/`rayon`), file watcher | Built-in ripgrep + workspace trust | Replace-in-files across workspace, drag-and-drop move, trash integration |
-| Source Control | Async native `git` CLI: status, stage/unstage/discard, commit, diff view, gutter bars, log, branches | Built-in Git extension + merge editor | Interactive rebase, 3-way merge conflict editor, blame annotations, stash UI |
-| Integrated Terminal | Real PTY (`portable-pty` + `vt100`), multi-tab, 256-color/RGB, resize | xterm.js + node-pty | Scrollback selection/copy, hyperlink click, split terminals, shell profiles |
-| Language Servers (LSP) | `vsr-lsp`: async stdio JSON-RPC client, cancellation-safe framing, diagnostics, hover/completion/definition APIs; `vsr-app` currently wires binary discovery & status bar indicator | Full LSP feature matrix | Spawn lifecycle + autocomplete popup UI, hover popover, code actions, rename symbol, format-on-save hook |
-| Debugging (DAP) | `vsr-lsp`: cancellation-safe DAP framing & `DapSession` foundation; `vsr-app` currently shows adapter discovery & breakpoint list | Full interactive debugger UI | Variables/Call Stack/Watch panels, live stepping, conditional breakpoints, debug console eval |
-| Extensions | VS Code `package.json` manifest parser & read-only `~/.vscode/extensions` metadata scanner | Full Node.js Extension Host & Marketplace | Open VSX / `.vsix` theme & snippet installer, WASM/sandboxed extension API |
-| Configuration | JSONC `settings.json` with partial updates & unknown-key preservation, `keybindings.json`, snippets | Settings sync, profiles, workspace settings | Per-workspace `.vscode/settings.json` layering, live reload watcher, keybinding remapper UI |
+| Editor Core | `ropey` buffer, virtual viewport, soft word wrap, true code folding collapse, rainbow bracket colorization, custom scrollbars, undo/redo, multi-cursor, find/replace, minimap, 1:1 line/block editing | Monaco Editor | Inline ghost text/inlay hints, sticky scroll, Tab snippet expansion UI |
+| Syntax Highlighting | 13 `tree-sitter` 0.25 grammars + incremental `InputEdit` reparsing + lexical fallback (viewport-scoped) | TextMate grammars + semantic tokens | LSP semantic tokens overlay, TextMate fallback |
+| Explorer & Search | Lazy tree with propagated Git status badges, `files.exclude`, atomic locked save, parallel search (`ignore`/`rayon`), filtered file watcher; replace-in-files & external-change snapshot library APIs | Built-in ripgrep + workspace trust | Wire replace-in-files & external conflict reload banner into UI, drag-and-drop move, OS Trash |
+| Source Control | Async native `git` CLI: status, stage/unstage/discard, commit/amend, branch switch, fetch/pull/push, stash/pop, side-by-side & inline diff, gutter bars, inline blame toggle, log | Built-in Git extension + merge editor | Interactive rebase, 3-way merge conflict editor, hunk-level staging |
+| Integrated Terminal | Real PTY (`portable-pty` + `vt100`), multi-tab, 256-color/RGB, resize, app cursor mode, F1–F12/Ctrl/Alt encoding, bracketed paste, wheel scrollback, drag selection & copy/paste | xterm.js + node-pty | Hyperlink click, split terminals, shell profiles |
+| Language Servers (LSP) | Live auto-spawned `LspClient` per language/workspace root (`didOpen`/`didChange`/`didSave`/`didClose`, diagnostics squigglies/Problems, hover popover, `Ctrl+Space` completion, `F12` Go to Definition, `Shift+Alt+F` format) | Full LSP feature matrix | Signature help popover, references/rename/code-action/document-symbol UI |
+| Debugging (DAP) | Cancellation-safe DAP framing & `DapSession` foundation (`scopes`/`variables`/`evaluate`); UI discovers & selects adapters (`codelldb`, `lldb-dap`, `debugpy`, `dlv`) | Full interactive debugger UI | Wire live `DapSession` launch, Variables/Call Stack/Watch panels, live stepping, Debug Console REPL |
+| Extensions | VS Code `package.json` manifest parser, read-only `~/.vscode/extensions` scanner, external extension theme loading in Theme Picker | Full Node.js Extension Host & Marketplace | Open VSX / `.vsix` installer, WASM/sandboxed extension API |
+| Configuration | JSONC `settings.json` with partial updates & unknown-key preservation, `.vscode/settings.json` merging, save whitespace/format hooks, `keybindings.json` & `when`-clause evaluator, snippet expander (library) | Settings sync, profiles, workspace settings | Wire `ContextKeys`/`eval_when` & snippet Tab expansion into UI, keybinding remapper UI |
 
 ---
 
@@ -155,8 +155,14 @@ Existing `~/.config/Code/User/settings.json` and `~/.vscode/extensions` paths ar
 | Explorer / Search / Source Control / Debug / Extensions | `Ctrl+Shift+E` / `F` / `G` / `D` / `X` |
 | Save | `Ctrl+S` |
 | Find / Replace in Editor | `Ctrl+F` / `Ctrl+H` |
-| Toggle Line Comment | `Ctrl+/` |
+| Toggle Line / Block Comment | `Ctrl+/` / `Ctrl+Shift+A` |
+| Delete / Select Line | `Ctrl+Shift+K` / `Ctrl+L` |
+| Insert Line Below / Above | `Ctrl+Enter` / `Ctrl+Shift+Enter` |
+| Trigger Suggest (LSP) | `Ctrl+Space` |
+| Go to Definition (LSP) | `F12` |
+| Format Document | `Shift+Alt+F` |
 | Undo / Redo | `Ctrl+Z` / `Ctrl+Y` (`Ctrl+Shift+Z`) |
+| Terminal Copy / Paste | `Ctrl+Shift+C` / `Ctrl+Shift+V` |
 
 ---
 

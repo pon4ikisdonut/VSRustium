@@ -161,3 +161,16 @@ pub struct BranchInfo {
     pub behind: u32,
     pub last_commit_hash: Option<String>,
 }
+
+/// Blame annotation for a single line returned by `blame`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BlameLine {
+    /// 1-based line number in the working copy.
+    pub line: usize,
+    /// Abbreviated commit hash (typically 7 chars; `"0000000"` for uncommitted changes).
+    pub commit_short: String,
+    pub author: String,
+    pub summary: String,
+    /// Commit author Unix timestamp (seconds since epoch).
+    pub timestamp: i64,
+}

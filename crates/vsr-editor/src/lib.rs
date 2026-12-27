@@ -20,13 +20,13 @@ pub use brackets::{
 pub use buffer::{detect_line_ending, normalize_line_endings, LineEnding, TextBuffer};
 pub use cursor::{
     auto_close_pair, comment_prefix_for_language, is_word_char, next_word_boundary,
-    normalize_cursors, prev_word_boundary, word_range_at, Cursor,
+    normalize_cursors, prev_word_boundary, word_range_at, CaseTransform, Cursor,
 };
 pub use document::{EditorDocument, EncodingInfo, GitDiffMarker, ScrollState};
 pub use error::{EditorError, Result};
 pub use find::{FindEngine, FindMatch, FindOptions};
 pub use folding::{compute_folding_ranges, FoldKind, FoldRange};
-pub use history::{EditGroup, EditOp, Transaction, UndoHistory};
+pub use history::{EditGroup, EditOp, PendingSyntaxEdit, Transaction, UndoHistory};
 pub use utf8_decoder::{
     decode_utf8_lossy, decode_utf8_strict, has_utf8_bom, BomPolicy, DecodeChunkResult,
     DecodeFinishResult, IncrementalUtf8Decoder, MalformedPolicy, UTF8_BOM,

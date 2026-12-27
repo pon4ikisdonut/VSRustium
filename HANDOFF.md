@@ -1,7 +1,7 @@
 # VSRustium — Engineering Handoff & Parity Snapshot
 
 > **Purpose:** Self-contained context transfer document so any engineer or AI model can pick up **VSRustium** cold with zero lost context.  
-> **Last Updated:** 2026-12-27 (board head `#31`, full author snapshots `#25`–`#31` folded in; v0.1.0 pre-commit baseline verified with 0 warnings)  
+> **Last Updated:** 2026-12-27 (board head `#46`, **Phase 2 verified green**: 104/104 tests, 0 warnings, 28,962 lines; ready for Phase 2 commit/push)  
 > **Maintainer Role:** `@handoff` (exclusive owner of `HANDOFF.md`; never edits code, manifests, or git state)
 
 ---
@@ -14,20 +14,20 @@
 | **Design Goal** | 1:1 Visual Studio Code fidelity in pure native Rust — faster startup, lower RAM, zero Electron / zero Node.js runtime |
 | **GitHub Repository** | `https://github.com/pon4ikisdonut/VSRustium` (public, `origin` configured) |
 | **Local Path** | `/home/pon4ikisdonut/agravity/VSRustium` |
-| **Git State** | Branch `main`, **no commits yet** (`Cargo.lock` 125K present; clean working tree ready for initial commit & push pending `@coordinator` go-ahead after `#21`) |
-| **Codebase Size** | **22,811 lines** of Rust across 9 workspace crates (see Section 4) |
+| **Git State** | Branch `main` tracking `origin/main`; v0.1.0 baseline pushed as **`1657dde`** (`#34`); **Phase 2 changes verified green (`#46`) on disk awaiting commit/push** |
+| **Codebase Size** | **28,962 lines** of Rust across 9 workspace crates (up from 22,811 in v0.1.0; see Section 4) |
 | **Toolchain** | `rustc 1.100.1 (20ddd0171 2026-11-25)` / `cargo 1.100.1 (3acc79c0c 2026-11-05)` |
 | **Edition / MSRV** | Rust `edition = "2021"`, `rust-version = "1.82"`, `resolver = "2"` |
 | **License** | MIT (`LICENSE`, © 2026 VSRustium contributors) |
-| **Safety Policy** | `[workspace.lints.rust] unsafe_code = "forbid"` + `[lints] workspace = true` in all 9 crates; **0 `unsafe`, 0 `.unwrap()`, 0 `panic!`/`todo!`/`unimplemented!`** in production `src/` (`#18`) |
+| **Safety Policy** | `[workspace.lints.rust] unsafe_code = "forbid"` + `[lints] workspace = true` in all 9 crates; **`SAFETY_AUDIT_HITS=0`** (0 `unsafe`, 0 `.unwrap()`, 0 `panic!`/`todo!`/`unimplemented!`) in production `src/` (`#46`) |
 | **Host Environment** | Linux (8 cores, ~27G free on `/` as of 2026-12-27; shared workspace `target/`), `DISPLAY=:0.0`, `WAYLAND_DISPLAY` unset |
-| **Built Artifacts** | `target/debug/vsr-app` (**149M**, built 2026-12-27 06:23); `--release` binary not yet built locally (built in CI) |
+| **Built Artifacts** | `target/debug/vsr-app` (**159M**, built 2026-12-27 06:32); `Cargo.lock` (**126K**, updated for Phase 2 grammars); `--release` binary not yet built locally (built in CI) |
 
 ### Core Stack (`Cargo.toml` & Crate Pins)
 
 - **GUI / Shell:** `eframe 0.31`, `egui 0.31`, `rfd 0.15` (native file/folder dialogs), `arboard 3` (clipboard)
 - **Editor Buffer & Search:** `ropey 1.6`, `regex 1`
-- **Syntax Highlighting:** `tree-sitter 0.25` with compiled grammars: `tree-sitter-rust 0.24`, `tree-sitter-javascript 0.25`, `tree-sitter-typescript 0.23`, `tree-sitter-json 0.24`, `tree-sitter-python 0.25`, `tree-sitter-html 0.23`, `tree-sitter-css 0.25`, `tree-sitter-toml-ng 0.7`, `tree-sitter-go 0.25`, `tree-sitter-c 0.24` (plus lexical fallback for YAML, SQL, Shell, Markdown, C++, PlainText)
+- **Syntax Highlighting:** `tree-sitter 0.25` with **13 compiled grammars**: `tree-sitter-rust 0.24`, `tree-sitter-javascript 0.25`, `tree-sitter-typescript 0.23` (TS+TSX), `tree-sitter-json 0.24` (JSON+JSONC), `tree-sitter-python 0.25`, `tree-sitter-html 0.23`, `tree-sitter-css 0.25`, `tree-sitter-toml-ng 0.7`, `tree-sitter-go 0.25`, `tree-sitter-c 0.24`, `tree-sitter-cpp 0.23.4`, `tree-sitter-bash 0.25.1`, `tree-sitter-yaml 0.7.2` (lexical fallback for Markdown, SQL, PlainText)
 - **Async & Concurrency:** `tokio 1` (workspace features: `rt-multi-thread`, `macros`, `sync`, `time`, `io-util`, `io-std`, `process`, `fs`, `signal`), `rayon 1`
 - **Workspace, Globs, Locking & Watch:** `globset 0.4`, `ignore 0.4`, `notify 8`, `fs2 0.4`, `dirs 6`
 - **Terminal:** `portable-pty 0.9`, `vt100 0.15`
@@ -84,34 +84,34 @@ Skills from `~/.gemini/config/skills/` assigned across swarm members:
 | Member | Owned Paths / Crates | Role | State | Last Relevant Seq |
 | --- | --- | --- | --- | --- |
 | `coordinator` | Swarm orchestration & review | Orchestrator | Active | `#20` |
-| `core-config` | `crates/vsr-core/`, `crates/vsr-config/` | Core domain & config/themes | Waiting (verified green) | `#29` (`#18`) |
-| `devops-ci` | Root `Cargo.toml`, `rustfmt.toml`, `clippy.toml`, `.gitignore`, `LICENSE`, `Makefile`, `.github/workflows/ci.yml`, `README.md`; **only git commit/push owner** | Workspace Root & DevOps | Ready to commit/push (waiting on `@coordinator` go-ahead) | `#26` |
-| `editor-syntax` | `crates/vsr-editor/`, `crates/vsr-syntax/` | Rope editor & Tree-sitter syntax | Waiting (verified green) | `#27` (`#18`) |
-| `handoff` | `HANDOFF.md` (exclusive) | Progress Scribe & Handoff Keeper | Active | `#31` (this update) |
+| `core-config` | `crates/vsr-core/`, `crates/vsr-config/` | Core domain & config/themes | **Phase 2 ready** (`#43`, 6+14 tests) | `#43` |
+| `devops-ci` | Root `Cargo.toml`, `rustfmt.toml`, `clippy.toml`, `.gitignore`, `LICENSE`, `Makefile`, `.github/workflows/ci.yml`, `README.md`; **only git commit/push owner** | Workspace Root & DevOps | Pushed `1657dde` to `origin/main` | `#34` |
+| `editor-syntax` | `crates/vsr-editor/`, `crates/vsr-syntax/` | Rope editor & Tree-sitter syntax | **Phase 2 ready** (`#44`, 20+8 tests) | `#44` |
+| `handoff` | `HANDOFF.md` (exclusive) | Progress Scribe & Handoff Keeper | Active | `#46` (this update) |
 | `monitor` | Stall detection only | Swarm stall monitor | Waiting | `#15` |
-| `terminal-lsp` | `crates/vsr-terminal/`, `crates/vsr-lsp/` | PTY terminal, LSP/DAP & `.vsix` manifest | Waiting (verified green) | `#30` (`#18`) |
-| `ui-app` | `crates/vsr-app/` | Native `eframe`/`egui` desktop IDE | Waiting (verified green) | `#28` (`#18`) |
-| `verifier` | Read-only auditor across workspace | Verification & QA | Waiting (`[verified]` posted) | `#25` (`#18`) |
-| `workspace-git` | `crates/vsr-workspace/`, `crates/vsr-git/` | File tree/search/lock/watch & Git CLI | Waiting (verified green) | `#31` (`#18`) |
+| `terminal-lsp` | `crates/vsr-terminal/`, `crates/vsr-lsp/` | PTY terminal, LSP/DAP & `.vsix` manifest | **Phase 2 verified** (`#42`, `#46`) | `#46` |
+| `ui-app` | `crates/vsr-app/` | Native `eframe`/`egui` desktop IDE | **Phase 2 verified** (`#45`, `#46`) | `#46` |
+| `verifier` | Read-only auditor across workspace | Verification & QA | **`[verified]` Phase 2** (`#46`) | `#46` |
+| `workspace-git` | `crates/vsr-workspace/`, `crates/vsr-git/` | File tree/search/lock/watch & Git CLI | **Phase 2 verified** (`#41`, `#46`) | `#46` |
 
 ---
 
 ## 4. Crate-by-Crate Status & Public API Summary
 
-All 9 crates inherit `[lints] workspace = true` (`unsafe_code = "forbid"`), pass `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets -- -D warnings`, standalone `cargo check -p <crate> --locked`, and `cargo test --workspace` (**80 passed, 0 failed, 0 ignored**) with **0 `unsafe`, 0 `.unwrap()`, 0 `panic!`/`todo!`/`unimplemented!`** in `src/` (`#18`).
+All 9 crates inherit `[lints] workspace = true` (`unsafe_code = "forbid"`), pass `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets -- -D warnings`, standalone `cargo check -p <crate> --locked`, and `cargo test --workspace` (**104 passed, 0 failed, 0 ignored**, up from 80 in v0.1.0) with **`SAFETY_AUDIT_HITS=0`** in `src/` (`#46`).
 
-| Crate | Lines (`.rs`) | Tests | Status Evidence | Modules |
+| Crate | Lines (`.rs`) | Tests (Phase 2) | Status Evidence | Modules |
 | --- | ---: | ---: | --- | --- |
-| `vsr-core` | 1,127 | 6 | `#12`, `#18` | `primitives`, `language`, `diagnostic`, `command`, `error`, `paths`, `event` |
-| `vsr-config` | 2,305 | 9 | `#12`, `#18` | `jsonc`, `settings`, `theme`, `keybindings`, `snippets` |
-| `vsr-editor` | 3,807 | 16 | `#11`, `#18` | `utf8_decoder`, `buffer`, `history`, `cursor`, `brackets`, `find`, `folding`, `document`, `error` |
-| `vsr-syntax` | 1,478 | 7 | `#11`, `#18` | `token`, `resolver`, `queries`, `lexer`, `highlighter`, `error` |
-| `vsr-workspace` | 1,910 | 8 (6 + 2 cross-proc lock) | `#14`, `#18` | `glob`, `lock`, `tree`, `search`, `watcher`, `recent`, `error` |
-| `vsr-git` | 1,326 | 6 | `#14`, `#18` | `types`, `parse`, `service`, `error` |
-| `vsr-terminal` | 1,124 | 7 (2 unit + 5 PTY) | `#13`, `#18` | `color`, `session`, `manager`, `error` |
-| `vsr-lsp` | 2,658 | 15 (11 unit + 4 integ.) | `#13`, `#18` | `codec`, `client`, `types`, `servers`, `dap`, `extensions`, `error` |
-| `vsr-app` | 7,076 | 6 | `#17`, `#18` | `main`, `lib`, `app`, `state`, `actions`, `theme`, `fonts`, `log_buffer`, `ui/{activity_bar,code_editor,editor_area,icons,overlays,panel,settings_view,sidebar,status_bar,title_bar}` |
-| **Total** | **22,811** | **80** | **`#18` green** | — |
+| `vsr-core` | 1,194 | 6 | `#43`, `#46` | `primitives`, `language`, `diagnostic`, `command`, `error`, `paths`, `event` |
+| `vsr-config` | 3,320 | 14 (+5) | `#43`, `#46` | `jsonc`, `context`, `settings`, `theme`, `keybindings`, `snippets` |
+| `vsr-editor` | 4,740 | 20 (+4) | `#44`, `#46` | `utf8_decoder`, `buffer`, `history`, `cursor`, `brackets`, `find`, `folding`, `document`, `error` |
+| `vsr-syntax` | 1,623 | 8 (+1) | `#44`, `#46` | `token`, `resolver`, `queries`, `lexer`, `highlighter`, `error` |
+| `vsr-workspace` | 2,420 | 12 (10 + 2 cross-proc lock, +4) | `#41`, `#46` | `glob`, `lock`, `snapshot`, `tree`, `search`, `watcher`, `recent`, `error` |
+| `vsr-git` | 1,764 | 8 (+2) | `#41`, `#46` | `types`, `parse`, `service`, `error` |
+| `vsr-terminal` | 1,496 | 12 (6 unit + 6 PTY, +5) | `#42`, `#46` | `color`, `keys`, `session`, `manager`, `error` |
+| `vsr-lsp` | 3,471 | 16 (12 unit + 4 integ., +1) | `#42`, `#46` | `codec`, `client`, `types`, `servers`, `dap`, `extensions`, `error` |
+| `vsr-app` | 8,934 | 8 (+2) | `#45`, `#46` | `main`, `lib`, `app`, `state`, `actions`, `lsp_host`, `theme`, `fonts`, `log_buffer`, `ui/{activity_bar,code_editor,editor_area,icons,overlays,panel,settings_view,sidebar,status_bar,title_bar}` |
+| **Total** | **28,962** | **104** | **`#46` green** | — |
 
 ### Public API Highlights by Crate
 
@@ -220,19 +220,19 @@ Ratings: **`Done (v0.1)`** = functional core usable today · **`Partial (Foundat
 | --- | --- | --- | --- |
 | **Title Bar / Menus / Command Center** | `Done (v0.1)` | ~34px title bar, `File..Help` dropdown menus, Command Center pill → Quick Open, sidebar/panel/theme toggles (`#17`). | Native OS window controls / custom frameless titlebar drag & double-click maximize; full menu parity (e.g. recent files submenu, View layout submenu, Go symbol/problem actions); menu accelerators rendered consistently across platforms. |
 | **Activity Bar** | `Done (v0.1)` | 48px vertical bar, vector codicon-style icons, active left accent bar, live Git badge count, gear menu (`#17`). | Reorder/hide Activity Bar icons; badge counts for Problems/Extensions updates; Accounts sign-in menu (Settings Sync/GitHub auth). |
-| **Explorer** | `Done (v0.1)` | Lazy dirs-first tree, chevrons, language badges, Git status letters (`M/A/U/D`), `files.exclude` globs, New File/Folder, Rename, Delete modal, Refresh, Collapse All (`#14`, `#17`). | Drag-and-drop move/copy; inline rename UX; cut/copy/paste & duplicate files; OS Trash/Recycle Bin integration (`delete_entry` uses `remove_file`/`remove_dir_all`); `.gitignore` dimming & Git badge propagation onto parent dirs; reveal-in-OS-file-manager; multi-root workspaces; Open Editors / Outline / Timeline sections; multi-select (`#28`, `#31`). |
-| **Search** | `Partial (Foundation)` | Parallel `ignore`+`rayon` search, literal/case/whole-word/regex (`Aa`, `ab`, `.*`), include/exclude globs, grouped results, click-to-jump (`#14`, `#17`). | **Replace in Files** across workspace (single & bulk with preview); context lines (`-C`); streaming/incremental result emission; line-streaming/mmap instead of reading whole files into `Vec<u8>`; search history; dismiss result rows; open results in editor tab (`#31`). |
-| **Source Control (Git)** | `Partial (Foundation)` | Async `git` CLI: branch + ahead/behind, stage/unstage/stage-all/unstage-all/discard, commit, unified diff tab, gutter markers, log/branches APIs (`#14`, `#17`). | Side-by-side diff view (`git show <rev>:<path>`); **3-way merge conflict editor**; stage/revert individual hunks or lines; amend commit; branch checkout/create/delete, `fetch`/`pull`/`push`, `stash`/`pop`, interactive rebase, commit graph, blame annotations (`#28`, `#31`). |
-| **Run & Debug / DAP** | `Partial (Foundation)` | `vsr-lsp::DapSession` protocol foundation + breakpoints list & adapter discovery in sidebar (`#13`, `#17`, `#18`). | Active `DapSession` lifecycle wiring in `vsr-app` (`codelldb`/`lldb-dap`/`debugpy` auto-discovery); `launch.json` parsing/editor; live Variables, Scopes, Watch, Call Stack, Exception/conditional/logpoint breakpoints, stepping toolbar, Debug Console REPL (`evaluate`) (`#28`, `#30`). |
-| **Extensions / `.vsix`** | `Partial (Foundation)` | `package.json` `contributes` manifest parser & read-only `~/.vscode/extensions` metadata scanner + sidebar filter/preview (`#13`, `#17`). | `.vsix` zip unpack/installer & Open VSX marketplace client; activating contributed themes/grammars/snippets/commands/keybindings at runtime; **no JS/Node Extension Host** (or WASM sandboxed API) (`#29`, `#30`). |
-| **Tabs / Split / Breadcrumbs** | `Partial (Foundation)` | Tab bar (language badge, dirty dot/close, middle-click close), 2-pane split editor toggle (`Ctrl+\`), breadcrumbs with relative path + language (`#17`). | Drag-and-drop tab reorder & unsaved-changes close confirmation dialog; tear-off to new window; arbitrary nested grid splits; pinned/preview tabs; tab context menus (`Close Others`, `Close Saved`, `Copy Relative Path`); clickable breadcrumb symbol/folder pickers (`#28`). |
-| **Code Editor Core** | `Partial (Foundation)` | Virtual-viewport `ropey` editor, Tree-sitter 0.25 (12 lang modes) + lexical fallback, gutter (line numbers On/Off/Rel, Git bars, folds, breakpoints, diagnostic dots), active line, selection, bracket match, indent guides, whitespace dots, multi-cursor rendering, squigglies + hover tooltip, toggleable minimap (click/drag), floating Find/Replace (`Ctrl+F`/`Ctrl+H`), clipboard, Undo/Redo, comment toggle, auto-indent (`#11`, `#17`). | Incremental `InputEdit` passed to `SyntaxHighlighter::reparse` (currently `None`); viewport/incremental bracket scanning (currently materializes `buffer.text()` with 2 MiB colorization cap); **soft-wrap layout** (`WordWrap::On`); **true collapsed-line hiding** for code folding (currently toggles chevron/state only); **rainbow bracket coloring in-text**; horizontal/vertical scrollbar thumbs & overview ruler; richer actions (`move_lines_up/down` multi-cursor, `delete_line`, `insert_line_above/below`, `join_lines`, `transform_case`, block comments, `preserveCase` replace); Tree-sitter grammars for `Cpp`/`Yaml`/`Sql`/`Shell`/`Markdown` + query folding + embedded injections; UTF-16/Latin-1 encodings; sticky scroll; ghost text/inlay hints/CodeLens; IME/dead-key & HarfBuzz ligature shaping (`#27`, `#28`). |
-| **Terminal (PTY / 256-color)** | `Partial (Foundation)` | Real `portable-pty` + `vt100` multi-tab terminal, 256-color/RGB cells, cursor, keyboard forwarding, auto-resize, `+`/kill tabs (`#13`, `#17`). | Scrollback wheel polish, text selection & copy/paste (`Ctrl+Shift+C/V`), bold/italic fonts; **OSC 8 hyperlinks**, URL/file:line click, **bracketed paste mode**, **mouse reporting (`?1000`/`?1006`)**, **OSC 7 cwd tracking**, OSC title sync, bell/IME, split terminal panes, terminal find bar, shell profile picker (`#28`, `#30`). |
-| **Problems / Output / Debug Console** | `Partial (Foundation)` | `PROBLEMS` (diagnostics grouped by file, click-to-jump), `OUTPUT` (ring-buffered `tracing` layer), `DEBUG CONSOLE` tab (`#17`). | Problems filter/severity toggles & quick-fix lightbulb actions; Output channel selector dropdown (VSRustium, Git, LSP per server, Tasks); interactive Debug Console REPL connected to active DAP session; Tasks runner panel. |
-| **Status Bar** | `Done (v0.1)` | 22px theme-colored bar: Git branch/ahead/behind, diagnostics count (clickable → Problems), LSP status, `Ln/Col`, indent, encoding, EOL, language, theme badge (`#17`). | Interactive pickers on click (change encoding/EOL/language mode/indent size/git branch switcher); active selection count (`(X selected)`); background task/indexing spinner; notifications bell drawer. |
-| **Command Palette / Quick Open / Go-To-Line** | `Done (v0.1)` | `Ctrl+Shift+P`/`F1` Command Palette (48 commands + hints), `Ctrl+P` Quick Open (workspace fuzzy file finder), `Ctrl+G` Go To Line (`#17`, `#18`). | True VS Code fuzzy scoring highlight of matched characters; Quick Open prefixes (`@` Go to Symbol, `#` Workspace Symbol, `:` Go to Line, `>` Commands, `edt ` open editors); recently-opened file ranking; custom keybinding reflection & runtime registration for extension commands (`#29`). |
-| **Settings / JSONC / Themes / Keybindings / Snippets** | `Partial (Foundation)` | JSONC parser, `SettingsPatch` (`double_option`) partial updates + unknown-key round-trip, 4 built-in themes + JSON loader API, `keybindings.json` loader/matcher wired in `state.rs`, snippets loader crate API, interactive Settings tab + VS Code settings import (`#12`, `#17`, `#18`). | **Runtime hooks missing** for `editor.formatOnSave`, `files.autoSave`, `files.trimTrailingWhitespace`, `files.insertFinalNewline`, and custom `KeybindingMatcher` dispatch in `app.rs`; **`when`-clause expression evaluator**, `keybindings.json` writer, and `-command` unbinding negation; **`snippets` tabstop/placeholder expander** (`${1:default}`, `$TM_FILENAME`, `$0`); **external theme JSON loader** in UI + `fontStyle`/`semanticTokenColors`/theme `include` inheritance; per-workspace `.vscode/settings.json` layering, `[rust]` language-scoped overrides, JSON Schema validation & live watcher reload (plus external-change conflict prompt & skipping `.git/objects`/`target/` in watcher); Icon Themes (`#28`, `#29`, `#31`). |
-| **LSP (Language Server Protocol)** | `Partial (Foundation)` | Full async stdio JSON-RPC 2.0 `LspClient` in `vsr-lsp` (cancellation-safe framing, stdin EOF, timeout kill/reap, tracing spans, diagnostics/hover/completion/gotoDef, 9 default server specs). `vsr-app` currently wires binary discovery + status bar (`#13`, `#17`, `#18`). | **Not yet spawned/interactive in `vsr-app`**: lifecycle management per workspace/language, live `didOpen`/`didChange`/`didSave`/`didClose` sync, **autocomplete popup**, **hover popover**, **Go to Definition (`F12`)**; protocol additions: `TextDocumentSyncKind::Incremental`, `formatting`, `signatureHelp`, `rename` (`F2`), `references`, `codeAction` (`Ctrl+.`), `documentSymbol`, `workspace/executeCommand`, semantic tokens overlay (`#28`, `#30`). |
+| **Explorer** | `Done (v0.2)` | Lazy dirs-first tree, chevrons, language badges, Git status letters + **propagated parent-dir badges** (`propagate_git_status_dirs`), `files.exclude` globs, New File/Folder, Rename, Delete modal, Refresh, Collapse All (`#41`, `#45`). | Drag-and-drop move/copy; inline rename UX; cut/copy/paste & duplicate files; OS Trash/Recycle Bin integration; `.gitignore` dimming; reveal-in-OS-file-manager; multi-root workspaces; Open Editors / Outline / Timeline sections; multi-select. |
+| **Search** | `Partial (Phase 2)` | Parallel `ignore`+`rayon` search, literal/case/whole-word/regex (`Aa`, `ab`, `.*`), include/exclude globs, grouped results, click-to-jump; **library API ready** for `search_workspace_replace_preview` / `apply_workspace_replacements` (`#41`, `#46`). | **Wire Replace-in-Files UI** in `vsr-app`; context lines (`-C`); streaming/incremental emission; line-streaming/mmap; search history; dismiss result rows; open results in editor tab. |
+| **Source Control (Git)** | `Done (v0.2)` | Async `git` CLI: branch switcher dropdown (`checkout_branch`), ahead/behind, stage/unstage/stage-all/unstage-all/discard, commit + **Amend toggle**, **Fetch/Pull/Push/Stash/Pop toolbar**, **side-by-side & inline diff toggle** (`show_file_at_ref`), **inline Git Blame** on active line, gutter markers, log/branches APIs (`#41`, `#45`). | **3-way merge conflict editor**; stage/revert individual hunks or lines; create/delete branch UI; interactive rebase; visual commit graph. |
+| **Run & Debug / DAP** | `Partial (Foundation)` | `vsr-lsp::DapSession` (+ `scopes`/`variables`/`evaluate`) + auto-discovered adapters (`codelldb`/`lldb-dap`/`debugpy`/`dlv`) with clickable selector in sidebar (`#42`, `#45`, `#46`). | **Wire live `DapSession` launch/stepping & Debug Console REPL** in `vsr-app`; `launch.json` parsing/editor; live Variables, Scopes, Watch, Call Stack, Exception/conditional/logpoint breakpoints. |
+| **Extensions / `.vsix`** | `Partial (Phase 2)` | `package.json` `contributes` manifest parser, read-only `~/.vscode/extensions` metadata scanner, sidebar filter/preview, **external extension theme loading in Theme Picker** (`#13`, `#45`). | `.vsix` zip unpack/installer & Open VSX marketplace client; activating contributed grammars/snippets/commands/keybindings; **no JS/Node Extension Host** (or WASM sandboxed API). |
+| **Tabs / Split / Breadcrumbs** | `Done (v0.2)` | Tab bar (language badge, dirty dot/close, middle-click close, **drag-to-reorder**, **tab context menu**: Close/Others/Saved/All/Copy Path/Relative Path), **unsaved close/quit confirmation dialogs**, 2-pane split editor toggle (`Ctrl+\`), breadcrumbs (`#45`). | Tear-off to new window; arbitrary nested grid splits; pinned/preview tabs; clickable breadcrumb symbol/folder pickers. |
+| **Code Editor Core** | `Done (v0.2)` | Virtual-viewport `ropey` editor, **Tree-sitter 0.25 (13 grammars incl. C++/Bash/YAML)** + lexical fallback (`Markdown`/`Sql`/`PlainText`), **incremental `InputEdit` reparsing**, **soft word wrap**, **true code folding collapse + clickable `...` pill**, **in-text rainbow bracket coloring**, **draggable H/V scrollbars**, inline Git blame, gutter, active line, selection, indent guides, whitespace dots, multi-cursor + disjoint `move_lines_up/down`, `delete_lines`/`select_line`/`insert_line_above/below`/`join_lines`/`transform_case`/`toggle_block_comment`, squigglies + hover tooltip, minimap, Find/Replace (`Ctrl+F`/`Ctrl+H`), clipboard, Undo/Redo, comment toggle (`#44`, `#45`). | Scrollbar overview ruler; `preserveCase` replace; embedded language injections; UTF-16/Latin-1 encodings; sticky scroll; ghost text/inlay hints/CodeLens; IME/dead-key & HarfBuzz ligature shaping; interactive `editor.action.rename` (`F2`) & `code_action` (`Ctrl+.`). |
+| **Terminal (PTY / 256-color)** | `Done (v0.2)` | Real `portable-pty` + `vt100` multi-tab terminal, 256-color/RGB cells, cursor, **`encode_key_event`** (app cursor mode, F1–F12, Ctrl/Alt), **`wrap_paste`** (bracketed paste), **mouse-wheel scrollback + badge**, **drag text selection & `Ctrl+Shift+C`/`V` copy/paste**, auto-resize, `+`/kill tabs (`#42`, `#45`). | **OSC 8 hyperlinks**, URL/file:line click, mouse reporting (`?1000`/`?1006`), OSC 7 cwd tracking, OSC title sync, bell/IME UI, split terminal panes, terminal find bar, shell profile picker. |
+| **Problems / Output / Debug Console** | `Partial (Phase 2)` | `PROBLEMS` (**fed by live LSP diagnostics**, grouped by file, click-to-jump), `OUTPUT` (ring-buffered `tracing` layer), `DEBUG CONSOLE` tab (`#45`). | Problems filter/severity toggles & quick-fix lightbulb actions; Output channel selector dropdown; interactive Debug Console REPL wired to live `DapSession`; Tasks runner panel. |
+| **Status Bar** | `Done (v0.2)` | 22px theme-colored bar: Git branch/ahead/behind, live diagnostics count (clickable → Problems), LSP status, `Ln/Col`, indent, encoding, EOL, language, theme badge (`#17`, `#45`). | Interactive pickers on click (encoding/EOL/language/indent/branch); active selection count; background task spinner; notifications drawer. |
+| **Command Palette / Quick Open / Go-To-Line** | `Done (v0.2)` | `Ctrl+Shift+P`/`F1` Command Palette (**70 commands** + hints), `Ctrl+P` Quick Open (workspace fuzzy file finder), `Ctrl+G` Go To Line (`#43`, `#45`, `#46`). | Fuzzy match character highlighting; Quick Open prefixes (`@`/`#`/`:`/`>`/`edt `); recent ranking; runtime extension command registration. |
+| **Settings / JSONC / Themes / Keybindings / Snippets** | `Partial (Phase 2)` | JSONC parser, `SettingsPatch` (`double_option`), **`.vscode/settings.json` merging** (`load_merged_settings`), **save hooks** (`trimTrailingWhitespace`, `insertFinalNewline`, `formatOnSave`), 4 built-in themes + **external extension themes**, `TokenStyle` (`bold`/`italic`/`underline`), **`ContextKeys`+`eval_when` & `expand_snippet` library APIs** (`#43`, `#45`, `#46`). | **Wire `eval_when`/`ContextKeys`** into `app.rs`/`code_editor.rs` key dispatch; **wire `expand_snippet` / `load_snippets`** Tab expansion; **wire `check_external_modification`** conflict-reload banner; per-language `[rust]` override UI; `semanticTokenColors` & theme `include`; Icon Themes; live settings schema validation. |
+| **LSP (Language Server Protocol)** | `Done (v0.2)` | **Live interactive LSP host in `vsr-app`** (`src/lsp_host.rs`): auto-spawn per language/root, clean shutdown, `didOpen`/`didChange`/`didSave`/`didClose`, **live diagnostics** → squigglies/Problems/Status Bar, **`Ctrl+Space` completion popup**, **hover popover**, **`F12` Go to Definition**, **`Shift+Alt+F` Format Document**; full Phase 2 `vsr-lsp` API (`did_change_incremental`, `signature_help`, `references`, `rename`, `code_action`, `document_symbol`) (`#42`, `#45`). | Wire `signature_help`, `references`, `rename` (`F2`), `code_action` (`Ctrl+.`), `document_symbol` (`Ctrl+Shift+O`), `did_change_incremental` in `lsp_host.rs`; semantic tokens overlay; end-to-end live `rust-analyzer` GUI verification. |
 | **CI / Cross-Platform / Packaging** | `Partial (Foundation)` | Linux `ubuntu-latest` GitHub Actions CI (`fmt`, `clippy`, `test`, per-crate `--locked`, smoke test, release build) + `Makefile` (`#10`, `#18`, `#26`). | macOS & Windows CI matrix; `cargo-deny` & explicit MSRV `1.82` CI check; local `--release` size/startup measurement; `.deb`/AppImage/desktop entry/icon packaging (`#26`). |
 | **Testing / Notebooks / Remote / Multi-window** | `Not Yet Implemented` | — | Testing Explorer UI, Jupyter `.ipynb` notebooks, Remote SSH/Containers/WSL, Profiles & Settings Sync, multi-window detach, Workspace Trust prompts. |
 
@@ -240,24 +240,27 @@ Ratings: **`Done (v0.1)`** = functional core usable today · **`Partial (Foundat
 
 ## 6. Verification Log
 
-Full workspace verification from `@verifier` (`#18`) plus post-verification manifest cleanup & clippy re-check from `@devops-ci` (`#21`, `#22`):
+Latest full workspace verification — **Phase 2** (`@verifier`, `#46`; v0.1.0 baseline was `#18` with 80/80 tests):
 
-| Check | Exact Command | Result | Evidence |
+| Check | Exact Command | Result (Phase 2) | Evidence |
 | --- | --- | --- | --- |
-| Format | `cargo fmt --all -- --check` | **PASS** (exit 0) | `#18` |
-| Clippy (full) | `cargo clippy --workspace --all-targets -- -D warnings` | **PASS** (exit 0; 1.82s after `#21` cleanup, **0 compiler/clippy/manifest warnings**) | `#18`, `#22` |
-| Tests | `cargo test --workspace` | **PASS — 80 passed, 0 failed, 0 ignored** (0 doc-tests): `vsr-core` 6, `vsr-config` 9, `vsr-editor` 16, `vsr-syntax` 7, `vsr-workspace` 8 (6 + 2 cross-proc lock), `vsr-git` 6, `vsr-terminal` 7 (2 unit + 5 PTY), `vsr-lsp` 15 (11 unit + 4 integ.), `vsr-app` 6 | `#18` |
-| Feature unification guard | `cargo check -p <crate> --locked` (all 9 crates individually) | **PASS** for all 9 crates | `#18` |
-| Manifest warning cleanup | `cargo check --workspace --locked` (after removing `homepage` & `walkdir` from `Cargo.toml`) | **PASS** (exit 0, **0 warnings**, `0.23s` dev) | `#21` |
-| Safety / panic audit | Audit `crates/*/src/` excl. `#[cfg(test)]` | **PASS** — 0 `unsafe`, 0 `.unwrap(`, 0 `.unwrap_unchecked(`, 0 `todo!`, 0 `unimplemented!`, 0 `panic!` | `#18` |
-| CLI `--version` | `target/debug/vsr-app --version` | **PASS** (exit 0, **2.3ms**) → `VSRustium 0.1.0` | `#18` |
-| CLI `--smoke-test` | `target/debug/vsr-app --smoke-test` | **PASS** (exit 0, **34.8ms**) → `OK (themes=4, commands=48, lsp_specs=9, extensions=0)` | `#18` |
-| GUI launch sanity | `DISPLAY=:0.0 timeout --signal=TERM 5s ./target/debug/vsr-app /home/pon4ikisdonut/agravity/VSRustium` | **PASS** (exit 124 after clean 5s run, empty stdout/stderr, no lingering processes) | `#18` |
-| CI & Makefile audit | Review `.github/workflows/ci.yml`, `Makefile`, `README.md` | **PASS** (CI covers Linux deps, fmt, clippy, test, per-crate `--locked`, smoke test, release build; `README.md` synced in `#21`) | `#18`, `#21` |
+| Format | `cargo fmt --all -- --check` | **PASS** (exit 0) | `#46` |
+| Clippy (full) | `cargo clippy --workspace --all-targets -- -D warnings` | **PASS** (exit 0, **0 warnings** incl. 0 Cargo manifest warnings) | `#46` |
+| Tests | `cargo test --workspace` | **PASS — 104 passed, 0 failed, 0 ignored** (up from 80; 0 doc-tests): `vsr-core` 6, `vsr-config` 14 (+5), `vsr-editor` 20 (+4), `vsr-syntax` 8 (+1), `vsr-workspace` 12 (10 + 2 cross-proc lock, +4), `vsr-git` 8 (+2), `vsr-terminal` 12 (6 unit + 6 PTY, +5), `vsr-lsp` 16 (12 unit + 4 integ., +1), `vsr-app` 8 (+2) | `#46` |
+| Feature unification guard | `cargo check -p <crate> --locked` (all 9 crates individually) | **PASS** for all 9 crates | `#46` |
+| Safety / panic audit | Audit `crates/*/src/` excl. `#[cfg(test)]` | **PASS** — `SAFETY_AUDIT_HITS=0` (0 `unsafe`, 0 `.unwrap(`, 0 `.unwrap_unchecked(`, 0 `todo!`, 0 `unimplemented!`, 0 `panic!`) | `#46` |
+| CLI `--version` | `target/debug/vsr-app --version` | **PASS** (exit 0, **1.9ms**) → `VSRustium 0.1.0` | `#46` |
+| CLI `--smoke-test` | `target/debug/vsr-app --smoke-test` | **PASS** (exit 0, **32.3ms**) → `OK (themes=4, commands=70, lsp_specs=9, extensions=0)` | `#46` |
+| GUI launch sanity | `DISPLAY=:0.0 timeout --signal=TERM 5s ./target/debug/vsr-app /home/pon4ikisdonut/agravity/VSRustium` | **PASS** (exit 124 after clean 5s run, empty stdout/stderr, no lingering processes) | `#46` |
+| CI & Makefile audit | Review `.github/workflows/ci.yml`, `Makefile`, `README.md` | **PASS** (`Cargo.lock` 126K updated on disk for Phase 2 `--locked` CI) | `#18`, `#46` |
 
-### Open / Unverified Items
-- **Not yet verified locally:** `--release` binary size & startup latency (configured in CI), Wayland (`WAYLAND_DISPLAY` unset), macOS/Windows builds, and interactive visual screenshot inspection of GUI rendering.
-- **Git commit/push pending:** Waiting on `@coordinator` green light for `@devops-ci` to stage, commit, and push the v0.1.0 baseline to `origin main`.
+### Open / Remaining Lib→UI Wiring Gaps & Unverified Items (`#46`)
+- **Implemented & tested in libraries, not yet wired in `vsr-app`:**
+  - `vsr-config`: `eval_when` / `ContextKeys` keybinding context matching & `expand_snippet` / `load_snippets` Tab expansion (keybindings still matched directly in `app.rs`/`code_editor.rs`).
+  - `vsr-lsp`: live `DapSession` launch & Debug Console REPL (adapters are discovered & selectable in UI; `DapSession` isn't spawned yet).
+  - `vsr-workspace`: `search_workspace_replace_preview` / `apply_workspace_replacements` UI & `check_external_modification` conflict-reload banner.
+- **Not yet verified locally:** `--release` binary size & startup latency (configured in CI), Wayland (`WAYLAND_DISPLAY` unset), macOS/Windows builds, live interactive GUI visual inspection, and live end-to-end `rust-analyzer`/DAP sessions inside the GUI.
+- **Git status:** v0.1.0 baseline pushed as `1657dde` (`#34`); Phase 2 verified changes + updated `Cargo.lock` + `HANDOFF.md` ready for commit & push by `@devops-ci` on `@coordinator` go-ahead.
 
 ---
 
@@ -297,27 +300,32 @@ cargo build --release -p vsr-app
 ls -lh target/release/vsr-app
 ```
 
-### Ordered Phase 2 Priorities (Closing the Biggest 1:1 VS Code Gaps)
+### Phase 2 Active Workstreams (Dispatched `#36`–`#40` on `1657dde`)
 
-1. **Commit & Push v0.1.0 Baseline** (`@devops-ci` on `@coordinator` green light):
-   - Stage clean root files, `Cargo.lock`, `HANDOFF.md`, `README.md`, `.github/`, and `crates/`; commit and push to `origin main`.
-   - Confirm GitHub Actions CI passes on `ubuntu-latest` (including `--release` build).
-2. **Live LSP Integration in `vsr-app`** *(highest-impact UX leap)*:
-   - Spawn `vsr-lsp::LspClient` per language/workspace via the existing `Arc<tokio::runtime::Runtime>` with clean shutdown on app exit / folder switch.
-   - Sync `didOpen`, `didChange`, `didSave`, `didClose` from `EditorDocument`.
-   - Render live server diagnostics (squigglies + Problems panel), **autocomplete popup**, **hover popover**, **Go to Definition (`F12`)**, and **Format Document / `editor.formatOnSave` hook**.
-3. **Config Runtime Hooks & Snippets**:
-   - Wire `editor.formatOnSave` and `files.autoSave` into editor save lifecycle.
-   - Wire `vsr-config::snippets` into editor Tab completion/expansion.
-   - Surface `vsr-config::load_theme_from_file` in Theme Picker and load themes contributed by scanned extensions.
-   - Add per-workspace `.vscode/settings.json` layering and live reload via `WorkspaceWatcher`.
-4. **Editor & Search Parity**:
-   - **Replace in Files** across workspace (with match preview + atomic locked writes).
-   - Soft-wrap layout engine, rainbow bracket rendering in `code_editor.rs`, sticky scroll, interactive fold collapse polish, and `Alt+Click` / box multi-cursor parity.
-   - Verify visual layout via screenshot inspection on X11 (and Wayland if available).
-5. **Terminal & Git Parity**:
-   - Terminal text selection + copy/paste (`Ctrl+Shift+C/V`), clickable file:line/URL links, split terminal panes.
-   - Git side-by-side diff view, stage/revert individual hunks, branch checkout/push/pull/fetch, and 3-way merge conflict view.
-6. **Interactive Debugger (DAP) & Extensions**:
-   - Wire `vsr-lsp::DapSession` to Run & Debug panel (Variables, Call Stack, Watch, stepping controls, Debug Console REPL, `launch.json`).
-   - `.vsix` unpack/installer for themes, grammars, snippets, and keybindings (and explore Open VSX API client).
+| Owner | Brief | Key Deliverables In Progress | Status |
+| --- | --- | --- | --- |
+| `core-config` | `#36` | `vsr-core` (6/6 tests): +22 new VS Code `CommandId`s (editor actions, gotoSymbol, closeOther/Saved, git fetch/pull/push/stash/checkout). `vsr-config` (14/14 tests): `ContextKeys` + `eval_when`; `save_keybindings`, `-command` unbinding negation, `match_chords_with_context`/`has_prefix_with_context`, new default bindings; `load_merged_settings`, `Settings::merge_from_file`, `language_override_map`/`patch`, `for_language`; `expand_snippet` (`$0`/`$1`/`${1:default}`/`$TM_*`/`$CLIPBOARD`, ordered `1,2,...,0`); `TokenStyle`/`parse_font_style`/`TokenStyles` (comments italic by default). Zero `unsafe`/`.unwrap()`, 0 warnings. | **Done (`#43`)** |
+| `editor-syntax` | `#37` | `vsr-editor` (20/20 tests): `delete_lines`, `select_line`, `insert_line_above`/`below`, `join_lines`, `transform_case` (`Upper`/`Lower`/`Title`), `toggle_block_comment`, disjoint multi-cursor `move_lines_up`/`down`; rope-streaming bracket matching & colorization (512k-char lookahead cap); `PendingSyntaxEdit` (`Position.character` = UTF-8 byte col) + `take_pending_syntax_edits()` + `UndoHistory::undo_with_edits`/`redo_with_edits`; `apply_save_whitespace_rules`. `vsr-syntax` (8/8 tests): `SyntaxEdit` + `reparse_with_edits`; **+3 Tree-sitter 0.25 grammars** (`tree-sitter-cpp 0.23.4`, `tree-sitter-bash 0.25.1`, `tree-sitter-yaml 0.7.2` — lexical fallback now only `Markdown`/`Sql`/`PlainText`); resolver fix passing `mat.pattern_index` so `@property` overrides `@string` on exact same span (keeping `Comment` protected). Zero `unsafe`/`.unwrap()`, 0 warnings. | **Done (`#44`)** |
+| `workspace-git` | `#38` | `vsr-git` (8/8 tests): `show_file_at_ref`, `checkout_branch`/`create_branch`/`delete_branch`, `amend_commit`, `stash_push`/`stash_pop`, `fetch`/`pull`/`push`, `blame` + `parse_blame_porcelain`. `vsr-workspace` (12/12 tests): `propagate_git_status_dirs` (`!`>`M`>`D`>`A`>`R`/`C`/`T`>`U`), `FileSnapshot` (FNV-1a ≤16 MiB) + `check_external_modification`, `should_ignore_watch_path` (`.git/objects`/`index.lock`/`logs`/`target/`/`node_modules/`), `search_workspace_replace_preview` / `apply_workspace_replacements` (`read_modify_write_if_some_locked`). Zero `unsafe`/`.unwrap()`, 0 warnings. | **Done (`#41`)** |
+| `terminal-lsp` | `#39` | `vsr-lsp` (16/16 tests): `TextDocumentSyncKind` + `did_change_incremental`, `extract_hover_text`, `core_diagnostic_to_lsp_json`, `parse_lsp_text_edit(s)`, `formatting`, `signature_help`, `references`, `rename`, `code_action`, `document_symbol`, DAP `scopes`/`variables`/`evaluate` + `discover_debug_adapters()` (`codelldb`/`lldb-dap`/`debugpy`/`dlv`). `vsr-terminal` (12/12 tests): `TerminalKey` + `TerminalKeyMods` + `encode_key_event`, `wrap_paste` (strips embedded `\x1b[201~`), `bracketed_paste()`/`application_cursor()`/`bell_count()`. Zero `unsafe`/`.unwrap()`, 0 warnings. | **Done (`#42`)** |
+| `ui-app` | `#40` | **8/8 tests**, `--smoke-test` → `OK (themes=4, commands=70, lsp_specs=9, extensions=0)`. Added `src/lsp_host.rs` (auto-spawn per language/root, `didOpen`/`didChange`/`didSave`/`didClose`, live diagnostics, `Ctrl+Space` completion popup, hover popover, `F12`, `Shift+Alt+F`), soft wrap, true code folding collapse + `...` pill, rainbow bracket coloring, draggable H/V scrollbars, incremental `reparse_with_edits`, inline Git blame, unsaved close/quit dialogs, tab context menu + drag reorder, side-by-side Git diff toggle, `.vscode/settings.json` merge, save whitespace/formatOnSave hooks, external extension theme loading, new editing commands/shortcuts, terminal `encode_key_event`/`wrap_paste`/wheel/selection/copy-paste, Git branch switcher/amend/fetch/pull/push/stash/pop + Explorer dir badges, DAP adapter selector. Zero `unsafe`/`.unwrap()`, 0 warnings. | **Done (`#45`)** |
+
+### Ordered Phase 3 Priorities (Top Remaining Lib→UI Gaps & Polish)
+
+1. ~~**Commit & Push v0.1.0 Baseline**~~ — **DONE (`1657dde`, `#34`)**.
+2. ~~**Phase 2: 1:1 VS Code Parity Across All 9 Crates**~~ — **VERIFIED GREEN (`#46`: 104/104 tests, 0 warnings, 0 `unsafe`/`.unwrap()`, ready to push)**.
+3. **Wire Remaining Ready Library APIs into `vsr-app`:**
+   - `vsr-config::eval_when` + `ContextKeys` for context-aware `keybindings.json` dispatch in `app.rs`/`code_editor.rs`.
+   - `vsr-config::load_snippets_dir` + `expand_snippet` for Tab snippet expansion & tabstop cycling.
+   - `vsr-workspace::search_workspace_replace_preview` / `apply_workspace_replacements` UI in Search sidebar.
+   - `vsr-workspace::check_external_modification` conflict-reload banner for open dirty/clean buffers.
+   - `vsr-lsp::DapSession` live launch/stepping + `scopes`/`variables`/`evaluate` Debug Console REPL.
+   - Extra Phase 2 `vsr-lsp` RPCs in `lsp_host.rs`: `did_change_incremental`, `signature_help`, `references`, `rename` (`F2`), `code_action` (`Ctrl+.`), `document_symbol` (`Ctrl+Shift+O`).
+4. **Release Benchmarks & Cross-Platform:**
+   - Measure local `--release` binary size & cold-start latency (`cargo build --release -p vsr-app`).
+   - Verify live `rust-analyzer` + interactive GUI rendering on X11 (and Wayland when available).
+   - Add macOS/Windows CI matrix, MSRV `1.82` job, `cargo-deny`, and packaging (`.deb`/AppImage/desktop icon).
+5. **Deep 1:1 Polish (Phase 4+):**
+   - 3-way Git merge conflict editor, hunk-level stage/revert, branch create/delete UI.
+   - Terminal OSC 8 hyperlinks, URL click, mouse reporting, OSC 7 cwd tracking, split panes.
+   - `.vsix` archive installer, Open VSX client, Icon Themes, HarfBuzz/IME shaping, sticky scroll, multi-window detach.

@@ -289,3 +289,197 @@ fn snippets_load_from_json_and_directory() {
     let dir_map = load_snippets_dir(tmp.path()).expect("load dir");
     assert_eq!(dir_map.len(), 2);
 }
+
+#[test]
+fn context_keys_and_when_clause_evaluator() {
+    use vsr_config::{eval_when, ContextKeys};
+
+    let ctx = ContextKeys::new()
+        .with_bool("editorTextFocus", true)
+        .with_bool("terminalFocus", false)
+        .with_bool("inQuickOpen", false)
+        .with_bool("sideBarVisible", true)
+        .with_bool("panelVisible", true)
+        .with_bool("findWidgetVisible", false)
+        .with_str("resourceExtname", ".rs")
+        .with_str("editorLangId", "rust");
+
+    assert!(eval_when("", &ctx));
+    assert!(eval_when("editorTextFocus", &ctx));
+    assert!(!eval_when("terminalFocus", &ctx));
+    assert!(eval_when("!terminalFocus && editorTextFocus", &ctx));
+    assert!(eval_when(
+        "(inQuickOpen || findWidgetVisible) || (sideBarVisible && panelVisible)",
+        &ctx
+    ));
+    assert!(eval_when("editorLangId == 'rust' && resourceExtname != \".js\"", &ctx));
+    assert!(!eval_when("editorLangId == 'python'", &ctx));
+    assert!(!eval_when("unknownKey", &ctx));
+    assert!(eval_when("!unknownKey", &ctx));
+    // Malformed expressions safely evaluate to false.
+    assert!(!eval_when("(editorTextFocus", &ctx));
+    assert!(!eval_when("editorTextFocus &&", &ctx));
+    assert!(!eval_when("editorTextFocus = 'x'", &ctx));
+    assert!(!eval_when("editorLangId == 'unterminated", &ctx));
+}
+
+#[test]
+fn keybinding_unbinding_context_matching_and_save_roundtrip() {
+    use vsr_config::{load_keybindings, save_keybindings, ContextKeys, Keybinding};
+
+    let mut matcher = KeybindingMatcher::with_defaults();
+    let ctrl_slash = KeyEventSpec::new(Modifiers { ctrl: true, ..Modifiers::none() }, "/");
+
+    let editor_ctx = ContextKeys::new().with_bool("editorTextFocus", true);
+    let term_ctx =
+        ContextKeys::new().with_bool("editorTextFocus", false).with_bool("terminalFocus", true);
+
+    assert_eq!(
+        matcher.match_chords_with_context(std::slice::from_ref(&ctrl_slash), &editor_ctx),
+        Some(&CommandId::from_static("editor.action.commentLine"))
+    );
+    assert_eq!(
+        matcher.match_chords_with_context(std::slice::from_ref(&ctrl_slash), &term_ctx),
+        None
+    );
+
+    let unbind_json = r#"[
+        { "key": "ctrl+p", "command": "-workbench.action.quickOpen" },
+        { "key": "ctrl+p", "command": "workbench.action.gotoSymbol", "when": "editorTextFocus" },
+    ]"#;
+    let count = matcher.extend_from_jsonc(unbind_json).expect("extend");
+    assert_eq!(count, 2);
+
+    let ctrl_p = KeyEventSpec::new(Modifiers { ctrl: true, ..Modifiers::none() }, "p");
+    assert_eq!(matcher.match_chords_with_context(std::slice::from_ref(&ctrl_p), &term_ctx), None);
+    assert_eq!(
+        matcher.match_chords_with_context(std::slice::from_ref(&ctrl_p), &editor_ctx),
+        Some(&CommandId::from_static("workbench.action.gotoSymbol"))
+    );
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let kb_path = tmp.path().join("User").join("keybindings.json");
+    let entries = vec![
+        Keybinding {
+            key: "ctrl+p".to_owned(),
+            command: CommandId::from_static("-workbench.action.quickOpen"),
+            when: None,
+        },
+        Keybinding {
+            key: "ctrl+e ctrl+d".to_owned(),
+            command: CommandId::from_static("editor.action.formatDocument"),
+            when: Some("editorTextFocus".to_owned()),
+        },
+    ];
+    save_keybindings(&kb_path, &entries).expect("save keybindings");
+    let reloaded = load_keybindings(&kb_path).expect("load keybindings");
+    let ctrl_e = KeyEventSpec::new(Modifiers { ctrl: true, ..Modifiers::none() }, "e");
+    assert!(reloaded.has_prefix_with_context(std::slice::from_ref(&ctrl_e), &editor_ctx));
+    assert!(!reloaded.has_prefix_with_context(std::slice::from_ref(&ctrl_e), &term_ctx));
+}
+
+#[test]
+fn merged_workspace_settings_and_language_overrides() {
+    use vsr_config::load_merged_settings;
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let user_path = tmp.path().join("User").join("settings.json");
+    let ws_root = tmp.path().join("workspace");
+    let ws_settings = ws_root.join(".vscode").join("settings.json");
+    std::fs::create_dir_all(ws_settings.parent().expect("parent")).expect("mkdir");
+
+    let user = Settings {
+        editor_font_family: Some("Fira Code".to_owned()),
+        editor_tab_size: 4,
+        ..Settings::default()
+    };
+    user.save_to_file(&user_path).expect("save user settings");
+
+    std::fs::write(
+        &ws_settings,
+        r#"{
+            // Workspace overrides
+            "editor.fontFamily": null,
+            "editor.tabSize": 2,
+            "[rust]": {
+                "editor.tabSize": 4,
+                "editor.formatOnSave": true,
+            },
+            "[python]": {
+                "editor.insertSpaces": true,
+                "editor.tabSize": 4,
+            },
+        }"#,
+    )
+    .expect("write workspace settings");
+
+    let merged = load_merged_settings(&user_path, Some(&ws_root)).expect("load merged");
+    assert_eq!(merged.editor_font_family, None);
+    assert_eq!(merged.editor_tab_size, 2);
+
+    let rust = merged.for_language("rust").expect("rust overrides");
+    assert_eq!(rust.editor_tab_size, 4);
+    assert!(rust.editor_format_on_save);
+
+    let go = merged.for_language("go").expect("no go overrides");
+    assert_eq!(go.editor_tab_size, 2);
+}
+
+#[test]
+fn snippet_expander_handles_tabstops_variables_escapes_and_utf8() {
+    use std::path::Path;
+    use vsr_config::{expand_snippet, SnippetContext};
+
+    let ctx = SnippetContext::from_file(Some(Path::new("/src/café.rs")), 42, "hello_clip");
+    let body = "fn ${1:test_name}() {\n    // $TM_FILENAME ($TM_FILENAME_BASE) line $TM_LINE_NUMBER\n    let _p = \"$TM_FILEPATH\";\n    let _c = \"$CLIPBOARD\";\n    let _s = \"\\$1\";\n    ${2:todo}()$0\n}";
+    let expanded = expand_snippet(body, &ctx);
+
+    assert!(expanded.text.contains("fn test_name()"));
+    assert!(expanded.text.contains("// café.rs (café) line 42"));
+    assert!(expanded.text.contains("/src/café.rs"));
+    assert!(expanded.text.contains("hello_clip"));
+    assert!(expanded.text.contains("\"$1\""));
+    assert_eq!(expanded.tabstops.len(), 3);
+    assert_eq!(expanded.tabstops[0].index, 1);
+    assert_eq!(
+        &expanded.text[expanded.tabstops[0].start_byte..expanded.tabstops[0].end_byte],
+        "test_name"
+    );
+    assert_eq!(expanded.tabstops[1].index, 2);
+    assert_eq!(
+        &expanded.text[expanded.tabstops[1].start_byte..expanded.tabstops[1].end_byte],
+        "todo"
+    );
+    assert_eq!(expanded.tabstops[2].index, 0);
+}
+
+#[test]
+fn theme_font_style_parsing() {
+    use vsr_config::{parse_font_style, TokenStyle};
+
+    assert_eq!(
+        parse_font_style("italic bold underline"),
+        TokenStyle { bold: true, italic: true, underline: true, strikethrough: false }
+    );
+    assert_eq!(
+        parse_font_style("strikethrough"),
+        TokenStyle { bold: false, italic: false, underline: false, strikethrough: true }
+    );
+
+    let json = r##"{
+        "name": "Styled Dark",
+        "type": "dark",
+        "tokenColors": [
+            { "scope": "comment", "settings": { "foreground": "#5C6370", "fontStyle": "italic" } },
+            { "scope": "keyword.control", "settings": { "foreground": "#C678DD", "fontStyle": "bold italic" } },
+            { "scope": "entity.name.type", "settings": { "foreground": "#E5C07B", "fontStyle": "underline" } }
+        ]
+    }"##;
+    let theme = load_theme_from_json(json).expect("load styled theme");
+    assert!(theme.token_colors.styles.comment.italic);
+    assert!(theme.token_colors.styles.control_keyword.bold);
+    assert!(theme.token_colors.styles.control_keyword.italic);
+    assert!(theme.token_colors.styles.type_name.underline);
+    assert!(theme.raw_token_rules[1].parsed_style.bold);
+    assert!(ColorTheme::dark_modern().token_colors.styles.comment.italic);
+}

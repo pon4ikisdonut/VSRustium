@@ -11,14 +11,16 @@ pub mod types;
 
 pub use error::{GitError, Result};
 pub use parse::{
-    compute_gutter_marks, parse_branches_output, parse_hunk_header, parse_log_output,
-    parse_status_porcelain_v2_z, parse_unified_diff,
+    compute_gutter_marks, parse_blame_porcelain, parse_branches_output, parse_hunk_header,
+    parse_log_output, parse_status_porcelain_v2_z, parse_unified_diff,
 };
 pub use service::{
-    branches, commit, discard_changes, discover_repo, file_diff, line_gutter_diff, recent_commits,
-    stage, stage_all, status, unstage, unstage_all, GitService,
+    amend_commit, blame, branches, checkout_branch, commit, create_branch, delete_branch,
+    discard_changes, discover_repo, fetch, file_diff, line_gutter_diff, pull, push, recent_commits,
+    show_file_at_ref, stage, stage_all, stash_pop, stash_push, status, unstage, unstage_all,
+    GitService,
 };
 pub use types::{
-    BranchInfo, CommitInfo, DiffHunk, DiffLine, DiffLineKind, FileDiff, GitFileChange,
+    BlameLine, BranchInfo, CommitInfo, DiffHunk, DiffLine, DiffLineKind, FileDiff, GitFileChange,
     GitFileState, GitStatus, GutterMark, GutterMarkKind,
 };

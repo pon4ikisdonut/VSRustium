@@ -180,6 +180,72 @@ pub struct ThemeColors {
     pub scrollbar_slider_hover_bg: String,
 }
 
+/// Parsed font style flags for a syntax token rule.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct TokenStyle {
+    pub bold: bool,
+    pub italic: bool,
+    pub underline: bool,
+    pub strikethrough: bool,
+}
+
+impl TokenStyle {
+    #[must_use]
+    pub const fn plain() -> Self {
+        Self { bold: false, italic: false, underline: false, strikethrough: false }
+    }
+
+    #[must_use]
+    pub const fn italic_only() -> Self {
+        Self { bold: false, italic: true, underline: false, strikethrough: false }
+    }
+}
+
+/// Parses a VS Code TextMate `fontStyle` string (e.g. `"italic bold underline"`).
+#[must_use]
+pub fn parse_font_style(input: &str) -> TokenStyle {
+    let mut style = TokenStyle::default();
+    for part in input.split_whitespace() {
+        match part.to_ascii_lowercase().as_str() {
+            "bold" => style.bold = true,
+            "italic" => style.italic = true,
+            "underline" => style.underline = true,
+            "strikethrough" => style.strikethrough = true,
+            _ => {}
+        }
+    }
+    style
+}
+
+/// Normalized semantic font styles aligned with `TokenColors`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TokenStyles {
+    pub keyword: TokenStyle,
+    pub control_keyword: TokenStyle,
+    pub type_name: TokenStyle,
+    pub function: TokenStyle,
+    pub method: TokenStyle,
+    pub variable: TokenStyle,
+    pub parameter: TokenStyle,
+    pub property: TokenStyle,
+    pub field: TokenStyle,
+    pub constant: TokenStyle,
+    pub number: TokenStyle,
+    pub string: TokenStyle,
+    pub escape: TokenStyle,
+    pub comment: TokenStyle,
+    pub operator: TokenStyle,
+    pub punctuation: TokenStyle,
+    pub attribute: TokenStyle,
+    pub macro_name: TokenStyle,
+    pub lifetime: TokenStyle,
+    pub namespace: TokenStyle,
+    pub tag: TokenStyle,
+    pub regex: TokenStyle,
+    pub embedded: TokenStyle,
+    pub plain: TokenStyle,
+}
+
 /// Normalized semantic syntax token colors aligned with `vsr-syntax::HighlightKind`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TokenColors {
@@ -207,6 +273,8 @@ pub struct TokenColors {
     pub regex: String,
     pub embedded: String,
     pub plain: String,
+    #[serde(default)]
+    pub styles: TokenStyles,
 }
 
 /// A raw VS Code `tokenColors` rule from a theme JSON file.
@@ -216,6 +284,8 @@ pub struct TokenColorRule {
     pub scope: Vec<String>,
     pub foreground: Option<String>,
     pub font_style: Option<String>,
+    #[serde(default)]
+    pub parsed_style: TokenStyle,
 }
 
 /// A complete VS Code-compatible color theme.
@@ -557,6 +627,7 @@ impl ColorTheme {
             regex: "#811F3F".to_owned(),
             embedded: "#0000FF".to_owned(),
             plain: "#000000".to_owned(),
+            styles: TokenStyles { comment: TokenStyle::italic_only(), ..TokenStyles::default() },
         };
 
         Self {
@@ -688,6 +759,7 @@ impl ColorTheme {
             regex: "#D16969".to_owned(),
             embedded: "#569CD6".to_owned(),
             plain: "#FFFFFF".to_owned(),
+            styles: TokenStyles { comment: TokenStyle::italic_only(), ..TokenStyles::default() },
         };
 
         Self {
@@ -740,6 +812,7 @@ fn dark_plus_tokens() -> TokenColors {
         regex: "#D16969".to_owned(),
         embedded: "#569CD6".to_owned(),
         plain: "#D4D4D4".to_owned(),
+        styles: TokenStyles { comment: TokenStyle::italic_only(), ..TokenStyles::default() },
     }
 }
 
@@ -892,11 +965,18 @@ pub fn load_theme_from_json(json: &str) -> Result<ColorTheme> {
             apply_token_scopes(&mut theme.token_colors, &scopes, fg);
         }
 
+        let parsed_style =
+            entry.settings.font_style.as_deref().map(parse_font_style).unwrap_or_default();
+        if entry.settings.font_style.is_some() {
+            apply_token_styles(&mut theme.token_colors.styles, &scopes, parsed_style);
+        }
+
         theme.raw_token_rules.push(TokenColorRule {
             name: entry.name,
             scope: scopes,
             foreground: entry.settings.foreground,
             font_style: entry.settings.font_style,
+            parsed_style,
         });
     }
 
@@ -1003,6 +1083,47 @@ fn apply_token_scopes(tokens: &mut TokenColors, scopes: &[String], fg: &str) {
             tokens.variable = fg.to_owned();
         } else if s.starts_with("punctuation") {
             tokens.punctuation = fg.to_owned();
+        }
+    }
+}
+
+fn apply_token_styles(styles: &mut TokenStyles, scopes: &[String], style: TokenStyle) {
+    for scope in scopes {
+        let s = scope.to_ascii_lowercase();
+        if s == "comment" || s.starts_with("comment.") {
+            styles.comment = style;
+        } else if s == "string" || s.starts_with("string.") {
+            styles.string = style;
+        } else if s == "constant.numeric" || s.starts_with("constant.numeric.") {
+            styles.number = style;
+        } else if s.starts_with("constant.character.escape") {
+            styles.escape = style;
+        } else if s == "constant" || s.starts_with("constant.") {
+            styles.constant = style;
+        } else if s.starts_with("keyword.control") {
+            styles.control_keyword = style;
+        } else if s.starts_with("keyword.operator") {
+            styles.operator = style;
+        } else if s == "keyword" || s.starts_with("keyword.") || s.starts_with("storage.type") {
+            styles.keyword = style;
+        } else if s.starts_with("entity.name.type")
+            || s.starts_with("entity.name.class")
+            || s.starts_with("support.type")
+        {
+            styles.type_name = style;
+        } else if s.starts_with("entity.name.function") || s.starts_with("support.function") {
+            styles.function = style;
+            styles.method = style;
+        } else if s.starts_with("entity.name.tag") {
+            styles.tag = style;
+        } else if s.starts_with("entity.other.attribute-name") {
+            styles.attribute = style;
+        } else if s.starts_with("variable.parameter") {
+            styles.parameter = style;
+        } else if s == "variable" || s.starts_with("variable.") {
+            styles.variable = style;
+        } else if s.starts_with("punctuation") {
+            styles.punctuation = style;
         }
     }
 }

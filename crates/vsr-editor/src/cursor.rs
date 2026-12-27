@@ -596,76 +596,398 @@ pub fn build_toggle_comment_ops(
     (ops, new_cursors)
 }
 
-/// Builds a single replacement op that swaps `line_a..=line_b` one line up.
+/// Case transformation applied by `editor.action.transformTo*`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum CaseTransform {
+    /// Converts text to UPPERCASE.
+    Upper,
+    /// Converts text to lowercase.
+    Lower,
+    /// Converts each word's first letter to uppercase and the rest to lowercase.
+    Title,
+}
+
+impl CaseTransform {
+    /// Transforms `input` according to this variant.
+    pub fn apply(self, input: &str) -> String {
+        match self {
+            Self::Upper => input.to_uppercase(),
+            Self::Lower => input.to_lowercase(),
+            Self::Title => {
+                let mut out = String::with_capacity(input.len());
+                let mut start_of_word = true;
+                for ch in input.chars() {
+                    if ch.is_alphanumeric() {
+                        if start_of_word {
+                            out.extend(ch.to_uppercase());
+                            start_of_word = false;
+                        } else {
+                            out.extend(ch.to_lowercase());
+                        }
+                    } else {
+                        out.push(ch);
+                        start_of_word = true;
+                    }
+                }
+                out
+            }
+        }
+    }
+}
+
+/// Builds a reverse-ordered batch of ops swapping every disjoint selected line
+/// block one line up.
+///
+/// `selected_line_ranges` merges adjacent intervals, so `end_a + 1 < start_b`,
+/// guaranteeing swap spans `(prev_a..=end_a)` and `(prev_b..=end_b)` never overlap.
 pub fn build_move_lines_up_ops(
     buffer: &TextBuffer,
     cursors: &[Cursor],
 ) -> Option<(Vec<EditOp>, Vec<Cursor>)> {
     let ranges = selected_line_ranges(buffer, cursors);
-    let (start_line, end_line) = *ranges.first()?;
-    if start_line == 0 || ranges.len() != 1 {
+    let movable: Vec<(usize, usize)> = ranges.into_iter().filter(|&(start, _)| start > 0).collect();
+    if movable.is_empty() {
         return None;
     }
+
     let ending = buffer.line_ending().as_str();
-    let prev_line = start_line - 1;
-    let prev_text = buffer.line_content(prev_line);
-    let mut moved: Vec<String> = (start_line..=end_line).map(|l| buffer.line_content(l)).collect();
-    moved.push(prev_text.clone());
+    let ending_len = ending.chars().count();
+    let mut ops = Vec::with_capacity(movable.len());
+    let mut moved_info: Vec<(usize, usize, usize)> = Vec::with_capacity(movable.len());
 
-    let replace_start = buffer.line_to_char(prev_line);
-    let end_line_start = buffer.line_to_char(end_line);
-    let replace_end = end_line_start + buffer.line_len_chars(end_line);
-    let old_text = buffer.slice_chars(replace_start, replace_end);
-    let new_text = moved.join(ending);
+    // Process from bottom to top so earlier line indices remain untouched.
+    for &(start_line, end_line) in movable.iter().rev() {
+        let prev_line = start_line - 1;
+        let prev_text = buffer.line_content(prev_line);
+        let mut moved: Vec<String> =
+            (start_line..=end_line).map(|l| buffer.line_content(l)).collect();
+        moved.push(prev_text.clone());
 
-    let shift = prev_text.chars().count() + ending.chars().count();
+        let replace_start = buffer.line_to_char(prev_line);
+        let replace_end = buffer.line_to_char(end_line) + buffer.line_len_chars(end_line);
+        let old_text = buffer.slice_chars(replace_start, replace_end);
+        let new_text = moved.join(ending);
+        let shift = prev_text.chars().count() + ending_len;
+
+        ops.push(EditOp::new(replace_start, old_text, new_text));
+        moved_info.push((start_line, end_line, shift));
+    }
+
+    let shift_pos = |char_idx: usize| -> usize {
+        let line = buffer.char_to_line(char_idx);
+        for &(s, e, shift) in &moved_info {
+            if line >= s && line <= e {
+                return char_idx.saturating_sub(shift);
+            }
+        }
+        char_idx
+    };
+
     let new_cursors = cursors
         .iter()
         .map(|c| Cursor {
-            anchor: c.anchor.saturating_sub(shift),
-            head: c.head.saturating_sub(shift),
+            anchor: shift_pos(c.anchor),
+            head: shift_pos(c.head),
             preferred_col: c.preferred_col,
         })
         .collect();
 
-    Some((vec![EditOp::new(replace_start, old_text, new_text)], new_cursors))
+    Some((ops, new_cursors))
 }
 
-/// Builds a single replacement op that swaps `line_a..=line_b` one line down.
+/// Builds a reverse-ordered batch of ops swapping every disjoint selected line
+/// block one line down.
 pub fn build_move_lines_down_ops(
     buffer: &TextBuffer,
     cursors: &[Cursor],
 ) -> Option<(Vec<EditOp>, Vec<Cursor>)> {
+    let total_lines = buffer.len_lines();
     let ranges = selected_line_ranges(buffer, cursors);
-    let (start_line, end_line) = *ranges.first()?;
-    if end_line + 1 >= buffer.len_lines() || ranges.len() != 1 {
+    let movable: Vec<(usize, usize)> =
+        ranges.into_iter().filter(|&(_, end)| end + 1 < total_lines).collect();
+    if movable.is_empty() {
         return None;
     }
+
     let ending = buffer.line_ending().as_str();
-    let next_line = end_line + 1;
-    let next_text = buffer.line_content(next_line);
-    let mut moved: Vec<String> = Vec::with_capacity(end_line - start_line + 2);
-    moved.push(next_text.clone());
-    for l in start_line..=end_line {
-        moved.push(buffer.line_content(l));
+    let ending_len = ending.chars().count();
+    let mut ops = Vec::with_capacity(movable.len());
+    let mut moved_info: Vec<(usize, usize, usize)> = Vec::with_capacity(movable.len());
+
+    // Process from bottom to top so earlier line indices remain untouched.
+    for &(start_line, end_line) in movable.iter().rev() {
+        let next_line = end_line + 1;
+        let next_text = buffer.line_content(next_line);
+        let mut moved: Vec<String> = Vec::with_capacity(end_line - start_line + 2);
+        moved.push(next_text.clone());
+        for l in start_line..=end_line {
+            moved.push(buffer.line_content(l));
+        }
+
+        let replace_start = buffer.line_to_char(start_line);
+        let replace_end = buffer.line_to_char(next_line) + buffer.line_len_chars(next_line);
+        let old_text = buffer.slice_chars(replace_start, replace_end);
+        let new_text = moved.join(ending);
+        let shift = next_text.chars().count() + ending_len;
+
+        ops.push(EditOp::new(replace_start, old_text, new_text));
+        moved_info.push((start_line, end_line, shift));
     }
 
-    let replace_start = buffer.line_to_char(start_line);
-    let replace_end = buffer.line_to_char(next_line) + buffer.line_len_chars(next_line);
-    let old_text = buffer.slice_chars(replace_start, replace_end);
-    let new_text = moved.join(ending);
+    let shift_pos = |char_idx: usize| -> usize {
+        let line = buffer.char_to_line(char_idx);
+        for &(s, e, shift) in &moved_info {
+            if line >= s && line <= e {
+                return char_idx + shift;
+            }
+        }
+        char_idx
+    };
 
-    let shift = next_text.chars().count() + ending.chars().count();
     let new_cursors = cursors
         .iter()
         .map(|c| Cursor {
-            anchor: c.anchor + shift,
-            head: c.head + shift,
+            anchor: shift_pos(c.anchor),
+            head: shift_pos(c.head),
             preferred_col: c.preferred_col,
         })
         .collect();
 
-    Some((vec![EditOp::new(replace_start, old_text, new_text)], new_cursors))
+    Some((ops, new_cursors))
+}
+
+/// Builds reverse-ordered ops deleting all lines covered by `cursors`.
+pub fn build_delete_lines_ops(
+    buffer: &TextBuffer,
+    cursors: &[Cursor],
+) -> (Vec<EditOp>, Vec<Cursor>) {
+    let total_lines = buffer.len_lines();
+    let ranges = selected_line_ranges(buffer, cursors);
+    let mut ops = Vec::with_capacity(ranges.len());
+    let mut deleted_spans: Vec<(usize, usize)> = Vec::with_capacity(ranges.len());
+
+    for &(start_line, end_line) in ranges.iter().rev() {
+        let (del_start, del_end) = if end_line + 1 < total_lines {
+            (buffer.line_to_char(start_line), buffer.line_to_char(end_line + 1))
+        } else if start_line > 0 {
+            let prev_end =
+                buffer.line_to_char(start_line - 1) + buffer.line_len_chars(start_line - 1);
+            (prev_end, buffer.len_chars())
+        } else {
+            (0, buffer.len_chars())
+        };
+        if del_start < del_end {
+            let old_text = buffer.slice_chars(del_start, del_end);
+            ops.push(EditOp::delete(del_start, old_text));
+            deleted_spans.push((del_start, del_end));
+        }
+    }
+    deleted_spans.reverse();
+
+    let mut new_cursors = Vec::with_capacity(deleted_spans.len().max(1));
+    let mut removed_before = 0usize;
+    for (s, e) in deleted_spans {
+        new_cursors.push(Cursor::collapsed(s.saturating_sub(removed_before)));
+        removed_before += e - s;
+    }
+    if new_cursors.is_empty() {
+        new_cursors.push(Cursor::collapsed(0));
+    }
+
+    (ops, new_cursors)
+}
+
+/// Builds reverse-ordered ops joining selected lines (or current + next line)
+/// with a single space while stripping leading indentation on continuation lines.
+pub fn build_join_lines_ops(buffer: &TextBuffer, cursors: &[Cursor]) -> (Vec<EditOp>, Vec<Cursor>) {
+    let total_lines = buffer.len_lines();
+    let ranges = selected_line_ranges(buffer, cursors);
+    let mut ops = Vec::new();
+    let mut new_cursors = Vec::with_capacity(ranges.len());
+    let mut shift_acc: Vec<(usize, isize)> = Vec::new();
+
+    for &(start_line, raw_end_line) in ranges.iter().rev() {
+        let end_line = if raw_end_line == start_line {
+            if start_line + 1 < total_lines {
+                start_line + 1
+            } else {
+                continue;
+            }
+        } else {
+            raw_end_line
+        };
+
+        for l in (start_line..end_line).rev() {
+            let line_end = buffer.line_to_char(l) + buffer.line_len_chars(l);
+            let next_start = buffer.line_to_char(l + 1);
+            let next_content = buffer.line_content(l + 1);
+            let next_indent = next_content.chars().take_while(|c| *c == ' ' || *c == '\t').count();
+            let old_span_end = next_start + next_indent;
+            let old_text = buffer.slice_chars(line_end, old_span_end);
+            let curr_content = buffer.line_content(l);
+            let new_text = if curr_content.is_empty()
+                || curr_content.ends_with(' ')
+                || next_content.trim().is_empty()
+            {
+                String::new()
+            } else {
+                " ".to_string()
+            };
+            let delta = new_text.chars().count() as isize - old_text.chars().count() as isize;
+            ops.push(EditOp::new(line_end, old_text, new_text));
+            shift_acc.push((line_end, delta));
+        }
+        let caret = buffer.line_to_char(start_line) + buffer.line_len_chars(start_line);
+        new_cursors.push(Cursor::collapsed(caret));
+    }
+
+    new_cursors.reverse();
+    shift_acc.reverse();
+    if new_cursors.is_empty() {
+        new_cursors = cursors.to_vec();
+    } else {
+        for c in &mut new_cursors {
+            let mut adj: isize = 0;
+            for &(s, delta) in &shift_acc {
+                if s < c.head {
+                    adj += delta;
+                }
+            }
+            let pos = (c.head as isize + adj).max(0) as usize;
+            c.anchor = pos;
+            c.head = pos;
+        }
+    }
+
+    (ops, new_cursors)
+}
+
+/// Builds reverse-ordered ops transforming selected text (or word under caret)
+/// with `transform`.
+pub fn build_transform_case_ops(
+    buffer: &TextBuffer,
+    cursors: &[Cursor],
+    transform: CaseTransform,
+) -> (Vec<EditOp>, Vec<Cursor>) {
+    let mut targets: Vec<(usize, usize, bool)> = cursors
+        .iter()
+        .map(|c| {
+            if c.is_collapsed() {
+                let (s, e) = word_range_at(buffer, c.head);
+                (s, e, true)
+            } else {
+                (c.start(), c.end(), false)
+            }
+        })
+        .collect();
+    targets.sort_by_key(|&(s, e, _)| (s, e));
+    targets.dedup_by_key(|t| (t.0, t.1));
+
+    let mut ops = Vec::new();
+    let mut new_cursors = Vec::with_capacity(targets.len());
+    let mut deltas = Vec::with_capacity(targets.len());
+
+    for &(s, e, was_collapsed) in targets.iter().rev() {
+        if s >= e {
+            continue;
+        }
+        let old_text = buffer.slice_chars(s, e);
+        let new_text = transform.apply(&old_text);
+        if old_text != new_text {
+            let old_len = old_text.chars().count() as isize;
+            let new_len = new_text.chars().count() as isize;
+            ops.push(EditOp::new(s, old_text, new_text));
+            deltas.push(new_len - old_len);
+            if was_collapsed {
+                new_cursors.push(Cursor::collapsed(s + new_len as usize));
+            } else {
+                new_cursors.push(Cursor::selection(s, s + new_len as usize));
+            }
+        }
+    }
+
+    if ops.is_empty() {
+        return (ops, cursors.to_vec());
+    }
+
+    deltas.reverse();
+    new_cursors.reverse();
+    let mut cumulative: isize = 0;
+    for (idx, delta) in deltas.iter().enumerate() {
+        new_cursors[idx].anchor = (new_cursors[idx].anchor as isize + cumulative).max(0) as usize;
+        new_cursors[idx].head = (new_cursors[idx].head as isize + cumulative).max(0) as usize;
+        cumulative += *delta;
+    }
+
+    (ops, new_cursors)
+}
+
+/// Builds reverse-ordered ops toggling block comments (`/* ... */`, `<!-- ... -->`)
+/// around each selection (or the current line when collapsed).
+pub fn build_toggle_block_comment_ops(
+    buffer: &TextBuffer,
+    cursors: &[Cursor],
+    open: &str,
+    close: &str,
+) -> (Vec<EditOp>, Vec<Cursor>) {
+    let mut ops = Vec::with_capacity(cursors.len());
+    let mut new_cursors = Vec::with_capacity(cursors.len());
+    let mut deltas = Vec::with_capacity(cursors.len());
+
+    for c in cursors.iter().rev() {
+        let (s, e) = if c.is_collapsed() {
+            let line = buffer.char_to_line(c.head);
+            let ls = buffer.line_to_char(line);
+            (ls, ls + buffer.line_len_chars(line))
+        } else {
+            c.range()
+        };
+        let old_text = buffer.slice_chars(s, e);
+        let trimmed = old_text.trim();
+        let (new_text, sel_start, sel_end) = if trimmed.starts_with(open)
+            && trimmed.ends_with(close)
+            && trimmed.len() >= open.len() + close.len()
+        {
+            let lead_ws = old_text.len() - old_text.trim_start().len();
+            let trail_ws = old_text.len() - old_text.trim_end().len();
+            let inner_raw = &old_text[lead_ws..old_text.len() - trail_ws];
+            let mut inner = &inner_raw[open.len()..inner_raw.len() - close.len()];
+            if let Some(stripped) = inner.strip_prefix(' ') {
+                inner = stripped;
+            }
+            if let Some(stripped) = inner.strip_suffix(' ') {
+                inner = stripped;
+            }
+            let unwrapped = format!(
+                "{}{}{}",
+                &old_text[..lead_ws],
+                inner,
+                &old_text[old_text.len() - trail_ws..]
+            );
+            let u_len = unwrapped.chars().count();
+            (unwrapped, s, s + u_len)
+        } else {
+            let wrapped = format!("{open} {old_text} {close}");
+            let w_len = wrapped.chars().count();
+            (wrapped, s, s + w_len)
+        };
+
+        let delta = new_text.chars().count() as isize - old_text.chars().count() as isize;
+        ops.push(EditOp::new(s, old_text, new_text));
+        new_cursors.push(Cursor::selection(sel_start, sel_end));
+        deltas.push(delta);
+    }
+
+    deltas.reverse();
+    new_cursors.reverse();
+    let mut cumulative: isize = 0;
+    for (idx, delta) in deltas.iter().enumerate() {
+        new_cursors[idx].anchor = (new_cursors[idx].anchor as isize + cumulative).max(0) as usize;
+        new_cursors[idx].head = (new_cursors[idx].head as isize + cumulative).max(0) as usize;
+        cumulative += *delta;
+    }
+
+    (ops, new_cursors)
 }
 
 /// Builds ops to duplicate the selected lines immediately below.

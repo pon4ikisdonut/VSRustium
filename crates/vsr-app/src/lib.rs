@@ -4,6 +4,7 @@ pub mod actions;
 pub mod app;
 pub mod fonts;
 pub mod log_buffer;
+pub mod lsp_host;
 pub mod state;
 pub mod theme;
 pub mod ui;

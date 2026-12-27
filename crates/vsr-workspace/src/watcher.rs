@@ -1,7 +1,7 @@
 use crate::error::{Result, WorkspaceError};
 use notify::{Event, EventKind, RecommendedWatcher, RecursiveMode, Watcher};
 use std::collections::HashMap;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc as std_mpsc;
 use std::sync::Arc;
@@ -117,6 +117,30 @@ fn map_event_kind(kind: EventKind) -> WatchEventKind {
     }
 }
 
+/// Returns `true` for high-churn internal directories (`.git/objects`, `.git/index.lock`,
+/// `target/`, `node_modules/`) that should be filtered out of debounced watcher notifications.
+pub fn should_ignore_watch_path(path: &Path) -> bool {
+    let mut prev_was_git = false;
+    for comp in path.components() {
+        let Component::Normal(os_name) = comp else {
+            prev_was_git = false;
+            continue;
+        };
+        let Some(name) = os_name.to_str() else {
+            prev_was_git = false;
+            continue;
+        };
+        if prev_was_git && matches!(name, "objects" | "index.lock" | "logs") {
+            return true;
+        }
+        if matches!(name, "target" | "node_modules") {
+            return true;
+        }
+        prev_was_git = name == ".git";
+    }
+    false
+}
+
 fn debounce_loop(
     raw_rx: std_mpsc::Receiver<notify::Result<Event>>,
     out_tx: mpsc::Sender<Vec<WatchEvent>>,
@@ -143,7 +167,12 @@ fn debounce_loop(
                     continue;
                 }
                 let kind = map_event_kind(event.kind);
+                let mut inserted_any = false;
                 for path in event.paths {
+                    if should_ignore_watch_path(&path) {
+                        continue;
+                    }
+                    inserted_any = true;
                     pending
                         .entry(path)
                         .and_modify(|existing| {
@@ -153,7 +182,7 @@ fn debounce_loop(
                         })
                         .or_insert(kind);
                 }
-                if deadline.is_none() {
+                if inserted_any && deadline.is_none() {
                     deadline = Some(Instant::now() + debounce);
                 }
             }

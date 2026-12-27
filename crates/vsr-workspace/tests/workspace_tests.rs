@@ -7,10 +7,12 @@ use std::time::Duration;
 use tempfile::TempDir;
 use vsr_core::AppPaths;
 use vsr_workspace::{
-    atomic_write, create_dir, create_file, delete_entry, fuzzy_filter_files, index_workspace_files,
-    read_file_locked, read_modify_write_locked, rename_entry, search_workspace, DeleteConfirmation,
-    FileTree, GlobFilter, RecentWorkspaces, SearchOptions, WatchEventKind, WorkspaceError,
-    WorkspaceWatcher,
+    apply_workspace_replacements, atomic_write, check_external_modification, create_dir,
+    create_file, delete_entry, fuzzy_filter_files, index_workspace_files,
+    propagate_git_status_dirs, read_file_locked, read_modify_write_locked, rename_entry,
+    search_workspace, search_workspace_replace_preview, should_ignore_watch_path,
+    DeleteConfirmation, ExternalChangeStatus, FileSnapshot, FileTree, GlobFilter, RecentWorkspaces,
+    SearchOptions, WatchEventKind, WorkspaceError, WorkspaceWatcher,
 };
 
 #[test]
@@ -252,4 +254,109 @@ async fn workspace_watcher_emits_debounced_events() {
         ev.path.file_name() == target.file_name()
             && matches!(ev.kind, WatchEventKind::Created | WatchEventKind::Modified)
     }));
+}
+
+#[test]
+fn propagate_git_status_dirs_rolls_up_highest_priority_badges() {
+    let root = Path::new("/repo");
+    let statuses = vec![
+        (Path::new("src/ui/panel.rs"), "U"),
+        (Path::new("src/ui/editor.rs"), "M"),
+        (Path::new("/repo/src/core/types.rs"), "A"),
+        (Path::new("src/core/err.rs"), "!"),
+        (Path::new("README.md"), "M"),
+    ];
+
+    let dirs = propagate_git_status_dirs(root, &statuses);
+    assert_eq!(dirs.get(Path::new("/repo/src/ui")).map(String::as_str), Some("M"));
+    assert_eq!(dirs.get(Path::new("/repo/src/core")).map(String::as_str), Some("!"));
+    assert_eq!(dirs.get(Path::new("/repo/src")).map(String::as_str), Some("!"));
+    assert!(!dirs.contains_key(root));
+}
+
+#[test]
+fn file_snapshot_detects_external_changes_and_deletions() {
+    let dir = TempDir::new().expect("tempdir");
+    let file = dir.path().join("doc.rs");
+    fs::write(&file, "abcd").expect("write");
+
+    let snap = FileSnapshot::capture(&file).expect("capture");
+    assert_eq!(
+        check_external_modification(&file, &snap).expect("check"),
+        ExternalChangeStatus::Unchanged
+    );
+
+    // Same content rewrite remains Unchanged
+    fs::write(&file, "abcd").expect("rewrite same");
+    assert_eq!(
+        check_external_modification(&file, &snap).expect("check same"),
+        ExternalChangeStatus::Unchanged
+    );
+
+    // Same-length modification is detected immediately via hash
+    fs::write(&file, "wxyz").expect("rewrite diff");
+    let status = check_external_modification(&file, &snap).expect("check diff");
+    assert!(matches!(status, ExternalChangeStatus::Modified(_)));
+
+    // Deletion is detected cleanly
+    fs::remove_file(&file).expect("remove");
+    assert_eq!(
+        check_external_modification(&file, &snap).expect("check deleted"),
+        ExternalChangeStatus::Deleted
+    );
+}
+
+#[test]
+fn watcher_ignores_git_objects_target_and_node_modules() {
+    assert!(should_ignore_watch_path(Path::new("/repo/.git/objects/ab/1234")));
+    assert!(should_ignore_watch_path(Path::new("/repo/.git/index.lock")));
+    assert!(should_ignore_watch_path(Path::new("/repo/target/debug/app")));
+    assert!(should_ignore_watch_path(Path::new("/repo/node_modules/pkg/index.js")));
+    assert!(!should_ignore_watch_path(Path::new("/repo/src/main.rs")));
+    assert!(!should_ignore_watch_path(Path::new("/repo/.git/HEAD")));
+    assert!(!should_ignore_watch_path(Path::new("/repo/src/target.rs")));
+}
+
+#[test]
+fn workspace_replace_preview_and_apply_preserve_literal_and_regex_semantics() {
+    let dir = TempDir::new().expect("tempdir");
+    let root = dir.path();
+    let f1 = root.join("a.rs");
+    let f2 = root.join("b.rs");
+    let f3 = root.join("unchanged.rs");
+    let fbin = root.join("blob.bin");
+
+    fs::write(&f1, "let old_val = 1;\nlet old_val2 = old_val;\n").expect("write f1");
+    fs::write(&f2, "fn foo_bar() {}\n").expect("write f2");
+    fs::write(&f3, "nothing matches here\n").expect("write f3");
+    fs::write(&fbin, b"old_val\0binary").expect("write fbin");
+
+    // Literal preview + apply does NOT expand `$1`
+    let lit_opts =
+        SearchOptions { query: "old_val".to_owned(), whole_word: true, ..SearchOptions::default() };
+    let previews = search_workspace_replace_preview(root, &lit_opts, "new_$1").expect("preview");
+    assert_eq!(previews.len(), 2);
+    assert_eq!(previews[0].new_line, "let new_$1 = 1;");
+    assert!(fs::read_to_string(&f1).expect("read").contains("old_val"));
+
+    let summary = apply_workspace_replacements(root, &lit_opts, "new_$1").expect("apply");
+    assert_eq!(summary.files_modified, 1);
+    assert_eq!(summary.replacements_applied, 2);
+    assert_eq!(summary.skipped_files.len(), 1);
+    assert_eq!(
+        fs::read_to_string(&f1).expect("read updated"),
+        "let new_$1 = 1;\nlet old_val2 = new_$1;\n"
+    );
+
+    // Regex apply expands `${1}` capture group
+    let re_opts = SearchOptions {
+        query: r"foo_(\w+)".to_owned(),
+        is_regex: true,
+        ..SearchOptions::default()
+    };
+    let summary = apply_workspace_replacements(root, &re_opts, "baz_${1}").expect("regex apply");
+    assert_eq!(summary.files_modified, 1);
+    assert_eq!(summary.replacements_applied, 1);
+    assert_eq!(fs::read_to_string(&f2).expect("read f2"), "fn baz_bar() {}\n");
+    assert_eq!(fs::read_to_string(&f3).expect("read f3"), "nothing matches here\n");
 }

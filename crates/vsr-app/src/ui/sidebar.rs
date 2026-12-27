@@ -198,26 +198,33 @@ fn show_explorer(state: &mut VsrAppState, ui: &mut Ui) {
                 }
                 x += 20.0;
 
-                // Git status badge lookup
+                // Git status badge lookup (files + propagated parent dirs)
                 let rel_key = root_path
                     .as_ref()
                     .and_then(|r| row.path.strip_prefix(r).ok())
                     .map(|rel| rel.to_string_lossy().replace('\\', "/"));
-                let git_state =
-                    rel_key.as_deref().and_then(|k| state.git_status_map.get(k)).copied();
+                let git_state = if !row.is_dir {
+                    rel_key.as_deref().and_then(|k| state.git_status_map.get(k)).copied()
+                } else {
+                    None
+                };
+                let dir_badge =
+                    if row.is_dir { state.git_dir_badges.get(&row.path).cloned() } else { None };
 
                 let text_col = if is_active {
                     p.list_active_selection_fg
                 } else if let Some(gs) = git_state {
                     p.git_state_color(gs)
+                } else if dir_badge.is_some() {
+                    p.git_modified
                 } else if row.is_hidden {
                     p.muted_fg
                 } else {
                     p.side_bar_fg
                 };
 
-                let max_name_w =
-                    (rect.right() - x - if git_state.is_some() { 22.0 } else { 6.0 }).max(20.0);
+                let has_badge = git_state.is_some() || dir_badge.is_some();
+                let max_name_w = (rect.right() - x - if has_badge { 22.0 } else { 6.0 }).max(20.0);
                 let name_clip =
                     Rect::from_min_max(pos2(x, rect.top()), pos2(x + max_name_w, rect.bottom()));
                 ui.painter().with_clip_rect(name_clip).text(
@@ -235,6 +242,14 @@ fn show_explorer(state: &mut VsrAppState, ui: &mut Ui) {
                         gs.short_label(),
                         egui::FontId::monospace(10.5),
                         p.git_state_color(gs),
+                    );
+                } else if let Some(badge) = dir_badge {
+                    ui.painter().text(
+                        pos2(rect.right() - 10.0, rect.center().y),
+                        egui::Align2::RIGHT_CENTER,
+                        badge,
+                        egui::FontId::monospace(10.0),
+                        p.git_modified,
                     );
                 }
 
@@ -458,11 +473,23 @@ fn show_source_control(state: &mut VsrAppState, ui: &mut Ui) {
         let branch_label =
             state.git_status.branch.clone().unwrap_or_else(|| "HEAD (detached)".to_owned());
         ui.horizontal(|ui| {
-            ui.label(RichText::new(format!("Branch: {branch_label}")).size(12.0).strong());
+            egui::ComboBox::from_id_salt("scm_branch_picker")
+                .selected_text(RichText::new(&branch_label).size(11.5).strong())
+                .width(135.0)
+                .show_ui(ui, |ui| {
+                    for b in &state.git_branches {
+                        if !b.is_remote
+                            && ui.selectable_label(b.is_current, &b.name).clicked()
+                            && !b.is_current
+                        {
+                            pending_ops.push(GitOp::Checkout(b.name.clone()));
+                        }
+                    }
+                });
             if state.git_status.ahead > 0 || state.git_status.behind > 0 {
                 ui.label(
                     RichText::new(format!(
-                        "({}↓ {}↑)",
+                        "{}↓ {}↑",
                         state.git_status.behind, state.git_status.ahead
                     ))
                     .size(11.0)
@@ -471,6 +498,34 @@ fn show_source_control(state: &mut VsrAppState, ui: &mut Ui) {
             }
         });
 
+        ui.add_space(4.0);
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing.x = 4.0;
+            if ui.small_button("Fetch").on_hover_text("git fetch --prune").clicked() {
+                pending_ops.push(GitOp::Fetch);
+            }
+            if ui.small_button("Pull").on_hover_text("git pull --no-edit").clicked() {
+                pending_ops.push(GitOp::Pull);
+            }
+            if ui.small_button("Push").on_hover_text("git push").clicked() {
+                pending_ops.push(GitOp::Push);
+            }
+            if ui.small_button("Stash").on_hover_text("git stash push").clicked() {
+                pending_ops.push(GitOp::StashPush(None));
+            }
+            if ui.small_button("Pop").on_hover_text("git stash pop").clicked() {
+                pending_ops.push(GitOp::StashPop);
+            }
+        });
+
+        if ui.checkbox(&mut state.git_blame_enabled, "Inline Blame").changed()
+            && state.git_blame_enabled
+        {
+            if let Some(path) = state.active_doc().and_then(|d| d.path.clone()) {
+                state.spawn_git_blame(&path);
+            }
+        }
+
         if let Some(err) = &state.git_error {
             ui.colored_label(p.error_fg, err);
         }
@@ -478,18 +533,30 @@ fn show_source_control(state: &mut VsrAppState, ui: &mut Ui) {
         ui.add_space(6.0);
         ui.add(
             egui::TextEdit::multiline(&mut state.git_commit_message)
-                .hint_text("Commit message")
+                .hint_text(if state.git_amend {
+                    "Amend message (optional)"
+                } else {
+                    "Commit message"
+                })
                 .desired_rows(2)
                 .desired_width(f32::INFINITY),
         );
+        ui.checkbox(&mut state.git_amend, "Amend last commit");
         ui.add_space(4.0);
-        let commit_btn = egui::Button::new(RichText::new("Commit").color(p.accent_foreground))
+        let btn_label = if state.git_amend { "Amend" } else { "Commit" };
+        let commit_btn = egui::Button::new(RichText::new(btn_label).color(p.accent_foreground))
             .fill(p.accent)
             .min_size(vec2(ui.available_width(), 24.0));
-        if ui.add_enabled(!state.git_commit_message.trim().is_empty(), commit_btn).clicked() {
+        let enabled = state.git_amend || !state.git_commit_message.trim().is_empty();
+        if ui.add_enabled(enabled, commit_btn).clicked() {
             let msg = state.git_commit_message.trim().to_owned();
             state.git_commit_message.clear();
-            pending_ops.push(GitOp::Commit(msg));
+            if state.git_amend {
+                let opt = if msg.is_empty() { None } else { Some(msg) };
+                pending_ops.push(GitOp::Amend(opt));
+            } else {
+                pending_ops.push(GitOp::Commit(msg));
+            }
         }
     });
 
@@ -652,12 +719,20 @@ fn show_debug(state: &mut VsrAppState, ui: &mut Ui) {
 
             ui.add_space(10.0);
             ui.label(RichText::new("DETECTED ADAPTERS").size(10.5).strong().color(p.muted_fg));
-            for adapter in ["lldb-dap", "codelldb", "gdb", "debugpy"] {
-                let ok = vsr_lsp::find_in_path(adapter).is_some();
+            for entry in vsr_lsp::discover_debug_adapters() {
+                let ok = entry.is_available();
                 let color = if ok { p.git_added } else { p.muted_fg };
                 let label = if ok { "found" } else { "missing" };
                 ui.horizontal(|ui| {
-                    ui.label(RichText::new(adapter).size(12.0).monospace());
+                    if ui
+                        .selectable_label(
+                            state.debug.selected_adapter == entry.spec.command,
+                            RichText::new(entry.spec.command).size(12.0).monospace(),
+                        )
+                        .clicked()
+                    {
+                        state.debug.selected_adapter = entry.spec.command.to_owned();
+                    }
                     ui.label(RichText::new(format!("({label})")).size(11.0).color(color));
                 });
             }

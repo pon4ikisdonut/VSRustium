@@ -104,6 +104,13 @@ pub fn builtin_commands() -> Vec<CommandDescriptor> {
             Some("View"),
             Some("Ctrl+K Ctrl+W")
         ),
+        cmd!("workbench.action.closeOtherEditors", "Close Other Editors", Some("View"), None),
+        cmd!(
+            "workbench.action.closeSavedEditors",
+            "Close Saved Editors",
+            Some("View"),
+            Some("Ctrl+K U")
+        ),
         // Command Palette & Quick Open
         cmd!(
             "workbench.action.showCommands",
@@ -113,6 +120,12 @@ pub fn builtin_commands() -> Vec<CommandDescriptor> {
         ),
         cmd!("workbench.action.quickOpen", "Go to File...", Some("Go"), Some("Ctrl+P")),
         cmd!("workbench.action.gotoLine", "Go to Line/Column...", Some("Go"), Some("Ctrl+G")),
+        cmd!(
+            "workbench.action.gotoSymbol",
+            "Go to Symbol in Editor...",
+            Some("Go"),
+            Some("Ctrl+Shift+O")
+        ),
         // Layout & Views
         cmd!(
             "workbench.action.toggleSidebarVisibility",
@@ -183,6 +196,29 @@ pub fn builtin_commands() -> Vec<CommandDescriptor> {
         // Editor Actions
         cmd!("editor.action.formatDocument", "Format Document", None, Some("Shift+Alt+F")),
         cmd!("editor.action.commentLine", "Toggle Line Comment", None, Some("Ctrl+/")),
+        cmd!("editor.action.blockComment", "Toggle Block Comment", None, Some("Ctrl+Shift+A")),
+        cmd!("editor.action.deleteLines", "Delete Line", None, Some("Ctrl+Shift+K")),
+        cmd!("editor.action.insertLineAfter", "Insert Line Below", None, Some("Ctrl+Enter")),
+        cmd!("editor.action.insertLineBefore", "Insert Line Above", None, Some("Ctrl+Shift+Enter")),
+        cmd!("editor.action.joinLines", "Join Lines", None, None),
+        cmd!(
+            "editor.action.selectLine",
+            "Expand Line Selection",
+            Some("Selection"),
+            Some("Ctrl+L")
+        ),
+        cmd!(
+            "editor.action.addSelectionToNextFindMatch",
+            "Add Selection To Next Find Match",
+            Some("Selection"),
+            Some("Ctrl+D")
+        ),
+        cmd!("editor.action.transformToUppercase", "Transform to Uppercase", None, None),
+        cmd!("editor.action.transformToLowercase", "Transform to Lowercase", None, None),
+        cmd!("editor.action.triggerSuggest", "Trigger Suggest", None, Some("Ctrl+Space")),
+        cmd!("editor.action.quickFix", "Quick Fix...", None, Some("Ctrl+.")),
+        cmd!("editor.action.findReferences", "Go to References", Some("Go"), Some("Shift+F12")),
+        cmd!("editor.action.rename", "Rename Symbol", None, Some("F2")),
         cmd!("actions.find", "Find", None, Some("Ctrl+F")),
         cmd!("editor.action.startFindReplaceAction", "Replace", None, Some("Ctrl+H")),
         cmd!("undo", "Undo", Some("Edit"), Some("Ctrl+Z")),
@@ -199,6 +235,12 @@ pub fn builtin_commands() -> Vec<CommandDescriptor> {
         cmd!("git.stageAll", "Stage All Changes", Some("Git"), None),
         cmd!("git.unstageAll", "Unstage All Changes", Some("Git"), None),
         cmd!("git.commit", "Commit", Some("Git"), None),
+        cmd!("git.fetch", "Fetch", Some("Git"), None),
+        cmd!("git.pull", "Pull", Some("Git"), None),
+        cmd!("git.push", "Push", Some("Git"), None),
+        cmd!("git.stash", "Stash", Some("Git"), None),
+        cmd!("git.stashPop", "Pop Stash", Some("Git"), None),
+        cmd!("git.checkout", "Checkout to...", Some("Git"), None),
         // Application
         cmd!("workbench.action.quit", "Quit", Some("File"), Some("Ctrl+Q")),
     ]

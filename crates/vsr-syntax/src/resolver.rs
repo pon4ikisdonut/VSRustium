@@ -112,20 +112,33 @@ fn pick_winner(active: &[RawCapture]) -> Option<RawCapture> {
 }
 
 fn is_better(cand: RawCapture, curr: RawCapture) -> bool {
-    // 1. Inside a comment, comments win unconditionally.
-    // 2. Inside a string, only escape/embedded tokens override string color.
-    // 3. Otherwise compare explicit semantic precedence.
+    let same_span = cand.byte_start == curr.byte_start && cand.byte_end == curr.byte_end;
+    if same_span {
+        // Never overwrite an explicit comment capture with a non-comment on the same span.
+        if curr.kind == HighlightKind::Comment && cand.kind != HighlightKind::Comment {
+            return false;
+        }
+        if cand.kind == HighlightKind::Comment && curr.kind != HighlightKind::Comment {
+            return true;
+        }
+        // Standard Tree-sitter highlight semantics: when two patterns capture the
+        // exact same node (e.g. YAML/JSON key captured first as @string then as
+        // @property), the later more-specific pattern wins.
+        return cand.order > curr.order;
+    }
+
+    // For nested/partially overlapping spans, compare explicit semantic precedence.
     let cand_prec = cand.kind.precedence();
     let curr_prec = curr.kind.precedence();
     if cand_prec != curr_prec {
         return cand_prec > curr_prec;
     }
-    // 4. On equal precedence, prefer the narrower (innermost) span.
+    // On equal precedence, prefer the narrower (innermost) span.
     let cand_len = cand.byte_end - cand.byte_start;
     let curr_len = curr.byte_end - curr.byte_start;
     if cand_len != curr_len {
         return cand_len < curr_len;
     }
-    // 5. Final deterministic tie-breaker: later capture order wins.
+    // Final deterministic tie-breaker: later capture order wins.
     cand.order > curr.order
 }

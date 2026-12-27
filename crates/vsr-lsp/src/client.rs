@@ -11,14 +11,16 @@ use tokio::process::{Child, Command};
 use tokio::sync::{mpsc, oneshot, watch, Mutex};
 use tokio::task::JoinHandle;
 use tracing::Instrument;
-use vsr_core::{Diagnostic, LanguageId, Position};
+use vsr_core::{Diagnostic, LanguageId, Position, Range, TextEdit};
 
 use crate::codec::{LspFrameReader, LspFrameWriter};
 use crate::error::{DiagnosticsMap, LspError};
 use crate::servers::{default_server_for_language, find_in_path};
 use crate::types::{
-    lsp_diagnostic_to_core, LspCompletionItem, LspHover, LspLocation, LspPosition, LspStatus,
-    PublishDiagnosticsParams, ShutdownOutcome,
+    core_diagnostic_to_lsp_json, lsp_diagnostic_to_core, parse_lsp_text_edits, LspCodeAction,
+    LspCompletionItem, LspDocumentSymbol, LspHover, LspLocation, LspPosition, LspRange,
+    LspSignatureHelp, LspStatus, LspWorkspaceEdit, PublishDiagnosticsParams, ShutdownOutcome,
+    TextDocumentSyncKind,
 };
 
 const DEFAULT_REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
@@ -73,6 +75,7 @@ pub struct LspClient {
     root_uri: String,
     next_id: AtomicI64,
     status: Arc<AtomicU8>,
+    sync_kind: AtomicU8,
     writer_tx: Mutex<Option<mpsc::Sender<WriterCmd>>>,
     pending: PendingMap,
     diagnostics_rx: watch::Receiver<DiagnosticsMap>,
@@ -201,6 +204,7 @@ impl LspClient {
             root_uri,
             next_id: AtomicI64::new(1),
             status,
+            sync_kind: AtomicU8::new(TextDocumentSyncKind::Full as u8),
             writer_tx: Mutex::new(Some(writer_tx)),
             pending,
             diagnostics_rx,
@@ -231,6 +235,16 @@ impl LspClient {
     #[must_use]
     pub fn status(&self) -> LspStatus {
         decode_status(self.status.load(Ordering::Acquire))
+    }
+
+    /// Returns the document sync kind advertised by the server during `initialize`.
+    #[must_use]
+    pub fn sync_kind(&self) -> TextDocumentSyncKind {
+        match self.sync_kind.load(Ordering::Acquire) {
+            0 => TextDocumentSyncKind::None,
+            2 => TextDocumentSyncKind::Incremental,
+            _ => TextDocumentSyncKind::Full,
+        }
     }
 
     /// Returns a cloned watch receiver yielding updated diagnostics maps keyed by URI.
@@ -268,6 +282,8 @@ impl LspClient {
             self.request("initialize", params, DEFAULT_REQUEST_TIMEOUT).instrument(span).await;
         match result {
             Ok(caps) => {
+                let detected = TextDocumentSyncKind::from_initialize_result(&caps);
+                self.sync_kind.store(detected as u8, Ordering::Release);
                 self.notify("initialized", json!({})).await?;
                 self.status.store(encode_status(LspStatus::Ready), Ordering::Release);
                 Ok(caps)
@@ -308,6 +324,32 @@ impl LspClient {
             json!({
                 "textDocument": { "uri": uri, "version": version },
                 "contentChanges": [{ "text": text }]
+            }),
+        )
+        .await
+    }
+
+    /// Sends `textDocument/didChange` with incremental ranged edits.
+    pub async fn did_change_incremental(
+        &self,
+        uri: &str,
+        version: i32,
+        changes: &[TextEdit],
+    ) -> Result<(), LspError> {
+        let content_changes: Vec<Value> = changes
+            .iter()
+            .map(|edit| {
+                json!({
+                    "range": LspRange::from(edit.range),
+                    "text": edit.new_text
+                })
+            })
+            .collect();
+        self.notify(
+            "textDocument/didChange",
+            json!({
+                "textDocument": { "uri": uri, "version": version },
+                "contentChanges": content_changes
             }),
         )
         .await
@@ -392,6 +434,138 @@ impl LspClient {
             .instrument(span)
             .await?;
         Ok(LspLocation::list_from_json(&value))
+    }
+
+    /// Sends `textDocument/formatting` and parses edits into `vsr_core::TextEdit`.
+    pub async fn formatting(
+        &self,
+        uri: &str,
+        tab_size: u32,
+        insert_spaces: bool,
+    ) -> Result<Vec<TextEdit>, LspError> {
+        let span = tracing::debug_span!("lsp_formatting", server = %self.server_cmd, %uri);
+        let value = self
+            .request(
+                "textDocument/formatting",
+                json!({
+                    "textDocument": { "uri": uri },
+                    "options": {
+                        "tabSize": tab_size,
+                        "insertSpaces": insert_spaces
+                    }
+                }),
+                DEFAULT_REQUEST_TIMEOUT,
+            )
+            .instrument(span)
+            .await?;
+        Ok(parse_lsp_text_edits(&value))
+    }
+
+    /// Sends `textDocument/signatureHelp`.
+    pub async fn signature_help(
+        &self,
+        uri: &str,
+        position: Position,
+    ) -> Result<Option<LspSignatureHelp>, LspError> {
+        let span = tracing::debug_span!("lsp_signature_help", server = %self.server_cmd, %uri);
+        let value = self
+            .request(
+                "textDocument/signatureHelp",
+                json!({
+                    "textDocument": { "uri": uri },
+                    "position": LspPosition::from(position)
+                }),
+                DEFAULT_REQUEST_TIMEOUT,
+            )
+            .instrument(span)
+            .await?;
+        Ok(LspSignatureHelp::from_json(&value))
+    }
+
+    /// Sends `textDocument/references`.
+    pub async fn references(
+        &self,
+        uri: &str,
+        position: Position,
+        include_declaration: bool,
+    ) -> Result<Vec<LspLocation>, LspError> {
+        let span = tracing::debug_span!("lsp_references", server = %self.server_cmd, %uri);
+        let value = self
+            .request(
+                "textDocument/references",
+                json!({
+                    "textDocument": { "uri": uri },
+                    "position": LspPosition::from(position),
+                    "context": { "includeDeclaration": include_declaration }
+                }),
+                DEFAULT_REQUEST_TIMEOUT,
+            )
+            .instrument(span)
+            .await?;
+        Ok(LspLocation::list_from_json(&value))
+    }
+
+    /// Sends `textDocument/rename` and parses workspace edits.
+    pub async fn rename(
+        &self,
+        uri: &str,
+        position: Position,
+        new_name: &str,
+    ) -> Result<Option<LspWorkspaceEdit>, LspError> {
+        let span = tracing::debug_span!("lsp_rename", server = %self.server_cmd, %uri);
+        let value = self
+            .request(
+                "textDocument/rename",
+                json!({
+                    "textDocument": { "uri": uri },
+                    "position": LspPosition::from(position),
+                    "newName": new_name
+                }),
+                DEFAULT_REQUEST_TIMEOUT,
+            )
+            .instrument(span)
+            .await?;
+        Ok(LspWorkspaceEdit::from_json(&value))
+    }
+
+    /// Sends `textDocument/codeAction`.
+    pub async fn code_action(
+        &self,
+        uri: &str,
+        range: Range,
+        diagnostics: &[Diagnostic],
+    ) -> Result<Vec<LspCodeAction>, LspError> {
+        let span = tracing::debug_span!("lsp_code_action", server = %self.server_cmd, %uri);
+        let lsp_diags: Vec<Value> = diagnostics.iter().map(core_diagnostic_to_lsp_json).collect();
+        let value = self
+            .request(
+                "textDocument/codeAction",
+                json!({
+                    "textDocument": { "uri": uri },
+                    "range": LspRange::from(range),
+                    "context": { "diagnostics": lsp_diags }
+                }),
+                DEFAULT_REQUEST_TIMEOUT,
+            )
+            .instrument(span)
+            .await?;
+        Ok(LspCodeAction::list_from_json(&value))
+    }
+
+    /// Sends `textDocument/documentSymbol`.
+    pub async fn document_symbol(&self, uri: &str) -> Result<Vec<LspDocumentSymbol>, LspError> {
+        let span = tracing::debug_span!("lsp_document_symbol", server = %self.server_cmd, %uri);
+        let value = self
+            .request(
+                "textDocument/documentSymbol",
+                json!({
+                    "textDocument": { "uri": uri }
+                }),
+                DEFAULT_REQUEST_TIMEOUT,
+            )
+            .instrument(span)
+            .await?;
+        Ok(LspDocumentSymbol::list_from_json(&value))
     }
 
     /// Sends a generic JSON-RPC 2.0 request and waits up to `timeout` for its response.

@@ -277,26 +277,111 @@ impl UndoHistory {
     /// Undoes the most recent transaction, restoring buffer text and returning the
     /// cursor selections prior to that transaction.
     pub fn undo(&mut self, buffer: &mut TextBuffer) -> Option<Vec<Cursor>> {
+        self.undo_with_edits(buffer).map(|(cursors, _)| cursors)
+    }
+
+    /// Undoes the most recent transaction, invoking `on_op` with the buffer state
+    /// right before each reverted op so callers can record exact byte-range deltas.
+    pub fn undo_with_edits(
+        &mut self,
+        buffer: &mut TextBuffer,
+    ) -> Option<(Vec<Cursor>, Vec<PendingSyntaxEdit>)> {
         let tx = self.undo_stack.pop()?;
-        tx.revert(buffer);
+        let mut edits = Vec::with_capacity(tx.ops.len());
+        for op in tx.ops.iter().rev() {
+            let inv = op.inverse();
+            edits.push(PendingSyntaxEdit::from_op(buffer, &inv));
+            inv.apply(buffer);
+        }
         self.current_revision = tx.revision_before;
         self.coalesce_broken = true;
         let restore = tx.selections_before.clone();
         self.redo_stack.push(tx);
-        Some(restore)
+        Some((restore, edits))
     }
 
     /// Redoes the most recently undone transaction, re-applying its ops and
     /// returning the cursor selections after that transaction.
     pub fn redo(&mut self, buffer: &mut TextBuffer) -> Option<Vec<Cursor>> {
+        self.redo_with_edits(buffer).map(|(cursors, _)| cursors)
+    }
+
+    /// Redoes the most recently undone transaction while capturing exact
+    /// byte-range [`PendingSyntaxEdit`] deltas for incremental tree-sitter reparsing.
+    pub fn redo_with_edits(
+        &mut self,
+        buffer: &mut TextBuffer,
+    ) -> Option<(Vec<Cursor>, Vec<PendingSyntaxEdit>)> {
         let tx = self.redo_stack.pop()?;
-        tx.apply(buffer);
+        let mut edits = Vec::with_capacity(tx.ops.len());
+        for op in &tx.ops {
+            edits.push(PendingSyntaxEdit::from_op(buffer, op));
+            op.apply(buffer);
+        }
         self.current_revision = tx.revision_after;
         self.coalesce_broken = true;
         let restore = tx.selections_after.clone();
         self.undo_stack.push(tx);
-        Some(restore)
+        Some((restore, edits))
     }
+}
+
+/// Byte-accurate edit delta suitable for incremental `tree_sitter::InputEdit`.
+///
+/// Note: `start_pos`, `old_end_pos`, and `new_end_pos` store zero-based line in
+/// `.line` and **UTF-8 byte offset within the line** in `.character` (matching
+/// Tree-sitter's `Point { row, column }` contract even on multibyte lines).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PendingSyntaxEdit {
+    /// Start UTF-8 byte offset in the buffer.
+    pub start_byte: usize,
+    /// Previous exclusive end UTF-8 byte offset before the edit.
+    pub old_end_byte: usize,
+    /// New exclusive end UTF-8 byte offset after the edit.
+    pub new_end_byte: usize,
+    /// `(line, byte_col)` start position.
+    pub start_pos: vsr_core::Position,
+    /// `(line, byte_col)` end position before the edit.
+    pub old_end_pos: vsr_core::Position,
+    /// `(line, byte_col)` end position after the edit.
+    pub new_end_pos: vsr_core::Position,
+}
+
+impl PendingSyntaxEdit {
+    /// Computes an exact [`PendingSyntaxEdit`] from `op` against the buffer state
+    /// **immediately before** `op` is applied.
+    pub fn from_op(buffer: &TextBuffer, op: &EditOp) -> Self {
+        let start_byte = buffer.char_to_byte(op.start_char);
+        let start_pos = byte_point_at(buffer, start_byte);
+        let old_end_byte = start_byte + op.old_text.len();
+        let new_end_byte = start_byte + op.new_text.len();
+        let old_end_pos = advance_byte_point(start_pos, &op.old_text);
+        let new_end_pos = advance_byte_point(start_pos, &op.new_text);
+        Self { start_byte, old_end_byte, new_end_byte, start_pos, old_end_pos, new_end_pos }
+    }
+}
+
+fn byte_point_at(buffer: &TextBuffer, byte_idx: usize) -> vsr_core::Position {
+    let clamped = buffer.clamp_byte_boundary(byte_idx);
+    let line = buffer.rope().byte_to_line(clamped);
+    let line_start_byte = buffer.rope().line_to_byte(line);
+    vsr_core::Position::new(line, clamped.saturating_sub(line_start_byte))
+}
+
+fn advance_byte_point(start: vsr_core::Position, text: &str) -> vsr_core::Position {
+    let mut line = start.line;
+    let mut byte_col = start.character;
+    for chunk in text.split('\n') {
+        byte_col += chunk.len();
+        line += 1;
+    }
+    // `split('\n')` yields N+1 pieces for N newlines; subtract the extra increment.
+    line -= 1;
+    if text.contains('\n') {
+        let last_len = text.rsplit('\n').next().map_or(0, str::len);
+        byte_col = last_len;
+    }
+    vsr_core::Position::new(line, byte_col)
 }
 
 fn can_merge_transactions(

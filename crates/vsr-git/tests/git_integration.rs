@@ -3,10 +3,12 @@ use std::path::Path;
 use std::process::Command;
 use tempfile::TempDir;
 use vsr_git::{
-    branches, commit, compute_gutter_marks, discard_changes, discover_repo, file_diff,
-    line_gutter_diff, parse_branches_output, parse_log_output, parse_status_porcelain_v2_z,
-    parse_unified_diff, recent_commits, stage, stage_all, status, unstage, unstage_all,
-    DiffLineKind, GitError, GitFileState, GitService, GutterMarkKind,
+    amend_commit, blame, branches, checkout_branch, commit, compute_gutter_marks, create_branch,
+    delete_branch, discard_changes, discover_repo, fetch, file_diff, line_gutter_diff,
+    parse_blame_porcelain, parse_branches_output, parse_log_output, parse_status_porcelain_v2_z,
+    parse_unified_diff, pull, push, recent_commits, show_file_at_ref, stage, stage_all, stash_pop,
+    stash_push, status, unstage, unstage_all, DiffLineKind, GitError, GitFileState, GitService,
+    GutterMarkKind,
 };
 
 fn init_temp_repo() -> TempDir {
@@ -243,4 +245,119 @@ async fn end_to_end_git_repo_workflow() {
     assert_eq!(brs.len(), 1);
     assert_eq!(brs[0].name, "main");
     assert!(brs[0].is_current);
+}
+
+#[test]
+fn parse_blame_porcelain_reuses_cached_commit_metadata_and_handles_uncommitted() {
+    let raw = b"\
+aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa 1 1 2
+author Alice
+author-mail <alice@example.com>
+author-time 1700000100
+summary feat: first line
+filename demo.rs
+\tlet x = 1;
+aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa 2 2
+filename demo.rs
+\tlet y = 2;
+0000000000000000000000000000000000000000 3 3 1
+author-time 1700000200
+summary 
+filename demo.rs
+\tlet z = 3;
+";
+    let lines = parse_blame_porcelain(raw);
+    assert_eq!(lines.len(), 3);
+    assert_eq!(lines[0].line, 1);
+    assert_eq!(lines[0].commit_short, "aaaaaaa");
+    assert_eq!(lines[0].author, "Alice");
+    assert_eq!(lines[0].summary, "feat: first line");
+    assert_eq!(lines[0].timestamp, 1_700_000_100);
+    // Repeated SHA reuses cached metadata
+    assert_eq!(lines[1].line, 2);
+    assert_eq!(lines[1].author, "Alice");
+    assert_eq!(lines[1].summary, "feat: first line");
+    // Uncommitted lines default to "Not Committed Yet"
+    assert_eq!(lines[2].line, 3);
+    assert_eq!(lines[2].commit_short, "0000000");
+    assert_eq!(lines[2].author, "Not Committed Yet");
+}
+
+#[tokio::test]
+async fn phase2_branches_amend_stash_show_blame_and_remote_sync() {
+    let repo = init_temp_repo();
+    let root = repo.path();
+    let rel = Path::new("app.rs");
+    let abs = root.join(rel);
+
+    fs::write(&abs, "fn main() {\n    println!(\"v1\");\n}\n").expect("write v1");
+    stage_all(root).await.expect("stage");
+    commit(root, "initial").await.expect("commit");
+
+    // show_file_at_ref returns base content even after working tree edits
+    fs::write(&abs, "fn main() {\n    println!(\"v2\");\n}\n").expect("write v2");
+    let head_content = show_file_at_ref(root, rel, "HEAD").await.expect("show HEAD");
+    assert!(head_content.contains("v1"));
+    assert!(!head_content.contains("v2"));
+
+    // stash_push / stash_pop
+    let stash_msg = stash_push(root, Some("wip v2")).await.expect("stash push");
+    assert!(!stash_msg.is_empty());
+    assert!(fs::read_to_string(&abs).expect("read").contains("v1"));
+    stash_pop(root).await.expect("stash pop");
+    assert!(fs::read_to_string(&abs).expect("read").contains("v2"));
+
+    // blame reports real commit author and line metadata
+    let blame_lines = blame(root, rel).await.expect("blame");
+    assert_eq!(blame_lines.len(), 3);
+    assert_eq!(blame_lines[0].author, "VSR Test");
+    assert_eq!(blame_lines[0].summary, "initial");
+    assert_eq!(blame_lines[1].commit_short, "0000000");
+
+    // commit + amend_commit (both message edit and --no-edit)
+    stage_all(root).await.expect("stage v2");
+    commit(root, "temp msg").await.expect("commit v2");
+    let amended_hash = amend_commit(root, Some("feat: v2")).await.expect("amend msg");
+    let log = recent_commits(root, 5).await.expect("log");
+    assert_eq!(log[0].hash, amended_hash);
+    assert_eq!(log[0].subject, "feat: v2");
+    let no_edit_hash = amend_commit(root, None).await.expect("amend no-edit");
+    let log = recent_commits(root, 5).await.expect("log2");
+    assert_eq!(log[0].hash, no_edit_hash);
+    assert_eq!(log[0].subject, "feat: v2");
+
+    // Branch create, checkout, delete
+    create_branch(root, "feature/demo", true).await.expect("create branch");
+    let brs = branches(root).await.expect("branches");
+    assert!(brs.iter().any(|b| b.name == "feature/demo" && b.is_current));
+    checkout_branch(root, "main").await.expect("checkout main");
+    delete_branch(root, "feature/demo", false).await.expect("delete branch");
+    let brs = branches(root).await.expect("branches after delete");
+    assert!(!brs.iter().any(|b| b.name == "feature/demo"));
+
+    // Real local bare remote: push, fetch, pull
+    let bare = tempfile::tempdir().expect("bare tempdir");
+    let init_bare =
+        Command::new("git").args(["init", "--bare"]).arg(bare.path()).status().expect("init bare");
+    assert!(init_bare.success());
+    let add_remote = Command::new("git")
+        .current_dir(root)
+        .args(["remote", "add", "origin"])
+        .arg(bare.path())
+        .status()
+        .expect("add remote");
+    assert!(add_remote.success());
+    let set_push = Command::new("git")
+        .current_dir(root)
+        .args(["push", "-u", "origin", "main"])
+        .status()
+        .expect("initial push");
+    assert!(set_push.success());
+
+    fs::write(root.join("note.txt"), "hello remote\n").expect("write note");
+    stage_all(root).await.expect("stage note");
+    commit(root, "note commit").await.expect("commit note");
+    push(root).await.expect("push");
+    fetch(root).await.expect("fetch");
+    pull(root).await.expect("pull");
 }

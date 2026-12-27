@@ -2,7 +2,7 @@ use crate::error::{Result, WorkspaceError};
 use crate::glob::GlobFilter;
 use serde::{Deserialize, Serialize};
 use std::cmp::Ordering;
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -333,5 +333,65 @@ fn collect_visible_rows(node: &FileNode, depth: usize, out: &mut Vec<VisibleTree
         for child in &node.children {
             collect_visible_rows(child, depth + 1, out);
         }
+    }
+}
+
+/// Propagate file-level Git status labels (e.g. `"!"`, `"M"`, `"D"`, `"A"`, `"R"`, `"U"`) up to
+/// every enclosing directory strictly inside `root`.
+///
+/// Each item in `file_statuses` may be either relative to `root` or absolute underneath `root`.
+/// Keys in the returned map are absolute directory paths under `root`, each mapped to the
+/// highest-priority badge among its descendants (`!` conflicted > `M` modified > `D` deleted >
+/// `A` added > `R`/`C`/`T` renamed/copied/type-changed > `U` untracked).
+pub fn propagate_git_status_dirs<P, S>(
+    root: &Path,
+    file_statuses: &[(P, S)],
+) -> BTreeMap<PathBuf, String>
+where
+    P: AsRef<Path>,
+    S: AsRef<str>,
+{
+    let mut dir_badges: BTreeMap<PathBuf, String> = BTreeMap::new();
+
+    for (raw_path, raw_badge) in file_statuses {
+        let badge = raw_badge.as_ref().trim();
+        if badge.is_empty() {
+            continue;
+        }
+        let abs = if raw_path.as_ref().is_absolute() {
+            raw_path.as_ref().to_path_buf()
+        } else {
+            root.join(raw_path.as_ref())
+        };
+
+        let mut cur = abs.parent();
+        while let Some(dir) = cur {
+            if dir == root || !dir.starts_with(root) {
+                break;
+            }
+            dir_badges
+                .entry(dir.to_path_buf())
+                .and_modify(|existing| {
+                    if git_badge_priority(badge) > git_badge_priority(existing) {
+                        *existing = badge.to_owned();
+                    }
+                })
+                .or_insert_with(|| badge.to_owned());
+            cur = dir.parent();
+        }
+    }
+
+    dir_badges
+}
+
+fn git_badge_priority(badge: &str) -> u8 {
+    match badge {
+        "!" => 6,
+        "M" => 5,
+        "D" => 4,
+        "A" => 3,
+        "R" | "C" | "T" => 2,
+        "U" => 1,
+        _ => 0,
     }
 }

@@ -64,6 +64,35 @@ pub enum Overlay {
         path: PathBuf,
         is_dir: bool,
     },
+    ConfirmCloseTab {
+        tab_id: u64,
+    },
+    ConfirmQuit,
+}
+
+/// Text selection inside the integrated terminal grid (`(row, col)` inclusive-exclusive).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TerminalSelection {
+    pub anchor: (u16, u16),
+    pub head: (u16, u16),
+}
+
+impl TerminalSelection {
+    /// Returns ordered `(start, end)` cell coordinates.
+    pub fn ordered(self) -> ((u16, u16), (u16, u16)) {
+        if self.anchor <= self.head {
+            (self.anchor, self.head)
+        } else {
+            (self.head, self.anchor)
+        }
+    }
+
+    /// Returns whether `(row, col)` falls inside the selection range.
+    pub fn contains(self, row: u16, col: u16) -> bool {
+        let (s, e) = self.ordered();
+        let cur = (row, col);
+        cur >= s && cur <= e
+    }
 }
 
 /// A single open tab inside an editor group.
@@ -186,10 +215,36 @@ pub enum AsyncMessage {
     SearchFinished { generation: u64, result: Result<SearchSummary, String> },
     GitRepoDiscovered(Option<PathBuf>),
     GitStatusReady(Result<GitStatus, String>),
+    GitBranchesReady(Vec<vsr_git::BranchInfo>),
+    GitBlameReady { path: PathBuf, lines: Vec<vsr_git::BlameLine> },
     GitDiffReady { path: PathBuf, rel_path: String, staged: bool, result: Result<FileDiff, String> },
     GitGutterReady { path: PathBuf, marks: Vec<GutterMark> },
     GitActionDone { ok: bool, message: String },
     WatcherChanged(Vec<PathBuf>),
+    LspStateChanged { language: LanguageId, state: LspServerState },
+    LspClientReady { language: LanguageId, server_name: String, client: Arc<vsr_lsp::LspClient> },
+    LspDiagnosticsBatch(Vec<(PathBuf, Vec<Diagnostic>)>),
+    LspHoverReady { path: PathBuf, pos: vsr_core::Position, text: String },
+    LspCompletionReady { path: PathBuf, items: Vec<vsr_lsp::LspCompletionItem> },
+    LspGotoDefReady(Option<vsr_lsp::LspLocation>),
+    LspFormattingReady { path: PathBuf, edits: Vec<vsr_core::TextEdit> },
+}
+
+/// Floating autocomplete popup state triggered by `Ctrl+Space` or `.`/`::`.
+#[derive(Debug, Clone, Default)]
+pub struct CompletionPopupState {
+    pub open: bool,
+    pub path: Option<PathBuf>,
+    pub items: Vec<vsr_lsp::LspCompletionItem>,
+    pub selected: usize,
+}
+
+/// Floating LSP hover documentation popup.
+#[derive(Debug, Clone)]
+pub struct HoverPopupState {
+    pub path: PathBuf,
+    pub pos: vsr_core::Position,
+    pub text: String,
 }
 
 /// Persistent Run & Debug panel state (wired to `vsr-lsp::DapSession` foundation).
@@ -228,6 +283,8 @@ pub struct VsrAppState {
     pub active_tab: Option<u64>,
     pub secondary_tab: Option<u64>,
     pub split_editor: bool,
+    pub diff_side_by_side: bool,
+    pub dragged_tab_id: Option<u64>,
     pub next_tab_id: u64,
     pub next_doc_id: u64,
     pub next_untitled_num: usize,
@@ -260,7 +317,12 @@ pub struct VsrAppState {
     pub git_repo_root: Option<PathBuf>,
     pub git_status: GitStatus,
     pub git_status_map: HashMap<String, GitFileState>,
+    pub git_dir_badges: std::collections::BTreeMap<PathBuf, String>,
+    pub git_branches: Vec<vsr_git::BranchInfo>,
     pub git_commit_message: String,
+    pub git_amend: bool,
+    pub git_blame_enabled: bool,
+    pub git_blame_cache: HashMap<PathBuf, Vec<vsr_git::BlameLine>>,
     pub git_busy: bool,
     pub git_error: Option<String>,
 
@@ -268,8 +330,13 @@ pub struct VsrAppState {
     pub terminal_manager: TerminalManager,
     pub terminal_focused: bool,
     pub terminal_last_size: (u16, u16),
+    pub terminal_selection: Option<TerminalSelection>,
+    pub terminal_selecting: bool,
 
     // LSP, DAP & Extensions
+    pub lsp_host: crate::lsp_host::LspHost,
+    pub completion_popup: CompletionPopupState,
+    pub hover_popup: Option<HoverPopupState>,
     pub discovered_servers: Vec<DiscoveredServer>,
     pub lsp_states: HashMap<LanguageId, LspServerState>,
     pub debug: DebugPanelState,
@@ -344,6 +411,7 @@ impl VsrAppState {
         let vscode_settings_detected = AppPaths::detect_vscode_settings();
 
         let (async_tx, async_rx) = mpsc::unbounded_channel();
+        let lsp_host = crate::lsp_host::LspHost::new(Arc::clone(&runtime), async_tx.clone());
 
         let debug = DebugPanelState {
             selected_adapter: detect_default_dap_adapter(),
@@ -377,6 +445,8 @@ impl VsrAppState {
             active_tab: None,
             secondary_tab: None,
             split_editor: false,
+            diff_side_by_side: false,
+            dragged_tab_id: None,
             next_tab_id: 1,
             next_doc_id: 1,
             next_untitled_num: 1,
@@ -405,14 +475,24 @@ impl VsrAppState {
             git_repo_root: None,
             git_status: GitStatus::default(),
             git_status_map: HashMap::new(),
+            git_dir_badges: std::collections::BTreeMap::new(),
+            git_branches: Vec::new(),
             git_commit_message: String::new(),
+            git_amend: false,
+            git_blame_enabled: false,
+            git_blame_cache: HashMap::new(),
             git_busy: false,
             git_error: None,
 
             terminal_manager: TerminalManager::new(),
             terminal_focused: false,
             terminal_last_size: (24, 80),
+            terminal_selection: None,
+            terminal_selecting: false,
 
+            lsp_host,
+            completion_popup: CompletionPopupState::default(),
+            hover_popup: None,
             discovered_servers,
             lsp_states,
             debug,
@@ -452,6 +532,7 @@ impl VsrAppState {
 
     /// Registers an optional repaint callback (called from background tasks/PTY threads).
     pub fn set_repaint_callback(&mut self, cb: Arc<dyn Fn() + Send + Sync>) {
+        self.lsp_host.set_repaint_callback(Arc::clone(&cb));
         self.repaint_cb = Some(cb);
     }
 
@@ -509,6 +590,18 @@ impl VsrAppState {
         }
 
         self.workspace_root = Some(canonical.clone());
+        self.lsp_host.set_workspace_root(canonical.clone());
+
+        // Merge workspace `.vscode/settings.json` on top of user settings
+        if let Ok(merged) =
+            vsr_config::load_merged_settings(&self.paths.settings_path(), Some(&canonical))
+        {
+            let theme_name = merged.workbench_color_theme.clone();
+            self.settings = merged;
+            self.set_theme(&theme_name);
+            self.apply_settings_to_open_docs();
+        }
+
         self.recent_workspaces.record_open(&canonical, DEFAULT_MAX_RECENT_WORKSPACES);
         let _ = self.recent_workspaces.save_to_app_paths(&self.paths);
         self.log_buffer.push_info("workspace", format!("Opened folder {}", canonical.display()));
@@ -590,8 +683,33 @@ impl VsrAppState {
         self.runtime.spawn(async move {
             let result = vsr_git::status(&repo).await.map_err(|e| e.to_string());
             let _ = tx.send(AsyncMessage::GitStatusReady(result));
+            if let Ok(list) = vsr_git::branches(&repo).await {
+                let _ = tx.send(AsyncMessage::GitBranchesReady(list));
+            }
             if let Some(cb) = &repaint {
                 cb();
+            }
+        });
+    }
+
+    /// Fetches `git blame --porcelain` for `file_path` asynchronously.
+    pub fn spawn_git_blame(&self, file_path: &Path) {
+        let Some(repo) = self.git_repo_root.clone() else {
+            return;
+        };
+        let Ok(rel) = file_path.strip_prefix(&repo) else {
+            return;
+        };
+        let rel_str = rel.to_string_lossy().replace('\\', "/");
+        let full_path = file_path.to_path_buf();
+        let tx = self.async_tx.clone();
+        let repaint = self.repaint_cb.clone();
+        self.runtime.spawn(async move {
+            if let Ok(lines) = vsr_git::blame(&repo, &rel_str).await {
+                let _ = tx.send(AsyncMessage::GitBlameReady { path: full_path, lines });
+                if let Some(cb) = &repaint {
+                    cb();
+                }
             }
         });
     }
@@ -733,10 +851,15 @@ impl VsrAppState {
 
         let tab_id = self.next_tab_id;
         self.next_tab_id += 1;
+        let doc_lang = doc.language;
+        let doc_ver = doc.version as i32;
+        let doc_text = doc.buffer.text();
         self.tabs.push(EditorTab { id: tab_id, content: TabContent::Editor(Box::new(doc)) });
         self.active_tab = Some(tab_id);
         self.editor_focused = true;
         self.spawn_git_gutter(&canonical);
+        self.lsp_host.ensure_started(doc_lang);
+        self.lsp_host.did_open(&canonical, doc_lang, doc_ver, doc_text);
         Some(tab_id)
     }
 
@@ -789,13 +912,16 @@ impl VsrAppState {
         self.active_tab = Some(id);
     }
 
-    /// Closes a tab by ID, updating active and secondary pane selections.
+    /// Closes a tab immediately, updating active and secondary pane selections.
     pub fn close_tab(&mut self, tab_id: u64) {
         let Some(pos) = self.tabs.iter().position(|t| t.id == tab_id) else {
             return;
         };
         let removed = self.tabs.remove(pos);
         if let TabContent::Editor(doc) = removed.content {
+            if let Some(path) = &doc.path {
+                self.lsp_host.did_close(path, doc.language);
+            }
             self.highlighter.remove_document(doc.id);
         }
         if self.active_tab == Some(tab_id) {
@@ -809,6 +935,54 @@ impl VsrAppState {
         if self.secondary_tab == Some(tab_id) {
             self.secondary_tab = None;
         }
+    }
+
+    /// Requests closing a tab, prompting for confirmation if it has unsaved changes.
+    pub fn request_close_tab(&mut self, tab_id: u64) {
+        let is_dirty = self.tabs.iter().any(|t| t.id == tab_id && t.is_dirty());
+        if is_dirty {
+            self.overlay = Overlay::ConfirmCloseTab { tab_id };
+        } else {
+            self.close_tab(tab_id);
+        }
+    }
+
+    /// Closes all tabs except `keep_id` (skipping dirty tabs by prompting only if needed).
+    pub fn close_other_tabs(&mut self, keep_id: u64) {
+        let ids: Vec<u64> =
+            self.tabs.iter().filter(|t| t.id != keep_id && !t.is_dirty()).map(|t| t.id).collect();
+        for id in ids {
+            self.close_tab(id);
+        }
+        self.active_tab = Some(keep_id);
+    }
+
+    /// Closes all saved (non-dirty) tabs.
+    pub fn close_saved_tabs(&mut self) {
+        let ids: Vec<u64> = self.tabs.iter().filter(|t| !t.is_dirty()).map(|t| t.id).collect();
+        for id in ids {
+            self.close_tab(id);
+        }
+    }
+
+    /// Moves tab `drag_id` to the position currently occupied by `target_id`.
+    pub fn reorder_tab(&mut self, drag_id: u64, target_id: u64) {
+        if drag_id == target_id {
+            return;
+        }
+        let Some(from) = self.tabs.iter().position(|t| t.id == drag_id) else {
+            return;
+        };
+        let Some(to) = self.tabs.iter().position(|t| t.id == target_id) else {
+            return;
+        };
+        let tab = self.tabs.remove(from);
+        self.tabs.insert(to, tab);
+    }
+
+    /// Returns `true` if any open tab has unsaved modifications.
+    pub fn has_dirty_tabs(&self) -> bool {
+        self.tabs.iter().any(EditorTab::is_dirty)
     }
 
     /// Returns a reference to the active tab.
@@ -837,6 +1011,10 @@ impl VsrAppState {
 
     /// Saves a tab's document atomically using `vsr-workspace::atomic_write`.
     pub fn save_tab(&mut self, tab_id: u64) -> bool {
+        let trim_trailing =
+            self.settings.files_trim_trailing_whitespace || self.settings.editor_format_on_save;
+        let final_newline = self.settings.files_insert_final_newline;
+
         let Some(tab) = self.tabs.iter_mut().find(|t| t.id == tab_id) else {
             return false;
         };
@@ -847,12 +1025,18 @@ impl VsrAppState {
             return false;
         };
 
+        if trim_trailing || final_newline {
+            doc.apply_save_whitespace_rules(trim_trailing, final_newline);
+        }
+
         let bytes = doc.to_save_bytes();
         match vsr_workspace::atomic_write(&path, &bytes) {
             Ok(()) => {
                 doc.mark_saved();
                 let name = doc.display_name();
+                let lang = doc.language;
                 self.toast(NotificationLevel::Info, format!("Saved {name}"));
+                self.lsp_host.did_save(&path, lang);
                 self.spawn_git_status();
                 self.spawn_git_gutter(&path);
                 true
@@ -993,6 +1177,17 @@ impl VsrAppState {
                             for item in &status.conflicted {
                                 self.git_status_map.insert(item.path.clone(), item.state);
                             }
+                            if let Some(repo) = &self.git_repo_root {
+                                let pairs: Vec<(String, String)> = self
+                                    .git_status_map
+                                    .iter()
+                                    .map(|(k, v)| (k.clone(), v.short_label().to_owned()))
+                                    .collect();
+                                self.git_dir_badges =
+                                    vsr_workspace::propagate_git_status_dirs(repo, &pairs);
+                            } else {
+                                self.git_dir_badges.clear();
+                            }
                             self.git_status = status;
                             self.git_error = None;
                         }
@@ -1000,6 +1195,12 @@ impl VsrAppState {
                             self.git_error = Some(err);
                         }
                     }
+                }
+                AsyncMessage::GitBranchesReady(branches) => {
+                    self.git_branches = branches;
+                }
+                AsyncMessage::GitBlameReady { path, lines } => {
+                    self.git_blame_cache.insert(path, lines);
                 }
                 AsyncMessage::GitDiffReady { path, rel_path, staged, result } => match result {
                     Ok(diff) => self.open_diff_tab(path, rel_path, staged, diff),
@@ -1046,6 +1247,84 @@ impl VsrAppState {
                         self.spawn_file_index(&root);
                     }
                     self.spawn_git_status();
+                }
+                AsyncMessage::LspStateChanged { language, state } => {
+                    if matches!(state, LspServerState::Failed { .. }) {
+                        self.lsp_host.mark_failed(language);
+                    }
+                    self.lsp_states.insert(language, state);
+                }
+                AsyncMessage::LspClientReady { language, server_name, client } => {
+                    self.lsp_host.register_client(language, client);
+                    self.lsp_states.insert(
+                        language,
+                        LspServerState::Running { server_name: server_name.clone() },
+                    );
+                    self.log_buffer.push_info(
+                        "lsp",
+                        format!("{server_name} ready for {}", language.display_name()),
+                    );
+                    // Send didOpen for already-open tabs matching this language
+                    let open_docs: Vec<(PathBuf, i32, String)> = self
+                        .tabs
+                        .iter()
+                        .filter_map(|t| match &t.content {
+                            TabContent::Editor(d) if d.language == language => d
+                                .path
+                                .as_ref()
+                                .map(|p| (p.clone(), d.version as i32, d.buffer.text())),
+                            _ => None,
+                        })
+                        .collect();
+                    for (path, ver, text) in open_docs {
+                        self.lsp_host.did_open(&path, language, ver, text);
+                    }
+                }
+                AsyncMessage::LspDiagnosticsBatch(updates) => {
+                    for (path, diags) in updates {
+                        self.workspace_diagnostics.insert(path.clone(), diags.clone());
+                        if let Some(TabContent::Editor(doc)) = self
+                            .tabs
+                            .iter_mut()
+                            .find(|t| t.file_path() == Some(path.as_path()))
+                            .map(|t| &mut t.content)
+                        {
+                            doc.set_diagnostics(diags);
+                        }
+                    }
+                }
+                AsyncMessage::LspHoverReady { path, pos, text } => {
+                    self.hover_popup = Some(HoverPopupState { path, pos, text });
+                }
+                AsyncMessage::LspCompletionReady { path, items } => {
+                    self.completion_popup =
+                        CompletionPopupState { open: true, path: Some(path), items, selected: 0 };
+                }
+                AsyncMessage::LspGotoDefReady(Some(loc)) => {
+                    if let Some(path) = crate::lsp_host::file_uri_to_path(&loc.uri) {
+                        self.open_file_at(
+                            &path,
+                            loc.range.start.line + 1,
+                            loc.range.start.character + 1,
+                        );
+                    }
+                }
+                AsyncMessage::LspGotoDefReady(None) => {
+                    self.toast(NotificationLevel::Info, "No definition found");
+                }
+                AsyncMessage::LspFormattingReady { path, edits } => {
+                    if let Some(TabContent::Editor(doc)) = self
+                        .tabs
+                        .iter_mut()
+                        .find(|t| t.file_path() == Some(path.as_path()))
+                        .map(|t| &mut t.content)
+                    {
+                        let text = doc.buffer.text();
+                        let updated = crate::lsp_host::apply_text_edits(&text, edits);
+                        if updated != text {
+                            doc.replace_all_text(&updated);
+                        }
+                    }
                 }
             }
         }

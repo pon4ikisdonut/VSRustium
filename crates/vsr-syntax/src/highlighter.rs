@@ -4,14 +4,50 @@
 use std::collections::HashMap;
 
 use streaming_iterator::StreamingIterator;
-use tree_sitter::{InputEdit, Parser, QueryCursor, Tree};
-use vsr_core::{DocumentId, LanguageId};
+use tree_sitter::{InputEdit, Parser, Point, QueryCursor, Tree};
+use vsr_core::{DocumentId, LanguageId, Position};
 
 use crate::error::{Result, SyntaxError};
 use crate::lexer::lex_highlight_range;
 use crate::queries::{compile_grammar, CompiledGrammar};
 use crate::resolver::{resolve_captures, RawCapture};
 use crate::token::{ceil_char_boundary, floor_char_boundary, HighlightSpan};
+
+/// Byte-accurate edit descriptor converted directly into [`tree_sitter::InputEdit`]
+/// for incremental AST updates.
+///
+/// `start_pos`, `old_end_pos`, and `new_end_pos` store zero-based line in `.line`
+/// and **UTF-8 byte offset within the line** in `.character` (matching Tree-sitter
+/// `Point { row, column }` and `vsr_editor::PendingSyntaxEdit`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SyntaxEdit {
+    pub start_byte: usize,
+    pub old_end_byte: usize,
+    pub new_end_byte: usize,
+    pub start_pos: Position,
+    pub old_end_pos: Position,
+    pub new_end_pos: Position,
+}
+
+impl SyntaxEdit {
+    /// Converts this edit into a [`tree_sitter::InputEdit`].
+    pub fn to_input_edit(self) -> InputEdit {
+        InputEdit {
+            start_byte: self.start_byte,
+            old_end_byte: self.old_end_byte,
+            new_end_byte: self.new_end_byte,
+            start_position: Point::new(self.start_pos.line, self.start_pos.character),
+            old_end_position: Point::new(self.old_end_pos.line, self.old_end_pos.character),
+            new_end_position: Point::new(self.new_end_pos.line, self.new_end_pos.character),
+        }
+    }
+}
+
+impl From<SyntaxEdit> for InputEdit {
+    fn from(edit: SyntaxEdit) -> Self {
+        edit.to_input_edit()
+    }
+}
 
 struct CachedTree {
     version: u64,
@@ -70,6 +106,51 @@ impl SyntaxHighlighter {
     /// Clears all cached document syntax trees.
     pub fn clear_cache(&mut self) {
         self.trees.clear();
+    }
+
+    /// Incrementally reparses `doc_id` after applying a sequence of [`SyntaxEdit`]s
+    /// to its cached syntax tree, allowing Tree-sitter to reuse unchanged subtrees.
+    pub fn reparse_with_edits(
+        &mut self,
+        doc_id: DocumentId,
+        version: u64,
+        language: LanguageId,
+        text: &str,
+        edits: &[SyntaxEdit],
+    ) -> Result<()> {
+        if !self.preload_language(language)? {
+            self.trees.remove(&doc_id);
+            return Ok(());
+        }
+
+        let old_tree = match self.trees.get_mut(&doc_id) {
+            Some(cached) if cached.language == language && cached.version == version => {
+                return Ok(());
+            }
+            Some(cached) if cached.language == language => {
+                for edit in edits {
+                    cached.tree.edit(&edit.to_input_edit());
+                }
+                Some(&cached.tree)
+            }
+            _ => None,
+        };
+
+        let Some(Some(grammar)) = self.grammars.get(&language) else {
+            return Ok(());
+        };
+        self.parser.set_language(&grammar.language).map_err(|err| SyntaxError::LanguageLoad {
+            language: language.display_name(),
+            message: err.to_string(),
+        })?;
+
+        let new_tree = self
+            .parser
+            .parse(text, old_tree)
+            .ok_or(SyntaxError::ParseFailed { language: language.display_name() })?;
+
+        self.trees.insert(doc_id, CachedTree { version, language, tree: new_tree });
+        Ok(())
     }
 
     /// Incrementally reparses `doc_id` if its `version` or `language` changed.
@@ -196,10 +277,10 @@ fn query_range(
 
     let source_bytes = text.as_bytes();
     let mut raw: Vec<RawCapture> = Vec::new();
-    let mut order = 0usize;
 
     let mut matches = cursor.matches(&grammar.query, tree.root_node(), source_bytes);
     while let Some(mat) = matches.next() {
+        let pattern_order = mat.pattern_index;
         for capture in mat.captures {
             let range = capture.node.byte_range();
             // Explicitly filter to intersecting captures; callers receive spans
@@ -208,8 +289,12 @@ fn query_range(
                 continue;
             }
             if let Some(&kind) = grammar.capture_kinds.get(capture.index as usize) {
-                raw.push(RawCapture { byte_start: range.start, byte_end: range.end, kind, order });
-                order += 1;
+                raw.push(RawCapture {
+                    byte_start: range.start,
+                    byte_end: range.end,
+                    kind,
+                    order: pattern_order,
+                });
             }
         }
     }

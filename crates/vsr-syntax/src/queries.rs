@@ -1,10 +1,19 @@
 //! Built-in Tree-sitter language grammars and highlight queries.
 
+use std::sync::OnceLock;
+
 use tree_sitter::{Language, Query};
 use vsr_core::LanguageId;
 
 use crate::error::{Result, SyntaxError};
 use crate::token::HighlightKind;
+
+fn cpp_highlights_query() -> &'static str {
+    static CPP_QUERY: OnceLock<String> = OnceLock::new();
+    CPP_QUERY.get_or_init(|| {
+        format!("{}\n{}", tree_sitter_c::HIGHLIGHT_QUERY, tree_sitter_cpp::HIGHLIGHT_QUERY)
+    })
+}
 
 /// Compiled Tree-sitter grammar and its capture-mapped highlight query.
 pub struct CompiledGrammar {
@@ -47,12 +56,14 @@ pub fn grammar_spec(lang: LanguageId) -> Option<(Language, &'static str)> {
         }
         LanguageId::Go => Some((tree_sitter_go::LANGUAGE.into(), tree_sitter_go::HIGHLIGHTS_QUERY)),
         LanguageId::C => Some((tree_sitter_c::LANGUAGE.into(), tree_sitter_c::HIGHLIGHT_QUERY)),
-        LanguageId::Cpp
-        | LanguageId::Yaml
-        | LanguageId::Markdown
-        | LanguageId::Shell
-        | LanguageId::Sql
-        | LanguageId::PlainText => None,
+        LanguageId::Cpp => Some((tree_sitter_cpp::LANGUAGE.into(), cpp_highlights_query())),
+        LanguageId::Shell => {
+            Some((tree_sitter_bash::LANGUAGE.into(), tree_sitter_bash::HIGHLIGHT_QUERY))
+        }
+        LanguageId::Yaml => {
+            Some((tree_sitter_yaml::LANGUAGE.into(), tree_sitter_yaml::HIGHLIGHTS_QUERY))
+        }
+        LanguageId::Markdown | LanguageId::Sql | LanguageId::PlainText => None,
     }
 }
 

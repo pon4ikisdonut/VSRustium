@@ -1,3 +1,4 @@
+use crate::context::{eval_when, ContextKeys};
 use crate::jsonc::parse_jsonc;
 use serde::{Deserialize, Serialize};
 use std::path::Path;
@@ -99,6 +100,9 @@ impl KeyEventSpec {
 }
 
 /// A single entry in VS Code `keybindings.json`.
+///
+/// Prefixing `command` with `-` (e.g. `"-workbench.action.quickOpen"`) removes any
+/// earlier matching rule for that command (matching VS Code unbinding semantics).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Keybinding {
     pub key: String,
@@ -122,83 +126,113 @@ pub struct KeybindingMatcher {
 }
 
 impl KeybindingMatcher {
-    /// Compiles a list of keybindings into a matcher, skipping unparseable entries.
+    /// Compiles a list of keybindings into a matcher, applying `-command` unbindings
+    /// and skipping unparseable entries.
     #[must_use]
     pub fn from_bindings(bindings: Vec<Keybinding>) -> Self {
-        let mut rules = Vec::with_capacity(bindings.len());
+        let mut matcher = Self { rules: Vec::new() };
         for binding in bindings {
-            if let Ok(chords) = KeyChord::parse_sequence(&binding.key) {
-                rules.push(CompiledKeybinding {
-                    chords,
-                    command: binding.command,
-                    when: binding.when,
-                });
-            }
+            matcher.apply_binding(binding);
         }
-        Self { rules }
+        matcher
+    }
+
+    fn apply_binding(&mut self, binding: Keybinding) {
+        let Ok(chords) = KeyChord::parse_sequence(&binding.key) else {
+            return;
+        };
+        if let Some(target_cmd) = binding.command.as_str().strip_prefix('-') {
+            self.rules.retain(|rule| {
+                let same_cmd = rule.command.as_str() == target_cmd;
+                let same_chords = rule.chords == chords;
+                let same_when = match &binding.when {
+                    Some(w) => rule.when.as_deref() == Some(w.as_str()),
+                    None => true,
+                };
+                !(same_cmd && same_chords && same_when)
+            });
+        } else {
+            self.rules.push(CompiledKeybinding {
+                chords,
+                command: binding.command,
+                when: binding.when,
+            });
+        }
     }
 
     /// Returns the default VS Code-compatible keybindings for VSRustium.
     #[must_use]
     pub fn with_defaults() -> Self {
-        let defaults = [
-            ("ctrl+shift+p", "workbench.action.showCommands"),
-            ("f1", "workbench.action.showCommands"),
-            ("ctrl+p", "workbench.action.quickOpen"),
-            ("ctrl+s", "workbench.action.files.save"),
-            ("ctrl+shift+s", "workbench.action.files.saveAs"),
-            ("ctrl+o", "workbench.action.files.openFile"),
-            ("ctrl+n", "workbench.action.files.newUntitledFile"),
-            ("ctrl+w", "workbench.action.closeActiveEditor"),
-            ("ctrl+b", "workbench.action.toggleSidebarVisibility"),
-            ("ctrl+j", "workbench.action.togglePanel"),
-            ("ctrl+`", "workbench.action.terminal.toggleTerminal"),
-            ("ctrl+,", "workbench.action.openSettings"),
-            ("ctrl+shift+e", "workbench.view.explorer"),
-            ("ctrl+shift+f", "workbench.view.search"),
-            ("ctrl+shift+g", "workbench.view.scm"),
-            ("ctrl+shift+d", "workbench.view.debug"),
-            ("ctrl+shift+x", "workbench.view.extensions"),
-            ("ctrl+f", "actions.find"),
-            ("ctrl+h", "editor.action.startFindReplaceAction"),
-            ("ctrl+/", "editor.action.commentLine"),
-            ("ctrl+z", "undo"),
-            ("ctrl+y", "redo"),
-            ("ctrl+shift+z", "redo"),
-            ("ctrl+a", "editor.action.selectAll"),
-            ("ctrl+k ctrl+t", "workbench.action.selectTheme"),
-            ("ctrl+k ctrl+s", "workbench.action.openGlobalKeybindings"),
-            ("f11", "workbench.action.toggleFullScreen"),
+        let defaults: [(&str, &str, Option<&str>); 40] = [
+            ("ctrl+shift+p", "workbench.action.showCommands", None),
+            ("f1", "workbench.action.showCommands", None),
+            ("ctrl+p", "workbench.action.quickOpen", None),
+            ("ctrl+g", "workbench.action.gotoLine", None),
+            ("ctrl+shift+o", "workbench.action.gotoSymbol", None),
+            ("ctrl+s", "workbench.action.files.save", None),
+            ("ctrl+shift+s", "workbench.action.files.saveAs", None),
+            ("ctrl+o", "workbench.action.files.openFile", None),
+            ("ctrl+n", "workbench.action.files.newUntitledFile", None),
+            ("ctrl+w", "workbench.action.closeActiveEditor", None),
+            ("ctrl+b", "workbench.action.toggleSidebarVisibility", None),
+            ("ctrl+j", "workbench.action.togglePanel", None),
+            ("ctrl+`", "workbench.action.terminal.toggleTerminal", None),
+            ("ctrl+,", "workbench.action.openSettings", None),
+            ("ctrl+shift+e", "workbench.view.explorer", None),
+            ("ctrl+shift+f", "workbench.view.search", None),
+            ("ctrl+shift+g", "workbench.view.scm", None),
+            ("ctrl+shift+d", "workbench.view.debug", None),
+            ("ctrl+shift+x", "workbench.view.extensions", None),
+            ("ctrl+f", "actions.find", None),
+            ("ctrl+h", "editor.action.startFindReplaceAction", None),
+            ("ctrl+/", "editor.action.commentLine", Some("editorTextFocus")),
+            ("ctrl+shift+a", "editor.action.blockComment", Some("editorTextFocus")),
+            ("ctrl+shift+k", "editor.action.deleteLines", Some("editorTextFocus")),
+            ("ctrl+l", "editor.action.selectLine", Some("editorTextFocus")),
+            ("alt+up", "editor.action.moveLinesUpAction", Some("editorTextFocus")),
+            ("alt+down", "editor.action.moveLinesDownAction", Some("editorTextFocus")),
+            ("shift+alt+down", "editor.action.copyLinesDownAction", Some("editorTextFocus")),
+            ("ctrl+enter", "editor.action.insertLineAfter", Some("editorTextFocus")),
+            ("ctrl+shift+enter", "editor.action.insertLineBefore", Some("editorTextFocus")),
+            ("ctrl+d", "editor.action.addSelectionToNextFindMatch", Some("editorTextFocus")),
+            ("ctrl+space", "editor.action.triggerSuggest", Some("editorTextFocus")),
+            ("f12", "editor.action.revealDefinition", Some("editorTextFocus")),
+            ("shift+alt+f", "editor.action.formatDocument", Some("editorTextFocus")),
+            ("ctrl+z", "undo", None),
+            ("ctrl+y", "redo", None),
+            ("ctrl+shift+z", "redo", None),
+            ("ctrl+a", "editor.action.selectAll", None),
+            ("ctrl+k ctrl+t", "workbench.action.selectTheme", None),
+            ("f11", "workbench.action.toggleFullScreen", None),
         ];
 
-        let bindings = defaults
+        let mut bindings: Vec<Keybinding> = defaults
             .into_iter()
-            .map(|(key, cmd)| Keybinding {
+            .map(|(key, cmd, when)| Keybinding {
                 key: key.to_owned(),
                 command: CommandId::from_static(cmd),
-                when: None,
+                when: when.map(str::to_owned),
             })
             .collect();
+        bindings.push(Keybinding {
+            key: "ctrl+k ctrl+s".to_owned(),
+            command: CommandId::from_static("workbench.action.openGlobalKeybindings"),
+            when: None,
+        });
         Self::from_bindings(bindings)
     }
 
-    /// Merges user overrides on top of existing rules (later entries take precedence).
+    /// Merges user overrides (including `-command` unbinding entries) on top of existing rules.
     pub fn extend_from_jsonc(&mut self, input: &str) -> Result<usize> {
         let user_bindings: Vec<Keybinding> = parse_jsonc(input)?;
         let count = user_bindings.len();
         for binding in user_bindings {
-            if let Ok(chords) = KeyChord::parse_sequence(&binding.key) {
-                self.rules.push(CompiledKeybinding {
-                    chords,
-                    command: binding.command,
-                    when: binding.when,
-                });
-            }
+            self.apply_binding(binding);
         }
         Ok(count)
     }
 
-    /// Matches a single chord (or chord history suffix), returning the last matching command ID.
+    /// Matches a chord sequence ignoring `when` clauses (backwards-compatible helper).
     #[must_use]
     pub fn match_chords(&self, sequence: &[KeyEventSpec]) -> Option<&CommandId> {
         if sequence.is_empty() {
@@ -214,6 +248,33 @@ impl KeybindingMatcher {
         None
     }
 
+    /// Matches a chord sequence enforcing VS Code `when` clauses via [`eval_when`].
+    #[must_use]
+    pub fn match_chords_with_context(
+        &self,
+        sequence: &[KeyEventSpec],
+        ctx: &ContextKeys,
+    ) -> Option<&CommandId> {
+        if sequence.is_empty() {
+            return None;
+        }
+        for rule in self.rules.iter().rev() {
+            if rule.chords.len() != sequence.len() {
+                continue;
+            }
+            if !rule.chords.iter().zip(sequence.iter()).all(|(chord, ev)| chord.matches(ev)) {
+                continue;
+            }
+            if let Some(when_expr) = rule.when.as_deref() {
+                if !eval_when(when_expr, ctx) {
+                    continue;
+                }
+            }
+            return Some(&rule.command);
+        }
+        None
+    }
+
     /// Returns `true` if `sequence` is a strict prefix of any multi-chord binding.
     #[must_use]
     pub fn has_prefix(&self, sequence: &[KeyEventSpec]) -> bool {
@@ -224,6 +285,29 @@ impl KeybindingMatcher {
             rule.chords.len() > sequence.len()
                 && rule.chords.iter().zip(sequence.iter()).all(|(chord, ev)| chord.matches(ev))
         })
+    }
+
+    /// Returns `true` if `sequence` is a strict prefix of any active binding matching `ctx`.
+    #[must_use]
+    pub fn has_prefix_with_context(&self, sequence: &[KeyEventSpec], ctx: &ContextKeys) -> bool {
+        if sequence.is_empty() {
+            return false;
+        }
+        self.rules.iter().any(|rule| {
+            if rule.chords.len() <= sequence.len() {
+                return false;
+            }
+            if !rule.chords.iter().zip(sequence.iter()).all(|(chord, ev)| chord.matches(ev)) {
+                return false;
+            }
+            rule.when.as_deref().is_none_or(|expr| eval_when(expr, ctx))
+        })
+    }
+
+    /// Returns all currently compiled rules (useful for Keyboard Shortcuts UI).
+    #[must_use]
+    pub fn rules(&self) -> &[CompiledKeybinding] {
+        &self.rules
     }
 
     /// Returns the number of compiled rules.
@@ -247,4 +331,13 @@ pub fn load_keybindings(path: &Path) -> Result<KeybindingMatcher> {
         let _ = matcher.extend_from_jsonc(&raw)?;
     }
     Ok(matcher)
+}
+
+/// Saves user keybinding entries as pretty-printed JSON, creating parent directories if needed.
+pub fn save_keybindings(path: &Path, bindings: &[Keybinding]) -> Result<()> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).map_err(|e| VsrError::io_path(parent, e))?;
+    }
+    let json = serde_json::to_string_pretty(bindings).map_err(|e| VsrError::Json(e.to_string()))?;
+    std::fs::write(path, format!("{json}\n")).map_err(|e| VsrError::io_path(path, e))
 }

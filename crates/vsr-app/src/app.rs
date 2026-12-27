@@ -48,6 +48,10 @@ impl VsrApp {
                 cmd = Some("workbench.action.showCommands");
             } else if i.key_pressed(Key::F11) {
                 cmd = Some("workbench.action.toggleFullScreen");
+            } else if i.key_pressed(Key::F12) {
+                cmd = Some("editor.action.revealDefinition");
+            } else if i.modifiers.shift && i.modifiers.alt && i.key_pressed(Key::F) {
+                cmd = Some("editor.action.formatDocument");
             } else if ctrl && shift && i.key_pressed(Key::P) {
                 cmd = Some("workbench.action.showCommands");
             } else if ctrl && shift && i.key_pressed(Key::E) {
@@ -62,10 +66,22 @@ impl VsrApp {
                 cmd = Some("workbench.view.extensions");
             } else if ctrl && shift && i.key_pressed(Key::M) {
                 cmd = Some("workbench.actions.view.problems");
+            } else if ctrl && shift && i.key_pressed(Key::K) {
+                cmd = Some("editor.action.deleteLines");
+            } else if ctrl && shift && i.key_pressed(Key::A) {
+                cmd = Some("editor.action.blockComment");
+            } else if ctrl && shift && i.key_pressed(Key::Enter) {
+                cmd = Some("editor.action.insertLineBefore");
             } else if ctrl && shift && i.key_pressed(Key::Backtick) {
                 cmd = Some("workbench.action.terminal.new");
             } else if ctrl && shift && i.key_pressed(Key::S) {
                 cmd = Some("workbench.action.files.saveAs");
+            } else if ctrl && i.key_pressed(Key::Space) {
+                cmd = Some("editor.action.triggerSuggest");
+            } else if ctrl && i.key_pressed(Key::L) {
+                cmd = Some("editor.action.selectLine");
+            } else if ctrl && i.key_pressed(Key::Enter) {
+                cmd = Some("editor.action.insertLineAfter");
             } else if ctrl && i.key_pressed(Key::P) {
                 cmd = Some("workbench.action.quickOpen");
             } else if ctrl && i.key_pressed(Key::B) {
@@ -192,5 +208,6 @@ impl eframe::App for VsrApp {
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
         self.state.terminal_manager.close_all();
+        self.state.lsp_host.shutdown_all();
     }
 }

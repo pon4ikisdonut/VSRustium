@@ -1,5 +1,9 @@
-//! Bracket pair matching and rainbow bracket depth computation.
+//! Rope-streaming bracket pair matching and rainbow bracket depth computation.
+//!
+//! Scans directly over `ropey::Rope` iterators without materializing the entire
+//! document into a contiguous `String`, keeping memory flat even on huge files.
 
+use ropey::Rope;
 use serde::{Deserialize, Serialize};
 use vsr_core::Position;
 
@@ -61,176 +65,344 @@ pub struct BracketColorSpan {
     pub kind: BracketKind,
     /// Nesting depth (0-based).
     pub depth: usize,
-    /// True if no matching partner exists in the document.
+    /// True if no matching partner exists within the scan window.
     pub unmatched: bool,
 }
 
+/// Maximum bytes scanned ahead of `end_line` when marking open brackets unmatched.
+const MAX_LOOKAHEAD_CHARS: usize = 512 * 1024;
+
 /// Finds the matching bracket pair at or immediately before `cursor_char`.
 ///
-/// Respects nested delimiters and ignores brackets inside quoted string literals
-/// and `//` or `/* */` comments.
+/// Streams directly over the rope (zero full-buffer `String` allocation),
+/// respects nested delimiters, and ignores brackets inside quoted strings and
+/// `//` or `/* */` comments.
 pub fn find_matching_bracket(buffer: &TextBuffer, cursor_char: usize) -> Option<BracketMatch> {
-    let text = buffer.text();
-    let tokens = scan_brackets(&text);
-    if tokens.is_empty() {
+    let rope = buffer.rope();
+    let len = rope.len_chars();
+    if len == 0 {
         return None;
     }
 
-    // Prefer a bracket directly at `cursor_char`, falling back to `cursor_char - 1`.
-    let target = tokens.iter().find(|t| t.char_idx == cursor_char).or_else(|| {
-        cursor_char.checked_sub(1).and_then(|prev| tokens.iter().find(|t| t.char_idx == prev))
-    })?;
+    // Decide whether the target bracket sits at `cursor_char` or `cursor_char - 1`.
+    let candidate = if cursor_char < len && BracketKind::classify(rope.char(cursor_char)).is_some()
+    {
+        Some(cursor_char)
+    } else {
+        cursor_char
+            .checked_sub(1)
+            .filter(|&prev| prev < len && BracketKind::classify(rope.char(prev)).is_some())
+    }?;
 
-    let partner = target.match_idx?;
-    let (open_tok, close_tok) =
-        if target.is_open { (*target, tokens[partner]) } else { (tokens[partner], *target) };
-
-    Some(BracketMatch {
-        kind: open_tok.kind,
-        open_char: open_tok.char_idx,
-        close_char: close_tok.char_idx,
-        open_pos: buffer.char_to_pos(open_tok.char_idx),
-        close_pos: buffer.char_to_pos(close_tok.char_idx),
-        depth: open_tok.depth,
-    })
-}
-
-/// Computes rainbow bracket depths for all brackets visible in `start_line..end_line`.
-///
-/// Uses full-document scanning bounded by `max_scan_bytes` (default 2 MiB) so
-/// viewport rendering stays fast even on huge files.
-pub fn colorize_brackets_in_lines(
-    buffer: &TextBuffer,
-    start_line: usize,
-    end_line: usize,
-) -> Vec<BracketColorSpan> {
-    const MAX_SCAN_BYTES: usize = 2 * 1024 * 1024;
-    if buffer.len_bytes() > MAX_SCAN_BYTES {
-        return Vec::new();
+    // Stream through `0..=candidate` once to ensure `candidate` is not inside
+    // a comment or string literal and to capture the open-bracket stack up to it.
+    struct TargetBracket {
+        kind: BracketKind,
+        is_open: bool,
+        depth: usize,
+        matched_open: Option<(usize, usize)>,
     }
-    let text = buffer.text();
-    let tokens = scan_brackets(&text);
-    let mut out = Vec::new();
-    for tok in tokens {
-        let pos = buffer.char_to_pos(tok.char_idx);
-        if pos.line >= start_line && pos.line < end_line {
-            out.push(BracketColorSpan {
-                char_idx: tok.char_idx,
-                line: pos.line,
-                character: pos.character,
-                kind: tok.kind,
-                depth: tok.depth,
-                unmatched: tok.match_idx.is_none(),
-            });
-        }
-    }
-    out
-}
 
-#[derive(Debug, Clone, Copy)]
-struct BracketToken {
-    char_idx: usize,
-    kind: BracketKind,
-    is_open: bool,
-    depth: usize,
-    match_idx: Option<usize>,
-}
+    let mut stack: Vec<(usize, BracketKind, usize)> = Vec::new(); // (char_idx, kind, depth)
+    let mut state = ScanState::default();
+    let mut iter = rope.chars().enumerate().peekable();
+    let mut target_info: Option<TargetBracket> = None;
 
-fn scan_brackets(text: &str) -> Vec<BracketToken> {
-    let mut tokens: Vec<BracketToken> = Vec::new();
-    let mut stack: Vec<usize> = Vec::new(); // indices into `tokens`
-    let mut chars = text.chars().enumerate().peekable();
-
-    let mut in_line_comment = false;
-    let mut in_block_comment = false;
-    let mut in_string: Option<char> = None;
-    let mut escaped = false;
-
-    while let Some((char_idx, ch)) = chars.next() {
-        if in_line_comment {
-            if ch == '\n' {
-                in_line_comment = false;
+    while let Some((char_idx, ch)) = iter.next() {
+        let next = iter.peek().map(|&(_, c)| c);
+        if state.step_skip(ch, next) {
+            if state.consume_extra {
+                iter.next();
+                state.consume_extra = false;
             }
-            continue;
-        }
-        if in_block_comment {
-            if ch == '*' && chars.peek().is_some_and(|&(_, next)| next == '/') {
-                chars.next();
-                in_block_comment = false;
+            if char_idx == candidate {
+                return None; // inside comment or string literal
             }
-            continue;
-        }
-        if let Some(quote) = in_string {
-            if escaped {
-                escaped = false;
-            } else if ch == '\\' {
-                escaped = true;
-            } else if ch == quote {
-                in_string = None;
-            }
-            continue;
-        }
-
-        // Start of comment or string literal.
-        if ch == '/' {
-            if let Some(&(_, '/')) = chars.peek() {
-                chars.next();
-                in_line_comment = true;
-                continue;
-            }
-            if let Some(&(_, '*')) = chars.peek() {
-                chars.next();
-                in_block_comment = true;
-                continue;
-            }
-        }
-        if ch == '"' || ch == '\'' || ch == '`' {
-            in_string = Some(ch);
             continue;
         }
 
         if let Some((kind, is_open)) = BracketKind::classify(ch) {
             if is_open {
                 let depth = stack.len();
-                let tok_idx = tokens.len();
-                tokens.push(BracketToken { char_idx, kind, is_open: true, depth, match_idx: None });
-                stack.push(tok_idx);
-            } else {
-                // Find the most recent matching open bracket on the stack.
-                let mut found_pos = None;
-                for s_idx in (0..stack.len()).rev() {
-                    if tokens[stack[s_idx]].kind == kind {
-                        found_pos = Some(s_idx);
-                        break;
-                    }
+                if char_idx == candidate {
+                    target_info =
+                        Some(TargetBracket { kind, is_open: true, depth, matched_open: None });
+                    break;
                 }
-                if let Some(s_idx) = found_pos {
-                    let open_idx = stack.remove(s_idx);
-                    // Drop any unclosed inner brackets between s_idx and top so
-                    // malformed code doesn't corrupt outer pairing depths.
+                stack.push((char_idx, kind, depth));
+            } else {
+                let found_pos = stack.iter().rposition(|&(_, k, _)| k == kind);
+                let matched = found_pos.map(|s_idx| {
+                    let (open_idx, _, open_depth) = stack.remove(s_idx);
                     stack.truncate(s_idx);
-                    let close_idx = tokens.len();
-                    let depth = tokens[open_idx].depth;
-                    tokens[open_idx].match_idx = Some(close_idx);
-                    tokens.push(BracketToken {
-                        char_idx,
+                    (open_idx, open_depth)
+                });
+                if char_idx == candidate {
+                    let (open_idx, open_depth) = matched?;
+                    target_info = Some(TargetBracket {
                         kind,
                         is_open: false,
-                        depth,
-                        match_idx: Some(open_idx),
+                        depth: open_depth,
+                        matched_open: Some((open_idx, open_depth)),
                     });
+                    break;
+                }
+            }
+        } else if char_idx == candidate {
+            return None;
+        }
+    }
+
+    let TargetBracket { kind, is_open, depth, matched_open } = target_info?;
+    if !is_open {
+        let (open_char, open_depth) = matched_open?;
+        return Some(BracketMatch {
+            kind,
+            open_char,
+            close_char: candidate,
+            open_pos: buffer.char_to_pos(open_char),
+            close_pos: buffer.char_to_pos(candidate),
+            depth: open_depth,
+        });
+    }
+
+    // Opening bracket: continue streaming forward using the existing iterator
+    // state to find its matching closing bracket without re-scanning the prefix.
+    let mut nesting = 1usize;
+    while let Some((char_idx, ch)) = iter.next() {
+        let next = iter.peek().map(|&(_, c)| c);
+        if state.step_skip(ch, next) {
+            if state.consume_extra {
+                iter.next();
+                state.consume_extra = false;
+            }
+            continue;
+        }
+        if let Some((k, open)) = BracketKind::classify(ch) {
+            if k == kind {
+                if open {
+                    nesting += 1;
                 } else {
-                    tokens.push(BracketToken {
-                        char_idx,
-                        kind,
-                        is_open: false,
-                        depth: 0,
-                        match_idx: None,
-                    });
+                    nesting -= 1;
+                    if nesting == 0 {
+                        return Some(BracketMatch {
+                            kind,
+                            open_char: candidate,
+                            close_char: char_idx,
+                            open_pos: buffer.char_to_pos(candidate),
+                            close_pos: buffer.char_to_pos(char_idx),
+                            depth,
+                        });
+                    }
                 }
             }
         }
     }
 
-    tokens
+    None
+}
+
+/// Computes rainbow bracket depths for all brackets visible in `start_line..end_line`.
+///
+/// Streams directly over the rope through `end_line` (plus a bounded lookahead
+/// solely to flag unmatched opening brackets) without allocating `buffer.text()`.
+pub fn colorize_brackets_in_lines(
+    buffer: &TextBuffer,
+    start_line: usize,
+    end_line: usize,
+) -> Vec<BracketColorSpan> {
+    if start_line >= end_line || buffer.is_empty() {
+        return Vec::new();
+    }
+    let rope = buffer.rope();
+    let clamped_end_line = end_line.min(rope.len_lines());
+    let start_char = buffer.line_to_char(start_line);
+    let end_char = if clamped_end_line >= rope.len_lines() {
+        rope.len_chars()
+    } else {
+        buffer.line_to_char(clamped_end_line)
+    };
+
+    let mut stack: Vec<(usize, BracketKind, usize, Option<usize>)> = Vec::new();
+    // (char_idx, kind, depth, optional index into `out`)
+    let mut out: Vec<BracketColorSpan> = Vec::new();
+    let mut state = ScanState::default();
+
+    scan_rope_range(rope, 0, end_char, &mut state, |char_idx, kind, is_open| {
+        let visible = char_idx >= start_char;
+        if is_open {
+            let depth = stack.len();
+            let out_idx = if visible {
+                let pos = buffer.char_to_pos(char_idx);
+                let idx = out.len();
+                out.push(BracketColorSpan {
+                    char_idx,
+                    line: pos.line,
+                    character: pos.character,
+                    kind,
+                    depth,
+                    unmatched: true, // cleared when matching close is encountered
+                });
+                Some(idx)
+            } else {
+                None
+            };
+            stack.push((char_idx, kind, depth, out_idx));
+        } else if let Some(s_idx) = stack.iter().rposition(|&(_, k, _, _)| k == kind) {
+            let (_, _, open_depth, open_out_idx) = stack.remove(s_idx);
+            stack.truncate(s_idx);
+            if let Some(oi) = open_out_idx {
+                out[oi].unmatched = false;
+            }
+            if visible {
+                let pos = buffer.char_to_pos(char_idx);
+                out.push(BracketColorSpan {
+                    char_idx,
+                    line: pos.line,
+                    character: pos.character,
+                    kind,
+                    depth: open_depth,
+                    unmatched: false,
+                });
+            }
+        } else if visible {
+            let pos = buffer.char_to_pos(char_idx);
+            out.push(BracketColorSpan {
+                char_idx,
+                line: pos.line,
+                character: pos.character,
+                kind,
+                depth: 0,
+                unmatched: true,
+            });
+        }
+    });
+
+    // Check whether any visible opening brackets left on the stack close shortly
+    // after the viewport (bounded lookahead so 100k-line files stay instant).
+    let has_visible_open = stack.iter().any(|&(_, _, _, oi)| oi.is_some());
+    if has_visible_open && end_char < rope.len_chars() {
+        let lookahead_end = end_char.saturating_add(MAX_LOOKAHEAD_CHARS).min(rope.len_chars());
+        let mut iter = rope.chars_at(end_char).peekable();
+        let mut offset = 0usize;
+        while end_char + offset < lookahead_end {
+            let Some(ch) = iter.next() else {
+                break;
+            };
+            let next = iter.peek().copied();
+            if state.step_skip(ch, next) {
+                if state.consume_extra {
+                    iter.next();
+                    offset += 1;
+                    state.consume_extra = false;
+                }
+                offset += 1;
+                continue;
+            }
+            if let Some((kind, is_open)) = BracketKind::classify(ch) {
+                if is_open {
+                    let depth = stack.len();
+                    stack.push((end_char + offset, kind, depth, None));
+                } else if let Some(s_idx) = stack.iter().rposition(|&(_, k, _, _)| k == kind) {
+                    let (_, _, _, open_out_idx) = stack.remove(s_idx);
+                    stack.truncate(s_idx);
+                    if let Some(oi) = open_out_idx {
+                        out[oi].unmatched = false;
+                    }
+                    if !stack.iter().any(|&(_, _, _, oi)| oi.is_some()) {
+                        break;
+                    }
+                }
+            }
+            offset += 1;
+        }
+    }
+
+    out
+}
+
+fn scan_rope_range(
+    rope: &Rope,
+    from_char: usize,
+    to_char: usize,
+    state: &mut ScanState,
+    mut on_bracket: impl FnMut(usize, BracketKind, bool),
+) {
+    let mut iter = rope.chars_at(from_char).peekable();
+    let mut char_idx = from_char;
+    while char_idx < to_char {
+        let Some(ch) = iter.next() else {
+            break;
+        };
+        let next = iter.peek().copied();
+        if state.step_skip(ch, next) {
+            if state.consume_extra {
+                iter.next();
+                char_idx += 1;
+                state.consume_extra = false;
+            }
+            char_idx += 1;
+            continue;
+        }
+        if let Some((kind, is_open)) = BracketKind::classify(ch) {
+            on_bracket(char_idx, kind, is_open);
+        }
+        char_idx += 1;
+    }
+}
+
+#[derive(Debug, Default)]
+struct ScanState {
+    in_line_comment: bool,
+    in_block_comment: bool,
+    in_string: Option<char>,
+    escaped: bool,
+    consume_extra: bool,
+}
+
+impl ScanState {
+    /// Returns `true` if `ch` belongs to a comment or string literal (and should
+    /// be skipped during bracket matching).
+    fn step_skip(&mut self, ch: char, next: Option<char>) -> bool {
+        if self.in_line_comment {
+            if ch == '\n' {
+                self.in_line_comment = false;
+            }
+            return true;
+        }
+        if self.in_block_comment {
+            if ch == '*' && next == Some('/') {
+                self.in_block_comment = false;
+                self.consume_extra = true;
+            }
+            return true;
+        }
+        if let Some(quote) = self.in_string {
+            if self.escaped {
+                self.escaped = false;
+            } else if ch == '\\' {
+                self.escaped = true;
+            } else if ch == quote {
+                self.in_string = None;
+            }
+            return true;
+        }
+        if ch == '/' {
+            if next == Some('/') {
+                self.in_line_comment = true;
+                self.consume_extra = true;
+                return true;
+            }
+            if next == Some('*') {
+                self.in_block_comment = true;
+                self.consume_extra = true;
+                return true;
+            }
+        }
+        if ch == '"' || ch == '\'' || ch == '`' {
+            self.in_string = Some(ch);
+            return true;
+        }
+        false
+    }
 }

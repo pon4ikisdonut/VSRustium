@@ -47,6 +47,9 @@ fn all_compiled_grammars_and_queries_load_cleanly() {
         LanguageId::Toml,
         LanguageId::Go,
         LanguageId::C,
+        LanguageId::Cpp,
+        LanguageId::Shell,
+        LanguageId::Yaml,
     ];
     for lang in languages {
         let loaded = hl.preload_language(lang).unwrap_or_else(|e| {
@@ -178,7 +181,7 @@ fn lexical_fallback_highlights_yaml_sql_shell_markdown_cpp() {
     let sh = "#!/bin/bash\nif [ -n \"$HOME\" ]; then echo hi; fi\n";
     let shs = hl.highlight_range(LanguageId::Shell, sh, 0, sh.len());
     assert_spans_valid(sh, &shs, 0, sh.len());
-    assert!(shs.iter().any(|s| s.kind == HighlightKind::ControlKeyword));
+    assert!(shs.iter().any(|s| s.kind == HighlightKind::Keyword));
     assert!(shs.iter().any(|s| s.kind == HighlightKind::Function));
 
     let md =
@@ -192,7 +195,40 @@ fn lexical_fallback_highlights_yaml_sql_shell_markdown_cpp() {
     let cpp = "#include <vector>\nint main() { return 0; }\n";
     let cs = hl.highlight_range(LanguageId::Cpp, cpp, 0, cpp.len());
     assert_spans_valid(cpp, &cs, 0, cpp.len());
-    assert!(cs.iter().any(|s| s.kind == HighlightKind::Attribute));
+    assert!(cs.iter().any(|s| s.kind == HighlightKind::Keyword));
     assert!(cs.iter().any(|s| s.kind == HighlightKind::Type));
-    assert!(cs.iter().any(|s| s.kind == HighlightKind::ControlKeyword));
+    assert!(cs.iter().any(|s| s.kind == HighlightKind::Function));
+    assert!(cs.iter().any(|s| s.kind == HighlightKind::Number));
+}
+
+#[test]
+fn reparse_with_edits_handles_multibyte_incremental_updates() {
+    use vsr_core::Position;
+    use vsr_syntax::SyntaxEdit;
+
+    let mut hl = SyntaxHighlighter::new();
+    let doc_id = DocumentId::new(99);
+    let initial = "fn main() {\n    let s = \"🌍\";\n    let x = 1;\n}\n";
+    hl.reparse_with_edits(doc_id, 1, LanguageId::Rust, initial, &[]).expect("initial parse");
+
+    // Replace "1" with "42" after an emoji on a prior line.
+    let one_byte = initial.find('1').expect("1");
+    let line_start = initial[..one_byte].rfind('\n').map_or(0, |p| p + 1);
+    let col_bytes = one_byte - line_start;
+    let updated = "fn main() {\n    let s = \"🌍\";\n    let x = 42;\n}\n";
+    let edit = SyntaxEdit {
+        start_byte: one_byte,
+        old_end_byte: one_byte + 1,
+        new_end_byte: one_byte + 2,
+        start_pos: Position::new(2, col_bytes),
+        old_end_pos: Position::new(2, col_bytes + 1),
+        new_end_pos: Position::new(2, col_bytes + 2),
+    };
+    hl.reparse_with_edits(doc_id, 2, LanguageId::Rust, updated, &[edit])
+        .expect("incremental reparse");
+    assert!(!hl.has_parse_error(doc_id));
+
+    let inc = hl.highlight_document_range(doc_id, 2, LanguageId::Rust, updated, 0, updated.len());
+    let fresh = hl.highlight_range(LanguageId::Rust, updated, 0, updated.len());
+    assert_eq!(inc, fresh);
 }

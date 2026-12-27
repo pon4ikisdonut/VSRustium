@@ -131,3 +131,25 @@ fn manager_multi_tab_lifecycle() {
     assert!(mgr.is_empty());
     assert_eq!(mgr.active_id(), None);
 }
+
+#[test]
+fn tracks_bracketed_paste_application_cursor_and_bell() {
+    let opts = TerminalSpawnOptions::default()
+        .with_shell("/bin/sh")
+        .with_args(["-c", "printf '\\033[?2004h\\033[?1h\\007DONE\\n'"])
+        .with_size(10, 40);
+
+    let session = TerminalSession::spawn(opts).expect("spawn modes test");
+    let text = wait_for_text(&session, "DONE", Duration::from_secs(5));
+    assert!(text.contains("DONE"), "output:\n{text}");
+
+    let snap = session.snapshot();
+    assert!(snap.bracketed_paste());
+    assert!(snap.application_cursor());
+    assert!(snap.bell_count() >= 1);
+    assert!(session.bracketed_paste());
+    assert!(session.application_cursor());
+    assert!(session.bell_count() >= 1);
+
+    let _ = session.shutdown();
+}

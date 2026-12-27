@@ -1,9 +1,9 @@
 use crate::error::{GitError, Result};
 use crate::parse::{
-    compute_gutter_marks, parse_branches_output, parse_log_output, parse_status_porcelain_v2_z,
-    parse_unified_diff,
+    compute_gutter_marks, parse_blame_porcelain, parse_branches_output, parse_log_output,
+    parse_status_porcelain_v2_z, parse_unified_diff,
 };
-use crate::types::{BranchInfo, CommitInfo, FileDiff, GitStatus, GutterMark};
+use crate::types::{BlameLine, BranchInfo, CommitInfo, FileDiff, GitStatus, GutterMark};
 use std::ffi::{OsStr, OsString};
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
@@ -333,6 +333,173 @@ impl GitService {
         let output = self.run_raw(repo_root, &args, &[]).await?;
         Ok(parse_branches_output(&output.stdout))
     }
+
+    /// Read the contents of `rel_path` at git revision `rev` (e.g. `"HEAD"`, `"HEAD~1"`, branch).
+    ///
+    /// Intended for side-by-side diff base content vs the working tree.
+    pub async fn show_file_at_ref(
+        &self,
+        repo_root: &Path,
+        rel_path: &Path,
+        rev: &str,
+    ) -> Result<String> {
+        validate_rel_path(rel_path)?;
+        let rev_trimmed = rev.trim();
+        validate_ref_name(rev_trimmed, "revision")?;
+        let normalized_rel = rel_path.to_string_lossy().replace('\\', "/");
+        let spec = format!("{rev_trimmed}:{normalized_rel}");
+        let args = [
+            OsStr::new("-c"),
+            OsStr::new("core.quotepath=false"),
+            OsStr::new("show"),
+            OsStr::new(&spec),
+        ];
+        let output = self.run_raw(repo_root, &args, &[]).await?;
+        Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+    }
+
+    /// Switch the working tree to an existing branch `name`.
+    pub async fn checkout_branch(&self, repo_root: &Path, name: &str) -> Result<()> {
+        let name = name.trim();
+        validate_ref_name(name, "branch name")?;
+        let args = [OsStr::new("checkout"), OsStr::new(name), OsStr::new("--")];
+        self.run_raw(repo_root, &args, &[]).await?;
+        Ok(())
+    }
+
+    /// Create a new branch `name`, optionally checking it out immediately.
+    pub async fn create_branch(&self, repo_root: &Path, name: &str, checkout: bool) -> Result<()> {
+        let name = name.trim();
+        validate_ref_name(name, "branch name")?;
+        if checkout {
+            let args = [OsStr::new("checkout"), OsStr::new("-b"), OsStr::new(name)];
+            self.run_raw(repo_root, &args, &[]).await?;
+        } else {
+            let args = [OsStr::new("branch"), OsStr::new("--"), OsStr::new(name)];
+            self.run_raw(repo_root, &args, &[]).await?;
+        }
+        Ok(())
+    }
+
+    /// Delete local branch `name` (`-d`, or `-D` when `force` is `true`).
+    pub async fn delete_branch(&self, repo_root: &Path, name: &str, force: bool) -> Result<()> {
+        let name = name.trim();
+        validate_ref_name(name, "branch name")?;
+        let flag = if force { "-D" } else { "-d" };
+        let args = [OsStr::new("branch"), OsStr::new(flag), OsStr::new("--"), OsStr::new(name)];
+        self.run_raw(repo_root, &args, &[]).await?;
+        Ok(())
+    }
+
+    /// Amend the latest commit, optionally replacing its message.
+    ///
+    /// Pass `None` to keep the existing commit message (`--no-edit`). Returns the new `HEAD` hash.
+    pub async fn amend_commit(&self, repo_root: &Path, message: Option<&str>) -> Result<String> {
+        match message {
+            Some(msg) => {
+                let trimmed = msg.trim();
+                if trimmed.is_empty() {
+                    return Err(GitError::EmptyCommitMessage);
+                }
+                let args = [
+                    OsStr::new("commit"),
+                    OsStr::new("--amend"),
+                    OsStr::new("-m"),
+                    OsStr::new(trimmed),
+                ];
+                self.run_raw(repo_root, &args, &[]).await?;
+            }
+            None => {
+                let args = [OsStr::new("commit"), OsStr::new("--amend"), OsStr::new("--no-edit")];
+                self.run_raw(repo_root, &args, &[]).await?;
+            }
+        }
+        let rev_args = [OsStr::new("rev-parse"), OsStr::new("HEAD")];
+        let rev_out = self.run_raw(repo_root, &rev_args, &[]).await?;
+        Ok(String::from_utf8_lossy(&rev_out.stdout).trim().to_owned())
+    }
+
+    /// Push working tree and index changes onto the stash stack.
+    pub async fn stash_push(&self, repo_root: &Path, message: Option<&str>) -> Result<String> {
+        let trimmed = message.map(str::trim).filter(|s| !s.is_empty());
+        let output = if let Some(msg) = trimmed {
+            let args = [OsStr::new("stash"), OsStr::new("push"), OsStr::new("-m"), OsStr::new(msg)];
+            self.run_raw(repo_root, &args, &[]).await?
+        } else {
+            let args = [OsStr::new("stash"), OsStr::new("push")];
+            self.run_raw(repo_root, &args, &[]).await?
+        };
+        Ok(String::from_utf8_lossy(&output.stdout).trim().to_owned())
+    }
+
+    /// Apply and drop the most recent stash entry.
+    pub async fn stash_pop(&self, repo_root: &Path) -> Result<String> {
+        let args = [OsStr::new("stash"), OsStr::new("pop")];
+        let output = self.run_raw(repo_root, &args, &[]).await?;
+        Ok(String::from_utf8_lossy(&output.stdout).trim().to_owned())
+    }
+
+    /// Non-interactively fetch updates from configured remotes (`git fetch --prune`).
+    pub async fn fetch(&self, repo_root: &Path) -> Result<String> {
+        let args = [OsStr::new("fetch"), OsStr::new("--prune")];
+        let output = self.run_raw(repo_root, &args, &[]).await?;
+        Ok(combine_trimmed_output(&output))
+    }
+
+    /// Non-interactively pull updates for the current branch (`git pull --no-edit`).
+    pub async fn pull(&self, repo_root: &Path) -> Result<String> {
+        let args = [OsStr::new("pull"), OsStr::new("--no-edit")];
+        let output = self.run_raw(repo_root, &args, &[]).await?;
+        Ok(combine_trimmed_output(&output))
+    }
+
+    /// Non-interactively push the current branch to its upstream remote (`git push`).
+    pub async fn push(&self, repo_root: &Path) -> Result<String> {
+        let args = [OsStr::new("push")];
+        let output = self.run_raw(repo_root, &args, &[]).await?;
+        Ok(combine_trimmed_output(&output))
+    }
+
+    /// Compute per-line blame annotations for `rel_path` via `git blame --porcelain`.
+    pub async fn blame(&self, repo_root: &Path, rel_path: &Path) -> Result<Vec<BlameLine>> {
+        validate_rel_path(rel_path)?;
+        let args = [
+            OsStr::new("-c"),
+            OsStr::new("core.quotepath=false"),
+            OsStr::new("blame"),
+            OsStr::new("--porcelain"),
+            OsStr::new("--"),
+            rel_path.as_os_str(),
+        ];
+        match self.run_raw(repo_root, &args, &[]).await {
+            Ok(out) => Ok(parse_blame_porcelain(&out.stdout)),
+            Err(GitError::CommandFailed { stderr, .. }) if is_unborn_head_error(&stderr) => {
+                Ok(Vec::new())
+            }
+            Err(err) => Err(err),
+        }
+    }
+}
+
+fn combine_trimmed_output(output: &std::process::Output) -> String {
+    let stdout = String::from_utf8_lossy(&output.stdout).trim().to_owned();
+    let stderr = String::from_utf8_lossy(&output.stderr).trim().to_owned();
+    match (stdout.is_empty(), stderr.is_empty()) {
+        (false, true) => stdout,
+        (true, false) => stderr,
+        (true, true) => String::new(),
+        (false, false) => format!("{stdout}\n{stderr}"),
+    }
+}
+
+fn validate_ref_name(name: &str, label: &str) -> Result<()> {
+    if name.is_empty() {
+        return Err(GitError::InvalidPath(format!("{label} must not be empty")));
+    }
+    if name.starts_with('-') {
+        return Err(GitError::InvalidPath(format!("{label} must not start with '-': {name}")));
+    }
+    Ok(())
 }
 
 fn is_unborn_head_error(stderr: &str) -> bool {
@@ -426,4 +593,66 @@ pub async fn recent_commits(repo_root: impl AsRef<Path>, limit: usize) -> Result
 /// List local and remote branches.
 pub async fn branches(repo_root: impl AsRef<Path>) -> Result<Vec<BranchInfo>> {
     GitService::new().branches(repo_root.as_ref()).await
+}
+
+/// Read the contents of `rel_path` at git revision `rev` (e.g. `"HEAD"`).
+pub async fn show_file_at_ref(
+    repo_root: impl AsRef<Path>,
+    rel_path: impl AsRef<Path>,
+    rev: &str,
+) -> Result<String> {
+    GitService::new().show_file_at_ref(repo_root.as_ref(), rel_path.as_ref(), rev).await
+}
+
+/// Switch the working tree to an existing branch `name`.
+pub async fn checkout_branch(repo_root: impl AsRef<Path>, name: &str) -> Result<()> {
+    GitService::new().checkout_branch(repo_root.as_ref(), name).await
+}
+
+/// Create a new branch `name`, optionally checking it out immediately.
+pub async fn create_branch(repo_root: impl AsRef<Path>, name: &str, checkout: bool) -> Result<()> {
+    GitService::new().create_branch(repo_root.as_ref(), name, checkout).await
+}
+
+/// Delete local branch `name` (`-d`, or `-D` when `force` is `true`).
+pub async fn delete_branch(repo_root: impl AsRef<Path>, name: &str, force: bool) -> Result<()> {
+    GitService::new().delete_branch(repo_root.as_ref(), name, force).await
+}
+
+/// Amend the latest commit, optionally replacing its message.
+pub async fn amend_commit(repo_root: impl AsRef<Path>, message: Option<&str>) -> Result<String> {
+    GitService::new().amend_commit(repo_root.as_ref(), message).await
+}
+
+/// Push changes onto the stash stack.
+pub async fn stash_push(repo_root: impl AsRef<Path>, message: Option<&str>) -> Result<String> {
+    GitService::new().stash_push(repo_root.as_ref(), message).await
+}
+
+/// Pop the top stash entry.
+pub async fn stash_pop(repo_root: impl AsRef<Path>) -> Result<String> {
+    GitService::new().stash_pop(repo_root.as_ref()).await
+}
+
+/// Non-interactively fetch from configured remotes.
+pub async fn fetch(repo_root: impl AsRef<Path>) -> Result<String> {
+    GitService::new().fetch(repo_root.as_ref()).await
+}
+
+/// Non-interactively pull for the current branch.
+pub async fn pull(repo_root: impl AsRef<Path>) -> Result<String> {
+    GitService::new().pull(repo_root.as_ref()).await
+}
+
+/// Non-interactively push the current branch.
+pub async fn push(repo_root: impl AsRef<Path>) -> Result<String> {
+    GitService::new().push(repo_root.as_ref()).await
+}
+
+/// Compute per-line blame annotations for `rel_path`.
+pub async fn blame(
+    repo_root: impl AsRef<Path>,
+    rel_path: impl AsRef<Path>,
+) -> Result<Vec<BlameLine>> {
+    GitService::new().blame(repo_root.as_ref(), rel_path.as_ref()).await
 }

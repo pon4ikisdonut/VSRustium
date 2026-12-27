@@ -12,7 +12,7 @@ pub mod resolver;
 pub mod token;
 
 pub use error::{Result, SyntaxError};
-pub use highlighter::SyntaxHighlighter;
+pub use highlighter::{SyntaxEdit, SyntaxHighlighter};
 pub use lexer::lex_highlight_range;
 pub use queries::{compile_grammar, grammar_spec, CompiledGrammar};
 pub use resolver::{resolve_captures, RawCapture};

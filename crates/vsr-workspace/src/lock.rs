@@ -115,14 +115,7 @@ fn fnv1a_64_path(path: &Path) -> u64 {
     #[cfg(not(unix))]
     let bytes = owned.as_bytes();
 
-    const OFFSET_BASIS: u64 = 0xcbf2_9ce4_8422_2325;
-    const PRIME: u64 = 0x0100_0000_01b3;
-    let mut hash = OFFSET_BASIS;
-    for &b in bytes {
-        hash ^= u64::from(b);
-        hash = hash.wrapping_mul(PRIME);
-    }
-    hash
+    crate::snapshot::fnv1a_64_bytes(bytes)
 }
 
 /// Atomically write `content` to `path` while holding an exclusive coordination lock for the
@@ -194,6 +187,14 @@ pub fn read_modify_write_locked<F>(path: &Path, mutate: F) -> Result<()>
 where
     F: FnOnce(&[u8]) -> Result<Vec<u8>>,
 {
+    read_modify_write_if_some_locked(path, |existing| mutate(existing).map(Some)).map(|_| ())
+}
+
+/// Like [`read_modify_write_locked`], but skips the atomic write when `mutate` returns `Ok(None)`.
+pub(crate) fn read_modify_write_if_some_locked<F>(path: &Path, mutate: F) -> Result<bool>
+where
+    F: FnOnce(&[u8]) -> Result<Option<Vec<u8>>>,
+{
     let lock_path = coordination_lock_path(path);
     let _guard = FileLockGuard::lock_exclusive(&lock_path)?;
     let existing = match fs::read(path) {
@@ -203,8 +204,13 @@ where
             return Err(WorkspaceError::IoPath { path: path.to_path_buf(), source });
         }
     };
-    let updated = mutate(&existing)?;
-    atomic_write_while_locked(path, &updated)
+    match mutate(&existing)? {
+        Some(updated) => {
+            atomic_write_while_locked(path, &updated)?;
+            Ok(true)
+        }
+        None => Ok(false),
+    }
 }
 
 /// Create a new file with `content`, failing with [`WorkspaceError::AlreadyExists`] if it exists.

@@ -6,9 +6,11 @@ use egui::{
     pos2, Align2, Color32, CornerRadius, Event, FontId, Key, Modifiers, Painter, Rect, Sense,
     Shape, Stroke, StrokeKind, Ui,
 };
-use vsr_config::{LineNumbers, RenderWhitespace};
+use vsr_config::{LineNumbers, RenderWhitespace, WordWrap};
 use vsr_core::{DiagnosticSeverity, NotificationLevel, Position};
-use vsr_editor::{Cursor, EditorDocument, FindEngine, GitDiffMarker};
+use vsr_editor::{
+    colorize_brackets_in_lines, BracketColorSpan, Cursor, EditorDocument, FindEngine, GitDiffMarker,
+};
 use vsr_syntax::HighlightKind;
 
 use crate::actions::{copy_to_clipboard, read_from_clipboard};
@@ -166,20 +168,65 @@ pub fn show(state: &mut VsrAppState, ui: &mut Ui, tab_idx: usize, is_primary: bo
         );
     }
 
-    // Handle keyboard editing when focused
+    // Handle keyboard editing when focused (and track edits for LSP didChange + incremental syntax)
+    let version_before = doc_ver;
     if has_focus {
         handle_keyboard_input(state, ui, &ctx, tab_idx, visible_lines);
     }
 
-    // Compute syntax highlight spans for the visible viewport range
-    let spans = if visible_text.len() <= 512 * 1024 {
+    // Drain pending syntax edits for true incremental Tree-sitter reparse & send LSP didChange
+    let (pending_syntax_edits, post_ver, doc_path_opt, updated_text_opt) = {
+        if let Some(TabContent::Editor(doc)) = state.tabs.get_mut(tab_idx).map(|t| &mut t.content) {
+            let edits = doc.take_pending_syntax_edits();
+            let v = doc.version;
+            let p_opt = doc.path.clone();
+            let t_opt = if v != version_before || !edits.is_empty() {
+                Some(doc.buffer.text())
+            } else {
+                None
+            };
+            (edits, v, p_opt, t_opt)
+        } else {
+            (Vec::new(), doc_ver, None, None)
+        }
+    };
+
+    if post_ver != version_before {
+        if let (Some(path), Some(text)) = (&doc_path_opt, &updated_text_opt) {
+            state.lsp_host.did_change(path, doc_lang, post_ver as i32, text.clone());
+        }
+    }
+
+    // Compute syntax highlight spans for the visible viewport range (incremental when edits exist)
+    let hl_text = updated_text_opt.as_deref().unwrap_or(&visible_text);
+    let spans = if hl_text.len() <= 512 * 1024 {
+        if !pending_syntax_edits.is_empty() {
+            let syntax_edits: Vec<vsr_syntax::SyntaxEdit> = pending_syntax_edits
+                .into_iter()
+                .map(|e| vsr_syntax::SyntaxEdit {
+                    start_byte: e.start_byte,
+                    old_end_byte: e.old_end_byte,
+                    new_end_byte: e.new_end_byte,
+                    start_pos: e.start_pos,
+                    old_end_pos: e.old_end_pos,
+                    new_end_pos: e.new_end_pos,
+                })
+                .collect();
+            let _ = state.highlighter.reparse_with_edits(
+                doc_id,
+                post_ver,
+                doc_lang,
+                hl_text,
+                &syntax_edits,
+            );
+        }
         state.highlighter.highlight_document_range(
             doc_id,
-            doc_ver,
+            post_ver,
             doc_lang,
-            &visible_text,
+            hl_text,
             visible_byte_start,
-            visible_byte_end,
+            visible_byte_end.min(hl_text.len()),
         )
     } else {
         state.highlighter.highlight_range(doc_lang, &visible_text, 0, visible_text.len())
@@ -221,6 +268,15 @@ pub fn show(state: &mut VsrAppState, ui: &mut Ui, tab_idx: usize, is_primary: bo
     };
 
     let mut hover_diag_tooltip: Option<String> = None;
+    let mut unfold_line_clicked: Option<usize> = None;
+    let mut max_line_visual_w: f32 = 0.0;
+    let rainbow_enabled = state.settings.editor_bracket_pair_colorization_enabled;
+    let word_wrap_on = !matches!(state.settings.editor_word_wrap, WordWrap::Off);
+    let wrap_cols = if word_wrap_on {
+        ((editor_rect.width() - gutter_w - 22.0) / char_width).floor().max(20.0) as usize
+    } else {
+        usize::MAX
+    };
 
     if let Some(TabContent::Editor(doc)) = state.tabs.get(tab_idx).map(|t| &t.content) {
         let gutter_rect =
@@ -234,11 +290,41 @@ pub fn show(state: &mut VsrAppState, ui: &mut Ui, tab_idx: usize, is_primary: bo
         let primary_pos = doc.cursor_position();
         let active_line = primary_pos.line;
         let bracket_match = doc.matching_bracket();
+        let fold_ranges = doc.folding_ranges();
+        let fold_map: std::collections::HashMap<usize, usize> =
+            fold_ranges.iter().map(|r| (r.start_line, r.end_line)).collect();
         let fold_headers: std::collections::HashSet<usize> =
-            doc.folding_ranges().into_iter().map(|r| r.start_line).collect();
+            fold_ranges.iter().map(|r| r.start_line).collect();
 
-        let last_line = (first_line + visible_lines).min(total_lines);
+        // Build visible line indices skipping folded bodies
+        let mut display_lines: Vec<usize> = Vec::with_capacity(visible_lines);
+        let mut scan_line = first_line;
+        while display_lines.len() < visible_lines && scan_line < total_lines {
+            display_lines.push(scan_line);
+            if doc.folded_lines.contains(&scan_line) {
+                if let Some(&end_line) = fold_map.get(&scan_line) {
+                    scan_line = (end_line + 1).max(scan_line + 1);
+                    continue;
+                }
+            }
+            scan_line += 1;
+        }
+
+        let last_rendered_line = display_lines.last().copied().unwrap_or(first_line) + 1;
+        let rainbow_spans: Vec<BracketColorSpan> =
+            if rainbow_enabled && doc.buffer.len_bytes() <= 256 * 1024 {
+                colorize_brackets_in_lines(&doc.buffer, first_line, last_rendered_line)
+            } else {
+                Vec::new()
+            };
+        let mut rainbow_by_line: std::collections::HashMap<usize, Vec<BracketColorSpan>> =
+            std::collections::HashMap::new();
+        for bs in rainbow_spans {
+            rainbow_by_line.entry(bs.line).or_default().push(bs);
+        }
+
         let pointer_pos = ui.input(|i| i.pointer.hover_pos());
+        let primary_clicked = ui.input(|i| i.pointer.primary_clicked());
 
         // Blink calculation (solid every other 530ms)
         let cursor_on =
@@ -249,8 +335,12 @@ pub fn show(state: &mut VsrAppState, ui: &mut Ui, tab_idx: usize, is_primary: bo
                 (elapsed_ms / 530) % 2 == 0
             };
 
-        for line_idx in first_line..last_line {
-            let y_top = editor_rect.top() + ((line_idx - first_line) as f32) * line_height;
+        let mut screen_row = 0usize;
+        for &line_idx in &display_lines {
+            if screen_row >= visible_lines {
+                break;
+            }
+            let y_top = editor_rect.top() + (screen_row as f32) * line_height;
             let text_row_rect = Rect::from_min_max(
                 pos2(text_origin_x, y_top),
                 pos2(editor_rect.right(), y_top + line_height),
@@ -470,26 +560,89 @@ pub fn show(state: &mut VsrAppState, ui: &mut Ui, tab_idx: usize, is_primary: bo
             }
 
             // Render syntax-colored text chunks for this line
+            let line_vis_w = visual_col_offset(&line_str, line_char_len, tab_size) * char_width;
+            max_line_visual_w = max_line_visual_w.max(line_vis_w);
+
             let adj_line_start = if is_slice_relative {
                 line_byte_start.saturating_sub(visible_byte_start)
             } else {
                 line_byte_start
             };
             let adj_line_end = adj_line_start + line_str.len();
-            paint_highlighted_line(
-                &text_painter,
-                &p,
-                &line_str,
-                adj_line_start,
-                adj_line_end,
-                &spans,
-                base_x,
-                y_top + line_height * 0.5,
-                char_width,
-                tab_size,
-                &font_id,
-                render_ws,
-            );
+            let line_rows = if word_wrap_on && line_char_len > wrap_cols {
+                paint_wrapped_line(
+                    &text_painter,
+                    &p,
+                    &line_str,
+                    base_x,
+                    y_top,
+                    line_height,
+                    char_width,
+                    wrap_cols,
+                    &font_id,
+                )
+            } else {
+                paint_highlighted_line(
+                    &text_painter,
+                    &p,
+                    &line_str,
+                    adj_line_start,
+                    adj_line_end,
+                    &spans,
+                    base_x,
+                    y_top + line_height * 0.5,
+                    char_width,
+                    tab_size,
+                    &font_id,
+                    render_ws,
+                );
+                // Overlay rainbow bracket pair colors in-text
+                if let Some(b_list) = rainbow_by_line.get(&line_idx) {
+                    for bs in b_list {
+                        if let Some(ch) = line_str.chars().nth(bs.character) {
+                            let bx = base_x
+                                + visual_col_offset(&line_str, bs.character, tab_size) * char_width;
+                            let bcol =
+                                if bs.unmatched { p.error_fg } else { p.bracket_color(bs.depth) };
+                            let mut buf = [0u8; 4];
+                            text_painter.text(
+                                pos2(bx, y_top + line_height * 0.5),
+                                Align2::LEFT_CENTER,
+                                ch.encode_utf8(&mut buf),
+                                font_id.clone(),
+                                bcol,
+                            );
+                        }
+                    }
+                }
+                1
+            };
+
+            // Folded body "..." pill on folded header line
+            if doc.folded_lines.contains(&line_idx) {
+                let pill_x = base_x + line_vis_w + 8.0;
+                let pill_rect = Rect::from_min_size(
+                    pos2(pill_x, y_top + 2.0),
+                    egui::vec2(26.0, (line_height - 4.0).max(12.0)),
+                );
+                text_painter.rect_filled(pill_rect, CornerRadius::same(3), p.list_hover_bg);
+                text_painter.rect_stroke(
+                    pill_rect,
+                    CornerRadius::same(3),
+                    Stroke::new(1.0_f32, p.border),
+                    StrokeKind::Inside,
+                );
+                text_painter.text(
+                    pill_rect.center(),
+                    Align2::CENTER_CENTER,
+                    "...",
+                    FontId::monospace(10.0),
+                    p.muted_fg,
+                );
+                if primary_clicked && pointer_pos.is_some_and(|pt| pill_rect.contains(pt)) {
+                    unfold_line_clicked = Some(line_idx);
+                }
+            }
 
             // Diagnostic squiggly underlines
             for diag in &doc.diagnostics {
@@ -517,6 +670,26 @@ pub fn show(state: &mut VsrAppState, ui: &mut Ui, tab_idx: usize, is_primary: bo
                 }
             }
 
+            // Inline Git Blame annotation on active line
+            if state.git_blame_enabled && line_idx == active_line {
+                if let Some(doc_path) = &doc.path {
+                    if let Some(blame_lines) = state.git_blame_cache.get(doc_path) {
+                        if let Some(bl) = blame_lines.iter().find(|b| b.line == line_idx + 1) {
+                            let ann =
+                                format!("    {} · {} ({})", bl.author, bl.summary, bl.commit_short);
+                            let bx = base_x + line_vis_w + 18.0;
+                            text_painter.text(
+                                pos2(bx, y_top + line_height * 0.5),
+                                Align2::LEFT_CENTER,
+                                ann,
+                                FontId::monospace((font_size - 1.5).max(9.0)),
+                                p.muted_fg.linear_multiply(0.75),
+                            );
+                        }
+                    }
+                }
+            }
+
             // Cursor(s)
             if cursor_on && has_focus {
                 for cur in &doc.cursors {
@@ -530,6 +703,7 @@ pub fn show(state: &mut VsrAppState, ui: &mut Ui, tab_idx: usize, is_primary: bo
                     }
                 }
             }
+            screen_row += line_rows;
         }
 
         // Subtle separator between gutter and text
@@ -538,6 +712,26 @@ pub fn show(state: &mut VsrAppState, ui: &mut Ui, tab_idx: usize, is_primary: bo
             Stroke::new(1.0_f32, p.border.linear_multiply(0.5)),
         );
     }
+
+    if let Some(fold_line) = unfold_line_clicked {
+        if let Some(TabContent::Editor(doc)) = state.tabs.get_mut(tab_idx).map(|t| &mut t.content) {
+            doc.toggle_fold(fold_line);
+        }
+    }
+
+    // Crisp custom vertical & horizontal scrollbar thumbs inside editor viewport
+    paint_editor_scrollbars(
+        state,
+        ui,
+        tab_idx,
+        editor_rect,
+        gutter_w,
+        total_lines,
+        visible_lines,
+        line_height,
+        max_line_visual_w,
+        word_wrap_on,
+    );
 
     if let Some(tip) = hover_diag_tooltip {
         egui::show_tooltip_text(&ctx, ui.layer_id(), ui.id().with("diag_tip"), tip);
@@ -553,9 +747,137 @@ pub fn show(state: &mut VsrAppState, ui: &mut Ui, tab_idx: usize, is_primary: bo
         show_find_bar(state, ui, tab_idx, editor_rect);
     }
 
+    // Floating LSP Completion popup
+    if is_primary && state.completion_popup.open && !state.completion_popup.items.is_empty() {
+        show_completion_popup(state, ui, tab_idx, editor_rect, gutter_w, line_height, first_line);
+    }
+
+    // Floating LSP Hover documentation popover
+    if is_primary && state.hover_popup.is_some() {
+        show_hover_popup(state, ui, editor_rect);
+    }
+
     // Keep repainting smoothly for cursor blink when focused
     if has_focus {
         ctx.request_repaint_after(std::time::Duration::from_millis(260));
+    }
+}
+
+fn show_completion_popup(
+    state: &mut VsrAppState,
+    ui: &mut Ui,
+    tab_idx: usize,
+    editor_rect: Rect,
+    gutter_w: f32,
+    line_height: f32,
+    first_line: usize,
+) {
+    let p = state.palette.clone();
+    let count = state.completion_popup.items.len();
+    state.completion_popup.selected = state.completion_popup.selected.min(count.saturating_sub(1));
+
+    let mut accept: Option<String> = None;
+    let mut close = false;
+    if ui.input(|i| i.key_pressed(Key::Escape)) {
+        close = true;
+    } else if ui.input(|i| i.key_pressed(Key::ArrowDown)) {
+        state.completion_popup.selected = (state.completion_popup.selected + 1) % count;
+    } else if ui.input(|i| i.key_pressed(Key::ArrowUp)) {
+        state.completion_popup.selected = (state.completion_popup.selected + count - 1) % count;
+    } else if ui.input(|i| i.key_pressed(Key::Enter) || i.key_pressed(Key::Tab)) {
+        let item = &state.completion_popup.items[state.completion_popup.selected];
+        accept = Some(item.insert_text.clone().unwrap_or_else(|| item.label.clone()));
+    }
+
+    let cursor_line = state
+        .tabs
+        .get(tab_idx)
+        .and_then(|t| match &t.content {
+            TabContent::Editor(d) => Some(d.cursor_position().line),
+            _ => None,
+        })
+        .unwrap_or(first_line);
+    let y = (editor_rect.top()
+        + ((cursor_line.saturating_sub(first_line) + 1) as f32) * line_height)
+        .clamp(
+            editor_rect.top() + 8.0,
+            (editor_rect.bottom() - 180.0).max(editor_rect.top() + 8.0),
+        );
+    let pos = pos2(editor_rect.left() + gutter_w + 24.0, y);
+
+    egui::Area::new(ui.id().with("lsp_completion_popup"))
+        .fixed_pos(pos)
+        .order(egui::Order::Foreground)
+        .show(ui.ctx(), |ui| {
+            egui::Frame::new()
+                .fill(p.side_bar_bg)
+                .stroke(Stroke::new(1.0_f32, p.focus_border))
+                .corner_radius(CornerRadius::same(4))
+                .inner_margin(egui::Margin::same(4))
+                .show(ui, |ui| {
+                    ui.set_max_width(340.0);
+                    egui::ScrollArea::vertical().max_height(180.0).show(ui, |ui| {
+                        for (idx, item) in state.completion_popup.items.iter().enumerate() {
+                            let sel = idx == state.completion_popup.selected;
+                            if ui
+                                .selectable_label(
+                                    sel,
+                                    egui::RichText::new(&item.label).monospace().size(12.0),
+                                )
+                                .clicked()
+                            {
+                                accept = Some(
+                                    item.insert_text.clone().unwrap_or_else(|| item.label.clone()),
+                                );
+                            }
+                        }
+                    });
+                });
+        });
+
+    if let Some(insert) = accept {
+        if let Some(TabContent::Editor(doc)) = state.tabs.get_mut(tab_idx).map(|t| &mut t.content) {
+            doc.insert_text(&insert);
+        }
+        state.completion_popup.open = false;
+    } else if close {
+        state.completion_popup.open = false;
+    }
+}
+
+fn show_hover_popup(state: &mut VsrAppState, ui: &mut Ui, editor_rect: Rect) {
+    let p = state.palette.clone();
+    let Some(hover) = state.hover_popup.clone() else {
+        return;
+    };
+    let mut close = ui.input(|i| i.key_pressed(Key::Escape));
+    let pos = pos2(editor_rect.left() + 80.0, editor_rect.top() + 28.0);
+    egui::Area::new(ui.id().with("lsp_hover_popup"))
+        .fixed_pos(pos)
+        .order(egui::Order::Foreground)
+        .show(ui.ctx(), |ui| {
+            egui::Frame::new()
+                .fill(p.side_bar_bg)
+                .stroke(Stroke::new(1.0_f32, p.border))
+                .corner_radius(CornerRadius::same(4))
+                .inner_margin(egui::Margin::same(8))
+                .show(ui, |ui| {
+                    ui.set_max_width(480.0);
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            egui::RichText::new("Hover Info").size(10.5).strong().color(p.accent),
+                        );
+                        if ui.small_button("×").clicked() {
+                            close = true;
+                        }
+                    });
+                    ui.label(
+                        egui::RichText::new(hover.text).monospace().size(11.5).color(p.foreground),
+                    );
+                });
+        });
+    if close {
+        state.hover_popup = None;
     }
 }
 
@@ -634,6 +956,138 @@ fn paint_highlighted_line(
 
     if cursor_byte < line.len() {
         draw_segment(painter, &line[cursor_byte..], &mut x, &mut visual_col, p.editor_fg);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn paint_wrapped_line(
+    painter: &Painter,
+    p: &ThemePalette,
+    line: &str,
+    base_x: f32,
+    y_top: f32,
+    line_height: f32,
+    _char_width: f32,
+    wrap_cols: usize,
+    font_id: &FontId,
+) -> usize {
+    let chars: Vec<char> = line.chars().collect();
+    if chars.is_empty() {
+        return 1;
+    }
+    let mut rows = 0usize;
+    let mut idx = 0usize;
+    while idx < chars.len() {
+        let end = (idx + wrap_cols).min(chars.len());
+        let chunk: String = chars[idx..end].iter().collect();
+        let cy = y_top + (rows as f32 + 0.5) * line_height;
+        painter.text(pos2(base_x, cy), Align2::LEFT_CENTER, chunk, font_id.clone(), p.editor_fg);
+        idx = end;
+        rows += 1;
+    }
+    rows.max(1)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn paint_editor_scrollbars(
+    state: &mut VsrAppState,
+    ui: &mut Ui,
+    tab_idx: usize,
+    editor_rect: Rect,
+    gutter_w: f32,
+    total_lines: usize,
+    visible_lines: usize,
+    line_height: f32,
+    max_line_visual_w: f32,
+    word_wrap_on: bool,
+) {
+    let p = state.palette.clone();
+    let bar_thick = 10.0;
+
+    // Vertical scrollbar
+    if total_lines > visible_lines {
+        let track = Rect::from_min_max(
+            pos2(editor_rect.right() - bar_thick, editor_rect.top()),
+            pos2(editor_rect.right(), editor_rect.bottom() - bar_thick),
+        );
+        let resp = ui.interact(track, ui.id().with(("vscroll", tab_idx)), Sense::click_and_drag());
+        let ratio_h = (visible_lines as f32 / total_lines as f32).clamp(0.05, 1.0);
+        let thumb_h = (track.height() * ratio_h).max(24.0);
+        let first = state
+            .tabs
+            .get(tab_idx)
+            .and_then(|t| match &t.content {
+                TabContent::Editor(d) => Some(d.scroll.first_visible_line),
+                _ => None,
+            })
+            .unwrap_or(0);
+        let max_first = total_lines.saturating_sub(1).max(1) as f32;
+        let thumb_y = track.top() + (first as f32 / max_first) * (track.height() - thumb_h);
+        let thumb = Rect::from_min_size(
+            pos2(track.left() + 1.0, thumb_y),
+            egui::vec2(bar_thick - 2.0, thumb_h),
+        );
+        let col = if resp.hovered() || resp.dragged() {
+            p.scrollbar_slider_hover_bg
+        } else {
+            p.scrollbar_slider_bg
+        };
+        ui.painter().rect_filled(thumb, CornerRadius::same(3), col);
+        if resp.clicked() || resp.dragged() {
+            if let Some(pt) = resp.interact_pointer_pos() {
+                let frac = ((pt.y - track.top()) / track.height().max(1.0)).clamp(0.0, 1.0);
+                if let Some(TabContent::Editor(doc)) =
+                    state.tabs.get_mut(tab_idx).map(|t| &mut t.content)
+                {
+                    let target = (frac * total_lines.saturating_sub(visible_lines) as f32) as usize;
+                    doc.scroll.first_visible_line = target.min(total_lines.saturating_sub(1));
+                    doc.scroll.offset_y = doc.scroll.first_visible_line as f32 * line_height;
+                }
+            }
+        }
+    }
+
+    // Horizontal scrollbar (when word wrap is off and content overflows width)
+    let viewport_w = (editor_rect.width() - gutter_w - 20.0).max(40.0);
+    if !word_wrap_on && max_line_visual_w > viewport_w {
+        let track = Rect::from_min_max(
+            pos2(editor_rect.left() + gutter_w, editor_rect.bottom() - bar_thick),
+            pos2(editor_rect.right() - bar_thick, editor_rect.bottom()),
+        );
+        let resp = ui.interact(track, ui.id().with(("hscroll", tab_idx)), Sense::click_and_drag());
+        let ratio_w = (viewport_w / max_line_visual_w).clamp(0.06, 1.0);
+        let thumb_w = (track.width() * ratio_w).max(28.0);
+        let scroll_x = state
+            .tabs
+            .get(tab_idx)
+            .and_then(|t| match &t.content {
+                TabContent::Editor(d) => Some(d.scroll.offset_x),
+                _ => None,
+            })
+            .unwrap_or(0.0);
+        let max_sx = (max_line_visual_w - viewport_w).max(1.0);
+        let thumb_x =
+            track.left() + (scroll_x / max_sx).clamp(0.0, 1.0) * (track.width() - thumb_w);
+        let thumb = Rect::from_min_size(
+            pos2(thumb_x, track.top() + 1.0),
+            egui::vec2(thumb_w, bar_thick - 2.0),
+        );
+        let col = if resp.hovered() || resp.dragged() {
+            p.scrollbar_slider_hover_bg
+        } else {
+            p.scrollbar_slider_bg
+        };
+        ui.painter().rect_filled(thumb, CornerRadius::same(3), col);
+        if resp.clicked() || resp.dragged() {
+            if let Some(pt) = resp.interact_pointer_pos() {
+                let frac = ((pt.x - track.left()) / track.width().max(1.0)).clamp(0.0, 1.0);
+                if let Some(TabContent::Editor(doc)) =
+                    state.tabs.get_mut(tab_idx).map(|t| &mut t.content)
+                {
+                    doc.scroll.offset_x = frac * max_sx;
+                }
+            }
+        }
     }
 }
 

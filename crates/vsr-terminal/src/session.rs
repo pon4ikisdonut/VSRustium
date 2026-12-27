@@ -202,9 +202,30 @@ pub struct TerminalSnapshot {
     pub title: String,
     /// Whether the underlying shell process appears to still be running.
     pub alive: bool,
+    bracketed_paste: bool,
+    application_cursor: bool,
+    bell_count: usize,
 }
 
 impl TerminalSnapshot {
+    /// Returns `true` when bracketed paste mode (`CSI ? 2004 h`) is enabled.
+    #[must_use]
+    pub const fn bracketed_paste(&self) -> bool {
+        self.bracketed_paste
+    }
+
+    /// Returns `true` when application cursor key mode (`DECCKM`, `CSI ? 1 h`) is enabled.
+    #[must_use]
+    pub const fn application_cursor(&self) -> bool {
+        self.application_cursor
+    }
+
+    /// Returns the cumulative count of audible BEL (`\x07`) events seen by the parser.
+    #[must_use]
+    pub const fn bell_count(&self) -> usize {
+        self.bell_count
+    }
+
     /// Returns the cell at `(row, col)` if in bounds.
     #[must_use]
     pub fn cell(&self, row: u16, col: u16) -> Option<&TerminalCell> {
@@ -520,7 +541,28 @@ impl TerminalSession {
             alternate_screen: screen.alternate_screen(),
             title: screen.title().to_string(),
             alive: self.is_alive(),
+            bracketed_paste: screen.bracketed_paste(),
+            application_cursor: screen.application_cursor(),
+            bell_count: screen.audible_bell_count(),
         }
+    }
+
+    /// Returns `true` when bracketed paste mode (`CSI ? 2004 h`) is currently active.
+    #[must_use]
+    pub fn bracketed_paste(&self) -> bool {
+        lock_unpoisoned(&self.parser).screen().bracketed_paste()
+    }
+
+    /// Returns `true` when application cursor key mode (`DECCKM`, `CSI ? 1 h`) is active.
+    #[must_use]
+    pub fn application_cursor(&self) -> bool {
+        lock_unpoisoned(&self.parser).screen().application_cursor()
+    }
+
+    /// Returns the current cumulative audible bell count.
+    #[must_use]
+    pub fn bell_count(&self) -> usize {
+        lock_unpoisoned(&self.parser).screen().audible_bell_count()
     }
 
     /// Returns the current screen text as newline-delimited lines.

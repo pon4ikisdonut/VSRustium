@@ -1,6 +1,8 @@
+use std::collections::HashMap;
+
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
-use vsr_core::{Diagnostic, DiagnosticSeverity, Position, Range};
+use serde_json::{json, Value};
+use vsr_core::{Diagnostic, DiagnosticSeverity, Position, Range, TextEdit};
 
 /// Connection lifecycle status of an [`crate::LspClient`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -10,6 +12,33 @@ pub enum LspStatus {
     ShuttingDown,
     Stopped,
     Failed,
+}
+
+/// LSP `TextDocumentSyncKind` advertised by a server during `initialize`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum TextDocumentSyncKind {
+    None = 0,
+    #[default]
+    Full = 1,
+    Incremental = 2,
+}
+
+impl TextDocumentSyncKind {
+    /// Extracts `capabilities.textDocumentSync` (either a numeric kind or an options object).
+    #[must_use]
+    pub fn from_initialize_result(result: &Value) -> Self {
+        let sync = result.get("capabilities").and_then(|c| c.get("textDocumentSync"));
+        let raw = match sync {
+            Some(Value::Number(n)) => n.as_u64(),
+            Some(Value::Object(obj)) => obj.get("change").and_then(Value::as_u64),
+            _ => None,
+        };
+        match raw {
+            Some(0) => Self::None,
+            Some(2) => Self::Incremental,
+            _ => Self::Full,
+        }
+    }
 }
 
 /// Zero-based LSP document position (UTF-16 code unit offsets in LSP spec).
@@ -200,6 +229,294 @@ fn parse_single_location(value: &Value) -> Option<LspLocation> {
     None
 }
 
+/// Converts a [`vsr_core::Diagnostic`] into an LSP diagnostic JSON value (used in `codeAction`).
+#[must_use]
+pub fn core_diagnostic_to_lsp_json(diag: &Diagnostic) -> Value {
+    let severity = match diag.severity {
+        DiagnosticSeverity::Error => 1,
+        DiagnosticSeverity::Warning => 2,
+        DiagnosticSeverity::Information => 3,
+        DiagnosticSeverity::Hint => 4,
+    };
+    let mut obj = json!({
+        "range": LspRange::from(diag.range),
+        "severity": severity,
+        "message": diag.message,
+    });
+    if let Some(code) = &diag.code {
+        obj["code"] = Value::String(code.clone());
+    }
+    if let Some(source) = &diag.source {
+        obj["source"] = Value::String(source.clone());
+    }
+    obj
+}
+
+/// Normalizes hover markdown/plaintext for crisp UI tooltip rendering.
+#[must_use]
+pub fn extract_hover_text(hover: &LspHover) -> String {
+    let normalized = hover.contents.replace("\r\n", "\n").replace('\r', "\n");
+    let mut lines = Vec::new();
+    let mut blank_run = 0usize;
+    for raw in normalized.lines() {
+        let trimmed = raw.trim_end();
+        if trimmed.is_empty() {
+            blank_run += 1;
+            if blank_run <= 1 && !lines.is_empty() {
+                lines.push(String::new());
+            }
+        } else {
+            blank_run = 0;
+            lines.push(trimmed.to_string());
+        }
+    }
+    while lines.last().is_some_and(String::is_empty) {
+        lines.pop();
+    }
+    lines.join("\n")
+}
+
+/// Converts an LSP `TextEdit` JSON value into a [`vsr_core::TextEdit`].
+#[must_use]
+pub fn parse_lsp_text_edit(value: &Value) -> Option<TextEdit> {
+    let range: LspRange = serde_json::from_value(value.get("range")?.clone()).ok()?;
+    let new_text = value.get("newText")?.as_str()?.to_string();
+    Some(TextEdit::new(Range::from(range), new_text))
+}
+
+/// Parses an LSP `TextEdit[]` JSON response into `Vec<vsr_core::TextEdit>`.
+#[must_use]
+pub fn parse_lsp_text_edits(value: &Value) -> Vec<TextEdit> {
+    value
+        .as_array()
+        .map(|arr| arr.iter().filter_map(parse_lsp_text_edit).collect())
+        .unwrap_or_default()
+}
+
+/// Parameter metadata inside [`LspSignatureInfo`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LspParameterInfo {
+    pub label: String,
+    pub documentation: Option<String>,
+}
+
+/// Signature entry returned by `textDocument/signatureHelp`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LspSignatureInfo {
+    pub label: String,
+    pub documentation: Option<String>,
+    pub parameters: Vec<LspParameterInfo>,
+    pub active_parameter: Option<usize>,
+}
+
+/// Parsed response from `textDocument/signatureHelp`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LspSignatureHelp {
+    pub signatures: Vec<LspSignatureInfo>,
+    pub active_signature: usize,
+    pub active_parameter: usize,
+}
+
+impl LspSignatureHelp {
+    /// Parses a `SignatureHelp` JSON payload.
+    #[must_use]
+    pub fn from_json(value: &Value) -> Option<Self> {
+        if value.is_null() {
+            return None;
+        }
+        let sig_arr = value.get("signatures")?.as_array()?;
+        let mut signatures = Vec::with_capacity(sig_arr.len());
+        for sig in sig_arr {
+            let label = sig.get("label")?.as_str()?.to_string();
+            let documentation = sig.get("documentation").and_then(extract_markup_text);
+            let parameters = sig
+                .get("parameters")
+                .and_then(Value::as_array)
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|p| {
+                            let param_label = match p.get("label")? {
+                                Value::String(s) => s.clone(),
+                                Value::Array(pair) => {
+                                    let start = usize::try_from(pair.first()?.as_u64()?).ok()?;
+                                    let end = usize::try_from(pair.get(1)?.as_u64()?).ok()?;
+                                    label
+                                        .get(start..end)
+                                        .map(ToString::to_string)
+                                        .unwrap_or_else(|| format!("{start}:{end}"))
+                                }
+                                _ => return None,
+                            };
+                            Some(LspParameterInfo {
+                                label: param_label,
+                                documentation: p.get("documentation").and_then(extract_markup_text),
+                            })
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+            let active_parameter = sig
+                .get("activeParameter")
+                .and_then(Value::as_u64)
+                .and_then(|v| usize::try_from(v).ok());
+            signatures.push(LspSignatureInfo {
+                label,
+                documentation,
+                parameters,
+                active_parameter,
+            });
+        }
+        let active_signature = value
+            .get("activeSignature")
+            .and_then(Value::as_u64)
+            .and_then(|v| usize::try_from(v).ok())
+            .unwrap_or(0);
+        let active_parameter = value
+            .get("activeParameter")
+            .and_then(Value::as_u64)
+            .and_then(|v| usize::try_from(v).ok())
+            .unwrap_or(0);
+        Some(Self { signatures, active_signature, active_parameter })
+    }
+}
+
+/// Multi-file workspace edit returned by `textDocument/rename` or `textDocument/codeAction`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LspWorkspaceEdit {
+    pub changes: HashMap<String, Vec<TextEdit>>,
+}
+
+impl LspWorkspaceEdit {
+    /// Parses a `WorkspaceEdit` JSON value (supporting both `changes` and `documentChanges`).
+    #[must_use]
+    pub fn from_json(value: &Value) -> Option<Self> {
+        if value.is_null() {
+            return None;
+        }
+        let mut changes: HashMap<String, Vec<TextEdit>> = HashMap::new();
+        if let Some(map) = value.get("changes").and_then(Value::as_object) {
+            for (uri, edits_val) in map {
+                let edits = parse_lsp_text_edits(edits_val);
+                if !edits.is_empty() {
+                    changes.entry(uri.clone()).or_default().extend(edits);
+                }
+            }
+        }
+        if let Some(doc_changes) = value.get("documentChanges").and_then(Value::as_array) {
+            for entry in doc_changes {
+                let Some(uri) =
+                    entry.get("textDocument").and_then(|td| td.get("uri")).and_then(Value::as_str)
+                else {
+                    continue;
+                };
+                if let Some(edits_val) = entry.get("edits") {
+                    let edits = parse_lsp_text_edits(edits_val);
+                    if !edits.is_empty() {
+                        changes.entry(uri.to_string()).or_default().extend(edits);
+                    }
+                }
+            }
+        }
+        Some(Self { changes })
+    }
+}
+
+/// Code action returned by `textDocument/codeAction`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct LspCodeAction {
+    pub title: String,
+    pub kind: Option<String>,
+    pub is_preferred: bool,
+    pub edit: Option<LspWorkspaceEdit>,
+    pub command: Option<Value>,
+}
+
+impl LspCodeAction {
+    /// Parses `(Command | CodeAction)[]` from `textDocument/codeAction`.
+    #[must_use]
+    pub fn list_from_json(value: &Value) -> Vec<Self> {
+        let Some(arr) = value.as_array() else {
+            return Vec::new();
+        };
+        arr.iter()
+            .filter_map(|item| {
+                let title = item.get("title")?.as_str()?.to_string();
+                let is_command = item.get("arguments").is_some()
+                    && item.get("kind").is_none()
+                    && item.get("edit").is_none();
+                if is_command {
+                    Some(Self {
+                        title,
+                        kind: None,
+                        is_preferred: false,
+                        edit: None,
+                        command: Some(item.clone()),
+                    })
+                } else {
+                    Some(Self {
+                        title,
+                        kind: item.get("kind").and_then(Value::as_str).map(ToString::to_string),
+                        is_preferred: item
+                            .get("isPreferred")
+                            .and_then(Value::as_bool)
+                            .unwrap_or(false),
+                        edit: item.get("edit").and_then(LspWorkspaceEdit::from_json),
+                        command: item.get("command").cloned(),
+                    })
+                }
+            })
+            .collect()
+    }
+}
+
+/// Document symbol returned by `textDocument/documentSymbol` (hierarchical or flattened).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LspDocumentSymbol {
+    pub name: String,
+    pub detail: Option<String>,
+    pub kind: u32,
+    pub range: Range,
+    pub selection_range: Range,
+    pub children: Vec<LspDocumentSymbol>,
+}
+
+impl LspDocumentSymbol {
+    /// Parses either `DocumentSymbol[]` or `SymbolInformation[]`.
+    #[must_use]
+    pub fn list_from_json(value: &Value) -> Vec<Self> {
+        let Some(arr) = value.as_array() else {
+            return Vec::new();
+        };
+        arr.iter().filter_map(Self::from_json_entry).collect()
+    }
+
+    fn from_json_entry(item: &Value) -> Option<Self> {
+        let name = item.get("name")?.as_str()?.to_string();
+        let kind = u32::try_from(item.get("kind")?.as_u64()?).ok()?;
+        let detail = item.get("detail").and_then(Value::as_str).map(ToString::to_string);
+
+        // Hierarchical DocumentSymbol has `range` + `selectionRange`.
+        if let Some(range_val) = item.get("range") {
+            let range = Range::from(serde_json::from_value::<LspRange>(range_val.clone()).ok()?);
+            let selection_range = item
+                .get("selectionRange")
+                .and_then(|v| serde_json::from_value::<LspRange>(v.clone()).ok())
+                .map_or(range, Range::from);
+            let children = item
+                .get("children")
+                .and_then(Value::as_array)
+                .map(|c| c.iter().filter_map(Self::from_json_entry).collect())
+                .unwrap_or_default();
+            return Some(Self { name, detail, kind, range, selection_range, children });
+        }
+
+        // Flat SymbolInformation has `location.range`.
+        let loc_range = item.get("location")?.get("range")?;
+        let range = Range::from(serde_json::from_value::<LspRange>(loc_range.clone()).ok()?);
+        Some(Self { name, detail, kind, range, selection_range: range, children: Vec::new() })
+    }
+}
+
 /// Outcome returned by [`crate::LspClient::shutdown`] / [`crate::LspClient::shutdown_with_timeout`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ShutdownOutcome {
@@ -262,5 +579,67 @@ mod tests {
         assert_eq!(locs.len(), 1);
         assert_eq!(locs[0].uri, "file:///tmp/a.rs");
         assert_eq!(locs[0].range.start, Position::new(1, 3));
+    }
+
+    #[test]
+    fn detects_sync_kind_and_normalizes_hover_and_phase2_types() {
+        assert_eq!(
+            TextDocumentSyncKind::from_initialize_result(&json!({
+                "capabilities": { "textDocumentSync": 2 }
+            })),
+            TextDocumentSyncKind::Incremental
+        );
+        assert_eq!(
+            TextDocumentSyncKind::from_initialize_result(&json!({
+                "capabilities": { "textDocumentSync": { "change": 1, "openClose": true } }
+            })),
+            TextDocumentSyncKind::Full
+        );
+        assert_eq!(
+            TextDocumentSyncKind::from_initialize_result(&json!({
+                "capabilities": { "textDocumentSync": 0 }
+            })),
+            TextDocumentSyncKind::None
+        );
+
+        let hover = LspHover {
+            contents: "  ```rust\r\nfn foo()   \r\n```\r\n\r\n\r\nDocs line.   \r\n\r\n".into(),
+            range: None,
+        };
+        assert_eq!(extract_hover_text(&hover), "  ```rust\nfn foo()\n```\n\nDocs line.");
+
+        let sig = LspSignatureHelp::from_json(&json!({
+            "activeSignature": 0,
+            "activeParameter": 1,
+            "signatures": [{
+                "label": "fn add(a: i32, b: i32)",
+                "parameters": [{ "label": "a: i32" }, { "label": [15, 21] }]
+            }]
+        }))
+        .expect("sig help");
+        assert_eq!(sig.active_parameter, 1);
+        assert_eq!(sig.signatures[0].parameters[1].label, "b: i32");
+
+        let edit = LspWorkspaceEdit::from_json(&json!({
+            "documentChanges": [{
+                "textDocument": { "uri": "file:///tmp/a.rs", "version": 1 },
+                "edits": [{
+                    "range": { "start": { "line": 0, "character": 0 }, "end": { "line": 0, "character": 3 } },
+                    "newText": "bar"
+                }]
+            }]
+        }))
+        .expect("workspace edit");
+        assert_eq!(edit.changes["file:///tmp/a.rs"][0].new_text, "bar");
+
+        let syms = LspDocumentSymbol::list_from_json(&json!([{
+            "name": "main",
+            "kind": 12,
+            "range": { "start": { "line": 0, "character": 0 }, "end": { "line": 2, "character": 1 } },
+            "selectionRange": { "start": { "line": 0, "character": 3 }, "end": { "line": 0, "character": 7 } },
+            "children": []
+        }]));
+        assert_eq!(syms.len(), 1);
+        assert_eq!(syms[0].name, "main");
     }
 }

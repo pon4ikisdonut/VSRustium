@@ -35,6 +35,12 @@ pub fn show(state: &mut VsrAppState, ctx: &Context) {
         Overlay::ConfirmDelete { path, is_dir } => {
             show_confirm_delete(state, ctx, &path, is_dir);
         }
+        Overlay::ConfirmCloseTab { tab_id } => {
+            show_confirm_close_tab(state, ctx, tab_id);
+        }
+        Overlay::ConfirmQuit => {
+            show_confirm_quit(state, ctx);
+        }
     }
 }
 
@@ -199,21 +205,54 @@ fn show_quick_open(state: &mut VsrAppState, ctx: &Context) {
 fn show_theme_picker(state: &mut VsrAppState, ctx: &Context) {
     let p = state.palette.clone();
     let themes = builtin_themes();
+    let ext_themes: Vec<(String, std::path::PathBuf)> = state
+        .extensions
+        .all_themes()
+        .into_iter()
+        .map(|(ext, t)| (t.label.clone(), ext.path.join(&t.path)))
+        .collect();
     let mut picked: Option<String> = None;
+    let mut picked_file: Option<(String, std::path::PathBuf)> = None;
 
-    palette_window(ctx, &p, "theme_picker", 400.0, |ui| {
+    palette_window(ctx, &p, "theme_picker", 420.0, |ui| {
         ui.label(RichText::new("Select Color Theme").size(13.0).strong().color(p.foreground));
         ui.add_space(6.0);
-        for theme in &themes {
-            let active = theme.name == state.theme.name;
-            if ui.selectable_label(active, RichText::new(&theme.name).size(13.0)).clicked() {
-                picked = Some(theme.name.clone());
+        ScrollArea::vertical().max_height(320.0).show(ui, |ui| {
+            for theme in &themes {
+                let active = theme.name == state.theme.name;
+                if ui.selectable_label(active, RichText::new(&theme.name).size(13.0)).clicked() {
+                    picked = Some(theme.name.clone());
+                }
             }
-        }
+            if !ext_themes.is_empty() {
+                ui.separator();
+                ui.label(RichText::new("EXTENSION THEMES").size(10.5).strong().color(p.muted_fg));
+                for (label, path) in &ext_themes {
+                    let active = label == &state.theme.name;
+                    if ui.selectable_label(active, RichText::new(label).size(12.5)).clicked() {
+                        picked_file = Some((label.clone(), path.clone()));
+                    }
+                }
+            }
+        });
     });
 
     if let Some(name) = picked {
         state.set_theme(&name);
+        state.overlay = Overlay::None;
+    } else if let Some((label, path)) = picked_file {
+        match vsr_config::load_theme_from_file(&path) {
+            Ok(theme) => {
+                state.settings.workbench_color_theme = theme.name.clone();
+                state.palette = crate::theme::ThemePalette::from_theme(&theme);
+                state.theme = theme;
+                state.toast(NotificationLevel::Info, format!("Loaded theme {label}"));
+            }
+            Err(err) => {
+                state
+                    .toast(NotificationLevel::Error, format!("Theme load failed ({label}): {err}"));
+            }
+        }
         state.overlay = Overlay::None;
     }
 }
@@ -462,5 +501,137 @@ fn show_confirm_delete(
                 state.toast(NotificationLevel::Error, format!("Delete failed: {err}"));
             }
         }
+    }
+}
+
+fn show_confirm_close_tab(state: &mut VsrAppState, ctx: &Context, tab_id: u64) {
+    let p = state.palette.clone();
+    let title = state
+        .tabs
+        .iter()
+        .find(|t| t.id == tab_id)
+        .map(|t| t.title())
+        .unwrap_or_else(|| "Untitled".to_owned());
+
+    enum Decision {
+        None,
+        Save,
+        DontSave,
+        Cancel,
+    }
+    let mut decision = Decision::None;
+
+    palette_window(ctx, &p, "confirm_close_tab", 420.0, |ui| {
+        ui.label(
+            RichText::new(format!("Do you want to save the changes you made to {title}?"))
+                .size(13.0)
+                .strong()
+                .color(p.foreground),
+        );
+        ui.add_space(4.0);
+        ui.label(
+            RichText::new("Your changes will be lost if you don't save them.")
+                .size(11.5)
+                .color(p.muted_fg),
+        );
+        ui.add_space(10.0);
+        ui.horizontal(|ui| {
+            if ui.button("Save").clicked() {
+                decision = Decision::Save;
+            }
+            if ui.button("Don't Save").clicked() {
+                decision = Decision::DontSave;
+            }
+            if ui.button("Cancel").clicked() {
+                decision = Decision::Cancel;
+            }
+        });
+    });
+
+    match decision {
+        Decision::Save => {
+            state.overlay = Overlay::None;
+            let has_path =
+                state.tabs.iter().find(|t| t.id == tab_id).and_then(|t| t.file_path()).is_some();
+            let saved = if has_path {
+                state.save_tab(tab_id)
+            } else if let Some(dest) = rfd::FileDialog::new().save_file() {
+                state.save_tab_as(tab_id, dest)
+            } else {
+                false
+            };
+            if saved {
+                state.close_tab(tab_id);
+            }
+        }
+        Decision::DontSave => {
+            state.overlay = Overlay::None;
+            state.close_tab(tab_id);
+        }
+        Decision::Cancel => {
+            state.overlay = Overlay::None;
+        }
+        Decision::None => {}
+    }
+}
+
+fn show_confirm_quit(state: &mut VsrAppState, ctx: &Context) {
+    let p = state.palette.clone();
+    let dirty_count = state.tabs.iter().filter(|t| t.is_dirty()).count();
+    enum Decision {
+        None,
+        SaveAll,
+        DontSave,
+        Cancel,
+    }
+    let mut decision = Decision::None;
+
+    palette_window(ctx, &p, "confirm_quit", 420.0, |ui| {
+        ui.label(
+            RichText::new(format!("You have {dirty_count} unsaved file(s). Save before quitting?"))
+                .size(13.0)
+                .strong()
+                .color(p.foreground),
+        );
+        ui.add_space(10.0);
+        ui.horizontal(|ui| {
+            if ui.button("Save All").clicked() {
+                decision = Decision::SaveAll;
+            }
+            if ui.button("Don't Save").clicked() {
+                decision = Decision::DontSave;
+            }
+            if ui.button("Cancel").clicked() {
+                decision = Decision::Cancel;
+            }
+        });
+    });
+
+    match decision {
+        Decision::SaveAll => {
+            state.overlay = Overlay::None;
+            let ids: Vec<u64> = state
+                .tabs
+                .iter()
+                .filter(|t| t.is_dirty() && t.file_path().is_some())
+                .map(|t| t.id)
+                .collect();
+            for id in ids {
+                state.save_tab(id);
+            }
+            if !state.has_dirty_tabs() {
+                state.should_quit = true;
+                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            }
+        }
+        Decision::DontSave => {
+            state.overlay = Overlay::None;
+            state.should_quit = true;
+            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+        }
+        Decision::Cancel => {
+            state.overlay = Overlay::None;
+        }
+        Decision::None => {}
     }
 }

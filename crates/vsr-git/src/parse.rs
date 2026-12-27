@@ -1,8 +1,9 @@
 use crate::error::{GitError, Result};
 use crate::types::{
-    BranchInfo, CommitInfo, DiffHunk, DiffLine, DiffLineKind, FileDiff, GitFileChange,
+    BlameLine, BranchInfo, CommitInfo, DiffHunk, DiffLine, DiffLineKind, FileDiff, GitFileChange,
     GitFileState, GitStatus, GutterMark, GutterMarkKind,
 };
+use std::collections::HashMap;
 
 /// Parse output of `git status --porcelain=v2 -b -z`.
 ///
@@ -416,4 +417,80 @@ fn parse_track_counts(track: &str) -> (u32, u32) {
     }
 
     (ahead, behind)
+}
+
+#[derive(Debug, Clone, Default)]
+struct BlameCommitMeta {
+    author: String,
+    summary: String,
+    timestamp: i64,
+}
+
+/// Parse output of `git blame --porcelain`.
+///
+/// Porcelain blame emits full commit metadata (`author`, `author-time`, `summary`) only the first
+/// time each commit SHA appears; subsequent entries referencing the same SHA reuse cached metadata.
+pub fn parse_blame_porcelain(bytes: &[u8]) -> Vec<BlameLine> {
+    let text = String::from_utf8_lossy(bytes);
+    let mut meta_cache: HashMap<String, BlameCommitMeta> = HashMap::new();
+    let mut result = Vec::new();
+
+    let mut current_hash: Option<String> = None;
+    let mut current_final_line: usize = 0;
+
+    for line in text.lines() {
+        // Content line starts with a tab and terminates the current blame entry.
+        if line.starts_with('\t') {
+            if let Some(hash) = current_hash.take() {
+                let meta = meta_cache.get(&hash).cloned().unwrap_or_default();
+                let commit_short: String = hash.chars().take(7).collect();
+                let author = if meta.author.is_empty() && hash.bytes().all(|b| b == b'0') {
+                    "Not Committed Yet".to_owned()
+                } else {
+                    meta.author
+                };
+                result.push(BlameLine {
+                    line: current_final_line,
+                    commit_short,
+                    author,
+                    summary: meta.summary,
+                    timestamp: meta.timestamp,
+                });
+            }
+            continue;
+        }
+
+        if current_hash.is_none() {
+            // Entry header: <40-hex-oid> <orig-line> <final-line> [<num-lines>]
+            let mut parts = line.split_whitespace();
+            if let (Some(hash), Some(_orig), Some(final_str)) =
+                (parts.next(), parts.next(), parts.next())
+            {
+                if hash.len() >= 40 && hash.bytes().all(|b| b.is_ascii_hexdigit()) {
+                    if let Ok(final_line) = final_str.parse::<usize>() {
+                        current_hash = Some(hash.to_owned());
+                        current_final_line = final_line;
+                        meta_cache.entry(hash.to_owned()).or_default();
+                    }
+                }
+            }
+            continue;
+        }
+
+        let Some(ref hash) = current_hash else {
+            continue;
+        };
+        let meta = meta_cache.entry(hash.clone()).or_default();
+        if let Some(author) = line.strip_prefix("author ") {
+            meta.author = author.to_owned();
+        } else if let Some(ts_str) = line.strip_prefix("author-time ") {
+            if let Ok(ts) = ts_str.trim().parse::<i64>() {
+                meta.timestamp = ts;
+            }
+        } else if let Some(summary) = line.strip_prefix("summary ") {
+            meta.summary = summary.to_owned();
+        }
+    }
+
+    result
 }

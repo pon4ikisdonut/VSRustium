@@ -410,3 +410,132 @@ fn document_bytes_bom_crlf_and_diagnostics() {
     ]);
     assert_eq!(doc.diagnostic_counts(), (1, 1));
 }
+
+#[test]
+fn phase2_line_actions_and_disjoint_multi_cursor_move() {
+    use vsr_editor::CaseTransform;
+
+    let mut doc = EditorDocument::from_text(
+        DocumentId::new(10),
+        None,
+        LanguageId::Rust,
+        "alpha\nbeta\ngamma\ndelta\nepsilon",
+    );
+
+    // Disjoint multi-cursor move up: lines 1 ("beta") and 3 ("delta").
+    doc.cursors = vec![
+        Cursor::collapsed(doc.buffer.line_to_char(1)),
+        Cursor::collapsed(doc.buffer.line_to_char(3)),
+    ];
+    assert!(doc.move_lines_up());
+    assert_eq!(doc.buffer.text(), "beta\nalpha\ndelta\ngamma\nepsilon");
+    assert!(doc.move_lines_down());
+    assert_eq!(doc.buffer.text(), "alpha\nbeta\ngamma\ndelta\nepsilon");
+
+    // Delete lines with single cursor.
+    doc.set_cursor_position(Position::new(1, 2));
+    doc.delete_lines();
+    assert_eq!(doc.buffer.text(), "alpha\ngamma\ndelta\nepsilon");
+
+    // Insert line above & below.
+    doc.set_cursor_position(Position::new(1, 0));
+    doc.insert_line_above();
+    doc.insert_text("// top");
+    assert_eq!(doc.buffer.line_content(1), "// top");
+    doc.insert_line_below();
+    doc.insert_text("// bottom");
+    assert_eq!(doc.buffer.line_content(2), "// bottom");
+
+    // Select line & join lines.
+    doc.set_cursor_position(Position::new(0, 0));
+    doc.select_line();
+    assert_eq!(doc.primary_cursor().selected_text(&doc.buffer), "alpha\n");
+
+    let mut join_doc = EditorDocument::from_text(
+        DocumentId::new(11),
+        None,
+        LanguageId::Rust,
+        "let x =\n    42;\n    // ok",
+    );
+    join_doc.set_selection(Position::new(0, 0), Position::new(1, 5));
+    join_doc.join_lines();
+    assert_eq!(join_doc.buffer.text(), "let x = 42;\n    // ok");
+
+    // Case transforms.
+    let mut case_doc =
+        EditorDocument::from_text(DocumentId::new(12), None, LanguageId::PlainText, "hello world");
+    case_doc.set_selection(Position::new(0, 0), Position::new(0, 11));
+    case_doc.transform_case(CaseTransform::Upper);
+    assert_eq!(case_doc.buffer.text(), "HELLO WORLD");
+    case_doc.transform_case(CaseTransform::Title);
+    assert_eq!(case_doc.buffer.text(), "Hello World");
+    case_doc.transform_case(CaseTransform::Lower);
+    assert_eq!(case_doc.buffer.text(), "hello world");
+
+    // Block comment toggle (Rust `/* */`).
+    let mut blk =
+        EditorDocument::from_text(DocumentId::new(13), None, LanguageId::Rust, "let a = 1;");
+    blk.set_selection(Position::new(0, 0), Position::new(0, 10));
+    assert!(blk.toggle_block_comment());
+    assert_eq!(blk.buffer.text(), "/* let a = 1; */");
+    assert!(blk.toggle_block_comment());
+    assert_eq!(blk.buffer.text(), "let a = 1;");
+}
+
+#[test]
+fn phase2_pending_syntax_edits_and_multibyte_byte_columns() {
+    let mut doc =
+        EditorDocument::from_text(DocumentId::new(20), None, LanguageId::Rust, "let s = \"🌍\";\n");
+    doc.auto_closing_brackets = false;
+    // Place cursor after the closing quote (char col 11, byte col 14 because 🌍 is 4 bytes).
+    doc.set_cursor_position(Position::new(0, 11));
+    doc.insert_text(";");
+    let edits = doc.take_pending_syntax_edits();
+    assert_eq!(edits.len(), 1);
+    assert_eq!(edits[0].start_byte, 14);
+    assert_eq!(edits[0].start_pos, Position::new(0, 14));
+    assert_eq!(edits[0].old_end_byte, 14);
+    assert_eq!(edits[0].new_end_byte, 15);
+    assert!(!doc.has_pending_syntax_edits());
+
+    assert!(doc.undo());
+    let undo_edits = doc.take_pending_syntax_edits();
+    assert_eq!(undo_edits.len(), 1);
+    assert_eq!(undo_edits[0].old_end_byte, 15);
+    assert_eq!(undo_edits[0].new_end_byte, 14);
+
+    assert!(doc.redo());
+    let redo_edits = doc.take_pending_syntax_edits();
+    assert_eq!(redo_edits.len(), 1);
+    assert_eq!(redo_edits[0].new_end_byte, 15);
+}
+
+#[test]
+fn phase2_save_whitespace_rules_edge_cases() {
+    let mut doc =
+        EditorDocument::from_text(DocumentId::new(30), None, LanguageId::Rust, "a   \nb\t ");
+    assert!(doc.apply_save_whitespace_rules(true, true));
+    assert_eq!(doc.buffer.text(), "a\nb\n");
+    // Running again is a no-op.
+    assert!(!doc.apply_save_whitespace_rules(true, true));
+
+    // Trailing blank line with spaces only: must NOT double-append newline.
+    let mut doc2 =
+        EditorDocument::from_text(DocumentId::new(31), None, LanguageId::Rust, "hello\n   ");
+    assert!(doc2.apply_save_whitespace_rules(true, true));
+    assert_eq!(doc2.buffer.text(), "hello\n");
+}
+
+#[test]
+fn phase2_rope_streaming_brackets_on_large_buffer() {
+    let mut big = String::with_capacity(50_000 * 16);
+    for i in 0..50_000 {
+        big.push_str("fn f");
+        big.push_str(&i.to_string());
+        big.push_str("() { (1) }\n");
+    }
+    let buf = TextBuffer::from_text(&big);
+    let spans = colorize_brackets_in_lines(&buf, 49_990, 50_000);
+    assert!(!spans.is_empty());
+    assert!(spans.iter().all(|s| !s.unmatched));
+}

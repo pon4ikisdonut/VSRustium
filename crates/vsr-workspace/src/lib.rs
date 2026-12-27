@@ -12,6 +12,7 @@ pub mod glob;
 pub mod lock;
 pub mod recent;
 pub mod search;
+pub mod snapshot;
 pub mod tree;
 pub mod watcher;
 
@@ -23,8 +24,13 @@ pub use lock::{
 };
 pub use recent::{RecentEntry, RecentWorkspaces, DEFAULT_MAX_RECENT_WORKSPACES};
 pub use search::{
-    fuzzy_filter_files, index_workspace_files, search_workspace, FuzzyFileMatch, SearchOptions,
-    SearchResult, SearchSummary, DEFAULT_MAX_FILE_SIZE_BYTES, DEFAULT_MAX_SEARCH_RESULTS,
+    apply_workspace_replacements, fuzzy_filter_files, index_workspace_files, search_workspace,
+    search_workspace_replace_preview, FuzzyFileMatch, ReplaceApplySummary, ReplacePreview,
+    SearchOptions, SearchResult, SearchSummary, DEFAULT_MAX_FILE_SIZE_BYTES,
+    DEFAULT_MAX_SEARCH_RESULTS,
 };
-pub use tree::{compare_nodes, FileNode, FileTree, VisibleTreeRow};
-pub use watcher::{WatchEvent, WatchEventKind, WorkspaceWatcher, WorkspaceWatcherHandle};
+pub use snapshot::{check_external_modification, ExternalChangeStatus, FileSnapshot};
+pub use tree::{compare_nodes, propagate_git_status_dirs, FileNode, FileTree, VisibleTreeRow};
+pub use watcher::{
+    should_ignore_watch_path, WatchEvent, WatchEventKind, WorkspaceWatcher, WorkspaceWatcherHandle,
+};

@@ -512,4 +512,58 @@ impl Settings {
             .map(|(glob, _)| glob.clone())
             .collect()
     }
+
+    /// Returns a copy of the raw per-language override map (e.g. `"[rust]"`, `"[python]"`)
+    /// stored in `extra`, if present.
+    #[must_use]
+    pub fn language_override_map(&self, language_id: &str) -> Option<&Map<String, Value>> {
+        let key = if language_id.starts_with('[') && language_id.ends_with(']') {
+            language_id.to_owned()
+        } else {
+            format!("[{language_id}]")
+        };
+        self.extra.get(&key).and_then(Value::as_object)
+    }
+
+    /// Parses the per-language override block (e.g. `"[rust]"`) as a [`SettingsPatch`].
+    pub fn language_override_patch(&self, language_id: &str) -> Result<Option<SettingsPatch>> {
+        let Some(map) = self.language_override_map(language_id) else {
+            return Ok(None);
+        };
+        let patch: SettingsPatch = serde_json::from_value(Value::Object(map.clone()))
+            .map_err(|e| VsrError::Json(e.to_string()))?;
+        patch.validate()?;
+        Ok(Some(patch))
+    }
+
+    /// Returns a resolved [`Settings`] copy with per-language overrides (e.g. `"[rust]"`) applied.
+    pub fn for_language(&self, language_id: &str) -> Result<Self> {
+        let mut resolved = self.clone();
+        if let Some(patch) = self.language_override_patch(language_id)? {
+            resolved.apply_patch(patch)?;
+        }
+        Ok(resolved)
+    }
+
+    /// Overlays a JSONC file onto `self` using partial-update semantics (if the file exists).
+    pub fn merge_from_file(&mut self, path: &Path) -> Result<bool> {
+        if !path.is_file() {
+            return Ok(false);
+        }
+        let raw = std::fs::read_to_string(path).map_err(|e| VsrError::io_path(path, e))?;
+        let patch = SettingsPatch::from_jsonc(&raw)?;
+        self.apply_patch(patch)?;
+        Ok(true)
+    }
+}
+
+/// Loads user `settings.json` and merges workspace `<workspace_root>/.vscode/settings.json`
+/// on top using VS Code partial-update semantics (preserving omitted keys and clearing `null`).
+pub fn load_merged_settings(user_path: &Path, workspace_root: Option<&Path>) -> Result<Settings> {
+    let mut settings = Settings::load_from_file(user_path)?;
+    if let Some(root) = workspace_root {
+        let workspace_settings = root.join(".vscode").join("settings.json");
+        let _ = settings.merge_from_file(&workspace_settings)?;
+    }
+    Ok(settings)
 }

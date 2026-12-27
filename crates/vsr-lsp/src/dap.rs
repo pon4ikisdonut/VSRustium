@@ -14,8 +14,103 @@ use tracing::Instrument;
 
 use crate::codec::{LspFrameReader, LspFrameWriter};
 use crate::error::LspError;
+use crate::servers::find_in_path;
 
 const DEFAULT_DAP_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Built-in debug adapter launch specification.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct DebugAdapterSpec {
+    pub id: &'static str,
+    pub display_name: &'static str,
+    pub command: &'static str,
+    pub args: &'static [&'static str],
+    pub languages: &'static [&'static str],
+}
+
+/// Discovery result for a debug adapter checked against `PATH`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DiscoveredDebugAdapter {
+    pub spec: DebugAdapterSpec,
+    pub executable: Option<PathBuf>,
+}
+
+impl DiscoveredDebugAdapter {
+    #[must_use]
+    pub fn is_available(&self) -> bool {
+        self.executable.is_some()
+    }
+}
+
+/// Built-in debug adapter catalog (`codelldb`, `lldb-dap`, `debugpy`, `dlv`).
+pub const DEFAULT_DEBUG_ADAPTERS: &[DebugAdapterSpec] = &[
+    DebugAdapterSpec {
+        id: "codelldb",
+        display_name: "CodeLLDB",
+        command: "codelldb",
+        args: &["--port", "0"],
+        languages: &["rust", "c", "cpp"],
+    },
+    DebugAdapterSpec {
+        id: "lldb-dap",
+        display_name: "LLDB DAP",
+        command: "lldb-dap",
+        args: &[],
+        languages: &["rust", "c", "cpp"],
+    },
+    DebugAdapterSpec {
+        id: "debugpy",
+        display_name: "debugpy",
+        command: "debugpy",
+        args: &[],
+        languages: &["python"],
+    },
+    DebugAdapterSpec {
+        id: "dlv",
+        display_name: "Delve (Go)",
+        command: "dlv",
+        args: &["dap"],
+        languages: &["go"],
+    },
+];
+
+/// Checks `PATH` for known debug adapters (`codelldb`, `lldb-dap`, `debugpy`, `dlv`).
+#[must_use]
+pub fn discover_debug_adapters() -> Vec<DiscoveredDebugAdapter> {
+    DEFAULT_DEBUG_ADAPTERS
+        .iter()
+        .cloned()
+        .map(|spec| {
+            let executable = find_in_path(spec.command);
+            DiscoveredDebugAdapter { spec, executable }
+        })
+        .collect()
+}
+
+/// Variable scope returned by DAP `scopes`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DapScope {
+    pub name: String,
+    pub variables_reference: i64,
+    pub expensive: bool,
+}
+
+/// Variable entry returned by DAP `variables`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DapVariable {
+    pub name: String,
+    pub value: String,
+    pub kind: Option<String>,
+    pub variables_reference: i64,
+}
+
+/// Result returned by DAP `evaluate` (used by the Debug Console REPL).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DapEvaluateResult {
+    pub result: String,
+    pub kind: Option<String>,
+    pub variables_reference: i64,
+}
 
 /// Lifecycle state for a [`DapSession`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -326,6 +421,81 @@ impl DapSession {
             })
             .unwrap_or_default();
         Ok(frames)
+    }
+
+    /// Requests variable scopes for a stack frame.
+    pub async fn scopes(&self, frame_id: i64) -> Result<Vec<DapScope>, LspError> {
+        let body = self.request("scopes", json!({ "frameId": frame_id })).await?;
+        let scopes = body
+            .get("scopes")
+            .and_then(Value::as_array)
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|s| {
+                        Some(DapScope {
+                            name: s.get("name")?.as_str()?.to_string(),
+                            variables_reference: s
+                                .get("variablesReference")
+                                .and_then(Value::as_i64)
+                                .unwrap_or(0),
+                            expensive: s.get("expensive").and_then(Value::as_bool).unwrap_or(false),
+                        })
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        Ok(scopes)
+    }
+
+    /// Requests variables under a `variablesReference` handle.
+    pub async fn variables(&self, variables_reference: i64) -> Result<Vec<DapVariable>, LspError> {
+        let body =
+            self.request("variables", json!({ "variablesReference": variables_reference })).await?;
+        let vars = body
+            .get("variables")
+            .and_then(Value::as_array)
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|v| {
+                        Some(DapVariable {
+                            name: v.get("name")?.as_str()?.to_string(),
+                            value: v.get("value")?.as_str()?.to_string(),
+                            kind: v.get("type").and_then(Value::as_str).map(ToString::to_string),
+                            variables_reference: v
+                                .get("variablesReference")
+                                .and_then(Value::as_i64)
+                                .unwrap_or(0),
+                        })
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        Ok(vars)
+    }
+
+    /// Evaluates an expression in the debuggee (e.g. from the Debug Console REPL).
+    pub async fn evaluate(
+        &self,
+        expression: &str,
+        frame_id: Option<i64>,
+        context: Option<&str>,
+    ) -> Result<DapEvaluateResult, LspError> {
+        let mut args = json!({
+            "expression": expression,
+            "context": context.unwrap_or("repl"),
+        });
+        if let Some(id) = frame_id {
+            args["frameId"] = Value::Number(id.into());
+        }
+        let body = self.request("evaluate", args).await?;
+        Ok(DapEvaluateResult {
+            result: body.get("result").and_then(Value::as_str).unwrap_or("").to_string(),
+            kind: body.get("type").and_then(Value::as_str).map(ToString::to_string),
+            variables_reference: body
+                .get("variablesReference")
+                .and_then(Value::as_i64)
+                .unwrap_or(0),
+        })
     }
 
     /// Continues execution for `thread_id`.

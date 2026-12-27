@@ -133,8 +133,9 @@ fn show_terminal(state: &mut VsrAppState, ui: &mut Ui) {
         let side_w = if state.terminal_manager.len() > 1 { 120.0 } else { 0.0 };
         let grid_w = (avail.x - side_w).max(60.0);
 
-        let (grid_rect, resp) = ui.allocate_exact_size(vec2(grid_w, avail.y), Sense::click());
-        if resp.clicked() {
+        let (grid_rect, resp) =
+            ui.allocate_exact_size(vec2(grid_w, avail.y), Sense::click_and_drag());
+        if resp.clicked() || resp.drag_started() {
             state.terminal_focused = true;
             state.editor_focused = false;
         }
@@ -150,11 +151,50 @@ fn show_terminal(state: &mut VsrAppState, ui: &mut Ui) {
         let painter = ui.painter_at(grid_rect);
         painter.rect_filled(grid_rect, CornerRadius::ZERO, p.terminal_bg);
 
+        let mut copy_text_out: Option<String> = None;
+        let ctx_copy = ui.ctx().clone();
+
         if let Some(tab) = state.terminal_manager.active() {
+            // Mouse-wheel scrollback
+            if ui.rect_contains_pointer(grid_rect) {
+                let wheel = ui.input(|i| i.smooth_scroll_delta.y);
+                if wheel.abs() > 1.0 {
+                    let delta_lines = (wheel / cell_h).round() as isize;
+                    let cur = tab.session.scrollback() as isize;
+                    let next = (cur + delta_lines).max(0) as usize;
+                    tab.session.set_scrollback(next);
+                }
+            }
+
+            let origin = pos2(grid_rect.left() + 6.0, grid_rect.top() + 4.0);
+
+            // Pointer drag selection inside terminal grid
+            if resp.drag_started() {
+                if let Some(ptr) = resp.interact_pointer_pos() {
+                    let c = ((ptr.x - origin.x) / cell_w).floor().clamp(0.0, cols as f32) as u16;
+                    let r = ((ptr.y - origin.y) / cell_h).floor().clamp(0.0, rows as f32) as u16;
+                    state.terminal_selection =
+                        Some(crate::state::TerminalSelection { anchor: (r, c), head: (r, c) });
+                    state.terminal_selecting = true;
+                }
+            } else if resp.dragged() && state.terminal_selecting {
+                if let (Some(sel), Some(ptr)) =
+                    (&mut state.terminal_selection, resp.interact_pointer_pos())
+                {
+                    let c = ((ptr.x - origin.x) / cell_w).floor().clamp(0.0, cols as f32) as u16;
+                    let r = ((ptr.y - origin.y) / cell_h).floor().clamp(0.0, rows as f32) as u16;
+                    sel.head = (r, c);
+                }
+            } else if resp.drag_stopped() {
+                state.terminal_selecting = false;
+            } else if resp.clicked() {
+                state.terminal_selection = None;
+            }
+
             let snap = tab.session.snapshot();
             let default_fg = color32_to_rgb(p.terminal_fg);
             let default_bg = color32_to_rgb(p.terminal_bg);
-            let origin = pos2(grid_rect.left() + 6.0, grid_rect.top() + 4.0);
+            let sel_opt = state.terminal_selection;
 
             for r in 0..snap.rows {
                 let y = origin.y + (r as f32) * cell_h;
@@ -180,7 +220,10 @@ fn show_terminal(state: &mut VsrAppState, ui: &mut Ui) {
                     let fg = Color32::from_rgb(fg_rgb[0], fg_rgb[1], fg_rgb[2]);
                     let bg = Color32::from_rgb(bg_rgb[0], bg_rgb[1], bg_rgb[2]);
 
-                    if bg != p.terminal_bg {
+                    if sel_opt.is_some_and(|s| s.contains(r, c)) {
+                        let cell_rect = Rect::from_min_size(pos2(x, y), vec2(cell_w + 0.5, cell_h));
+                        painter.rect_filled(cell_rect, CornerRadius::ZERO, p.editor_selection_bg);
+                    } else if bg != p.terminal_bg {
                         let cell_rect = Rect::from_min_size(pos2(x, y), vec2(cell_w + 0.5, cell_h));
                         painter.rect_filled(cell_rect, CornerRadius::ZERO, bg);
                     }
@@ -204,8 +247,24 @@ fn show_terminal(state: &mut VsrAppState, ui: &mut Ui) {
                 }
             }
 
-            // Cursor block
-            if snap.cursor_visible && snap.alive {
+            // Scrollback indicator pill when scrolled up
+            if snap.scrollback_offset > 0 {
+                let badge = Rect::from_min_size(
+                    pos2(grid_rect.right() - 104.0, grid_rect.top() + 6.0),
+                    vec2(96.0, 18.0),
+                );
+                painter.rect_filled(badge, CornerRadius::same(4), p.accent.linear_multiply(0.85));
+                painter.text(
+                    badge.center(),
+                    Align2::CENTER_CENTER,
+                    format!("+{:} lines", snap.scrollback_offset),
+                    FontId::proportional(10.5),
+                    p.accent_foreground,
+                );
+            }
+
+            // Cursor block (only when viewing live bottom)
+            if snap.cursor_visible && snap.alive && snap.scrollback_offset == 0 {
                 let (cr, cc) = snap.cursor;
                 let cx = origin.x + (cc as f32) * cell_w;
                 let cy = origin.y + (cr as f32) * cell_h;
@@ -230,11 +289,40 @@ fn show_terminal(state: &mut VsrAppState, ui: &mut Ui) {
             if state.terminal_focused && matches!(state.overlay, crate::state::Overlay::None) {
                 let events = ui.input(|i| i.events.clone());
                 for ev in events {
-                    if let Some(bytes) = encode_terminal_event(&ev) {
+                    if let Event::Key { key: Key::C, pressed: true, modifiers, .. } = &ev {
+                        if (modifiers.ctrl || modifiers.command) && modifiers.shift {
+                            if let Some(sel) = state.terminal_selection {
+                                copy_text_out = Some(extract_terminal_selection(&snap, sel));
+                            }
+                            continue;
+                        }
+                    }
+                    if let Event::Key { key: Key::V, pressed: true, modifiers, .. } = &ev {
+                        if (modifiers.ctrl || modifiers.command) && modifiers.shift {
+                            if let Some(clip) = crate::actions::read_from_clipboard() {
+                                let payload =
+                                    vsr_terminal::wrap_paste(&clip, snap.bracketed_paste());
+                                let _ = tab.session.write_bytes(&payload);
+                            }
+                            continue;
+                        }
+                    }
+                    if let Event::Paste(text) = &ev {
+                        let payload = vsr_terminal::wrap_paste(text, snap.bracketed_paste());
+                        let _ = tab.session.write_bytes(&payload);
+                        continue;
+                    }
+                    if let Some(bytes) = encode_terminal_event(&ev, snap.application_cursor()) {
+                        if tab.session.scrollback() > 0 {
+                            tab.session.set_scrollback(0);
+                        }
                         let _ = tab.session.write_bytes(&bytes);
                     }
                 }
             }
+        }
+        if let Some(text) = copy_text_out {
+            crate::actions::copy_to_clipboard(&ctx_copy, &text);
         }
 
         // Terminal tab list on right when multiple terminals open
@@ -268,7 +356,30 @@ fn show_terminal(state: &mut VsrAppState, ui: &mut Ui) {
     }
 }
 
-fn encode_terminal_event(ev: &Event) -> Option<Vec<u8>> {
+fn extract_terminal_selection(
+    snap: &vsr_terminal::TerminalSnapshot,
+    sel: crate::state::TerminalSelection,
+) -> String {
+    let ((sr, sc), (er, ec)) = sel.ordered();
+    let mut lines = Vec::new();
+    for r in sr..=er.min(snap.rows.saturating_sub(1)) {
+        let col_start = if r == sr { sc } else { 0 };
+        let col_end = if r == er { ec } else { snap.cols.saturating_sub(1) };
+        let mut line = String::new();
+        for c in col_start..=col_end.min(snap.cols.saturating_sub(1)) {
+            if let Some(cell) = snap.cell(r, c) {
+                if !cell.is_wide_continuation {
+                    line.push(cell.ch);
+                }
+            }
+        }
+        lines.push(line.trim_end().to_owned());
+    }
+    lines.join("\n")
+}
+
+fn encode_terminal_event(ev: &Event, app_cursor_mode: bool) -> Option<Vec<u8>> {
+    use vsr_terminal::{encode_key_event, TerminalKey, TerminalKeyMods};
     match ev {
         Event::Text(text) => {
             if text.is_empty() {
@@ -277,35 +388,55 @@ fn encode_terminal_event(ev: &Event) -> Option<Vec<u8>> {
                 Some(text.as_bytes().to_vec())
             }
         }
-        Event::Paste(text) => Some(text.as_bytes().to_vec()),
         Event::Key { key, pressed: true, modifiers, .. } => {
-            if modifiers.ctrl || modifiers.command {
-                match key {
-                    Key::C => return Some(vec![0x03]),
-                    Key::D => return Some(vec![0x04]),
-                    Key::L => return Some(vec![0x0C]),
-                    Key::Z => return Some(vec![0x1A]),
-                    Key::Backtick => return None, // reserved for toggle terminal
-                    _ => return None,
-                }
+            if (modifiers.ctrl || modifiers.command) && *key == Key::Backtick {
+                return None; // reserved for toggle terminal
             }
-            let seq: &[u8] = match key {
-                Key::Enter => b"\r",
-                Key::Backspace => &[0x7F],
-                Key::Tab => b"\t",
-                Key::Escape => &[0x1B],
-                Key::ArrowUp => b"\x1b[A",
-                Key::ArrowDown => b"\x1b[B",
-                Key::ArrowRight => b"\x1b[C",
-                Key::ArrowLeft => b"\x1b[D",
-                Key::Home => b"\x1b[H",
-                Key::End => b"\x1b[F",
-                Key::Delete => b"\x1b[3~",
-                Key::PageUp => b"\x1b[5~",
-                Key::PageDown => b"\x1b[6~",
+            let mods = TerminalKeyMods::new(
+                modifiers.ctrl || modifiers.command,
+                modifiers.alt,
+                modifiers.shift,
+            );
+            let tkey = match key {
+                Key::Enter => TerminalKey::Enter,
+                Key::Backspace => TerminalKey::Backspace,
+                Key::Tab if modifiers.shift => TerminalKey::BackTab,
+                Key::Tab => TerminalKey::Tab,
+                Key::Escape => TerminalKey::Escape,
+                Key::ArrowUp => TerminalKey::Up,
+                Key::ArrowDown => TerminalKey::Down,
+                Key::ArrowRight => TerminalKey::Right,
+                Key::ArrowLeft => TerminalKey::Left,
+                Key::Home => TerminalKey::Home,
+                Key::End => TerminalKey::End,
+                Key::Insert => TerminalKey::Insert,
+                Key::Delete => TerminalKey::Delete,
+                Key::PageUp => TerminalKey::PageUp,
+                Key::PageDown => TerminalKey::PageDown,
+                Key::F1 => TerminalKey::F(1),
+                Key::F2 => TerminalKey::F(2),
+                Key::F3 => TerminalKey::F(3),
+                Key::F4 => TerminalKey::F(4),
+                Key::F5 => TerminalKey::F(5),
+                Key::F6 => TerminalKey::F(6),
+                Key::F7 => TerminalKey::F(7),
+                Key::F8 => TerminalKey::F(8),
+                Key::F9 => TerminalKey::F(9),
+                Key::F10 => TerminalKey::F(10),
+                Key::F11 => TerminalKey::F(11),
+                Key::F12 => TerminalKey::F(12),
+                k if mods.ctrl || mods.alt => {
+                    let ch = k.name().chars().next()?;
+                    if k.name().len() == 1 {
+                        TerminalKey::Char(ch.to_ascii_lowercase())
+                    } else {
+                        return None;
+                    }
+                }
                 _ => return None,
             };
-            Some(seq.to_vec())
+            let bytes = encode_key_event(tkey, mods, app_cursor_mode);
+            (!bytes.is_empty()).then_some(bytes)
         }
         _ => None,
     }

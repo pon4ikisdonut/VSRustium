@@ -26,6 +26,9 @@ tree-sitter-css = "0.25"
 tree-sitter-toml-ng = "0.7"
 tree-sitter-go = "0.25"
 tree-sitter-c = "0.24"
+tree-sitter-cpp = "0.23"
+tree-sitter-bash = "0.25"
+tree-sitter-yaml = "0.7"
 
 [lints]
 workspace = true
