@@ -558,6 +558,7 @@ impl eframe::App for VsrApp {
         self.state.drain_async_messages();
         crate::host::poll(&mut self.state, ctx);
         crate::marketplace::poll_background(&mut self.state, ctx);
+        crate::testing::poll(&mut self.state, ctx);
         crate::remote::poll(&mut self.state, ctx);
         self.state.drain_dap_messages();
 

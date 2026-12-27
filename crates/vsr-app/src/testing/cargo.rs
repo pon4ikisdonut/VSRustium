@@ -1,0 +1,285 @@
+//! Cargo package/target identity, standard libtest output and source locations.
+use super::{Case, Cases, Failure, Source, Status, TestId};
+use serde::Deserialize;
+use std::collections::BTreeMap;
+use std::io::{self, Read};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use tokio::process::Command;
+
+#[derive(Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(super) struct CargoTarget {
+    package: String,
+    flag: &'static str,
+    name: String,
+    id: String,
+    workspace: PathBuf,
+    source: PathBuf,
+    pub optional: bool,
+}
+
+impl CargoTarget {
+    pub fn label(&self) -> String {
+        if self.flag == "--lib" || self.is_doc() {
+            format!("{} · {}", self.package, &self.flag[2..])
+        } else {
+            format!("{} · {} {}", self.package, &self.flag[2..], self.name)
+        }
+    }
+
+    pub fn is_doc(&self) -> bool {
+        self.flag == "--doc"
+    }
+
+    pub fn configure(&self, cmd: &mut Command) {
+        cmd.args(["test", "--color", "never", "--package", &self.id, self.flag]);
+        if self.flag != "--lib" && !self.is_doc() {
+            cmd.arg(&self.name);
+        }
+        cmd.arg("--");
+    }
+}
+
+#[derive(Deserialize)]
+struct Metadata {
+    workspace_root: PathBuf,
+    packages: Vec<Package>,
+}
+
+#[derive(Deserialize)]
+struct Package {
+    name: String,
+    id: String,
+    targets: Vec<ManifestTarget>,
+}
+
+#[derive(Deserialize)]
+struct ManifestTarget {
+    name: String,
+    kind: Vec<String>,
+    src_path: PathBuf,
+    test: bool,
+    doctest: bool,
+    #[serde(default, rename = "required-features")]
+    required_features: Vec<String>,
+}
+
+pub(super) fn targets(raw: &str, root: &Path, in_container: bool) -> io::Result<Vec<CargoTarget>> {
+    // devcontainer may prepend its own progress lines. Cargo emits a single JSON object.
+    let metadata = raw
+        .lines()
+        .rev()
+        .find_map(|line| serde_json::from_str::<Metadata>(line).ok())
+        .ok_or_else(|| io::Error::other("Invalid Cargo metadata."))?;
+    let workspace = if in_container { root.to_path_buf() } else { metadata.workspace_root.clone() };
+    let workspace = workspace.canonicalize().unwrap_or(workspace);
+    let mut result = Vec::new();
+    for package in metadata.packages {
+        for target in package.targets {
+            let Some(flag) = target.kind.iter().find_map(|kind| match kind.as_str() {
+                "lib" | "rlib" | "proc-macro" | "dylib" | "cdylib" | "staticlib" => Some("--lib"),
+                "bin" => Some("--bin"),
+                "test" => Some("--test"),
+                "example" => Some("--example"),
+                "bench" => Some("--bench"),
+                _ => None,
+            }) else {
+                continue;
+            };
+            let source = if in_container {
+                target
+                    .src_path
+                    .strip_prefix(&metadata.workspace_root)
+                    .map(|path| workspace.join(path))
+                    .unwrap_or_default()
+            } else {
+                target.src_path
+            };
+            for flag in [target.test.then_some(flag), target.doctest.then_some("--doc")]
+                .into_iter()
+                .flatten()
+            {
+                result.push(CargoTarget {
+                    package: package.name.clone(),
+                    id: package.id.clone(),
+                    flag,
+                    name: target.name.clone(),
+                    workspace: workspace.clone(),
+                    source: source.clone(),
+                    optional: !target.required_features.is_empty(),
+                });
+            }
+        }
+    }
+    Ok(result)
+}
+
+pub(super) fn doc_filters<'a>(listing: &str, selected: &[&'a str]) -> io::Result<Vec<&'a str>> {
+    let names = listing.lines().filter_map(|s| s.strip_suffix(": test")).collect::<Vec<_>>();
+    let mut filters = Vec::new();
+    for name in selected {
+        let filter = name.split_whitespace().rev().find(|word| {
+            names.iter().all(|other| !other.contains(word) || selected.contains(other))
+        });
+        if let Some(word) = filter.filter(|_| names.contains(name)) {
+            if !filters.contains(&word) {
+                filters.push(word);
+            }
+        } else {
+            return Err(io::Error::other("rustdoc cannot isolate these examples. Discover again or select the entire doctest group."));
+        }
+    }
+    Ok(filters)
+}
+
+fn libtest_line(line: &str, discover: bool) -> Option<(&str, Status)> {
+    let (name, status) = if discover {
+        (line.strip_suffix(": test")?, Status::Ready)
+    } else {
+        let (name, status) = line.strip_prefix("test ")?.rsplit_once(" ... ")?;
+        let status = match status {
+            "ok" => Status::Passed,
+            "FAILED" => Status::Failed,
+            "ignored" => Status::Skipped,
+            _ if status.starts_with("ignored, ") => Status::Skipped,
+            _ => return None,
+        };
+        (name, status)
+    };
+    (!name.is_empty()).then_some((name, status))
+}
+
+pub(super) fn parse(target: &Arc<CargoTarget>, stdout: &str, discover: bool, tests: &mut Cases) {
+    let id = |name: &str| TestId { target: Some(target.clone()), name: name.into() };
+    let mut results = true;
+    let mut current = None;
+    let mut lines = stdout.lines().peekable();
+    while let Some(line) = lines.next() {
+        // Captured test stdout may itself contain lines resembling another libtest result.
+        if matches!(line, "successes:" | "failures:") {
+            results = false;
+            current = None;
+        } else if line.starts_with("running ")
+            && (line.ends_with(" tests") || line.ends_with(" test"))
+        {
+            results = true;
+        } else if results {
+            if let Some((name, status)) = libtest_line(line, discover) {
+                tests.insert(id(name), Case { status, ..Case::default() });
+            }
+        } else if let Some(name) =
+            line.strip_prefix("---- ").and_then(|s| s.strip_suffix(" stdout ----"))
+        {
+            current = Some(id(name));
+        } else if let (Some(key), Some((_, panic))) = (&current, line.rsplit_once(" panicked at "))
+        {
+            let Some(case) = tests.get_mut(key).filter(|c| c.status == Status::Failed) else {
+                continue;
+            };
+            let source = panic.strip_suffix(':').and_then(|s| {
+                let (prefix, _) = s.rsplit_once(':')?;
+                let (path, line) = prefix.rsplit_once(':')?;
+                Some(Source { path: target.workspace.join(path), line: line.parse().ok()? })
+            });
+            let message = lines.peek().copied().filter(|s| !s.is_empty()).unwrap_or(panic);
+            case.failure = Some(Failure { message: message.chars().take(1024).collect(), source });
+        }
+    }
+}
+
+pub(super) fn locate(root: &Path, tests: &mut Cases) {
+    let mut groups = BTreeMap::<_, BTreeMap<&str, &mut Case>>::new();
+    for (id, case) in tests {
+        let Some(target) = &id.target else { continue };
+        if target.is_doc() {
+            if let Some((file, suffix)) = id.name.split_once(" - ") {
+                if let Some(line) = suffix
+                    .rsplit_once("(line ")
+                    .and_then(|(_, s)| s.strip_suffix(')'))
+                    .and_then(|s| s.parse().ok())
+                {
+                    case.source = Some(Source { path: target.workspace.join(file), line });
+                }
+            }
+        } else {
+            groups.entry(target).or_default().insert(&id.name, case);
+        }
+    }
+    if groups.is_empty() {
+        return;
+    }
+    let Some((grammar, _)) = vsr_syntax::grammar_spec(vsr_core::LanguageId::Rust) else { return };
+    let mut parser = tree_sitter::Parser::new();
+    if parser.set_language(&grammar).is_err() {
+        return;
+    }
+    // Navigation is optional. Do not spend unbounded time or RAM parsing generated sources.
+    let mut budget = 16 * 1024 * 1024;
+    for (target, mut cases) in groups {
+        locate_functions(root, &target.source, &mut cases, &mut parser, &mut budget);
+    }
+}
+
+fn locate_functions(
+    root: &Path,
+    source: &Path,
+    cases: &mut BTreeMap<&str, &mut Case>,
+    parser: &mut tree_sitter::Parser,
+    budget: &mut u64,
+) {
+    let Some(base) = source.parent() else { return };
+    let mut files = vec![(source.to_path_buf(), base.to_path_buf(), String::new())];
+    while let Some((file, base, prefix)) = files.pop() {
+        let Ok(path) = file.canonicalize() else { continue };
+        if !path.starts_with(root) || !path.is_file() || *budget == 0 {
+            continue;
+        }
+        let Ok(file) = std::fs::File::open(&path) else { continue };
+        let mut bytes = Vec::new();
+        let limit = (*budget).min(2 * 1024 * 1024);
+        let Ok(size) = file.take(limit + 1).read_to_end(&mut bytes) else { continue };
+        *budget = budget.saturating_sub(size as u64);
+        if size as u64 > limit {
+            continue;
+        }
+        let Some(tree) = parser.parse(&bytes, None) else { continue };
+        let mut scopes = vec![(tree.root_node(), base, prefix)];
+        while let Some((scope, dir, prefix)) = scopes.pop() {
+            let mut cursor = scope.walk();
+            for node in scope.named_children(&mut cursor) {
+                if !matches!(node.kind(), "function_item" | "mod_item") {
+                    continue;
+                }
+                let Some(name) = node.child_by_field_name("name") else { continue };
+                let Ok(ident) = name.utf8_text(&bytes) else { continue };
+                let ident = ident.strip_prefix("r#").unwrap_or(ident);
+                let full = format!("{prefix}{ident}");
+                if node.kind() == "function_item" {
+                    if let Some(case) = cases.get_mut(full.as_str()) {
+                        case.source = Some(Source {
+                            path: path.clone(),
+                            line: name.start_position().row + 1,
+                        });
+                    }
+                    continue;
+                }
+                let prefix = format!("{full}::");
+                if !cases
+                    .range(prefix.as_str()..)
+                    .next()
+                    .is_some_and(|(s, _)| s.starts_with(&prefix))
+                {
+                    continue;
+                }
+                let nested = dir.join(ident);
+                if let Some(body) = node.child_by_field_name("body") {
+                    scopes.push((body, nested, prefix));
+                } else {
+                    let direct = nested.with_extension("rs");
+                    let path = if direct.is_file() { direct } else { nested.join("mod.rs") };
+                    files.push((path, nested, prefix));
+                }
+            }
+        }
+    }
+}

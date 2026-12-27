@@ -3166,6 +3166,10 @@ impl VsrAppState {
                                 Some(diagnostic)
                             })
                             .collect::<Vec<_>>();
+                        let converted = crate::testing::merge_diagnostics(
+                            self.workspace_diagnostics.get(&path),
+                            converted,
+                        );
                         self.workspace_diagnostics.insert(path.clone(), converted.clone());
                         if let Some(tab_index) = self.open_tab_index(&path) {
                             if let TabContent::Editor(doc) = &mut self.tabs[tab_index].content {

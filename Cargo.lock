@@ -3971,6 +3971,7 @@ dependencies = [
  "tokio",
  "tracing",
  "tracing-subscriber",
+ "tree-sitter",
  "vsr-config",
  "vsr-core",
  "vsr-editor",

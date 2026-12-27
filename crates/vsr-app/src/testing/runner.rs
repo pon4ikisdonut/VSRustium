@@ -1,0 +1,379 @@
+//! Background execution. All provider and target names are separate argv entries.
+use super::{cargo, Action, Case, Cases, Provider, Status, Target, TestId};
+use serde::Deserialize;
+use std::collections::BTreeMap;
+use std::io;
+use std::path::{Path, PathBuf};
+use std::process::Stdio;
+use tokio::io::{AsyncRead, AsyncReadExt};
+use tokio::process::Command;
+use tokio::sync::oneshot;
+
+const PYTHON: &str = include_str!("python.py");
+const CAP: usize = 512 * 1024;
+const MAX_CASES: usize = 25_000;
+const RESULT_BUDGET: usize = 4 * 1024 * 1024;
+const METADATA_CAP: usize = 8 * 1024 * 1024;
+const ARGV_BUDGET: usize = 8 * 1024;
+const TRUNCATED: &str = "\nOutput truncated. Some test results may be missing.\n";
+
+pub(super) struct Runner {
+    pub root: PathBuf,
+    pub provider: Provider,
+    pub in_container: bool,
+    pub python: String,
+}
+
+#[derive(Default)]
+pub(super) struct Report {
+    pub status: &'static str,
+    pub output: String,
+    pub tests: Cases,
+    pub incomplete: bool,
+}
+
+impl Report {
+    fn append(&mut self, text: &str) {
+        let space = (2 * CAP).saturating_sub(self.output.len());
+        self.incomplete |= space < text.len();
+        self.output.push_str(&text[..vsr_syntax::floor_char_boundary(text, space.min(text.len()))]);
+    }
+
+    fn python_output(&mut self, stdout: &str, discover: bool) {
+        #[derive(Deserialize)]
+        struct Event {
+            name: String,
+            #[serde(flatten)]
+            case: Case,
+        }
+
+        for line in stdout.lines() {
+            if let Some(record) = line
+                .strip_prefix("VSR:")
+                .and_then(|line| serde_json::from_str::<Event>(line).ok())
+                .filter(|e| !e.name.is_empty() && (e.case.status == Status::Ready) == discover)
+            {
+                let id = TestId { target: None, name: record.name.into() };
+                self.tests.insert(id, record.case);
+            } else if !line.is_empty() {
+                self.append(line);
+                self.append("\n");
+            }
+        }
+    }
+}
+
+impl Runner {
+    fn command(&self, program: &str) -> Command {
+        let mut cmd = if self.in_container {
+            let mut cmd = Command::new("devcontainer");
+            cmd.arg("exec").arg("--workspace-folder").arg(&self.root).arg(program);
+            cmd
+        } else {
+            Command::new(program)
+        };
+        #[cfg(test)]
+        if self.provider == Provider::Rust && !self.in_container {
+            cmd.env("CARGO_TARGET_DIR", self.root.join("target")).env("CARGO_NET_OFFLINE", "true");
+        }
+        cmd.stdin(Stdio::null());
+        cmd
+    }
+
+    fn test_command(&self, target: &Target, discover: bool, names: &[&str]) -> Command {
+        if let Some(target) = target {
+            let mut cmd = self.command("cargo");
+            target.configure(&mut cmd);
+            if discover {
+                cmd.arg("--list");
+            } else if names.is_empty() {
+                cmd.arg("--show-output");
+            } else {
+                if !target.is_doc() {
+                    cmd.arg("--exact");
+                }
+                cmd.arg("--").args(names);
+            }
+            return cmd;
+        }
+        let mut cmd = self.command(if self.in_container { "python3" } else { self.python.trim() });
+        let provider = if self.provider == Provider::Pytest { "pytest" } else { "unittest" };
+        cmd.args([
+            "-u",
+            "-X",
+            "utf8",
+            "-c",
+            PYTHON,
+            provider,
+            if discover { "list" } else { "run" },
+        ]);
+        cmd.args(names);
+        cmd
+    }
+
+    pub async fn run(self, action: Action, mut cancel: oneshot::Receiver<()>) -> Report {
+        let mut report = Report { status: "Finished", ..Report::default() };
+        match self.run_inner(&action, &mut cancel, &mut report).await {
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => {
+                report.tests.clear();
+                report.status = "Cancelled";
+            }
+            Err(e) => {
+                report.tests.clear();
+                report.status = "Could not run tests";
+                report.output.push_str(&format!("\n{e}\n"));
+            }
+            Ok(()) => {}
+        }
+        if report.incomplete {
+            report.output.push_str(TRUNCATED);
+            if report.status == "Finished" {
+                report.status = "Output truncated";
+            }
+        }
+        if let Action::Selected(selected) = &action {
+            if report.status == "Finished"
+                && selected.iter().any(|id| !report.tests.contains_key(id))
+            {
+                report.status = "No result";
+                report
+                    .output
+                    .push_str("\nSome selected tests did not report a result. Discover again.\n");
+            }
+        }
+        report
+    }
+
+    async fn run_inner(
+        &self,
+        action: &Action,
+        cancel: &mut oneshot::Receiver<()>,
+        report: &mut Report,
+    ) -> io::Result<()> {
+        let mut batches: BTreeMap<Target, Vec<&str>> = BTreeMap::new();
+        let discover = matches!(action, Action::Discover);
+        if let Action::Selected(selected) = action {
+            if selected.is_empty() {
+                return Err(io::Error::other("Select a test first."));
+            }
+            for test in selected {
+                batches.entry(test.target.clone()).or_default().push(&test.name);
+            }
+        } else if self.provider == Provider::Rust {
+            let mut cmd = self.command("cargo");
+            cmd.args(["metadata", "--format-version", "1", "--no-deps", "--color", "never"]);
+            let meta = execute(cmd, &self.root, cancel, METADATA_CAP).await?;
+            report.append(&meta.stderr);
+            if !meta.success || meta.truncated {
+                return Err(io::Error::other(
+                    "Cargo metadata failed or exceeded its output limit.",
+                ));
+            }
+            for target in cargo::targets(&meta.stdout, &self.root, self.in_container)? {
+                batches.insert(Some(target.into()), Vec::new());
+            }
+        } else {
+            batches.insert(None, Vec::new());
+        }
+
+        let canonical = self.root.canonicalize()?;
+        let mut remaining_bytes = RESULT_BUDGET;
+        for (target, names) in batches {
+            if let Some(cargo) = &target {
+                report.append(&format!("\n── {} ──\n", cargo.label()));
+            }
+            let mut remaining = names.as_slice();
+            loop {
+                // Leave room for quoting, interpreter, driver, folder and target on Windows.
+                let mut size = 0;
+                let count = remaining
+                    .iter()
+                    .take_while(|name| {
+                        size += name.len() + 3;
+                        size <= ARGV_BUDGET
+                    })
+                    .count();
+                if count == 0 && !remaining.is_empty() {
+                    return Err(io::Error::other("Test name exceeds the command-line limit."));
+                }
+                let (chunk, rest) = remaining.split_at(count);
+                remaining = rest;
+                let mut filters = Vec::new();
+                if target.as_ref().is_some_and(|t| t.is_doc()) && !chunk.is_empty() {
+                    // rustdoc splits test arguments at spaces. Verify unambiguous filters against
+                    // a fresh listing before running anything instead of broadening the selection.
+                    let list = self.test_command(&target, true, &[]);
+                    let listing = execute(list, &self.root, cancel, CAP).await?;
+                    if !listing.success || listing.truncated {
+                        report.append(&listing.stderr);
+                        return Err(io::Error::other("Cannot verify doctest selection."));
+                    }
+                    filters = cargo::doc_filters(&listing.stdout, chunk)?;
+                }
+                let cmd = self.test_command(
+                    &target,
+                    discover,
+                    if filters.is_empty() { chunk } else { &filters },
+                );
+                let result = execute(cmd, &self.root, cancel, CAP).await?;
+                if !result.success {
+                    if target.as_ref().is_some_and(|t| t.optional)
+                        && result.stderr.lines().any(|s| {
+                            s.starts_with("error: target ") && s.contains(" requires the features:")
+                        })
+                    {
+                        report.append("Skipped target requiring disabled features.\n");
+                        break;
+                    }
+                    report.status = "Failed";
+                }
+                report.incomplete |= result.truncated;
+                let stdout = if result.stdout.len() <= remaining_bytes {
+                    remaining_bytes -= result.stdout.len();
+                    &result.stdout[..]
+                } else {
+                    let end = vsr_syntax::floor_char_boundary(&result.stdout, remaining_bytes);
+                    remaining_bytes = 0;
+                    report.incomplete = true;
+                    result.stdout[..end].rsplit_once('\n').map_or("", |(s, _)| s)
+                };
+                if let Some(cargo) = &target {
+                    report.append(&result.stdout);
+                    cargo::parse(cargo, stdout, discover, &mut report.tests);
+                } else {
+                    report.python_output(stdout, discover);
+                }
+                if report.tests.len() > MAX_CASES {
+                    report.incomplete = true;
+                    remaining_bytes = 0;
+                    while report.tests.len() > MAX_CASES {
+                        report.tests.pop_last();
+                    }
+                }
+                report.append(&result.stderr);
+                if remaining.is_empty() {
+                    break;
+                }
+            }
+        }
+
+        let mut tests = std::mem::take(&mut report.tests);
+        let indexed = tokio::task::spawn_blocking(move || {
+            cargo::locate(&canonical, &mut tests);
+            let mut cache = std::collections::HashMap::new();
+            for case in tests.values_mut() {
+                case.validate_sources(&canonical, &mut cache);
+            }
+            tests
+        });
+        report.tests = tokio::select! {
+            biased;
+            _ = cancel => return Err(cancelled()),
+            results = indexed => results?,
+        };
+        Ok(())
+    }
+}
+
+struct ProcessOutput {
+    success: bool,
+    stdout: String,
+    stderr: String,
+    truncated: bool,
+}
+
+async fn drain(mut stream: impl AsyncRead + Unpin, limit: usize) -> io::Result<(String, bool)> {
+    let mut buf = [0; 8192];
+    let mut bytes = Vec::new();
+    let mut truncated = false;
+    loop {
+        let n = stream.read(&mut buf).await?;
+        if n == 0 {
+            break;
+        }
+        let keep = n.min(limit - bytes.len());
+        bytes.extend_from_slice(&buf[..keep]);
+        truncated |= keep < n;
+    }
+    if truncated {
+        // An incomplete protocol line is never a valid result.
+        bytes.truncate(bytes.iter().rposition(|b| *b == b'\n').map_or(0, |i| i + 1));
+    }
+    Ok((String::from_utf8_lossy(&bytes).into_owned(), truncated))
+}
+
+fn cancelled() -> io::Error {
+    io::Error::new(io::ErrorKind::Interrupted, "Cancelled")
+}
+
+async fn execute(
+    mut cmd: Command,
+    root: &Path,
+    cancel: &mut oneshot::Receiver<()>,
+    stdout_limit: usize,
+) -> io::Result<ProcessOutput> {
+    if !matches!(cancel.try_recv(), Err(oneshot::error::TryRecvError::Empty)) {
+        return Err(cancelled());
+    }
+    cmd.current_dir(root).stdout(Stdio::piped()).stderr(Stdio::piped()).kill_on_drop(true);
+    #[cfg(unix)]
+    cmd.process_group(0);
+    #[cfg(windows)]
+    cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+    let mut child = cmd.spawn()?;
+    let stdout = child.stdout.take().ok_or_else(|| io::Error::other("Missing test stdout"))?;
+    let stderr = child.stderr.take().ok_or_else(|| io::Error::other("Missing test stderr"))?;
+    let wait = async {
+        let (exit, (stdout, out_cut), (stderr, err_cut)) =
+            tokio::try_join!(child.wait(), drain(stdout, stdout_limit), drain(stderr, CAP))?;
+        Ok(ProcessOutput { success: exit.success(), stdout, stderr, truncated: out_cut || err_cut })
+    };
+    tokio::select! {
+        biased;
+        _ = cancel => {
+            if let Some(pid) = child.id() {
+                #[cfg(unix)]
+                let _ = Command::new("/bin/kill")
+                    .args(["-KILL", "--", &format!("-{pid}")]).status().await;
+                #[cfg(windows)]
+                let _ = Command::new("taskkill").creation_flags(0x0800_0000)
+                    .args(["/T", "/F", "/PID", &pid.to_string()]).output().await;
+            }
+            let _ = child.kill().await;
+            Err(cancelled())
+        }
+        result = wait => result,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn capped_output_does_not_invent_complete_records() {
+        let (output, truncated) = drain(&b"first\nsecond\nlast"[..], 9).await.unwrap();
+        assert!(truncated);
+        assert_eq!(output, "first\n");
+        let mut report = Report::default();
+        report.append(&"x".repeat(2 * CAP - 1));
+        report.append("📝");
+        assert!(report.incomplete);
+        assert_eq!(report.output.len(), 2 * CAP - 1);
+    }
+
+    #[test]
+    fn container_commands_preserve_arguments_and_use_python3() {
+        let runner = Runner {
+            root: PathBuf::from("a folder"),
+            in_container: true,
+            provider: Provider::Pytest,
+            python: "local-only-python".into(),
+        };
+        let cmd = runner.test_command(&None, false, &["file.py::test[spaces ; []]"]);
+        let argv = cmd.as_std().get_args().collect::<Vec<_>>();
+        assert_eq!(cmd.as_std().get_program(), "devcontainer");
+        assert_eq!(&argv[..4], ["exec", "--workspace-folder", "a folder", "python3"]);
+        assert_eq!(argv.last().unwrap().to_string_lossy(), "file.py::test[spaces ; []]");
+    }
+}
