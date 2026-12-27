@@ -1,576 +1,530 @@
 //! Integrated bottom panel: live PTY Terminal, Problems, Output, and Debug Console.
 
-use egui::{
-    pos2, vec2, Align, Align2, Color32, CornerRadius, Event, FontId, Key, Layout, Rect, RichText,
-    ScrollArea, Sense, Stroke, Ui,
-};
-use vsr_core::DiagnosticSeverity;
+mod terminal;
+mod views;
+
+use egui::{pos2, vec2, FontId, Key, Rect, Response, Sense, Stroke, Ui, UiBuilder};
 use vsr_terminal::TerminalId;
 
-use crate::log_buffer::LogLevel;
-use crate::state::{PanelTab, TabContent, VsrAppState};
-use crate::theme::color32_to_rgb;
+use crate::state::{PanelTab, VsrAppState};
+use crate::theme::ThemePalette;
+use crate::ui::icons;
 
-/// Renders the bottom panel tabs and active content.
+const TABS: [(PanelTab, &str); 4] = [
+    (PanelTab::Problems, "PROBLEMS"),
+    (PanelTab::Output, "OUTPUT"),
+    (PanelTab::DebugConsole, "DEBUG CONSOLE"),
+    (PanelTab::Terminal, "TERMINAL"),
+];
+const HEADER: f32 = 35.0;
+const ACTION: f32 = 24.0;
+
+#[derive(Clone, Default)]
+struct PanelOptions {
+    restore_height: Option<f32>,
+    problems: views::Problems,
+    output_filter: String,
+    console_filter: String,
+    output_locked: bool,
+    splits: Vec<Vec<TerminalId>>,
+    selected_terminal: Option<TerminalId>,
+}
+
 pub fn show(state: &mut VsrAppState, ui: &mut Ui) {
-    let p = state.palette.clone();
-    let mut close_panel = false;
-    let mut new_term = false;
+    let id = ui.make_persistent_id("panel_options");
+    let mut options = ui.data_mut(|d| d.get_temp::<PanelOptions>(id).unwrap_or_default());
+    let rect = ui.available_rect_before_wrap();
+    ui.allocate_rect(rect, Sense::hover());
+    ui.painter().rect_filled(rect, 0, state.palette.panel_bg);
+    ui.painter().hline(
+        rect.x_range(),
+        rect.top() + 0.5,
+        Stroke::new(1.0_f32, state.palette.panel_border),
+    );
 
-    egui::Frame::new()
-        .fill(p.panel_bg)
-        .stroke(Stroke::new(1.0_f32, p.panel_border))
-        .inner_margin(egui::Margin::ZERO)
-        .show(ui, |ui| {
-            // Tab strip: explicit 35px header (VS Code panel title height).
-            egui::Frame::new().fill(p.panel_bg).inner_margin(egui::Margin::symmetric(12, 0)).show(
-                ui,
-                |ui| {
-                    ui.set_height(35.0);
-                    let strip_rect = ui.max_rect();
-                    ui.horizontal_centered(|ui| {
-                        ui.spacing_mut().item_spacing.x = 18.0;
-                        let (errs, warns) = state.total_diagnostics();
-                        let problems_label = if errs + warns > 0 {
-                            format!("PROBLEMS ({})", errs + warns)
-                        } else {
-                            "PROBLEMS".to_owned()
-                        };
-
-                        let tabs = [
-                            (PanelTab::Problems, problems_label),
-                            (PanelTab::Output, "OUTPUT".to_owned()),
-                            (PanelTab::DebugConsole, "DEBUG CONSOLE".to_owned()),
-                            (PanelTab::Terminal, "TERMINAL".to_owned()),
-                        ];
-
-                        for (tab, label) in tabs {
-                            let active = state.active_panel_tab == tab;
-                            let fg = if active {
-                                p.panel_title_active_fg
-                            } else {
-                                p.panel_title_inactive_fg
-                            };
-                            let resp = ui.add(
-                                egui::Label::new(
-                                    RichText::new(label).size(11.0).strong().color(fg),
-                                )
-                                .sense(Sense::click()),
-                            );
-                            if active {
-                                // 1px active underline pinned to the bottom of the 35px strip.
-                                let underline = Rect::from_min_max(
-                                    pos2(resp.rect.left(), strip_rect.bottom() - 1.0),
-                                    pos2(resp.rect.right(), strip_rect.bottom()),
-                                );
-                                ui.painter().rect_filled(
-                                    underline,
-                                    CornerRadius::ZERO,
-                                    p.panel_title_active_border,
-                                );
-                            }
-                            if resp.clicked() {
-                                state.active_panel_tab = tab;
-                                if tab == PanelTab::Terminal && state.terminal_manager.is_empty() {
-                                    new_term = true;
-                                }
-                            }
-                        }
-
-                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            ui.spacing_mut().item_spacing.x = 6.0;
-                            if ui.small_button("×").on_hover_text("Close Panel (Ctrl+J)").clicked()
-                            {
-                                close_panel = true;
-                            }
-                            if state.active_panel_tab == PanelTab::Terminal
-                                && ui.small_button("+").on_hover_text("New Terminal").clicked()
-                            {
-                                new_term = true;
-                            }
-                        });
-                    });
-                },
-            );
-
-            ui.separator();
-
-            match state.active_panel_tab {
-                PanelTab::Terminal => show_terminal(state, ui),
-                PanelTab::Problems => show_problems(state, ui),
-                PanelTab::Output => show_output(state, ui),
-                PanelTab::DebugConsole => show_debug_console(state, ui),
-            }
-        });
-
-    if new_term {
-        state.spawn_terminal_tab();
+    if state.active_panel_tab != PanelTab::Terminal {
+        state.terminal_focused = false;
     }
-    if close_panel {
+    if state.active_panel_tab != PanelTab::DebugConsole {
+        state.debug_console_repl_id = None;
+    }
+    if rect.height() > HEADER && rect.width() > 0.0 {
+        let header = Rect::from_min_size(rect.min, vec2(rect.width(), HEADER));
+        toolbar(state, ui, header, &mut options);
+        let body = Rect::from_min_max(header.left_bottom(), rect.max);
+        let mut content = ui.new_child(UiBuilder::new().max_rect(body).id_salt("panel_body"));
+        content.set_clip_rect(body.intersect(ui.clip_rect()));
+        content.spacing_mut().item_spacing = egui::Vec2::ZERO;
+        if state.panel_visible {
+            match state.active_panel_tab {
+                PanelTab::Terminal => terminal::show(state, &mut content, &mut options),
+                PanelTab::Problems => views::problems(state, &mut content, &mut options.problems),
+                PanelTab::Output => views::output(state, &mut content, &options),
+                PanelTab::DebugConsole => views::debug_console(state, &mut content, &options),
+            }
+        }
+    }
+    ui.data_mut(|d| d.insert_temp(id, options));
+}
+
+fn icon(ui: &Ui, p: &ThemePalette, rect: Rect, glyph: char, hint: &str) -> Response {
+    let button = ui.interact(rect, ui.id().with(hint), Sense::click());
+    if button.hovered() {
+        ui.painter().rect_filled(rect, 5, p.list_hover_bg);
+    }
+    icons::codicon(ui.painter(), rect.center(), glyph, 16.0, p.foreground);
+    button.on_hover_text(hint)
+}
+
+fn action(ui: &Ui, p: &ThemePalette, right: &mut f32, y: f32, glyph: char, hint: &str) -> Response {
+    *right -= ACTION;
+    icon(
+        ui,
+        p,
+        Rect::from_center_size(pos2(*right + ACTION / 2.0, y), vec2(22.0, 22.0)),
+        glyph,
+        hint,
+    )
+}
+
+fn menu(ui: &Ui, button: &Response, contents: impl FnOnce(&mut Ui)) {
+    let id = button.id.with("popup");
+    if button.clicked() {
+        ui.memory_mut(|m| m.toggle_popup(id));
+    }
+    egui::popup_below_widget(ui, id, button, egui::PopupCloseBehavior::CloseOnClick, |ui| {
+        ui.set_min_width(170.0);
+        ui.spacing_mut().item_spacing.y = 3.0;
+        contents(ui);
+    });
+}
+
+fn toolbar(state: &mut VsrAppState, ui: &mut Ui, rect: Rect, options: &mut PanelOptions) {
+    let p = &state.palette.clone();
+    let y = rect.center().y;
+    let mut right = rect.right() - 6.0;
+    let mut selected = state.active_panel_tab;
+    let compact = rect.width() < 510.0;
+    let narrow = rect.width() < 310.0;
+    if action(ui, p, &mut right, y, '\u{ea76}', "Close Panel (Ctrl+J)").clicked() {
         state.panel_visible = false;
         state.terminal_focused = false;
         state.debug_console_focused = false;
         state.debug_console_repl_id = None;
-    }
-}
-
-fn show_terminal(state: &mut VsrAppState, ui: &mut Ui) {
-    let p = state.palette.clone();
-    if state.terminal_manager.is_empty() {
-        ui.centered_and_justified(|ui| {
-            if ui.button("Spawn Terminal Shell").clicked() {
-                state.spawn_terminal_tab();
-            }
-        });
+        state.editor_focused = state.active_doc().is_some();
         return;
     }
-
-    let term_font_size = state.settings.terminal_integrated_font_size.clamp(9.0, 28.0);
-    let font_id = FontId::monospace(term_font_size);
-    let cell_w = ui.fonts(|f| f.glyph_width(&font_id, 'M')).max(term_font_size * 0.56);
-    let cell_h = (term_font_size * 1.32).round();
-
-    let mut switch_id: Option<TerminalId> = None;
-    let mut kill_id: Option<TerminalId> = None;
-
-    ui.horizontal(|ui| {
-        ui.spacing_mut().item_spacing.x = 0.0;
-        let avail = ui.available_size();
-        let side_w = if state.terminal_manager.len() > 1 { 120.0 } else { 0.0 };
-        let grid_w = (avail.x - side_w).max(60.0);
-
-        let (grid_rect, resp) =
-            ui.allocate_exact_size(vec2(grid_w, avail.y), Sense::click_and_drag());
-        if resp.clicked() || resp.drag_started() {
-            state.terminal_focused = true;
-            state.editor_focused = false;
+    if !narrow {
+        let (glyph, hint) = if options.restore_height.is_some() {
+            ('\u{eab4}', "Restore Panel Size")
+        } else {
+            ('\u{eab7}', "Maximize Panel Size")
+        };
+        if action(ui, p, &mut right, y, glyph, hint).clicked() {
+            toggle_size(ui, rect, options);
         }
+    }
 
-        // Sync PTY dimensions to grid pixel area
-        let cols = ((grid_rect.width() - 10.0) / cell_w).floor().max(10.0) as u16;
-        let rows = ((grid_rect.height() - 8.0) / cell_h).floor().max(3.0) as u16;
-        if (rows, cols) != state.terminal_last_size {
-            state.terminal_last_size = (rows, cols);
-            state.terminal_manager.resize_all(rows, cols);
+    let mut command = None;
+    let more = action(ui, p, &mut right, y, '\u{ea7c}', "More Actions");
+    menu(ui, &more, |ui| {
+        if compact {
+            for (tab, label) in TABS {
+                if ui.selectable_label(tab == selected, label).clicked() {
+                    selected = tab;
+                }
+            }
+            ui.separator();
         }
-
-        let painter = ui.painter_at(grid_rect);
-        painter.rect_filled(grid_rect, CornerRadius::ZERO, p.terminal_bg);
-
-        let mut copy_text_out: Option<String> = None;
-        let ctx_copy = ui.ctx().clone();
-
-        if let Some(tab) = state.terminal_manager.active() {
-            // Mouse-wheel scrollback
-            if ui.rect_contains_pointer(grid_rect) {
-                let wheel = ui.input(|i| i.smooth_scroll_delta.y);
-                if wheel.abs() > 1.0 {
-                    let delta_lines = (wheel / cell_h).round() as isize;
-                    let cur = tab.session.scrollback() as isize;
-                    let next = (cur + delta_lines).max(0) as usize;
-                    tab.session.set_scrollback(next);
+        match state.active_panel_tab {
+            PanelTab::Terminal => command = terminal::menu(state, ui),
+            PanelTab::Problems => options.problems.menu(ui),
+            PanelTab::Output => {
+                if ui.button("Clear Output").clicked() {
+                    state.log_buffer.clear();
+                }
+                ui.checkbox(&mut options.output_locked, "Lock Scrolling");
+            }
+            PanelTab::DebugConsole => {
+                if ui.button("Clear Console").clicked() {
+                    state.debug.console_lines.clear();
                 }
             }
+        }
+    });
 
-            let origin = pos2(grid_rect.left() + 6.0, grid_rect.top() + 4.0);
-
-            // Pointer drag selection inside terminal grid
-            if resp.drag_started() {
-                if let Some(ptr) = resp.interact_pointer_pos() {
-                    let c = ((ptr.x - origin.x) / cell_w).floor().clamp(0.0, cols as f32) as u16;
-                    let r = ((ptr.y - origin.y) / cell_h).floor().clamp(0.0, rows as f32) as u16;
-                    state.terminal_selection =
-                        Some(crate::state::TerminalSelection { anchor: (r, c), head: (r, c) });
-                    state.terminal_selecting = true;
+    let mut filter = None;
+    match state.active_panel_tab {
+        PanelTab::Terminal => {
+            if state.terminal_manager.active().is_some() && !narrow {
+                if action(ui, p, &mut right, y, '\u{ea81}', "Kill Terminal").clicked() {
+                    command = state.terminal_manager.active_id().map(terminal::Command::Kill);
                 }
-            } else if resp.dragged() && state.terminal_selecting {
-                if let (Some(sel), Some(ptr)) =
-                    (&mut state.terminal_selection, resp.interact_pointer_pos())
-                {
-                    let c = ((ptr.x - origin.x) / cell_w).floor().clamp(0.0, cols as f32) as u16;
-                    let r = ((ptr.y - origin.y) / cell_h).floor().clamp(0.0, rows as f32) as u16;
-                    sel.head = (r, c);
-                }
-            } else if resp.drag_stopped() {
-                state.terminal_selecting = false;
-            } else if resp.clicked() {
-                state.terminal_selection = None;
-            }
-
-            let snap = tab.session.snapshot();
-            let default_fg = color32_to_rgb(p.terminal_fg);
-            let default_bg = color32_to_rgb(p.terminal_bg);
-            let sel_opt = state.terminal_selection;
-
-            for r in 0..snap.rows {
-                let y = origin.y + (r as f32) * cell_h;
-                if y > grid_rect.bottom() {
-                    break;
-                }
-                for c in 0..snap.cols {
-                    let Some(cell) = snap.cell(r, c) else {
-                        continue;
-                    };
-                    if cell.is_wide_continuation {
-                        continue;
-                    }
-                    let x = origin.x + (c as f32) * cell_w;
-                    if x > grid_rect.right() {
-                        break;
-                    }
-                    let (mut fg_rgb, mut bg_rgb) =
-                        (cell.fg.to_rgb(default_fg), cell.bg.to_rgb(default_bg));
-                    if cell.inverse {
-                        std::mem::swap(&mut fg_rgb, &mut bg_rgb);
-                    }
-                    let fg = Color32::from_rgb(fg_rgb[0], fg_rgb[1], fg_rgb[2]);
-                    let bg = Color32::from_rgb(bg_rgb[0], bg_rgb[1], bg_rgb[2]);
-
-                    if sel_opt.is_some_and(|s| s.contains(r, c)) {
-                        let cell_rect = Rect::from_min_size(pos2(x, y), vec2(cell_w + 0.5, cell_h));
-                        painter.rect_filled(cell_rect, CornerRadius::ZERO, p.editor_selection_bg);
-                    } else if bg != p.terminal_bg {
-                        let cell_rect = Rect::from_min_size(pos2(x, y), vec2(cell_w + 0.5, cell_h));
-                        painter.rect_filled(cell_rect, CornerRadius::ZERO, bg);
-                    }
-                    if cell.ch != ' ' && cell.ch != '\0' {
-                        let mut buf = [0u8; 4];
-                        let s = cell.ch.encode_utf8(&mut buf);
-                        painter.text(
-                            pos2(x, y + cell_h * 0.5),
-                            Align2::LEFT_CENTER,
-                            s,
-                            font_id.clone(),
-                            fg,
-                        );
-                    }
-                    if cell.underline {
-                        painter.line_segment(
-                            [pos2(x, y + cell_h - 1.5), pos2(x + cell_w, y + cell_h - 1.5)],
-                            Stroke::new(1.0_f32, fg),
-                        );
-                    }
+                if action(ui, p, &mut right, y, '\u{eb56}', "Split Terminal").clicked() {
+                    command = state.terminal_manager.active_id().map(terminal::Command::Split);
                 }
             }
-
-            // Scrollback indicator pill when scrolled up
-            if snap.scrollback_offset > 0 {
-                let badge = Rect::from_min_size(
-                    pos2(grid_rect.right() - 104.0, grid_rect.top() + 6.0),
-                    vec2(96.0, 18.0),
-                );
-                painter.rect_filled(badge, CornerRadius::same(4), p.accent.linear_multiply(0.85));
-                painter.text(
-                    badge.center(),
-                    Align2::CENTER_CENTER,
-                    format!("+{:} lines", snap.scrollback_offset),
-                    FontId::proportional(10.5),
-                    p.accent_foreground,
-                );
+            if !narrow {
+                let list = action(ui, p, &mut right, y, '\u{eab4}', "Select Terminal");
+                menu(ui, &list, |ui| command = terminal::list(state, ui));
             }
-
-            // Cursor block (only when viewing live bottom)
-            if snap.cursor_visible && snap.alive && snap.scrollback_offset == 0 {
-                let (cr, cc) = snap.cursor;
-                let cx = origin.x + (cc as f32) * cell_w;
-                let cy = origin.y + (cr as f32) * cell_h;
-                let crect = Rect::from_min_size(pos2(cx, cy), vec2(cell_w, cell_h));
-                if state.terminal_focused {
-                    painter.rect_filled(
-                        crect,
-                        CornerRadius::ZERO,
-                        p.terminal_cursor.linear_multiply(0.75),
-                    );
+            if action(ui, p, &mut right, y, '\u{ea60}', "New Terminal (Ctrl+Shift+`)").clicked() {
+                command = Some(terminal::Command::New);
+            }
+            if state.terminal_manager.len() == 1
+                && rect.width() >= 570.0
+                && terminal::title(state, ui, &mut right, y)
+            {
+                command = state.terminal_manager.active_id().map(terminal::Command::Switch);
+            }
+        }
+        PanelTab::Problems => {
+            if !narrow {
+                let (glyph, hint) = if options.problems.collapsed {
+                    ('\u{eb95}', "Expand All")
                 } else {
-                    painter.rect_stroke(
-                        crect,
-                        CornerRadius::ZERO,
-                        Stroke::new(1.0_f32, p.terminal_cursor),
-                        egui::StrokeKind::Inside,
-                    );
-                }
-            }
-
-            // Forward keyboard events to live PTY when focused
-            if state.terminal_focused && matches!(state.overlay, crate::state::Overlay::None) {
-                let events = ui.input(|i| i.events.clone());
-                for ev in events {
-                    if let Event::Key { key: Key::C, pressed: true, modifiers, .. } = &ev {
-                        if (modifiers.ctrl || modifiers.command) && modifiers.shift {
-                            if let Some(sel) = state.terminal_selection {
-                                copy_text_out = Some(extract_terminal_selection(&snap, sel));
-                            }
-                            continue;
-                        }
-                    }
-                    if let Event::Key { key: Key::V, pressed: true, modifiers, .. } = &ev {
-                        if (modifiers.ctrl || modifiers.command) && modifiers.shift {
-                            if let Some(clip) = crate::actions::read_from_clipboard() {
-                                let payload =
-                                    vsr_terminal::wrap_paste(&clip, snap.bracketed_paste());
-                                let _ = tab.session.write_bytes(&payload);
-                            }
-                            continue;
-                        }
-                    }
-                    if let Event::Paste(text) = &ev {
-                        let payload = vsr_terminal::wrap_paste(text, snap.bracketed_paste());
-                        let _ = tab.session.write_bytes(&payload);
-                        continue;
-                    }
-                    if let Some(bytes) = encode_terminal_event(&ev, snap.application_cursor()) {
-                        if tab.session.scrollback() > 0 {
-                            tab.session.set_scrollback(0);
-                        }
-                        let _ = tab.session.write_bytes(&bytes);
-                    }
-                }
-            }
-        }
-        if let Some(text) = copy_text_out {
-            crate::actions::copy_to_clipboard(&ctx_copy, &text);
-        }
-
-        // Terminal tab list on right when multiple terminals open
-        if side_w > 0.0 {
-            let active_id = state.terminal_manager.active_id();
-            ui.allocate_ui_with_layout(
-                vec2(side_w, avail.y),
-                Layout::top_down(Align::LEFT),
-                |ui| {
-                    for tab in state.terminal_manager.tabs() {
-                        let active = active_id == Some(tab.id);
-                        ui.horizontal(|ui| {
-                            if ui.selectable_label(active, &tab.title).clicked() {
-                                switch_id = Some(tab.id);
-                            }
-                            if ui.small_button("×").clicked() {
-                                kill_id = Some(tab.id);
-                            }
-                        });
-                    }
-                },
-            );
-        }
-    });
-
-    if let Some(id) = switch_id {
-        state.terminal_manager.switch(id);
-    }
-    if let Some(id) = kill_id {
-        state.terminal_manager.close(id);
-    }
-}
-
-fn extract_terminal_selection(
-    snap: &vsr_terminal::TerminalSnapshot,
-    sel: crate::state::TerminalSelection,
-) -> String {
-    let ((sr, sc), (er, ec)) = sel.ordered();
-    let mut lines = Vec::new();
-    for r in sr..=er.min(snap.rows.saturating_sub(1)) {
-        let col_start = if r == sr { sc } else { 0 };
-        let col_end = if r == er { ec } else { snap.cols.saturating_sub(1) };
-        let mut line = String::new();
-        for c in col_start..=col_end.min(snap.cols.saturating_sub(1)) {
-            if let Some(cell) = snap.cell(r, c) {
-                if !cell.is_wide_continuation {
-                    line.push(cell.ch);
-                }
-            }
-        }
-        lines.push(line.trim_end().to_owned());
-    }
-    lines.join("\n")
-}
-
-fn encode_terminal_event(ev: &Event, app_cursor_mode: bool) -> Option<Vec<u8>> {
-    use vsr_terminal::{encode_key_event, TerminalKey, TerminalKeyMods};
-    match ev {
-        Event::Text(text) => {
-            if text.is_empty() {
-                None
-            } else {
-                Some(text.as_bytes().to_vec())
-            }
-        }
-        Event::Key { key, pressed: true, modifiers, .. } => {
-            if (modifiers.ctrl || modifiers.command) && *key == Key::Backtick {
-                return None; // reserved for toggle terminal
-            }
-            let mods = TerminalKeyMods::new(
-                modifiers.ctrl || modifiers.command,
-                modifiers.alt,
-                modifiers.shift,
-            );
-            let tkey = match key {
-                Key::Enter => TerminalKey::Enter,
-                Key::Backspace => TerminalKey::Backspace,
-                Key::Tab if modifiers.shift => TerminalKey::BackTab,
-                Key::Tab => TerminalKey::Tab,
-                Key::Escape => TerminalKey::Escape,
-                Key::ArrowUp => TerminalKey::Up,
-                Key::ArrowDown => TerminalKey::Down,
-                Key::ArrowRight => TerminalKey::Right,
-                Key::ArrowLeft => TerminalKey::Left,
-                Key::Home => TerminalKey::Home,
-                Key::End => TerminalKey::End,
-                Key::Insert => TerminalKey::Insert,
-                Key::Delete => TerminalKey::Delete,
-                Key::PageUp => TerminalKey::PageUp,
-                Key::PageDown => TerminalKey::PageDown,
-                Key::F1 => TerminalKey::F(1),
-                Key::F2 => TerminalKey::F(2),
-                Key::F3 => TerminalKey::F(3),
-                Key::F4 => TerminalKey::F(4),
-                Key::F5 => TerminalKey::F(5),
-                Key::F6 => TerminalKey::F(6),
-                Key::F7 => TerminalKey::F(7),
-                Key::F8 => TerminalKey::F(8),
-                Key::F9 => TerminalKey::F(9),
-                Key::F10 => TerminalKey::F(10),
-                Key::F11 => TerminalKey::F(11),
-                Key::F12 => TerminalKey::F(12),
-                k if mods.ctrl || mods.alt => {
-                    let ch = k.name().chars().next()?;
-                    if k.name().len() == 1 {
-                        TerminalKey::Char(ch.to_ascii_lowercase())
-                    } else {
-                        return None;
-                    }
-                }
-                _ => return None,
-            };
-            let bytes = encode_key_event(tkey, mods, app_cursor_mode);
-            (!bytes.is_empty()).then_some(bytes)
-        }
-        _ => None,
-    }
-}
-
-fn show_problems(state: &mut VsrAppState, ui: &mut Ui) {
-    let p = state.palette.clone();
-    let mut jump: Option<(std::path::PathBuf, usize, usize)> = None;
-
-    ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
-        let mut total = 0usize;
-        for tab in &state.tabs {
-            let TabContent::Editor(doc) = &tab.content else {
-                continue;
-            };
-            if doc.diagnostics.is_empty() {
-                continue;
-            }
-            ui.label(
-                RichText::new(format!("{} ({})", doc.display_name(), doc.diagnostics.len()))
-                    .size(12.0)
-                    .strong()
-                    .color(p.foreground),
-            );
-            for d in &doc.diagnostics {
-                total += 1;
-                let col = p.diagnostic_color(d.severity);
-                let tag = match d.severity {
-                    DiagnosticSeverity::Error => "ERR",
-                    DiagnosticSeverity::Warning => "WRN",
-                    DiagnosticSeverity::Information => "INF",
-                    DiagnosticSeverity::Hint => "HNT",
+                    ('\u{eac5}', "Collapse All")
                 };
-                let label = format!(
-                    "  [{tag}] {}:{}  {}",
-                    d.range.start.line + 1,
-                    d.range.start.character + 1,
-                    d.message
-                );
-                if ui
-                    .selectable_label(false, RichText::new(label).size(11.5).monospace().color(col))
-                    .clicked()
-                {
-                    if let Some(path) = &doc.path {
-                        jump = Some((
-                            path.clone(),
-                            d.range.start.line + 1,
-                            d.range.start.character + 1,
-                        ));
-                    }
+                if action(ui, p, &mut right, y, glyph, hint).clicked() {
+                    options.problems.toggle_all();
                 }
             }
+            filter = Some((&mut options.problems.filter, "Filter (e.g. text, file)", "problems"));
         }
-        if total == 0 {
-            ui.add_space(10.0);
-            ui.label(
-                RichText::new("No problems have been detected in the workspace.")
-                    .size(12.0)
-                    .color(p.muted_fg),
+        PanelTab::Output => {
+            if !narrow {
+                let (glyph, hint) = if options.output_locked {
+                    ('\u{ea75}', "Unlock Scrolling")
+                } else {
+                    ('\u{eb74}', "Lock Scrolling")
+                };
+                if action(ui, p, &mut right, y, glyph, hint).clicked() {
+                    options.output_locked = !options.output_locked;
+                }
+            }
+            if action(ui, p, &mut right, y, '\u{eabf}', "Clear Output").clicked() {
+                state.log_buffer.clear();
+            }
+            filter = Some((&mut options.output_filter, "Filter Output", "output"));
+        }
+        PanelTab::DebugConsole => {
+            if action(ui, p, &mut right, y, '\u{eabf}', "Clear Console").clicked() {
+                state.debug.console_lines.clear();
+            }
+            filter = Some((&mut options.console_filter, "Filter Console", "console"));
+        }
+    }
+
+    let left = rect.left() + 16.0;
+    let font = FontId::proportional(11.0);
+    let mut x = left;
+    let count = views::problem_count(state);
+    for (tab, label) in TABS {
+        let active = tab == state.active_panel_tab;
+        if compact && !active {
+            continue;
+        }
+        let fg = if active { p.panel_title_active_fg } else { p.panel_title_inactive_fg };
+        let text = ui.painter().layout_no_wrap(label.to_owned(), font.clone(), fg);
+        let badge = (tab == PanelTab::Problems && count > 0).then(|| {
+            ui.painter().layout_no_wrap(count.to_string(), FontId::proportional(11.0), p.badge_fg)
+        });
+        let width = text.size().x + badge.as_ref().map_or(0.0, |b| b.size().x.max(8.0) + 18.0);
+        let tab_rect = Rect::from_min_size(pos2(x, rect.top()), vec2(width, HEADER));
+        let clipped = tab_rect.intersect(rect.with_max_x(right));
+        if !clipped.is_positive() {
+            break;
+        }
+        let button = ui.interact(clipped, ui.id().with(label), Sense::click());
+        let painter = ui.painter_at(button.rect);
+        let color = if button.hovered() { p.panel_title_active_fg } else { fg };
+        painter.galley_with_override_text_color(
+            pos2(x, y - text.size().y / 2.0),
+            text.clone(),
+            color,
+        );
+        if let Some(badge) = badge {
+            let badge_rect = Rect::from_center_size(
+                pos2(x + text.size().x + 6.0 + (badge.size().x.max(8.0) + 12.0) / 2.0, y),
+                vec2(badge.size().x.max(8.0) + 12.0, 18.0),
+            );
+            painter.rect_filled(badge_rect, 9, p.badge_bg);
+            painter.galley(badge_rect.center() - badge.size() / 2.0, badge, p.badge_fg);
+        }
+        if active {
+            painter.rect_filled(
+                Rect::from_min_size(pos2(x, y + 11.0), vec2(width, 1.0)),
+                0,
+                p.panel_title_active_border,
             );
         }
-    });
-
-    if let Some((path, line, col)) = jump {
-        state.open_file_at(&path, line, col);
+        if button.clicked() {
+            selected = tab;
+        }
+        x += width + 20.0;
+    }
+    if let Some((text, hint, name)) = filter {
+        let width = (right - x - 6.0).min(270.0);
+        if width >= 92.0 {
+            let rect = Rect::from_min_size(pos2(right - width - 6.0, y - 11.0), vec2(width, 22.0));
+            filter_field(state, ui, rect, text, hint, name);
+        }
+    }
+    if selected != state.active_panel_tab {
+        state.active_panel_tab = selected;
+        state.terminal_focused =
+            selected == PanelTab::Terminal && !state.terminal_manager.is_empty();
+        state.debug_console_focused = false;
+        state.debug_console_repl_id = None;
+        state.editor_focused = !state.terminal_focused && state.active_doc().is_some();
+        if selected == PanelTab::DebugConsole {
+            ui.memory_mut(|mem| mem.request_focus(views::repl_id()));
+        }
+    } else if let Some(command) = command {
+        terminal::execute(state, options, command);
     }
 }
 
-fn show_output(state: &mut VsrAppState, ui: &mut Ui) {
-    let p = state.palette.clone();
-    let entries = state.log_buffer.snapshot();
-    ui.horizontal(|ui| {
-        if ui.small_button("Clear Output").clicked() {
-            state.log_buffer.clear();
-        }
+fn toggle_size(ui: &Ui, header: Rect, options: &mut PanelOptions) {
+    // The parent TopBottomPanel stores its rectangle after the child returns.
+    // Apply the requested height once that has happened, before the next layout.
+    let id = egui::Id::new("vsr_bottom_panel");
+    let pending = id.with("pending_height");
+    let ctx = ui.ctx();
+    let height = options.restore_height.take().unwrap_or_else(|| {
+        options.restore_height = Some(ui.max_rect().height());
+        (header.top() + ui.max_rect().height() - 36.0).clamp(120.0, 560.0)
     });
-    ScrollArea::vertical().stick_to_bottom(true).auto_shrink([false, false]).show(ui, |ui| {
-        for entry in &entries {
-            let col = match entry.level {
-                LogLevel::Error => p.error_fg,
-                LogLevel::Warn => p.warning_fg,
-                LogLevel::Info => p.foreground,
-                LogLevel::Debug | LogLevel::Trace => p.muted_fg,
-            };
-            ui.label(RichText::new(entry.format_line()).monospace().size(11.5).color(col));
-        }
+    let register = ctx.data_mut(|d| {
+        d.insert_temp(pending, height);
+        let installed = d.get_temp::<bool>(id).unwrap_or_default();
+        d.insert_temp(id, true);
+        !installed
     });
+    if register {
+        ctx.on_end_pass(
+            "panel resize",
+            std::sync::Arc::new(move |ctx| {
+                let Some(height) = ctx.data_mut(|d| d.remove_temp::<f32>(pending)) else { return };
+                if let Some(mut panel) = egui::panel::PanelState::load(ctx, id) {
+                    panel.rect.min.y = panel.rect.bottom() - height;
+                    ctx.data_mut(|d| d.insert_persisted(id, panel));
+                }
+            }),
+        );
+    }
+    ctx.request_repaint();
 }
 
-fn show_debug_console(state: &mut VsrAppState, ui: &mut Ui) {
-    let p = state.palette.clone();
-
-    // Console output area
-    ScrollArea::vertical().stick_to_bottom(true).auto_shrink([false, false]).show(ui, |ui| {
-        for line in &state.debug.console_lines {
-            let color = if line.starts_with("[error]") {
-                p.error_fg
-            } else if line.starts_with("> ") {
-                p.accent_foreground
-            } else if line.starts_with("[event]") || line.starts_with("[info]") {
-                p.muted_fg
-            } else {
-                p.foreground
-            };
-            ui.label(RichText::new(line).monospace().size(11.5).color(color));
+fn filter_field(
+    state: &mut VsrAppState,
+    ui: &mut Ui,
+    rect: Rect,
+    text: &mut String,
+    hint: &str,
+    name: &str,
+) {
+    let p = &state.palette;
+    let id = ui.id().with(name);
+    let focused = ui.memory(|m| m.has_focus(id));
+    let border = if focused { p.accent } else { p.input_border };
+    ui.painter().rect(rect, 4, p.input_bg, Stroke::new(1.0_f32, border), egui::StrokeKind::Inside);
+    let edit = egui::TextEdit::singleline(text)
+        .id(id)
+        .frame(false)
+        .margin(egui::Margin::symmetric(5, 3))
+        .desired_width(rect.width() - 22.0)
+        .font(FontId::proportional(12.0))
+        .text_color(p.input_fg)
+        .hint_text(hint);
+    let response = ui.put(rect.with_max_x(rect.right() - 22.0), edit);
+    let center = rect.right_center() - vec2(11.0, 0.0);
+    if text.is_empty() {
+        icons::codicon(ui.painter(), center, '\u{eaf1}', 14.0, p.muted_fg);
+    } else if icon(
+        ui,
+        p,
+        Rect::from_center_size(center, vec2(20.0, 20.0)),
+        '\u{ea76}',
+        "Clear Filter",
+    )
+    .clicked()
+    {
+        text.clear();
+        response.request_focus();
+    }
+    if response.has_focus() {
+        state.editor_focused = false;
+        if ui.input(|i| i.key_pressed(Key::Escape)) {
+            text.clear();
+            response.surrender_focus();
+            state.editor_focused = state.active_doc().is_some();
         }
-    });
+    } else if response.lost_focus() && !state.debug_console_focused {
+        state.editor_focused = state.active_doc().is_some();
+    }
+}
 
-    ui.separator();
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use egui::{Event, Modifiers, PointerButton, RawInput};
+    use vsr_core::{Diagnostic, DiagnosticSeverity, Range};
 
-    // REPL input row
-    ui.horizontal(|ui| {
-        ui.label(RichText::new(">").size(12.0).monospace().color(p.accent_foreground));
-        let resp = ui.add(
-            egui::TextEdit::singleline(&mut state.debug.console_input)
-                .hint_text("Enter expression to evaluate (REPL)...")
-                .desired_width(f32::INFINITY),
-        );
-        // Remember the REPL widget id so the app shell can derive actual REPL
-        // keyboard focus from egui each frame.
-        state.debug_console_repl_id = Some(resp.id);
-        if resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
-            state.evaluate_debug_expression();
+    fn frame(
+        ctx: &egui::Context,
+        state: &mut VsrAppState,
+        width: f32,
+        events: Vec<Event>,
+    ) -> egui::FullOutput {
+        let input = RawInput {
+            screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(width, 700.0))),
+            events,
+            ..Default::default()
+        };
+        ctx.run(input, |ctx| {
+            let response = egui::TopBottomPanel::bottom("vsr_bottom_panel")
+                .default_height(220.0)
+                .height_range(120.0..=560.0)
+                .frame(egui::Frame::NONE)
+                .show(ctx, |ui| show(state, ui));
+            assert_eq!(response.response.rect.width(), width);
+            assert!(response.response.rect.height() <= 560.0);
+        })
+    }
+
+    fn label(output: &egui::FullOutput, text: &str) -> egui::Pos2 {
+        output
+            .shapes
+            .iter()
+            .find_map(|s| match &s.shape {
+                egui::Shape::Text(t) if t.galley.text() == text => {
+                    Some(t.visual_bounding_rect().center())
+                }
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("missing panel label {text}"))
+    }
+
+    fn click(ctx: &egui::Context, state: &mut VsrAppState, pos: egui::Pos2) {
+        for pressed in [true, false] {
+            frame(
+                ctx,
+                state,
+                900.0,
+                vec![
+                    Event::PointerMoved(pos),
+                    Event::PointerButton {
+                        pos,
+                        button: PointerButton::Primary,
+                        pressed,
+                        modifiers: Modifiers::NONE,
+                    },
+                ],
+            );
         }
-        if resp.clicked() {
-            state.debug_console_focused = true;
-            state.editor_focused = false;
-            state.terminal_focused = false;
+    }
+
+    #[test]
+    fn panel_tabs_fit_and_switch_without_starting_shell() {
+        let ctx = egui::Context::default();
+        crate::fonts::install_fonts(&ctx, None);
+        let mut state = VsrAppState::new(None, crate::LogBuffer::default()).expect("state");
+        state.panel_visible = true;
+        state.active_panel_tab = PanelTab::Terminal;
+        for width in [180.0, 360.0, 520.0, 900.0] {
+            for (tab, text) in TABS {
+                state.active_panel_tab = tab;
+                let output = frame(&ctx, &mut state, width, Vec::new());
+                assert!(label(&output, text).x < width);
+                if tab == PanelTab::Terminal {
+                    assert!(label(&output, "New Terminal").y > 520.0);
+                    assert!(state.terminal_manager.is_empty());
+                }
+            }
         }
-    });
+        let output = frame(&ctx, &mut state, 900.0, Vec::new());
+        click(&ctx, &mut state, label(&output, "DEBUG CONSOLE"));
+        assert_eq!(state.active_panel_tab, PanelTab::DebugConsole);
+        assert!(ctx.memory(|m| m.has_focus(views::repl_id())));
+        click(&ctx, &mut state, label(&output, "TERMINAL"));
+        assert_eq!(state.active_panel_tab, PanelTab::Terminal);
+        assert!(state.terminal_manager.is_empty());
+    }
+
+    #[test]
+    fn output_filter_clear_and_panel_height_controls() {
+        let ctx = egui::Context::default();
+        crate::fonts::install_fonts(&ctx, None);
+        let mut state = VsrAppState::new(None, crate::LogBuffer::default()).expect("state");
+        state.panel_visible = true;
+        state.active_panel_tab = PanelTab::Output;
+        state.log_buffer.push_info("test", "first");
+        state.log_buffer.push_info("test", "second");
+        let output = frame(&ctx, &mut state, 900.0, Vec::new());
+        click(&ctx, &mut state, label(&output, "Filter Output"));
+        let output = frame(&ctx, &mut state, 900.0, vec![Event::Text("SECOND".to_owned())]);
+        let messages: Vec<_> = output
+            .shapes
+            .iter()
+            .filter_map(|s| match &s.shape {
+                egui::Shape::Text(t) if t.galley.text().contains("[test]") => Some(t.galley.text()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(messages.len(), 1);
+        assert!(messages[0].ends_with("second"));
+        click(&ctx, &mut state, label(&output, "\u{eabf}"));
+        assert!(state.log_buffer.is_empty());
+
+        let output = frame(&ctx, &mut state, 900.0, Vec::new());
+        click(&ctx, &mut state, label(&output, "\u{eab7}"));
+        let expanded = frame(&ctx, &mut state, 900.0, Vec::new());
+        assert!(label(&expanded, "OUTPUT").y < 200.0);
+        click(&ctx, &mut state, label(&expanded, "\u{eab4}"));
+        let restored = frame(&ctx, &mut state, 900.0, Vec::new());
+        assert!(label(&restored, "OUTPUT").y > 480.0);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn terminal_actions_split_switch_and_close_sessions() {
+        let ctx = egui::Context::default();
+        crate::fonts::install_fonts(&ctx, None);
+        let mut state = VsrAppState::new(None, crate::LogBuffer::default()).expect("state");
+        state.panel_visible = true;
+        state.active_panel_tab = PanelTab::Terminal;
+        state.settings.terminal_integrated_shell = Some("/bin/cat".to_owned());
+        let output = frame(&ctx, &mut state, 900.0, Vec::new());
+        click(&ctx, &mut state, label(&output, "New Terminal"));
+        let first = state.terminal_manager.active_id().expect("first terminal");
+        let output = frame(&ctx, &mut state, 900.0, Vec::new());
+        let full = state.terminal_last_size.1;
+        click(&ctx, &mut state, label(&output, "\u{eb56}"));
+        let output = frame(&ctx, &mut state, 900.0, Vec::new());
+        assert_eq!(state.terminal_manager.len(), 2);
+        assert!(state.terminal_last_size.1 < full / 2);
+        assert!(state.terminal_focused);
+        assert_ne!(state.terminal_manager.active_id(), Some(first));
+        click(&ctx, &mut state, pos2(60.0, 620.0));
+        assert_eq!(state.terminal_manager.active_id(), Some(first));
+        click(&ctx, &mut state, label(&output, "\u{ea81}"));
+        assert_eq!(state.terminal_manager.len(), 1);
+        assert_ne!(state.terminal_manager.active_id(), Some(first));
+        state.terminal_manager.close_all();
+    }
+
+    #[test]
+    fn problem_badge_deduplicates_open_files_and_includes_closed_files() {
+        let mut state = VsrAppState::new(None, crate::LogBuffer::default()).expect("state");
+        state.new_untitled_tab();
+        let path = std::path::PathBuf::from("src/lib.rs");
+        let problem = Diagnostic::new(Range::default(), DiagnosticSeverity::Error, "missing");
+        state.workspace_diagnostics.insert(path.clone(), vec![problem.clone()]);
+        state.workspace_diagnostics.insert("src/main.rs".into(), vec![problem.clone()]);
+        let doc = state.active_doc_mut().expect("document");
+        doc.path = Some(path);
+        doc.set_diagnostics(vec![problem]);
+        assert_eq!(views::problem_count(&state), 2);
+    }
 }

@@ -1,0 +1,543 @@
+use egui::{
+    pos2, vec2, Align2, Color32, CornerRadius, Event, FontId, Key, Rect, ScrollArea, Sense, Stroke,
+    Ui,
+};
+use vsr_terminal::TerminalId;
+
+use super::{icon, PanelOptions};
+use crate::state::VsrAppState;
+use crate::theme::color32_to_rgb;
+use crate::ui::icons;
+
+pub(super) enum Command {
+    New,
+    Kill(TerminalId),
+    Split(TerminalId),
+    Switch(TerminalId),
+    Clear(TerminalId),
+}
+
+fn name(tab: &vsr_terminal::TerminalTab) -> &str {
+    if tab.title.starts_with("Terminal ") {
+        let shell = std::path::Path::new(tab.session.shell());
+        shell.file_name().and_then(|s| s.to_str()).unwrap_or(&tab.title)
+    } else {
+        &tab.title
+    }
+}
+
+pub(super) fn title(state: &VsrAppState, ui: &Ui, right: &mut f32, y: f32) -> bool {
+    let Some(tab) = state.terminal_manager.active() else { return false };
+    let p = &state.palette;
+    let text =
+        ui.painter().layout_no_wrap(name(tab).to_owned(), FontId::proportional(13.0), p.foreground);
+    let width = text.size().x.min(95.0) + 32.0;
+    *right -= width;
+    let rect = Rect::from_min_size(pos2(*right, y - 11.0), vec2(width - 4.0, 22.0));
+    let button = ui.interact(rect, ui.id().with("terminal_title"), Sense::click());
+    if button.hovered() {
+        ui.painter().rect_filled(rect, 5, p.list_hover_bg);
+    }
+    let center = rect.left_center() + vec2(11.0, 0.0);
+    icons::codicon(ui.painter(), center, '\u{ea85}', 16.0, p.foreground);
+    ui.painter_at(rect).galley(center + vec2(12.0, -text.size().y / 2.0), text, p.foreground);
+    button.on_hover_text(tab.session.shell()).clicked()
+}
+
+pub(super) fn list(state: &VsrAppState, ui: &mut Ui) -> Option<Command> {
+    let mut command = None;
+    for tab in state.terminal_manager.tabs() {
+        let active = state.terminal_manager.active_id() == Some(tab.id);
+        if ui.selectable_label(active, format!("{} · {}", name(tab), tab.id.as_u64())).clicked() {
+            command = Some(Command::Switch(tab.id));
+        }
+    }
+    if !state.terminal_manager.is_empty() {
+        ui.separator();
+    }
+    if ui.button("New Terminal").clicked() {
+        command = Some(Command::New);
+    }
+    command
+}
+
+pub(super) fn menu(state: &VsrAppState, ui: &mut Ui) -> Option<Command> {
+    let mut command = list(state, ui);
+    if let Some(id) = state.terminal_manager.active_id() {
+        if ui.button("Split Terminal").clicked() {
+            command = Some(Command::Split(id));
+        }
+        if ui.button("Clear Terminal").clicked() {
+            command = Some(Command::Clear(id));
+        }
+        if ui.button("Kill Terminal").clicked() {
+            command = Some(Command::Kill(id));
+        }
+    }
+    command
+}
+
+pub(super) fn execute(state: &mut VsrAppState, options: &mut PanelOptions, command: Command) {
+    match command {
+        Command::New => state.spawn_terminal_tab(),
+        Command::Switch(id) => {
+            state.terminal_manager.switch(id);
+        }
+        Command::Kill(id) => {
+            state.terminal_manager.close(id);
+        }
+        Command::Clear(id) => {
+            if let Some(tab) = state.terminal_manager.get(id) {
+                tab.session.set_scrollback(0);
+                let _ = tab.session.write_bytes(b"\x0c");
+            }
+        }
+        Command::Split(id) => {
+            let previous = state.terminal_manager.active_id();
+            state.spawn_terminal_tab();
+            if let Some(new_id) =
+                state.terminal_manager.active_id().filter(|new| Some(*new) != previous)
+            {
+                if let Some(group) = options.splits.iter_mut().find(|group| group.contains(&id)) {
+                    group.push(new_id);
+                } else {
+                    options.splits.push(vec![id, new_id]);
+                }
+            }
+        }
+    }
+    state.terminal_focused = !state.terminal_manager.is_empty();
+    state.editor_focused = !state.terminal_focused && state.active_doc().is_some();
+}
+
+pub(super) fn show(state: &mut VsrAppState, ui: &mut Ui, options: &mut PanelOptions) {
+    let mut rect = ui.max_rect();
+    if state.terminal_manager.is_empty() {
+        let p = &state.palette;
+        let width = rect.width().min(132.0);
+        let button = Rect::from_center_size(rect.center(), vec2(width, 26.0));
+        let response = ui.interact(button, ui.id().with("new_terminal"), Sense::click());
+        let bg = if response.hovered() { p.accent_hover } else { p.accent };
+        ui.painter().rect_filled(button, 4, bg);
+        let painter = ui.painter_at(button);
+        icons::codicon(
+            &painter,
+            button.left_center() + vec2(17.0, 0.0),
+            '\u{ea60}',
+            16.0,
+            p.accent_foreground,
+        );
+        painter.text(
+            button.center() + vec2(8.0, 0.0),
+            Align2::CENTER_CENTER,
+            "New Terminal",
+            FontId::proportional(13.0),
+            p.accent_foreground,
+        );
+        if response.on_hover_text("New Terminal (Ctrl+Shift+`)").clicked() {
+            execute(state, options, Command::New);
+        }
+        return;
+    }
+    if state.terminal_manager.len() > 1 && rect.width() >= 320.0 {
+        let width = (rect.width() * 0.24).clamp(124.0, 190.0);
+        let sidebar = rect.with_min_x(rect.right() - width);
+        rect.max.x = sidebar.left();
+        if let Some(command) = tabs(state, ui, sidebar) {
+            execute(state, options, command);
+        }
+    }
+    let Some(active) = state.terminal_manager.active_id() else { return };
+    options.splits.retain_mut(|group| {
+        group.retain(|id| state.terminal_manager.get(*id).is_some());
+        group.len() > 1
+    });
+    let group = options.splits.iter().find(|group| group.contains(&active));
+    let panes = group
+        .filter(|group| rect.width() >= group.len() as f32 * 100.0)
+        .map_or(std::slice::from_ref(&active), Vec::as_slice);
+    let width = rect.width() / panes.len() as f32;
+    for (index, id) in panes.iter().enumerate() {
+        let left = rect.left() + index as f32 * width;
+        let area = Rect::from_min_size(pos2(left, rect.top()), vec2(width, rect.height()));
+        if ui.rect_contains_pointer(area) && ui.input(|i| i.pointer.primary_pressed()) {
+            state.terminal_manager.switch(*id);
+            state.terminal_focused = true;
+            state.editor_focused = false;
+        }
+        if options.selected_terminal != state.terminal_manager.active_id() {
+            state.terminal_selection = None;
+            state.terminal_selecting = false;
+            options.selected_terminal = state.terminal_manager.active_id();
+        }
+        grid(state, ui, area, *id);
+        if index != 0 {
+            ui.painter().vline(
+                left + 0.5,
+                area.y_range(),
+                Stroke::new(1.0_f32, state.palette.panel_border),
+            );
+        }
+    }
+}
+
+fn tabs(state: &VsrAppState, ui: &mut Ui, rect: Rect) -> Option<Command> {
+    let p = &state.palette;
+    ui.painter().vline(rect.left() + 0.5, rect.y_range(), Stroke::new(1.0_f32, p.panel_border));
+    let mut tabs = ui.new_child(egui::UiBuilder::new().id_salt("terminal_tabs").max_rect(rect));
+    tabs.set_clip_rect(rect.intersect(ui.clip_rect()));
+    let mut command = None;
+    ScrollArea::vertical().auto_shrink([false, false]).show_rows(
+        &mut tabs,
+        22.0,
+        state.terminal_manager.len(),
+        |ui, rows| {
+            for tab in &state.terminal_manager.tabs()[rows] {
+                let active = state.terminal_manager.active_id() == Some(tab.id);
+                let (rect, response) =
+                    ui.allocate_exact_size(vec2(ui.available_width(), 22.0), Sense::click());
+                let hovered = ui.rect_contains_pointer(rect);
+                let fg = if active { p.list_active_selection_fg } else { p.foreground };
+                if active {
+                    ui.painter().rect_filled(rect, 0, p.list_active_selection_bg);
+                    ui.painter().vline(
+                        rect.left() + 0.5,
+                        rect.y_range(),
+                        Stroke::new(1.0_f32, p.accent),
+                    );
+                } else if hovered {
+                    ui.painter().rect_filled(rect, 0, p.list_hover_bg);
+                }
+                let center = rect.left_center() + vec2(16.0, 0.0);
+                icons::codicon(ui.painter(), center, '\u{ea85}', 16.0, fg);
+                let right = if hovered { rect.right() - 46.0 } else { rect.right() - 4.0 };
+                ui.painter_at(rect.with_max_x(right)).text(
+                    center + vec2(13.0, 0.0),
+                    Align2::LEFT_CENTER,
+                    name(tab),
+                    FontId::proportional(13.0),
+                    fg,
+                );
+                if response.clicked() {
+                    command = Some(Command::Switch(tab.id));
+                }
+                if response.middle_clicked() {
+                    command = Some(Command::Kill(tab.id));
+                }
+                if hovered {
+                    ui.push_id(tab.id, |ui| {
+                        let kill = Rect::from_center_size(
+                            rect.right_center() - vec2(13.0, 0.0),
+                            vec2(20.0, 20.0),
+                        );
+                        if icon(ui, p, kill, '\u{ea81}', "Kill Terminal").clicked() {
+                            command = Some(Command::Kill(tab.id));
+                        }
+                        if icon(
+                            ui,
+                            p,
+                            kill.translate(vec2(-22.0, 0.0)),
+                            '\u{eb56}',
+                            "Split Terminal",
+                        )
+                        .clicked()
+                        {
+                            command = Some(Command::Split(tab.id));
+                        }
+                    });
+                }
+            }
+        },
+    );
+    command
+}
+
+fn grid(state: &mut VsrAppState, ui: &Ui, grid_rect: Rect, id: TerminalId) {
+    let p = &state.palette;
+    let active = state.terminal_manager.active_id() == Some(id);
+    let resp = ui.interact(grid_rect, ui.id().with(id), Sense::click_and_drag());
+    let term_font_size = state.settings.terminal_integrated_font_size.clamp(9.0, 28.0);
+    let font_id = FontId::monospace(term_font_size);
+    let cell_w = ui.fonts(|f| f.glyph_width(&font_id, 'M')).max(term_font_size * 0.56);
+    let cell_h = (term_font_size * 1.32).round();
+    // Sync PTY dimensions to grid pixel area
+    let cols = ((grid_rect.width() - 16.0) / cell_w).floor().max(10.0) as u16;
+    let rows = ((grid_rect.height() - 8.0) / cell_h).floor().max(3.0) as u16;
+    if active {
+        state.terminal_last_size = (rows, cols);
+    }
+    let Some(tab) = state.terminal_manager.get(id) else { return };
+    if tab.session.size() != (rows, cols) {
+        let _ = tab.session.resize(rows, cols);
+    }
+
+    let painter = ui.painter_at(grid_rect);
+    painter.rect_filled(grid_rect, CornerRadius::ZERO, p.terminal_bg);
+
+    let mut copy_text_out: Option<String> = None;
+
+    {
+        // Mouse-wheel scrollback
+        if ui.rect_contains_pointer(grid_rect) {
+            let wheel = ui.input(|i| i.smooth_scroll_delta.y);
+            if wheel.abs() > 1.0 {
+                let delta_lines = (wheel / cell_h).round() as isize;
+                let cur = tab.session.scrollback() as isize;
+                let next = (cur + delta_lines).max(0) as usize;
+                tab.session.set_scrollback(next);
+            }
+        }
+
+        let origin = pos2(grid_rect.left() + 12.0, grid_rect.top() + 4.0);
+
+        // Pointer drag selection inside terminal grid
+        if active && resp.drag_started() {
+            if let Some(ptr) = resp.interact_pointer_pos() {
+                let c = ((ptr.x - origin.x) / cell_w).floor().clamp(0.0, cols as f32) as u16;
+                let r = ((ptr.y - origin.y) / cell_h).floor().clamp(0.0, rows as f32) as u16;
+                state.terminal_selection =
+                    Some(crate::state::TerminalSelection { anchor: (r, c), head: (r, c) });
+                state.terminal_selecting = true;
+            }
+        } else if resp.dragged() && state.terminal_selecting {
+            if let (Some(sel), Some(ptr)) =
+                (&mut state.terminal_selection, resp.interact_pointer_pos())
+            {
+                let c = ((ptr.x - origin.x) / cell_w).floor().clamp(0.0, cols as f32) as u16;
+                let r = ((ptr.y - origin.y) / cell_h).floor().clamp(0.0, rows as f32) as u16;
+                sel.head = (r, c);
+            }
+        } else if resp.drag_stopped() {
+            state.terminal_selecting = false;
+        } else if active && resp.clicked() {
+            state.terminal_selection = None;
+        }
+
+        let snap = tab.session.snapshot();
+        let default_fg = color32_to_rgb(p.terminal_fg);
+        let default_bg = color32_to_rgb(p.terminal_bg);
+        let sel_opt = state.terminal_selection.filter(|_| active);
+
+        for r in 0..snap.rows {
+            let y = origin.y + (r as f32) * cell_h;
+            if y > grid_rect.bottom() {
+                break;
+            }
+            for c in 0..snap.cols {
+                let Some(cell) = snap.cell(r, c) else {
+                    continue;
+                };
+                if cell.is_wide_continuation {
+                    continue;
+                }
+                let x = origin.x + (c as f32) * cell_w;
+                if x > grid_rect.right() {
+                    break;
+                }
+                if cell.ch == ' '
+                    && !cell.underline
+                    && !cell.inverse
+                    && cell.bg == vsr_terminal::TerminalColor::Default
+                    && sel_opt.is_none()
+                {
+                    continue;
+                }
+                let (mut fg_rgb, mut bg_rgb) =
+                    (cell.fg.to_rgb(default_fg), cell.bg.to_rgb(default_bg));
+                if cell.inverse {
+                    std::mem::swap(&mut fg_rgb, &mut bg_rgb);
+                }
+                let fg = Color32::from_rgb(fg_rgb[0], fg_rgb[1], fg_rgb[2]);
+                let bg = Color32::from_rgb(bg_rgb[0], bg_rgb[1], bg_rgb[2]);
+
+                if sel_opt.is_some_and(|s| s.contains(r, c)) {
+                    let cell_rect = Rect::from_min_size(pos2(x, y), vec2(cell_w + 0.5, cell_h));
+                    painter.rect_filled(cell_rect, CornerRadius::ZERO, p.editor_selection_bg);
+                } else if bg != p.terminal_bg {
+                    let cell_rect = Rect::from_min_size(pos2(x, y), vec2(cell_w + 0.5, cell_h));
+                    painter.rect_filled(cell_rect, CornerRadius::ZERO, bg);
+                }
+                if cell.ch != ' ' && cell.ch != '\0' {
+                    let mut buf = [0u8; 4];
+                    let s = cell.ch.encode_utf8(&mut buf);
+                    painter.text(
+                        pos2(x, y + cell_h * 0.5),
+                        Align2::LEFT_CENTER,
+                        s,
+                        font_id.clone(),
+                        fg,
+                    );
+                }
+                if cell.underline {
+                    painter.line_segment(
+                        [pos2(x, y + cell_h - 1.5), pos2(x + cell_w, y + cell_h - 1.5)],
+                        Stroke::new(1.0_f32, fg),
+                    );
+                }
+            }
+        }
+
+        // Scrollback indicator pill when scrolled up
+        if snap.scrollback_offset > 0 {
+            let badge = Rect::from_min_size(
+                pos2(grid_rect.right() - 104.0, grid_rect.top() + 6.0),
+                vec2(96.0, 18.0),
+            );
+            painter.rect_filled(badge, CornerRadius::same(4), p.accent.linear_multiply(0.85));
+            painter.text(
+                badge.center(),
+                Align2::CENTER_CENTER,
+                format!("+{:} lines", snap.scrollback_offset),
+                FontId::proportional(10.5),
+                p.accent_foreground,
+            );
+        }
+
+        // Cursor block (only when viewing live bottom)
+        if snap.cursor_visible && snap.alive && snap.scrollback_offset == 0 {
+            let (cr, cc) = snap.cursor;
+            let cx = origin.x + (cc as f32) * cell_w;
+            let cy = origin.y + (cr as f32) * cell_h;
+            let crect = Rect::from_min_size(pos2(cx, cy), vec2(cell_w, cell_h));
+            if active && state.terminal_focused {
+                painter.rect_filled(
+                    crect,
+                    CornerRadius::ZERO,
+                    p.terminal_cursor.linear_multiply(0.75),
+                );
+            } else {
+                painter.rect_stroke(
+                    crect,
+                    CornerRadius::ZERO,
+                    Stroke::new(1.0_f32, p.terminal_cursor),
+                    egui::StrokeKind::Inside,
+                );
+            }
+        }
+
+        // Forward keyboard events to live PTY when focused
+        if active && state.terminal_focused && matches!(state.overlay, crate::state::Overlay::None)
+        {
+            let events = ui.input(|i| i.events.clone());
+            for ev in events {
+                if let Event::Key { key: Key::C, pressed: true, modifiers, .. } = &ev {
+                    if (modifiers.ctrl || modifiers.command) && modifiers.shift {
+                        if let Some(sel) = state.terminal_selection {
+                            copy_text_out = Some(extract_terminal_selection(&snap, sel));
+                        }
+                        continue;
+                    }
+                }
+                if let Event::Key { key: Key::V, pressed: true, modifiers, .. } = &ev {
+                    if (modifiers.ctrl || modifiers.command) && modifiers.shift {
+                        if let Some(clip) = crate::actions::read_from_clipboard() {
+                            let payload = vsr_terminal::wrap_paste(&clip, snap.bracketed_paste());
+                            let _ = tab.session.write_bytes(&payload);
+                        }
+                        continue;
+                    }
+                }
+                if let Event::Paste(text) = &ev {
+                    let payload = vsr_terminal::wrap_paste(text, snap.bracketed_paste());
+                    let _ = tab.session.write_bytes(&payload);
+                    continue;
+                }
+                if let Some(bytes) = encode_terminal_event(&ev, snap.application_cursor()) {
+                    if tab.session.scrollback() > 0 {
+                        tab.session.set_scrollback(0);
+                    }
+                    let _ = tab.session.write_bytes(&bytes);
+                }
+            }
+        }
+    }
+    if let Some(text) = copy_text_out {
+        crate::actions::copy_to_clipboard(ui.ctx(), &text);
+    }
+}
+
+fn extract_terminal_selection(
+    snap: &vsr_terminal::TerminalSnapshot,
+    sel: crate::state::TerminalSelection,
+) -> String {
+    let ((sr, sc), (er, ec)) = sel.ordered();
+    let mut lines = Vec::new();
+    for r in sr..=er.min(snap.rows.saturating_sub(1)) {
+        let col_start = if r == sr { sc } else { 0 };
+        let col_end = if r == er { ec } else { snap.cols.saturating_sub(1) };
+        let mut line = String::new();
+        for c in col_start..=col_end.min(snap.cols.saturating_sub(1)) {
+            if let Some(cell) = snap.cell(r, c) {
+                if !cell.is_wide_continuation {
+                    line.push(cell.ch);
+                }
+            }
+        }
+        lines.push(line.trim_end().to_owned());
+    }
+    lines.join("\n")
+}
+
+fn encode_terminal_event(ev: &Event, app_cursor_mode: bool) -> Option<Vec<u8>> {
+    use vsr_terminal::{encode_key_event, TerminalKey, TerminalKeyMods};
+    match ev {
+        Event::Text(text) => {
+            if text.is_empty() {
+                None
+            } else {
+                Some(text.as_bytes().to_vec())
+            }
+        }
+        Event::Key { key, pressed: true, modifiers, .. } => {
+            if (modifiers.ctrl || modifiers.command) && *key == Key::Backtick {
+                return None; // reserved for toggle terminal
+            }
+            let mods = TerminalKeyMods::new(
+                modifiers.ctrl || modifiers.command,
+                modifiers.alt,
+                modifiers.shift,
+            );
+            let tkey = match key {
+                Key::Enter => TerminalKey::Enter,
+                Key::Backspace => TerminalKey::Backspace,
+                Key::Tab if modifiers.shift => TerminalKey::BackTab,
+                Key::Tab => TerminalKey::Tab,
+                Key::Escape => TerminalKey::Escape,
+                Key::ArrowUp => TerminalKey::Up,
+                Key::ArrowDown => TerminalKey::Down,
+                Key::ArrowRight => TerminalKey::Right,
+                Key::ArrowLeft => TerminalKey::Left,
+                Key::Home => TerminalKey::Home,
+                Key::End => TerminalKey::End,
+                Key::Insert => TerminalKey::Insert,
+                Key::Delete => TerminalKey::Delete,
+                Key::PageUp => TerminalKey::PageUp,
+                Key::PageDown => TerminalKey::PageDown,
+                Key::F1 => TerminalKey::F(1),
+                Key::F2 => TerminalKey::F(2),
+                Key::F3 => TerminalKey::F(3),
+                Key::F4 => TerminalKey::F(4),
+                Key::F5 => TerminalKey::F(5),
+                Key::F6 => TerminalKey::F(6),
+                Key::F7 => TerminalKey::F(7),
+                Key::F8 => TerminalKey::F(8),
+                Key::F9 => TerminalKey::F(9),
+                Key::F10 => TerminalKey::F(10),
+                Key::F11 => TerminalKey::F(11),
+                Key::F12 => TerminalKey::F(12),
+                k if mods.ctrl || mods.alt => {
+                    let ch = k.name().chars().next()?;
+                    if k.name().len() == 1 {
+                        TerminalKey::Char(ch.to_ascii_lowercase())
+                    } else {
+                        return None;
+                    }
+                }
+                _ => return None,
+            };
+            let bytes = encode_key_event(tkey, mods, app_cursor_mode);
+            (!bytes.is_empty()).then_some(bytes)
+        }
+        _ => None,
+    }
+}
