@@ -71,7 +71,7 @@ pub fn show(state: &mut VsrAppState, ui: &mut Ui) {
     let ui = &mut pane;
 
     if !page.doc.raw {
-        page.search(ui, p);
+        page.search(ui, p, page.doc.path == user);
     }
     page.toolbar(ui, p, &user, workspace.as_deref());
     if let Some(err) = page.doc.error.clone() {
@@ -85,11 +85,18 @@ pub fn show(state: &mut VsrAppState, ui: &mut Ui) {
     let next = if page.doc.raw {
         page.raw_editor(ui, p, state.vscode_settings_detected.as_deref(), save)
     } else {
-        page.list(ui, p, &state.extensions).map(|(key, value)| page.doc.edit(key, value))
+        page.list(ui, p, &state.extensions, page.doc.path == user)
+            .map(|(key, value)| page.doc.edit(key, value))
     };
     if let Some(result) = next {
+        let old_mode = page.doc.overrides.get("update.mode").cloned();
         match result.and_then(|text| page.doc.save(&user, workspace.as_deref(), text)) {
             Ok(settings) => {
+                if page.doc.path == user
+                    && page.doc.overrides.get("update.mode") != old_mode.as_ref()
+                {
+                    crate::updates::settings_changed(ui.ctx());
+                }
                 let settings = state.workspace_settings().unwrap_or(settings);
                 let theme = settings.workbench_color_theme.clone();
                 state.settings = settings;
@@ -140,7 +147,7 @@ impl Page {
         self.top = true;
     }
 
-    fn search(&mut self, ui: &mut Ui, p: &ThemePalette) {
+    fn search(&mut self, ui: &mut Ui, p: &ThemePalette, user_scope: bool) {
         let search_id = ui.id().with("search");
         let focused = ui.memory(|m| m.has_focus(search_id));
         let stroke = if focused { p.focus_border } else { p.input_border };
@@ -177,6 +184,7 @@ impl Page {
                         let query = self.query.trim().to_lowercase();
                         let n = SETTINGS
                             .iter()
+                            .filter(|s| user_scope || s.key != "update.mode")
                             .filter(|s| s.matches(&query, self.group, &self.doc.overrides))
                             .count();
                         ui.add_sized(
@@ -315,6 +323,7 @@ impl Page {
         ui: &mut Ui,
         p: &ThemePalette,
         extensions: &vsr_lsp::ExtensionRegistry,
+        user_scope: bool,
     ) -> Option<(&'static str, Option<Value>)> {
         let mut body = ui.available_rect_before_wrap();
         let query = self.query.trim().to_lowercase();
@@ -385,6 +394,9 @@ impl Page {
             ui.add_space(7.);
             let mut empty = true;
             for setting in SETTINGS {
+                if setting.key == "update.mode" && !user_scope {
+                    continue;
+                }
                 if !setting.matches(&query, self.group, &self.doc.overrides) {
                     continue;
                 }
@@ -518,6 +530,8 @@ fn control(
         Kind::Theme | Kind::Choice(_) => {
             let selected = value.as_str().unwrap_or(if s.key == "window.restoreWindows" {
                 "none"
+            } else if s.key == "update.mode" {
+                "default"
             } else if s.key == "files.hotExit" {
                 "onExit"
             } else {

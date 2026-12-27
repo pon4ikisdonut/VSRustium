@@ -45,6 +45,7 @@ pub struct VsrApp {
     saved_session: u64,
     last_checkpoint: Instant,
     autosave: autosave::Tracker,
+    updates: crate::updates::Controller,
 }
 
 impl VsrApp {
@@ -122,6 +123,7 @@ impl VsrApp {
             saved_session: 0,
             last_checkpoint: Instant::now(),
             autosave: autosave::Tracker::default(),
+            updates: crate::updates::Controller::default(),
         }
     }
 
@@ -624,6 +626,9 @@ impl eframe::App for VsrApp {
         });
 
         // Floating overlays (Command Palette, Quick Open, Theme Picker, Modals)
+        if self.desktop {
+            self.updates.update(&mut self.state, ctx);
+        }
         overlays::show(&mut self.state, ctx);
         if cfg!(any(target_os = "windows", target_os = "linux")) {
             resize_window_at_edge(ctx);
@@ -648,6 +653,7 @@ impl eframe::App for VsrApp {
     }
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        self.updates = crate::updates::Controller::default();
         if self.state.hot_exit_enabled && self.session_root.as_ref() == self.state.workspace_id() {
             let result = if self.state.should_quit && self.state.has_dirty_tabs() {
                 crate::session::discard(&self.state)

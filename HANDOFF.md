@@ -6,7 +6,7 @@ On dev, set an absolute `VSRUSTIUM_USER_DATA_DIR` for isolated GUI and test runs
 
 ## Start here
 
-**Next task: application updates.** Implement [U1 in TODO.md](TODO.md#u1--detect-updates-and-show-the-offer) first. The requested end state is automatic background detection and a one-click offer to download, verify and install a new version while protecting open work. Application updates have only been planned. Neither main nor v0.1.6 contains this updater. Open VSX installs editor extensions and is independent of updating VSRustium.
+**Next update task: verified distribution.** Dev implements U1 in `vsr-app/src/updates.rs` with `updates/policy.rs`, `updates/transport.rs` and fixture tests. It checks GitHub Releases via system curl, without invoking an installer. A manual release link is the final action. Never install from unsigned metadata. U2–U5 require an authenticated manifest, a signing process controlled by the maintainer, and platform-specific rollback tests. Open VSX is independent of application updates.
 
 The product is a native Rust workbench inspired by VS Code, designed for responsive daily editing with low resource usage. Prioritize working behavior, close visual correspondence, accessibility and data safety. Keep AI chat, Copilot, agents, AI completion and related UI out of the application. Normal language tools, debugging and snippets remain in scope. Parallel development agents are welcome.
 
@@ -72,11 +72,11 @@ git diff --check
 - Node.js 20+ is needed for the CommonJS host. External language servers, debug adapters, Docker and SSH tools are separate dependencies. A green Rust run does not mean they were all available.
 - For a real launch use `cargo run -p vsr-app --locked -- .` or pass a local `.code-workspace` path. Use `--new-window` to suppress automatic project restoration. For visual checks run `cargo run -p vsr-app --example workbench_snapshot -- /tmp/vsr-editor.png editor 1360 840` on a display. Repeat at 640×420. Snapshot mode captures the framebuffer and ignores interaction. Exercise keyboard, focus and mouse behavior separately.
 
-## Proposed first implementation pass
+## Application updates on dev
 
-Start with isolated tests for version selection and the update notification. Keep installation behind verified release metadata. All items in this section are future work.
+The desktop shell owns startup scheduling and cancellation. The settings editor exposes `update.mode` only for User. Check and offer locks, ETag, a bounded cache, suppression and backoff live under `data/updates-v1`. Run `cargo test --locked -p vsr-app updates::`. Set `VSRUSTIUM_TEST_RELEASE_API=1` only for an explicit live metadata test. The next steps build on this boundary.
 
-1. **Model and transport.** Add `updates.rs` to `vsr-app`, register it in `lib.rs` and use injected time and fixture responses. Model idle, checking, current, available, deferred, downloading, verifying, ready, installing and recoverable failure. Ensure background jobs can be cancelled and old replies cannot overwrite newer state. Enforce one active check per installation.
+1. **Model and transport.** Preserve injected time and fixture responses when extending the state machine to download, verification, installation and recovery. Closing a window cancels its request.
 2. **User policy.** Look at `vsr-core/src/paths.rs` and `vsr-config/src/settings.rs`. Keep the update mode, skipped version, last check and backoff per user. Do not let a repository's settings choose the update source, signing key or installer. Avoid network calls during construction of test state, smoke mode and CLI version checks.
 3. **Workbench.** Trace `vsr-core/src/command.rs`, `vsr-app/src/actions.rs`, `ui/title_bar.rs`, `ui/settings_view.rs`, `app.rs` and `state.rs`. Wire a Help menu action, palette entry, settings and a nonblocking offer. Use the existing background Marketplace polling pattern for UI handoff. Keep notifications actionable after closing a panel.
 4. **Distribution.** Independently address the version divergence and release manifest described below. Publish authenticated metadata only after platform artifacts have been verified. A release can be visible before the Windows archive is attached. Until installation is supported, show a truthful link to the release.

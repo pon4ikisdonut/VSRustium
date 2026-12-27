@@ -25,7 +25,7 @@ pub(super) struct Setting {
 impl Setting {
     pub fn group(&self) -> usize {
         match self.key.split('.').next() {
-            Some("workbench" | "window") => 2,
+            Some("workbench" | "window" | "update") => 2,
             Some("files") => 3,
             Some("terminal") => 4,
             _ => 1,
@@ -63,6 +63,13 @@ const fn item(
 }
 
 pub(super) const SETTINGS: &[Setting] = &[
+    item(
+        "update.mode",
+        "Update: Mode",
+        "Check GitHub for stable releases daily (default), on request (manual), or never (none). Only your User settings control updates.",
+        Choice(&["default", "manual", "none"]),
+        false,
+    ),
     item(
         "workbench.localHistory.enabled",
         "Workbench › Local History: Enabled",

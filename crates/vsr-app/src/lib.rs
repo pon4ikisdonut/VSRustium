@@ -27,6 +27,7 @@ mod tasks;
 mod testing;
 pub mod theme;
 pub mod ui;
+mod updates;
 
 pub use app::VsrApp;
 pub use log_buffer::{LogBuffer, LogEntry, LogLevel, OutputLogLayer};

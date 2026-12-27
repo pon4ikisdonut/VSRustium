@@ -245,6 +245,7 @@ const MENUS: &[(&str, Key, &[Item])] = &[
             Command("Welcome", "workbench.action.showWelcomePage", ""),
             Command("Show All Commands", "workbench.action.showCommands", "F1"),
             Separator,
+            Command("Check for Updates...", "update.checkForUpdate", ""),
             Command("About", "workbench.action.showAboutDialog", ""),
         ],
     ),

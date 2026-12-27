@@ -122,6 +122,7 @@ pub fn builtin_commands() -> Vec<CommandDescriptor> {
             Some("Ctrl+Shift+P")
         ),
         cmd!("workbench.action.showWelcomePage", "Welcome", Some("Help"), None),
+        cmd!("update.checkForUpdate", "Check for Updates...", Some("Help"), None),
         cmd!("workbench.action.openRecent", "Open Recent...", Some("File"), Some("Ctrl+R")),
         cmd!(
             "workbench.action.reopenClosedEditor",

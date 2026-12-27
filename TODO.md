@@ -10,14 +10,14 @@ The goal is a fast native Rust editor for everyday use with familiar VS Code wor
 
 ### U1 — Detect updates and show the offer
 
-- [ ] Add a testable update model in `crates/vsr-app/src/updates.rs` with a transport abstraction, mock clock, persisted per-user state and typed events. Keep network and filesystem work off the UI thread. Poll completion in `app.rs` and request repaints only as needed.
-- [ ] Read the installed version from Cargo package metadata. Compare with SemVer, including the 0.1.9 to 0.1.10 boundary. Strip one optional tag prefix `v`. Reject malformed versions, drafts, prereleases, equal versions and downgrades.
-- [ ] Check the project's GitHub Releases endpoint over HTTPS. Only published stable releases qualify. Never use branch heads, Actions artifacts or workspace-provided URLs. Handle a published release whose Windows assets are still uploading. Retry later without permanently skipping that release.
-- [ ] Add a user-only `update.mode` setting with `default` (automatic check), `manual` and `none`. Propose a 24-hour interval, a short delay after first paint, a shared per-user check lock, ETag caching, timeouts, rate-limit backoff and an offline path. Respect disabled checks. No traffic during tests, smoke checks or version queries.
-- [ ] Register **Help → Check for Updates…** and the same Command Palette action. Manual checks report up-to-date, skipped, unavailable, disabled and offline states. Avoid recurring background error popups. Never send open file names, workspace paths or document contents.
-- [ ] Show the offer in a nonblocking notification. Allow viewing release notes as untrusted text, postponing and skipping just that version. A manual check can show a skipped version. Deduplicate offers across windows.
+- [x] Add a testable update model in `crates/vsr-app/src/updates.rs` with a transport abstraction, mock clock, persisted per-user state and typed events. Keep network and filesystem work off the UI thread. Poll completion in `app.rs` and request repaints only as needed.
+- [x] Read the installed version from Cargo package metadata. Compare with SemVer, including the 0.1.9 to 0.1.10 boundary. Strip one optional tag prefix `v`. Reject malformed versions, drafts, prereleases, equal versions and downgrades.
+- [x] Check the project's GitHub Releases endpoint over HTTPS. Only published stable releases qualify. Never use branch heads, Actions artifacts or workspace-provided URLs. Handle a published release whose Windows assets are still uploading. Retry later without permanently skipping that release.
+- [x] Add a user-only `update.mode` setting with `default` (automatic check), `manual` and `none`. Use a 24-hour interval, a short delay after first paint, a shared per-user check lock, ETag caching, timeouts, rate-limit backoff and an offline path. Respect disabled checks. No traffic during tests, smoke checks or version queries.
+- [x] Register **Help → Check for Updates…** and the same Command Palette action. Manual checks report up-to-date, skipped, unavailable, disabled and offline states. Avoid recurring background error popups. Never send open file names, workspace paths or document contents.
+- [x] Show the offer in a nonblocking notification. Allow viewing release notes as untrusted text, postponing and skipping just that version. A manual check can show a skipped version. Deduplicate offers across windows.
 
-**First mergeable change.** Ship the check, settings, notification, release page link and mock tests together. Until U2–U4 are complete, label the action **View Release**. Keep the installation task open until it works end to end.
+**Implemented on dev.** The check, settings, notification, release page link and fixture tests are in place. The action is **View Release**. Installation remains open pending U2–U5.
 
 ### U2 — Publish trustworthy releases
 
