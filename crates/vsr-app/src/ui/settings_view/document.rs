@@ -168,8 +168,9 @@ impl Document {
             if !found {
                 let comma =
                     if expected.as_object().is_some_and(|o| o.is_empty()) { "" } else { "," };
-                let newline = if text[start..].starts_with('\n') { "" } else { "\n" };
-                text.insert_str(start, &format!("\n    \"{key}\": {value}{comma}{newline}"));
+                let eol = if text.contains("\r\n") { "\r\n" } else { "\n" };
+                let newline = if text[start..].starts_with(eol) { "" } else { eol };
+                text.insert_str(start, &format!("{eol}    \"{key}\": {value}{comma}{newline}"));
             }
             expected[key] = value;
         } else if let Some(map) = expected.as_object_mut() {
@@ -180,6 +181,20 @@ impl Document {
             "Cannot safely edit this key. Open settings.json."
         );
         Ok(text)
+    }
+
+    /// Build the entire import first. The caller swaps this in only after
+    /// validating both files under their locks and committing a single write.
+    pub(super) fn edit_user_keys(&self, changes: &serde_json::Map<String, Value>) -> Result<Self> {
+        ensure!(self.scope == Scope::User && !self.dirty(), "Save the User settings draft first.");
+        let mut next = self.clone();
+        for (key, value) in changes {
+            next.source = next.edit(key, Some(value.clone()))?;
+            next.overrides = parse_jsonc_value(&next.source)?;
+        }
+        next.draft.clone_from(&next.source);
+        next.values = serde_json::to_value(next.resolved(&next.path, &next.overrides)?)?;
+        Ok(next)
     }
 }
 

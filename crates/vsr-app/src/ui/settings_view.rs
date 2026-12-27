@@ -1,6 +1,7 @@
 //! Interactive settings editor. Edits are saved to the selected scope only.
 mod catalog;
 mod document;
+mod sync;
 
 use crate::folder_settings::Scope;
 use egui::{vec2, Align, Align2, FontId, Layout, Rect, RichText, ScrollArea, Sense, Stroke, Ui};
@@ -21,6 +22,7 @@ struct Page {
     query: String,
     group: usize,
     top: bool,
+    sync: Option<sync::Panel>,
 }
 
 /// A saved workspace owns its "settings" member. In an unsaved multi-folder
@@ -112,6 +114,9 @@ pub fn show(state: &mut VsrAppState, ui: &mut Ui) {
         };
         page.load_scope(&path, &scopes);
     }
+    if page.tab != tab || open_user_json {
+        page.sync = None;
+    }
     page.tab = tab;
     if open_user_json {
         page.switch_scope(&scopes.user, &scopes);
@@ -140,6 +145,23 @@ pub fn show(state: &mut VsrAppState, ui: &mut Ui) {
     pane.visuals_mut().widgets.inactive.weak_bg_fill = p.input_bg;
     pane.visuals_mut().widgets.inactive.bg_stroke = Stroke::new(1.0_f32, p.input_border);
     let ui = &mut pane;
+
+    if let Some(mut panel) = page.sync.take() {
+        match panel.show(ui, state, &mut page.doc) {
+            sync::Outcome::Stay => page.sync = Some(panel),
+            sync::Outcome::Close => {}
+            sync::Outcome::Applied { imported, message } => {
+                if imported {
+                    state.reload_workspace_settings();
+                    crate::theme::apply_egui_visuals(ui.ctx(), &state.palette);
+                }
+                state.toast(vsr_core::NotificationLevel::Info, message);
+                ui.ctx().request_repaint();
+            }
+        }
+        ui.data_mut(|d| d.insert_temp(id, page));
+        return;
+    }
 
     if !page.doc.raw {
         page.search(ui, p);
@@ -213,6 +235,7 @@ impl Page {
     }
 
     fn load_scope(&mut self, path: &Path, scopes: &Scopes<'_>) {
+        self.sync = None;
         if self.doc.dirty() {
             self.drafts.insert(self.doc.path.clone(), std::mem::take(&mut self.doc));
         }
@@ -355,9 +378,10 @@ impl Page {
                 } else {
                     self.label(name, &self.doc.path)
                 };
+                let tools = if self.doc.scope == Scope::User && !self.doc.raw { 100. } else { 34. };
                 egui::ComboBox::from_id_salt("scope")
                     .selected_text(title)
-                    .width((ui.available_width() - 34.).clamp(54., 260.))
+                    .width((ui.available_width() - tools).clamp(54., 260.))
                     .truncate()
                     .show_ui(ui, |ui| {
                         if compact {
@@ -398,6 +422,20 @@ impl Page {
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 if !self.doc.raw && icon(ui, p, '\u{eae9}', "Open Settings (JSON)", false) {
                     self.doc.raw = true;
+                }
+                if self.doc.scope == Scope::User
+                    && !self.doc.raw
+                    && ui
+                        .add_enabled(
+                            !self.doc.dirty() && self.doc.error.is_none(),
+                            egui::Button::new("Sync…"),
+                        )
+                        .on_hover_text(
+                            "Settings Sync — compare editor preferences with your own file",
+                        )
+                        .clicked()
+                {
+                    self.sync = Some(sync::Panel::default());
                 }
             });
         });

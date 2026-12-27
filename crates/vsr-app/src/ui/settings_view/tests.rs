@@ -75,7 +75,7 @@ fn theme_updates_existing_workspace_override_unless_its_draft_is_dirty() -> Resu
     Ok(())
 }
 
-fn click(ctx: &Context, state: &mut VsrAppState, width: f32, label: &str) {
+pub(super) fn click(ctx: &Context, state: &mut VsrAppState, width: f32, label: &str) {
     let mut frame = |events| {
         let input = RawInput {
             screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(width, 780.))),
