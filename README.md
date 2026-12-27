@@ -98,6 +98,8 @@ These four workflows each earn half a point. Build the current branch to try the
 
 Generated tests, custom Rust harnesses, nonstandard module layouts and some doctest filters can limit discovery or navigation. Third-party adapters, coverage and test debugging are still unavailable.
 
+**Extension recommendations** — Open Extensions and enter `@recommended` to see suggestions from `.vscode/extensions.json` in each folder and from the saved workspace's `extensions` section. Each suggestion shows its source. Already installed packages and IDs in `unwantedRecommendations` are hidden. Choose **Search Open VSX** to look up an ID. Discovery is local and never installs or runs a package.
+
 **Extension installation and updates** — Choose **Extensions → Browse Marketplace** to search Open VSX with system `curl` or choose **Install from VSIX** for a local archive. Online searches and explicit update checks send the query or extension ID to Open VSX. Registry downloads require a matching SHA-256 checksum. This detects a corrupted download but cannot authenticate a publisher. Signature verification and automatic updates are unavailable.
 
 On `dev`, select a VSRustium-managed extension to **Disable**, **Enable**, **Uninstall** or **Check for Updates**. Review replacements before applying. Stop an active extension host in every window before changing its package. An update keeps a disabled package disabled. The original directory is restored if the replacement cannot be moved into place, with a recovery path reported if restoration itself fails. External VS Code installations are read-only. Running CommonJS code always requires separate approval and uses your account permissions.

@@ -1,3 +1,5 @@
+mod recommendations;
+
 use egui::{Align2, FontId, Key, TextEdit};
 use vsr_lsp::{ExtensionSource, InstalledExtension};
 
@@ -13,9 +15,6 @@ use crate::{
 pub(super) fn show_extensions(state: &mut VsrAppState, ui: &mut Ui) {
     let p = state.palette.clone();
     ui.spacing_mut().item_spacing.y = 0.0;
-    if ui.button("Browse Marketplace...").clicked() {
-        crate::actions::open_overlay(state, crate::state::Overlay::Marketplace);
-    }
     let mut refresh = false;
     let mut focus = false;
     header_bar(ui, &p, "EXTENSIONS", |ui| {
@@ -38,6 +37,10 @@ pub(super) fn show_extensions(state: &mut VsrAppState, ui: &mut Ui) {
                 crate::host::pick(state);
             }
             if ui.button("Focus Search").clicked() {
+                focus = true;
+            }
+            if ui.button("Show Recommended Extensions").clicked() {
+                state.extensions_query = "@recommended".to_owned();
                 focus = true;
             }
         });
@@ -73,7 +76,7 @@ pub(super) fn show_extensions(state: &mut VsrAppState, ui: &mut Ui) {
     let search = ui.put(
         field,
         TextEdit::singleline(&mut state.extensions_query)
-            .hint_text(RichText::new("Search Local Extensions").size(13.0).color(p.muted_fg))
+            .hint_text(RichText::new("Search Extensions").size(13.0).color(p.muted_fg))
             .frame(false)
             .vertical_align(egui::Align::Center)
             .margin(egui::Margin::symmetric(6, 0))
@@ -91,17 +94,46 @@ pub(super) fn show_extensions(state: &mut VsrAppState, ui: &mut Ui) {
         }
     }
     controls::focus_border(ui, &p, field, search.has_focus());
-    ui.add_space(10.0);
+    let changed = search.changed() || focus || refresh;
+    search.on_hover_text("Filter installed and recommended extensions. Try @recommended, @installed or @id:publisher.name.");
+    ui.add_space(6.);
+    egui::Frame::new().inner_margin(egui::Margin::symmetric(12, 0)).show(ui, |ui| {
+        let label = RichText::new("Browse Marketplace…").color(p.accent_foreground).size(13.);
+        if ui
+            .add_sized([ui.available_width(), 24.], egui::Button::new(label).fill(p.accent))
+            .clicked()
+        {
+            crate::actions::open_overlay(state, crate::state::Overlay::Marketplace);
+        }
+    });
+    ui.add_space(8.);
 
+    let mut list = ScrollArea::vertical().auto_shrink([false, false]);
+    if changed {
+        list = list.vertical_scroll_offset(0.0);
+    }
+    list.show(ui, |ui| {
+        let query = state.extensions_query.trim().to_ascii_lowercase();
+        let only = recommendations::only(&query);
+        if !only {
+            installed(state, ui, &p, refresh);
+        }
+        if let Some(id) = recommendations::show(state, ui, &query, refresh) {
+            marketplace::lookup(state, ui.ctx(), &id);
+        }
+    });
+}
+
+fn installed(state: &mut VsrAppState, ui: &mut Ui, p: &ThemePalette, refresh: bool) {
     let matches = state.extensions.search(&state.extensions_query);
     let id = ui.id().with("installed_extensions");
     let mut expanded = ui.data(|d| d.get_temp::<bool>(id)).unwrap_or(true);
-    let (header, toggle) = section_header(ui, &p, "INSTALLED", expanded, 0.0, true);
+    let (header, toggle) = section_header(ui, p, "INSTALLED", expanded, 40.0, true);
     if toggle {
         expanded = !expanded;
         ui.data_mut(|d| d.insert_temp(id, expanded));
     }
-    controls::count_badge(ui, &p, header, matches.len());
+    controls::count_badge(ui, p, header, matches.len());
     if !expanded {
         return;
     }
@@ -123,11 +155,7 @@ pub(super) fn show_extensions(state: &mut VsrAppState, ui: &mut Ui) {
     let mut manifest = None;
     let mut launch = None;
     let mut manage = None;
-    let mut list = ScrollArea::vertical().auto_shrink([false, false]);
-    if search.changed() || refresh {
-        list = list.vertical_scroll_offset(0.0);
-    }
-    list.show(ui, |ui| {
+    ui.scope(|ui| {
         for ext in matches {
             let owned = crate::install::managed(&state.paths.data_dir, ext);
             let selected = state.extensions_selected_id.as_deref() == Some(&ext.id)
@@ -135,7 +163,7 @@ pub(super) fn show_extensions(state: &mut VsrAppState, ui: &mut Ui) {
             if selected {
                 source = Some(ext.source);
             }
-            let card = extension_row(ui, &p, ext, selected);
+            let card = extension_row(ui, p, ext, selected);
             if card.clicked() {
                 state.extensions_selected_id = (!selected).then(|| ext.id.clone());
                 source = Some(ext.source);
@@ -173,7 +201,7 @@ pub(super) fn show_extensions(state: &mut VsrAppState, ui: &mut Ui) {
             if state.extensions_selected_id.as_deref() == Some(&ext.id)
                 && source == Some(ext.source)
             {
-                if let Some(action) = details(ui, &p, ext, owned) {
+                if let Some(action) = details(ui, p, ext, owned) {
                     manage = Some((ext.clone(), action));
                 }
             }
@@ -366,11 +394,82 @@ mod tests {
 
     fn wait_for_change(ctx: &Context, app: &mut VsrAppState) {
         let start = Instant::now();
+        // Allow the optional live registry request to reach curl's 45 second timeout.
+        let timeout = if std::env::var_os("VSRUSTIUM_TEST_OPEN_VSX").is_some() { 50 } else { 8 };
         while marketplace::busy(ctx) {
-            assert!(start.elapsed() < Duration::from_secs(8), "extension operation timed out");
+            assert!(
+                start.elapsed() < Duration::from_secs(timeout),
+                "extension operation timed out"
+            );
             marketplace::poll_background(app, ctx);
             std::thread::sleep(Duration::from_millis(5));
         }
+    }
+
+    fn contains(output: &FullOutput, label: &str) -> bool {
+        output
+            .shapes
+            .iter()
+            .any(|s| matches!(&s.shape, egui::Shape::Text(t) if t.galley.text() == label))
+    }
+
+    fn wait_for_text(ctx: &Context, app: &mut VsrAppState, label: &str) -> FullOutput {
+        let start = Instant::now();
+        loop {
+            let output = frame(ctx, app, vec![]);
+            if contains(&output, label) {
+                return output;
+            }
+            assert!(start.elapsed() < Duration::from_secs(5), "missing text {label}");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    #[test]
+    fn workspace_recommendations_in_a_narrow_sidebar_stay_local_until_clicked() {
+        let ctx = Context::default();
+        crate::fonts::install_fonts(&ctx, None);
+        let mut app = VsrAppState::new(None, crate::LogBuffer::default()).unwrap();
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        app.paths = vsr_core::AppPaths::from_root_dirs(
+            root.join("config"),
+            root.join("data"),
+            root.join("cache"),
+        );
+        app.extensions = vsr_lsp::ExtensionRegistry::new();
+        app.active_view = ActivityView::Extensions;
+        fs::create_dir(root.join(".vscode")).unwrap();
+        let path = root.join(".vscode/extensions.json");
+        fs::write(&path, r#"{"recommendations":["demo.tools"]}"#).unwrap();
+        app.folders = vec![(root.to_path_buf(), "Frontend".into())];
+        let output = wait_for_text(&ctx, &mut app, "demo.tools");
+        assert!(contains(&output, "INSTALLED"));
+        assert!(contains(&output, "From Frontend"));
+        click(&ctx, &mut app, "RECOMMENDED");
+        assert!(!contains(&frame(&ctx, &mut app, vec![]), "demo.tools"));
+        app.extensions_query = "@recommended TOOLS".to_owned();
+        let output = wait_for_text(&ctx, &mut app, "demo.tools");
+        assert!(!contains(&output, "INSTALLED"));
+        fs::write(&path, r#"{"recommendations":["GitHub.github-vscode-theme"]}"#).unwrap();
+        app.folders[0].1 = "Backend".into();
+        app.extensions_query = "@recommended".to_owned();
+        let output = wait_for_text(&ctx, &mut app, "From Backend");
+        assert!(!contains(&output, "demo.tools"));
+        assert!(contains(&output, "Search Open VSX"));
+        assert_eq!(app.overlay, Overlay::None);
+        assert!(!marketplace::busy(&ctx));
+        if std::env::var_os("VSRUSTIUM_TEST_OPEN_VSX").is_some() {
+            click(&ctx, &mut app, "Search Open VSX");
+            assert_eq!(app.overlay, Overlay::Marketplace);
+            wait_for_change(&ctx, &mut app);
+            let result = wait_for_text(&ctx, &mut app, "Install…");
+            assert!(contains(&result, "@id:GitHub.github-vscode-theme"));
+            click(&ctx, &mut app, "Install…");
+            click(&ctx, &mut app, "Cancel");
+        }
+        assert!(!app.paths.extensions_dir().exists());
+        assert!(app.extensions.extensions().is_empty());
     }
 
     #[test]

@@ -159,6 +159,11 @@ impl Browser {
         self.start("Checking Open VSX…", move || search(&query).map(Outcome::Found));
     }
 
+    fn lookup(&mut self, id: &str) {
+        self.query = format!("@id:{id}");
+        self.search();
+    }
+
     fn error(&mut self, message: impl Into<String>) {
         self.message = message.into();
         self.level = Some(NotificationLevel::Error);
@@ -263,6 +268,16 @@ fn available(state: &mut VsrAppState, ctx: &egui::Context) -> Option<Browser> {
     Some(browser)
 }
 
+/// The sidebar only performs an exact registry lookup after a user action.
+/// Search results still require a separate package review and confirmation.
+pub(crate) fn lookup(state: &mut VsrAppState, ctx: &egui::Context, id: &str) {
+    let Some(mut browser) = available(state, ctx) else { return };
+    browser.lookup(id);
+    browser.store(ctx);
+    crate::actions::open_overlay(state, Overlay::Marketplace);
+    ctx.request_repaint();
+}
+
 pub(crate) fn manage(
     state: &mut VsrAppState,
     ctx: &egui::Context,
@@ -270,12 +285,13 @@ pub(crate) fn manage(
     action: Action,
 ) {
     let Some(mut browser) = available(state, ctx) else { return };
-    let data = state.paths.data_dir.clone();
     match action {
-        Action::Toggle => browser.change(move || install::toggle(&data, ext)),
+        Action::Toggle => {
+            let data = state.paths.data_dir.clone();
+            browser.change(move || install::toggle(&data, ext));
+        }
         Action::Check => {
-            browser.query = format!("@id:{}", ext.id);
-            browser.search();
+            browser.lookup(&ext.id);
             crate::actions::open_overlay(state, Overlay::Marketplace);
         }
         Action::Uninstall => {
