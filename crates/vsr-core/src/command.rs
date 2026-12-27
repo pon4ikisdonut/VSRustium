@@ -246,6 +246,12 @@ pub fn builtin_commands() -> Vec<CommandDescriptor> {
             None
         ),
         cmd!("markdown.showPreview", "Open Preview", Some("Markdown"), Some("Ctrl+Shift+V")),
+        cmd!(
+            "workbench.extensions.installFromFolder",
+            "Install from Folder...",
+            Some("Extensions"),
+            None
+        ),
         cmd!("jupyter.openNotebook", "Open Notebook Editor", Some("Jupyter"), None),
         cmd!("remote.ssh.terminal", "New Terminal...", Some("Remote-SSH"), None),
         cmd!("git.openMergeEditor", "Open Merge Editor", Some("Git"), None),

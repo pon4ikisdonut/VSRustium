@@ -25,6 +25,9 @@ pub(super) fn show_extensions(state: &mut VsrAppState, ui: &mut Ui) {
                 state.include_vscode_extensions = !state.include_vscode_extensions;
                 refresh = true;
             }
+            if ui.button("Install from Folder...").clicked() {
+                crate::install::pick(state);
+            }
             if ui.button("Focus Search").clicked() {
                 focus = true;
             }

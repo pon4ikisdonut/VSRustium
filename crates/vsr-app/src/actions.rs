@@ -11,6 +11,7 @@ use crate::state::{ActivityView, AsyncMessage, Overlay, PanelTab, VsrAppState};
 pub fn execute_command(state: &mut VsrAppState, ctx: &Context, command_id: &str) {
     match command_id {
         "markdown.showPreview" => open_overlay(state, Overlay::MarkdownPreview),
+        "workbench.extensions.installFromFolder" => crate::install::pick(state),
         "jupyter.openNotebook" => open_overlay(state, Overlay::Notebook),
         "remote.ssh.terminal" => open_overlay(state, Overlay::RemoteSsh),
         "git.openMergeEditor" => open_overlay(state, Overlay::MergeEditor),

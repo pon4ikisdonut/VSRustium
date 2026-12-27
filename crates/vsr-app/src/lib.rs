@@ -6,6 +6,7 @@ pub mod dap_host;
 mod emmet;
 pub mod fonts;
 mod history;
+mod install;
 mod keybindings;
 mod launch;
 pub mod log_buffer;
