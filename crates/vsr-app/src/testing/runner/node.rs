@@ -187,6 +187,11 @@ pub(super) async fn run(
             remaining = rest;
         }
     }
+    for (id, case) in &mut report.tests {
+        if let Some(discovered) = index.tests.get(id) {
+            case.node_revision.clone_from(&discovered.node_revision);
+        }
+    }
     if matches!(action, Action::All)
         && report.status == "Finished"
         && report.tests.is_empty()

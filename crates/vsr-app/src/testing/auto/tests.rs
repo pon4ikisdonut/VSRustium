@@ -99,6 +99,35 @@ fn workspace_events_refresh_untrusted_js_and_ts_without_running_them() {
 }
 
 #[test]
+fn late_events_preserve_results_only_for_the_same_source_bytes() {
+    let temp = tempfile::tempdir().unwrap();
+    let (_, mut app, stored) = setup(temp.path());
+    let root = app.workspace_root.clone().unwrap();
+    let js = root.join("one.test.cjs");
+    let other = root.join("other.test.cjs");
+    fs::write(&js, JS).unwrap();
+    let cancel = Arc::new(AtomicBool::new(false));
+    let mut model = stored.lock().unwrap();
+    let refresh = |model: &mut Explorer, app: &mut VsrAppState| {
+        let (tests, skipped) = scan(&root, &cancel).unwrap();
+        model.accept_scan(app, tests, skipped);
+    };
+    refresh(&mut model, &mut app);
+    model.tests.values_mut().next().unwrap().status = Status::Passed;
+    // Simulate a notification for the original creation delivered after discovery.
+    model.files_changed(std::slice::from_ref(&js), Instant::now());
+    refresh(&mut model, &mut app);
+    assert_eq!(model.tests.values().next().unwrap().status, Status::Passed);
+    // The name and location still match but the test body changed. Even a
+    // coalesced event mentioning only another file must drop that result.
+    fs::write(&js, JS.replace("=> {}", "=> { throw Error() }")).unwrap();
+    model.files_changed(&[other], Instant::now());
+    refresh(&mut model, &mut app);
+    assert_eq!(model.tests.values().next().unwrap().status, Status::Ready);
+    assert!(!root.join("executed").exists());
+}
+
+#[test]
 fn bursts_supersede_old_replies_and_a_hidden_view_does_no_scanning() {
     let temp = tempfile::tempdir().unwrap();
     let (ctx, mut app, stored) = setup(temp.path());

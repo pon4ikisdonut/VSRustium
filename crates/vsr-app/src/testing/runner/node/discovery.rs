@@ -2,6 +2,7 @@
 //! with an explicit node:test import and keep the work off the UI thread.
 use super::{Case, Cases, Target, TestId, MAX_CASES, RESULT_BUDGET};
 use crate::testing::Source;
+use sha2::{Digest, Sha256};
 use std::collections::BTreeSet;
 use std::io::{self, Read};
 use std::path::Path;
@@ -193,6 +194,10 @@ fn scan_file(
         while !cursor.goto_next_sibling() {
             if !cursor.goto_parent() {
                 if found {
+                    let revision = Arc::new(Sha256::digest(bytes).into());
+                    for (_, case) in &mut cases {
+                        case.node_revision = Some(Arc::clone(&revision));
+                    }
                     index.files.insert(file);
                     index.tests.extend(cases);
                 }

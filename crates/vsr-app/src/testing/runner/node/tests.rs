@@ -164,6 +164,7 @@ describe('parent', () => {
     assert_eq!(one.status, "Finished", "{}", one.output);
     assert_eq!(one.tests.len(), 1);
     assert_eq!(one.tests[&nested].status, Status::Passed);
+    assert!(one.tests[&nested].node_revision.is_some());
     assert!(one.output.contains("only nested"));
     let group =
         execute(root, Action::Selected(vec![nested.clone(), second.clone(), skip.clone()])).await;

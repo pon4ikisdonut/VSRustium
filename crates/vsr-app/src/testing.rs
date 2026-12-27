@@ -126,6 +126,9 @@ struct Case {
     status: Status,
     source: Option<Source>,
     failure: Option<Failure>,
+    // Only the local reader may associate results with scanned source bytes.
+    #[serde(skip)]
+    node_revision: Option<Arc<[u8; 32]>>,
 }
 
 impl Case {

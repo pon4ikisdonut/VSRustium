@@ -92,8 +92,7 @@ pub(super) struct Auto {
     due: Option<Instant>,
     scan: Option<Scan>,
     notice: Option<String>,
-    // None means invalidate all results, including after a large watcher batch.
-    changes: Option<BTreeSet<PathBuf>>,
+    stale: bool,
 }
 
 impl Default for Auto {
@@ -104,13 +103,7 @@ impl Default for Auto {
 
 impl Auto {
     pub fn new(enabled: bool) -> Self {
-        Self {
-            enabled,
-            due: Some(Instant::now()),
-            scan: None,
-            notice: None,
-            changes: Some(BTreeSet::new()),
-        }
+        Self { enabled, due: Some(Instant::now()), scan: None, notice: None, stale: false }
     }
 
     pub fn pause(&mut self) {
@@ -120,13 +113,13 @@ impl Auto {
     }
 
     pub fn fresh(&mut self) {
-        self.changes = Some(BTreeSet::new());
+        self.stale = false;
         self.due = None;
         self.notice = None;
     }
 
     fn stale(&self) -> bool {
-        self.changes.as_ref().is_none_or(|paths| !paths.is_empty())
+        self.stale
     }
 }
 
@@ -138,29 +131,16 @@ impl Explorer {
             return;
         }
         let ordinary = command_path(&self.root).ok();
-        let mut matched = false;
-        for path in paths {
-            let relative = path
-                .strip_prefix(&self.root)
+        let matched = paths.iter().any(|path| {
+            path.strip_prefix(&self.root)
                 .ok()
-                .or_else(|| path.strip_prefix(Path::new(ordinary.as_deref()?)).ok());
-            let Some(relative) = relative.filter(|path| relevant(self.provider, path)) else {
-                continue;
-            };
-            matched = true;
-            let Some(changes) = &mut self.auto.changes else { break };
-            if self.provider != Provider::Node
-                || changes.len() >= 128
-                || discovery::language(relative).is_none()
-            {
-                self.auto.changes = None;
-                break;
-            }
-            changes.insert(relative.to_owned());
-        }
+                .or_else(|| path.strip_prefix(Path::new(ordinary.as_deref()?)).ok())
+                .is_some_and(|relative| relevant(self.provider, relative))
+        });
         if !matched {
             return;
         }
+        self.auto.stale = true;
         self.debug_review = None;
         if let Some(pending) = &mut self.pending {
             pending.changed = true;
@@ -172,15 +152,14 @@ impl Explorer {
     }
 
     fn accept_scan(&mut self, state: &mut VsrAppState, mut tests: Cases, skipped: usize) {
-        if let Some(changed) = &self.auto.changes {
-            for (id, case) in &mut tests {
-                let Target::Node { file, .. } = &id.target else { continue };
-                if !changed.contains(Path::new(file.as_ref())) {
-                    if let Some(previous) = self.tests.get_mut(id) {
-                        case.status = previous.status;
-                        case.failure = previous.failure.take();
-                    }
-                }
+        // File events can arrive late or be coalesced with other writes (e.g.
+        // FSEvents). Only the exact test identity and bytes establish freshness.
+        for (id, case) in &mut tests {
+            let Target::Node { .. } = &id.target else { continue };
+            let Some(previous) = self.tests.get_mut(id) else { continue };
+            if case.node_revision.is_some() && case.node_revision == previous.node_revision {
+                case.status = previous.status;
+                case.failure = previous.failure.take();
             }
         }
         self.auto.fresh();

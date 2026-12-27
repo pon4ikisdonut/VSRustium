@@ -244,9 +244,10 @@ fn diagnostics_survive_lsp_and_clear_on_success_or_root_switch() {
     model.start(&app, &ctx, Action::Discover);
     assert!(model.pending.is_none());
     let id = python_test("test_pair.Pair.test_bad");
-    model
-        .tests
-        .insert(id.clone(), Case { status: Status::Failed, source: Some(source), failure: None });
+    model.tests.insert(
+        id.clone(),
+        Case { status: Status::Failed, source: Some(source), ..Case::default() },
+    );
     publish_diagnostics(&mut app, &model.tests);
     assert_eq!(app.active_doc().unwrap().diagnostics[0].range.start.line, 1);
     let lsp =
