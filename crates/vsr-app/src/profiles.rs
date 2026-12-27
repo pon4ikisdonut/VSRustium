@@ -20,7 +20,7 @@ impl<'a> Workspace<'a> {
     fn current(state: &'a VsrAppState) -> Self {
         if state.remote.is_mounted() {
             Self::Mounted
-        } else if state.workspace_file.is_none() && state.folders.len() > 1 {
+        } else if state.workspace_folders_changed() {
             Self::Unsaved
         } else {
             state.workspace_id().map_or(Self::Empty, |path| Self::Local(path))
@@ -155,23 +155,40 @@ impl Dialog {
     }
 
     fn draw(&mut self, ui: &mut Ui, current: &str, workspace: Workspace<'_>) -> Action {
-        ui.set_width((ui.ctx().screen_rect().width() - 72.).clamp(240., 460.));
+        let screen = ui.ctx().screen_rect();
+        ui.set_width((screen.width() - 68.).clamp(180., 480.));
+        // A modal starts with egui's default area height. Let the content
+        // grow past that initial estimate before resorting to scrolling.
+        ui.set_max_height((screen.height() - 52.).max(120.));
+        egui::ScrollArea::vertical()
+            .id_salt("profiles-body")
+            .auto_shrink([false, true])
+            .show(ui, |ui| self.contents(ui, current, workspace))
+            .inner
+    }
+
+    fn contents(&mut self, ui: &mut Ui, current: &str, workspace: Workspace<'_>) -> Action {
+        ui.spacing_mut().item_spacing = egui::vec2(8., 7.);
+        ui.spacing_mut().button_padding = egui::vec2(10., 4.);
         let mut action = Action::None;
         let idle = self.worker.is_none();
         ui.horizontal(|ui| {
-            ui.heading("Profiles");
-            if ui.add_enabled(idle, egui::Button::new("Refresh")).clicked() {
-                action = Action::Refresh;
-            }
+            ui.label(egui::RichText::new("Profiles").strong().size(18.));
             if !idle {
                 ui.spinner();
             }
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if ui.add_enabled(idle, egui::Button::new("Refresh").frame(false)).clicked() {
+                    action = Action::Refresh;
+                }
+            });
         });
-        ui.label("Each profile has its own settings, shortcuts, snippets, extensions and history.");
-        ui.add_space(5.);
-        let height = (ui.ctx().screen_rect().height() - 295.).clamp(48., 180.);
-        let row_height = ui.spacing().interact_size.y;
-        egui::ScrollArea::vertical().max_height(height).show_rows(
+        ui.label(
+            "Each profile keeps separate settings, shortcuts, snippets, extensions and history.",
+        );
+        let height = (ui.ctx().screen_rect().height() - 325.).clamp(56., 168.);
+        let row_height = ui.spacing().interact_size.y.max(25.);
+        egui::ScrollArea::vertical().id_salt("profile-list").max_height(height).show_rows(
             ui,
             row_height,
             self.names.len(),
@@ -182,7 +199,17 @@ impl Dialog {
                     let label =
                         if name == current { format!("{name}  (current)") } else { name.clone() };
                     if ui
-                        .add_enabled(idle, egui::SelectableLabel::new(active, label))
+                        .add_enabled_ui(idle, |ui| {
+                            ui.with_layout(
+                                egui::Layout::top_down_justified(egui::Align::Min),
+                                |ui| {
+                                    ui.spacing_mut().interact_size.y = row_height;
+                                    ui.add(egui::SelectableLabel::new(active, label))
+                                },
+                            )
+                            .inner
+                        })
+                        .inner
                         .on_hover_text(name)
                         .clicked()
                     {
@@ -194,10 +221,12 @@ impl Dialog {
             },
         );
         ui.separator();
+        ui.strong("Create a profile");
         let field = ui.add_enabled(
             idle,
             egui::TextEdit::singleline(&mut self.draft)
-                .hint_text("New empty profile name")
+                .hint_text("Enter a new profile name")
+                .margin(egui::Margin::symmetric(8, 5))
                 .desired_width(ui.available_width()),
         );
         if field.changed() {
@@ -223,14 +252,18 @@ impl Dialog {
         if let Some(error) = self.error.as_ref().or(invalid.as_ref()) {
             ui.colored_label(ui.visuals().error_fg_color, error);
         }
+        ui.add_space(2.);
         ui.horizontal_wrapped(|ui| {
             let label = if self.draft.is_empty() {
                 "Open in New Window"
             } else {
                 "Create and Open in New Window"
             };
-            let clicked =
-                ui.add_enabled(idle && selection.is_ok(), egui::Button::new(label)).clicked();
+            let selected = ui.visuals().selection;
+            let primary =
+                egui::Button::new(egui::RichText::new(label).color(selected.stroke.color))
+                    .fill(selected.bg_fill);
+            let clicked = ui.add_enabled(idle && selection.is_ok(), primary).clicked();
             if clicked
                 || (idle && field.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)))
             {
@@ -260,6 +293,7 @@ pub(crate) fn show(state: &mut VsrAppState, ctx: &Context) {
         state.toast(NotificationLevel::Info, format!("Started a window for {name}"));
     } else {
         let modal = egui::Modal::new(id)
+            .frame(egui::Frame::popup(&ctx.style()).inner_margin(16))
             .show(ctx, |ui| model.draw(ui, &current, Workspace::current(state)));
         if model.opening || (!modal.should_close() && !matches!(modal.inner, Action::Cancel)) {
             match modal.inner {

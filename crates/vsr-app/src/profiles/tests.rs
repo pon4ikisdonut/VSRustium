@@ -127,6 +127,25 @@ fn click(ctx: &Context, dialog: &mut Dialog, target: &str) -> Action {
 }
 
 #[test]
+fn unsaved_changes_to_a_named_workspace_do_not_reopen_stale_folders() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let root = dir.path().canonicalize()?;
+    let workspace = root.join("named.code-workspace");
+    std::fs::create_dir(root.join("src"))?;
+    std::fs::write(&workspace, r#"{"folders":[{"path":"src","name":"Library"}]}"#)?;
+    let paths =
+        AppPaths::from_root_dirs(root.join("config"), root.join("data"), root.join("cache"));
+    let mut state = VsrAppState::new_with_paths(None, crate::LogBuffer::default(), paths)?;
+    state.open_workspace(&workspace);
+    assert!(matches!(Workspace::current(&state), Workspace::Local(p) if p == workspace));
+    state.folders[0].1 = "Client".to_owned();
+    let current = Workspace::current(&state);
+    assert!(matches!(current, Workspace::Unsaved));
+    assert!(picker().selection(current)?.workspace.is_none());
+    Ok(())
+}
+
+#[test]
 fn narrow_dialog_selects_existing_profile_and_can_omit_the_workspace() {
     let ctx = Context::default();
     let mut dialog = picker();
