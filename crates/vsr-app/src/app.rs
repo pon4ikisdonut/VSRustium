@@ -534,7 +534,6 @@ impl eframe::App for VsrApp {
         }
         self.checkpoint(ctx);
         self.state.drain_async_messages();
-        crate::remote::poll(&mut self.state, ctx);
         self.state.drain_dap_messages();
 
         if self.state.theme.name != self.last_theme_name {
