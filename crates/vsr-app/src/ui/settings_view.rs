@@ -432,8 +432,12 @@ fn row(
                 }
             });
             if matches!(s.kind, Kind::Check) {
-                let mut checked =
-                    value.as_bool().unwrap_or(s.key == "editor.parameterHints.enabled");
+                let mut checked = value.as_bool().unwrap_or(matches!(
+                    s.key,
+                    "editor.parameterHints.enabled"
+                        | "workbench.localHistory.enabled"
+                        | "breadcrumbs.enabled"
+                ));
                 if ui
                     .checkbox(
                         &mut checked,

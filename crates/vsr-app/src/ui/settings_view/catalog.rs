@@ -64,6 +64,20 @@ const fn item(
 
 pub(super) const SETTINGS: &[Setting] = &[
     item(
+        "workbench.localHistory.enabled",
+        "Workbench › Local History: Enabled",
+        "Keep up to 20 local copies of each saved text file up to 1 MiB.",
+        Check,
+        false,
+    ),
+    item(
+        "breadcrumbs.enabled",
+        "Breadcrumbs: Enabled",
+        "Show the path above the editor.",
+        Check,
+        true,
+    ),
+    item(
         "files.autoSave",
         "Files: Auto Save",
         "Controls auto save of editors that have unsaved changes.",
@@ -234,5 +248,7 @@ mod tests {
         assert_eq!(count("@id:editor.minimap.scale", 0), 1);
         assert_eq!(count("minimap", 1), 3);
         assert_eq!(count("minimap", 3), 0);
+        assert_eq!(count("@id:workbench.localHistory.enabled", 2), 1);
+        assert_eq!(count("breadcrumbs", 1), 1);
     }
 }
