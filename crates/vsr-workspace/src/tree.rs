@@ -83,6 +83,35 @@ impl FileTree {
         Ok(Self { root, exclude, show_hidden })
     }
 
+    /// Render each named folder as a sibling under an invisible root.
+    pub fn from_folders(folders: &[(PathBuf, String)], patterns: &[String]) -> Result<Self> {
+        let mut children = Vec::new();
+        for (path, name) in folders {
+            let mut node = Self::new(path, patterns)?.root;
+            node.name = name.clone();
+            children.push(node);
+        }
+        let root = FileNode {
+            path: PathBuf::new(),
+            name: "Workspace".into(),
+            is_dir: true,
+            is_hidden: false,
+            children_loaded: true,
+            expanded: true,
+            children,
+        };
+        Ok(Self { root, exclude: GlobFilter::from_patterns(patterns, false)?, show_hidden: true })
+    }
+
+    fn folder_for(&self, path: &Path) -> PathBuf {
+        if self.root.path.as_os_str().is_empty() {
+            if let Some(node) = self.root.children.iter().find(|n| path.starts_with(&n.path)) {
+                return node.path.clone();
+            }
+        }
+        self.root.path.clone()
+    }
+
     /// Return a reference to the root node.
     pub fn root(&self) -> &FileNode {
         &self.root
@@ -97,7 +126,7 @@ impl FileTree {
     ///
     /// Returns `Ok(true)` if the node was found and expanded, `Ok(false)` otherwise.
     pub fn expand(&mut self, path: &Path) -> Result<bool> {
-        let root_path = self.root.path.clone();
+        let root_path = self.folder_for(path);
         let exclude = self.exclude.clone();
         let show_hidden = self.show_hidden;
 
@@ -148,7 +177,24 @@ impl FileTree {
     /// states.
     pub fn refresh_dir(&mut self, path: &Path) -> Result<()> {
         let expanded_paths = self.collect_expanded_paths();
-        let root_path = self.root.path.clone();
+        if self.root.path.as_os_str().is_empty()
+            && (path.as_os_str().is_empty() || self.root.children.iter().any(|n| n.path == path))
+        {
+            let mut error = None;
+            for child in &mut self.root.children {
+                if let Err(e) = refresh_node_recursive(
+                    child,
+                    &child.path.clone(),
+                    &self.exclude,
+                    self.show_hidden,
+                    &expanded_paths,
+                ) {
+                    error = Some(e);
+                }
+            }
+            return error.map_or(Ok(()), Err);
+        }
+        let root_path = self.folder_for(path);
         let exclude = self.exclude.clone();
         let show_hidden = self.show_hidden;
 

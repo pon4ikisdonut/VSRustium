@@ -38,6 +38,11 @@ pub struct WorkspaceWatcher {
 impl WorkspaceWatcher {
     /// Start watching `root` recursively with the given debounce window.
     pub fn start(root: &Path, debounce: Duration) -> Result<Self> {
+        Self::start_many(&[root], debounce)
+    }
+
+    /// Feed all workspace folders into one debounced event stream.
+    pub fn start_many(roots: &[&Path], debounce: Duration) -> Result<Self> {
         let (raw_tx, raw_rx) = std_mpsc::channel::<notify::Result<Event>>();
         let (out_tx, out_rx) = mpsc::channel::<Vec<WatchEvent>>(64);
         let shutdown = Arc::new(AtomicBool::new(false));
@@ -48,7 +53,9 @@ impl WorkspaceWatcher {
         })
         .map_err(WorkspaceError::Watcher)?;
 
-        watcher.watch(root, RecursiveMode::Recursive).map_err(WorkspaceError::Watcher)?;
+        for root in roots {
+            watcher.watch(root, RecursiveMode::Recursive).map_err(WorkspaceError::Watcher)?;
+        }
 
         std::thread::Builder::new()
             .name("vsr-fs-watcher".to_owned())

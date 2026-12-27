@@ -591,3 +591,22 @@ fn checked_replace_exposes_cancelled_partial_results() {
         "processing must stop after cancellation"
     );
 }
+
+#[test]
+fn sibling_roots_expand_and_refresh_independently() {
+    let dir = tempfile::tempdir().unwrap();
+    let a = dir.path().join("a");
+    let b = dir.path().join("b");
+    std::fs::create_dir(&a).unwrap();
+    std::fs::create_dir_all(b.join("src")).unwrap();
+    let mut tree = vsr_workspace::FileTree::from_folders(
+        &[(a.clone(), "client".into()), (b.clone(), "api".into())],
+        &[],
+    )
+    .unwrap();
+    assert_eq!(tree.root().children[1].name, "api");
+    assert!(tree.expand(&b.join("src")).unwrap());
+    std::fs::write(b.join("src/data"), "hello").unwrap();
+    tree.refresh_dir(&a).unwrap();
+    assert!(tree.find_node(&b.join("src/data")).is_some());
+}
