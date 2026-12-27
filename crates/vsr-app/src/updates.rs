@@ -1,4 +1,5 @@
 //! Desktop-only stable release notifications. Installation remains an explicit, external step.
+pub(crate) mod manifest;
 mod policy;
 #[cfg(test)]
 mod tests;

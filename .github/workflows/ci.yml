@@ -47,7 +47,10 @@ jobs:
       - uses: Swatinem/rust-cache@v2
 
       - name: Check packaging logic
-        run: python3 scripts/test-release.py
+        run: |
+          python3 -B scripts/test-release.py
+          python3 -B scripts/test-update-manifest.py
+          python3 -B scripts/test-update-manifest.py --fixture "$RUNNER_TEMP/update-fixture"
 
       - name: Check formatting
         run: cargo fmt --all -- --check
@@ -56,6 +59,8 @@ jobs:
         run: cargo clippy --workspace --all-targets --locked -- -D warnings
 
       - name: Run workspace tests
+        env:
+          VSRUSTIUM_TEST_MANIFEST_FIXTURE: ${{ runner.temp }}/update-fixture
         run: cargo test --workspace --locked
 
       - name: Check each crate independently (feature unification guard)

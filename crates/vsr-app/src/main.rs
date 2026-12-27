@@ -14,6 +14,7 @@ struct Options {
     new_window: bool,
     version: bool,
     smoke_test: bool,
+    verify_update: Option<PathBuf>,
 }
 
 impl Options {
@@ -30,6 +31,16 @@ impl Options {
                 Some("--new-window" | "-n") => options.new_window = true,
                 Some("--version" | "-V") => options.version = true,
                 Some("--smoke-test") => options.smoke_test = true,
+                Some("--verify-update") => {
+                    ensure!(options.verify_update.is_none(), "Specify --verify-update only once");
+                    let dir =
+                        args.next().context("--verify-update requires a release directory")?;
+                    ensure!(
+                        !dir.is_empty() && !dir.to_string_lossy().starts_with('-'),
+                        "Expected a directory after --verify-update"
+                    );
+                    options.verify_update = Some(dir.into());
+                }
                 Some("--profile") => {
                     let name = args.next().context("--profile requires a name")?;
                     options.select(name.to_str().context("Profile names must be Unicode")?)?;
@@ -41,6 +52,16 @@ impl Options {
                 _ if options.initial_path.is_none() => options.initial_path = Some(arg.into()),
                 _ => {}
             }
+        }
+        if options.verify_update.is_some() {
+            ensure!(
+                !options.version
+                    && !options.smoke_test
+                    && !options.new_window
+                    && options.profile.is_none()
+                    && options.initial_path.is_none(),
+                "Use --verify-update separately from other commands"
+            );
         }
         Ok(options)
     }
@@ -55,6 +76,13 @@ impl Options {
 
 fn main() -> anyhow::Result<()> {
     let args = Options::parse(std::env::args_os().skip(1))?;
+    if let Some(dir) = args.verify_update {
+        let (version, commit) = vsr_app::verify_update(&dir)?;
+        println!(
+            "Verified VSRustium {version} release files at commit {commit}. No files installed."
+        );
+        return Ok(());
+    }
 
     if args.version {
         println!("VSRustium {}", env!("CARGO_PKG_VERSION"));
@@ -133,6 +161,18 @@ mod tests {
 
     fn parse(args: &[&str]) -> anyhow::Result<Options> {
         Options::parse(args.iter().map(OsString::from))
+    }
+
+    #[test]
+    fn update_verification_cannot_be_confused_with_opening_a_workspace() -> anyhow::Result<()> {
+        let path = "downloads/test release";
+        assert_eq!(parse(&["--verify-update", path])?.verify_update, Some(path.into()));
+        assert!(parse(&["--verify-update"]).is_err());
+        assert!(parse(&["--verify-update", "--smoke-test"]).is_err());
+        assert!(parse(&["--version", "--verify-update", path]).is_err());
+        assert!(parse(&["--verify-update", path, "project"]).is_err());
+        assert!(parse(&["--verify-update", path, "--verify-update", "again"]).is_err());
+        Ok(())
     }
 
     #[test]
