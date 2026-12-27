@@ -664,6 +664,11 @@ impl eframe::App for VsrApp {
             && !self.state.debug_console_focused
             && !editing_text_field(ctx)
             && self.state.active_doc().is_some();
+        self.autosave.protected_tab = if self.state.overlay == Overlay::MergeEditor {
+            crate::merge::protected_tab(ctx).or(self.state.active_tab)
+        } else {
+            None
+        };
         if let Some(wait) = self.autosave.update(&mut self.state, focused, editor, Instant::now()) {
             ctx.request_repaint_after(wait);
         }

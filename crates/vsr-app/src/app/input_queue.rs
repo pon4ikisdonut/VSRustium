@@ -87,6 +87,16 @@ impl OrderedInput {
                 ctx.send_viewport_cmd(ViewportCommand::CancelClose);
                 self.deferred_close = true;
             }
+        } else if (close || self.deferred_close)
+            && state.overlay == Overlay::MergeEditor
+            && crate::merge::intercept_close(ctx)
+        {
+            // Result drafts are not part of an editor checkpoint. Ask only
+            // once all text preceding the native close reached the widget.
+            self.deferred_close = false;
+            if close {
+                ctx.send_viewport_cmd(ViewportCommand::CancelClose);
+            }
         } else if std::mem::take(&mut self.deferred_close) && !close {
             crate::actions::execute_command(state, ctx, "workbench.action.quit");
         } else if close

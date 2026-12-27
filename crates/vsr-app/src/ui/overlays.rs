@@ -52,6 +52,7 @@ pub fn show(state: &mut VsrAppState, ctx: &Context) {
             | Overlay::Notebook
             | Overlay::RemoteSsh
             | Overlay::Tasks
+            | Overlay::MergeEditor
     ) && ctx.input(|i| i.key_pressed(Key::Escape))
     {
         cancel_theme_preview(state);

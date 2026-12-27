@@ -146,7 +146,7 @@ pub(super) fn show_source_control(state: &mut VsrAppState, ui: &mut Ui) {
                 if state.open_file(&repo.join(path)).is_some()
                     && matches!(staged, OpenChange::Merge)
                 {
-                    crate::actions::open_overlay(state, crate::state::Overlay::MergeEditor);
+                    crate::merge::open_from_source_control(state);
                 }
             }
         }

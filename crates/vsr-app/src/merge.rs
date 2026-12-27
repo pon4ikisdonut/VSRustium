@@ -1,345 +1,418 @@
-//! Interactive, in-buffer resolution of Git and diff3 conflict markers.
-use crate::state::{Overlay, VsrAppState};
-use vsr_editor::{Cursor, EditGroup, EditOp, EditorDocument};
+//! In-buffer Git and diff3 resolution. The modal owns the drafts. Only explicit
+//! Apply, Undo and Save actions can mutate the editor or its backing file.
+mod compare;
+mod grid;
+mod session;
+mod source;
 
-struct Conflict<'a> {
-    start: usize,
-    line: usize,
-    original: &'a str,
-    current: &'a str,
-    incoming: &'a str,
-    base: Option<&'a str>,
-    left: &'a str,
-    right: &'a str,
+#[cfg(test)]
+mod tests;
+
+use crate::{
+    state::{Overlay, VsrAppState},
+    theme::ThemePalette,
+};
+use compare::{Comparison, Pair};
+use egui::{Button, Context, Id, Key, Modifiers, ScrollArea, Ui};
+use session::{Confirm, Pick, Session};
+use std::sync::{Arc, Mutex};
+
+type Handle = Arc<Mutex<Session>>;
+
+#[derive(Clone, Copy, Default)]
+enum Action {
+    #[default]
+    None,
+    Close,
+    Reload,
+    Apply,
+    Undo,
+    Finish,
+    Navigate(usize),
+    Choose(Pick),
+    Reset,
+    Discard(Confirm),
 }
 
-fn marker<'a>(line: &'a str, prefix: &str) -> Option<&'a str> {
-    let tail = line.trim_end().strip_prefix(prefix)?;
-    (tail.is_empty() || tail.starts_with(' ')).then(|| tail.trim())
+fn id() -> Id {
+    Id::new("merge-editor")
 }
 
-fn conflicts(text: &str) -> Option<Vec<Conflict<'_>>> {
-    let mut result = Vec::new();
-    let mut lines = text.split_inclusive('\n').enumerate();
-    let mut pos = 0;
-    while let Some((line, head)) = lines.next() {
-        let start = pos;
-        pos += head.len();
-        let Some(left) = marker(head, "<<<<<<<") else { continue };
-        let current = pos;
-        let mut ancestor = None;
-        let mut divider = None;
-        loop {
-            let (_, row) = lines.next()?;
-            let at = pos;
-            pos += row.len();
-            if marker(row, "<<<<<<<").is_some() {
-                return None;
-            }
-            if marker(row, "|||||||").is_some() {
-                if ancestor.is_some() || divider.is_some() {
-                    return None;
-                }
-                ancestor = Some((at, pos));
-            } else if row.trim_end() == "=======" {
-                if divider.is_some() {
-                    return None;
-                }
-                divider = Some((at, pos));
-            } else if let Some(right) = marker(row, ">>>>>>>") {
-                let (separator, incoming) = divider?;
-                result.push(Conflict {
-                    start,
-                    line: line + 1,
-                    original: &text[start..pos],
-                    current: &text[current..ancestor.map_or(separator, |pair| pair.0)],
-                    incoming: &text[incoming..at],
-                    base: ancestor.map(|(_, offset)| &text[offset..separator]),
-                    left,
-                    right,
-                });
-                break;
-            }
-        }
+pub(crate) fn open_from_source_control(state: &mut VsrAppState) {
+    let Some(path) = state.active_doc().and_then(|d| d.path.clone()) else { return };
+    // A pull can introduce markers after the file was first opened. Focus
+    // alone does not refresh an existing tab. Never replace local edits.
+    if state.check_file_conflict(&path) && !state.reload_clean_buffer(&path) {
+        state.toast(
+            vsr_core::NotificationLevel::Warning,
+            "File changed on disk. Review the editor changes before merging.",
+        );
+        return;
     }
-    Some(result)
+    crate::actions::open_overlay(state, Overlay::MergeEditor);
 }
 
-#[derive(Clone, Default)]
-struct Session {
-    index: usize,
-    version: u64,
-    undo: Vec<usize>,
-    draft: Option<String>,
+pub(crate) fn protected_tab(ctx: &Context) -> Option<u64> {
+    let handle = ctx.data(|data| data.get_temp::<Handle>(id()))?;
+    let session = handle.lock().unwrap_or_else(|error| error.into_inner());
+    Some(session.view_key().0)
 }
 
-fn has_marker(text: &str) -> bool {
-    text.lines().any(|line| {
-        let line = line.trim();
-        ["<<<<<<<", "|||||||", "=======", ">>>>>>>"].iter().any(|m| line.starts_with(m))
-    })
-}
-
-/// Keep manual edits within the selected hunk, preserving the following line boundary.
-fn apply(doc: &mut EditorDocument, text: &str, item: &Conflict<'_>, result: &str) -> bool {
-    if has_marker(result) || doc.buffer.text() != text {
+pub(crate) fn intercept_close(ctx: &Context) -> bool {
+    let Some(handle) = ctx.data(|data| data.get_temp::<Handle>(id())) else { return false };
+    let mut session = handle.lock().unwrap_or_else(|error| error.into_inner());
+    if session.dirty() == 0 {
+        drop(session);
+        // If the native close opens Confirm Quit and the user cancels,
+        // a subsequent merge must capture the newly active document.
+        ctx.data_mut(|data| data.remove::<Handle>(id()));
         return false;
     }
-    let mut replacement = result.replace("\r\n", "\n");
-    if item.original.ends_with('\n') && !replacement.is_empty() && !replacement.ends_with('\n') {
-        replacement.push('\n');
-    }
-    if item.original.contains("\r\n") {
-        replacement = replacement.replace('\n', "\r\n");
-    }
-    let start = text[..item.start].chars().count();
-    doc.apply_ops(
-        vec![EditOp::new(start, item.original.to_owned(), replacement)],
-        vec![Cursor::collapsed(start)],
-        EditGroup::Command,
-    );
+    session.confirm = Some(Confirm::Quit);
+    ctx.request_repaint();
     true
 }
 
-fn pane(ui: &mut egui::Ui, title: &str, label: &str, source: &str, height: f32) {
-    egui::Frame::group(ui.style()).show(ui, |ui| {
-        ui.set_min_width(ui.available_width());
-        ui.strong(title);
-        if !label.is_empty() {
-            ui.weak(label);
+fn confirmation(ui: &mut Ui, session: &mut Session) -> Action {
+    let confirm = session.confirm.unwrap();
+    let (prompt, discard) = match confirm {
+        Confirm::Close => ("Close without applying the unfinished results?", "Discard and Close"),
+        Confirm::Quit => {
+            ("Quit without applying the unfinished results?", "Discard Drafts and Quit")
         }
-        egui::ScrollArea::vertical().id_salt(title).max_height(height).show(ui, |ui| {
-            ui.set_min_height(height);
-            if source.is_empty() {
-                ui.weak("(empty)");
-            } else {
-                ui.add(egui::Label::new(egui::RichText::new(source).monospace()).wrap());
+        Confirm::Reload => ("Replace these drafts with the active editor?", "Discard and Reload"),
+        Confirm::Reset => ("Discard manual edits to this result?", "Discard Edits"),
+    };
+    ui.strong(prompt);
+    ui.label("Resolutions already applied stay in the editor.");
+    let mut action = Action::None;
+    ui.horizontal_wrapped(|ui| {
+        if ui.button("Keep Editing").clicked() {
+            session.confirm = None;
+        }
+        if ui.button(discard).clicked() {
+            action = Action::Discard(confirm);
+        }
+    });
+    action
+}
+
+fn navigate(ui: &mut Ui, session: &Session, current: bool, action: &mut Action) {
+    let count = session.source.hunks.len();
+    ui.horizontal_wrapped(|ui| {
+        if count > 0 {
+            let mut number = session.index + 1;
+            let prev = ui.input_mut(|input| input.consume_key(Modifiers::SHIFT, Key::F7));
+            let next = ui.input_mut(|input| input.consume_key(Modifiers::NONE, Key::F7));
+            if ui
+                .add_enabled(number > 1, Button::new("Previous"))
+                .on_hover_text("Shift+F7")
+                .clicked()
+                || prev
+            {
+                number = number.saturating_sub(1).max(1);
             }
-        });
+            if ui.add_enabled(number < count, Button::new("Next")).on_hover_text("F7").clicked()
+                || next
+            {
+                number = (number + 1).min(count);
+            }
+            ui.label("Conflict");
+            ui.add(egui::DragValue::new(&mut number).range(1..=count))
+                .on_hover_text("Choose a conflict number");
+            let line = session.source.hunks[session.index].head + 1;
+            ui.label(format!("of {count}  ·  Line {line}"));
+            if number != session.index + 1 {
+                *action = Action::Navigate(number - 1);
+            }
+        }
+        if ui.add_enabled(current && session.can_undo(), Button::new("Undo Resolution")).clicked() {
+            *action = Action::Undo;
+        }
+        if count == 0
+            && session.ready()
+            && ui
+                .add_enabled(current, Button::new("Save and Finish"))
+                .on_hover_text("Save the reviewed file. Staging remains a separate action.")
+                .clicked()
+        {
+            *action = Action::Finish;
+        }
     });
 }
 
-pub(crate) fn show(state: &mut VsrAppState, ctx: &egui::Context) {
-    let id = egui::Id::new(("merge-editor", state.active_tab));
-    let mut session = ctx.data(|d| d.get_temp::<Session>(id)).unwrap_or_default();
-    let mut changed = false;
-    let mut finish = false;
-    let dialog = egui::Modal::new(id).show(ctx, |ui| {
-        ui.set_width((ctx.screen_rect().width() - 70.).clamp(240., 1240.));
-        let close = ui
-            .horizontal(|ui| {
-                ui.heading("Merge Editor");
-                ui.button("Close").clicked()
-            })
-            .inner;
-        let Some(doc) = state.active_doc_mut() else {
-            ui.label("Open a file containing Git conflicts.");
-            return close;
-        };
-        if session.version != doc.version {
-            session = Session { version: doc.version, ..Default::default() };
+fn comparison(ui: &mut Ui, p: &ThemePalette, session: &mut Session, height: f32, key: Id) {
+    let hunk = session.source.hunks[session.index];
+    let mut pair = session.comparison.pair;
+    ui.horizontal_wrapped(|ui| {
+        if hunk.base.is_some() {
+            ui.selectable_value(&mut pair, Pair::Both, "Current / Incoming");
+            ui.selectable_value(&mut pair, Pair::BaseCurrent, "Base / Current");
+            ui.selectable_value(&mut pair, Pair::BaseIncoming, "Base / Incoming");
+        } else {
+            ui.label("No Base in these markers.");
         }
-        let source = doc.buffer.text();
-        let Some(items) = conflicts(&source) else {
-            ui.label(
-                "Incomplete or nested conflict markers. Edit them manually before continuing.",
-            );
-            return close;
-        };
-        let mut undo = false;
-        ui.horizontal_wrapped(|ui| {
-            ui.label(format!("{} unresolved", items.len()));
-            undo = ui
-                .add_enabled(
-                    !session.undo.is_empty() && session.draft.is_none(),
-                    egui::Button::new("Undo Resolution"),
-                )
-                .clicked();
-            finish = ui
-                .add_enabled(
-                    items.is_empty() && !has_marker(&source) && doc.path.is_some(),
-                    egui::Button::new("Save and Finish"),
-                )
-                .on_hover_text("Save the resolved file without staging it")
-                .clicked();
-        });
-        if undo {
-            if doc.undo() {
-                session.index = session.undo.pop().unwrap_or_default();
-                session.version = doc.version;
-                changed = true;
-            }
-            return close;
-        }
-        if items.is_empty() {
-            if has_marker(&source) {
-                ui.label(
-                    "Possible conflict markers remain. Check the file manually before saving.",
-                );
-            } else {
-                ui.label("No remaining conflicts. Review the result before saving.");
-            }
-            let height = (ctx.screen_rect().height() - 190.).max(60.);
-            pane(ui, "Result", "", &source, height);
-            return close;
-        }
-        session.index = session.index.min(items.len() - 1);
-        ui.horizontal_wrapped(|ui| {
-            let navigate = session.draft.is_none();
-            if ui
-                .add_enabled(navigate && session.index > 0, egui::Button::new("Previous"))
-                .clicked()
-            {
-                session.index -= 1;
-            }
-            if ui
-                .add_enabled(navigate && session.index + 1 < items.len(), egui::Button::new("Next"))
-                .clicked()
-            {
-                session.index += 1;
-            }
-            ui.label(format!(
-                "Conflict {} of {} · Line {}",
-                session.index + 1,
-                items.len(),
-                items[session.index].line
-            ));
-        });
-        let item = &items[session.index];
-        let height = ((ctx.screen_rect().height() - 340.) / 2.).clamp(52., 350.);
-        let key = (id, session.index, doc.version);
-        ui.push_id(key, |ui| {
-            ui.columns(if item.base.is_some() { 3 } else { 2 }, |cols| {
-                pane(&mut cols[0], "Current", item.left, item.current, height);
-                if let Some(base) = item.base {
-                    pane(&mut cols[2], "Base", "Common ancestor", base, height);
+        ui.label("! Changed   + One side only");
+    });
+    if pair != session.comparison.pair {
+        session.comparison = Comparison::new(&session.source, session.index, pair);
+    }
+    let view = &mut session.comparison;
+    if view.approximate {
+        ui.label("Large conflict. The differing block is paired by line position.");
+    }
+    grid::headings(ui, p, &session.source, hunk, view);
+    grid::show(
+        ui,
+        p,
+        &session.source.text,
+        &session.source.rows,
+        Some(view),
+        height,
+        key.with(pair),
+    );
+}
+
+fn result(
+    ui: &mut Ui,
+    p: &ThemePalette,
+    session: &mut Session,
+    current: bool,
+    height: f32,
+    key: Id,
+    action: &mut Action,
+) {
+    let hunk = session.source.hunks[session.index];
+    let draft = session.drafts.get_mut(&session.index).unwrap();
+    let pick = draft.pick;
+    ui.horizontal_wrapped(|ui| {
+        ui.add_enabled_ui(current && !draft.manual, |ui| {
+            ui.horizontal_wrapped(|ui| {
+                let mut left = pick.current();
+                let mut right = pick.incoming();
+                let a = ui.checkbox(&mut left, "Include Current");
+                let b = ui.checkbox(&mut right, "Include Incoming");
+                if a.changed() || b.changed() {
+                    *action = Action::Choose(pick.toggle(left, right));
                 }
-                pane(&mut cols[1], "Incoming", item.right, item.incoming, height);
+                if ui.add_enabled(left && right, Button::new("Swap Order")).clicked() {
+                    *action = Action::Choose(if pick == Pick::Both {
+                        Pick::Reversed
+                    } else {
+                        Pick::Both
+                    });
+                }
+                if hunk.base.is_some()
+                    && ui.selectable_label(pick == Pick::Base, "Base only").clicked()
+                {
+                    *action = Action::Choose(Pick::Base);
+                }
             });
         });
-        let mut result = session.draft.take().unwrap_or_else(|| item.current.to_owned());
-        ui.horizontal_wrapped(|ui| {
-            if ui.button("Use Current").clicked() {
-                result = item.current.to_owned();
-            }
-            if ui.button("Use Incoming").clicked() {
-                result = item.incoming.to_owned();
-            }
-            if ui.button("Use Both").clicked() {
-                result = format!("{}{}", item.current, item.incoming);
-            }
-            if let Some(base) = item.base {
-                if ui.button("Use Base").clicked() {
-                    result = base.to_owned();
-                }
-            }
-        });
-        ui.strong("Result · edit this conflict");
-        egui::ScrollArea::vertical().id_salt(("result", key)).max_height(height).show(ui, |ui| {
-            ui.add(
-                egui::TextEdit::multiline(&mut result)
-                    .id_salt(key)
-                    .code_editor()
-                    .desired_rows(5)
-                    .desired_width(f32::INFINITY),
-            );
-        });
-        let safe = !has_marker(&result);
-        ui.horizontal_wrapped(|ui| {
-            if ui.add_enabled(safe, egui::Button::new("Apply Resolution")).clicked()
-                && apply(doc, &source, item, &result)
-            {
-                session.undo.push(session.index);
-                session.version = doc.version;
-                changed = true;
-            }
-            if !safe {
-                ui.label("Remove conflict markers before applying.");
-            } else if !changed && result != item.current {
-                ui.weak("Apply or reset before navigating.");
-                if ui.button("Reset").clicked() {
-                    result = item.current.to_owned();
-                }
-                if result != item.current {
-                    session.draft = Some(result);
-                }
-            }
-        });
-        close
     });
-    if changed {
-        state.invalidate_snippet_session();
-        ctx.request_repaint();
+    ui.horizontal_wrapped(|ui| {
+        let choice = if draft.manual { "Manual edit" } else { pick.label() };
+        ui.strong(format!("Result  ·  {choice}"));
+        if draft.result.is_empty() {
+            ui.label("Empty result deletes this block.");
+        }
+        if ui
+            .add_enabled(current && !draft.invalid, Button::new("Apply Resolution"))
+            .on_hover_text("Replace only this conflict in the editor buffer")
+            .clicked()
+        {
+            *action = Action::Apply;
+        }
+        if ui.button("Copy Result").clicked() {
+            ui.ctx().copy_text(draft.result.clone());
+        }
+        if draft.dirty() && current && ui.button("Reset Draft").clicked() {
+            *action = Action::Reset;
+        }
+    });
+    let editor = id().with("result");
+    if std::mem::take(&mut session.reset_editor) {
+        // Never let egui's per-field undo history cross a hunk boundary.
+        egui::text_edit::TextEditState::default().store(ui.ctx(), editor);
+        ui.memory_mut(|m| m.surrender_focus(editor));
     }
-    let saved = finish && state.active_tab.is_some_and(|tab| state.save_tab(tab));
-    if saved || dialog.inner || dialog.should_close() {
-        state.overlay = Overlay::None;
-        ctx.data_mut(|d| d.remove::<Session>(id));
+    if let Some(lines) = &draft.large {
+        ui.label("Large result. Choose sides here, then edit in the main editor after applying.");
+        grid::show(ui, p, &draft.result, lines, None, height, key.with("large"));
     } else {
-        ctx.data_mut(|d| d.insert_temp(id, session));
+        ScrollArea::vertical()
+            .id_salt(key.with("result"))
+            .max_height(height)
+            .min_scrolled_height(32.)
+            .auto_shrink([false, true])
+            .show(ui, |ui| {
+                let edit = egui::TextEdit::multiline(&mut draft.result)
+                    .id(editor)
+                    .code_editor()
+                    .interactive(current)
+                    .desired_rows(4)
+                    .desired_width(f32::INFINITY);
+                if ui.add(edit).changed() {
+                    draft.edited(&session.source, hunk);
+                }
+            });
+    }
+    if draft.invalid {
+        ui.strong(
+            "Remove conflict markers and NUL characters before applying. Your draft is kept.",
+        );
+    } else if draft.manual {
+        ui.label("Reset the draft to change the selected sides.");
     }
 }
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use vsr_core::{DocumentId, LanguageId};
 
-    #[test]
-    fn resolves_one_hunk_with_unicode_and_undo() {
-        let first = "猫\n<<<<<<< HEAD\na\n=======\nb\n>>>>>>> topic\n";
-        let src = format!(
-            "{first}<<<<<<< HEAD\nours\n||||||| parent\nbase\n=======\ntheirs\n>>>>>>> branch"
+fn body(
+    ui: &mut Ui,
+    p: &ThemePalette,
+    session: &mut Session,
+    current: bool,
+    available: f32,
+) -> Action {
+    let mut action = Action::None;
+    if !current {
+        ui.strong("The editor changed. These results cannot be applied.");
+        ui.horizontal_wrapped(|ui| {
+            ui.label("Copy any drafts you want to keep.");
+            if ui.button("Reload Active Editor").clicked() {
+                action = Action::Reload;
+            }
+        });
+    }
+    navigate(ui, session, current, &mut action);
+    let key = id().with(session.view_key());
+    if session.source.hunks.is_empty() {
+        if let Some(line) = session.source.problem {
+            ui.strong(format!("Unrecognized, nested or incomplete markers at line {line}. Repair them in the editor first."));
+        } else if !session.can_undo() {
+            ui.label("No supported Git conflict markers in this file. Check the working tree in Source Control.");
+        } else {
+            ui.label("No remaining conflicts. Review the result before saving. Stage separately.");
+        }
+        grid::show(
+            ui,
+            p,
+            &session.source.text,
+            &session.source.rows,
+            None,
+            (available - 80.).max(80.),
+            key.with("review"),
         );
-        let items = conflicts(&src).unwrap();
-        assert_eq!(items.len(), 2);
-        assert_eq!(items[1].base, Some("base\n"));
-        for expected in ["ours\ntheirs\n", "ours\n", "theirs\n"] {
-            let mut doc = EditorDocument::from_text(DocumentId(1), None, LanguageId::Rust, &src);
-            assert!(apply(&mut doc, &src, &items[1], expected));
-            assert_eq!(doc.buffer.text(), format!("{first}{expected}"));
-            doc.undo();
-            assert_eq!(doc.buffer.text(), src);
+    } else {
+        let reserved = if ui.available_width() < 530. { 265. } else { 165. };
+        let height = ((available - reserved) / 2.).clamp(75., 365.);
+        comparison(ui, p, session, height, key);
+        result(ui, p, session, current, height, key, &mut action);
+    }
+    action
+}
+
+pub(crate) fn show(state: &mut VsrAppState, ctx: &Context) {
+    // get_temp clones the handle, never the document, diff or editable drafts.
+    let cached = ctx.data(|d| d.get_temp::<Handle>(id()));
+    let handle =
+        cached.or_else(|| Session::new(state).map(|session| Arc::new(Mutex::new(session))));
+    let Some(handle) = handle else {
+        let dialog = egui::Modal::new(id()).show(ctx, |ui| {
+            ui.heading("Merge Editor");
+            ui.label("Open a UTF-8 text file with Git conflict markers. Binary and malformed files cannot be merged here.");
+            ui.button("Close").clicked()
+        });
+        if dialog.inner || dialog.should_close() {
+            state.overlay = Overlay::None;
         }
-    }
-
-    #[test]
-    fn handles_deletions_and_rejects_broken_markers() {
-        let items = conflicts("<<<<<<<\r\n=======\r\nnew\r\n>>>>>>>\r\n").unwrap();
-        assert_eq!(items[0].current, "");
-        assert_eq!(items[0].incoming, "new\r\n");
-        assert!(conflicts("<<<<<<<\n<<<<<<<\n=======\n>>>>>>>").is_none());
-        assert!(conflicts("<<<<<<<\n=======\n").is_none());
-        assert!(conflicts("<<<<<<<\n>>>>>>>").is_none());
-    }
-
-    #[test]
-    fn rejects_stale_and_unresolved_results_and_preserves_surrounding_lines() {
-        let src = "<<<<<<< HEAD\na\n=======\nb\n>>>>>>> branch\nafter";
-        let items = conflicts(src).unwrap();
-        let mut doc = EditorDocument::from_text(DocumentId(1), None, LanguageId::Rust, src);
-        assert!(!apply(&mut doc, src, &items[0], "<<<<<<< left"));
-        assert!(!apply(&mut doc, src, &items[0], "x\n=======\ny"));
-        assert!(!apply(&mut doc, "stale", &items[0], "ok"));
-        assert_eq!(doc.buffer.text(), src);
-        assert!(apply(&mut doc, src, &items[0], "custom"));
-        assert_eq!(doc.buffer.text(), "custom\nafter");
-        assert!(doc.undo());
-        assert!(apply(&mut doc, src, &items[0], ""));
-        assert_eq!(doc.buffer.text(), "after");
-    }
-
-    #[test]
-    fn successive_resolutions_are_independently_undoable() {
-        let src = "<<<<<<<\na\n=======\nb\n>>>>>>>\n".repeat(2);
-        let mut doc = EditorDocument::from_text(DocumentId(1), None, LanguageId::Rust, &src);
-        for chosen in ["first", "second"] {
-            let text = doc.buffer.text();
-            assert!(apply(&mut doc, &text, &conflicts(&text).unwrap()[0], chosen));
+        return;
+    };
+    let mut session = handle.lock().unwrap_or_else(|error| error.into_inner());
+    let current = session.current(state);
+    let escape = ctx.input(|input| input.key_pressed(Key::Escape));
+    let height = (ctx.screen_rect().height() - 94.).max(80.);
+    let modal = egui::Modal::new(id()).show(ctx, |ui| {
+        ui.set_width((ctx.screen_rect().width() - 48.).clamp(140., 1240.));
+        if session.confirm.is_some() {
+            return confirmation(ui, &mut session);
         }
-        assert_eq!(doc.buffer.text(), "first\nsecond\n");
-        assert!(doc.undo());
-        assert_eq!(conflicts(&doc.buffer.text()).unwrap().len(), 1);
-        assert!(doc.undo());
-        assert_eq!(doc.buffer.text(), src);
+        // A modal remembers its last content height. Give the outer scroll area
+        // room to grow after a short conflict or a discard confirmation.
+        ui.set_max_height(height + 56.);
+        let mut close = false;
+        ui.horizontal_wrapped(|ui| {
+            ui.heading("Merge Editor");
+            close = ui.button("Close").clicked();
+            if session.dirty() > 0 {
+                ui.strong(format!("{} unfinished", session.dirty()));
+            }
+            ui.add(egui::Label::new(&session.name).truncate());
+        });
+        ui.separator();
+        let action = ScrollArea::vertical()
+            .id_salt("merge-content")
+            .max_height(height)
+            .auto_shrink([false, true])
+            .show(ui, |ui| body(ui, &state.palette, &mut session, current, height))
+            .inner;
+        if close {
+            Action::Close
+        } else {
+            action
+        }
+    });
+    let mut close = false;
+    let mut reload = false;
+    let action = if escape || modal.should_close() {
+        if session.confirm.take().is_some() {
+            Action::None
+        } else {
+            Action::Close
+        }
+    } else {
+        modal.inner
+    };
+    if !matches!(action, Action::None) {
+        ctx.request_repaint();
+    }
+    match action {
+        Action::None => {}
+        Action::Close if session.dirty() > 0 => session.confirm = Some(Confirm::Close),
+        Action::Close | Action::Discard(Confirm::Close | Confirm::Quit) => close = true,
+        Action::Reload if session.dirty() > 0 => session.confirm = Some(Confirm::Reload),
+        Action::Reload | Action::Discard(Confirm::Reload) => reload = true,
+        Action::Reset if session.drafts[&session.index].manual => {
+            session.confirm = Some(Confirm::Reset)
+        }
+        Action::Reset | Action::Discard(Confirm::Reset) => session.choose(Pick::Current),
+        Action::Navigate(index) => session.navigate(index),
+        Action::Choose(pick) => {
+            if !session.drafts[&session.index].manual {
+                session.choose(pick);
+            }
+        }
+        Action::Apply => {
+            session.apply(state);
+        }
+        Action::Undo => {
+            session.undo(state);
+        }
+        Action::Finish => close = session.finish(state),
+    }
+    if matches!(action, Action::Discard(_)) {
+        session.confirm = None;
+    }
+    drop(session);
+    if close || reload {
+        ctx.data_mut(|data| data.remove::<Handle>(id()));
+        ctx.memory_mut(|m| m.surrender_focus(id().with("result")));
+        if close {
+            state.overlay = Overlay::None;
+            if matches!(action, Action::Discard(Confirm::Quit)) {
+                crate::actions::execute_command(state, ctx, "workbench.action.quit");
+            }
+        }
+    } else {
+        ctx.data_mut(|data| data.insert_temp(id(), handle));
     }
 }

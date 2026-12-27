@@ -9,6 +9,9 @@ use crate::state::{Overlay, TabContent, VsrAppState};
 
 #[derive(Default)]
 pub(super) struct Tracker {
+    // Applying a conflict changes the buffer. Only Save and Finish may
+    // write this document while the merge editor is reviewing it.
+    pub(super) protected_tab: Option<u64>,
     focused_tab: Option<u64>,
     window_focused: bool,
     pending: HashMap<u64, Pending>,
@@ -59,7 +62,8 @@ impl Tracker {
         for tab in &state.tabs {
             let TabContent::Editor(doc) = &tab.content else { continue };
             let Some(path) = doc.path.as_ref() else { continue };
-            if !doc.is_dirty()
+            if Some(tab.id) == self.protected_tab
+                || !doc.is_dirty()
                 || !state.file_snapshots.contains_key(path)
                 || state.conflict_states.contains_key(path)
             {
@@ -141,6 +145,52 @@ mod tests {
             state.conflict_state(opened),
             Some(crate::state::ConflictState::Modified(_))
         ));
+        Ok(())
+    }
+
+    #[test]
+    fn merge_review_protects_its_own_tab_until_close_and_resets_pending_saves() -> anyhow::Result<()>
+    {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("conflict.txt");
+        let other = dir.path().join("unrelated.txt");
+        fs::write(&path, "original")?;
+        fs::write(&other, "independent")?;
+        let paths = vsr_core::AppPaths::from_root_dirs(
+            dir.path().join("config"),
+            dir.path().join("data"),
+            dir.path().join("cache"),
+        );
+        let mut state = VsrAppState::new_with_paths(None, crate::LogBuffer::default(), paths)?;
+        let protected = state.open_file(&path).unwrap();
+        state.active_doc_mut().unwrap().insert_text("applied ");
+        let mut tracker = Tracker::default();
+        state.settings.files_auto_save = AutoSave::AfterDelay;
+        state.settings.extra.insert("files.autoSaveDelay".into(), 50.into());
+        let now = Instant::now();
+        tracker.update(&mut state, true, true, now);
+        state.open_file(&other).unwrap();
+        state.active_doc_mut().unwrap().insert_text("second ");
+        tracker.protected_tab = Some(protected);
+        state.overlay = Overlay::MergeEditor;
+        tracker.update(&mut state, true, true, now);
+        let later = now + Duration::from_secs(1);
+        assert_eq!(tracker.update(&mut state, true, false, later), None);
+        assert_eq!(fs::read_to_string(&other)?, "second independent");
+        assert_eq!(fs::read_to_string(&path)?, "original");
+        for mode in [AutoSave::OnFocusChange, AutoSave::OnWindowChange] {
+            state.settings.files_auto_save = mode;
+            tracker.update(&mut state, true, true, later);
+            tracker.update(&mut state, false, false, later);
+            assert_eq!(fs::read_to_string(&path)?, "original");
+        }
+        tracker.protected_tab = None;
+        state.overlay = Overlay::None;
+        state.settings.files_auto_save = AutoSave::AfterDelay;
+        assert_eq!(tracker.update(&mut state, true, true, later), Some(Duration::from_millis(50)));
+        assert_eq!(fs::read_to_string(&path)?, "original");
+        tracker.update(&mut state, true, true, later + Duration::from_millis(50));
+        assert_eq!(fs::read_to_string(&path)?, "applied original");
         Ok(())
     }
 

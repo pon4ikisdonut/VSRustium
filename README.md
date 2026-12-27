@@ -90,7 +90,7 @@ The interface is drawn with Rust’s `egui` and `eframe`. The text editor uses a
 | Usable for everyday work · 7 | Single-folder navigation, text editing, workspace search and replace, local Git operations, integrated terminals, theme switching, settings and shortcuts |
 | Partial · 13 | Language intelligence, debugging, build tasks, conflict resolution, extension execution, notebooks, remote editing, multi-root workspaces, Test Explorer, Marketplace installation, Dev Containers, profiles, manual settings sync |
 
-Profiles and selective settings sync each account for half a point in 0.2.1. Cloud sync, remote extension execution, arbitrary editor groups, a full three-way merge editor, extension test adapters and webviews remain missing. See the [roadmap](TODO.md) for acceptance criteria.
+Profiles and selective settings sync each account for half a point in 0.2.1. Cloud sync, remote extension execution, arbitrary editor groups, reconstruction of missing merge bases, extension test adapters and webviews remain missing. See the [roadmap](TODO.md) for acceptance criteria.
 
 ### On dev since 0.2.1
 
@@ -119,6 +119,8 @@ Build `dev` from source to try these changes. The [stable downloads](https://git
 **Folder exclusions** — In a saved or multi-folder workspace, set `"files.exclude": {"src/generated": true}` in one folder’s `.vscode/settings.json` to hide the directory in Explorer, Quick Open, search and replace previews. Set an inherited pattern to `false` to reveal it in just that folder. Search panel exclusions still apply. Project scans continue to skip `.git`, `target` and `node_modules` and respect ignore files.
 
 **Watch expressions** — During a debugging session, expand **Watch** in Run and Debug. Add an expression while stopped, select another stack frame, then step to see its new value. Use **Apply** to confirm edits. Expressions can call functions or change program state. A failed expression shows its own error. The list clears when the session ends.
+
+**Merge Editor** — Open **Merge Changes** in Source Control. Compare aligned Current and Incoming lines, or compare either side with Base when the file has diff3 markers. Toggle sides, reverse their order or edit the result. Use **F7** and **Shift+F7** to move between conflicts while keeping separate drafts. Apply each result and inspect the complete text before **Save and Finish**. Stage the file separately. Unapplied drafts live only in this window. Auto Save skips this file while you review it. Closing the dialog leaves applied changes in the editor and restores the normal save policy. Files without text conflicts, inputs with NUL bytes and files with malformed UTF-8 cannot be saved through this dialog.
 
 ### New in 0.2.1
 

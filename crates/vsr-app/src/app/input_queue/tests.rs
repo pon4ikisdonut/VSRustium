@@ -225,6 +225,73 @@ fn quit_on_a_clean_tab_cannot_discard_following_input() -> anyhow::Result<()> {
 }
 
 #[test]
+fn merge_draft_survives_quit_shortcut_and_native_close_waits_for_batched_input(
+) -> anyhow::Result<()> {
+    let root = tempfile::tempdir()?;
+    let (mut app, ctx) = editing_app(root.path())?;
+    app.state.new_untitled_tab();
+    let source = "<<<<<<< HEAD\ncurrent\n=======\nincoming\n>>>>>>> topic\n";
+    app.state.active_doc_mut().unwrap().buffer = vsr_editor::TextBuffer::from_text(source);
+    app.state.overlay = Overlay::MergeEditor;
+    let frame = |app: &mut VsrApp, events, close| {
+        let mut input = egui::RawInput { events, ..Default::default() };
+        if close {
+            input
+                .viewports
+                .get_mut(&input.viewport_id)
+                .unwrap()
+                .events
+                .push(egui::ViewportEvent::Close);
+        }
+        eframe::App::raw_input_hook(app, &ctx, &mut input);
+        ctx.run(input, |ctx| {
+            app.handle_global_shortcuts(ctx);
+            crate::ui::overlays::show(&mut app.state, ctx);
+            app.input.finish(ctx, &mut app.state);
+        })
+    };
+    frame(&mut app, vec![], false);
+    frame(&mut app, vec![], false);
+    ctx.memory_mut(|m| m.request_focus(egui::Id::new("merge-editor").with("result")));
+    let direct = frame(&mut app, vec![Event::Text("work".into())], true);
+    assert!(direct.viewport_output[&egui::ViewportId::ROOT]
+        .commands
+        .contains(&egui::ViewportCommand::CancelClose));
+    assert!(!app.state.has_dirty_tabs());
+    let escape = key_event(Key::Escape, true);
+    frame(&mut app, vec![escape], false);
+    let shortcut = frame(&mut app, vec![shortcut(Key::Q)], false);
+    assert!(!shortcut.viewport_output[&egui::ViewportId::ROOT]
+        .commands
+        .contains(&egui::ViewportCommand::Close));
+    assert_eq!(app.state.overlay, Overlay::MergeEditor);
+    ctx.memory_mut(|m| m.request_focus(egui::Id::new("merge-editor").with("result")));
+    let first = frame(
+        &mut app,
+        vec![
+            Event::Text(" unsaved".into()),
+            key_event(Key::Enter, true),
+            Event::Text("tail".into()),
+        ],
+        true,
+    );
+    assert!(first.viewport_output[&egui::ViewportId::ROOT]
+        .commands
+        .contains(&egui::ViewportCommand::CancelClose));
+    let drained = frame(&mut app, vec![], false);
+    assert!(!drained.viewport_output[&egui::ViewportId::ROOT]
+        .commands
+        .contains(&egui::ViewportCommand::Close));
+    let prompt = frame(&mut app, vec![], false);
+    assert!(prompt.shapes.iter().any(
+        |s| matches!(&s.shape, egui::Shape::Text(t) if t.galley.text() == "Discard Drafts and Quit")
+    ));
+    assert_eq!(app.state.active_doc().unwrap().buffer.text(), source);
+    assert!(!app.state.should_quit);
+    Ok(())
+}
+
+#[test]
 fn batched_close_waits_for_edits_and_prompts_when_hot_exit_is_disabled() -> anyhow::Result<()> {
     let root = tempfile::tempdir()?;
     let (mut app, ctx) = editing_app(root.path())?;

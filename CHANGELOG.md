@@ -20,6 +20,7 @@ The [20-workflow estimate](docs/PARITY.md) remains **67.5%**. The updates below 
 - Measure selected JS and TS tests in one run. Match nested node:test selections by their complete names and reject extra, repeated or missing results.
 - Share folder-specific file exclusions across Explorer, Quick Open, search and replace. Skip excluded directories and discard old previews after a filter change.
 - Show session-local Watch expressions, values, types and errors in the selected debug frame. Ignore stale responses after a step, stop, edit or removal.
+- Align conflict lines with context and diff3 base comparisons. Keep one editable draft per conflict, protect against stale documents and confirm before discarding drafts.
 
 ## [0.2.1](https://github.com/pon4ikisdonut/VSRustium/compare/v0.1.6...v0.2.1) — 2026-12-27
 
