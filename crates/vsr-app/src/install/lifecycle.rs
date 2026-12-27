@@ -52,15 +52,29 @@ fn lock_file(data: &Path, id: &str) -> Result<File> {
     Ok(File::options().read(true).write(true).create(true).truncate(false).open(path)?)
 }
 
-fn exclusive(data: &Path, id: &str) -> Result<File> {
+/// Closing a file descriptor may leave a Unix lock alive while another thread
+/// is spawning a child with a duplicate descriptor. End the critical section
+/// explicitly, including on early returns from package validation.
+#[derive(Debug)]
+pub(crate) struct PackageLock(File);
+
+impl Drop for PackageLock {
+    fn drop(&mut self) {
+        if let Err(error) = self.0.unlock() {
+            tracing::warn!(%error, "Could not unlock extension package");
+        }
+    }
+}
+
+fn exclusive(data: &Path, id: &str) -> Result<PackageLock> {
     let file = lock_file(data, id)?;
     file.try_lock().with_context(|| {
         format!("{id} is busy. Stop its extension host in all windows and try again.")
     })?;
-    Ok(file)
+    Ok(PackageLock(file))
 }
 
-pub(crate) fn lock_for_host(data: &Path, folder: &Path) -> Result<Option<File>> {
+pub(crate) fn lock_for_host(data: &Path, folder: &Path) -> Result<Option<PackageLock>> {
     let registry = data.join("extensions");
     if !registry.try_exists()? {
         return Ok(None);
@@ -74,18 +88,19 @@ pub(crate) fn lock_for_host(data: &Path, folder: &Path) -> Result<Option<File>> 
     regular_dir(&registry)?;
     let file = lock_file(data, id)?;
     file.try_lock_shared().context("Extension is being changed. Try again shortly.")?;
+    let guard = PackageLock(file);
     let package = root.join(id);
     regular_dir(&package)?;
     ensure!(
         matches!(package.join(DISABLED_MARKER).symlink_metadata(), Err(err) if err.kind() == io::ErrorKind::NotFound),
         "Enable {id} in Extensions before running it"
     );
-    Ok(Some(file))
+    Ok(Some(guard))
 }
 
 /// Recheck both the selected version and its enablement after acquiring the
 /// lock. The user may have spent some time reviewing the confirmation dialog.
-fn selected(data: &Path, current: &InstalledExtension) -> Result<File> {
+fn selected(data: &Path, current: &InstalledExtension) -> Result<PackageLock> {
     ensure!(managed(data, current), "Only installed VSRustium packages can be changed");
     regular_dir(&data.join("extensions"))?;
     let guard = exclusive(data, &current.id)?;
@@ -222,6 +237,25 @@ pub(super) fn commit(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn shared_and_exclusive_guards_unlock_even_with_duplicated_handles() {
+        let data = tempfile::tempdir().unwrap();
+        let path = data.path().join("extensions/demo.node");
+        fs::create_dir_all(&path).unwrap();
+        let writer = exclusive(data.path(), "demo.node").unwrap();
+        let open_writer = writer.0.try_clone().unwrap();
+        assert!(lock_for_host(data.path(), &path).is_err());
+        drop(writer);
+        let reader = lock_for_host(data.path(), &path).unwrap().unwrap();
+        let open_reader = reader.0.try_clone().unwrap();
+        let another = lock_for_host(data.path(), &path).unwrap().unwrap();
+        drop(reader);
+        assert!(exclusive(data.path(), "demo.node").is_err());
+        drop(another);
+        let _writer = exclusive(data.path(), "demo.node").unwrap();
+        drop((open_writer, open_reader));
+    }
 
     #[test]
     fn failed_swap_restores_previous_version() {

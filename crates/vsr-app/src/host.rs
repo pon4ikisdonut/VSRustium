@@ -67,7 +67,7 @@ impl Process {
 pub(crate) struct Host {
     process: Option<Process>,
     // Drop the child before releasing its installed package for replacement.
-    _package_lock: Option<std::fs::File>,
+    _package_lock: Option<crate::install::PackageLock>,
     pub commands: Vec<(String, String)>,
     pending: Option<(Instant, Option<u64>, Option<u64>)>,
 }

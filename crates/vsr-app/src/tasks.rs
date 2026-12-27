@@ -744,7 +744,10 @@ mod tests {
             &folders,
         )
         .unwrap();
-        assert_eq!(task.cwd, dir);
+        // Hosted Windows runners often expose TEMP with an 8.3 alias. Check
+        // the actual directory as well as the non-device spelling used by PowerShell.
+        assert_eq!(task.cwd.canonicalize().unwrap(), folders[0].0);
+        assert!(!task.cwd.to_string_lossy().starts_with(r"\\?\"));
         let result = std::process::Command::new(task.executable)
             .args(task.args)
             .current_dir(task.cwd)
