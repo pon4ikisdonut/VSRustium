@@ -118,8 +118,10 @@ async fn dap_live_controls_and_conditional_breakpoints() {
         })
         .await
         .expect("launch");
-    assert_eq!(session.state().await, DapState::Running);
+    // The adapter sends the launch response and entry stop back to back.
+    // The reader can dispatch both before the launch future resumes.
     next_event_of(&session, "stopped").await;
+    assert_eq!(session.state().await, DapState::Stopped);
 
     let threads = session.threads().await.expect("threads");
     assert_eq!(threads.len(), 1);
