@@ -10,6 +10,15 @@
 
 This section supersedes older task lists and historic test counts below. The target is a lightweight native Rust workbench with VS Code Dark Modern appearance and editing workflows. Exclude AI features, assistants, chat, Copilot commands and related UI. Keep ordinary language servers, diagnostics, completions and debugging. Commit verified changes in small groups and keep this section current. Development commits are local until publication is requested.
 
+### Verified locally on Artix Linux x86-64, X11
+
+- `cargo test --workspace --locked` passed 301 tests with zero failures and zero ignored. Count only test summaries with zero filtered tests. Four subprocess reports from the file-lock test otherwise inflate the total. The DAP control test now waits for the entry stop before checking session state. It passed 20 consecutive reruns.
+- Formatting, strict Clippy for all targets, individual locked checks for all nine crates and `git diff --check` passed. After rebuilding the debug core, the debug and optimized smoke tests each reported 4 themes, 79 commands and 9 language server specifications.
+- Optimized `target/release/vsr-app` is 30,993,536 bytes. The local amd64 .deb is 9,839,268 bytes and requires glibc 2.43 or newer. Unpacked with GNU ar and tar, compared the executable byte for byte, and ran its version and smoke commands. This build has not been installed or published. A release GUI launch with this repository open used 132,464 KiB RSS after two seconds, including 33,268 KiB anonymous memory. This is one measurement on this machine.
+- Frame captures were checked at 1360×840 and 640×420. The snapshot example ignores user input. Other operating systems and Wayland still need visual and interaction checks.
+
+### Changes and remaining gaps
+
 - New work starts from the actual Git HEAD. The Phase 2 comparison and older Phase 3 TODOs below are historical. See README.md for current controls and local builds. The desktop editor is still missing a compatible extension host, remote workspaces, notebooks, a three-way merge editor and arbitrary editor group layouts. A local extension manifest and theme scanner cannot execute VS Code extensions. Appearance varies with OS fonts, scaling and the window manager.
 - The sidebar now includes workspace search and previewed replacements, Source Control, local extensions and live debugger controls. Long-line search previews include the first hit and retain document columns and counts. Use `git.checkout` from the palette to choose a local branch. Editor Find and Replace supports keyboard navigation and a compact layout. Use the `find` snapshot view for regression checks.
 - User and workspace settings are edited separately. Settings supports filtering, reset, JSONC, and guarded writes. Ctrl+K Ctrl+S opens the user keybindings file. Saving a valid file reloads defaults plus overrides. Auto Save supports afterDelay, onFocusChange and onWindowChange with conflict checks. The default remains off. Test with an isolated XDG data and config directory.
