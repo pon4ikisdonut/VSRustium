@@ -555,6 +555,15 @@ fn control(
     change
 }
 
+pub(crate) fn edit_folders(source: &str, folders: Value) -> anyhow::Result<String> {
+    let doc = Document {
+        source: source.into(),
+        overrides: vsr_config::parse_jsonc_value(source)?,
+        ..Default::default()
+    };
+    doc.edit("folders", Some(folders))
+}
+
 /// Only modify an existing workspace override when it takes precedence over user settings.
 pub(crate) fn save_theme(
     state: &VsrAppState,

@@ -134,6 +134,7 @@ fn submit(state: &mut VsrAppState, mut request: Value) -> Result<()> {
         request["doc"] = json!({"text":doc.buffer.text(),"version":doc.version,"anchor":cursor.anchor,"head":cursor.head,"language":doc.language.as_str(),"path":doc.path});
     }
     request["root"] = json!(state.workspace_root);
+    request["folders"] = json!(state.folders);
     let process =
         state.host.process.as_ref().ok_or_else(|| anyhow::anyhow!("Extension stopped"))?;
     process.input.try_send(request).map_err(|_| anyhow::anyhow!("Host unavailable"))?;

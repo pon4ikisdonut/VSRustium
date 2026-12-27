@@ -77,7 +77,7 @@ function snapshot(doc){
 }
 async function handle(request){
   messages=[]; edited=undefined; editor=snapshot(request.doc);
-  api.workspace.workspaceFolders=request.root?[{uri:Uri.file(request.root),name:path.basename(request.root),index:0}]:undefined;
+  api.workspace.workspaceFolders=request.folders?.length ? request.folders.map(([file,name],index)=>({uri:Uri.file(file), name, index})) : undefined;
   if(!extension){
     const folder=path.dirname(request.manifest),pkg=require(request.manifest);
     titles=new Map((pkg.contributes?.commands||[]).map(c=>[c.command,c.title]));

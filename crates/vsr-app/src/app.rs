@@ -58,11 +58,12 @@ impl VsrApp {
     fn sync_workspace(&mut self) {
         let remote = self.state.remote.is_mounted();
         if self.desktop
-            && (self.session_root != self.state.workspace_root || remote != self.session_remote)
+            && (self.session_root.as_ref() != self.state.workspace_id()
+                || remote != self.session_remote)
         {
             self.session_remote = remote;
             crate::session::begin(&mut self.state);
-            self.session_root = self.state.workspace_root.clone();
+            self.session_root = self.state.workspace_id().cloned();
             self.saved_session = 0;
         }
     }
@@ -112,7 +113,7 @@ impl VsrApp {
         Self {
             desktop: false,
             session_remote: state.remote.is_mounted(),
-            session_root: state.workspace_root.clone(),
+            session_root: state.workspace_id().cloned(),
             state,
             last_theme_name,
             default_keybindings: KeybindingMatcher::with_defaults(),
@@ -646,7 +647,7 @@ impl eframe::App for VsrApp {
     }
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
-        if self.state.hot_exit_enabled && self.session_root == self.state.workspace_root {
+        if self.state.hot_exit_enabled && self.session_root.as_ref() == self.state.workspace_id() {
             let result = if self.state.should_quit && self.state.has_dirty_tabs() {
                 crate::session::discard(&self.state)
             } else {

@@ -625,6 +625,7 @@ pub struct VsrAppState {
 
     // Workspace
     pub workspace_root: Option<PathBuf>,
+    pub(crate) workspace_file: Option<PathBuf>,
     pub(crate) folders: Vec<(PathBuf, String)>,
     pub file_tree: Option<FileTree>,
     pub file_index: Vec<PathBuf>,
@@ -844,6 +845,7 @@ impl VsrAppState {
             log_buffer,
 
             workspace_root: None,
+            workspace_file: None,
             folders: Vec::new(),
             file_tree: None,
             file_index: Vec::new(),
@@ -959,7 +961,9 @@ impl VsrAppState {
         let configured = state.settings.workbench_color_theme.clone();
         state.set_theme(&configured);
         if let Some(path) = initial_path {
-            if path.is_dir() {
+            if path.is_file() && path.extension().is_some_and(|ext| ext == "code-workspace") {
+                state.open_workspace(&path);
+            } else if path.is_dir() {
                 state.open_folder(&path);
             } else if path.is_file() {
                 if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
@@ -1029,6 +1033,9 @@ impl VsrAppState {
 
     /// Opens a workspace folder, builds the explorer tree, starts watcher, indexes files, and probes Git.
     pub fn open_folder(&mut self, folder: &Path) {
+        if folder.extension().is_some_and(|ext| ext == "code-workspace") && folder.is_file() {
+            return self.open_workspace(folder);
+        }
         let canonical = std::fs::canonicalize(folder).unwrap_or_else(|_| folder.to_path_buf());
         if !canonical.is_dir() {
             self.toast(
@@ -1038,6 +1045,17 @@ impl VsrAppState {
             return;
         }
 
+        let name =
+            canonical.file_name().unwrap_or(canonical.as_os_str()).to_string_lossy().to_string();
+        self.activate_folders(vec![(canonical, name)], None);
+    }
+
+    pub(crate) fn activate_folders(
+        &mut self,
+        folders: Vec<(PathBuf, String)>,
+        file: Option<PathBuf>,
+    ) {
+        let Some((canonical, _)) = folders.first().cloned() else { return };
         // Invalidate any replace preview/apply state from a previous root.
         self.invalidate_replace_preview();
         // Also cancel any in-flight workspace search from a previous root.
@@ -1050,7 +1068,11 @@ impl VsrAppState {
         self.search.error = None;
 
         let excludes = self.settings.active_exclude_globs();
-        match FileTree::new(&canonical, &excludes) {
+        match if folders.len() > 1 || file.is_some() {
+            FileTree::from_folders(&folders, &excludes)
+        } else {
+            FileTree::new(&canonical, &excludes)
+        } {
             Ok(tree) => self.file_tree = Some(tree),
             Err(err) => {
                 self.toast(NotificationLevel::Error, format!("Explorer error: {err}"));
@@ -1062,6 +1084,9 @@ impl VsrAppState {
             self.debug.launch = crate::launch::LaunchProfiles::default();
             self.file_index.clear();
         }
+        self.file_index.clear();
+        self.workspace_file = file;
+        self.folders = folders;
         self.debug.launch.reload(Some(&canonical));
         self.workspace_root = Some(canonical.clone());
         self.lsp_host.set_workspace_root(canonical.clone());
@@ -1078,7 +1103,8 @@ impl VsrAppState {
             self.spawn_file_index(&canonical);
         }
 
-        self.recent_workspaces.record_open(&canonical, DEFAULT_MAX_RECENT_WORKSPACES);
+        self.recent_workspaces
+            .record_open(self.workspace_id().unwrap().clone(), DEFAULT_MAX_RECENT_WORKSPACES);
         let _ = self.recent_workspaces.save_to_app_paths(&self.paths);
         self.log_buffer.push_info("workspace", format!("Opened folder {}", canonical.display()));
 
@@ -1091,15 +1117,18 @@ impl VsrAppState {
         self.watcher = None;
         self.watcher_session = Arc::new(());
         let session = Arc::downgrade(&self.watcher_session);
-        let root = root.to_path_buf();
+        let roots = if self.folders.len() > 1 { self.roots() } else { vec![root.to_path_buf()] };
         let tx = self.async_tx.clone();
         let repaint = self.repaint_cb.clone();
         self.runtime.spawn_blocking(move || {
             if session.strong_count() == 0 {
                 return;
             }
-            let result = WorkspaceWatcher::start(&root, std::time::Duration::from_millis(180))
-                .map_err(|err| err.to_string());
+            let result = WorkspaceWatcher::start_many(
+                &roots.iter().map(PathBuf::as_path).collect::<Vec<_>>(),
+                std::time::Duration::from_millis(180),
+            )
+            .map_err(|err| err.to_string());
             if session.strong_count() == 0 {
                 return;
             }
@@ -1138,14 +1167,21 @@ impl VsrAppState {
         self.index_cancel.store(true, Ordering::Relaxed);
         self.index_cancel = Arc::default();
         let cancel = Arc::clone(&self.index_cancel);
-        let root = root.to_path_buf();
+        let roots = if self.folders.len() > 1 { self.roots() } else { vec![root.to_path_buf()] };
         let excludes = self.settings.active_exclude_globs();
         let tx = self.async_tx.clone();
         let repaint = self.repaint_cb.clone();
         self.runtime.spawn_blocking(move || {
-            let files =
-                vsr_workspace::index_workspace_files(&root, &excludes, 10_000, Some(&cancel))
-                    .unwrap_or_default();
+            let mut files = Vec::new();
+            for root in roots {
+                if cancel.load(Ordering::Relaxed) {
+                    return;
+                }
+                files.extend(
+                    vsr_workspace::index_workspace_files(&root, &excludes, 10_000, Some(&cancel))
+                        .unwrap_or_default(),
+                );
+            }
             if cancel.load(Ordering::Relaxed) {
                 return;
             }
@@ -1279,7 +1315,8 @@ impl VsrAppState {
 
     /// Runs workspace-wide parallel content search on Tokio's blocking pool.
     pub fn trigger_workspace_search(&mut self) {
-        let Some(root) = self.workspace_root.clone() else {
+        let roots = self.roots();
+        if roots.is_empty() {
             self.search.summary = SearchSummary::default();
             return;
         };
@@ -1307,11 +1344,29 @@ impl VsrAppState {
         let tx = self.async_tx.clone();
         let repaint = self.repaint_cb.clone();
         self.runtime.spawn(async move {
-            let res =
-                tokio::task::spawn_blocking(move || vsr_workspace::search_workspace(&root, &opts))
-                    .await
-                    .map_err(|e| e.to_string())
-                    .and_then(|r| r.map_err(|e| e.to_string()));
+            let res = tokio::task::spawn_blocking(move || {
+                let mut summary = SearchSummary::default();
+                let mut opts = opts;
+                for root in roots {
+                    if opts.max_results == 0 {
+                        summary.truncated = true;
+                        break;
+                    }
+                    let part = vsr_workspace::search_workspace(&root, &opts)?;
+                    opts.max_results = opts.max_results.saturating_sub(part.results.len());
+                    summary.files_searched += part.files_searched;
+                    summary.results.extend(part.results);
+                    summary.truncated |= part.truncated;
+                    summary.cancelled |= part.cancelled;
+                    if summary.cancelled {
+                        break;
+                    }
+                }
+                Ok::<_, vsr_workspace::WorkspaceError>(summary)
+            })
+            .await
+            .map_err(|e| e.to_string())
+            .and_then(|r| r.map_err(|e| e.to_string()));
             let _ = tx.send(AsyncMessage::SearchFinished { generation, result: res });
             if let Some(cb) = &repaint {
                 cb();
@@ -1322,7 +1377,8 @@ impl VsrAppState {
     /// Spawns an async workspace-wide replace preview. Captures FileSnapshots
     /// for all previewed files so the apply can use checked replacements.
     pub fn trigger_replace_preview(&mut self) {
-        let Some(root) = self.workspace_root.clone() else {
+        let roots = self.roots();
+        if roots.is_empty() {
             return;
         };
 
@@ -1351,8 +1407,13 @@ impl VsrAppState {
         let repaint = self.repaint_cb.clone();
         self.runtime.spawn(async move {
             let res = tokio::task::spawn_blocking(move || {
-                let previews = search_workspace_replace_preview(&root, &opts, &replacement)
-                    .map_err(|e| e.to_string())?;
+                let mut previews = Vec::new();
+                for root in roots {
+                    previews.extend(
+                        search_workspace_replace_preview(&root, &opts, &replacement)
+                            .map_err(|e| e.to_string())?,
+                    );
+                }
                 // Capture expected snapshots at preview computation time,
                 // not at message-drain time.
                 let mut snapshots = BTreeMap::new();
@@ -1445,7 +1506,9 @@ impl VsrAppState {
                 return false;
             }
             match tab.file_path() {
-                Some(p) => p.starts_with(root),
+                Some(p) => {
+                    p.starts_with(root) || self.folders.iter().any(|(dir, _)| p.starts_with(dir))
+                }
                 None => true, // untitled buffers are conservatively treated as under-root
             }
         })
@@ -3780,7 +3843,7 @@ impl VsrAppState {
                 opts = opts.with_shell(shell.clone());
             }
         }
-        if let Some(root) = &self.workspace_root {
+        if let Some(root) = self.active_root() {
             opts = opts.with_cwd(root.clone());
         }
         self.start_terminal(opts, None);

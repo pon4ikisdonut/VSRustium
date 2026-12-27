@@ -47,7 +47,9 @@ fn main() -> anyhow::Result<()> {
             })
             .max_by_key(|entry| entry.last_opened_unix)
             .map(|entry| entry.path.clone())
-            .filter(|p| p.is_dir())
+            .filter(|p| {
+                p.is_dir() || (p.extension().is_some_and(|e| e == "code-workspace") && p.is_file())
+            })
         {
             state.open_folder(&path);
         }

@@ -16,6 +16,7 @@ pub mod log_buffer;
 pub mod lsp_host;
 mod marketplace;
 mod merge;
+mod multi;
 mod notebook;
 mod preview;
 mod remote;

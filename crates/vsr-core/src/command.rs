@@ -81,6 +81,9 @@ macro_rules! cmd {
 pub fn builtin_commands() -> Vec<CommandDescriptor> {
     vec![
         // File operations
+        cmd!("workbench.action.openWorkspace", "Open Workspace from File...", Some("File"), None),
+        cmd!("workbench.action.addRootFolder", "Add Folder to Workspace...", Some("File"), None),
+        cmd!("workbench.action.saveWorkspaceAs", "Save Workspace As...", Some("File"), None),
         cmd!(
             "workbench.action.files.newUntitledFile",
             "New Untitled Text File",

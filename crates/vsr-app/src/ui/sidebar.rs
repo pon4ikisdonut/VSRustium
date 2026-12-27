@@ -162,10 +162,15 @@ fn show_explorer(state: &mut VsrAppState, ui: &mut Ui) {
     });
 
     let root = state.workspace_root.clone();
-    let title = root
-        .as_deref()
-        .map(|dir| dir.file_name().unwrap_or(dir.as_os_str()).to_string_lossy().to_uppercase())
-        .unwrap_or_else(|| "NO FOLDER OPENED".into());
+    let title = if let Some(file) = &state.workspace_file {
+        file.file_stem().unwrap_or_default().to_string_lossy().to_uppercase()
+    } else if state.folders.len() > 1 {
+        "UNTITLED (WORKSPACE)".into()
+    } else {
+        root.as_deref()
+            .map(|dir| dir.file_name().unwrap_or(dir.as_os_str()).to_string_lossy().to_uppercase())
+            .unwrap_or_else(|| "NO FOLDER OPENED".into())
+    };
     let active = state.active_tab_ref().and_then(|tab| tab.file_path());
     let changed = active != view.last_file.as_deref();
     if changed {
@@ -220,7 +225,11 @@ fn show_explorer(state: &mut VsrAppState, ui: &mut Ui) {
                     .selected_dir
                     .as_deref()
                     .or_else(|| view.last_file.as_deref()?.parent())
-                    .filter(|path| path.starts_with(dir) && path.is_dir())
+                    .filter(|path| {
+                        (path.starts_with(dir)
+                            || state.folders.iter().any(|(folder, _)| path.starts_with(folder)))
+                            && path.is_dir()
+                    })
                     .unwrap_or(dir);
                 open_overlay(state, Overlay::CreateEntry { parent_dir: parent.to_owned(), is_dir });
                 view.collapsed = false;
@@ -370,7 +379,15 @@ fn explorer_tree(
 ) {
     let Some(tree) = state.file_tree.as_mut() else { return };
     let active = view.last_file.as_deref();
+    let root = active
+        .and_then(|path| state.folders.iter().find(|(f, _)| path.starts_with(f)))
+        .map_or(root, |(f, _)| f.as_path());
+    let mut remove = None;
+    let multi = tree.root().path.as_os_str().is_empty();
     if let Some(path) = active.filter(|path| reveal && path.starts_with(root)) {
+        if multi {
+            let _ = tree.expand(root);
+        }
         let parents = path.ancestors().skip(1).take_while(|dir| *dir != root).collect::<Vec<_>>();
         for dir in parents.into_iter().rev() {
             if !matches!(tree.expand(dir), Ok(true)) {
@@ -516,6 +533,19 @@ fn explorer_tree(
                     }
                     ui.separator();
                 }
+                if multi && depth == 0 {
+                    if state.folders.len() > 1
+                        && ui.button("Remove Folder from Workspace").clicked()
+                    {
+                        remove = Some(row.path.clone());
+                        ui.close_menu();
+                    }
+                    if ui.button("Copy Path").clicked() {
+                        copy_to_clipboard(&ctx, &row.path.to_string_lossy());
+                        ui.close_menu();
+                    }
+                    return;
+                }
                 if ui.button("Rename...").clicked() {
                     next_overlay = Some(Overlay::RenameEntry { path: row.path.clone() });
                     ui.close_menu();
@@ -530,7 +560,12 @@ fn explorer_tree(
                     copy_to_clipboard(&ctx, &row.path.to_string_lossy());
                     ui.close_menu();
                 }
-                if let Ok(rel) = row.path.strip_prefix(root) {
+                let base = state
+                    .folders
+                    .iter()
+                    .find(|(dir, _)| row.path.starts_with(dir))
+                    .map_or(root, |(dir, _)| dir.as_path());
+                if let Ok(rel) = row.path.strip_prefix(base) {
                     if ui.button("Copy Relative Path").clicked() {
                         copy_to_clipboard(&ctx, &rel.to_string_lossy());
                         ui.close_menu();
@@ -554,6 +589,9 @@ fn explorer_tree(
                 state.toast(NotificationLevel::Error, format!("Could not open folder: {err}"))
             }
         }
+    }
+    if let Some(path) = remove {
+        state.remove_folder(&path);
     }
     if let Some(path) = open_file {
         state.terminal_focused = false;

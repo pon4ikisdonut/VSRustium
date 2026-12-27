@@ -109,6 +109,9 @@ const MENUS: &[(&str, Key, &[Item])] = &[
             Command("Open File...", "workbench.action.files.openFile", "Ctrl+O"),
             Command("Open Notebook Editor", "jupyter.openNotebook", ""),
             Command("Open Folder...", "workbench.action.files.openFolder", "Ctrl+K Ctrl+O"),
+            Command("Open Workspace from File...", "workbench.action.openWorkspace", ""),
+            Command("Add Folder to Workspace...", "workbench.action.addRootFolder", ""),
+            Command("Save Workspace As...", "workbench.action.saveWorkspaceAs", ""),
             Command("Open Recent...", "workbench.action.openRecent", "Ctrl+R"),
             Command("Reopen Closed Editor", "workbench.action.reopenClosedEditor", "Ctrl+Shift+T"),
             #[cfg(target_os = "linux")]

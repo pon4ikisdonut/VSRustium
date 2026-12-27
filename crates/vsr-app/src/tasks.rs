@@ -248,8 +248,8 @@ pub(crate) fn open(state: &mut VsrAppState, ctx: &Context, build_only: bool) {
     state.overlay = Overlay::None;
     ctx.memory_mut(|memory| memory.stop_text_input());
     let result = state
-        .workspace_root
-        .clone()
+        .active_root()
+        .cloned()
         .ok_or_else(|| "Open a folder to run tasks".to_owned())
         .and_then(|root| {
             Picker::load(root, state.active_doc().and_then(|doc| doc.path.clone()), build_only)
@@ -299,10 +299,9 @@ pub(crate) fn show(state: &mut VsrAppState, ctx: &Context) {
         .inner
     });
     let (run, cancel) = dialog.inner;
-    if run || cancel || dialog.should_close() || state.workspace_root.as_ref() != Some(&picker.root)
-    {
+    if run || cancel || dialog.should_close() || state.active_root() != Some(&picker.root) {
         ctx.data_mut(|data| data.remove::<Picker>(id()));
-        if run && state.workspace_root.as_ref() == Some(&picker.root) {
+        if run && state.active_root() == Some(&picker.root) {
             if let Ok(task) = picker.preview {
                 task.run(state);
             }

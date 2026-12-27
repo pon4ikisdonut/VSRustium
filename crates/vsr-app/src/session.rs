@@ -43,7 +43,7 @@ struct Backup {
 }
 
 fn session_path(state: &VsrAppState) -> PathBuf {
-    let name = match &state.workspace_root {
+    let name = match state.workspace_id() {
         Some(root) => {
             let hash = FileSnapshot::from_bytes(root.as_os_str().as_encoded_bytes(), 0).fnv1a_hash;
             format!("{hash:016x}.json")
@@ -102,7 +102,7 @@ pub(crate) fn begin(state: &mut VsrAppState) {
 /// A cheap change detector. Avoid reading the rope on every frame.
 pub(crate) fn fingerprint(state: &VsrAppState) -> u64 {
     let mut hash = DefaultHasher::new();
-    state.workspace_root.hash(&mut hash);
+    state.workspace_id().hash(&mut hash);
     state.active_tab.hash(&mut hash);
     state.secondary_tab.hash(&mut hash);
     state.split_editor.hash(&mut hash);
@@ -176,7 +176,7 @@ fn persist(state: &VsrAppState, keep_edits: bool) -> Result<()> {
         tabs.push((tab.id, saved));
     }
     let bytes = serde_json::to_vec(&Session {
-        workspace: state.workspace_root.clone(),
+        workspace: state.workspace_id().cloned(),
         active: state.active_tab,
         secondary: state.secondary_tab.filter(|_| state.split_editor),
         tabs,
@@ -203,7 +203,7 @@ pub fn restore(state: &mut VsrAppState) -> Result<usize> {
             return Err(error.into());
         }
     };
-    ensure!(session.workspace == state.workspace_root, "Session workspace mismatch");
+    ensure!(session.workspace.as_ref() == state.workspace_id(), "Session workspace mismatch");
     let explicit = state.active_doc().and(state.active_tab);
     let mut active = None;
     let mut secondary = None;
