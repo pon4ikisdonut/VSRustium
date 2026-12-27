@@ -2,6 +2,10 @@
 //!
 //! Draws only visible lines for constant-time frame cost even on 100k+ line files.
 
+mod overview;
+
+use std::sync::{Arc, OnceLock};
+
 use egui::{
     pos2, Align2, Color32, CornerRadius, Event, FontId, Key, Modifiers, Painter, Rect, Sense,
     Shape, Stroke, StrokeKind, Ui,
@@ -17,6 +21,57 @@ use vsr_syntax::HighlightKind;
 use crate::actions::{copy_to_clipboard, read_from_clipboard};
 use crate::state::{TabContent, VsrAppState};
 use crate::theme::ThemePalette;
+
+/// Cache a single immutable result per pane and operation, replacing stale versions.
+fn cached<T: Send + Sync + 'static>(
+    ui: &Ui,
+    slot: egui::Id,
+    key: egui::Id,
+    build: impl FnOnce() -> T,
+) -> Arc<T> {
+    if let Some((old, value)) = ui.data(|d| d.get_temp::<(egui::Id, Arc<T>)>(slot)) {
+        if old == key {
+            return value;
+        }
+    }
+    let value = Arc::new(build());
+    ui.data_mut(|d| d.insert_temp(slot, (key, value.clone())));
+    value
+}
+
+const FULL_SYNTAX_LIMIT: usize = 512 * 1024;
+
+/// Keep large scans off the paint thread. Each pane has at most one running
+/// job per operation. If the document changes meanwhile, the repaint starts
+/// a scan for the newest key and never displays stale results.
+fn cached_scan<T: Send + Sync + 'static>(
+    ui: &Ui,
+    runtime: &tokio::runtime::Runtime,
+    slot: egui::Id,
+    key: egui::Id,
+    buffer: &vsr_editor::TextBuffer,
+    scan: impl FnOnce(&vsr_editor::TextBuffer) -> T + Send + 'static,
+) -> Option<Arc<T>> {
+    if buffer.len_bytes() <= FULL_SYNTAX_LIMIT {
+        return Some(cached(ui, slot, key, || scan(buffer)));
+    }
+    type Pending<T> = (egui::Id, Arc<OnceLock<Arc<T>>>);
+    if let Some((old, pending)) = ui.data(|d| d.get_temp::<Pending<T>>(slot)) {
+        let result = pending.get()?;
+        if old == key {
+            return Some(result.clone());
+        }
+    }
+    let pending = Arc::new(OnceLock::new());
+    ui.data_mut(|d| d.insert_temp(slot, (key, pending.clone())));
+    let snapshot = buffer.clone();
+    let ctx = ui.ctx().clone();
+    runtime.spawn_blocking(move || {
+        let _ = pending.set(Arc::new(scan(&snapshot)));
+        ctx.request_repaint();
+    });
+    None
+}
 
 /// Fraction of the editor monospace cell width used by one minimap column at
 /// scale 1. Minimap glyphs render ~10x smaller than editor text; at the default
@@ -114,10 +169,14 @@ fn plan_lsp_did_change(
 pub fn show(state: &mut VsrAppState, ui: &mut Ui, tab_idx: usize, is_primary: bool) {
     let p = state.palette.clone();
     let font_size = state.settings.editor_font_size.clamp(9.0, 36.0);
-    let line_height = (font_size * 1.48).round();
+    let line_height = (font_size * 1.35).round();
     let font_id = FontId::monospace(font_size);
-    // Measure monospace cell width reliably from egui font layout
-    let char_width = ui.fonts(|f| f.glyph_width(&font_id, 'M')).max(font_size * 0.56);
+    // egui snaps the advance of each glyph to a physical pixel. Match it
+    // for pointer hit testing, selections, indentation guides and the caret.
+    let char_width = ui.fonts(|f| {
+        let ppp = f.pixels_per_point();
+        (f.glyph_width(&font_id, 'M') * ppp).round().max(1.0) / ppp
+    });
     let show_minimap = state.settings.editor_minimap_enabled;
     let line_numbers_mode = state.settings.editor_line_numbers;
     let render_ws = state.settings.editor_render_whitespace;
@@ -142,12 +201,9 @@ pub fn show(state: &mut VsrAppState, ui: &mut Ui, tab_idx: usize, is_primary: bo
     } else {
         0.0
     };
-    let editor_rect = Rect::from_min_max(
-        avail_rect.left_top(),
-        pos2(avail_rect.right() - minimap_w, avail_rect.bottom()),
-    );
-    let minimap_rect =
-        Rect::from_min_max(pos2(editor_rect.right(), avail_rect.top()), avail_rect.right_bottom());
+    let layout = overview::Layout::new(avail_rect, minimap_w.round());
+    let editor_rect = layout.editor;
+    let pane = ui.id().with(("editor-pane", is_primary));
 
     let response = ui.allocate_rect(avail_rect, Sense::click_and_drag());
     let editor_id = ui.id().with(("vsr_code_editor", tab_idx, is_primary));
@@ -176,62 +232,30 @@ pub fn show(state: &mut VsrAppState, ui: &mut Ui, tab_idx: usize, is_primary: bo
     let painter = ui.painter_at(editor_rect);
     painter.rect_filled(editor_rect, CornerRadius::ZERO, p.editor_bg);
 
-    let (
-        total_lines,
-        gutter_w,
-        first_line,
-        visible_lines,
-        visible_text,
-        visible_byte_start,
-        visible_byte_end,
-        doc_id,
-        doc_ver,
-        doc_lang,
-    ) = {
-        let Some(TabContent::Editor(doc)) = state.tabs.get(tab_idx).map(|t| &t.content) else {
-            return;
-        };
-        let total = doc.buffer.len_lines().max(1);
-        let digits = ((total as f64).log10().floor() as usize + 1).max(3);
-        let gw = match line_numbers_mode {
-            LineNumbers::Off => 28.0,
-            _ => 34.0 + (digits as f32) * char_width + 14.0,
-        };
-        let vis = ((editor_rect.height() / line_height).ceil() as usize + 1).max(1);
-        let first = doc.scroll.first_visible_line.min(total.saturating_sub(1));
-        let last = (first + vis).min(total);
-        let b_start = doc.buffer.line_to_byte(first);
-        let b_end =
-            if last >= total { doc.buffer.len_bytes() } else { doc.buffer.line_to_byte(last) };
-        // Highlight only visible viewport slice (plus modest context for tree-sitter cache if small)
-        let text_slice = if doc.buffer.len_bytes() <= 512 * 1024 {
-            (doc.buffer.text(), b_start, b_end)
-        } else {
-            let s = doc.buffer.slice_bytes(b_start, b_end);
-            (s, 0, b_end.saturating_sub(b_start))
-        };
-        (
-            total,
-            gw,
-            first,
-            vis,
-            text_slice.0,
-            text_slice.1,
-            text_slice.2,
-            doc.id,
-            doc.version,
-            doc.language,
-        )
+    let Some(TabContent::Editor(doc)) = state.tabs.get(tab_idx).map(|t| &t.content) else {
+        return;
     };
+    let total_lines = doc.buffer.len_lines();
+    let digits = (total_lines.ilog10() + 1).max(3);
+    let gutter_w = match line_numbers_mode {
+        LineNumbers::Off => 40.0,
+        _ => (44.0 + digits as f32 * char_width).round(),
+    };
+    let visible_lines = (editor_rect.height() / line_height).ceil() as usize + 1;
+    let first_line = doc.scroll.first_visible_line.min(total_lines - 1);
+    let (doc_id, doc_ver, doc_lang) = (doc.id, doc.version, doc.language);
 
     // Mouse wheel scroll inside editor
-    if ui.rect_contains_pointer(editor_rect) {
+    if ui.rect_contains_pointer(avail_rect) {
         let scroll_delta = ui.input(|i| i.smooth_scroll_delta);
         if scroll_delta.y.abs() > 0.1 || scroll_delta.x.abs() > 0.1 {
             if let Some(TabContent::Editor(doc)) =
                 state.tabs.get_mut(tab_idx).map(|t| &mut t.content)
             {
                 let max_offset = (total_lines.saturating_sub(1) as f32) * line_height;
+                if (doc.scroll.offset_y / line_height).floor() as usize != first_line {
+                    doc.scroll.offset_y = first_line as f32 * line_height;
+                }
                 doc.scroll.offset_y = (doc.scroll.offset_y - scroll_delta.y).clamp(0.0, max_offset);
                 doc.scroll.first_visible_line =
                     (doc.scroll.offset_y / line_height).floor() as usize;
@@ -262,7 +286,9 @@ pub fn show(state: &mut VsrAppState, ui: &mut Ui, tab_idx: usize, is_primary: bo
         .unwrap_or(0.0);
 
     // Handle pointer clicks, double-clicks, drags, and gutter breakpoint clicks
-    if is_primary {
+    if is_primary
+        && (response.is_pointer_button_down_on() || response.clicked() || response.dragged())
+    {
         handle_pointer_interaction(
             state,
             ui,
@@ -278,7 +304,21 @@ pub fn show(state: &mut VsrAppState, ui: &mut Ui, tab_idx: usize, is_primary: bo
 
     // Handle keyboard editing when focused (and track edits for LSP didChange + incremental syntax)
     let version_before = doc_ver;
-    if has_focus {
+    // Pointer movement after scrolling must not reveal the caret and undo the scroll.
+    if has_focus
+        && ui.input(|i| {
+            i.events.iter().any(|e| {
+                matches!(
+                    e,
+                    Event::Key { pressed: true, .. }
+                        | Event::Text(_)
+                        | Event::Paste(_)
+                        | Event::Copy
+                        | Event::Cut
+                )
+            })
+        })
+    {
         handle_keyboard_input(state, ui, &ctx, tab_idx, visible_lines);
     }
 
@@ -320,9 +360,35 @@ pub fn show(state: &mut VsrAppState, ui: &mut Ui, tab_idx: usize, is_primary: bo
         }
     }
 
-    // Compute syntax highlight spans for the visible viewport range (incremental when edits exist)
-    let hl_text = updated_text_opt.as_deref().unwrap_or(&visible_text);
-    let spans = if hl_text.len() <= 512 * 1024 {
+    // Compute byte offsets after input. For large files the highlighter sees
+    // only a bounded slice and its spans are relative to that slice.
+    let Some(TabContent::Editor(doc)) = state.tabs.get(tab_idx).map(|t| &t.content) else {
+        return;
+    };
+    let total_lines = doc.buffer.len_lines();
+    let first_line = doc.scroll.first_visible_line.min(total_lines - 1);
+    let last = (first_line + visible_lines).min(total_lines);
+    // If the entire file fits the miniature, share one bounded token query
+    // between both views. Larger maps highlight only their sampled prefixes.
+    let map_syntax = minimap_w > 0.0
+        && total_lines <= (editor_rect.height() / 2.) as usize
+        && doc.buffer.len_bytes() <= 16 * 1024;
+    let (start, end) = if map_syntax {
+        (0, doc.buffer.len_bytes())
+    } else {
+        (doc.buffer.line_to_byte(first_line), doc.buffer.rope().line_to_byte(last))
+    };
+    let version = egui::Id::new((doc_id, post_ver, doc_lang));
+    let full = doc.buffer.len_bytes() <= FULL_SYNTAX_LIMIT;
+    let offset = if full { 0 } else { start };
+    let spans = cached(ui, pane.with("syntax"), version.with((start, end)), || {
+        if !full {
+            let slice = doc.buffer.slice_bytes(start, (start + 128 * 1024).min(end));
+            return state.highlighter.highlight_range(doc_lang, &slice, 0, slice.len());
+        }
+        let text = cached(ui, pane.with("text"), version, || {
+            updated_text_opt.unwrap_or_else(|| doc.buffer.text())
+        });
         if !pending_syntax_edits.is_empty() {
             let syntax_edits: Vec<vsr_syntax::SyntaxEdit> = pending_syntax_edits
                 .into_iter()
@@ -339,57 +405,37 @@ pub fn show(state: &mut VsrAppState, ui: &mut Ui, tab_idx: usize, is_primary: bo
                 doc_id,
                 post_ver,
                 doc_lang,
-                hl_text,
+                &text,
                 &syntax_edits,
             );
         }
-        state.highlighter.highlight_document_range(
-            doc_id,
-            post_ver,
-            doc_lang,
-            hl_text,
-            visible_byte_start,
-            visible_byte_end.min(hl_text.len()),
-        )
-    } else {
-        state.highlighter.highlight_range(doc_lang, &visible_text, 0, visible_text.len())
-    };
-    let is_slice_relative = visible_text.len() > 512 * 1024
-        || (visible_byte_start == 0
-            && state
-                .tabs
-                .get(tab_idx)
-                .and_then(|t| match &t.content {
-                    TabContent::Editor(d) => Some(d.buffer.len_bytes() > 512 * 1024),
-                    _ => None,
-                })
-                .unwrap_or(false));
+        state.highlighter.highlight_document_range(doc_id, post_ver, doc_lang, &text, start, end)
+    });
 
-    // Re-borrow doc read-only for painting
-    let find_matches = if state.find_bar.open && !state.find_bar.query.is_empty() {
-        if let Some(TabContent::Editor(doc)) = state.tabs.get(tab_idx).map(|t| &t.content) {
-            match FindEngine::find_all(&doc.buffer, &state.find_bar.options()) {
-                Ok(matches) => {
-                    state.find_bar.error = None;
-                    state.find_bar.total_matches = matches.len();
-                    if matches.is_empty() || state.find_bar.current_match >= matches.len() {
-                        state.find_bar.current_match = 0;
-                    }
-                    matches
-                }
-                Err(err) => {
-                    state.find_bar.error = Some(err.to_string());
-                    state.find_bar.total_matches = 0;
-                    Vec::new()
-                }
-            }
-        } else {
-            Vec::new()
+    let mut find_matches = None;
+    if state.find_bar.open && !state.find_bar.query.is_empty() {
+        let options = state.find_bar.options();
+        let key = version.with((
+            &options.query,
+            options.case_sensitive,
+            options.whole_word,
+            options.use_regex,
+        ));
+        let result =
+            cached_scan(ui, &state.runtime, pane.with("search"), key, &doc.buffer, move |buffer| {
+                FindEngine::find_all(buffer, &options).map_err(|e| e.to_string())
+            });
+        state.find_bar.error = result.as_deref().and_then(|r| r.as_ref().err()).cloned();
+        find_matches = result;
+        state.find_bar.total_matches =
+            find_matches.as_deref().and_then(|r| r.as_ref().ok()).map_or(0, Vec::len);
+        if state.find_bar.current_match >= state.find_bar.total_matches {
+            state.find_bar.current_match = 0;
         }
-    } else {
-        Vec::new()
-    };
+    }
 
+    let find_matches =
+        find_matches.as_deref().and_then(|r| r.as_ref().ok()).map_or(&[][..], Vec::as_slice);
     let mut hover_diag_tooltip: Option<String> = None;
     let mut unfold_line_clicked: Option<usize> = None;
     let mut max_line_visual_w: f32 = 0.0;
@@ -412,12 +458,33 @@ pub fn show(state: &mut VsrAppState, ui: &mut Ui, tab_idx: usize, is_primary: bo
 
         let primary_pos = doc.cursor_position();
         let active_line = primary_pos.line;
-        let bracket_match = doc.matching_bracket();
-        let fold_ranges = doc.folding_ranges();
-        let fold_map: std::collections::HashMap<usize, usize> =
-            fold_ranges.iter().map(|r| (r.start_line, r.end_line)).collect();
-        let fold_headers: std::collections::HashSet<usize> =
-            fold_ranges.iter().map(|r| r.start_line).collect();
+        let caret = doc.primary_cursor().head;
+        let bracket_match = cached_scan(
+            ui,
+            &state.runtime,
+            pane.with("brackets"),
+            version.with(caret),
+            &doc.buffer,
+            move |buffer| vsr_editor::find_matching_bracket(buffer, caret),
+        );
+        // Unfolded chevrons appear only on gutter hover, like the default folding controls.
+        let show_folds = ui.rect_contains_pointer(gutter_rect);
+        let folds = if show_folds || !doc.folded_lines.is_empty() {
+            cached_scan(
+                ui,
+                &state.runtime,
+                pane.with("folds"),
+                version,
+                &doc.buffer,
+                move |buffer| vsr_editor::compute_folding_ranges(buffer, doc_lang),
+            )
+        } else {
+            None
+        };
+        let folds = folds.as_deref().map_or(&[][..], Vec::as_slice);
+        let fold_at = |line| {
+            folds.binary_search_by_key(&line, |r| r.start_line).ok().map(|idx| folds[idx].end_line)
+        };
 
         // Build visible line indices skipping folded bodies
         let mut display_lines: Vec<usize> = Vec::with_capacity(visible_lines);
@@ -425,7 +492,7 @@ pub fn show(state: &mut VsrAppState, ui: &mut Ui, tab_idx: usize, is_primary: bo
         while display_lines.len() < visible_lines && scan_line < total_lines {
             display_lines.push(scan_line);
             if doc.folded_lines.contains(&scan_line) {
-                if let Some(&end_line) = fold_map.get(&scan_line) {
+                if let Some(end_line) = fold_at(scan_line) {
                     scan_line = (end_line + 1).max(scan_line + 1);
                     continue;
                 }
@@ -434,17 +501,25 @@ pub fn show(state: &mut VsrAppState, ui: &mut Ui, tab_idx: usize, is_primary: bo
         }
 
         let last_rendered_line = display_lines.last().copied().unwrap_or(first_line) + 1;
-        let rainbow_spans: Vec<BracketColorSpan> =
-            if rainbow_enabled && doc.buffer.len_bytes() <= 256 * 1024 {
-                colorize_brackets_in_lines(&doc.buffer, first_line, last_rendered_line)
-            } else {
-                Vec::new()
-            };
-        let mut rainbow_by_line: std::collections::HashMap<usize, Vec<BracketColorSpan>> =
-            std::collections::HashMap::new();
-        for bs in rainbow_spans {
-            rainbow_by_line.entry(bs.line).or_default().push(bs);
+        let mut diagnostics = std::collections::HashMap::new();
+        for diag in &doc.diagnostics {
+            let line = diag.range.start.line;
+            if (first_line..last_rendered_line).contains(&line) {
+                diagnostics.entry(line).or_insert_with(Vec::new).push(diag);
+            }
         }
+        let rainbow_spans = cached(
+            ui,
+            pane.with("rainbow"),
+            version.with((first_line, last_rendered_line, rainbow_enabled)),
+            || {
+                if rainbow_enabled && doc.buffer.len_bytes() <= 256 * 1024 {
+                    colorize_brackets_in_lines(&doc.buffer, first_line, last_rendered_line)
+                } else {
+                    Vec::new()
+                }
+            },
+        );
 
         let pointer_pos = ui.input(|i| i.pointer.hover_pos());
         let primary_clicked = ui.input(|i| i.pointer.primary_clicked());
@@ -488,7 +563,7 @@ pub fn show(state: &mut VsrAppState, ui: &mut Ui, tab_idx: usize, is_primary: bo
 
             // Git diff gutter marker bar
             if let Some(marker) = doc.git_markers.get(&line_idx) {
-                let gx = text_origin_x - 5.0;
+                let gx = text_origin_x + 1.0;
                 match marker {
                     GitDiffMarker::Added => {
                         painter.rect_filled(
@@ -531,12 +606,9 @@ pub fn show(state: &mut VsrAppState, ui: &mut Ui, tab_idx: usize, is_primary: bo
             }
 
             // Diagnostic dot in gutter
-            let line_diag_sev = doc
-                .diagnostics
-                .iter()
-                .filter(|d| d.range.start.line == line_idx)
-                .map(|d| d.severity)
-                .min_by_key(|s| match s {
+            let line_diagnostics = diagnostics.get(&line_idx).map_or(&[][..], Vec::as_slice);
+            let line_diag_sev =
+                line_diagnostics.iter().map(|d| d.severity).min_by_key(|s| match s {
                     DiagnosticSeverity::Error => 0,
                     DiagnosticSeverity::Warning => 1,
                     DiagnosticSeverity::Information => 2,
@@ -551,7 +623,11 @@ pub fn show(state: &mut VsrAppState, ui: &mut Ui, tab_idx: usize, is_primary: bo
             }
 
             // Line number
-            if !matches!(line_numbers_mode, LineNumbers::Off) {
+            if !matches!(line_numbers_mode, LineNumbers::Off)
+                && (!matches!(line_numbers_mode, LineNumbers::Interval)
+                    || line_idx == active_line
+                    || (line_idx + 1).is_multiple_of(10))
+            {
                 let num_str = match line_numbers_mode {
                     LineNumbers::Relative if line_idx != active_line => {
                         line_idx.abs_diff(active_line).to_string()
@@ -573,22 +649,29 @@ pub fn show(state: &mut VsrAppState, ui: &mut Ui, tab_idx: usize, is_primary: bo
             }
 
             // Folding chevron
-            if fold_headers.contains(&line_idx) {
+            if (show_folds || doc.folded_lines.contains(&line_idx)) && fold_at(line_idx).is_some() {
                 let folded = doc.folded_lines.contains(&line_idx);
                 crate::ui::icons::draw_chevron(
                     &painter,
                     pos2(text_origin_x - 9.0, y_top + line_height * 0.5),
-                    7.0,
+                    14.0,
                     !folded,
                     p.muted_fg,
                 );
             }
 
-            let line_str = doc.buffer.line_content(line_idx);
+            // Avoid materializing a minified document just to paint one row.
             let line_char_start = doc.buffer.line_to_char(line_idx);
             let line_byte_start = doc.buffer.line_to_byte(line_idx);
-            let line_char_len = line_str.chars().count();
+            let full_len = doc.buffer.line_len_chars(line_idx);
             let base_x = text_origin_x + 6.0 - scroll_x;
+            let col_limit = if word_wrap_on {
+                wrap_cols * (visible_lines - screen_row)
+            } else {
+                ((editor_rect.right() - base_x) / char_width).ceil() as usize + 1
+            };
+            let line_char_len = full_len.min(col_limit);
+            let line_str = doc.buffer.slice_chars(line_char_start, line_char_start + line_char_len);
 
             // Selection highlights intersecting this line
             for cur in &doc.cursors {
@@ -620,14 +703,13 @@ pub fn show(state: &mut VsrAppState, ui: &mut Ui, tab_idx: usize, is_primary: bo
             }
 
             // Find matches on this line
-            for (m_idx, m) in find_matches.iter().enumerate() {
-                let m_end = m.char_end;
-                let line_end_char = line_char_start + line_char_len;
-                if m_end <= line_char_start || m.char_start >= line_end_char {
-                    continue;
+            let first_match = find_matches.partition_point(|m| m.char_end <= line_char_start);
+            for (m_idx, m) in find_matches.iter().enumerate().skip(first_match) {
+                if m.char_start >= line_char_start + line_char_len {
+                    break;
                 }
                 let col_a = m.char_start.saturating_sub(line_char_start);
-                let col_b = (m_end - line_char_start).min(line_char_len);
+                let col_b = (m.char_end - line_char_start).min(line_char_len);
                 let x_a = base_x + visual_col_offset(&line_str, col_a, tab_size) * char_width;
                 let x_b = base_x + visual_col_offset(&line_str, col_b, tab_size) * char_width;
                 let bg = if m_idx == state.find_bar.current_match {
@@ -646,7 +728,7 @@ pub fn show(state: &mut VsrAppState, ui: &mut Ui, tab_idx: usize, is_primary: bo
             }
 
             // Matching bracket pair boxes
-            if let Some(bm) = &bracket_match {
+            if let Some(Some(bm)) = bracket_match.as_deref() {
                 for &b_char in &[bm.open_char, bm.close_char] {
                     if b_char >= line_char_start && b_char < line_char_start + line_char_len {
                         let col = b_char - line_char_start;
@@ -672,78 +754,52 @@ pub fn show(state: &mut VsrAppState, ui: &mut Ui, tab_idx: usize, is_primary: bo
 
             // Indentation guides
             let leading_spaces = count_leading_visual_spaces(&line_str, tab_size);
-            let mut indent_col = tab_size;
-            while indent_col <= leading_spaces {
+            let mut indent_col = (scroll_x / char_width) as usize / tab_size * tab_size;
+            while indent_col + tab_size <= leading_spaces && indent_col < col_limit {
                 let gx = base_x + (indent_col as f32) * char_width;
-                text_painter.line_segment(
-                    [pos2(gx, y_top), pos2(gx, y_top + line_height)],
-                    Stroke::new(1.0_f32, p.editor_indent_guide),
+                let color = if line_idx == active_line && indent_col + 2 * tab_size > leading_spaces
+                {
+                    p.editor_indent_guide_active
+                } else {
+                    p.editor_indent_guide
+                };
+                text_painter.rect_filled(
+                    Rect::from_min_size(pos2(gx.round(), y_top), egui::vec2(1., line_height)),
+                    0.,
+                    color,
                 );
                 indent_col += tab_size;
             }
 
             // Render syntax-colored text chunks for this line
-            let line_vis_w = visual_col_offset(&line_str, line_char_len, tab_size) * char_width;
+            let line_vis_w = (visual_col_offset(&line_str, line_char_len, tab_size)
+                + (full_len - line_char_len) as f32)
+                * char_width;
             max_line_visual_w = max_line_visual_w.max(line_vis_w);
 
-            let adj_line_start = if is_slice_relative {
-                line_byte_start.saturating_sub(visible_byte_start)
-            } else {
-                line_byte_start
-            };
-            let adj_line_end = adj_line_start + line_str.len();
-            let line_rows = if word_wrap_on && line_char_len > wrap_cols {
-                paint_wrapped_line(
-                    &text_painter,
-                    &p,
-                    &line_str,
-                    base_x,
-                    y_top,
-                    line_height,
-                    char_width,
-                    wrap_cols,
-                    &font_id,
-                )
-            } else {
-                paint_highlighted_line(
-                    &text_painter,
-                    &p,
-                    doc_lang,
-                    &line_str,
-                    adj_line_start,
-                    adj_line_end,
-                    &spans,
-                    base_x,
-                    y_top + line_height * 0.5,
-                    char_width,
-                    tab_size,
-                    &font_id,
-                    render_ws,
-                );
-                // Overlay rainbow bracket pair colors in-text
-                if let Some(b_list) = rainbow_by_line.get(&line_idx) {
-                    for bs in b_list {
-                        if let Some(ch) = line_str.chars().nth(bs.character) {
-                            let bx = base_x
-                                + visual_col_offset(&line_str, bs.character, tab_size) * char_width;
-                            let bcol =
-                                if bs.unmatched { p.error_fg } else { p.bracket_color(bs.depth) };
-                            let mut buf = [0u8; 4];
-                            text_painter.text(
-                                pos2(bx, y_top + line_height * 0.5),
-                                Align2::LEFT_CENTER,
-                                ch.encode_utf8(&mut buf),
-                                font_id.clone(),
-                                bcol,
-                            );
-                        }
-                    }
-                }
-                1
-            };
+            let from = rainbow_spans.partition_point(|b| b.line < line_idx);
+            let until = rainbow_spans.partition_point(|b| b.line <= line_idx);
+            let line_rows = paint_highlighted_line(
+                &text_painter,
+                &p,
+                doc_lang,
+                &line_str,
+                line_byte_start - offset,
+                &spans,
+                &rainbow_spans[from..until],
+                base_x,
+                y_top,
+                line_height,
+                char_width,
+                tab_size,
+                &font_id,
+                render_ws,
+                wrap_cols,
+                visible_lines - screen_row,
+            );
 
             // Folded body "..." pill on folded header line
-            if doc.folded_lines.contains(&line_idx) {
+            if fold_at(line_idx).is_some() && doc.folded_lines.contains(&line_idx) {
                 let pill_x = base_x + line_vis_w + 8.0;
                 let pill_rect = Rect::from_min_size(
                     pos2(pill_x, y_top + 2.0),
@@ -769,10 +825,7 @@ pub fn show(state: &mut VsrAppState, ui: &mut Ui, tab_idx: usize, is_primary: bo
             }
 
             // Diagnostic squiggly underlines
-            for diag in &doc.diagnostics {
-                if diag.range.start.line != line_idx {
-                    continue;
-                }
+            for diag in line_diagnostics {
                 let c_start = diag.range.start.character.min(line_char_len);
                 let c_end = if diag.range.end.line == line_idx {
                     diag.range.end.character.max(c_start + 1).min(line_char_len.max(1))
@@ -821,7 +874,7 @@ pub fn show(state: &mut VsrAppState, ui: &mut Ui, tab_idx: usize, is_primary: bo
                         let col = cur.head - line_char_start;
                         let cx = base_x + visual_col_offset(&line_str, col, tab_size) * char_width;
                         text_painter.line_segment(
-                            [pos2(cx, y_top + 1.0), pos2(cx, y_top + line_height - 1.0)],
+                            [pos2(cx, y_top), pos2(cx, y_top + line_height)],
                             Stroke::new(2.0_f32, p.editor_cursor),
                         );
                     }
@@ -829,12 +882,6 @@ pub fn show(state: &mut VsrAppState, ui: &mut Ui, tab_idx: usize, is_primary: bo
             }
             screen_row += line_rows;
         }
-
-        // Subtle separator between gutter and text
-        painter.line_segment(
-            [pos2(text_origin_x, editor_rect.top()), pos2(text_origin_x, editor_rect.bottom())],
-            Stroke::new(1.0_f32, p.border.linear_multiply(0.5)),
-        );
     }
 
     if let Some(fold_line) = unfold_line_clicked {
@@ -843,27 +890,25 @@ pub fn show(state: &mut VsrAppState, ui: &mut Ui, tab_idx: usize, is_primary: bo
         }
     }
 
-    // Crisp custom vertical & horizontal scrollbar thumbs inside editor viewport
-    paint_editor_scrollbars(
-        state,
-        ui,
-        tab_idx,
-        editor_rect,
-        gutter_w,
-        total_lines,
-        visible_lines,
-        line_height,
-        max_line_visual_w,
-        word_wrap_on,
-    );
+    if let Some(TabContent::Editor(doc)) = state.tabs.get_mut(tab_idx).map(|t| &mut t.content) {
+        overview::paint(
+            ui,
+            pane,
+            doc,
+            &p,
+            &layout,
+            &state.settings,
+            minimap_cell_w,
+            line_height,
+            text_origin_x + 6.0,
+            max_line_visual_w,
+            find_matches,
+            map_syntax.then_some(spans.as_slice()),
+        );
+    }
 
     if let Some(tip) = hover_diag_tooltip {
         egui::show_tooltip_text(&ctx, ui.layer_id(), ui.id().with("diag_tip"), tip);
-    }
-
-    // Minimap (right edge, toggleable, click/drag to scroll)
-    if minimap_w > 0.0 {
-        paint_minimap(state, ui, tab_idx, minimap_rect, visible_lines, line_height, minimap_cell_w);
     }
 
     // Floating Find / Replace bar (top-right inside editor)
@@ -1217,6 +1262,16 @@ fn show_signature_help_popup(
     }
 }
 
+fn token_color(p: &ThemePalette, lang: LanguageId, kind: HighlightKind) -> Color32 {
+    if kind == HighlightKind::Plain {
+        p.editor_fg
+    } else {
+        p.semantic_highlight_color(lang, kind).unwrap_or_else(|| p.highlight_color(kind))
+    }
+}
+
+/// One galley per row keeps fractional advances consistent across token boundaries.
+/// Brackets get their final colour before layout, avoiding doubled glyphs.
 #[allow(clippy::too_many_arguments)]
 fn paint_highlighted_line(
     painter: &Painter,
@@ -1224,219 +1279,96 @@ fn paint_highlighted_line(
     lang: LanguageId,
     line: &str,
     line_byte_start: usize,
-    line_byte_end: usize,
     spans: &[vsr_syntax::HighlightSpan],
+    rainbow: &[BracketColorSpan],
     base_x: f32,
-    center_y: f32,
+    top: f32,
+    line_height: f32,
     char_width: f32,
     tab_size: usize,
     font_id: &FontId,
     render_ws: RenderWhitespace,
-) {
-    if line.is_empty() {
-        return;
-    }
-
-    // Binary search first span ending after line_byte_start
-    let start_idx = spans.partition_point(|s| s.byte_end <= line_byte_start);
-    let mut cursor_byte = 0usize;
-    let mut visual_col = 0usize;
-
-    let draw_segment = |painter: &Painter,
-                        seg: &str,
-                        x: &mut f32,
-                        col: &mut usize,
-                        color: Color32| {
-        if seg.is_empty() {
+    wrap_cols: usize,
+    remaining_rows: usize,
+) -> usize {
+    let first = spans.partition_point(|s| s.byte_end <= line_byte_start);
+    let mut spans = spans[first..].iter().peekable();
+    let mut brackets = rainbow.iter().peekable();
+    let mut job = egui::text::LayoutJob::default();
+    let mut col = 0;
+    let mut row = 0;
+    let draw = |job: egui::text::LayoutJob, row: usize| {
+        if job.text.is_empty() {
             return;
         }
-        let expanded = expand_tabs(seg, *col, tab_size);
-        let adv = expanded.chars().count();
-        painter.text(pos2(*x, center_y), Align2::LEFT_CENTER, &expanded, font_id.clone(), color);
-        if matches!(render_ws, RenderWhitespace::All) {
-            for (i, ch) in expanded.chars().enumerate() {
-                if ch == ' ' {
-                    painter.circle_filled(
-                        pos2(*x + (i as f32 + 0.5) * char_width, center_y),
-                        1.1,
-                        p.editor_whitespace_fg,
-                    );
-                }
-            }
-        }
-        *x += (adv as f32) * char_width;
-        *col += adv;
+        let galley = painter.layout_job(job);
+        let y = top + row as f32 * line_height + (line_height - galley.size().y) * 0.5;
+        painter.galley(pos2(base_x, y), galley, p.editor_fg);
     };
-
-    let mut x = base_x;
-    for span in &spans[start_idx..] {
-        if span.byte_start >= line_byte_end {
+    for (index, (byte, ch)) in line.char_indices().enumerate() {
+        if col >= wrap_cols {
+            draw(std::mem::take(&mut job), row);
+            row += 1;
+            if row >= remaining_rows {
+                return row;
+            }
+            col = 0;
+        }
+        if base_x + col as f32 * char_width > painter.clip_rect().right() && wrap_cols == usize::MAX
+        {
             break;
         }
-        let rel_s = span.byte_start.saturating_sub(line_byte_start).min(line.len());
-        let rel_e = span.byte_end.saturating_sub(line_byte_start).min(line.len());
-        let rel_s = floor_char_boundary(line, rel_s);
-        let rel_e = floor_char_boundary(line, rel_e);
-        if rel_s > cursor_byte {
-            draw_segment(painter, &line[cursor_byte..rel_s], &mut x, &mut visual_col, p.editor_fg);
+        let absolute = line_byte_start + byte;
+        while spans.peek().is_some_and(|s| s.byte_end <= absolute) {
+            spans.next();
         }
-        if rel_e > rel_s {
-            let color = if span.kind == HighlightKind::Plain {
-                p.editor_fg
-            } else if let Some(semantic) = p.semantic_highlight_color(lang, span.kind) {
-                // Theme `semanticTokenColors` override for the LSP token type
-                // this kind maps to. `HighlightSpan` carries no token
-                // modifiers, so resolution used an empty modifier set.
-                semantic
+        let color = if let Some(b) = brackets.next_if(|b| b.character == index) {
+            if b.unmatched {
+                p.error_fg
             } else {
-                p.highlight_color(span.kind)
-            };
-            draw_segment(painter, &line[rel_s..rel_e], &mut x, &mut visual_col, color);
-            cursor_byte = rel_e;
-        }
-    }
-
-    if cursor_byte < line.len() {
-        draw_segment(painter, &line[cursor_byte..], &mut x, &mut visual_col, p.editor_fg);
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
-fn paint_wrapped_line(
-    painter: &Painter,
-    p: &ThemePalette,
-    line: &str,
-    base_x: f32,
-    y_top: f32,
-    line_height: f32,
-    _char_width: f32,
-    wrap_cols: usize,
-    font_id: &FontId,
-) -> usize {
-    let chars: Vec<char> = line.chars().collect();
-    if chars.is_empty() {
-        return 1;
-    }
-    let mut rows = 0usize;
-    let mut idx = 0usize;
-    while idx < chars.len() {
-        let end = (idx + wrap_cols).min(chars.len());
-        let chunk: String = chars[idx..end].iter().collect();
-        let cy = y_top + (rows as f32 + 0.5) * line_height;
-        painter.text(pos2(base_x, cy), Align2::LEFT_CENTER, chunk, font_id.clone(), p.editor_fg);
-        idx = end;
-        rows += 1;
-    }
-    rows.max(1)
-}
-
-#[allow(clippy::too_many_arguments)]
-fn paint_editor_scrollbars(
-    state: &mut VsrAppState,
-    ui: &mut Ui,
-    tab_idx: usize,
-    editor_rect: Rect,
-    gutter_w: f32,
-    total_lines: usize,
-    visible_lines: usize,
-    line_height: f32,
-    max_line_visual_w: f32,
-    word_wrap_on: bool,
-) {
-    let p = state.palette.clone();
-    let bar_thick = 10.0;
-
-    // Vertical scrollbar
-    if total_lines > visible_lines {
-        let track = Rect::from_min_max(
-            pos2(editor_rect.right() - bar_thick, editor_rect.top()),
-            pos2(editor_rect.right(), editor_rect.bottom() - bar_thick),
-        );
-        let resp = ui.interact(track, ui.id().with(("vscroll", tab_idx)), Sense::click_and_drag());
-        let ratio_h = (visible_lines as f32 / total_lines as f32).clamp(0.05, 1.0);
-        let thumb_h = (track.height() * ratio_h).max(24.0);
-        let first = state
-            .tabs
-            .get(tab_idx)
-            .and_then(|t| match &t.content {
-                TabContent::Editor(d) => Some(d.scroll.first_visible_line),
-                _ => None,
-            })
-            .unwrap_or(0);
-        let max_first = total_lines.saturating_sub(1).max(1) as f32;
-        let thumb_y = track.top() + (first as f32 / max_first) * (track.height() - thumb_h);
-        let thumb = Rect::from_min_size(
-            pos2(track.left() + 1.0, thumb_y),
-            egui::vec2(bar_thick - 2.0, thumb_h),
-        );
-        let col = if resp.hovered() || resp.dragged() {
-            p.scrollbar_slider_hover_bg
+                p.bracket_color(b.depth)
+            }
         } else {
-            p.scrollbar_slider_bg
+            spans
+                .peek()
+                .filter(|s| s.byte_start <= absolute)
+                .map_or(p.editor_fg, |s| token_color(p, lang, s.kind))
         };
-        ui.painter().rect_filled(thumb, CornerRadius::same(3), col);
-        if resp.clicked() || resp.dragged() {
-            if let Some(pt) = resp.interact_pointer_pos() {
-                let frac = ((pt.y - track.top()) / track.height().max(1.0)).clamp(0.0, 1.0);
-                if let Some(TabContent::Editor(doc)) =
-                    state.tabs.get_mut(tab_idx).map(|t| &mut t.content)
-                {
-                    let target = (frac * total_lines.saturating_sub(visible_lines) as f32) as usize;
-                    doc.scroll.first_visible_line = target.min(total_lines.saturating_sub(1));
-                    doc.scroll.offset_y = doc.scroll.first_visible_line as f32 * line_height;
-                }
+        let count = if ch == '\t' { tab_size - col % tab_size } else { 1 };
+        let start = job.text.len();
+        if ch == '\t' {
+            job.text.extend(std::iter::repeat_n(' ', count));
+        } else {
+            job.text.push(ch);
+        }
+        let end = job.text.len();
+        if let Some(last) = job.sections.last_mut().filter(|s| s.format.color == color) {
+            last.byte_range.end = end;
+        } else {
+            job.sections.push(egui::text::LayoutSection {
+                leading_space: 0.,
+                byte_range: start..end,
+                format: egui::TextFormat::simple(font_id.clone(), color),
+            });
+        }
+        if matches!(render_ws, RenderWhitespace::All) && ch.is_whitespace() {
+            for i in col..col + count {
+                let x = base_x + (i as f32 + 0.5) * char_width;
+                let y = top + (row as f32 + 0.5) * line_height;
+                painter.circle_filled(pos2(x, y), 1.0, p.editor_whitespace_fg);
             }
         }
+        col += count;
     }
-
-    // Horizontal scrollbar (when word wrap is off and content overflows width)
-    let viewport_w = (editor_rect.width() - gutter_w - 20.0).max(40.0);
-    if !word_wrap_on && max_line_visual_w > viewport_w {
-        let track = Rect::from_min_max(
-            pos2(editor_rect.left() + gutter_w, editor_rect.bottom() - bar_thick),
-            pos2(editor_rect.right() - bar_thick, editor_rect.bottom()),
-        );
-        let resp = ui.interact(track, ui.id().with(("hscroll", tab_idx)), Sense::click_and_drag());
-        let ratio_w = (viewport_w / max_line_visual_w).clamp(0.06, 1.0);
-        let thumb_w = (track.width() * ratio_w).max(28.0);
-        let scroll_x = state
-            .tabs
-            .get(tab_idx)
-            .and_then(|t| match &t.content {
-                TabContent::Editor(d) => Some(d.scroll.offset_x),
-                _ => None,
-            })
-            .unwrap_or(0.0);
-        let max_sx = (max_line_visual_w - viewport_w).max(1.0);
-        let thumb_x =
-            track.left() + (scroll_x / max_sx).clamp(0.0, 1.0) * (track.width() - thumb_w);
-        let thumb = Rect::from_min_size(
-            pos2(thumb_x, track.top() + 1.0),
-            egui::vec2(thumb_w, bar_thick - 2.0),
-        );
-        let col = if resp.hovered() || resp.dragged() {
-            p.scrollbar_slider_hover_bg
-        } else {
-            p.scrollbar_slider_bg
-        };
-        ui.painter().rect_filled(thumb, CornerRadius::same(3), col);
-        if resp.clicked() || resp.dragged() {
-            if let Some(pt) = resp.interact_pointer_pos() {
-                let frac = ((pt.x - track.left()) / track.width().max(1.0)).clamp(0.0, 1.0);
-                if let Some(TabContent::Editor(doc)) =
-                    state.tabs.get_mut(tab_idx).map(|t| &mut t.content)
-                {
-                    doc.scroll.offset_x = frac * max_sx;
-                }
-            }
-        }
-    }
+    draw(job, row);
+    row + 1
 }
 
 fn paint_squiggle(painter: &Painter, x_start: f32, x_end: f32, y_base: f32, color: Color32) {
     let step = 4.0;
     let mut pts = Vec::new();
-    let mut x = x_start;
+    let mut x = x_start.max(painter.clip_rect().left());
+    let x_end = x_end.min(painter.clip_rect().right());
     let mut up = true;
     while x <= x_end {
         let y = if up { y_base - 1.5 } else { y_base + 1.0 };
@@ -1446,87 +1378,6 @@ fn paint_squiggle(painter: &Painter, x_start: f32, x_end: f32, y_base: f32, colo
     }
     if pts.len() >= 2 {
         painter.add(Shape::line(pts, Stroke::new(1.1_f32, color)));
-    }
-}
-
-fn paint_minimap(
-    state: &mut VsrAppState,
-    ui: &mut Ui,
-    tab_idx: usize,
-    rect: Rect,
-    visible_lines: usize,
-    line_height: f32,
-    column_width: f32,
-) {
-    let p = state.palette.clone();
-    let painter = ui.painter_at(rect);
-    painter.rect_filled(rect, CornerRadius::ZERO, p.editor_bg.linear_multiply(0.96));
-    painter.line_segment([rect.left_top(), rect.left_bottom()], Stroke::new(1.0_f32, p.border));
-
-    let resp = ui.interact(rect, ui.id().with(("minimap", tab_idx)), Sense::click_and_drag());
-    let Some(TabContent::Editor(doc)) = state.tabs.get_mut(tab_idx).map(|t| &mut t.content) else {
-        return;
-    };
-
-    let total = doc.buffer.len_lines().max(1);
-    let max_display = total.min(400);
-    let scale_y = (rect.height() / max_display as f32).clamp(1.2, 3.0);
-    let stride = (total as f32 / max_display as f32).max(1.0);
-
-    for i in 0..max_display {
-        let line_idx = ((i as f32) * stride) as usize;
-        if line_idx >= total {
-            break;
-        }
-        let line = doc.buffer.line_content(line_idx);
-        let trimmed_len = line.trim().len();
-        if trimmed_len == 0 {
-            continue;
-        }
-        let indent = line.len().saturating_sub(line.trim_start().len());
-        // Indent and line length use the same derived column width as the
-        // minimap geometry, so `editor.minimap.maxColumn` columns fit exactly.
-        let x0 = rect.left() + 6.0 + (indent as f32 * column_width).min(rect.width() * 0.25);
-        let w = (trimmed_len as f32 * column_width)
-            .min(rect.width() - (x0 - rect.left()) - 6.0)
-            .max(1.0);
-        let y = rect.top() + (i as f32) * scale_y;
-        let col = if line.trim_start().starts_with("//") || line.trim_start().starts_with('#') {
-            p.tok_comment.linear_multiply(0.65)
-        } else if let Some(marker) = doc.git_markers.get(&line_idx) {
-            match marker {
-                GitDiffMarker::Added => p.git_added,
-                GitDiffMarker::Modified => p.git_modified,
-                GitDiffMarker::Deleted => p.git_deleted,
-            }
-        } else {
-            p.editor_fg.linear_multiply(0.32)
-        };
-        painter.rect_filled(
-            Rect::from_min_max(pos2(x0, y), pos2(x0 + w, y + (scale_y * 0.65).max(1.0))),
-            CornerRadius::ZERO,
-            col,
-        );
-    }
-
-    // Viewport lens rectangle
-    let total_h = (max_display as f32) * scale_y;
-    let first = doc.scroll.first_visible_line as f32;
-    let lens_y = rect.top() + (first / total as f32) * total_h;
-    let lens_h = ((visible_lines as f32 / total as f32) * total_h).clamp(16.0, rect.height());
-    let lens = Rect::from_min_max(
-        pos2(rect.left(), lens_y),
-        pos2(rect.right(), (lens_y + lens_h).min(rect.bottom())),
-    );
-    painter.rect_filled(lens, CornerRadius::ZERO, p.scrollbar_slider_bg);
-
-    if (resp.clicked() || resp.dragged()) && total_h > 1.0 {
-        if let Some(ptr) = resp.interact_pointer_pos() {
-            let ratio = ((ptr.y - rect.top()) / total_h).clamp(0.0, 1.0);
-            let target_line = ((ratio * total as f32) as usize).saturating_sub(visible_lines / 2);
-            doc.scroll.first_visible_line = target_line.min(total.saturating_sub(1));
-            doc.scroll.offset_y = (doc.scroll.first_visible_line as f32) * line_height;
-        }
     }
 }
 
@@ -1960,27 +1811,6 @@ fn ensure_cursor_visible(doc: &mut EditorDocument, visible_lines: usize) {
     }
 }
 
-fn expand_tabs(s: &str, start_col: usize, tab_size: usize) -> String {
-    if !s.contains('\t') {
-        return s.to_owned();
-    }
-    let mut out = String::with_capacity(s.len());
-    let mut col = start_col;
-    for ch in s.chars() {
-        if ch == '\t' {
-            let spaces = tab_size - (col % tab_size);
-            for _ in 0..spaces {
-                out.push(' ');
-            }
-            col += spaces;
-        } else {
-            out.push(ch);
-            col += 1;
-        }
-    }
-    out
-}
-
 fn visual_col_offset(line: &str, char_col: usize, tab_size: usize) -> f32 {
     let mut col = 0usize;
     for (i, ch) in line.chars().enumerate() {
@@ -2021,14 +1851,6 @@ fn count_leading_visual_spaces(line: &str, tab_size: usize) -> usize {
         }
     }
     col
-}
-
-fn floor_char_boundary(s: &str, mut idx: usize) -> usize {
-    idx = idx.min(s.len());
-    while idx > 0 && !s.is_char_boundary(idx) {
-        idx -= 1;
-    }
-    idx
 }
 
 #[cfg(test)]
