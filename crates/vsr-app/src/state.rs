@@ -3,7 +3,7 @@
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock, Weak};
 
 use tokio::runtime::Runtime;
 use tokio::sync::mpsc;
@@ -25,7 +25,7 @@ use vsr_workspace::{
     apply_workspace_replacements_checked, check_external_modification,
     search_workspace_replace_preview, CheckedReplaceApplySummary, ExternalChangeStatus,
     FileSnapshot, FileTree, RecentWorkspaces, ReplacePreview, SearchOptions, SearchSummary,
-    WorkspaceWatcherHandle, DEFAULT_MAX_RECENT_WORKSPACES,
+    WorkspaceWatcher, WorkspaceWatcherHandle, DEFAULT_MAX_RECENT_WORKSPACES,
 };
 
 use crate::log_buffer::LogBuffer;
@@ -262,7 +262,10 @@ pub struct StatusToast {
 
 /// Messages sent from background Tokio tasks back to the UI thread.
 pub enum AsyncMessage {
-    FileIndexReady(Vec<PathBuf>),
+    FileIndexReady {
+        request: Weak<AtomicBool>,
+        files: Vec<PathBuf>,
+    },
     SearchFinished {
         generation: u64,
         result: Result<SearchSummary, String>,
@@ -296,7 +299,14 @@ pub enum AsyncMessage {
         ok: bool,
         message: String,
     },
-    WatcherChanged(Vec<PathBuf>),
+    WatcherReady {
+        session: Weak<()>,
+        result: Result<WorkspaceWatcher, String>,
+    },
+    WatcherChanged {
+        session: Weak<()>,
+        paths: Vec<PathBuf>,
+    },
     LspStateChanged {
         language: LanguageId,
         state: LspServerState,
@@ -606,8 +616,10 @@ pub struct VsrAppState {
     pub workspace_root: Option<PathBuf>,
     pub file_tree: Option<FileTree>,
     pub file_index: Vec<PathBuf>,
+    index_cancel: Arc<AtomicBool>,
     pub recent_workspaces: RecentWorkspaces,
     pub watcher: Option<WorkspaceWatcherHandle>,
+    watcher_session: Arc<()>,
 
     // Editor, syntax & snippets
     pub highlighter: SyntaxHighlighter,
@@ -707,6 +719,8 @@ pub struct VsrAppState {
     pub dap_tx: mpsc::UnboundedSender<crate::dap_host::DapHostMessage>,
     pub dap_rx: mpsc::UnboundedReceiver<crate::dap_host::DapHostMessage>,
     pub repaint_cb: Option<Arc<dyn Fn() + Send + Sync>>,
+    // The initial workspace can start loading before eframe supplies its callback.
+    startup_repaint: Arc<OnceLock<Arc<dyn Fn() + Send + Sync>>>,
 }
 
 impl VsrAppState {
@@ -794,6 +808,7 @@ impl VsrAppState {
             ..DebugPanelState::default()
         };
 
+        let startup_repaint = Arc::<OnceLock<Arc<dyn Fn() + Send + Sync>>>::default();
         let mut state = Self {
             runtime,
             paths,
@@ -809,8 +824,10 @@ impl VsrAppState {
             workspace_root: None,
             file_tree: None,
             file_index: Vec::new(),
+            index_cancel: Arc::default(),
             recent_workspaces,
             watcher: None,
+            watcher_session: Arc::default(),
 
             highlighter: SyntaxHighlighter::new(),
             snippets,
@@ -891,7 +908,15 @@ impl VsrAppState {
             async_rx,
             dap_tx,
             dap_rx,
-            repaint_cb: None,
+            repaint_cb: Some({
+                let startup_repaint = Arc::clone(&startup_repaint);
+                Arc::new(move || {
+                    if let Some(cb) = startup_repaint.get() {
+                        cb();
+                    }
+                })
+            }),
+            startup_repaint,
         };
 
         state.log_buffer.push_info(
@@ -921,6 +946,7 @@ impl VsrAppState {
     pub fn set_repaint_callback(&mut self, cb: Arc<dyn Fn() + Send + Sync>) {
         self.lsp_host.set_repaint_callback(Arc::clone(&cb));
         self.dap_host.set_repaint_callback(Arc::clone(&cb));
+        let _ = self.startup_repaint.set(Arc::clone(&cb));
         self.repaint_cb = Some(cb);
     }
 
@@ -990,6 +1016,7 @@ impl VsrAppState {
 
         if self.workspace_root.as_deref() != Some(&canonical) {
             self.debug.launch = crate::launch::LaunchProfiles::default();
+            self.file_index.clear();
         }
         self.debug.launch.reload(Some(&canonical));
         self.workspace_root = Some(canonical.clone());
@@ -1003,6 +1030,8 @@ impl VsrAppState {
             self.settings = merged;
             self.set_theme(&theme_name);
             self.apply_settings_to_open_docs();
+        } else {
+            self.spawn_file_index(&canonical);
         }
 
         self.recent_workspaces.record_open(&canonical, DEFAULT_MAX_RECENT_WORKSPACES);
@@ -1010,51 +1039,74 @@ impl VsrAppState {
         self.log_buffer.push_info("workspace", format!("Opened folder {}", canonical.display()));
 
         self.start_watcher(&canonical);
-        self.spawn_file_index(&canonical);
         self.spawn_git_discover(&canonical);
     }
 
     /// Starts or restarts the debounced filesystem watcher for `root`.
     fn start_watcher(&mut self, root: &Path) {
         self.watcher = None;
+        self.watcher_session = Arc::new(());
+        let session = Arc::downgrade(&self.watcher_session);
+        let root = root.to_path_buf();
         let tx = self.async_tx.clone();
         let repaint = self.repaint_cb.clone();
-        match vsr_workspace::WorkspaceWatcher::start(root, std::time::Duration::from_millis(180)) {
-            Ok(watcher) => {
-                let (handle, rx_opt) = watcher.into_parts();
-                self.watcher = Some(handle);
-                if let Some(mut rx) = rx_opt {
-                    self.runtime.spawn(async move {
-                        while let Some(batch) = rx.recv().await {
-                            let paths = batch.into_iter().map(|ev| ev.path).collect();
-                            let _ = tx.send(AsyncMessage::WatcherChanged(paths));
-                            if let Some(cb) = &repaint {
-                                cb();
-                            }
-                        }
-                    });
-                }
+        self.runtime.spawn_blocking(move || {
+            if session.strong_count() == 0 {
+                return;
             }
-            Err(err) => {
-                self.log_buffer.push_info("watcher", format!("File watcher unavailable: {err}"));
+            let result = WorkspaceWatcher::start(&root, std::time::Duration::from_millis(180))
+                .map_err(|err| err.to_string());
+            if session.strong_count() == 0 {
+                return;
             }
-        }
+            let _ = tx.send(AsyncMessage::WatcherReady { session, result });
+            if let Some(cb) = repaint {
+                cb();
+            }
+        });
     }
 
-    /// Spawns parallel Quick Open file indexing in the background.
-    pub fn spawn_file_index(&self, root: &Path) {
+    fn attach_watcher(&mut self, watcher: WorkspaceWatcher) {
+        let (handle, rx) = watcher.into_parts();
+        self.watcher = Some(handle);
+        let Some(mut rx) = rx else { return };
+        let session = Arc::downgrade(&self.watcher_session);
+        let tx = self.async_tx.clone();
+        let repaint = self.repaint_cb.clone();
+        self.runtime.spawn(async move {
+            while let Some(batch) = rx.recv().await {
+                let paths = batch.into_iter().map(|ev| ev.path).collect();
+                if tx
+                    .send(AsyncMessage::WatcherChanged { session: session.clone(), paths })
+                    .is_err()
+                {
+                    break;
+                }
+                if let Some(cb) = &repaint {
+                    cb();
+                }
+            }
+        });
+    }
+
+    /// Cancel the previous scan and publish only the newest Quick Open index.
+    pub fn spawn_file_index(&mut self, root: &Path) {
+        self.index_cancel.store(true, Ordering::Relaxed);
+        self.index_cancel = Arc::default();
+        let cancel = Arc::clone(&self.index_cancel);
         let root = root.to_path_buf();
         let excludes = self.settings.active_exclude_globs();
         let tx = self.async_tx.clone();
         let repaint = self.repaint_cb.clone();
-        self.runtime.spawn(async move {
-            let files = tokio::task::spawn_blocking(move || {
-                vsr_workspace::index_workspace_files(&root, &excludes, 10_000, None)
-                    .unwrap_or_default()
-            })
-            .await
-            .unwrap_or_default();
-            let _ = tx.send(AsyncMessage::FileIndexReady(files));
+        self.runtime.spawn_blocking(move || {
+            let files =
+                vsr_workspace::index_workspace_files(&root, &excludes, 10_000, Some(&cancel))
+                    .unwrap_or_default();
+            if cancel.load(Ordering::Relaxed) {
+                return;
+            }
+            let _ =
+                tx.send(AsyncMessage::FileIndexReady { request: Arc::downgrade(&cancel), files });
             if let Some(cb) = &repaint {
                 cb();
             }
@@ -1521,9 +1573,9 @@ impl VsrAppState {
     }
 
     /// Respawns the file index if a workspace root is set.
-    fn spawn_file_index_if_root(&self) {
-        if let Some(root) = &self.workspace_root {
-            self.spawn_file_index(root);
+    fn spawn_file_index_if_root(&mut self) {
+        if let Some(root) = self.workspace_root.clone() {
+            self.spawn_file_index(&root);
         }
     }
 
@@ -2718,8 +2770,10 @@ impl VsrAppState {
 
         while let Ok(msg) = self.async_rx.try_recv() {
             match msg {
-                AsyncMessage::FileIndexReady(files) => {
-                    self.file_index = files;
+                AsyncMessage::FileIndexReady { request, files } => {
+                    if request.ptr_eq(&Arc::downgrade(&self.index_cancel)) {
+                        self.file_index = files;
+                    }
                 }
                 AsyncMessage::SearchFinished { generation, result } => {
                     if generation != self.search.last_generation {
@@ -2883,9 +2937,23 @@ impl VsrAppState {
                         self.spawn_git_gutter(&doc_path);
                     }
                 }
-                AsyncMessage::WatcherChanged(changed_paths) => {
+                AsyncMessage::WatcherReady { session, result } => {
+                    if !session.ptr_eq(&Arc::downgrade(&self.watcher_session)) {
+                        continue;
+                    }
+                    match result {
+                        Ok(watcher) => self.attach_watcher(watcher),
+                        Err(err) => self
+                            .log_buffer
+                            .push_info("watcher", format!("File watcher unavailable: {err}")),
+                    }
+                }
+                AsyncMessage::WatcherChanged { session, paths } => {
+                    if !session.ptr_eq(&Arc::downgrade(&self.watcher_session)) {
+                        continue;
+                    }
                     // Check open files for external modifications
-                    self.check_open_file_conflicts(&changed_paths);
+                    self.check_open_file_conflicts(&paths);
                     if let (Some(root), Some(tree)) =
                         (self.workspace_root.clone(), &mut self.file_tree)
                     {
@@ -3725,6 +3793,63 @@ fn detect_default_dap_adapter() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn workspace_switch_cancels_index_and_ignores_late_watcher_messages() {
+        let first = tempfile::tempdir().unwrap();
+        let second = tempfile::tempdir().unwrap();
+        let mut state =
+            VsrAppState::new(Some(first.path().to_owned()), LogBuffer::default()).unwrap();
+        let previous = Arc::clone(&state.index_cancel);
+        let session = Arc::downgrade(&state.watcher_session);
+        let old_path = first.path().join("old.txt");
+        state.file_index.push(old_path.clone());
+        state.open_folder(second.path());
+        assert!(state.file_index.is_empty());
+        assert!(previous.load(Ordering::Relaxed));
+        assert!(session.upgrade().is_none());
+        let current = Arc::downgrade(&state.index_cancel);
+        let watcher = WorkspaceWatcher::start(first.path(), std::time::Duration::ZERO).unwrap();
+        for message in [
+            AsyncMessage::FileIndexReady {
+                request: Arc::downgrade(&previous),
+                files: vec![old_path.clone()],
+            },
+            AsyncMessage::WatcherReady { session: session.clone(), result: Ok(watcher) },
+            AsyncMessage::WatcherChanged { session, paths: vec![old_path] },
+        ] {
+            state.async_tx.send(message).unwrap();
+        }
+        state.drain_async_messages();
+        assert!(state.file_index.is_empty());
+        assert!(current.ptr_eq(&Arc::downgrade(&state.index_cancel)));
+    }
+
+    #[test]
+    fn workspace_startup_indexes_files_and_watches_new_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let initial = root.join("initial.txt");
+        std::fs::write(&initial, "initial").unwrap();
+        let mut state = VsrAppState::new(Some(root.clone()), LogBuffer::default()).unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        state.set_repaint_callback(Arc::new(move || {
+            let _ = tx.send(());
+        }));
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        let mut wait_until = |ready: &dyn Fn(&VsrAppState) -> bool| {
+            state.drain_async_messages();
+            while !ready(&state) {
+                rx.recv_timeout(deadline.saturating_duration_since(std::time::Instant::now()))
+                    .expect("workspace update timed out");
+                state.drain_async_messages();
+            }
+        };
+        wait_until(&|state| state.watcher.is_some() && state.file_index.contains(&initial));
+        let added = root.join("new.txt");
+        std::fs::write(&added, "new").unwrap();
+        wait_until(&|state| state.file_index.contains(&added));
+    }
 
     #[test]
     fn build_search_options_produces_identical_options() {
