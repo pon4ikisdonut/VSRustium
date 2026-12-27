@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Validate the exact release files in a fresh, disposable distribution container.
-# Mount the five Linux files read-only under /release. Never install on a host.
+# Mount the six Linux files read-only under /release. Never install on a host.
 set -euo pipefail
 if [[ ! -f /.dockerenv || ${VSRUSTIUM_DISPOSABLE_BUILDER:-} != 1 ]]; then
     echo 'This check requires a disposable Docker container.' >&2
@@ -40,4 +40,8 @@ test -f /usr/share/icons/hicolor/scalable/apps/vsrustium.svg
 useradd --create-home --user-group vsrverify
 [[ "$(runuser -u vsrverify -- /usr/bin/vsr-app --version)" == "VSRustium $release_version" ]]
 runuser -u vsrverify -- /usr/bin/vsr-app --smoke-test
+# GitHub artifact downloads discard the executable bit. Restore it on a private copy.
+install -m 755 "vsrustium-$release_version-x86_64.AppImage" /tmp/vsrustium.AppImage
+[[ "$(runuser -u vsrverify -- /tmp/vsrustium.AppImage --appimage-extract-and-run --version)" == "VSRustium $release_version" ]]
+runuser -u vsrverify -- /tmp/vsrustium.AppImage --appimage-extract-and-run --smoke-test
 echo "Verified VSRustium $release_version on $PRETTY_NAME"

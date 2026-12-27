@@ -13,6 +13,7 @@ import sys
 import tarfile
 import tempfile
 import unittest
+from unittest.mock import patch
 import zipfile
 
 from release import arch_recipe
@@ -23,6 +24,7 @@ spec.loader.exec_module(m)
 VERSION = "0.2.0"
 PREVIOUS = "0.1.6"
 COMMIT = "0123456789abcdef0123456789abcdef01234567"
+FAKE_RUNTIME = b"Inert AppImage test header".ljust(m.appimage.RUNTIME_SIZE, b"\0")
 
 
 def ephemeral_key(directory):
@@ -66,9 +68,10 @@ def payload(elf, section):
 
 
 def stage_files(stage, version, *, machine=b"\x64\x86", elf_arch=b"\x3e\0", glibc="2.36",
-                arch="x86_64", deb_version=None, banner=None, mixed_binary=False, extra=False):
+                arch="x86_64", deb_version=None, banner=None, mixed_binary=False, extra=False,
+                corrupt_image=None):
     """Inert synthetic headers deliberately contain no program code."""
-    win, linux, deb, pkg = [stage / entry[2] for entry in m.targets(version)]
+    win, linux, deb, pkg, image = [stage / entry[2] for entry in m.targets(version)]
     marker = f"VSRustium {banner or version}\n".encode()
     pe = b"MZ".ljust(60, b"\0") + b"\x40\0\0\0" + b"PE\0\0" + machine + bytes(18)
     with zipfile.ZipFile(win, "w") as archive:
@@ -89,13 +92,26 @@ def stage_files(stage, version, *, machine=b"\x64\x86", elf_arch=b"\x3e\0", glib
     arch_files[".PKGINFO"] = (f"pkgname = vsrustium\npkgver = {version}-1\narch = {arch}\n").encode()
     pkg.write_bytes(compress(tar(arch_files)))
     arch_recipe(m.ROOT, stage, version)
+    image.unlink(missing_ok=True)
+    with tempfile.TemporaryDirectory() as tmp:
+        runtime = Path(tmp) / "runtime"
+        runtime.write_bytes(FAKE_RUNTIME)
+        m.appimage.build(image, linux, runtime)
+    if corrupt_image:
+        data = bytearray(image.read_bytes())
+        if corrupt_image == "extra":
+            data.extend(b"trailing data")
+        else:
+            data[0 if corrupt_image == "runtime" else -1] ^= 1
+        image.write_bytes(data)
 
     def line(path):
         return f"{hashlib.sha256(path.read_bytes()).hexdigest()}  {path.name}\n".encode()
     (stage / (win.name + ".sha256")).write_bytes(line(win))
-    (stage / "SHA256SUMS").write_bytes(b"".join(map(line, (linux, deb, pkg, stage / "PKGBUILD"))))
+    (stage / "SHA256SUMS").write_bytes(b"".join(map(line, (linux, deb, pkg, image, stage / "PKGBUILD"))))
 
 
+@patch.object(m.appimage, "RUNTIME_SHA256", hashlib.sha256(FAKE_RUNTIME).hexdigest())
 def signed_fixture(folder, version, previous, commit):
     # The only export is a disposable public pin next to inert signed test data.
     folder.mkdir()
@@ -112,6 +128,7 @@ def signed_fixture(folder, version, previous, commit):
 class ManifestTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
+        cls.enterClassContext(patch.object(m.appimage, "RUNTIME_SHA256", hashlib.sha256(FAKE_RUNTIME).hexdigest()))
         work = tempfile.TemporaryDirectory()
         cls.addClassCleanup(work.cleanup)
         cls.key, cls.pin = ephemeral_key(Path(work.name))
@@ -126,7 +143,7 @@ class ManifestTests(unittest.TestCase):
     def test_reproducible_bytes_and_exclusive_output(self):
         first = m.audit(*self.args)
         self.assertEqual(first, m.audit(*self.args))
-        self.assertEqual(len(json.loads(first)["assets"]), 4)
+        self.assertEqual(len(json.loads(first)["assets"]), 5)
         m.sign(*self.args, self.pin, self.key)
         m.verify(*self.args, self.pin)
         self.assertEqual((self.stage / m.MANIFEST).read_bytes(), first)
@@ -169,6 +186,9 @@ class ManifestTests(unittest.TestCase):
             ({"deb_version": "0.2.1"}, "Debian package"),
             ({"banner": "0.1.9"}, "version banner"),
             ({"mixed_binary": True}, "differs from standalone"),
+            ({"corrupt_image": "runtime"}, "AppImage runtime"),
+            ({"corrupt_image": "payload"}, "AppImage payload"),
+            ({"corrupt_image": "extra"}, "AppImage contains trailing data"),
             ({"extra": True}, "ZIP members"),
         ]:
             with self.subTest(kwargs=kwargs):

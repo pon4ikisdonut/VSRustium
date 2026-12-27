@@ -15,6 +15,7 @@ import tarfile
 import tempfile
 import zipfile
 
+import appimage
 from release import ROOT, SEMVER, release_version
 
 MANIFEST = "update-manifest.json"
@@ -45,6 +46,7 @@ def targets(version):
         ("linux", "standalone", "vsr-app", "glibc-2.36"),
         ("linux", "deb", f"vsrustium_{version}_amd64.deb", "glibc-2.36"),
         ("linux", "arch", f"vsrustium-{version}-1-x86_64.pkg.tar.zst", "glibc-2.36"),
+        ("linux", "appimage", appimage.name(version), "glibc-2.36"),
     ]
 
 
@@ -235,8 +237,8 @@ def audit(stage, version, commit, previous, signed=False):
     require(version_tuple(version) > version_tuple(previous), "Rejecting replay or downgrade")
     require(re.fullmatch("[0-9a-f]{40}", commit) and commit != "0" * 40, "Invalid commit")
     files = targets(version)
-    win, linux, deb, arch = [name for _, _, name, _ in files]
-    expected = {win, linux, deb, arch, "PKGBUILD", "SHA256SUMS", win + ".sha256"}
+    win, linux, deb, arch, image = [name for _, _, name, _ in files]
+    expected = {win, linux, deb, arch, image, "PKGBUILD", "SHA256SUMS", win + ".sha256"}
     if signed:
         expected.update({MANIFEST, SIGNATURE})
     require({p.name for p in stage.iterdir()} == expected, "Unexpected or missing release files")
@@ -256,7 +258,7 @@ def audit(stage, version, commit, previous, signed=False):
     sums["PKGBUILD"] = hashlib.sha256(build).hexdigest()
     windows_check = f"{sums[win]}  {win}\n".encode()
     require(small(stage / (win + ".sha256"), 1024) == windows_check, "Windows checksum mismatch")
-    checksums = "".join(f"{sums[n]}  {n}\n" for n in (linux, deb, arch, "PKGBUILD")).encode()
+    checksums = "".join(f"{sums[n]}  {n}\n" for n in (linux, deb, arch, image, "PKGBUILD")).encode()
     require(small(stage / "SHA256SUMS", 4096) == checksums, "Linux checksum mismatch")
     manifest = dict(schema=1, version=version, commit=commit, assets=assets,
                     checksums_sha256=hashlib.sha256(checksums).hexdigest())
@@ -268,6 +270,7 @@ def audit(stage, version, commit, previous, signed=False):
     check_zip(stage / win, version)
     check_deb(stage / deb, version, sums[linux])
     check_arch(stage / arch, version, sums[linux])
+    appimage.check(stage / image, stage / linux)
     return message
 
 
@@ -330,7 +333,8 @@ def main():
     # A Windows worktree checked from WSL may have CRLF even for a clean checkout.
     diff = subprocess.run([*git, "diff", "--quiet", "--no-ext-diff", "--ignore-cr-at-eol",
                            "HEAD", "--", "Cargo.toml", "Cargo.lock", "packaging/arch/PKGBUILD",
-                           "scripts/release.py", "scripts/update-manifest.py", PIN])
+                           "scripts/release.py", "scripts/update-manifest.py", "scripts/appimage.py",
+                           "packaging/linux", "crates/vsr-app/assets", "LICENSE", PIN])
     require(diff.returncode == 0, "Release inputs differ from the reviewed checkout")
     version = release_version(ROOT)
     stage = args.stage.absolute()

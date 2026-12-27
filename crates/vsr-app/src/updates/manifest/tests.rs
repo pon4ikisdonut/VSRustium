@@ -25,7 +25,8 @@ fn schema_requires_exact_targets_and_a_new_stable_version() -> Result<()> {
             {"arch":"x86_64","kind":"portable-zip","name":"vsrustium-0.2.0-windows-x86_64.zip","platform":"windows","runtime":"windows-10","sha256":"1".repeat(64),"size":123},
             {"arch":"x86_64","kind":"standalone","name":"vsr-app","platform":"linux","runtime":"glibc-2.36","sha256":"2".repeat(64),"size":999},
             {"arch":"x86_64","kind":"deb","name":"vsrustium_0.2.0_amd64.deb","platform":"linux","runtime":"glibc-2.36","sha256":"3".repeat(64),"size":12},
-            {"arch":"x86_64","kind":"arch","name":"vsrustium-0.2.0-1-x86_64.pkg.tar.zst","platform":"linux","runtime":"glibc-2.36","sha256":"4".repeat(64),"size":100}
+            {"arch":"x86_64","kind":"arch","name":"vsrustium-0.2.0-1-x86_64.pkg.tar.zst","platform":"linux","runtime":"glibc-2.36","sha256":"4".repeat(64),"size":100},
+            {"arch":"x86_64","kind":"appimage","name":"vsrustium-0.2.0-x86_64.AppImage","platform":"linux","runtime":"glibc-2.36","sha256":"5".repeat(64),"size":200}
         ],
         "checksums_sha256":"a".repeat(64),"commit":"b".repeat(40),"schema":1,"version":"0.2.0"
     }))?;
@@ -46,6 +47,7 @@ fn schema_requires_exact_targets_and_a_new_stable_version() -> Result<()> {
         |m| m.assets[2].name = "../escape".into(),
         |m| m.assets[0].arch = "aarch64".into(),
         |m| m.assets[3].size = MAX_ASSET + 1,
+        |m| m.assets[4].name = "unrecognized.AppImage".into(),
         |m| m.assets[1].size = 0,
         |m| m.assets[0].sha256 = "A".repeat(64),
     ];

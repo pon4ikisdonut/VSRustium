@@ -19,7 +19,7 @@ const MAX_ASSET: u64 = 512 * 1024 * 1024;
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 struct Manifest {
-    assets: [Asset; 4],
+    assets: [Asset; 5],
     checksums_sha256: String,
     commit: String,
     schema: u32,
@@ -38,7 +38,7 @@ struct Asset {
     size: u64,
 }
 
-/// Check all nine files using only the public key compiled into this client.
+/// Check all ten files using only the public key compiled into this client.
 /// Returns the stable version and source commit. Does not install any files.
 pub fn verify_update(directory: &Path) -> Result<(String, String)> {
     verify(directory, PIN, super::VERSION)
@@ -132,6 +132,7 @@ fn parse(bytes: &[u8], installed: &str) -> Result<Manifest> {
         ("linux", "standalone", "glibc-2.36", "vsr-app".into()),
         ("linux", "deb", "glibc-2.36", format!("vsrustium_{version}_amd64.deb")),
         ("linux", "arch", "glibc-2.36", format!("vsrustium-{version}-1-x86_64.pkg.tar.zst")),
+        ("linux", "appimage", "glibc-2.36", format!("vsrustium-{version}-x86_64.AppImage")),
     ];
     for (asset, (platform, kind, runtime, name)) in m.assets.iter().zip(expected) {
         ensure!(

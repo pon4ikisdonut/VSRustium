@@ -34,3 +34,14 @@ cmp "$out/vsr-app" "$verify/root/usr/bin/vsr-app"
 [[ "$("$verify/root/usr/bin/vsr-app" --version)" == "VSRustium $VERSION" ]]
 "$verify/root/usr/bin/vsr-app" --smoke-test
 python3 scripts/release.py arch "$out"
+
+# Pin the runtime bytes before creating or running any AppImage. The offline
+# check rebuilds the complete SquashFS payload from this same release binary.
+curl --fail --silent --show-error --proto '=https' --proto-redir '=https' \
+    --location --max-redirs 5 --retry 3 --max-time 90 --max-filesize 944632 \
+    --output "$verify/runtime" \
+    https://github.com/AppImage/type2-runtime/releases/download/20251108/runtime-x86_64
+python3 -B scripts/appimage.py "$out" --runtime "$verify/runtime"
+image="$out/vsrustium-$VERSION-x86_64.AppImage"
+[[ "$("$image" --appimage-extract-and-run --version)" == "VSRustium $VERSION" ]]
+"$image" --appimage-extract-and-run --smoke-test

@@ -28,5 +28,5 @@ cmp "$out/vsr-app" /usr/bin/vsr-app
 runuser -u builder -- /usr/bin/vsr-app --smoke-test
 install -m 644 "$pkg" "$out/$pkg"
 cd "$out"
-sha256sum vsr-app "$deb" "$pkg" PKGBUILD > SHA256SUMS
+sha256sum vsr-app "$deb" "$pkg" "vsrustium-$VERSION-x86_64.AppImage" PKGBUILD > SHA256SUMS
 sha256sum --check --strict SHA256SUMS
