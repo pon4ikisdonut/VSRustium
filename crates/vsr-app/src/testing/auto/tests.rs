@@ -99,6 +99,84 @@ fn workspace_events_refresh_untrusted_js_and_ts_without_running_them() {
 }
 
 #[test]
+fn manual_discover_reads_saved_files_without_trust_a_watcher_or_a_test_runner() {
+    let temp = tempfile::tempdir().unwrap();
+    let (ctx, mut app, stored) = setup(temp.path());
+    let root = app.workspace_root.clone().unwrap();
+    let file = root.join("one.test.cjs");
+    fs::write(&file, JS).unwrap();
+    assert!(app.watcher.is_none());
+    stored.lock().unwrap().auto.enabled = false;
+    let refresh = |app: &mut VsrAppState, name: &str| {
+        click(&ctx, app, "Discover");
+        let start = Instant::now();
+        loop {
+            frame(&ctx, app, Vec::new());
+            let model = stored.lock().unwrap();
+            assert!(model.pending.is_none(), "local discovery used a test runner");
+            assert!(!model.trusted && !model.auto.enabled);
+            if model.auto.scan.is_none() {
+                assert_eq!(model.tests.len(), 1, "{:?}", model.auto.notice);
+                assert_eq!(model.tests.keys().next().unwrap().name.as_ref(), name);
+                assert!(!model.auto.stale());
+                break;
+            }
+            assert!(start.elapsed() < Duration::from_secs(5));
+            drop(model);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    };
+    refresh(&mut app, "first");
+    click(&ctx, &mut app, "first");
+    click(&ctx, &mut app, "Run Selected");
+    click(&ctx, &mut app, "Run All");
+    {
+        let mut model = stored.lock().unwrap();
+        assert!(model.pending.is_none() && model.history.is_empty());
+        assert_eq!(model.status, "Discovered");
+        model.in_container = true;
+        model.files_changed(std::slice::from_ref(&file), Instant::now());
+        model.tick_auto(&mut app, &ctx, Instant::now() + DEBOUNCE * 2);
+        assert!(model.auto.stale() && model.auto.scan.is_none());
+    }
+    fs::write(&file, JS.replace("first", "changed")).unwrap();
+    refresh(&mut app, "changed");
+    assert!(!root.join("executed").exists());
+}
+
+#[test]
+fn manual_discover_drops_stale_scans_and_keeps_other_providers_gated() {
+    let temp = tempfile::tempdir().unwrap();
+    let (ctx, mut app, stored) = setup(temp.path());
+    let file = app.workspace_root.as_ref().unwrap().join("one.test.cjs");
+    fs::write(&file, JS).unwrap();
+    let mut model = stored.lock().unwrap();
+    model.auto.enabled = false;
+    for provider in [Provider::Rust, Provider::Python, Provider::Pytest] {
+        model.provider = provider;
+        model.start(&app, &ctx, Action::Discover);
+        assert!(model.pending.is_none() && model.auto.scan.is_none());
+    }
+    model.provider = Provider::Node;
+    model.start(&app, &ctx, Action::All);
+    assert!(model.pending.is_none() && model.auto.scan.is_none());
+    model.start(&app, &ctx, Action::Discover);
+    let old = model.auto.scan.as_ref().unwrap().cancel.clone();
+    model.files_changed(&[file], Instant::now());
+    assert!(old.load(Ordering::Relaxed));
+    model.tick_auto(&mut app, &ctx, Instant::now() + DEBOUNCE * 2);
+    assert!(model.auto.scan.is_none() && model.tests.is_empty());
+    model.start(&app, &ctx, Action::Discover);
+    let old = model.auto.scan.as_ref().unwrap().cancel.clone();
+    app.workspace_root = None;
+    model.poll(&mut app);
+    assert!(old.load(Ordering::Relaxed));
+    model.start(&app, &ctx, Action::Discover);
+    assert!(model.pending.is_none() && model.auto.scan.is_none());
+    assert!(!temp.path().join("project/executed").exists());
+}
+
+#[test]
 fn late_events_preserve_results_only_for_the_same_source_bytes() {
     let temp = tempfile::tempdir().unwrap();
     let (_, mut app, stored) = setup(temp.path());

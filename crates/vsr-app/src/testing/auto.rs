@@ -176,13 +176,19 @@ impl Explorer {
         publish_diagnostics(state, &self.tests);
     }
 
+    fn local_view_active(&self, state: &VsrAppState) -> bool {
+        self.provider == Provider::Node
+            && visible(state)
+            && self.pending.is_none()
+            && state.active_root() == Some(&self.root)
+    }
+
+    pub(super) fn can_discover_local(&self, state: &VsrAppState) -> bool {
+        self.local_view_active(state) && self.auto.scan.is_none()
+    }
+
     fn tick_auto(&mut self, state: &mut VsrAppState, ctx: &Context, now: Instant) {
-        if self.provider != Provider::Node
-            || !self.auto.enabled
-            || !visible(state)
-            || self.pending.is_some()
-            || state.active_root() != Some(&self.root)
-        {
+        if !self.local_view_active(state) {
             self.auto.pause();
             return;
         }
@@ -195,8 +201,12 @@ impl Explorer {
             self.auto.scan = None;
             match result {
                 Ok((tests, skipped)) => self.accept_scan(state, tests, skipped),
-                Err(error) => self.auto.notice = Some(format!("Auto Discover failed. {error}")),
+                Err(error) => self.auto.notice = Some(format!("Static discovery failed. {error}")),
             }
+            return;
+        }
+        // Manual Discover shares this worker even when automatic refresh is off.
+        if !self.auto.enabled {
             return;
         }
         let Some(due) = self.auto.due else { return };
@@ -204,7 +214,15 @@ impl Explorer {
             ctx.request_repaint_after(due - now);
             return;
         }
+        self.discover_local(state, ctx);
+    }
+
+    pub(super) fn discover_local(&mut self, state: &VsrAppState, ctx: &Context) {
+        if !self.can_discover_local(state) {
+            return;
+        }
         self.auto.due = None;
+        self.auto.notice = None;
         let (tx, result) = oneshot::channel();
         let cancel = Arc::new(AtomicBool::new(false));
         self.auto.scan = Some(Scan { cancel: cancel.clone(), result });
@@ -230,12 +248,21 @@ impl Explorer {
             }
             self.tick_auto(state, ui.ctx(), Instant::now());
             if self.auto.scan.is_some() {
-                ui.weak("Scanning local test files…");
+                ui.horizontal_wrapped(|ui| {
+                    ui.weak("Scanning local test files…");
+                    if ui.button("Cancel").clicked() {
+                        self.auto.scan = None;
+                        self.auto.notice = Some("Static discovery cancelled.".into());
+                    }
+                });
             } else if let Some(notice) = &self.auto.notice {
                 ui.colored_label(state.palette.warning_fg, notice);
             }
         }
-        if self.auto.stale() && (self.provider != Provider::Node || !self.auto.enabled) {
+        if self.auto.stale()
+            && self.auto.scan.is_none()
+            && (self.provider != Provider::Node || !self.auto.enabled)
+        {
             ui.weak("Files changed. Use Discover to refresh the test list.");
         }
     }

@@ -293,6 +293,11 @@ impl Explorer {
     }
 
     fn start(&mut self, app: &VsrAppState, ctx: &Context, action: Action) {
+        // Keep the untrusted path separate from every executable runner.
+        if self.provider == Provider::Node && matches!(action, Action::Discover) {
+            self.discover_local(app, ctx);
+            return;
+        }
         if !self.can_start()
             || app.active_root() != Some(&self.root)
             || self.route.as_ref() != self.route(app)
@@ -518,7 +523,12 @@ fn actions(ui: &mut Ui, state: &VsrAppState, model: &mut Explorer) {
     let enabled = model.can_start();
     let mut action = None;
     ui.horizontal_wrapped(|ui| {
-        if ui.add_enabled(enabled, Button::new("Discover")).clicked() {
+        let discover = if model.provider == Provider::Node {
+            model.can_discover_local(state)
+        } else {
+            enabled
+        };
+        if ui.add_enabled(discover, Button::new("Discover")).clicked() {
             action = Some(Action::Discover);
         }
         if ui.add_enabled(enabled, Button::new("Run All")).clicked() {
