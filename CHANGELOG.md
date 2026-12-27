@@ -17,6 +17,7 @@ The [20-workflow estimate](docs/PARITY.md) remains **67.5%**. The updates below 
 - Request semantic tokens from compatible language servers. Reject stale replies, preserve selection contrast and prevent duplicate edits after language server restarts.
 - List commands from enabled managed CommonJS packages before activation. Confirm the exact source, check dependencies and recheck the editor before dispatch.
 - Run a language server from a pinned local Linux container after separate confirmation. Translate project paths and reject stale sessions, remote endpoints and targets outside the bind mount.
+- Measure selected JS and TS tests in one run. Match nested node:test selections by their complete names and reject extra, repeated or missing results.
 
 ## [0.2.1](https://github.com/pon4ikisdonut/VSRustium/compare/v0.1.6...v0.2.1) — 2026-12-27
 

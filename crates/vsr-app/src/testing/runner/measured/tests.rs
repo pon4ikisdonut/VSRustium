@@ -4,6 +4,60 @@ use std::io::Write;
 use tokio::process::Command;
 
 #[test]
+fn node_results_require_exact_suite_file_line_and_revision_even_if_coverage_fails() -> io::Result<()>
+{
+    use sha2::{Digest, Sha256};
+    use std::sync::Arc;
+    let fixture = tempfile::tempdir()?;
+    let root = fixture.path().canonicalize()?;
+    let content = "const test = require('node:test');\ntest('one', () => {});\n";
+    let file = root.join("sample.test.cjs");
+    std::fs::write(&file, content)?;
+    let id = TestId {
+        name: "one".into(),
+        target: Target::Node {
+            file: "sample.test.cjs".into(),
+            suite: vec!["api".to_string()].into(),
+        },
+    };
+    let selection = coverage::Selection {
+        root: root.clone(),
+        provider: Provider::Node,
+        python: String::new(),
+        ids: vec![id.clone()],
+        locations: BTreeMap::new(),
+        node: Some(coverage::NodeSource {
+            file: "sample.test.cjs".into(),
+            revision: Arc::new(Sha256::digest(content).into()),
+            lines: BTreeMap::from([(id.clone(), 2)]),
+        }),
+    };
+    let read = |event: &str| {
+        let (_dir, mut output) = private_report(&root)?;
+        write!(output, "{event}\n\nVSR-LCOV\nVSR-ERROR:\"source mismatch\"\nVSR-END\n")?;
+        collect(output, &selection, || false)
+    };
+    let event = r#"{"suite":["api"],"name":"one","status":"failed","source":{"path":"sample.test.cjs","line":2},"failure":{"message":"expected failure","source":{"path":"sample.test.cjs","line":3}}}"#;
+    let data = read(event)?;
+    assert_eq!(data.tests[&id].status, Status::Failed);
+    assert_eq!(data.tests[&id].failed_at().unwrap().line, 3);
+    assert_eq!(data.coverage.unwrap().unwrap_err(), "source mismatch");
+    for bad in [
+        format!("{event}\n{event}"),
+        event.replace("api", "other"),
+        event.replace("one", "wrong"),
+        event.replace("sample.test.cjs", "sub/sample.test.cjs"),
+        event.replace("\"line\":2", "\"line\":1"),
+        event.replace("failed", "ready"),
+    ] {
+        assert!(read(&bad).is_err(), "{bad}");
+    }
+    std::fs::write(file, content.replace("one", "two"))?;
+    assert!(read(event).is_err());
+    Ok(())
+}
+
+#[test]
 fn reports_use_unique_private_directories_and_reject_substituted_sources() -> io::Result<()> {
     let fixture = tempfile::tempdir()?;
     let root = fixture.path().canonicalize()?;
@@ -14,6 +68,7 @@ fn reports_use_unique_private_directories_and_reject_substituted_sources() -> io
         python: "unused".into(),
         ids: vec![TestId { name: "test".into(), target: Target::Python }],
         locations: BTreeMap::from([("test".into(), (PathBuf::from("test.py"), 1))]),
+        node: None,
     };
     let (directory, _file) = private_report(&root)?;
     assert!(!directory.path().starts_with(&root));

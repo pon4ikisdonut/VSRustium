@@ -1,3 +1,5 @@
+mod node;
+
 use super::{app, fixture};
 use crate::testing::coverage::{eligible, Selection, DEFAULT_REPORT};
 use crate::testing::tests::click;

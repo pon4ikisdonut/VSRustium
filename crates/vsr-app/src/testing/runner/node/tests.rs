@@ -112,6 +112,73 @@ describe('suite', () => it('same', () => {}));
 }
 
 #[tokio::test]
+async fn invalid_colliding_or_duplicate_paths_cannot_start_a_node_selection() {
+    let temp = tempfile::tempdir().unwrap();
+    let file = "ambiguous.test.cjs";
+    fs::write(
+        temp.path().join(file),
+        r#"const test = require('node:test');
+require('node:fs').writeFileSync('executed','bad');
+test('repeat', () => {});
+test('repeat', () => {});
+"#,
+    )
+    .unwrap();
+    for ids in [
+        vec![id(file, &[], "")],
+        vec![id(file, &[" "], "child")],
+        vec![id(file, &[], "a\nb")],
+        vec![id(file, &[], "a b"), id(file, &["a"], "b")],
+        vec![id(file, &[], "repeat")],
+    ] {
+        let run = execute(temp.path(), Action::Selected(ids)).await;
+        assert_eq!(run.status, "Could not run tests", "{}", run.output);
+        assert!(run.tests.is_empty() && !temp.path().join("executed").exists());
+    }
+}
+
+#[tokio::test]
+async fn selected_same_and_nested_group_ignore_dynamic_leaf_and_suite_aliases() {
+    if !available() {
+        return;
+    }
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().canonicalize().unwrap();
+    let file = "selection with spaces.test.cjs";
+    fs::write(
+        root.join(file),
+        r#"const {test, describe, it} = require('node:test');
+const mark = name => () => require('node:fs').appendFileSync('ran',name+';');
+test('same', mark('root'));
+describe('generated', () => it('sa'+'me', mark('wrong')));
+describe('sa'+'me', () => it('child', mark('wrong')));
+describe('api group', () => {
+    it('a [b+c]', mark('first'));
+    describe('deep suite', () => it('second | .*', mark('second')));
+});
+describe('hidden', () => it('api group '+'a [b+c]', mark('wrong')));
+describe('api group deep suite '+'second | .*', () => it('child', mark('wrong')));
+"#,
+    )
+    .unwrap();
+    let top = id(file, &[], "same");
+    let run = execute(&root, Action::Selected(vec![top.clone()])).await;
+    assert_eq!(run.status, "Finished", "{}", run.output);
+    assert_eq!(run.tests.len(), 1);
+    assert_eq!(run.tests[&top].status, Status::Passed);
+    assert_eq!(fs::read_to_string(root.join("ran")).unwrap(), "root;");
+    let group = vec![
+        id(file, &["api group"], "a [b+c]"),
+        id(file, &["api group", "deep suite"], "second | .*"),
+    ];
+    let run = execute(&root, Action::Selected(group.clone())).await;
+    assert_eq!(run.status, "Finished", "{}", run.output);
+    assert_eq!(run.tests.len(), 2);
+    assert!(group.iter().all(|id| run.tests[id].status == Status::Passed));
+    assert_eq!(fs::read_to_string(root.join("ran")).unwrap(), "root;first;second;");
+}
+
+#[tokio::test]
 async fn node_runs_nested_javascript_and_typescript_and_reruns_failures() {
     if !available() {
         return;

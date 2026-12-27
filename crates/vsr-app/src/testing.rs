@@ -306,6 +306,12 @@ impl Explorer {
         {
             return;
         }
+        if let (Provider::Node, Action::Selected(ids)) = (self.provider, &action) {
+            if let Err(message) = runner::node::validate_known(ids, &self.tests) {
+                self.status = message;
+                return;
+            }
+        }
         if let Action::Coverage(selection) = &action {
             if !selection.current(self, app) {
                 self.status = "Coverage selection changed. Select the tests again.";
@@ -585,7 +591,11 @@ fn actions(ui: &mut Ui, state: &VsrAppState, model: &mut Explorer) {
         if ui
             .add_enabled(eligibility.is_ok(), Button::new("Run with Coverage"))
             .on_disabled_hover_text(eligibility.err().unwrap_or_default())
-            .on_hover_text("Run the selected local Python test or filtered group with coverage.py")
+            .on_hover_text(if model.provider == Provider::Node {
+                "Run the selected saved tests once with Node.js line coverage. Node may exclude the test file itself."
+            } else {
+                "Run the selected local Python test or filtered group with coverage.py"
+            })
             .clicked()
         {
             match coverage::Selection::capture(model, state) {

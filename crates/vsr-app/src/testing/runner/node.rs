@@ -1,5 +1,6 @@
 //! Node's built-in runner. Targets are exact relative file names, never globs.
 pub(in crate::testing) mod discovery;
+pub(super) mod measured;
 #[cfg(test)]
 mod tests;
 
@@ -18,31 +19,47 @@ use tokio::sync::oneshot;
 
 const DRIVER: &[u8] = include_bytes!("node/driver.cjs");
 
-type Selection = BTreeMap<Arc<str>, BTreeSet<String>>;
+// Node compares flattened names, but the driver must know which boundaries
+// are actual suite separators. Pass each path as a separate JSON argument.
+type Selection = BTreeMap<Arc<str>, BTreeMap<String, String>>;
 
 fn selection(action: &Action) -> io::Result<Selection> {
+    let Action::Selected(ids) = action else { return Ok(Selection::new()) };
+    patterns(ids)
+}
+
+fn patterns(ids: &[TestId]) -> io::Result<Selection> {
+    if ids.is_empty() {
+        return Err(io::Error::other("Select a test first."));
+    }
     let mut plan = Selection::new();
-    if let Action::Selected(ids) = action {
-        if ids.is_empty() {
-            return Err(io::Error::other("Select a test first."));
+    for id in ids {
+        let Target::Node { file, suite } = &id.target else {
+            return Err(io::Error::other("Test provider changed. Discover again."));
+        };
+        let parts = suite.iter().map(String::as_str).chain([id.name.as_ref()]).collect::<Vec<_>>();
+        if parts.iter().any(|part| part.trim().is_empty() || part.chars().any(char::is_control)) {
+            return Err(io::Error::other("Node cannot select this test name."));
         }
-        for id in ids {
-            let Target::Node { file, suite } = &id.target else {
-                return Err(io::Error::other("Test provider changed. Discover again."));
-            };
-            let name = suite
-                .iter()
-                .map(String::as_str)
-                .chain([id.name.as_ref()])
-                .collect::<Vec<_>>()
-                .join(" ");
-            if name.is_empty() || name.contains('\0') {
-                return Err(io::Error::other("Node cannot select this test name."));
-            }
-            plan.entry(file.clone()).or_default().insert(name);
+        let tests = plan.entry(file.clone()).or_default();
+        if tests.insert(parts.join(" "), serde_json::to_string(&parts)?).is_some() {
+            return Err(io::Error::other(
+                "Node cannot distinguish these test names. Use unique names.",
+            ));
         }
     }
     Ok(plan)
+}
+
+// Include cached runtime cases, which a fresh static scan cannot see.
+pub(in crate::testing) fn validate_known(
+    ids: &[TestId],
+    tests: &Cases,
+) -> Result<(), &'static str> {
+    let plan =
+        patterns(ids).map_err(|_| "Invalid or ambiguous Node test names. Use unique names.")?;
+    validate_patterns(ids, &plan, tests)
+        .map_err(|_| "Node cannot isolate this selection. Select the group or use unique names.")
 }
 
 // Node compares patterns against both a bare name and its full, space-joined
@@ -53,8 +70,15 @@ fn validate(action: &Action, plan: &Selection, index: &discovery::Inventory) -> 
     if plan.keys().any(|file| !index.files.contains_key(file)) {
         return Err(io::Error::other("A selected Node test file changed. Discover again."));
     }
+    if ids.iter().any(|id| index.duplicates.contains(id)) {
+        return Err(io::Error::other("Node cannot isolate duplicate names within a suite."));
+    }
+    validate_patterns(ids, plan, &index.tests)
+}
+
+fn validate_patterns(ids: &[TestId], plan: &Selection, tests: &Cases) -> io::Result<()> {
     let selected = ids.iter().collect::<BTreeSet<_>>();
-    for id in index.tests.keys().filter(|id| !selected.contains(id)) {
+    for id in tests.keys().filter(|id| !selected.contains(id)) {
         let Target::Node { file, suite } = &id.target else { continue };
         let Some(patterns) = plan.get(file) else { continue };
         let mut prefix = String::new();
@@ -63,7 +87,7 @@ fn validate(action: &Action, plan: &Selection, index: &discovery::Inventory) -> 
                 prefix.push(' ');
             }
             prefix.push_str(part);
-            if patterns.contains(part) || patterns.contains(&prefix) {
+            if patterns.contains_key(part) || patterns.contains_key(&prefix) {
                 return Err(io::Error::other(format!(
                     "Node cannot isolate this selection in {file}. Select the group or use unique names."
                 )));
@@ -81,11 +105,17 @@ struct Event {
     case: Case,
 }
 
-fn parse(file: &Arc<str>, revision: &Arc<[u8; 32]>, stdout: &str, report: &mut Report) {
+fn parse(
+    file: &Arc<str>,
+    revision: &Arc<[u8; 32]>,
+    stdout: &str,
+    selected: Option<&BTreeSet<&TestId>>,
+    report: &mut Report,
+) -> io::Result<()> {
     for line in stdout.lines() {
         if report.tests.len() >= MAX_CASES {
             report.incomplete = true;
-            return;
+            break;
         }
         let Ok(mut event) = serde_json::from_str::<Event>(line) else {
             report.append(line);
@@ -99,6 +129,11 @@ fn parse(file: &Arc<str>, revision: &Arc<[u8; 32]>, stdout: &str, report: &mut R
         if let Some(failure) = &event.case.failure {
             report.append(&format!("{}: {}\n", id.name, failure.message));
         }
+        if selected.is_some_and(|ids| !ids.contains(&id) || report.tests.contains_key(&id)) {
+            return Err(io::Error::other(
+                "Unexpected or duplicate Node test result. Discover again or use unique names.",
+            ));
+        }
         if let Some(previous) = report.tests.get(&id).map(|case| case.status) {
             report
                 .append("Node reported a duplicate name in one suite. Results grouped by name.\n");
@@ -109,6 +144,7 @@ fn parse(file: &Arc<str>, revision: &Arc<[u8; 32]>, stdout: &str, report: &mut R
         event.case.node_revision = Some(revision.clone());
         report.tests.insert(id, event.case);
     }
+    Ok(())
 }
 
 pub(super) async fn run(
@@ -120,18 +156,7 @@ pub(super) async fn run(
 ) -> io::Result<()> {
     let plan = selection(action)?;
     let files = plan.keys().cloned().collect();
-    let flag = Arc::new(AtomicBool::new(false));
-    let stop = flag.clone();
-    let root = root.to_owned();
-    let task = tokio::task::spawn_blocking(move || discovery::scan(&root, &stop, &files));
-    let index = tokio::select! {
-        biased;
-        _ = &mut *cancel => {
-            flag.store(true, Ordering::Relaxed);
-            return Err(cancelled());
-        }
-        index = task => index??,
-    };
+    let index = scan(root, files, cancel).await?;
     if index.skipped > 0 {
         report.append(&format!(
             "Skipped {} oversized or unsupported Node test files.\n",
@@ -153,9 +178,14 @@ pub(super) async fn run(
         return Ok(());
     }
     let mut budget = RESULT_BUDGET;
+    let selected = match action {
+        Action::Selected(ids) => Some(ids.iter().collect::<BTreeSet<_>>()),
+        _ => None,
+    };
     for (file, revision) in index.files {
         report.append(&format!("\n── {file} ──\n"));
-        let names = plan.get(&file).into_iter().flatten().collect::<Vec<_>>();
+        let names =
+            plan.get(&file).map(|tests| tests.values().collect::<Vec<_>>()).unwrap_or_default();
         let mut remaining = names.as_slice();
         loop {
             let mut size = file.len();
@@ -180,8 +210,8 @@ pub(super) async fn run(
             }
             report.incomplete |= result.truncated;
             budget = budget.saturating_sub(result.stdout.len());
-            parse(&file, &revision, &result.stdout, report);
             report.append(&result.stderr);
+            parse(&file, &revision, &result.stdout, selected.as_ref(), report)?;
             if rest.is_empty() {
                 break;
             }
@@ -196,4 +226,23 @@ pub(super) async fn run(
         report.status = "No tests found";
     }
     Ok(())
+}
+
+async fn scan(
+    root: &Path,
+    files: BTreeSet<Arc<str>>,
+    cancel: &mut oneshot::Receiver<()>,
+) -> io::Result<discovery::Inventory> {
+    let flag = Arc::new(AtomicBool::new(false));
+    let stop = flag.clone();
+    let root = root.to_owned();
+    let task = tokio::task::spawn_blocking(move || discovery::scan(&root, &stop, &files));
+    tokio::select! {
+        biased;
+        _ = cancel => {
+            flag.store(true, Ordering::Relaxed);
+            Err(cancelled())
+        }
+        index = task => index?,
+    }
 }

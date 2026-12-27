@@ -131,11 +131,23 @@ impl Explorer {
             return;
         }
         let ordinary = command_path(&self.root).ok();
+        let measuring =
+            matches!(self.pending.as_ref().map(|p| &p.action), Some(Action::Coverage(_)));
         let matched = paths.iter().any(|path| {
             path.strip_prefix(&self.root)
                 .ok()
                 .or_else(|| path.strip_prefix(Path::new(ordinary.as_deref()?)).ok())
-                .is_some_and(|relative| relevant(self.provider, relative))
+                .is_some_and(|relative| {
+                    relevant(self.provider, relative)
+                        || (self.provider == Provider::Node
+                            && (self.coverage.measured_file(relative)
+                                || (measuring
+                                    && !vsr_workspace::should_ignore_watch_path(relative)
+                                    && matches!(
+                                        relative.extension().and_then(|ext| ext.to_str()),
+                                        Some("js" | "mjs" | "cjs" | "ts" | "mts" | "cts")
+                                    ))))
+                })
         });
         if !matched {
             return;

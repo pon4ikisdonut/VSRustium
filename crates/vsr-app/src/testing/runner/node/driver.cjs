@@ -1,4 +1,4 @@
-// Sent on stdin to "node - file [name ...]". Using -e would pass the
+// Sent on stdin to "node - file [path-json ...]". Using -e would pass the
 // driver to child test processes and prevent tests from running.
 'use strict';
 const { run } = require('node:test');
@@ -40,12 +40,38 @@ function failurePosition(stack) {
 }
 
 const options = { files: [entry] };
+// Only the explicit local coverage action appends this function to stdin.
+const collect = typeof configureCoverage === 'function' && configureCoverage(options, names);
 if (names.length) {
-    options.testNamePatterns = names.map(name =>
-        new RegExp('^' + name.replace(/[.*+?^${()|[\]\\]/g, '\\$&') + '$'));
+    const literal = name => name.replace(/[.*+?^{}$()|[\]\\]/g, '\\$&');
+    const allowed = new Set([file, entry]);
+    options.testNamePatterns = names.map(encoded => {
+        const parts = JSON.parse(encoded);
+        if (!Array.isArray(parts) || !parts.length
+            || parts.some(part => typeof part !== 'string' || !part.trim() || /[\x00-\x1f\x7f]/.test(part))) {
+            throw new Error('Invalid Node test path. Discover again.');
+        }
+        let full = '';
+        for (const part of parts) {
+            full = full ? full + ' ' + part : part;
+            allowed.add(part);
+            allowed.add(full);
+        }
+        return new RegExp('^' + literal(full) + '$');
+    });
+    // The name pattern also matches a bare leaf in an unrelated dynamic
+    // suite, or a whole suite with the requested name. Veto unselected
+    // space-joined paths while permitting each real ancestor and bare name.
+    const permitted = [...allowed].map(literal).join('|');
+    if (Buffer.byteLength(permitted) > 12288) {
+        throw new Error('Node test paths are too long. Select a smaller group.');
+    }
+    options.testSkipPatterns = [new RegExp('^(?!(?:' + permitted + ')$)[\\s\\S]* [\\s\\S]*$')];
 }
 const suites = [];
 const stream = run(options);
+if (collect) collect(stream);
+let resultBytes = 0;
 stream.on('data', ({type, data}) => {
     if (type === 'test:stdout' || type === 'test:stderr') {
         // Keep test output off the structured result channel.
@@ -77,5 +103,9 @@ stream.on('data', ({type, data}) => {
         record.failure = {message, source: failurePosition(cause?.stack)};
         if (cause?.stack) process.stderr.write(String(cause.stack).slice(0, 8192) + '\n');
     }
-    process.stdout.write(JSON.stringify(record) + '\n');
+    const line = JSON.stringify(record) + '\n';
+    if (collect && (resultBytes += Buffer.byteLength(line)) > 4 * 1024 * 1024) {
+        throw new Error('Node test results exceed 4 MiB. Select a smaller group.');
+    }
+    process.stdout.write(line);
 });

@@ -20,6 +20,7 @@ pub(in crate::testing) struct Inventory {
     // A file may register only runtime-generated tests, with no static IDs.
     pub files: BTreeMap<Arc<str>, Arc<[u8; 32]>>,
     pub tests: Cases,
+    pub duplicates: BTreeSet<TestId>,
     pub skipped: usize,
     remaining: usize,
 }
@@ -238,7 +239,11 @@ fn scan_file(
                         case.node_revision = Some(Arc::clone(&revision));
                     }
                     index.files.insert(file, revision);
-                    index.tests.extend(cases);
+                    for (id, case) in cases {
+                        if index.tests.insert(id.clone(), case).is_some() {
+                            index.duplicates.insert(id);
+                        }
+                    }
                 }
                 return Ok(());
             }

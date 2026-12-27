@@ -1,15 +1,16 @@
-//! Run the existing Python driver once. A private, already-open file carries
+//! Run the selected driver once. A private, already-open file carries
 //! results and LCOV together, separately from arbitrary test output.
 use super::{
-    cancelled, execute_process, Capture, Report, Runner, MAX_CASES, PYTHON, RESULT_BUDGET,
+    cancelled, execute_process, node, Capture, Report, Runner, MAX_CASES, PYTHON, RESULT_BUDGET,
 };
 use crate::tasks::variables::command_path;
-use crate::testing::{coverage, debug, Provider, Target};
+use crate::testing::{coverage, debug, Provider, Target, TestId};
 use std::collections::BTreeMap;
 use std::fs::File;
 use std::io::{self, Read, Seek};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
+use tokio::process::Command;
 use tokio::sync::oneshot;
 
 const TIMEOUT: Duration = Duration::from_secs(120);
@@ -59,38 +60,57 @@ fn collect(
     selection: &coverage::Selection,
     stopped: impl Fn() -> bool,
 ) -> io::Result<Report> {
+    const START: &str = "\nVSR-LCOV\n";
+    const END: &str = "\nVSR-END\n";
     file.rewind()?;
-    let limit = RESULT_BUDGET as u64 + coverage::MAX_BYTES + 16;
+    let limit = (RESULT_BUDGET + START.len() + END.len()) as u64 + coverage::MAX_BYTES;
     let mut text = String::new();
     file.take(limit + 1).read_to_string(&mut text)?;
     let (events, lcov) = text
-        .split_once("\nVSR-LCOV\n")
+        .split_once(START)
         .ok_or_else(|| io::Error::other("Incomplete coverage run. See test output."))?;
     if events.len() > RESULT_BUDGET
         || events.lines().filter(|s| !s.is_empty()).count() != selection.ids.len()
     {
-        return Err(io::Error::other("Missing or duplicate Python results. Discover again."));
+        return Err(io::Error::other("Missing, extra or duplicate test results. Discover again."));
     }
     let mut data = Report::default();
-    data.python_output(events, false);
-    if data.tests.len() != selection.ids.len()
-        || selection.ids.iter().any(|id| {
-            let source = data.tests.get(id).and_then(|case| case.source.as_ref());
-            source.is_none_or(|s| {
-                selection
-                    .locations
-                    .get(id.name.as_ref())
-                    .is_none_or(|(path, line)| path != &s.path || *line != s.line)
+    if let Some(node) = &selection.node {
+        node::measured::verify(&selection.root, node, events, &mut data)?;
+    } else {
+        data.python_output(events, false);
+        if data.tests.len() != selection.ids.len()
+            || selection.ids.iter().any(|id| {
+                let source = data.tests.get(id).and_then(|case| case.source.as_ref());
+                source.is_none_or(|s| {
+                    selection
+                        .locations
+                        .get(id.name.as_ref())
+                        .is_none_or(|(path, line)| path != &s.path || *line != s.line)
+                })
             })
-        })
-    {
-        return Err(io::Error::other("Python test identity changed. Discover again."));
+        {
+            return Err(io::Error::other("Python test identity changed. Discover again."));
+        }
     }
     let label = match selection.ids.as_slice() {
+        [TestId { target: Target::Node { file, suite }, name }] => {
+            let path = suite
+                .iter()
+                .map(String::as_str)
+                .chain([name.as_ref()])
+                .collect::<Vec<_>>()
+                .join(" › ");
+            format!("node:test · {file} · {path}")
+        }
         [id] => format!("{} · {}", selection.provider.label(), id.name),
         ids => format!("{} · {} selected tests", selection.provider.label(), ids.len()),
     };
-    data.coverage = Some(match lcov.strip_suffix("\nVSR-END\n") {
+    data.coverage = Some(match lcov.strip_suffix(END) {
+        Some(error) if selection.node.is_some() && error.starts_with("VSR-ERROR:") => {
+            Err(serde_json::from_str::<String>(&error["VSR-ERROR:".len()..])
+                .unwrap_or_else(|_| "Node.js coverage unavailable.".into()))
+        }
         Some(lcov) if text.len() as u64 <= limit => {
             coverage::parse(&selection.root, label.into(), lcov, stopped)
                 .map_err(|error| format!("Cannot display generated LCOV. {error:#}"))
@@ -100,17 +120,13 @@ fn collect(
     Ok(data)
 }
 
-pub(super) async fn run(
+fn python(
     runner: &Runner,
-    selection: &std::sync::Arc<coverage::Selection>,
-    cancel: &mut oneshot::Receiver<()>,
-    report: &mut Report,
-) -> io::Result<()> {
+    selection: &coverage::Selection,
+    cwd: &Path,
+) -> io::Result<(Command, Vec<u8>)> {
     if !runner.provider.uses_python()
-        || runner.in_container
-        || runner.route.is_some()
-        || runner.root != selection.root
-        || runner.provider != selection.provider
+        || selection.node.is_some()
         || runner.python != selection.python
     {
         return Err(io::Error::other("Coverage requires the selected local Python environment."));
@@ -128,8 +144,7 @@ pub(super) async fn run(
     if input.len() > RESULT_BUDGET {
         return Err(io::Error::other("Coverage selection exceeds 4 MiB. Select a smaller group."));
     }
-    let cwd = PathBuf::from(command_path(&runner.root).map_err(io::Error::other)?.as_ref());
-    let program = debug::executable(runner.python.trim(), &cwd).map_err(io::Error::other)?;
+    let program = debug::executable(runner.python.trim(), cwd).map_err(io::Error::other)?;
     let provider = if runner.provider == Provider::Pytest { "pytest" } else { "unittest" };
     let mut cmd = runner.command(&program);
     cmd.args(["-I", "-B", "-u", "-X", "utf8", "-c", PYTHON, provider, "coverage"]);
@@ -144,8 +159,30 @@ pub(super) async fn run(
     ] {
         cmd.env_remove(key);
     }
+    Ok((cmd, input))
+}
+
+pub(super) async fn run(
+    runner: &Runner,
+    selection: &std::sync::Arc<coverage::Selection>,
+    cancel: &mut oneshot::Receiver<()>,
+    report: &mut Report,
+) -> io::Result<()> {
+    if runner.in_container
+        || runner.route.is_some()
+        || runner.root != selection.root
+        || runner.provider != selection.provider
+    {
+        return Err(io::Error::other("Coverage requires the selected local environment."));
+    }
+    let cwd = PathBuf::from(command_path(&runner.root).map_err(io::Error::other)?.as_ref());
     let (directory, file) = private_report(&runner.root)?;
     let before = sources(selection)?;
+    let (cmd, input) = if runner.provider == Provider::Node {
+        node::measured::prepare(runner, selection, &cwd, directory.path(), cancel).await?
+    } else {
+        python(runner, selection, &cwd)?
+    };
     if cwd.canonicalize()? != runner.root {
         return Err(io::Error::other("Active folder changed. Reopen the folder."));
     }
@@ -155,7 +192,7 @@ pub(super) async fn run(
     if file.metadata()?.len() == 0 {
         let error = result.stderr.trim();
         return Err(io::Error::other(if error.is_empty() {
-            "Python returned no coverage results.".to_owned()
+            format!("{} returned no coverage results.", runner.provider.label())
         } else {
             error.to_owned()
         }));
@@ -178,6 +215,8 @@ pub(super) async fn run(
         _ = cancel => return Err(cancelled()),
         reply = rx => reply.map_err(|_| io::Error::other("Coverage reader stopped."))??,
     };
+    report.incomplete |= data.incomplete;
+    report.append(&data.output);
     report.tests = data.tests;
     report.coverage = data.coverage;
     if !result.success {

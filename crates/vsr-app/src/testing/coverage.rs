@@ -3,7 +3,7 @@ mod selection;
 use super::{Source, VsrAppState};
 use anyhow::{bail, ensure, Context as _, Result};
 use egui::{Button, Context, ScrollArea, Ui};
-pub(super) use selection::{eligible, Selection};
+pub(super) use selection::{eligible, NodeSource, Selection};
 use std::{
     cmp::Reverse,
     collections::BTreeMap,
@@ -246,6 +246,13 @@ impl Panel {
         }
     }
 
+    pub(super) fn measured_file(&self, path: &Path) -> bool {
+        self.generated
+            && self.report.as_ref().is_some_and(|report| {
+                report.files.binary_search_by(|f| f.relative.as_path().cmp(path)).is_ok()
+            })
+    }
+
     pub(super) fn generated(&mut self, result: Option<Result<Report, String>>, output: &str) {
         *self = Self { generated: true, reveal: true, ..Self::default() };
         match result {
@@ -306,7 +313,7 @@ impl Panel {
         let reveal = std::mem::take(&mut self.reveal);
         egui::CollapsingHeader::new("Code Coverage").open(reveal.then_some(true)).show(ui, |ui| {
             if measuring {
-                ui.weak("Collecting Python line coverage…");
+                ui.weak("Collecting line coverage…");
                 return;
             }
             if self.pending.is_some() {
