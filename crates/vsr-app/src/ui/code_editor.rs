@@ -2,6 +2,7 @@
 //!
 //! Draws only visible lines for constant-time frame cost even on 100k+ line files.
 
+mod find;
 mod overview;
 
 use std::sync::{Arc, OnceLock};
@@ -11,10 +12,10 @@ use egui::{
     Shape, Stroke, StrokeKind, Ui,
 };
 use vsr_config::{LineNumbers, RenderWhitespace, WordWrap};
-use vsr_core::{DiagnosticSeverity, LanguageId, NotificationLevel, Position};
+use vsr_core::{DiagnosticSeverity, LanguageId, Position};
 use vsr_editor::{
-    colorize_brackets_in_lines, BracketColorSpan, Cursor, EditorDocument, FindEngine,
-    GitDiffMarker, JournalEntry,
+    colorize_brackets_in_lines, BracketColorSpan, Cursor, EditorDocument, GitDiffMarker,
+    JournalEntry,
 };
 use vsr_syntax::HighlightKind;
 
@@ -325,6 +326,15 @@ pub fn show(state: &mut VsrAppState, ui: &mut Ui, tab_idx: usize, is_primary: bo
         handle_keyboard_input(state, ui, &ctx, tab_idx, visible_lines);
     }
 
+    // Apply replacements before draining the edit journal for syntax and LSP.
+    let find_results = if state.find_bar.open {
+        find::show_find_bar(state, ui, tab_idx, pane, avail_rect, is_primary)
+    } else {
+        None
+    };
+    let find_matches =
+        find_results.as_deref().and_then(|r| r.as_ref().ok()).map_or(&[][..], Vec::as_slice);
+
     // Drain pending syntax edits for true incremental Tree-sitter reparse & send LSP didChange
     let Some(TabContent::Editor(doc)) = state.tabs.get_mut(tab_idx).map(|t| &mut t.content) else {
         return;
@@ -423,30 +433,6 @@ pub fn show(state: &mut VsrAppState, ui: &mut Ui, tab_idx: usize, is_primary: bo
         state.highlighter.highlight_document_range(doc_id, post_ver, doc_lang, &text, start, end)
     });
 
-    let mut find_matches = None;
-    if state.find_bar.open && !state.find_bar.query.is_empty() {
-        let options = state.find_bar.options();
-        let key = version.with((
-            &options.query,
-            options.case_sensitive,
-            options.whole_word,
-            options.use_regex,
-        ));
-        let result =
-            cached_scan(ui, &state.runtime, pane.with("search"), key, &doc.buffer, move |buffer| {
-                FindEngine::find_all(buffer, &options).map_err(|e| e.to_string())
-            });
-        state.find_bar.error = result.as_deref().and_then(|r| r.as_ref().err()).cloned();
-        find_matches = result;
-        state.find_bar.total_matches =
-            find_matches.as_deref().and_then(|r| r.as_ref().ok()).map_or(0, Vec::len);
-        if state.find_bar.current_match >= state.find_bar.total_matches {
-            state.find_bar.current_match = 0;
-        }
-    }
-
-    let find_matches =
-        find_matches.as_deref().and_then(|r| r.as_ref().ok()).map_or(&[][..], Vec::as_slice);
     let mut hover_diag_tooltip: Option<String> = None;
     let mut unfold_line_clicked: Option<usize> = None;
     let mut max_line_visual_w: f32 = 0.0;
@@ -920,11 +906,6 @@ pub fn show(state: &mut VsrAppState, ui: &mut Ui, tab_idx: usize, is_primary: bo
 
     if let Some(tip) = hover_diag_tooltip {
         egui::show_tooltip_text(&ctx, ui.layer_id(), ui.id().with("diag_tip"), tip);
-    }
-
-    // Floating Find / Replace bar (top-right inside editor)
-    if is_primary && state.find_bar.open {
-        show_find_bar(state, ui, tab_idx, editor_rect);
     }
 
     // Floating LSP Completion popup
@@ -1720,140 +1701,6 @@ fn handle_keyboard_input(
     if save_requested {
         if let Some(tab_id) = state.tabs.get(tab_idx).map(|t| t.id) {
             state.save_tab(tab_id);
-        }
-    }
-}
-
-fn show_find_bar(state: &mut VsrAppState, ui: &mut Ui, tab_idx: usize, editor_rect: Rect) {
-    let p = state.palette.clone();
-    let bar_w = 340.0;
-    let bar_pos = pos2(editor_rect.right() - bar_w - 16.0, editor_rect.top() + 8.0);
-    let mut jump_dir: Option<isize> = None;
-    let mut do_replace_one = false;
-    let mut do_replace_all = false;
-    let mut close = false;
-
-    egui::Area::new(ui.id().with("editor_find_bar"))
-        .fixed_pos(bar_pos)
-        .order(egui::Order::Foreground)
-        .show(ui.ctx(), |ui| {
-            egui::Frame::new()
-                .fill(p.side_bar_bg)
-                .stroke(Stroke::new(1.0_f32, p.focus_border))
-                .corner_radius(CornerRadius::same(4))
-                .inner_margin(egui::Margin::same(6))
-                .show(ui, |ui| {
-                    ui.set_width(bar_w);
-                    ui.horizontal(|ui| {
-                        let resp = ui.add(
-                            egui::TextEdit::singleline(&mut state.find_bar.query)
-                                .hint_text("Find")
-                                .desired_width(145.0),
-                        );
-                        if state.find_bar.request_focus {
-                            resp.request_focus();
-                            state.find_bar.request_focus = false;
-                        }
-                        if resp.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) {
-                            jump_dir = Some(1);
-                        }
-                        if ui.selectable_label(state.find_bar.case_sensitive, "Aa").clicked() {
-                            state.find_bar.case_sensitive = !state.find_bar.case_sensitive;
-                        }
-                        if ui.selectable_label(state.find_bar.whole_word, "ab").clicked() {
-                            state.find_bar.whole_word = !state.find_bar.whole_word;
-                        }
-                        if ui.selectable_label(state.find_bar.use_regex, ".*").clicked() {
-                            state.find_bar.use_regex = !state.find_bar.use_regex;
-                        }
-                        let count_label = if state.find_bar.total_matches == 0 {
-                            "0/0".to_owned()
-                        } else {
-                            format!(
-                                "{}/{}",
-                                state.find_bar.current_match + 1,
-                                state.find_bar.total_matches
-                            )
-                        };
-                        ui.label(egui::RichText::new(count_label).size(11.0).color(p.muted_fg));
-                        if ui.small_button("↑").clicked() {
-                            jump_dir = Some(-1);
-                        }
-                        if ui.small_button("↓").clicked() {
-                            jump_dir = Some(1);
-                        }
-                        if ui.small_button("×").clicked() {
-                            close = true;
-                        }
-                    });
-
-                    if state.find_bar.show_replace {
-                        ui.add_space(4.0);
-                        ui.horizontal(|ui| {
-                            ui.add(
-                                egui::TextEdit::singleline(&mut state.find_bar.replace_text)
-                                    .hint_text("Replace")
-                                    .desired_width(175.0),
-                            );
-                            if ui.small_button("Replace").clicked() {
-                                do_replace_one = true;
-                            }
-                            if ui.small_button("All").clicked() {
-                                do_replace_all = true;
-                            }
-                        });
-                    }
-
-                    if let Some(err) = &state.find_bar.error {
-                        ui.colored_label(p.error_fg, err);
-                    }
-                });
-        });
-
-    if close {
-        state.find_bar.open = false;
-        state.editor_focused = true;
-        state.debug_console_focused = false;
-        return;
-    }
-
-    if let Some(TabContent::Editor(doc)) = state.tabs.get_mut(tab_idx).map(|t| &mut t.content) {
-        let opts = state.find_bar.options();
-        if let Some(dir) = jump_dir {
-            let from = doc.primary_cursor().head;
-            let found = if dir > 0 {
-                FindEngine::find_next(&doc.buffer, &opts, from, true)
-            } else {
-                FindEngine::find_prev(&doc.buffer, &opts, from, true)
-            };
-            if let Ok(Some(m)) = found {
-                doc.cursors =
-                    vec![Cursor { anchor: m.char_start, head: m.char_end, preferred_col: None }];
-                let line = doc.buffer.char_to_pos(m.char_start).line;
-                doc.scroll.first_visible_line = line.saturating_sub(4);
-                let total = state.find_bar.total_matches.max(1);
-                state.find_bar.current_match = if dir > 0 {
-                    (state.find_bar.current_match + 1) % total
-                } else {
-                    (state.find_bar.current_match + total - 1) % total
-                };
-            }
-        }
-        if do_replace_one {
-            let from = doc.primary_cursor().start();
-            if let Ok(Some(m)) = FindEngine::find_next(&doc.buffer, &opts, from, true) {
-                let _ = doc.replace_one(&opts, &m, &state.find_bar.replace_text);
-            }
-        }
-        if do_replace_all {
-            match doc.replace_all(&opts, &state.find_bar.replace_text) {
-                Ok(n) => {
-                    state.toast(NotificationLevel::Info, format!("Replaced {n} occurrence(s)"));
-                }
-                Err(err) => {
-                    state.find_bar.error = Some(err.to_string());
-                }
-            }
         }
     }
 }
