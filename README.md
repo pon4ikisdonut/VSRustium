@@ -74,7 +74,7 @@ flowchart TD
 
 ## Prerequisites
 
-- **Rust toolchain:** stable `rustc`/`cargo` (MSRV `1.82`; developed with `1.100.1`)
+- **Rust toolchain:** stable `rustc`/`cargo` (MSRV `1.91`; developed with `1.100.1`)
 - **`git`:** required on `PATH` for Source Control features
 - **Linux system libraries** (Debian/Ubuntu):
 

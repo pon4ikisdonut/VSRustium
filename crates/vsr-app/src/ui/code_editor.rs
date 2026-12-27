@@ -454,7 +454,7 @@ pub fn show(state: &mut VsrAppState, ui: &mut Ui, tab_idx: usize, is_primary: bo
                 true
             } else {
                 let elapsed_ms = state.cursor_blink_epoch.elapsed().as_millis();
-                (elapsed_ms / 530) % 2 == 0
+                (elapsed_ms / 530).is_multiple_of(2)
             };
 
         let mut screen_row = 0usize;

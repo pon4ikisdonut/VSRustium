@@ -107,7 +107,7 @@ jobs:
         run: cargo test --workspace --locked
 
   msrv:
-    name: MSRV Check (Rust 1.82)
+    name: MSRV Check (Rust 1.91)
     runs-on: ubuntu-latest
 
     steps:
@@ -134,9 +134,9 @@ jobs:
             libfontconfig1-dev \
             libgl1-mesa-dev
 
-      # Matches workspace rust-version = "1.82" in Cargo.toml
+      # Matches workspace rust-version = "1.91" in Cargo.toml
       - name: Install Rust toolchain (MSRV)
-        uses: dtolnay/rust-toolchain@1.82
+        uses: dtolnay/rust-toolchain@1.91
 
       - name: Cache Cargo artifacts
         uses: Swatinem/rust-cache@v2

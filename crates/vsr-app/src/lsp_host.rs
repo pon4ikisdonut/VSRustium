@@ -697,6 +697,15 @@ pub fn apply_char_text_edits(buffer: &TextBuffer, edits: &[TextEdit]) -> Result<
 pub fn file_uri_to_path(uri: &str) -> Option<PathBuf> {
     let rest = uri.strip_prefix("file://")?;
     let decoded = percent_decode(rest);
+    // Windows drive-letter URIs look like `file:///C:/...`; after stripping
+    // `file://` the path starts with `/C:/`, which is not a valid Windows
+    // path. Drop the leading slash when it precedes a drive letter (`X:`).
+    // Unix absolute paths (`/tmp/...`) and UNC paths (`//server/share` or
+    // `server/share` from `file://server/share`) are left untouched.
+    let bytes = decoded.as_bytes();
+    if bytes.len() >= 3 && bytes[0] == b'/' && bytes[1].is_ascii_alphabetic() && bytes[2] == b':' {
+        return Some(PathBuf::from(&decoded[1..]));
+    }
     Some(PathBuf::from(decoded))
 }
 
@@ -756,6 +765,28 @@ mod tests {
     fn converts_file_uri_round_trip() {
         let path = file_uri_to_path("file:///tmp/my%20file.rs").expect("decode uri");
         assert_eq!(path, PathBuf::from("/tmp/my file.rs"));
+    }
+
+    #[test]
+    fn windows_drive_letter_uri_decodes_to_drive_path() {
+        let path = file_uri_to_path("file:///C:/Users/Test/my%20file.rs").expect("decode uri");
+        assert_eq!(path, PathBuf::from("C:/Users/Test/my file.rs"));
+    }
+
+    #[test]
+    fn windows_drive_letter_uri_round_trip() {
+        let uri = path_to_file_uri(Path::new(r"C:\Users\Test\my file.rs"));
+        assert_eq!(uri, "file:///C:/Users/Test/my%20file.rs");
+        let path = file_uri_to_path(&uri).expect("decode uri");
+        assert_eq!(path, PathBuf::from("C:/Users/Test/my file.rs"));
+    }
+
+    #[test]
+    fn unc_file_uri_is_preserved() {
+        let path = file_uri_to_path("file:////server/share/my%20file.rs").expect("decode uri");
+        assert_eq!(path, PathBuf::from("//server/share/my file.rs"));
+        let path = file_uri_to_path("file://server/share/my%20file.rs").expect("decode uri");
+        assert_eq!(path, PathBuf::from("server/share/my file.rs"));
     }
 
     #[test]

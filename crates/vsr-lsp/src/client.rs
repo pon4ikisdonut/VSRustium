@@ -849,3 +849,21 @@ async fn fail_all_pending(pending: &PendingMap) {
         let _ = tx.send(Err(LspError::Closed));
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn path_to_file_uri_unix_absolute_path() {
+        assert_eq!(path_to_file_uri(Path::new("/tmp/my file.rs")), "file:///tmp/my%20file.rs");
+    }
+
+    #[test]
+    fn path_to_file_uri_windows_drive_letter() {
+        assert_eq!(
+            path_to_file_uri(Path::new(r"C:\Users\Test\my file.rs")),
+            "file:///C:/Users/Test/my%20file.rs"
+        );
+    }
+}
