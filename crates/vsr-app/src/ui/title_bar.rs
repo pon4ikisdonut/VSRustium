@@ -1,331 +1,683 @@
-//! VS Code-style top title bar (~35px) with menus, Command Center pill, and layout toggles.
+//! Window controls, menus, and the centered command picker.
 
-use egui::{pos2, vec2, Align, CornerRadius, Layout, RichText, Sense, Stroke, StrokeKind, Ui};
+use std::collections::VecDeque;
+
+use egui::{
+    pos2, vec2, Align2, Button, Color32, CornerRadius, FontId, Key, Modifiers, PointerButton, Pos2,
+    Rect, RichText, Sense, Stroke, StrokeKind, Ui, ViewportCommand,
+};
 
 use crate::actions::execute_command;
 use crate::state::VsrAppState;
+use crate::theme::ThemePalette;
 use crate::ui::icons;
 
-/// Renders the top title bar / menu bar / command center.
+const HEIGHT: f32 = 35.0;
+const MENU_FONT: f32 = 13.0;
+const NAV_WIDTH: f32 = 58.0;
+const MIN_CENTER_WIDTH: f32 = 112.0;
+const CONTROLS_WIDTH: f32 = 3.0 * 46.0;
+const SIDEBAR: &str = "workbench.action.toggleSidebarVisibility";
+const PANEL: &str = "workbench.action.togglePanel";
+const SPLIT: &str = "workbench.action.splitEditor";
+
+#[derive(Clone, Copy)]
+enum Action {
+    Command(&'static str),
+    Back,
+    Forward,
+}
+
+// Tab IDs remain stable across reordering and Save As. Observe the active tab
+// once per frame so navigation also covers the explorer, quick open and LSP.
+#[derive(Clone, Default)]
+struct History {
+    current: Option<u64>,
+    back: VecDeque<u64>,
+    forward: VecDeque<u64>,
+}
+
+impl History {
+    fn observe(&mut self, state: &VsrAppState) {
+        let open = |id: &u64| state.tabs.iter().any(|tab| tab.id == *id);
+        self.back.retain(open);
+        self.forward.retain(open);
+        if state.active_tab == self.current {
+            return;
+        }
+        if let Some(previous) = self.current.filter(open) {
+            self.back.push_back(previous);
+            if self.back.len() > 100 {
+                self.back.pop_front();
+            }
+            self.forward.clear();
+        }
+        self.current = state.active_tab;
+        while self.back.back().is_some_and(|id| Some(*id) == self.current) {
+            self.back.pop_back();
+        }
+        while self.forward.back().is_some_and(|id| Some(*id) == self.current) {
+            self.forward.pop_back();
+        }
+    }
+
+    fn navigate(&mut self, state: &mut VsrAppState, action: Action) {
+        let (from, to) = match action {
+            Action::Back => (&mut self.back, &mut self.forward),
+            Action::Forward => (&mut self.forward, &mut self.back),
+            Action::Command(_) => return,
+        };
+        if let Some(id) = from.pop_back() {
+            if let Some(current) = self.current.replace(id) {
+                to.push_back(current);
+            }
+            state.invalidate_snippet_session();
+            state.active_tab = Some(id);
+            state.editor_focused = state.active_doc().is_some();
+            state.terminal_focused = false;
+        }
+    }
+}
+
+enum Item {
+    Command(&'static str, &'static str, &'static str),
+    Submenu(&'static str, &'static [Item]),
+    Separator,
+    Navigate(&'static str, Action, &'static str),
+}
+use Item::{Command, Navigate, Separator, Submenu};
+
+const APPEARANCE: &[Item] = &[
+    Command("Full Screen", "workbench.action.toggleFullScreen", "F11"),
+    Separator,
+    Command("Primary Side Bar", SIDEBAR, "Ctrl+B"),
+    Command("Panel", PANEL, "Ctrl+J"),
+    Command("Minimap", "editor.action.toggleMinimap", ""),
+    Separator,
+    Command("Zoom In", "workbench.action.zoomIn", "Ctrl+="),
+    Command("Zoom Out", "workbench.action.zoomOut", "Ctrl+-"),
+    Command("Reset Zoom", "workbench.action.zoomReset", "Ctrl+0"),
+];
+
+const MENUS: &[(&str, Key, &[Item])] = &[
+    (
+        "File",
+        Key::F,
+        &[
+            Command("New Text File", "workbench.action.files.newUntitledFile", "Ctrl+N"),
+            Separator,
+            Command("Open File...", "workbench.action.files.openFile", "Ctrl+O"),
+            Command("Open Folder...", "workbench.action.files.openFolder", "Ctrl+K Ctrl+O"),
+            Separator,
+            Command("Save", "workbench.action.files.save", "Ctrl+S"),
+            Command("Save As...", "workbench.action.files.saveAs", "Ctrl+Shift+S"),
+            Command("Save All", "workbench.action.files.saveAll", "Ctrl+K S"),
+            Separator,
+            Submenu(
+                "Preferences",
+                &[
+                    Command("Settings", "workbench.action.openSettings", "Ctrl+,"),
+                    Command(
+                        "Keyboard Shortcuts",
+                        "workbench.action.openGlobalKeybindings",
+                        "Ctrl+K Ctrl+S",
+                    ),
+                    Command("Color Theme", "workbench.action.selectTheme", "Ctrl+K Ctrl+T"),
+                ],
+            ),
+            Separator,
+            Command("Close Editor", "workbench.action.closeActiveEditor", "Ctrl+W"),
+            Command("Close All Editors", "workbench.action.closeAllEditors", "Ctrl+K Ctrl+W"),
+            Separator,
+            Command("Exit", "workbench.action.quit", "Ctrl+Q"),
+        ],
+    ),
+    (
+        "Edit",
+        Key::E,
+        &[
+            Command("Undo", "undo", "Ctrl+Z"),
+            Command("Redo", "redo", "Ctrl+Y"),
+            Separator,
+            Command("Find", "actions.find", "Ctrl+F"),
+            Command("Replace", "editor.action.startFindReplaceAction", "Ctrl+H"),
+            Separator,
+            Command("Find in Files", "workbench.view.search", "Ctrl+Shift+F"),
+            Separator,
+            Command("Toggle Line Comment", "editor.action.commentLine", "Ctrl+/"),
+            Command("Toggle Block Comment", "editor.action.blockComment", "Ctrl+Shift+A"),
+            Command("Format Document", "editor.action.formatDocument", "Shift+Alt+F"),
+        ],
+    ),
+    (
+        "Selection",
+        Key::S,
+        &[
+            Command("Select All", "editor.action.selectAll", "Ctrl+A"),
+            Command("Select Line", "editor.action.selectLine", "Ctrl+L"),
+            Separator,
+            Command("Copy Line Down", "editor.action.copyLinesDownAction", "Shift+Alt+Down"),
+            Command("Move Line Up", "editor.action.moveLinesUpAction", "Alt+Up"),
+            Command("Move Line Down", "editor.action.moveLinesDownAction", "Alt+Down"),
+            Separator,
+            Command("Add Next Occurrence", "editor.action.addSelectionToNextFindMatch", "Ctrl+D"),
+        ],
+    ),
+    (
+        "View",
+        Key::V,
+        &[
+            Command("Command Palette...", "workbench.action.showCommands", "Ctrl+Shift+P"),
+            Separator,
+            Submenu("Appearance", APPEARANCE),
+            Submenu("Editor Layout", &[Command("Split Right", SPLIT, "Ctrl+\\")]),
+            Separator,
+            Command("Explorer", "workbench.view.explorer", "Ctrl+Shift+E"),
+            Command("Search", "workbench.view.search", "Ctrl+Shift+F"),
+            Command("Source Control", "workbench.view.scm", "Ctrl+Shift+G"),
+            Command("Run and Debug", "workbench.view.debug", "Ctrl+Shift+D"),
+            Command("Extensions", "workbench.view.extensions", "Ctrl+Shift+X"),
+            Separator,
+            Command("Problems", "workbench.actions.view.problems", "Ctrl+Shift+M"),
+            Command("Terminal", "workbench.action.terminal.toggleTerminal", "Ctrl+`"),
+            Separator,
+            Command("Word Wrap", "editor.action.toggleWordWrap", "Alt+Z"),
+        ],
+    ),
+    (
+        "Go",
+        Key::G,
+        &[
+            Navigate("Back", Action::Back, "Alt+Left"),
+            Navigate("Forward", Action::Forward, "Alt+Right"),
+            Separator,
+            Command("Go to File...", "workbench.action.quickOpen", "Ctrl+P"),
+            Command("Go to Symbol in Editor...", "workbench.action.gotoSymbol", "Ctrl+Shift+O"),
+            Command("Go to Line/Column...", "workbench.action.gotoLine", "Ctrl+G"),
+            Separator,
+            Command("Go to Definition", "editor.action.revealDefinition", "F12"),
+            Command("Go to References", "editor.action.findReferences", "Shift+F12"),
+        ],
+    ),
+    (
+        "Run",
+        Key::R,
+        &[
+            Command("Start Debugging", "workbench.action.debug.start", "F5"),
+            Command("Continue", "workbench.action.debug.continue", "F5"),
+            Command("Stop Debugging", "workbench.action.debug.stop", "Shift+F5"),
+            Separator,
+            Command("Step Over", "workbench.action.debug.stepOver", "F10"),
+            Command("Step Into", "workbench.action.debug.stepInto", "F11"),
+            Command("Step Out", "workbench.action.debug.stepOut", "Shift+F11"),
+            Separator,
+            Command("Toggle Breakpoint", "editor.debug.action.toggleBreakpoint", "F9"),
+            Separator,
+            Command("Open Run and Debug", "workbench.view.debug", "Ctrl+Shift+D"),
+        ],
+    ),
+    (
+        "Terminal",
+        Key::T,
+        &[
+            Command("New Terminal", "workbench.action.terminal.new", "Ctrl+Shift+`"),
+            Command("Toggle Terminal", "workbench.action.terminal.toggleTerminal", "Ctrl+`"),
+        ],
+    ),
+    (
+        "Help",
+        Key::H,
+        &[
+            Command("Welcome", "workbench.action.showWelcomePage", ""),
+            Command("Show All Commands", "workbench.action.showCommands", "F1"),
+            Separator,
+            Command("About", "workbench.action.showAboutDialog", ""),
+        ],
+    ),
+];
+
+/// Reserve the whole strip once. Controls use absolute positions so their
+/// widths, hover states and popups never alter the panel's height.
 pub fn show(state: &mut VsrAppState, ui: &mut Ui) {
-    let p = state.palette.clone();
     let ctx = ui.ctx().clone();
-    let mut pending_cmd: Option<&'static str> = None;
+    let history_id = ui.id().with("tab_history");
+    let mut history = ctx.data_mut(|d| d.remove_temp::<History>(history_id).unwrap_or_default());
+    history.observe(state);
+    let p = &state.palette;
+    let (bar, background) =
+        ui.allocate_exact_size(vec2(ui.available_width(), HEIGHT), Sense::click_and_drag());
+    let painter = ui.painter_at(bar);
+    painter.rect_filled(bar, 0, p.title_bar_bg);
+    painter.rect_filled(
+        Rect::from_min_max(bar.left_bottom() - vec2(0.0, 1.0), bar.right_bottom()),
+        0,
+        p.title_bar_border,
+    );
 
-    egui::Frame::new()
-        .fill(p.title_bar_bg)
-        .stroke(Stroke::new(1.0_f32, p.title_bar_border))
-        .inner_margin(egui::Margin::symmetric(8, 0))
-        .show(ui, |ui| {
-            ui.set_height(35.0);
-            ui.horizontal_centered(|ui| {
-                // Compact brand mark (crisp vector accent square with "VS")
-                let (mark_rect, _) = ui.allocate_exact_size(vec2(20.0, 20.0), Sense::hover());
-                ui.painter().rect_filled(mark_rect, CornerRadius::same(4), p.accent);
-                ui.painter().text(
-                    mark_rect.center(),
-                    egui::Align2::CENTER_CENTER,
-                    "VR",
-                    egui::FontId::proportional(9.5),
-                    p.accent_foreground,
-                );
-                ui.add_space(4.0);
+    let mut pending = None;
+    let custom_controls =
+        cfg!(any(target_os = "linux", target_os = "windows")) && !state.full_screen;
+    let maximized = ctx.input(|i| i.viewport().maximized.unwrap_or(false));
+    let mut right = bar.right();
+    if custom_controls {
+        right -= CONTROLS_WIDTH;
+        window_controls(ui, bar, p, maximized, &mut pending);
+        if background.double_clicked() {
+            ctx.send_viewport_cmd(ViewportCommand::Maximized(!maximized));
+        } else if background.drag_started_by(PointerButton::Primary) {
+            ctx.send_viewport_cmd(ViewportCommand::StartDrag);
+        }
+    }
 
-                // VS Code top menus
-                ui.spacing_mut().item_spacing.x = 2.0;
-                ui.menu_button(RichText::new("File").size(12.5).color(p.title_bar_fg), |ui| {
-                    if ui.button("New Untitled File    Ctrl+N").clicked() {
-                        pending_cmd = Some("workbench.action.files.newUntitledFile");
-                        ui.close_menu();
-                    }
-                    if ui.button("Open File...         Ctrl+O").clicked() {
-                        pending_cmd = Some("workbench.action.files.openFile");
-                        ui.close_menu();
-                    }
-                    if ui.button("Open Folder...").clicked() {
-                        pending_cmd = Some("workbench.action.files.openFolder");
-                        ui.close_menu();
-                    }
-                    ui.separator();
-                    if ui.button("Save                 Ctrl+S").clicked() {
-                        pending_cmd = Some("workbench.action.files.save");
-                        ui.close_menu();
-                    }
-                    if ui.button("Save As...           Ctrl+Shift+S").clicked() {
-                        pending_cmd = Some("workbench.action.files.saveAs");
-                        ui.close_menu();
-                    }
-                    if ui.button("Save All").clicked() {
-                        pending_cmd = Some("workbench.action.files.saveAll");
-                        ui.close_menu();
-                    }
-                    ui.separator();
-                    if ui.button("Settings             Ctrl+,").clicked() {
-                        pending_cmd = Some("workbench.action.openSettings");
-                        ui.close_menu();
-                    }
-                    if ui.button("Close Tab            Ctrl+W").clicked() {
-                        pending_cmd = Some("workbench.action.closeActiveEditor");
-                        ui.close_menu();
-                    }
-                    ui.separator();
-                    if ui.button("Quit                 Ctrl+Q").clicked() {
-                        pending_cmd = Some("workbench.action.quit");
-                        ui.close_menu();
-                    }
+    let mut left = bar.left();
+    if !state.full_screen {
+        logo(&painter, pos2(left + 17.5, bar.center().y));
+        left += 35.0;
+    }
+    let mut menus = egui::menu::BarState::load(&ctx, ui.id());
+    let layout_width = if bar.width() >= 525.0 { 108.0 } else { 30.0 };
+    right -= layout_width;
+    let menu_room = (right - left - NAV_WIDTH - MIN_CENTER_WIDTH - 16.0).max(38.0);
+    left += menu_bar(
+        ui,
+        state,
+        &history,
+        &mut menus,
+        pos2(left, bar.center().y),
+        menu_room,
+        &mut pending,
+    );
+
+    let start = left + NAV_WIDTH + 8.0;
+    let end = right - 8.0;
+    // Keep the search field centered until the two sides can no longer fit
+    // symmetrically. Compact windows can then use the full remaining space.
+    let half_room = (bar.center().x - start).min(end - bar.center().x);
+    let width = (bar.width() * 0.38 + 2.0)
+        .min(602.0)
+        .min((2.0 * half_room).max(MIN_CENTER_WIDTH))
+        .min(end - start);
+    if width >= 32.0 {
+        let x = (bar.center().x - width / 2.0).clamp(start, end - width).round();
+        let center = Rect::from_min_size(pos2(x, bar.center().y - 12.0), vec2(width.round(), 24.0));
+        if command_center(ui, state, center) {
+            pending = Some(Action::Command("workbench.action.quickOpen"));
+        }
+        for (offset, glyph, action, enabled, hint) in [
+            (47.0, '\u{ea9b}', Action::Back, !history.back.is_empty(), "Back (Alt+Left)"),
+            (21.0, '\u{ea9c}', Action::Forward, !history.forward.is_empty(), "Forward (Alt+Right)"),
+        ] {
+            let at = pos2(x - offset, bar.center().y);
+            if icon_button(ui, p, at, glyph, hint, enabled) {
+                pending = Some(action);
+            }
+        }
+    }
+
+    if layout_width > 30.0 {
+        for (offset, glyph, command, hint) in [
+            (
+                37.0,
+                if state.sidebar_visible { '\u{ebf3}' } else { '\u{ec02}' },
+                SIDEBAR,
+                "Toggle Primary Side Bar (Ctrl+B)",
+            ),
+            (
+                63.0,
+                if state.panel_visible { '\u{ebf2}' } else { '\u{ec01}' },
+                PANEL,
+                "Toggle Panel (Ctrl+J)",
+            ),
+            (89.0, '\u{eb56}', SPLIT, "Split Editor Right (Ctrl+\\)"),
+        ] {
+            let enabled = command != SPLIT || !state.tabs.is_empty();
+            if icon_button(ui, p, pos2(right + offset, bar.center().y), glyph, hint, enabled) {
+                pending = Some(Action::Command(command));
+            }
+        }
+    }
+    let at = pos2(right + 11.0, bar.center().y);
+    let layout = ui.interact(
+        Rect::from_center_size(at, vec2(22.0, 22.0)),
+        ui.id().with("layout"),
+        Sense::click_and_drag(),
+    );
+    let open = menus
+        .bar_menu(&layout, |ui| {
+            show_items(ui, state, &history, APPEARANCE, &mut pending);
+            show_items(
+                ui,
+                state,
+                &history,
+                &[Separator, Command("Split Editor Right", SPLIT, "Ctrl+\\")],
+                &mut pending,
+            );
+        })
+        .is_some();
+    if layout.hovered() || open {
+        painter.rect_filled(layout.rect, 5, p.list_hover_bg);
+    }
+    icons::codicon(&painter, at, '\u{ebeb}', 16.0, p.title_bar_fg);
+    if !open {
+        layout.on_hover_text("Customize Layout");
+    }
+    menus.store(&ctx, ui.id());
+
+    if matches!(state.overlay, crate::state::Overlay::None) {
+        for (key, action) in [(Key::ArrowLeft, Action::Back), (Key::ArrowRight, Action::Forward)] {
+            if ctx.input_mut(|i| i.consume_key(Modifiers::ALT, key)) {
+                pending = Some(action);
+            }
+        }
+    }
+    if let Some(action) = pending {
+        match action {
+            Action::Command(command) => execute_command(state, &ctx, command),
+            Action::Back | Action::Forward => history.navigate(state, action),
+        }
+    }
+    ctx.data_mut(|d| d.insert_temp(history_id, history));
+}
+
+fn logo(painter: &egui::Painter, center: Pos2) {
+    // The two paths in packaging/linux/vsrustium.svg use a 128 × 128 view box.
+    let point = |x: f32, y: f32| center + vec2(x - 64.0, y - 64.0) / 8.0;
+    painter.rect_filled(
+        Rect::from_min_max(point(4.0, 4.0), point(124.0, 124.0)),
+        3,
+        Color32::from_rgb(25, 33, 50),
+    );
+    let teal = Color32::from_rgb(98, 217, 198);
+    // Split the concave V into two convex polygons.
+    for (outer, inner, tip) in [(22.0, 41.0, 56.0), (106.0, 87.0, 72.0)] {
+        painter.add(egui::Shape::convex_polygon(
+            vec![
+                point(outer, 33.0),
+                point(inner, 33.0),
+                point(64.0, 84.0),
+                point(64.0, 106.0),
+                point(tip, 106.0),
+            ],
+            teal,
+            Stroke::NONE,
+        ));
+    }
+    painter.add(egui::Shape::convex_polygon(
+        vec![point(51.0, 33.0), point(77.0, 33.0), point(64.0, 62.0)],
+        Color32::from_rgb(255, 176, 83),
+        Stroke::NONE,
+    ));
+}
+
+fn window_controls(
+    ui: &Ui,
+    bar: Rect,
+    p: &ThemePalette,
+    maximized: bool,
+    pending: &mut Option<Action>,
+) {
+    let (maximize, label) =
+        if maximized { ('\u{eabb}', "Restore") } else { ('\u{eab9}', "Maximize") };
+    for (index, (glyph, hint)) in
+        [('\u{eaba}', "Minimize"), (maximize, label), ('\u{eab8}', "Close")].into_iter().enumerate()
+    {
+        let rect = Rect::from_min_size(
+            pos2(bar.right() - CONTROLS_WIDTH + index as f32 * 46.0, bar.top()),
+            vec2(46.0, HEIGHT),
+        );
+        let button = ui.interact(rect, ui.id().with(("window", index)), Sense::click_and_drag());
+        let close_hover = index == 2 && button.hovered();
+        if button.hovered() {
+            let color = if close_hover { Color32::from_rgb(211, 18, 34) } else { p.list_hover_bg };
+            ui.painter().rect_filled(rect, 0, color);
+        }
+        let color = if close_hover { Color32::WHITE } else { p.title_bar_fg };
+        icons::codicon(ui.painter(), rect.center(), glyph, 16.0, color);
+        if button.on_hover_text(hint).clicked() {
+            match index {
+                0 => ui.ctx().send_viewport_cmd(ViewportCommand::Minimized(true)),
+                1 => ui.ctx().send_viewport_cmd(ViewportCommand::Maximized(!maximized)),
+                _ => *pending = Some(Action::Command("workbench.action.quit")),
+            }
+        }
+    }
+}
+
+fn icon_button(
+    ui: &Ui,
+    p: &ThemePalette,
+    at: Pos2,
+    glyph: char,
+    hint: &str,
+    enabled: bool,
+) -> bool {
+    let rect = Rect::from_center_size(at, vec2(22.0, 22.0));
+    let button = ui.interact(rect, ui.id().with(hint), Sense::click_and_drag());
+    if enabled && button.hovered() {
+        ui.painter().rect_filled(rect, 5, p.list_hover_bg);
+    }
+    let color = if enabled { p.title_bar_fg } else { p.title_bar_fg.gamma_multiply(0.4) };
+    icons::codicon(ui.painter(), at, glyph, 16.0, color);
+    enabled && button.on_hover_text(hint).clicked()
+}
+
+fn command_center(ui: &Ui, state: &VsrAppState, rect: Rect) -> bool {
+    let p = &state.palette;
+    let button = ui.interact(rect, ui.id().with("quick_open"), Sense::click_and_drag());
+    let (bg, border) = if button.hovered() {
+        (p.list_hover_bg, p.title_bar_fg.gamma_multiply(0.4))
+    } else {
+        (p.command_center_bg, p.command_center_border)
+    };
+    let painter = ui.painter_at(rect);
+    painter.rect(rect, 6, bg, Stroke::new(1.0_f32, border), StrokeKind::Inside);
+
+    let name = state
+        .workspace_root
+        .as_ref()
+        .and_then(|path| path.file_name())
+        .map_or_else(|| "VSRustium".into(), |name| name.to_string_lossy());
+    let mut job = egui::text::LayoutJob::simple_singleline(
+        name.into_owned(),
+        FontId::proportional(MENU_FONT),
+        p.title_bar_fg,
+    );
+    job.wrap.max_width = (rect.width() - 36.0).max(0.0);
+    job.wrap.max_rows = 1;
+    let label = painter.layout_job(job);
+    let text_width = if rect.width() >= 56.0 { label.size().x + 6.0 } else { 0.0 };
+    let icon = rect.center() - vec2(text_width / 2.0, 0.0);
+    icons::codicon(&painter, icon, '\u{ea6d}', 14.0, p.title_bar_fg.gamma_multiply(0.8));
+    if text_width > 0.0 {
+        painter.galley(icon + vec2(13.0, -label.size().y / 2.0), label, p.title_bar_fg);
+    }
+    button.on_hover_text("Search files by name (Ctrl+P)").clicked()
+}
+
+fn menu_bar(
+    ui: &Ui,
+    state: &VsrAppState,
+    history: &History,
+    menus: &mut egui::menu::BarState,
+    start: Pos2,
+    room: f32,
+    pending: &mut Option<Action>,
+) -> f32 {
+    let p = &state.palette;
+    let font = FontId::proportional(MENU_FONT);
+    let widths: Vec<_> = MENUS
+        .iter()
+        .map(|(name, _, _)| {
+            ui.painter()
+                .layout_no_wrap((*name).into(), font.clone(), p.title_bar_fg)
+                .size()
+                .x
+                .ceil()
+                + 16.0
+        })
+        .collect();
+    let mut count = MENUS.len();
+    let mut total = widths.iter().sum::<f32>();
+    if total > room {
+        total += 38.0;
+        while count > 0 && total > room {
+            count -= 1;
+            total -= widths[count];
+        }
+    }
+    let mut x = start.x;
+    for (index, &(name, key, items)) in MENUS.iter().enumerate() {
+        let visible = index < count;
+        let shortcut = ui.ctx().input_mut(|i| i.consume_key(Modifiers::ALT, key));
+        let id = ui.id().with(name);
+        if !visible && !shortcut && !menus.as_ref().is_some_and(|root| root.id == id) {
+            continue;
+        }
+        let width = if visible { widths[index] } else { 38.0 };
+        let rect = Rect::from_min_size(pos2(x, start.y - 11.0), vec2(width, 22.0));
+        let button = ui.interact(rect, id, Sense::click_and_drag());
+        if shortcut {
+            menus.replace(egui::menu::MenuRoot::new(rect.left_bottom(), button.id));
+        }
+        let open =
+            menus.bar_menu(&button, |ui| show_items(ui, state, history, items, pending)).is_some();
+        if open || button.hovered() {
+            ui.painter().rect_filled(rect, 5, p.list_hover_bg);
+        }
+        if !visible {
+            icons::codicon(ui.painter(), rect.center(), '\u{ea7c}', 16.0, p.title_bar_fg);
+            return total;
+        }
+        ui.painter().text(rect.center(), Align2::CENTER_CENTER, name, font.clone(), p.title_bar_fg);
+        x += widths[index];
+    }
+    if count < MENUS.len() {
+        let rect = Rect::from_min_size(pos2(x, start.y - 11.0), vec2(38.0, 22.0));
+        let button = ui.interact(rect, ui.id().with("more"), Sense::click_and_drag());
+        let open = menus
+            .bar_menu(&button, |ui| {
+                style_menu(ui, p);
+                for (name, _, items) in &MENUS[count..] {
+                    ui.menu_button(RichText::new(*name).size(MENU_FONT), |ui| {
+                        show_items(ui, state, history, items, pending)
+                    });
+                }
+            })
+            .is_some();
+        if open || button.hovered() {
+            ui.painter().rect_filled(rect, 5, p.list_hover_bg);
+        }
+        icons::codicon(
+            ui.painter(),
+            rect.center(),
+            if count == 0 { '\u{eb94}' } else { '\u{ea7c}' },
+            16.0,
+            p.title_bar_fg,
+        );
+    }
+    total
+}
+
+fn style_menu(ui: &mut Ui, p: &ThemePalette) {
+    ui.set_width(268.0);
+    let style = ui.style_mut();
+    style.spacing.interact_size.y = 26.0;
+    style.spacing.button_padding = vec2(22.0, 0.0);
+    style.spacing.item_spacing = vec2(26.0, 0.0);
+    style.visuals.override_text_color = None;
+    let widgets = &mut style.visuals.widgets;
+    widgets.inactive.fg_stroke.color = p.foreground;
+    widgets.noninteractive.bg_stroke.color = p.border;
+    for visual in [&mut widgets.hovered, &mut widgets.active, &mut widgets.open] {
+        visual.weak_bg_fill = p.accent;
+        visual.bg_stroke = Stroke::NONE;
+        visual.fg_stroke.color = p.accent_foreground;
+        visual.corner_radius = CornerRadius::same(4);
+        visual.expansion = 0.0;
+    }
+}
+
+fn show_items(
+    ui: &mut Ui,
+    state: &VsrAppState,
+    history: &History,
+    items: &[Item],
+    pending: &mut Option<Action>,
+) {
+    style_menu(ui, &state.palette);
+    let debugging = state.dap_host.has_session();
+    let paused = debugging && state.debug.dap_state == Some(vsr_lsp::DapState::Stopped);
+    for item in items {
+        let (name, action, shortcut, enabled, checked) = match *item {
+            Separator => {
+                ui.add(egui::Separator::default().spacing(11.0));
+                continue;
+            }
+            Submenu(name, items) => {
+                ui.menu_button(RichText::new(name).size(MENU_FONT), |ui| {
+                    show_items(ui, state, history, items, pending)
                 });
-
-                ui.menu_button(RichText::new("Edit").size(12.5).color(p.title_bar_fg), |ui| {
-                    if ui.button("Undo                 Ctrl+Z").clicked() {
-                        pending_cmd = Some("undo");
-                        ui.close_menu();
+                continue;
+            }
+            Navigate(name, action, shortcut) => {
+                let enabled = match action {
+                    Action::Back => !history.back.is_empty(),
+                    Action::Forward => !history.forward.is_empty(),
+                    Action::Command(_) => true,
+                };
+                (name, action, shortcut, enabled, false)
+            }
+            Command(name, id, shortcut) => {
+                let enabled = match id {
+                    "workbench.action.debug.start" => !debugging,
+                    "workbench.action.debug.stop" => debugging,
+                    "workbench.action.debug.continue"
+                    | "workbench.action.debug.stepOver"
+                    | "workbench.action.debug.stepInto"
+                    | "workbench.action.debug.stepOut" => paused,
+                    "workbench.action.files.save"
+                    | "workbench.action.files.saveAs"
+                    | "editor.debug.action.toggleBreakpoint"
+                    | "undo"
+                    | "redo"
+                    | "actions.find" => state.active_doc().is_some(),
+                    "workbench.action.closeActiveEditor"
+                    | "workbench.action.closeAllEditors"
+                    | SPLIT => !state.tabs.is_empty(),
+                    "workbench.action.files.saveAll" => state.has_dirty_tabs(),
+                    _ => true,
+                };
+                let checked = match id {
+                    SIDEBAR => state.sidebar_visible,
+                    PANEL => state.panel_visible,
+                    SPLIT => state.split_editor,
+                    "workbench.action.toggleFullScreen" => state.full_screen,
+                    "editor.action.toggleMinimap" => state.settings.editor_minimap_enabled,
+                    "editor.action.toggleWordWrap" => {
+                        state.settings.editor_word_wrap != vsr_config::WordWrap::Off
                     }
-                    if ui.button("Redo                 Ctrl+Y").clicked() {
-                        pending_cmd = Some("redo");
-                        ui.close_menu();
-                    }
-                    ui.separator();
-                    if ui.button("Find                 Ctrl+F").clicked() {
-                        pending_cmd = Some("actions.find");
-                        ui.close_menu();
-                    }
-                    if ui.button("Replace              Ctrl+H").clicked() {
-                        pending_cmd = Some("editor.action.startFindReplaceAction");
-                        ui.close_menu();
-                    }
-                    ui.separator();
-                    if ui.button("Toggle Line Comment  Ctrl+/").clicked() {
-                        pending_cmd = Some("editor.action.commentLine");
-                        ui.close_menu();
-                    }
-                    if ui.button("Format Document      Shift+Alt+F").clicked() {
-                        pending_cmd = Some("editor.action.formatDocument");
-                        ui.close_menu();
-                    }
-                });
-
-                ui.menu_button(RichText::new("Selection").size(12.5).color(p.title_bar_fg), |ui| {
-                    if ui.button("Select All           Ctrl+A").clicked() {
-                        pending_cmd = Some("editor.action.selectAll");
-                        ui.close_menu();
-                    }
-                    if ui.button("Copy Line Down       Shift+Alt+Down").clicked() {
-                        pending_cmd = Some("editor.action.copyLinesDownAction");
-                        ui.close_menu();
-                    }
-                    if ui.button("Move Line Up         Alt+Up").clicked() {
-                        pending_cmd = Some("editor.action.moveLinesUpAction");
-                        ui.close_menu();
-                    }
-                    if ui.button("Move Line Down       Alt+Down").clicked() {
-                        pending_cmd = Some("editor.action.moveLinesDownAction");
-                        ui.close_menu();
-                    }
-                });
-
-                ui.menu_button(RichText::new("View").size(12.5).color(p.title_bar_fg), |ui| {
-                    if ui.button("Command Palette...   Ctrl+Shift+P").clicked() {
-                        pending_cmd = Some("workbench.action.showCommands");
-                        ui.close_menu();
-                    }
-                    ui.separator();
-                    if ui.button("Explorer             Ctrl+Shift+E").clicked() {
-                        pending_cmd = Some("workbench.view.explorer");
-                        ui.close_menu();
-                    }
-                    if ui.button("Search               Ctrl+Shift+F").clicked() {
-                        pending_cmd = Some("workbench.view.search");
-                        ui.close_menu();
-                    }
-                    if ui.button("Source Control       Ctrl+Shift+G").clicked() {
-                        pending_cmd = Some("workbench.view.scm");
-                        ui.close_menu();
-                    }
-                    if ui.button("Extensions           Ctrl+Shift+X").clicked() {
-                        pending_cmd = Some("workbench.view.extensions");
-                        ui.close_menu();
-                    }
-                    ui.separator();
-                    if ui.button("Toggle Side Bar      Ctrl+B").clicked() {
-                        pending_cmd = Some("workbench.action.toggleSidebarVisibility");
-                        ui.close_menu();
-                    }
-                    if ui.button("Toggle Panel         Ctrl+J").clicked() {
-                        pending_cmd = Some("workbench.action.togglePanel");
-                        ui.close_menu();
-                    }
-                    if ui.button("Toggle Word Wrap     Alt+Z").clicked() {
-                        pending_cmd = Some("editor.action.toggleWordWrap");
-                        ui.close_menu();
-                    }
-                    if ui.button("Toggle Minimap").clicked() {
-                        pending_cmd = Some("editor.action.toggleMinimap");
-                        ui.close_menu();
-                    }
-                    ui.separator();
-                    if ui.button("Select Color Theme...").clicked() {
-                        pending_cmd = Some("workbench.action.selectTheme");
-                        ui.close_menu();
-                    }
-                    if ui.button("Zoom In              Ctrl+=").clicked() {
-                        pending_cmd = Some("workbench.action.zoomIn");
-                        ui.close_menu();
-                    }
-                    if ui.button("Zoom Out             Ctrl+-").clicked() {
-                        pending_cmd = Some("workbench.action.zoomOut");
-                        ui.close_menu();
-                    }
-                    if ui.button("Toggle Full Screen   F11").clicked() {
-                        pending_cmd = Some("workbench.action.toggleFullScreen");
-                        ui.close_menu();
-                    }
-                });
-
-                ui.menu_button(RichText::new("Go").size(12.5).color(p.title_bar_fg), |ui| {
-                    if ui.button("Go to File...        Ctrl+P").clicked() {
-                        pending_cmd = Some("workbench.action.quickOpen");
-                        ui.close_menu();
-                    }
-                    if ui.button("Go to Line/Column... Ctrl+G").clicked() {
-                        pending_cmd = Some("workbench.action.gotoLine");
-                        ui.close_menu();
-                    }
-                    if ui.button("Go to Definition     F12").clicked() {
-                        pending_cmd = Some("editor.action.revealDefinition");
-                        ui.close_menu();
-                    }
-                });
-
-                ui.menu_button(RichText::new("Run").size(12.5).color(p.title_bar_fg), |ui| {
-                    if ui.button("Open Run and Debug   Ctrl+Shift+D").clicked() {
-                        pending_cmd = Some("workbench.view.debug");
-                        ui.close_menu();
-                    }
-                });
-
-                ui.menu_button(RichText::new("Terminal").size(12.5).color(p.title_bar_fg), |ui| {
-                    if ui.button("New Terminal         Ctrl+Shift+`").clicked() {
-                        pending_cmd = Some("workbench.action.terminal.new");
-                        ui.close_menu();
-                    }
-                    if ui.button("Toggle Terminal      Ctrl+`").clicked() {
-                        pending_cmd = Some("workbench.action.terminal.toggleTerminal");
-                        ui.close_menu();
-                    }
-                });
-
-                ui.menu_button(RichText::new("Help").size(12.5).color(p.title_bar_fg), |ui| {
-                    if ui.button("Show All Commands    F1").clicked() {
-                        pending_cmd = Some("workbench.action.showCommands");
-                        ui.close_menu();
-                    }
-                    if ui.button("About VSRustium").clicked() {
-                        pending_cmd = Some("workbench.action.showAboutDialog");
-                        ui.close_menu();
-                    }
-                });
-
-                // Center Command Center pill & right layout toggles
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    ui.spacing_mut().item_spacing.x = 6.0;
-
-                    // Quick theme switch button
-                    let (theme_rect, theme_resp) =
-                        ui.allocate_exact_size(vec2(24.0, 22.0), Sense::click());
-                    if theme_resp.hovered() {
-                        ui.painter().rect_filled(
-                            theme_rect,
-                            CornerRadius::same(4),
-                            p.list_hover_bg,
-                        );
-                    }
-                    icons::draw_gear_icon(ui.painter(), theme_rect.shrink(3.0), p.title_bar_fg);
-                    if theme_resp.on_hover_text("Select Color Theme").clicked() {
-                        pending_cmd = Some("workbench.action.selectTheme");
-                    }
-
-                    // Bottom panel toggle
-                    let (panel_rect, panel_resp) =
-                        ui.allocate_exact_size(vec2(24.0, 22.0), Sense::click());
-                    if panel_resp.hovered() {
-                        ui.painter().rect_filled(
-                            panel_rect,
-                            CornerRadius::same(4),
-                            p.list_hover_bg,
-                        );
-                    }
-                    icons::draw_panel_toggle_icon(
-                        ui.painter(),
-                        panel_rect.shrink(2.0),
-                        p.title_bar_fg,
-                        state.panel_visible,
-                    );
-                    if panel_resp.on_hover_text("Toggle Panel (Ctrl+J)").clicked() {
-                        pending_cmd = Some("workbench.action.togglePanel");
-                    }
-
-                    // Primary sidebar toggle
-                    let (side_rect, side_resp) =
-                        ui.allocate_exact_size(vec2(24.0, 22.0), Sense::click());
-                    if side_resp.hovered() {
-                        ui.painter().rect_filled(side_rect, CornerRadius::same(4), p.list_hover_bg);
-                    }
-                    icons::draw_sidebar_toggle_icon(
-                        ui.painter(),
-                        side_rect.shrink(2.0),
-                        p.title_bar_fg,
-                        state.sidebar_visible,
-                    );
-                    if side_resp.on_hover_text("Toggle Primary Side Bar (Ctrl+B)").clicked() {
-                        pending_cmd = Some("workbench.action.toggleSidebarVisibility");
-                    }
-
-                    // Centered Command Center search bar
-                    let avail = ui.available_width();
-                    if avail > 120.0 {
-                        let pill_w = avail.clamp(120.0, 400.0);
-                        let (pill_rect, pill_resp) =
-                            ui.allocate_exact_size(vec2(pill_w, 22.0), Sense::click());
-                        let bg =
-                            if pill_resp.hovered() { p.list_hover_bg } else { p.command_center_bg };
-                        ui.painter().rect_filled(pill_rect, CornerRadius::same(6), bg);
-                        ui.painter().rect_stroke(
-                            pill_rect,
-                            CornerRadius::same(6),
-                            Stroke::new(1.0_f32, p.command_center_border),
-                            StrokeKind::Inside,
-                        );
-
-                        let label = state
-                            .workspace_root
-                            .as_ref()
-                            .and_then(|r| r.file_name())
-                            .map(|n| n.to_string_lossy().into_owned())
-                            .unwrap_or_else(|| "VSRustium".to_owned());
-
-                        let icon_rect = egui::Rect::from_center_size(
-                            pos2(pill_rect.left() + 16.0, pill_rect.center().y),
-                            vec2(14.0, 14.0),
-                        );
-                        icons::draw_search_icon(ui.painter(), icon_rect, p.muted_fg);
-
-                        ui.painter().text(
-                            pill_rect.center(),
-                            egui::Align2::CENTER_CENTER,
-                            label,
-                            egui::FontId::proportional(12.0),
-                            p.title_bar_fg,
-                        );
-
-                        if pill_resp.on_hover_text("Search files by name (Ctrl+P)").clicked() {
-                            pending_cmd = Some("workbench.action.quickOpen");
-                        }
-                    }
-                });
-            });
-        });
-
-    if let Some(cmd) = pending_cmd {
-        execute_command(state, &ctx, cmd);
+                    _ => false,
+                };
+                (name, Action::Command(id), shortcut, enabled, checked)
+            }
+        };
+        let row = Button::new(RichText::new(name).size(MENU_FONT))
+            .wrap_mode(egui::TextWrapMode::Extend)
+            .shortcut_text(RichText::new(shortcut).size(MENU_FONT));
+        let response = ui.add_enabled(enabled, row);
+        if checked {
+            let color = ui.style().interact(&response).text_color();
+            icons::codicon(
+                ui.painter(),
+                response.rect.left_center() + vec2(11.0, 0.0),
+                '\u{eab2}',
+                14.0,
+                color,
+            );
+        }
+        if response.clicked() {
+            *pending = Some(action);
+            ui.close_menu();
+        }
     }
 }

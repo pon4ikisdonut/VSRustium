@@ -464,6 +464,13 @@ fn retain_unconsumed_events(events: &mut Vec<Event>, consumed: &[bool]) {
 
 impl eframe::App for VsrApp {
     fn update(&mut self, ctx: &Context, _frame: &mut eframe::Frame) {
+        if ctx.input(|i| i.viewport().close_requested())
+            && !self.state.should_quit
+            && self.state.has_dirty_tabs()
+        {
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            self.state.overlay = Overlay::ConfirmQuit;
+        }
         self.state.drain_async_messages();
         self.state.drain_dap_messages();
 
@@ -533,6 +540,9 @@ impl eframe::App for VsrApp {
 
         // Floating overlays (Command Palette, Quick Open, Theme Picker, Modals)
         overlays::show(&mut self.state, ctx);
+        if !cfg!(target_os = "macos") {
+            resize_window_at_edge(ctx);
+        }
 
         // Derive Debug Console REPL focus from egui's actual keyboard focus
         // instead of inferring it from the visible panel tab. This keeps
@@ -546,6 +556,44 @@ impl eframe::App for VsrApp {
         self.state.terminal_manager.close_all();
         self.state.lsp_host.shutdown_all();
         self.state.dap_host.shutdown();
+    }
+}
+
+fn resize_edge(
+    rect: egui::Rect,
+    pos: egui::Pos2,
+) -> Option<(egui::ResizeDirection, egui::CursorIcon)> {
+    use egui::{CursorIcon as C, ResizeDirection as D};
+    let (x, y) = (pos.x - rect.left(), pos.y - rect.top());
+    let (right, bottom) = (rect.right() - pos.x, rect.bottom() - pos.y);
+    if !rect.contains(pos) || x.min(y).min(right).min(bottom) > 4.0 {
+        return None;
+    }
+    Some(match (x < 10., right < 10., y < 10., bottom < 10.) {
+        (true, _, true, _) => (D::NorthWest, C::ResizeNwSe),
+        (_, true, true, _) => (D::NorthEast, C::ResizeNeSw),
+        (true, _, _, true) => (D::SouthWest, C::ResizeNeSw),
+        (_, true, _, true) => (D::SouthEast, C::ResizeNwSe),
+        (true, _, _, _) => (D::West, C::ResizeHorizontal),
+        (_, true, _, _) => (D::East, C::ResizeHorizontal),
+        (_, _, true, _) => (D::North, C::ResizeVertical),
+        _ => (D::South, C::ResizeVertical),
+    })
+}
+
+fn resize_window_at_edge(ctx: &Context) {
+    let edge = ctx.input(|input| {
+        let viewport = input.viewport();
+        if viewport.maximized == Some(true) || viewport.fullscreen == Some(true) {
+            return None;
+        }
+        resize_edge(input.screen_rect(), input.pointer.hover_pos()?)
+    });
+    if let Some((direction, cursor)) = edge {
+        ctx.set_cursor_icon(cursor);
+        if ctx.input(|i| i.pointer.primary_pressed()) {
+            ctx.send_viewport_cmd(egui::ViewportCommand::BeginResize(direction));
+        }
     }
 }
 
@@ -565,6 +613,22 @@ mod tests {
             pressed,
             repeat: false,
             modifiers: egui::Modifiers::NONE,
+        }
+    }
+
+    #[test]
+    fn undecorated_edges_only_capture_the_resize_border() {
+        use egui::{pos2, ResizeDirection};
+        let rect = egui::Rect::from_min_max(pos2(0., 0.), pos2(900., 650.));
+        assert!(resize_edge(rect, pos2(5., 5.)).is_none());
+        assert!(resize_edge(rect, pos2(-1., 30.)).is_none());
+        for (pos, expected) in [
+            (pos2(0., 9.), ResizeDirection::NorthWest),
+            (pos2(620., 2.), ResizeDirection::North),
+            (pos2(899., 525.), ResizeDirection::East),
+            (pos2(895., 647.), ResizeDirection::SouthEast),
+        ] {
+            assert_eq!(resize_edge(rect, pos).map(|p| p.0), Some(expected));
         }
     }
 

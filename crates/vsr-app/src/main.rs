@@ -33,6 +33,7 @@ fn main() -> anyhow::Result<()> {
     let native_options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title("VSRustium")
+            .with_decorations(cfg!(target_os = "macos"))
             .with_inner_size([1360.0, 840.0])
             .with_min_inner_size([640.0, 420.0]),
         ..Default::default()
