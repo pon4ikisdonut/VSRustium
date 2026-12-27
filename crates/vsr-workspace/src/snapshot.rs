@@ -32,6 +32,25 @@ pub enum ExternalChangeStatus {
 }
 
 impl FileSnapshot {
+    /// Use the same handle and bytes for the editor and its conflict baseline.
+    /// A replacement between reading the document and recording the snapshot
+    /// must not cause the newer contents to be considered already loaded.
+    pub fn read(path: &Path) -> Result<(Vec<u8>, Self)> {
+        use std::io::Read;
+        let mut file = fs::File::open(path).map_err(|e| map_io_err(path, e))?;
+        let meta = file.metadata().map_err(|e| map_io_err(path, e))?;
+        let mtime_unix_nanos = meta
+            .modified()
+            .ok()
+            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+            .map_or(0, |d| d.as_nanos());
+        let mut bytes = Vec::with_capacity(meta.len().min(MAX_HASH_BYTES) as usize);
+        file.read_to_end(&mut bytes).map_err(|e| map_io_err(path, e))?;
+        let size = bytes.len() as u64;
+        let fnv1a_hash = if size <= MAX_HASH_BYTES { fnv1a_64_bytes(&bytes) } else { 0 };
+        Ok((bytes, Self { mtime_unix_nanos, size, fnv1a_hash }))
+    }
+
     /// Compute a snapshot from already-loaded bytes and an explicit timestamp.
     pub fn from_bytes(bytes: &[u8], mtime_unix_nanos: u128) -> Self {
         Self { mtime_unix_nanos, size: bytes.len() as u64, fnv1a_hash: fnv1a_64_bytes(bytes) }

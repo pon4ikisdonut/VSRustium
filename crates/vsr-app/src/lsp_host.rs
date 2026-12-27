@@ -229,9 +229,20 @@ impl LspHost {
 
     /// Sends `textDocument/didOpen` asynchronously if a server is running for `lang`.
     pub fn did_open(&self, path: &Path, lang: LanguageId, version: i32, text: String) {
+        self.did_open_lazy(path, lang, version, || text);
+    }
+
+    pub(crate) fn did_open_lazy(
+        &self,
+        path: &Path,
+        lang: LanguageId,
+        version: i32,
+        content: impl FnOnce() -> String,
+    ) {
         let Some(client) = self.client(lang) else {
             return;
         };
+        let text = content();
         let uri = path_to_file_uri(path);
         let _ =
             self.document_tx.send(DocumentNotification::Open { client, uri, lang, version, text });
@@ -825,6 +836,18 @@ fn should_use_incremental_sync(sync_kind: TextDocumentSyncKind, changes: &[LspTe
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn opening_and_reloading_without_a_server_never_materializes_full_text() {
+        let runtime =
+            Arc::new(tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap());
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let host = LspHost::new(runtime, tx);
+        let path = Path::new("large.txt");
+        let unused = || panic!("unexpected full document copy");
+        host.did_open_lazy(path, LanguageId::PlainText, 1, unused);
+        host.did_change_lazy(path, LanguageId::PlainText, 2, vec![], unused);
+    }
 
     #[test]
     fn converts_file_uri_round_trip() {

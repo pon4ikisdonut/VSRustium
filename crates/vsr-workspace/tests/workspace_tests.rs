@@ -310,6 +310,9 @@ fn file_snapshot_detects_external_changes_and_deletions() {
     fs::write(&file, "abcd").expect("write");
 
     let snap = FileSnapshot::capture(&file).expect("capture");
+    let (loaded, baseline) = FileSnapshot::read(&file).expect("load once");
+    assert_eq!(loaded, b"abcd");
+    assert_eq!(baseline, snap);
     assert_eq!(
         check_external_modification(&file, &snap).expect("check"),
         ExternalChangeStatus::Unchanged
@@ -324,6 +327,11 @@ fn file_snapshot_detects_external_changes_and_deletions() {
 
     // Same-length modification is detected immediately via hash
     fs::write(&file, "wxyz").expect("rewrite diff");
+    assert_eq!(baseline, FileSnapshot::from_bytes(&loaded, baseline.mtime_unix_nanos));
+    assert!(matches!(
+        check_external_modification(&file, &baseline).unwrap(),
+        ExternalChangeStatus::Modified(_)
+    ));
     let status = check_external_modification(&file, &snap).expect("check diff");
     assert!(matches!(status, ExternalChangeStatus::Modified(_)));
 

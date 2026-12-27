@@ -406,18 +406,21 @@ impl JournalEntry {
         let old_len_chars = op.old_text.chars().count();
         let end_char = start_char + old_len_chars;
 
-        let start_pos = buffer.char_to_pos(start_char);
-        let end_pos = buffer.char_to_pos(end_char);
-
-        let start_utf16_col = buffer.char_col_to_utf16_col(start_pos.line, start_pos.character);
-        let end_utf16_col = buffer.char_col_to_utf16_col(end_pos.line, end_pos.character);
+        let utf16_at = |index| {
+            let pos = buffer.char_to_pos(index);
+            let column = buffer.char_col_to_utf16_col(pos.line, pos.character);
+            vsr_core::Position::new(pos.line, column)
+        };
+        let start_pos_utf16 = utf16_at(start_char);
+        let end_pos_utf16 =
+            if end_char == start_char { start_pos_utf16 } else { utf16_at(end_char) };
 
         Self {
             start_char,
             old_text: op.old_text.clone(),
             new_text: op.new_text.clone(),
-            start_pos_utf16: vsr_core::Position::new(start_pos.line, start_utf16_col),
-            end_pos_utf16: vsr_core::Position::new(end_pos.line, end_utf16_col),
+            start_pos_utf16,
+            end_pos_utf16,
         }
     }
 }

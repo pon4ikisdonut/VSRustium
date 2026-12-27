@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 use vsr_core::{Diagnostic, DocumentId, LanguageId, LineEnding, Position, Range, Selection};
 
 use crate::brackets::{find_matching_bracket, BracketMatch};
-use crate::buffer::{normalize_line_endings, TextBuffer};
+use crate::buffer::{append_normalized, normalize_line_endings, TextBuffer};
 use crate::cursor::{
     auto_close_pair, build_dedent_ops, build_delete_lines_ops, build_duplicate_lines_down_ops,
     build_indent_ops, build_join_lines_ops, build_move_lines_down_ops, build_move_lines_up_ops,
@@ -22,7 +22,7 @@ use crate::error::Result;
 use crate::find::{FindEngine, FindMatch, FindOptions};
 use crate::folding::{compute_folding_ranges, FoldRange};
 use crate::history::{EditGroup, EditOp, JournalEntry, PendingSyntaxEdit, UndoHistory};
-use crate::utf8_decoder::{decode_utf8_lossy, BomPolicy, UTF8_BOM};
+use crate::utf8_decoder::{decode_utf8_text, BomPolicy, UTF8_BOM};
 
 /// Line-level Git gutter marker.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -180,13 +180,13 @@ impl EditorDocument {
         }
     }
 
-    /// Creates a document from raw file bytes using [`IncrementalUtf8Decoder`].
+    /// Creates a document directly from valid UTF-8 or recovers malformed input.
     ///
     /// Detects BOM metadata and replaces any malformed byte sequences with
     /// `U+FFFD` without panicking or corrupting valid neighbors.
     pub fn from_bytes(id: DocumentId, path: Option<PathBuf>, bytes: &[u8]) -> Self {
         let language = path.as_deref().map(LanguageId::from_path).unwrap_or(LanguageId::PlainText);
-        let (text, has_bom, malformed_count) = decode_utf8_lossy(bytes, BomPolicy::Strip);
+        let (text, has_bom, malformed_count) = decode_utf8_text(bytes, BomPolicy::Strip);
         let mut doc = Self::from_text(id, path, language, &text);
         doc.encoding = if has_bom { EncodingInfo::Utf8Bom } else { EncodingInfo::Utf8 };
         doc.saved_encoding = doc.encoding;
@@ -196,14 +196,14 @@ impl EditorDocument {
 
     /// Serializes the document back to bytes preserving BOM and line endings.
     pub fn to_save_bytes(&self) -> Vec<u8> {
-        let text = self.buffer.text();
-        let normalized = normalize_line_endings(&text, self.buffer.line_ending());
-        let mut out = Vec::with_capacity(normalized.len() + UTF8_BOM.len());
+        let mut out = String::with_capacity(self.buffer.len_bytes() + UTF8_BOM.len());
         if self.encoding == EncodingInfo::Utf8Bom {
-            out.extend_from_slice(&UTF8_BOM);
+            out.push('\u{feff}');
         }
-        out.extend_from_slice(normalized.as_bytes());
-        out
+        for chunk in self.buffer.rope().chunks() {
+            append_normalized(&mut out, chunk, self.buffer.line_ending());
+        }
+        out.into_bytes()
     }
 
     /// Display filename for tabs and status bars.

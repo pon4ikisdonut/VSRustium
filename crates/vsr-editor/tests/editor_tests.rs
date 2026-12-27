@@ -105,6 +105,114 @@ fn utf8_decoder_handles_partial_bom_file_at_eof() {
 }
 
 #[test]
+fn utf16_columns_across_rope_chunks_clamp_at_crlf_and_round_up_surrogates() {
+    let line = "🌍e\u{301}Ж雪".repeat(512);
+    let buffer = TextBuffer::from_text(&format!("前🌍\r\n{line}\r\n\r\n"));
+    let mut units = 0;
+    for (column, ch) in line.chars().enumerate() {
+        assert_eq!(buffer.char_col_to_utf16_col(1, column), units);
+        assert_eq!(buffer.utf16_col_to_char_col(1, units), column);
+        if ch.len_utf16() == 2 {
+            assert_eq!(buffer.utf16_col_to_char_col(1, units + 1), column + 1);
+        }
+        units += ch.len_utf16();
+    }
+    let chars = line.chars().count();
+    for extra in [0, 1, 2, usize::MAX] {
+        assert_eq!(buffer.char_col_to_utf16_col(1, chars.saturating_add(extra)), units);
+        assert_eq!(buffer.utf16_col_to_char_col(1, units.saturating_add(extra)), chars);
+    }
+    for empty in [2, 3, 4, usize::MAX] {
+        assert_eq!(buffer.char_col_to_utf16_col(empty, usize::MAX), 0);
+        assert_eq!(buffer.utf16_col_to_char_col(empty, usize::MAX), 0);
+    }
+}
+
+#[test]
+fn long_unicode_edit_tracks_bytes_utf16_and_reversed_selection_after_undo() {
+    let prefix = "e\u{301}🌍Ж".repeat(4096);
+    let start = prefix.chars().count();
+    let units = prefix.encode_utf16().count();
+    let first = "前🌍\r\n";
+    let text = format!("\u{feff}{first}{prefix}🌍e\u{301}end\r\n");
+    let mut doc = EditorDocument::from_bytes(DocumentId::new(6), None, text.as_bytes());
+    doc.set_selection(Position::new(1, start + 3), Position::new(1, start));
+    let selection = doc.primary_cursor();
+
+    doc.insert_text("雪");
+    assert_eq!(doc.cursor_position(), Position::new(1, start + 1));
+    let journal = doc.take_journal();
+    assert_eq!(journal.len(), 1);
+    assert_eq!(journal[0].start_pos_utf16, Position::new(1, units));
+    assert_eq!(journal[0].end_pos_utf16, Position::new(1, units + 4));
+    assert_eq!(journal[0].old_text, "🌍e\u{301}");
+    let syntax = doc.take_pending_syntax_edits();
+    assert_eq!(syntax.len(), 1);
+    assert_eq!(syntax[0].start_byte, first.len() + prefix.len());
+    assert_eq!(syntax[0].start_pos, Position::new(1, prefix.len()));
+    assert_eq!(syntax[0].old_end_pos, Position::new(1, prefix.len() + "🌍e\u{301}".len()));
+    assert_eq!(syntax[0].new_end_pos, Position::new(1, prefix.len() + "雪".len()));
+
+    assert!(doc.undo());
+    assert_eq!(doc.primary_cursor(), selection);
+    assert_eq!(doc.to_save_bytes(), text.as_bytes());
+    assert!(!doc.is_dirty());
+    let undo = doc.take_journal();
+    assert_eq!(undo[0].end_pos_utf16, Position::new(1, units + 1));
+    assert!(doc.redo());
+    assert_eq!(doc.cursor_position(), Position::new(1, start + 1));
+    assert_eq!(doc.to_save_bytes(), text.replace("🌍e\u{301}end", "雪end").as_bytes());
+    doc.take_journal();
+    doc.insert_text("🚀");
+    let insertion = doc.take_journal();
+    assert_eq!(insertion[0].start_pos_utf16, Position::new(1, units + 1));
+    assert_eq!(insertion[0].end_pos_utf16, insertion[0].start_pos_utf16);
+}
+
+#[test]
+fn mixed_line_endings_serialize_across_chunks_without_losing_bom_or_text() {
+    for (trailer, expected) in
+        [("\r\n\r\n\r\n", LineEnding::Crlf), ("\n\n\n", LineEnding::Lf), ("", LineEnding::Lf)]
+    {
+        let prefix = "я🌍".repeat(171);
+        let body = format!("{prefix}\r\n雪\r\r\nx\ny\nz\r").repeat(45) + trailer;
+        let input = format!("\u{feff}\u{feff}{body}");
+        let doc = EditorDocument::from_bytes(DocumentId::new(1), None, input.as_bytes());
+        assert_eq!(doc.buffer.text(), format!("\u{feff}{body}"));
+        assert_eq!(doc.line_ending(), expected);
+        assert!(doc.buffer.rope().chunks().count() > 1);
+        let reference = input.replace("\r\n", "\n").replace('\r', "\n");
+        let normalized =
+            if expected == LineEnding::Crlf { reference.replace('\n', "\r\n") } else { reference };
+        assert_eq!(doc.to_save_bytes(), normalized.as_bytes());
+    }
+}
+
+#[test]
+fn complete_document_preserves_valid_replacement_characters_and_counts_malformed_bytes() {
+    for input in [
+        &b""[..],
+        &UTF8_BOM,
+        b"\xef\xbb",
+        b"\xef\xbb\xbf\xff\xef\xbf\xbd\xf0\x9f",
+        "before\u{feff}after\u{fffd}".as_bytes(),
+    ] {
+        let mut decoder = IncrementalUtf8Decoder::lossy(BomPolicy::Strip);
+        let mut text = String::new();
+        for part in input.chunks(2) {
+            text.push_str(&decoder.decode_chunk(part).expect("lossy chunk").text);
+        }
+        let eof = decoder.finish().expect("lossy EOF");
+        text.push_str(&eof.text);
+        let doc = EditorDocument::from_bytes(DocumentId::new(1), None, input);
+        assert_eq!(doc.buffer.text(), text);
+        assert_eq!(doc.malformed_utf8_count, eof.total_malformed);
+        assert_eq!(doc.to_save_bytes().starts_with(&UTF8_BOM), eof.bom_detected);
+        assert_eq!(doc.to_save_bytes(), String::from_utf8_lossy(input).as_bytes());
+    }
+}
+
+#[test]
 fn buffer_preserves_crlf_and_lf() {
     let crlf_text = "alpha\r\nbeta\r\ngamma\r\n";
     assert_eq!(detect_line_ending(crlf_text), LineEnding::Crlf);

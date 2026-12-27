@@ -9,22 +9,17 @@ use vsr_core::{Position, Range};
 /// Counts `\r\n` vs standalone `\n`; returns [`LineEnding::Lf`] when equal or
 /// when no line endings exist.
 pub fn detect_line_ending(text: &str) -> LineEnding {
+    if !text.contains('\r') {
+        return LineEnding::Lf;
+    }
     let bytes = text.as_bytes();
     let mut crlf = 0usize;
-    let mut lf = 0usize;
-    let mut i = 0usize;
-    while i < bytes.len() {
-        if bytes[i] == b'\r' && i + 1 < bytes.len() && bytes[i + 1] == b'\n' {
-            crlf += 1;
-            i += 2;
-        } else if bytes[i] == b'\n' {
-            lf += 1;
-            i += 1;
-        } else {
-            i += 1;
-        }
+    let mut newlines = usize::from(bytes.first() == Some(&b'\n'));
+    for pair in bytes.windows(2) {
+        crlf += usize::from(pair == b"\r\n");
+        newlines += usize::from(pair[1] == b'\n');
     }
-    if crlf > lf {
+    if crlf > newlines / 2 {
         LineEnding::Crlf
     } else {
         LineEnding::Lf
@@ -33,26 +28,41 @@ pub fn detect_line_ending(text: &str) -> LineEnding {
 
 /// Normalizes all line endings in `text` to the requested [`LineEnding`].
 pub fn normalize_line_endings(text: &str, ending: LineEnding) -> String {
-    match ending {
-        LineEnding::Lf => text.replace("\r\n", "\n").replace('\r', "\n"),
-        LineEnding::Crlf => {
-            let mut out = String::with_capacity(text.len() + text.matches('\n').count());
-            let mut chars = text.chars().peekable();
-            while let Some(c) = chars.next() {
-                if c == '\r' {
-                    if chars.peek() == Some(&'\n') {
-                        chars.next();
-                    }
-                    out.push_str("\r\n");
-                } else if c == '\n' {
-                    out.push_str("\r\n");
-                } else {
-                    out.push(c);
-                }
+    let mut out = String::with_capacity(text.len());
+    append_normalized(&mut out, text, ending);
+    out
+}
+
+/// Copy runs of UTF-8 without decoding the characters between line breaks.
+/// The caller passes a whole string or a Ropey chunk, which never splits CRLF.
+pub(crate) fn append_normalized(out: &mut String, text: &str, ending: LineEnding) {
+    let bytes = text.as_bytes();
+    let mut start = 0;
+    if ending == LineEnding::Lf {
+        // Plain LF chunks pass through in one copy, even for many short lines.
+        for (i, _) in text.match_indices('\r') {
+            out.push_str(&text[start..i]);
+            if bytes.get(i + 1) != Some(&b'\n') {
+                out.push('\n');
             }
-            out
+            start = i + 1;
+        }
+    } else {
+        // Leave existing pairs intact and expand only lone CR or LF bytes.
+        for (i, byte) in text.bytes().enumerate() {
+            let standalone = match byte {
+                b'\r' => bytes.get(i + 1) != Some(&b'\n'),
+                b'\n' => i == 0 || bytes[i - 1] != b'\r',
+                _ => false,
+            };
+            if standalone {
+                out.push_str(&text[start..i]);
+                out.push_str("\r\n");
+                start = i + 1;
+            }
         }
     }
+    out.push_str(&text[start..]);
 }
 
 /// High-performance rope-backed text buffer.
@@ -266,7 +276,7 @@ impl TextBuffer {
         }
         let slice = self.rope.line(line_idx);
         let max_len = strip_line_ending_len(slice);
-        slice.chars().take(char_col.min(max_len)).map(char::len_utf16).sum()
+        slice.char_to_utf16_cu(char_col.min(max_len))
     }
 
     /// Converts a UTF-16 code unit column on `line_idx` into a char column (for LSP).
@@ -276,16 +286,13 @@ impl TextBuffer {
         }
         let slice = self.rope.line(line_idx);
         let max_len = strip_line_ending_len(slice);
-        let mut units = 0usize;
-        let mut chars = 0usize;
-        for ch in slice.chars().take(max_len) {
-            if units >= utf16_col {
-                break;
-            }
-            units += ch.len_utf16();
-            chars += 1;
+        let units = utf16_col.min(slice.len_utf16_cu());
+        if units == 0 {
+            return 0;
         }
-        chars
+        // Preserve the existing rule at a split surrogate pair. The previous
+        // code unit belongs to the character immediately before the caret.
+        (slice.utf16_cu_to_char(units - 1) + 1).min(max_len)
     }
 
     /// Extracts text for a character range `start..end`.

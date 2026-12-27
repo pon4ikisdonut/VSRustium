@@ -1567,7 +1567,7 @@ impl VsrAppState {
         if self.tabs[tab_idx].is_dirty() {
             return false;
         }
-        let Ok(bytes) = std::fs::read(path) else {
+        let Ok((bytes, snapshot)) = FileSnapshot::read(path) else {
             return false;
         };
         let doc_id = {
@@ -1588,16 +1588,17 @@ impl VsrAppState {
             // the wire version and desync the server, e.g. after Replace All).
             new_doc.version = doc.version.saturating_add(1);
         }
+        self.lsp_host.did_change_lazy(
+            path,
+            new_doc.language,
+            new_doc.version as i32,
+            Vec::new(),
+            || new_doc.buffer.text(),
+        );
         self.tabs[tab_idx].content = TabContent::Editor(Box::new(new_doc));
-        self.capture_file_snapshot(path);
+        self.file_snapshots.insert(path.to_owned(), snapshot);
+        self.conflict_states.remove(path);
         self.invalidate_snippet_session();
-        let (lang, version, text) = {
-            let TabContent::Editor(doc) = &self.tabs[tab_idx].content else {
-                return false;
-            };
-            (doc.language, doc.version as i32, doc.buffer.text())
-        };
-        self.lsp_host.did_change(path, lang, version, text);
         true
     }
 
@@ -1706,8 +1707,8 @@ impl VsrAppState {
             return Some(id);
         }
 
-        let bytes = match std::fs::read(&canonical) {
-            Ok(b) => b,
+        let (bytes, snapshot) = match FileSnapshot::read(&canonical) {
+            Ok(loaded) => loaded,
             Err(err) => {
                 self.toast(
                     NotificationLevel::Error,
@@ -1729,16 +1730,17 @@ impl VsrAppState {
         self.next_tab_id += 1;
         let doc_lang = doc.language;
         let doc_ver = doc.version as i32;
-        let doc_text = doc.buffer.text();
+        self.lsp_host.ensure_started(doc_lang);
+        // Newly starting servers receive didOpen for matching tabs on LspClientReady.
+        self.lsp_host.did_open_lazy(&canonical, doc_lang, doc_ver, || doc.buffer.text());
         self.invalidate_snippet_session();
         self.tabs.push(EditorTab { id: tab_id, content: TabContent::Editor(Box::new(doc)) });
         self.active_tab = Some(tab_id);
         self.terminal_focused = false;
         self.editor_focused = true;
-        self.capture_file_snapshot(&canonical);
+        self.file_snapshots.insert(canonical.clone(), snapshot);
+        self.conflict_states.remove(&canonical);
         self.spawn_git_gutter(&canonical);
-        self.lsp_host.ensure_started(doc_lang);
-        self.lsp_host.did_open(&canonical, doc_lang, doc_ver, doc_text);
         Some(tab_id)
     }
 
