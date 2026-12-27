@@ -9,6 +9,7 @@ use tokio::runtime::Runtime;
 use tokio::sync::mpsc;
 use vsr_core::{Diagnostic, LanguageId, LspServerState, Position, Range, TextEdit};
 use vsr_editor::TextBuffer;
+use vsr_lsp::client::normalize_extended_windows_path;
 use vsr_lsp::{
     default_server_for_language, extract_hover_text, find_in_path, path_to_file_uri, LspClient,
     LspCompletionItem, LspDocumentSymbol, LspLocation, LspTextEdit, TextDocumentSyncKind,
@@ -696,7 +697,9 @@ pub fn apply_char_text_edits(buffer: &TextBuffer, edits: &[TextEdit]) -> Result<
 /// Converts a `file://` URI into a local filesystem `PathBuf`.
 pub fn file_uri_to_path(uri: &str) -> Option<PathBuf> {
     let rest = uri.strip_prefix("file://")?;
-    let decoded = percent_decode(rest);
+    // Normalize extended-length Windows paths (`\\?\` prefix, possibly in
+    // forward-slash URI form) to standard drive/UNC paths first.
+    let decoded = normalize_extended_windows_path(&percent_decode(rest));
     // Windows drive-letter URIs look like `file:///C:/...`; after stripping
     // `file://` the path starts with `/C:/`, which is not a valid Windows
     // path. Drop the leading slash when it precedes a drive letter (`X:`).
@@ -787,6 +790,31 @@ mod tests {
         assert_eq!(path, PathBuf::from("//server/share/my file.rs"));
         let path = file_uri_to_path("file://server/share/my%20file.rs").expect("decode uri");
         assert_eq!(path, PathBuf::from("server/share/my file.rs"));
+    }
+
+    #[test]
+    fn extended_windows_drive_path_uri_round_trip() {
+        let uri = path_to_file_uri(Path::new(r"\\?\C:\Users\Test\my file.rs"));
+        assert_eq!(uri, "file:///C:/Users/Test/my%20file.rs");
+        let path = file_uri_to_path(&uri).expect("decode uri");
+        assert_eq!(path, PathBuf::from("C:/Users/Test/my file.rs"));
+    }
+
+    #[test]
+    fn extended_windows_unc_path_uri_round_trip() {
+        let uri = path_to_file_uri(Path::new(r"\\?\UNC\server\share\my file.rs"));
+        assert_eq!(uri, "file:////server/share/my%20file.rs");
+        let path = file_uri_to_path(&uri).expect("decode uri");
+        assert_eq!(path, PathBuf::from("//server/share/my file.rs"));
+    }
+
+    #[test]
+    fn uri_with_extended_prefix_decodes_to_standard_path() {
+        let path = file_uri_to_path("file:////?/C:/Users/Test/my%20file.rs").expect("decode uri");
+        assert_eq!(path, PathBuf::from("C:/Users/Test/my file.rs"));
+        let path =
+            file_uri_to_path("file:////?/UNC/server/share/my%20file.rs").expect("decode uri");
+        assert_eq!(path, PathBuf::from("//server/share/my file.rs"));
     }
 
     #[test]

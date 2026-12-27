@@ -761,7 +761,7 @@ impl LspClient {
 /// Converts a local filesystem path into a `file://` URI string.
 #[must_use]
 pub fn path_to_file_uri(path: &Path) -> String {
-    let raw = path.to_string_lossy().replace('\\', "/");
+    let raw = normalize_extended_windows_path(&path.to_string_lossy()).replace('\\', "/");
     let mut encoded = String::with_capacity(raw.len() + 16);
     encoded.push_str("file://");
     if !raw.starts_with('/') {
@@ -780,6 +780,33 @@ pub fn path_to_file_uri(path: &Path) -> String {
         }
     }
     encoded
+}
+
+/// Normalizes a Windows extended-length path (`\\?\" prefix) to its standard
+/// form so it can be converted to a standard file URI: `\\?\C:\...` becomes
+/// `C:\...`, and `\\?\UNC\server\share` becomes `\\server\share`. The
+/// forward-slash variants (`//?/C:/...`, `//?/UNC/server/share`) produced when
+/// such paths appear inside URIs are accepted as well. All other inputs,
+/// including Unix paths and plain drive/UNC paths, are returned unchanged.
+#[must_use]
+pub fn normalize_extended_windows_path(path: &str) -> String {
+    let bytes = path.as_bytes();
+    let has_prefix = bytes.starts_with(b"\\\\?\\") || bytes.starts_with(b"//?/");
+    if !has_prefix {
+        return path.to_owned();
+    }
+    let rest = &path[4..];
+    let rest_bytes = rest.as_bytes();
+    if rest_bytes.len() >= 4
+        && (rest_bytes[..4].eq_ignore_ascii_case(b"unc\\")
+            || rest_bytes[..4].eq_ignore_ascii_case(b"unc/"))
+    {
+        // `\\?\UNC\server\share` -> `\\server\share`,
+        // `//?/UNC/server/share` -> `//server/share`.
+        let sep = if rest_bytes[3] == b'\\' { "\\" } else { "/" };
+        return format!("{sep}{sep}{}", &rest[4..]);
+    }
+    rest.to_owned()
 }
 
 const fn hex_upper(nibble: u8) -> char {
@@ -865,5 +892,37 @@ mod tests {
             path_to_file_uri(Path::new(r"C:\Users\Test\my file.rs")),
             "file:///C:/Users/Test/my%20file.rs"
         );
+    }
+
+    #[test]
+    fn path_to_file_uri_extended_windows_drive_path() {
+        assert_eq!(
+            path_to_file_uri(Path::new(r"\\?\C:\Users\Test\my file.rs")),
+            "file:///C:/Users/Test/my%20file.rs"
+        );
+    }
+
+    #[test]
+    fn path_to_file_uri_extended_windows_unc_path() {
+        assert_eq!(
+            path_to_file_uri(Path::new(r"\\?\UNC\server\share\my file.rs")),
+            "file:////server/share/my%20file.rs"
+        );
+        assert_eq!(
+            path_to_file_uri(Path::new(r"\\server\share\my file.rs")),
+            "file:////server/share/my%20file.rs"
+        );
+    }
+
+    #[test]
+    fn normalize_extended_windows_path_variants() {
+        assert_eq!(normalize_extended_windows_path(r"\\?\C:\Users\Test"), r"C:\Users\Test");
+        assert_eq!(normalize_extended_windows_path(r"\\?\UNC\server\share"), r"\\server\share");
+        assert_eq!(normalize_extended_windows_path("//?/C:/Users/Test"), "C:/Users/Test");
+        assert_eq!(normalize_extended_windows_path("//?/UNC/server/share"), "//server/share");
+        assert_eq!(normalize_extended_windows_path("//?/unc/server/share"), "//server/share");
+        assert_eq!(normalize_extended_windows_path("/tmp/plain"), "/tmp/plain");
+        assert_eq!(normalize_extended_windows_path(r"C:\plain"), r"C:\plain");
+        assert_eq!(normalize_extended_windows_path(r"\\server\share"), r"\\server\share");
     }
 }

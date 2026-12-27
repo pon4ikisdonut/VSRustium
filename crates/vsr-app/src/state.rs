@@ -1356,6 +1356,13 @@ impl VsrAppState {
     /// Reloads a clean (non-dirty) buffer from disk. Never auto-reloads dirty content.
     /// Returns `true` if the reload succeeded.
     pub fn reload_clean_buffer(&mut self, path: &Path) -> bool {
+        // `open_file` stores the canonical path in the tab (on Windows this is
+        // often the extended `\\?\` form), so canonicalize the incoming path
+        // the same way before the tab lookup, read, snapshot, and LSP
+        // notification; otherwise a non-canonical path (e.g. a plain temp
+        // path) never matches the tab.
+        let canonical = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+        let path = canonical.as_path();
         // Find the tab for this path
         let Some(tab_idx) = self.tabs.iter().position(|t| t.file_path() == Some(path)) else {
             return false;
@@ -3887,6 +3894,37 @@ mod tests {
         assert_eq!(doc.buffer.text(), "external change");
 
         let _ = std::fs::remove_file(&path);
+    }
+
+    /// Regression: `open_file` stores the canonical path in the tab, so
+    /// `reload_clean_buffer` must canonicalize its input the same way;
+    /// otherwise a non-canonical path (symlinked directory here, plain temp
+    /// path vs `\\?\` extended path on Windows) never matches the tab and the
+    /// reload silently does nothing.
+    #[cfg(unix)]
+    #[test]
+    fn reload_clean_buffer_canonicalizes_input_like_open_file() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let real = dir.path().join("real");
+        std::fs::create_dir(&real).expect("create real dir");
+        let link = dir.path().join("link");
+        std::os::unix::fs::symlink(&real, &link).expect("symlink");
+
+        let path = real.join("reload_canon.rs");
+        std::fs::write(&path, b"original").expect("write temp file");
+
+        let mut state = VsrAppState::new(None, LogBuffer::default()).expect("state init");
+        state.open_file(&path);
+        let stored = state.active_doc().and_then(|doc| doc.path.clone()).expect("doc path");
+        assert_eq!(stored, std::fs::canonicalize(&path).expect("canonicalize temp path"));
+
+        // External modification on disk.
+        std::fs::write(&path, b"external change").expect("rewrite temp file");
+
+        // Reload through the symlinked (non-canonical) path.
+        assert!(state.reload_clean_buffer(&link.join("reload_canon.rs")));
+        let doc = state.active_doc().expect("active doc");
+        assert_eq!(doc.buffer.text(), "external change");
     }
 
     /// Regression: `reload_clean_buffer` used to recreate the document at
