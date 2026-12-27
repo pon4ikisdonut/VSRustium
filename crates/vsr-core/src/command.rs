@@ -282,6 +282,8 @@ pub fn builtin_commands() -> Vec<CommandDescriptor> {
         cmd!("editor.action.revealDefinition", "Go to Definition", Some("Go"), Some("F12")),
         cmd!("workbench.action.tasks.runTask", "Run Task...", Some("Tasks"), None),
         cmd!("workbench.action.tasks.build", "Run Build Task", Some("Tasks"), Some("Ctrl+Shift+B")),
+        cmd!("workbench.action.tasks.reRunTask", "Rerun Last Task...", Some("Tasks"), None),
+        cmd!("workbench.action.tasks.terminate", "Terminate Task", Some("Tasks"), None),
         cmd!(
             "workbench.action.localHistory.restoreViaPicker",
             "Find Entry to Restore...",

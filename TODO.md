@@ -79,7 +79,8 @@ The goal is a fast native Rust editor for everyday use with familiar VS Code wor
 - [ ] **Editor** — arbitrary groups, drag and drop, large-file responsiveness, Unicode and IME behavior. Compare screenshots and keyboard navigation at multiple scales.
 - [ ] **Language tools** — extend real-server checks beyond rust-analyzer to semantic tokens, actions, rename, hints and references.
 - [ ] **Git and merges** — branch and stash workflows, three-way conflict handling, keyboard navigation and explicit staging across repositories.
-- [ ] **Debug and tasks** — attach, watches, conditional breakpoints, task dependencies, problem matchers and pre-launch tasks. Cover Windows quoting and cancellation.
+- [x] **Tasks** — same-source sequential dependencies with reviewed host and container commands, cancellation and rerun.
+- [ ] **Debug and tasks** — attach, watches, conditional breakpoints, parallel tasks, problem matchers and pre-launch tasks. Cover Windows quoting and cancellation.
 - [x] **Settings** — isolated local profiles and manual file sync with a strict settings allowlist and conflict detection.
 - [x] **Settings** — graphical shortcut editing, recording, conflicts, live menu hints and JSONC editing.
 - [ ] **Settings** — profile management and optional account sync with reviewed conflict resolution.

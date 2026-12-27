@@ -731,6 +731,7 @@ pub struct VsrAppState {
 
     // Terminal
     pub terminal_manager: TerminalManager,
+    pub(crate) task_runner: crate::tasks::Runner,
     pub terminal_focused: bool,
     /// Egui Id of the Debug Console REPL input while it is visible. Used to
     /// derive actual REPL keyboard focus each frame (see `debug_console_focused`).
@@ -949,6 +950,7 @@ impl VsrAppState {
             git_blame_cache: HashMap::new(),
 
             terminal_manager: TerminalManager::new(),
+            task_runner: Default::default(),
             terminal_focused: false,
             debug_console_repl_id: None,
             debug_console_focused: false,
@@ -3773,9 +3775,22 @@ impl VsrAppState {
 
     pub(crate) fn start_terminal(
         &mut self,
-        mut opts: vsr_terminal::TerminalSpawnOptions,
+        opts: vsr_terminal::TerminalSpawnOptions,
         title: Option<String>,
     ) {
+        if let Err(error) = self.try_start_terminal(opts, title, true) {
+            self.toast(NotificationLevel::Error, error);
+        }
+    }
+
+    /// Return the ID of the newly created PTY. A later task step must neither
+    /// write to an existing shell nor take focus from an unrelated terminal.
+    pub(crate) fn try_start_terminal(
+        &mut self,
+        mut opts: vsr_terminal::TerminalSpawnOptions,
+        title: Option<String>,
+        reveal: bool,
+    ) -> Result<vsr_terminal::TerminalId, String> {
         let (rows, cols) = self.terminal_last_size;
         opts = opts.with_size(rows.max(4), cols.max(10));
         if let Some(cb) = &self.repaint_cb {
@@ -3783,21 +3798,24 @@ impl VsrAppState {
             opts = opts.with_on_output(Arc::new(move || cb_clone()));
         }
 
-        match self.terminal_manager.create(opts, title) {
-            Ok(id) => {
-                self.panel_visible = true;
-                self.active_panel_tab = PanelTab::Terminal;
-                self.terminal_focused = true;
-                self.editor_focused = false;
-                self.debug_console_focused = false;
-                self.terminal_selection = None;
-                self.terminal_selecting = false;
-                self.log_buffer.push_info("terminal", format!("Spawned {id}"));
-            }
-            Err(err) => {
-                self.toast(NotificationLevel::Error, format!("Terminal spawn failed: {err}"));
-            }
+        let previous = self.terminal_manager.active_id();
+        let id = self
+            .terminal_manager
+            .create(opts, title)
+            .map_err(|e| format!("Terminal spawn failed: {e}"))?;
+        if reveal {
+            self.panel_visible = true;
+            self.active_panel_tab = PanelTab::Terminal;
+            self.terminal_focused = true;
+            self.editor_focused = false;
+            self.debug_console_focused = false;
+            self.terminal_selection = None;
+            self.terminal_selecting = false;
+        } else if let Some(active) = previous {
+            self.terminal_manager.switch(active);
         }
+        self.log_buffer.push_info("terminal", format!("Spawned {id}"));
+        Ok(id)
     }
 
     /// Runs a headless end-to-end smoke test validating core, config, syntax, editor, workspace,

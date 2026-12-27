@@ -1,14 +1,20 @@
 //! Explicit, folder-qualified workspace tasks. The preview and terminal share
-//! one resolved command. Opening the picker never executes project code.
+//! one immutable plan. Opening the picker never executes project code.
 
 #[cfg(test)]
 mod container_tests;
 #[cfg(all(test, target_os = "linux"))]
 pub(crate) use container_tests::check_live_tasks;
+#[cfg(test)]
+mod dependencies;
+#[cfg(test)]
+mod execution;
 mod picker;
+mod plan;
+mod runner;
 pub(crate) mod variables;
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -19,7 +25,9 @@ use vsr_terminal::TerminalSpawnOptions;
 use crate::containers::{Route, TaskFolder};
 use crate::state::VsrAppState;
 
-pub(crate) use picker::{is_open, open, show};
+pub(crate) use picker::{is_open, open, rerun, show};
+use plan::Plan;
+pub(crate) use runner::{poll, terminate, Runner};
 pub(crate) use variables::expand_variables;
 
 const MAX_BYTES: u64 = 1024 * 1024;
@@ -50,12 +58,16 @@ impl Workspace {
     }
 
     fn is_current(&self, state: &VsrAppState) -> bool {
+        self.same_project(state)
+            && state.active_doc().and_then(|doc| doc.path.as_ref()) == self.file.as_ref()
+    }
+
+    fn same_project(&self, state: &VsrAppState) -> bool {
         state.workspace_root.as_ref() == Some(&self.folders[0].0)
             && state.workspace_file == self.workspace_file
             && state.container_shell == self.route
             && (state.folders == self.folders
                 || (state.folders.is_empty() && self.folders.len() == 1))
-            && state.active_doc().and_then(|doc| doc.path.as_ref()) == self.file.as_ref()
     }
 }
 
@@ -63,15 +75,30 @@ impl Workspace {
 // starting a command so an edited/deleted definition invalidates the preview.
 struct Source {
     path: PathBuf,
+    canonical_path: PathBuf,
+    canonical_root: PathBuf,
     text: String,
     folder: Option<usize>,
     name: String,
     defaults: Value,
+    // Build filtering only changes the picker. Build dependencies can be
+    // ordinary tasks, and a label never resolves in a different source file.
+    definitions: HashMap<String, Arc<Value>>,
 }
 
 struct Entry {
     source: Arc<Source>,
-    task: Value,
+    task: Arc<Value>,
+}
+
+impl Source {
+    fn title(&self, label: &str) -> String {
+        if self.name.is_empty() {
+            label.to_owned()
+        } else {
+            format!("{} ({})", label, self.name)
+        }
+    }
 }
 
 impl Entry {
@@ -80,11 +107,7 @@ impl Entry {
     }
 
     fn title(&self) -> String {
-        if self.source.name.is_empty() {
-            self.label().to_owned()
-        } else {
-            format!("{} ({})", self.label(), self.source.name)
-        }
+        self.source.title(self.label())
     }
 
     fn root<'a>(&self, workspace: &'a Workspace) -> &'a (PathBuf, String) {
@@ -93,7 +116,7 @@ impl Entry {
         &workspace.folders[self.source.folder.unwrap_or(0)]
     }
 
-    fn resolve(&self, workspace: &Workspace, target: &Destination) -> Result<Arc<Task>, String> {
+    fn resolve(&self, workspace: &Workspace, target: &Destination) -> Result<Arc<Plan>, String> {
         let root = &self.root(workspace).0;
         let container = if target.on_host() {
             None
@@ -113,16 +136,7 @@ impl Entry {
                 _ => return Err("Container changed. Reopen Run Task.".into()),
             }
         };
-        let mut task = Task::resolve(
-            &self.source.defaults,
-            &self.task,
-            root,
-            workspace.file.as_deref(),
-            &workspace.folders,
-            container,
-        )?;
-        task.label = self.title();
-        Ok(Arc::new(task))
+        Plan::resolve(self, workspace, container)
     }
 }
 
@@ -152,7 +166,7 @@ struct Picker {
     tasks: Vec<Entry>,
     warnings: Vec<String>,
     selected: usize,
-    preview: Result<Arc<Task>, String>,
+    preview: Result<Arc<Plan>, String>,
     visible: Vec<usize>,
     filter: String,
     trusted: bool,
@@ -179,7 +193,7 @@ const PLATFORM: &str = if cfg!(windows) {
     "linux"
 };
 
-// Resolve only the selected entry. Duplicating global options for every task
+// Resolve only the selected graph. Duplicating global options for every task
 // could turn a small tasks.json into a very large allocation.
 fn task_config(defaults: &Value, task: &Value, platform: &str) -> Result<Value, String> {
     let mut result = serde_json::json!({});
@@ -188,7 +202,15 @@ fn task_config(defaults: &Value, task: &Value, platform: &str) -> Result<Value, 
             if !layer.is_object() {
                 return Err(format!("Expected task and {platform} settings to be objects"));
             }
-            for key in ["type", "command", "args", "dependsOn"] {
+            for key in [
+                "type",
+                "command",
+                "args",
+                "dependsOn",
+                "dependsOrder",
+                "isBackground",
+                "isWatching",
+            ] {
                 if let Some(value) = layer.get(key) {
                     result[key] = value.clone();
                 }
@@ -280,7 +302,12 @@ fn load_source(
         return Ok(());
     };
     *remaining = remaining.checked_sub(text.len()).ok_or("Task catalog exceeds 8 MiB")?;
-    let (defaults, mut tasks) = read_tasks(&text, folder.is_none())?;
+    let (defaults, tasks) = read_tasks(&text, folder.is_none())?;
+    let mut tasks: Vec<_> = tasks.into_iter().map(Arc::new).collect();
+    let definitions = tasks
+        .iter()
+        .map(|task| (task["label"].as_str().unwrap_or_default().to_owned(), task.clone()))
+        .collect();
     if build_only {
         let connected = workspace
             .route
@@ -307,7 +334,19 @@ fn load_source(
             }
         }
     };
-    let source = Arc::new(Source { path: path.to_owned(), folder, name, defaults, text });
+    let source = Arc::new(Source {
+        path: path.to_owned(),
+        canonical_path: path.canonicalize().map_err(|e| e.to_string())?,
+        canonical_root: workspace.folders[folder.unwrap_or(0)]
+            .0
+            .canonicalize()
+            .map_err(|e| e.to_string())?,
+        folder,
+        name,
+        defaults,
+        text,
+        definitions,
+    });
     entries.extend(tasks.into_iter().map(|task| Entry { source: source.clone(), task }));
     Ok(())
 }
@@ -421,17 +460,16 @@ impl Picker {
         }
     }
 
-    fn approved(&self) -> Option<(Arc<Source>, Arc<Task>)> {
-        if !self.trusted || self.visible.is_empty() {
+    fn approved(&self) -> Option<Arc<Plan>> {
+        if !self.trusted || !self.visible.contains(&self.selected) {
             return None;
         }
-        Some((self.tasks[self.selected].source.clone(), self.preview.as_ref().ok()?.clone()))
+        self.preview.as_ref().ok().cloned()
     }
 }
 
 impl Task {
     fn resolve(
-        defaults: &Value,
         task: &Value,
         root: &Path,
         file: Option<&Path>,
@@ -442,10 +480,6 @@ impl Task {
             return Err("The chosen Dev Container belongs to another folder".into());
         }
         let platform = if container.is_some() { "linux" } else { PLATFORM };
-        let task = task_config(defaults, task, platform)?;
-        if task.get("dependsOn").is_some() {
-            return Err("Unsupported task option dependsOn".into());
-        }
         let mut remaining = MAX_BYTES as usize;
         let mut expand = |value: &Value| {
             let text = value.as_str().ok_or("Expected a string")?;
@@ -545,14 +579,12 @@ impl Task {
     }
 
     fn validate(&self, source: &Source) -> Result<(), String> {
+        let canonical = source.path.canonicalize().map_err(|e| e.to_string())?;
+        if canonical != source.canonical_path {
+            return Err("Task source moved. Reopen Run Task to review it.".into());
+        }
         if let Some(folder) = &self.container {
-            if source.folder.is_some()
-                && !source
-                    .path
-                    .canonicalize()
-                    .map_err(|e| e.to_string())?
-                    .starts_with(&folder.route.root)
-            {
+            if source.folder.is_some() && !canonical.starts_with(&folder.route.root) {
                 return Err("The task source is outside the selected container folder".into());
             }
         }
@@ -566,21 +598,6 @@ impl Task {
             return Err(format!("Task directory does not exist: {}", self.cwd.display()));
         }
         Ok(())
-    }
-
-    fn run(&self, state: &mut VsrAppState) {
-        match self.terminal_options(state.container_shell.as_ref()) {
-            Ok(opts) => {
-                let title = match &self.container {
-                    Some(folder) => {
-                        format!("Dev Container {:.12} · {}", folder.route.id, self.label)
-                    }
-                    None => self.label.clone(),
-                };
-                state.start_terminal(opts, Some(title));
-            }
-            Err(error) => state.toast(vsr_core::NotificationLevel::Error, error),
-        }
     }
 
     fn terminal_options(&self, active: Option<&Route>) -> Result<TerminalSpawnOptions, String> {
@@ -647,7 +664,8 @@ mod tests {
         let file = root.path().join("src/my file.rs");
         let picker = Picker::load(&single(root.path(), Some(file)), true, || false).unwrap();
         assert_eq!(picker.tasks.len(), 2);
-        let task = picker.preview.unwrap();
+        let plan = picker.preview.unwrap();
+        let task = &plan.steps[0];
         assert_eq!(task.label, "Build");
         assert_eq!(task.args.len(), 3);
         assert_eq!(task.args[0], "build");
@@ -689,7 +707,8 @@ mod tests {
             "tasks":[{"label":"Check","args":["check"]}]}"#,
         );
         let picker = Picker::load(&single(root.path(), None), false, || false).unwrap();
-        let task = picker.preview.unwrap();
+        let plan = picker.preview.unwrap();
+        let task = &plan.steps[0];
         assert_eq!(task.executable, "cargo");
         assert_eq!(task.args, ["check"]);
         assert_eq!(task.cwd, root.path().join(".vscode"));
@@ -705,11 +724,10 @@ mod tests {
         }
         for task in [
             json!({"label":"A","type":"process","command":"echo","args":[false]}),
-            json!({"label":"A","type":"shell","command":"echo","dependsOn":"B"}),
             json!({"label":"A","type":"shell","command":"${file}"}),
             json!({"label":"A","type":"shell","command":"${command:other}"}),
         ] {
-            assert!(Task::resolve(&json!({}), &task, root.path(), None, &[], None).is_err());
+            assert!(Task::resolve(&task, root.path(), None, &[], None).is_err());
         }
     }
 
@@ -739,7 +757,6 @@ mod tests {
         for kind in ["shell", "process"] {
             let argument = "a b'$(echo unsafe)";
             let task = Task::resolve(
-                &json!({}),
                 &json!({
                     "label": "Print", "type": kind, "command": "/usr/bin/printf",
                     "args": ["%s", argument]
@@ -750,7 +767,8 @@ mod tests {
                 None,
             )
             .unwrap();
-            task.run(&mut state);
+            let options = task.terminal_options(None).unwrap();
+            state.try_start_terminal(options, Some(task.label), true).unwrap();
             let session = &state.terminal_manager.active().unwrap().session;
             let deadline = Instant::now() + Duration::from_secs(3);
             while Instant::now() < deadline && !session.plain_text().contains(argument) {
@@ -800,18 +818,20 @@ mod tests {
         assert!(picker.warnings.is_empty());
         assert_eq!(picker.selected, 1);
         assert!(picker.approved().is_none());
-        let client = picker.preview.as_ref().unwrap();
+        let client = &picker.preview.as_ref().unwrap().steps[0];
         assert_eq!(client.label, "Build (Client)");
         assert_eq!(client.executable, "client");
         assert_eq!(client.cwd, web);
         assert_eq!(client.args[1], "main.ts");
         assert_eq!(client.env[0].1, web.to_str().unwrap());
         picker.trusted = true;
-        let (source, task) = picker.approved().unwrap();
-        task.validate(&source).unwrap();
+        let plan = picker.approved().unwrap();
+        let source = &plan.source;
+        let task = &plan.steps[0];
+        task.validate(source).unwrap();
         picker.select(&workspace, 0);
         assert!(picker.approved().is_none());
-        let server = picker.preview.as_ref().unwrap();
+        let server = &picker.preview.as_ref().unwrap().steps[0];
         assert_eq!(server.label, "Build (API)");
         assert_eq!(server.executable, "server");
         assert_eq!(server.cwd, api);
@@ -820,23 +840,23 @@ mod tests {
         picker.filter = "WORKSPACE".into();
         picker.filter_tasks(&workspace);
         assert_eq!(picker.visible, [2, 3]);
-        let bundle = picker.preview.as_ref().unwrap();
+        let bundle = &picker.preview.as_ref().unwrap().steps[0];
         assert_eq!(bundle.label, "Build (Workspace)");
         assert_eq!(bundle.executable, "bundle");
         assert_eq!(bundle.cwd, web);
         assert_eq!(bundle.args, [api.to_str().unwrap(), "main.ts", file.to_str().unwrap()]);
         assert_eq!(bundle.env[0].1, api.to_str().unwrap());
         picker.select(&workspace, 3);
-        assert_eq!(picker.preview.as_ref().unwrap().cwd, api);
+        assert_eq!(picker.preview.as_ref().unwrap().steps[0].cwd, api);
         picker.trusted = true;
         picker.filter = "nothing".into();
         picker.filter_tasks(&workspace);
         assert!(picker.visible.is_empty());
         assert!(!picker.trusted);
         std::fs::write(&source.path, "{}").unwrap();
-        assert!(task.validate(&source).is_err());
+        assert!(task.validate(source).is_err());
         std::fs::remove_file(&source.path).unwrap();
-        assert!(task.validate(&source).is_err());
+        assert!(task.validate(source).is_err());
     }
 
     #[test]
@@ -862,7 +882,7 @@ mod tests {
         assert_eq!(picker.tasks.len(), 1);
         assert_eq!(picker.warnings.len(), 1);
         assert!(picker.warnings[0].contains("broken"));
-        assert!(picker.preview.unwrap().validate(&picker.tasks[0].source).is_err());
+        assert!(picker.preview.unwrap().steps[0].validate(&picker.tasks[0].source).is_err());
         assert!(Picker::load(&scope, false, || true).is_err());
     }
 
@@ -890,7 +910,6 @@ mod tests {
         let folders = [(dir.canonicalize().unwrap(), "Server".into())];
         let literal = "a b'$(Get-Date)";
         let task = Task::resolve(
-            &json!({}),
             &json!({
                 "label":"Print","type":"shell","command":"Write-Output",
                 "args":[literal], "options":{"cwd":"${workspaceFolder:Server}"}

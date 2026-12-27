@@ -668,6 +668,7 @@ impl eframe::App for VsrApp {
             ctx.request_repaint_after(wait);
         }
         self.input.finish(ctx, &mut self.state);
+        crate::tasks::poll(&mut self.state, ctx);
     }
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {

@@ -104,6 +104,8 @@ Build `dev` from source to try these changes. The [stable downloads](https://git
 
 **Keyboard Shortcuts** — Press **Ctrl+K Ctrl+S**. Search by command, keys or condition, then click a row or press Enter on the first match. Type a binding or choose **Record**. Press Enter after one chord, type a second chord or cancel with Esc. Review overlaps before applying. **Remove** affects one binding. **Reset** removes all user overrides for the command. The menu and Command Palette follow the new shortcut. Use **Open JSON** for `when` clauses and other advanced edits.
 
+**Sequential tasks** — Use `dependsOn` to reference a label in the same task file. For multiple prerequisites, set `dependsOrder` to `sequence`. A group may omit its own command. Review the complete plan and execution target before starting. Each successful step advances the queue in a separate terminal. **Terminate Task** stops the plan. **Rerun Last Task** rereads the file for a fresh review.
+
 ### New in 0.2.1
 
 Workspace Replace All now applies only the lines shown in its preview. Older versions could also replace across a line break. If you use regular expressions across a workspace, upgrade before applying changes.

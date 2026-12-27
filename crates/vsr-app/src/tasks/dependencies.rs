@@ -1,0 +1,240 @@
+use super::*;
+use serde_json::json;
+use std::fs;
+
+fn project() -> (tempfile::TempDir, Workspace) {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().canonicalize().unwrap().join("root");
+    fs::create_dir_all(root.join(".vscode")).unwrap();
+    let workspace = Workspace {
+        folders: vec![(root, "Root".into())],
+        workspace_file: None,
+        file: None,
+        route: None,
+    };
+    (temp, workspace)
+}
+
+fn write(root: &Path, document: Value) {
+    fs::write(root.join(".vscode/tasks.json"), document.to_string()).unwrap();
+}
+
+#[test]
+fn build_group_collects_hidden_steps_once_in_the_selected_root_and_reviews_every_argument() {
+    let (_temp, mut workspace) = project();
+    let first = workspace.folders[0].0.clone();
+    let second = first.parent().unwrap().join("sibling");
+    fs::create_dir_all(second.join(".vscode")).unwrap();
+    workspace.folders.push((second.clone(), "Tools".into()));
+    workspace.file = Some(second.join("work.rs"));
+    for (root, command) in [(&first, "other"), (&second, "right")] {
+        write(
+            root,
+            json!({
+                "version":"2.0.0","type":"process",
+                "options":{"env":{"FOLDER":"${workspaceFolder}"}},
+                "tasks":[
+                    {"label":"All","group":"build","dependsOn":["left","right"],"dependsOrder":"sequence"},
+                    {"label":"left","command":"check","dependsOn":"shared","args":["${relativeFile}",""]},
+                    {"label":"right","command":"bundle","dependsOn":["shared"],"args":["space here","a\"b"]},
+                    {"label":"shared","command":command,"args":["prepare"],"options":{"env":{"STEP":"first"}}}
+                ]
+            }),
+        );
+    }
+    let mut picker = Picker::load(&workspace, true, || false).unwrap();
+    assert_eq!(picker.visible, [0, 1]);
+    assert_eq!(picker.selected, 1);
+    assert!(picker.approved().is_none());
+    picker.trusted = true;
+    let plan = picker.approved().unwrap();
+    assert_eq!(plan.root, second);
+    assert_eq!(plan.source.path, second.join(".vscode/tasks.json"));
+    assert_eq!(plan.label, "All");
+    assert_eq!(
+        plan.steps.iter().map(|task| task.executable.as_str()).collect::<Vec<_>>(),
+        ["right", "check", "bundle"]
+    );
+    assert_eq!(plan.steps[1].args, ["work.rs", ""]);
+    for task in &plan.steps {
+        assert_eq!(task.cwd.canonicalize().unwrap(), second);
+        assert!(task
+            .env
+            .iter()
+            .any(|(key, value)| key == "FOLDER"
+                && Path::new(value).canonicalize().unwrap() == second));
+    }
+    let ctx = egui::Context::default();
+    let output = ctx.run(Default::default(), |ctx| {
+        egui::CentralPanel::default().show(ctx, |ui| picker::review(ui, &plan));
+    });
+    let labels = output
+        .shapes
+        .iter()
+        .filter_map(|shape| match &shape.shape {
+            egui::Shape::Text(text) => Some(text.galley.text()),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    let root = format!("Workspace folder  {}", second.display());
+    assert!(labels.contains(&root.as_str()), "{labels:?}");
+    for step in &plan.steps {
+        let command = format!("{:?} {:?}", step.executable, step.args);
+        assert!(labels.contains(&command.as_str()), "{labels:?}");
+    }
+    assert!(labels.contains(&r#""STEP" = "first""#));
+    picker.select(&workspace, 0);
+    assert!(picker.approved().is_none());
+    assert_eq!(picker.preview.unwrap().steps[0].executable, "other");
+}
+
+#[test]
+fn workspace_dependencies_stay_in_the_workspace_source_and_default_to_its_first_folder() {
+    let (temp, mut workspace) = project();
+    let root = &workspace.folders[0].0;
+    write(
+        root,
+        json!({"version":"2.0.0","tasks":[
+            {"label":"compile","type":"process","command":"folder-only"}
+        ]}),
+    );
+    let path = temp.path().join("team.code-workspace");
+    fs::write(
+        &path,
+        r#"{
+        "tasks":{"type":"process","tasks":[
+            {"label":"run","command":"run","dependsOn":"compile","group":"build"},
+            {"label":"compile","command":"workspace-only"}
+        ]}
+    }"#,
+    )
+    .unwrap();
+    workspace.workspace_file = Some(path.clone());
+    let plan = Picker::load(&workspace, true, || false).unwrap().preview.unwrap();
+    assert_eq!(plan.steps.len(), 2);
+    assert_eq!(plan.steps[0].executable, "workspace-only");
+    assert_eq!(plan.steps[0].cwd.canonicalize().unwrap(), *root);
+    fs::write(
+        path,
+        r#"{"tasks":{"tasks":[{"label":"run","group":"build","dependsOn":"compile"}]}}"#,
+    )
+    .unwrap();
+    let preview = Picker::load(&workspace, true, || false).unwrap().preview;
+    assert!(matches!(preview, Err(e) if e.contains("Unknown dependency")));
+}
+
+#[test]
+fn cycles_invalid_order_unknown_labels_and_unsupported_steps_invalidate_the_entire_plan() {
+    let (_temp, workspace) = project();
+    let root = &workspace.folders[0].0;
+    for (dependency, marker) in [
+        (json!({"label":"bad","dependsOn":"all"}), "cycle"),
+        (json!({"label":"bad","dependsOn":"bad"}), "cycle"),
+        (json!({"label":"bad","dependsOn":"missing"}), "Unknown dependency"),
+        (json!({"label":"bad","dependsOn":["ok","ok"],"dependsOrder":"sequence"}), "Duplicate"),
+        (json!({"label":"bad","dependsOn":["ok","other"]}), "sequence"),
+        (json!({"label":"bad","dependsOn":["ok","other"],"dependsOrder":"parallel"}), "Parallel"),
+        (json!({"label":"bad","dependsOn":"ok","dependsOrder":false}), "sequence"),
+        (json!({"label":"bad","dependsOn":[]}), "non-empty"),
+        (json!({"label":"bad","dependsOn":[{"label":"ok"}]}), "literal"),
+        (json!({"label":"bad","dependsOn":"${command:other}"}), "literal"),
+        (json!({"label":"bad","command":"work","isBackground":true}), "Background"),
+        (json!({"label":"bad","command":"work","options":{"shell":{}}}), "shell"),
+        (json!({"label":"bad","type":"npm","dependsOn":"ok"}), "Unsupported"),
+        (json!({"label":"bad","command":"work","args":["${command:other}"]}), "Unsupported"),
+    ] {
+        write(
+            root,
+            json!({"version":"2.0.0","type":"process","tasks":[
+                {"label":"all","dependsOn":["ok","bad"],"dependsOrder":"sequence"},
+                {"label":"ok","command":"first"},
+                {"label":"other","command":"other"},
+                dependency
+            ]}),
+        );
+        let mut picker = Picker::load(&workspace, false, || false).unwrap();
+        picker.trusted = true;
+        assert!(picker.approved().is_none());
+        let Err(error) = picker.preview else { panic!("Plan was accepted") };
+        assert!(error.contains(marker), "Expected {marker} in {error}");
+    }
+    write(
+        root,
+        json!({"version":"2.0.0","tasks":[
+            {"label":"all","group":"build","dependsOn":"duplicate"},
+            {"label":"duplicate","command":"one"},
+            {"label":"duplicate","command":"two"}
+        ]}),
+    );
+    assert!(matches!(Picker::load(&workspace,true,||false), Err(e) if e.contains("Duplicate")));
+}
+
+#[test]
+fn deep_chains_and_inherited_argument_expansion_are_bounded() {
+    let (_temp, workspace) = project();
+    let root = &workspace.folders[0].0;
+    let tasks: Vec<_> = (0..80)
+        .map(|i| {
+            json!({
+                "label":format!("step{i}"),"dependsOn":format!("step{}",i + 1)
+            })
+        })
+        .collect();
+    write(root, json!({"version":"2.0.0","tasks":tasks}));
+    let picker = Picker::load(&workspace, false, || false).unwrap();
+    assert!(matches!(picker.preview, Err(e) if e.contains("at most")));
+    let mut tasks = vec![json!({"label":"last","command":"run"})];
+    for i in 0..8 {
+        tasks.push(json!({"label":i.to_string(),"command":"run","dependsOn":tasks.last().unwrap()["label"]}));
+    }
+    tasks.reverse();
+    write(
+        root,
+        json!({"version":"2.0.0","type":"process","args":["x".repeat(600_000)],"tasks":tasks}),
+    );
+    let picker = Picker::load(&workspace, false, || false).unwrap();
+    assert!(matches!(picker.preview, Err(e) if e.contains("4 MiB")));
+}
+
+#[test]
+fn every_container_step_uses_linux_overrides_and_rerun_requires_the_same_route_and_a_new_probe() {
+    let (_temp, mut workspace) = project();
+    let root = &workspace.folders[0].0;
+    write(
+        root,
+        json!({"version":"2.0.0","type":"process","tasks":[
+            {"label":"run","command":"host","dependsOn":"missing",
+             "linux":{"command":"container","dependsOn":"prepare"}},
+            {"label":"prepare","command":"host-prep","linux":{"command":"prep"},
+             "args":["${workspaceFolder}"],"options":{"env":{"KEY":"container-only"}}}
+        ]}),
+    );
+    let route = crate::containers::fixture_route(root);
+    workspace.route = Some(route.clone());
+    let folder = Arc::new(TaskFolder { route: route.clone(), path: "/project".into() });
+    let mut picker = Picker::load(&workspace, false, || false).unwrap();
+    picker.set_target(&workspace, Destination::Ready(folder));
+    picker.trusted = true;
+    let plan = picker.approved().unwrap();
+    assert_eq!(plan.steps[0].args, ["/project"]);
+    assert_eq!(plan.steps[0].executable, "prep");
+    assert_eq!(plan.steps[1].executable, "container");
+    let mut changed = route.clone();
+    changed.id = "f".repeat(64);
+    for step in &plan.steps {
+        assert!(step.terminal_options(None).is_err());
+        assert!(step.terminal_options(Some(&changed)).is_err());
+        let options = step.terminal_options(Some(&route)).unwrap();
+        assert!(options.env.is_empty());
+        assert!(options.args.contains(&route.id));
+    }
+    let previous = runner::LastTask::capture(&workspace, &plan);
+    previous.select(&mut picker, &workspace).unwrap();
+    assert!(matches!(picker.target, Destination::Probe));
+    assert!(!picker.trusted && picker.approved().is_none());
+    workspace.route = Some(changed);
+    assert!(previous.select(&mut picker, &workspace).is_err());
+    workspace.route = None;
+    assert!(previous.select(&mut picker, &workspace).is_err());
+    assert!(!picker.target.on_host());
+}

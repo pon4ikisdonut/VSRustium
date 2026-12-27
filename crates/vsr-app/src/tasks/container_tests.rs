@@ -43,7 +43,7 @@ fn container_preview_uses_linux_overrides_and_only_the_selected_root() {
     picker.set_target(&scope, Destination::Ready(folder.clone()));
     assert_eq!(picker.visible[0], 0);
     assert!(!picker.trusted);
-    let task = picker.preview.as_ref().unwrap();
+    let task = &picker.preview.as_ref().unwrap().steps[0];
     assert_eq!(task.executable, "container-tool");
     assert_eq!(task.cwd.to_str(), Some("/workspace/Веб/sub dir"));
     assert_eq!(
@@ -62,15 +62,17 @@ fn container_preview_uses_linux_overrides_and_only_the_selected_root() {
     );
     assert_eq!(task.env[0].1, folder.path);
     picker.trusted = true;
-    let (source, task) = picker.approved().unwrap();
-    task.validate(&source).unwrap();
+    let plan = picker.approved().unwrap();
+    let source = &plan.source;
+    let task = &plan.steps[0];
+    task.validate(source).unwrap();
     assert!(task.terminal_options(None).is_err());
     let mut other = folder.route.clone();
     other.id = "f".repeat(64);
     assert!(task.terminal_options(Some(&other)).is_err());
     assert!(task.terminal_options(scope.route.as_ref()).is_ok());
     fs::write(&source.path, "{}").unwrap();
-    assert!(task.validate(&source).is_err());
+    assert!(task.validate(source).is_err());
     picker.set_target(&scope, Destination::Host);
     assert!(picker.approved().is_none());
 }
@@ -87,21 +89,14 @@ fn another_project_never_falls_back_to_the_host() {
     picker.trusted = true;
     assert!(picker.approved().is_none());
     picker.set_target(&scope, Destination::Host);
-    assert!(picker.preview.as_ref().unwrap().container.is_none() && !picker.trusted);
+    assert!(picker.preview.as_ref().unwrap().steps[0].container.is_none() && !picker.trusted);
 }
 
 #[test]
 fn other_folder_names_files_and_directories_are_rejected() {
     let (_temp, scope, folder) = project();
     let resolve = |input: &Value, file: Option<&Path>| {
-        Task::resolve(
-            &json!({}),
-            input,
-            &scope.folders[0].0,
-            file,
-            &scope.folders,
-            Some(folder.clone()),
-        )
+        Task::resolve(input, &scope.folders[0].0, file, &scope.folders, Some(folder.clone()))
     };
     for arg in [
         "${workspaceFolder:API}",
@@ -236,6 +231,7 @@ pub(crate) async fn check_live_tasks(route: &Route) -> anyhow::Result<()> {
     fs::write(root.join(".vscode/tasks.json"),json!({
         "version":"2.0.0",
         "tasks":[
+            {"label":"Both","group":"build","dependsOn":["Process","Shell"],"dependsOrder":"sequence"},
             {"label":"Process","type":"process","command":"invalid","linux":{"command":"/usr/bin/printf"},
              "args":["%s|","${workspaceFolder:Project}","${relativeFile}",literal,"","--container-id","007"]},
             {"label":"Shell","type":"shell","command":"test -f /.dockerenv && printf '%s|%s|%s|' \"$PWD\" \"$PROJECT\" \"$SECOND\" && printf '%s|'",
@@ -251,18 +247,19 @@ pub(crate) async fn check_live_tasks(route: &Route) -> anyhow::Result<()> {
     };
     let folder = route.task_folder().await.map_err(anyhow::Error::msg)?;
     ensure!(folder.path == "/workspace", "Unexpected task root");
-    let mut picker = Picker::load(&scope, false, || false).map_err(anyhow::Error::msg)?;
+    let mut picker = Picker::load(&scope, true, || false).map_err(anyhow::Error::msg)?;
     picker.set_target(&scope, Destination::Ready(Arc::new(folder)));
     let expected = [
         format!("/workspace|from-host|{literal}||--container-id|007|"),
         format!("/workspace/sub dir|/workspace|two=2|{literal}|"),
     ];
+    ensure!(picker.approved().is_none(), "Task trusted by default");
+    picker.trusted = true;
+    let plan = picker.approved().context("Missing task preview")?;
+    ensure!(plan.steps.len() == expected.len(), "Wrong dependency count");
     for (index, expected) in expected.iter().enumerate() {
-        picker.select(&scope, index);
-        ensure!(picker.approved().is_none(), "Task trusted by default");
-        picker.trusted = true;
-        let (source, task) = picker.approved().context("Missing task preview")?;
-        let task = picker::checked(source, task).await.map_err(anyhow::Error::msg)?;
+        let approved = picker::checked(plan.clone(), index).await.map_err(anyhow::Error::msg)?;
+        let task = &approved.steps[index];
         let opts = task.terminal_options(Some(route)).map_err(anyhow::Error::msg)?;
         ensure!(opts.env.is_empty(), "Container variables leaked into host CLI");
         let mut command = tokio::process::Command::new(opts.shell.context("Missing CLI")?);
