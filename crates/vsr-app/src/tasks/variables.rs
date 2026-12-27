@@ -91,6 +91,18 @@ pub(crate) fn expand_variables(
     file: Option<&Path>,
     folders: &[(PathBuf, String)],
 ) -> Result<String, String> {
+    expand_for(text, root, file, folders, None)
+}
+
+// Map each substitution independently. Replacing a host path in the final
+// string could rewrite literal command text or expand a path twice.
+pub(super) fn expand_for(
+    text: &str,
+    root: &Path,
+    file: Option<&Path>,
+    folders: &[(PathBuf, String)],
+    container: Option<&str>,
+) -> Result<String, String> {
     let mut output = String::new();
     let mut rest = text;
     while let Some((prefix, tail)) = rest.split_once("${") {
@@ -99,10 +111,26 @@ pub(crate) fn expand_variables(
         rest = next;
         let (variable, name) = key.split_once(':').map_or((key, None), |(v, n)| (v, Some(n)));
         let active = || {
-            file.filter(|path| path.is_absolute())
-                .ok_or_else(|| format!("'${{{key}}}' requires an active file with a path"))
+            let path = file
+                .filter(|path| path.is_absolute())
+                .ok_or_else(|| format!("'${{{key}}}' requires an active file with a path"))?;
+            if container.is_some()
+                && (!path.starts_with(root)
+                    || path.components().any(|c| c == std::path::Component::ParentDir))
+            {
+                return Err("The active file is outside the selected container folder".into());
+            }
+            Ok::<_, String>(path)
         };
-        let scoped = || folder(root, folders, name);
+        let scoped = || {
+            let path = folder(root, folders, name)?;
+            if container.is_some() && path != root {
+                return Err(
+                    "Another workspace folder cannot be used by this container task".to_owned()
+                );
+            }
+            Ok::<_, String>(path)
+        };
         let file_folder = || containing_folder(root, folders, active()?);
         let relative_path;
         let value = match (variable, name) {
@@ -135,7 +163,33 @@ pub(crate) fn expand_variables(
             ("pathSeparator" | "/", None) => Path::new(std::path::MAIN_SEPARATOR_STR),
             _ => return Err(format!("Unsupported variable '${{{key}}}'")),
         };
-        output.push_str(&command_path(value)?);
+        if let Some(remote) = container {
+            if matches!(variable, "pathSeparator" | "/") {
+                output.push('/');
+            } else if matches!(variable, "workspaceFolderBasename" | "fileWorkspaceFolderBasename")
+                || (variable == "fileDirnameBasename" && parent(active()?)? == root)
+            {
+                output.push_str(remote.rsplit('/').next().unwrap_or_default());
+            } else {
+                let relative = if value.is_absolute() {
+                    let path =
+                        value.strip_prefix(root).map_err(|_| "Path outside container folder")?;
+                    output.push_str(remote);
+                    if !path.as_os_str().is_empty() && !remote.ends_with('/') {
+                        output.push('/');
+                    }
+                    path
+                } else {
+                    value
+                };
+                let raw = relative.to_str().ok_or("Expected a UTF-8 path")?;
+                #[cfg(windows)]
+                let raw = &raw.replace('\\', "/");
+                output.push_str(raw);
+            }
+        } else {
+            output.push_str(&command_path(value)?);
+        }
         if output.len() as u64 > MAX_BYTES {
             return Err("Expanded value exceeds 1 MiB".into());
         }
@@ -148,6 +202,39 @@ pub(crate) fn expand_variables(
         return Err("Values cannot contain NUL".into());
     }
     Ok(output)
+}
+
+/// Container paths always use POSIX separators, including on Windows hosts.
+pub(super) fn container_cwd(root: &str, value: &str) -> Result<PathBuf, String> {
+    if value.contains('\\') || value.contains(char::is_control) {
+        return Err("Expected a POSIX container directory".into());
+    }
+    let relative = if value.starts_with('/') {
+        if value == root {
+            ""
+        } else {
+            value
+                .strip_prefix(root.trim_end_matches('/'))
+                .and_then(|s| s.strip_prefix('/'))
+                .ok_or("The working directory must be inside the container folder")?
+        }
+    } else {
+        value
+    };
+    let mut cwd = root.to_owned();
+    for part in relative.split('/') {
+        match part {
+            "." | "" => continue,
+            ".." => return Err("Use a container working directory without '..'".into()),
+            _ => {
+                if !cwd.ends_with('/') {
+                    cwd.push('/');
+                }
+                cwd.push_str(part);
+            }
+        }
+    }
+    Ok(cwd.into())
 }
 
 #[cfg(test)]

@@ -123,6 +123,20 @@ pub(super) fn terminal(
     cli: Option<&Cli>,
     id: Option<&str>,
 ) -> Result<TerminalSpawnOptions, String> {
+    let mut opts = invocation(action, root, docker, cli, id)?;
+    if action == Action::Shell {
+        opts.args.push("/bin/sh".into());
+    }
+    Ok(opts)
+}
+
+pub(super) fn invocation(
+    action: Action,
+    root: &Path,
+    docker: &Path,
+    cli: Option<&Cli>,
+    id: Option<&str>,
+) -> Result<TerminalSpawnOptions, String> {
     let opts = TerminalSpawnOptions::default().with_cwd(root);
     let id = match action {
         Action::Up => None,
@@ -143,9 +157,6 @@ pub(super) fn terminal(
         argv.push(text(&arg)?.to_owned());
     }
     argv.extend(["--docker-path".to_string(), text(docker.as_os_str())?.to_owned()]);
-    if action == Action::Shell {
-        argv.push("/bin/sh".into());
-    }
     Ok(opts.with_shell(text(cli.program.as_os_str())?).with_args(argv))
 }
 

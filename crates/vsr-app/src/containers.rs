@@ -3,6 +3,7 @@ mod commands;
 mod inventory;
 #[cfg(all(test, target_os = "linux"))]
 mod live;
+mod tasks;
 #[cfg(test)]
 mod tests;
 
@@ -15,6 +16,7 @@ use std::fs;
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
+pub(crate) use tasks::TaskFolder;
 use tokio::sync::oneshot;
 use vsr_core::NotificationLevel;
 use vsr_terminal::{TerminalId, TerminalSpawnOptions};
@@ -111,9 +113,25 @@ pub(crate) struct Route {
     pub id: String,
     cli: Cli,
     docker: PathBuf,
+    config_path: PathBuf,
+    config_hash: [u8; 32],
 }
 
 impl Route {
+    fn connect(root: &Path, id: &str, config: &Config) -> Result<Self, String> {
+        if !commands::valid_id(id) {
+            return Err("Invalid Dev Container identity".into());
+        }
+        Ok(Self {
+            root: root.to_owned(),
+            id: id.to_owned(),
+            docker: config.docker()?.to_owned(),
+            cli: config.cli.clone().ok_or("Missing Dev Container CLI")?,
+            config_path: config.path.clone(),
+            config_hash: config.hash,
+        })
+    }
+
     pub(crate) fn shell(&self) -> Result<TerminalSpawnOptions, String> {
         commands::terminal(Action::Shell, &self.root, &self.docker, Some(&self.cli), Some(&self.id))
     }
@@ -126,6 +144,8 @@ pub(crate) fn fixture_route(root: &Path) -> Route {
         id: "a".repeat(64),
         cli: Cli { program: "node".into(), script: Some("CLI with spaces/devcontainer.js".into()) },
         docker: "Docker with spaces/docker".into(),
+        config_path: root.join(".devcontainer/devcontainer.json"),
+        config_hash: [0; 32],
     }
 }
 
@@ -310,12 +330,7 @@ impl Dialog {
         let docker = config.docker()?;
         if action == Action::Route {
             let id = self.selected.clone().ok_or("Select a container")?;
-            state.container_shell = Some(Route {
-                root: root.to_owned(),
-                id: id.clone(),
-                docker: docker.to_owned(),
-                cli: config.cli.clone().ok_or("Missing Dev Container CLI")?,
-            });
+            state.container_shell = Some(Route::connect(root, &id, config)?);
             state.toast(
                 NotificationLevel::Info,
                 format!("New terminals in this folder use container {}", &id[..12]),
@@ -389,7 +404,7 @@ impl Dialog {
                     intent = Intent::Local;
                 }
             });
-            ui.weak("Test Explorer uses this choice only when Run in Dev Container is on.");
+            ui.weak("Run Task and Test Explorer have separate controls to use this container.");
         }
         let busy = self.busy(state, ui);
         ui.separator();

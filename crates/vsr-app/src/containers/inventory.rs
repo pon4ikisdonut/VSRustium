@@ -110,7 +110,7 @@ async fn capped(stream: impl AsyncRead + Unpin, limit: u64) -> io::Result<Vec<u8
     Ok(bytes)
 }
 
-async fn capture(mut cmd: Command) -> io::Result<Vec<u8>> {
+pub(super) async fn capture(mut cmd: Command) -> io::Result<Vec<u8>> {
     let mut child = cmd
         .kill_on_drop(true)
         .stdin(Stdio::null())

@@ -63,7 +63,7 @@ impl Fixture {
         Ok(())
     }
 
-    async fn route(&self, config: &Config, cli: &Cli, expected: &str) -> Result<Route> {
+    async fn route(&self, config: &Config, expected: &str) -> Result<Route> {
         let entries = inventory::list(&self.docker, &self.root, &config.path)
             .await
             .map_err(anyhow::Error::msg)?;
@@ -73,12 +73,7 @@ impl Fixture {
             entry.state == expected && self.owned()?.as_slice() == [entry.id.as_str()],
             "Unexpected container or state: {entry:?}"
         );
-        Ok(Route {
-            root: self.root.clone(),
-            id: entry.id.clone(),
-            cli: cli.clone(),
-            docker: self.docker.clone(),
-        })
+        Route::connect(&self.root, &entry.id, config).map_err(anyhow::Error::msg)
     }
 }
 
@@ -149,8 +144,16 @@ async fn disposable_docker_project() -> Result<()> {
     ensure!(fixture.owned()?.is_empty(), "Unexpected pre-existing fixture");
     fixture.armed = true;
     fixture.run(&cli, Action::Up, None)?;
-    let first = fixture.route(&cfg, &cli, "running").await?;
+    let first = fixture.route(&cfg, "running").await?;
     check_shell(&first).await?;
+    crate::tasks::check_live_tasks(&first).await?;
+    let original = fs::read(&path)?;
+    let mut changed = original.clone();
+    changed.push(b'\n');
+    fs::write(&path, changed)?;
+    let stale = first.task_folder().await;
+    fs::write(&path, original)?;
+    ensure!(stale.is_err(), "Task probe accepted a changed configuration");
     let marker = fixture.root.join("attached");
     if marker.is_file() {
         fs::remove_file(&marker)?;
@@ -158,8 +161,9 @@ async fn disposable_docker_project() -> Result<()> {
     fixture.run(&cli, Action::Lifecycle, Some(&first.id))?;
     ensure!(fs::read_to_string(&marker)? == "attached", "Lifecycle command did not run");
     fixture.run(&cli, Action::Stop, Some(&first.id))?;
-    let stopped = fixture.route(&cfg, &cli, "exited").await?;
+    let stopped = fixture.route(&cfg, "exited").await?;
     ensure!(first == stopped);
+    ensure!(first.task_folder().await.is_err(), "Task probe accepted a stopped container");
     let disconnected = exec(&first.root, Some(&first), "/bin/sh")
         .args(["-c", "exit 0"])
         .stdin(Stdio::null())
@@ -167,15 +171,16 @@ async fn disposable_docker_project() -> Result<()> {
         .await?;
     ensure!(!disconnected.status.success(), "Stopped container unexpectedly accepted a command");
     fixture.run(&cli, Action::Start, Some(&first.id))?;
-    ensure!(first == fixture.route(&cfg, &cli, "running").await?);
+    ensure!(first == fixture.route(&cfg, "running").await?);
     check_shell(&first).await?;
     fixture.run(&cli, Action::Rebuild, Some(&first.id))?;
-    let rebuilt = fixture.route(&cfg, &cli, "running").await?;
+    let rebuilt = fixture.route(&cfg, "running").await?;
     ensure!(rebuilt.id != first.id, "Rebuild reused the old container");
+    ensure!(first.task_folder().await.is_err(), "Task probe followed a replacement container");
     check_shell(&rebuilt).await?;
     fixture.remove()?;
     ensure!(fixture.owned()?.is_empty());
     fixture.armed = false;
-    println!("Verified discovery, shell, lifecycle, stop, disconnect, start, rebuild, bind mount and cleanup.");
+    println!("Verified discovery, shell, process and shell tasks, lifecycle, stop, disconnect, start, rebuild, bind mount and cleanup.");
     Ok(())
 }

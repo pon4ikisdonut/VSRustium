@@ -1,7 +1,7 @@
 //! The workbench owns the overlay, the overlay owns this request. Dropping
 //! or replacing it discards late results, including approved launch requests.
 
-use super::{Picker, Task, Workspace};
+use super::{Destination, Picker, Source, Task, Workspace};
 use crate::state::{Overlay, VsrAppState};
 use egui::{Context, Id, Key, Modifiers, ScrollArea, Ui};
 use std::sync::{Arc, Mutex};
@@ -38,6 +38,43 @@ fn background<T: Send + 'static>(
         }
     });
     rx
+}
+
+fn request<T: Send + 'static>(
+    state: &VsrAppState,
+    job: impl std::future::Future<Output = Result<T, String>> + Send + 'static,
+) -> Pending<T> {
+    let (mut tx, rx) = oneshot::channel();
+    let repaint = state.repaint_cb.clone();
+    state.runtime.spawn(async move {
+        tokio::select! {
+            _ = tx.closed() => (),
+            result = job => {
+                if tx.send(result).is_ok() {
+                    if let Some(repaint) = repaint { repaint(); }
+                }
+            }
+        }
+    });
+    rx
+}
+
+/// Verify the task first so a changed source cannot trigger a container probe.
+/// Recheck after the probe too, as the CLI may take several seconds.
+pub(super) async fn checked(source: Arc<Source>, task: Arc<Task>) -> Result<Arc<Task>, String> {
+    let validate = || {
+        let task = task.clone();
+        let source = source.clone();
+        tokio::task::spawn_blocking(move || task.validate(&source))
+    };
+    if let Some(folder) = &task.container {
+        validate().await.map_err(|e| e.to_string())??;
+        if folder.route.task_folder().await? != **folder {
+            return Err("Container folder changed. Review the task again.".into());
+        }
+    }
+    validate().await.map_err(|e| e.to_string())??;
+    Ok(task)
 }
 
 fn receive<T>(rx: &mut Pending<T>) -> Result<Option<T>, String> {
@@ -97,6 +134,12 @@ pub(crate) fn show(state: &mut VsrAppState, ctx: &Context) {
     let mut dialog = handle.lock().unwrap_or_else(|e| e.into_inner());
     if !dialog.workspace.is_current(state) {
         close(ctx);
+        if dialog.workspace.route != state.container_shell {
+            state.toast(
+                NotificationLevel::Error,
+                "Container changed. Reopen Run Task to review the new target.",
+            );
+        }
         return;
     }
     let task = match dialog.stage.poll() {
@@ -108,6 +151,7 @@ pub(crate) fn show(state: &mut VsrAppState, ctx: &Context) {
         }
     };
     let mut approved = None;
+    let mut probe = false;
     let modal = egui::Modal::new(id()).show(ctx, |ui| {
         let Dialog { workspace, stage, build_only } = &mut *dialog;
         ui.set_width((ctx.screen_rect().width() - 70.).clamp(170., 600.));
@@ -123,7 +167,7 @@ pub(crate) fn show(state: &mut VsrAppState, ctx: &Context) {
             });
             return ui.button("Cancel").clicked();
         };
-        picker.draw(ui, workspace);
+        probe = picker.draw(ui, workspace);
         ui.horizontal(|ui| {
             let ready = picker.approved();
             if ui.add_enabled(ready.is_some(), egui::Button::new("Run")).clicked() {
@@ -139,16 +183,55 @@ pub(crate) fn show(state: &mut VsrAppState, ctx: &Context) {
         close(ctx);
         task.run(state);
     } else if let Some((source, task)) = approved {
-        dialog.stage = Stage::Checking(background(state, move |_| {
-            task.validate(&source)?;
-            Ok(task)
-        }));
+        dialog.stage = Stage::Checking(request(state, checked(source, task)));
+    } else if probe {
+        let Dialog { workspace, stage, .. } = &mut *dialog;
+        if let (Some(route), Stage::Ready(picker)) = (workspace.route.clone(), stage) {
+            let rx = request(state, async move { route.task_folder().await });
+            picker.set_target(workspace, Destination::Probing(rx));
+        }
     }
 }
 
 impl Picker {
-    fn draw(&mut self, ui: &mut Ui, workspace: &Workspace) {
-        let height = (ui.ctx().screen_rect().height() - 220.).clamp(92., 540.);
+    fn destination(&mut self, ui: &mut Ui, workspace: &Workspace) {
+        if let Destination::Probing(rx) = &mut self.target {
+            match receive(rx) {
+                Ok(Some(folder)) => {
+                    self.set_target(workspace, Destination::Ready(Arc::new(folder)))
+                }
+                Err(error) => self.set_target(workspace, Destination::Failed(error)),
+                Ok(None) => {}
+            }
+        }
+        let mut local = self.target.on_host();
+        ui.horizontal_wrapped(|ui| {
+            ui.weak("Run on");
+            ui.selectable_value(&mut local, true, "Host");
+            if let Some(route) = &workspace.route {
+                let name = workspace
+                    .folders
+                    .iter()
+                    .find(|(path, _)| path == &route.root)
+                    .map_or("Folder", |(_, name)| name.as_str());
+                ui.selectable_value(
+                    &mut local,
+                    false,
+                    format!("Dev Container {:.12} · {name}", route.id),
+                )
+                .on_hover_text(&route.id);
+            } else {
+                ui.weak("Choose Use for New Terminals in Dev Containers to connect.");
+            }
+        });
+        if local != self.target.on_host() {
+            self.set_target(workspace, if local { Destination::Host } else { Destination::Probe });
+        }
+    }
+
+    pub(super) fn draw(&mut self, ui: &mut Ui, workspace: &Workspace) -> bool {
+        let height = (ui.ctx().screen_rect().height() - 250.).clamp(92., 540.);
+        self.destination(ui, workspace);
         if !self.warnings.is_empty() {
             let warning = format!("{} task configuration issue(s)", self.warnings.len());
             ui.colored_label(ui.visuals().warn_fg_color, warning)
@@ -168,7 +251,7 @@ impl Picker {
         }
         if self.visible.is_empty() {
             ui.label("No matching tasks");
-            return;
+            return false;
         }
         let down = ui.input_mut(|input| input.consume_key(Modifiers::NONE, Key::ArrowDown));
         let up = ui.input_mut(|input| input.consume_key(Modifiers::NONE, Key::ArrowUp));
@@ -198,7 +281,7 @@ impl Picker {
                 let index = self.visible[row];
                 let entry = &self.tasks[index];
                 let mut title = entry.title();
-                if super::group(&entry.task)["isDefault"] == true {
+                if super::group(&entry.task, self.target.platform())["isDefault"] == true {
                     title.push_str(" · default");
                 }
                 let item = egui::SelectableLabel::new(self.selected == index, title);
@@ -212,17 +295,38 @@ impl Picker {
         });
         ui.separator();
         let entry = &self.tasks[self.selected];
+        let (root, name) = entry.root(workspace);
+        let mut probe = false;
         ScrollArea::vertical()
-            .id_salt(("preview", self.selected))
+            .id_salt(("preview", self.selected, self.target.on_host()))
             .min_scrolled_height(row_height)
             .max_height(height - list_height)
             .auto_shrink([false, true])
             .show(ui, |ui| {
+                ui.strong(format!("Folder  {name}"));
                 ui.weak(entry.source.path.display().to_string());
+                if workspace.route.as_ref().is_some_and(|route| &route.root == root) {
+                    match self.target {
+                        Destination::Probe | Destination::Failed(_) => {
+                            ui.weak("This runs /bin/pwd through the Dev Container CLI using the trusted configuration.");
+                            probe = ui.button("Read container folder").clicked();
+                        }
+                        Destination::Probing(_) => { ui.spinner(); }
+                        _ => {}
+                    }
+                }
                 match &self.preview {
                     Ok(task) => {
                         ui.monospace(format!("{:?} {:?}", task.executable, task.args));
                         ui.label(format!("Working directory  {:?}", task.cwd));
+                        if let Some(folder) = &task.container {
+                            if task.cwd.to_str() != Some(folder.path.as_str()) {
+                                ui.weak("Custom directories require /usr/bin/env with --chdir in this container.");
+                            }
+                            if !task.env.is_empty() {
+                                ui.weak("Container environment values are passed as CLI arguments. Avoid secrets.");
+                            }
+                        }
                         for (key, value) in &task.env {
                             ui.monospace(format!("{key:?} = {value:?}"));
                         }
@@ -237,8 +341,13 @@ impl Picker {
             self.preview.is_ok(),
             egui::Checkbox::new(
                 &mut self.trusted,
-                "I trust this task to run locally with my permissions",
+                if self.target.on_host() {
+                    "I trust this task to run on the host with my permissions"
+                } else {
+                    "I trust this task and configuration to run in this container"
+                },
             ),
         );
+        probe
     }
 }

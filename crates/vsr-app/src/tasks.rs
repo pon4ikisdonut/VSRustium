@@ -1,6 +1,10 @@
 //! Explicit, folder-qualified workspace tasks. The preview and terminal share
 //! one resolved command. Opening the picker never executes project code.
 
+#[cfg(test)]
+mod container_tests;
+#[cfg(all(test, target_os = "linux"))]
+pub(crate) use container_tests::check_live_tasks;
 mod picker;
 pub(crate) mod variables;
 
@@ -12,6 +16,7 @@ use std::sync::Arc;
 use serde_json::Value;
 use vsr_terminal::TerminalSpawnOptions;
 
+use crate::containers::{Route, TaskFolder};
 use crate::state::VsrAppState;
 
 pub(crate) use picker::{is_open, open, show};
@@ -24,6 +29,7 @@ struct Workspace {
     folders: Vec<(PathBuf, String)>,
     workspace_file: Option<PathBuf>,
     file: Option<PathBuf>,
+    route: Option<Route>,
 }
 
 impl Workspace {
@@ -39,12 +45,14 @@ impl Workspace {
             folders,
             workspace_file: state.workspace_file.clone(),
             file: state.active_doc().and_then(|doc| doc.path.clone()),
+            route: state.container_shell.clone(),
         })
     }
 
     fn is_current(&self, state: &VsrAppState) -> bool {
         state.workspace_root.as_ref() == Some(&self.folders[0].0)
             && state.workspace_file == self.workspace_file
+            && state.container_shell == self.route
             && (state.folders == self.folders
                 || (state.folders.is_empty() && self.folders.len() == 1))
             && state.active_doc().and_then(|doc| doc.path.as_ref()) == self.file.as_ref()
@@ -79,19 +87,64 @@ impl Entry {
         }
     }
 
-    fn resolve(&self, workspace: &Workspace) -> Result<Arc<Task>, String> {
+    fn root<'a>(&self, workspace: &'a Workspace) -> &'a (PathBuf, String) {
         // Workspace-level tasks default to the first folder, never the active
         // editor or the directory containing the .code-workspace file.
-        let root = &workspace.folders[self.source.folder.unwrap_or(0)].0;
+        &workspace.folders[self.source.folder.unwrap_or(0)]
+    }
+
+    fn resolve(&self, workspace: &Workspace, target: &Destination) -> Result<Arc<Task>, String> {
+        let root = &self.root(workspace).0;
+        let container = if target.on_host() {
+            None
+        } else {
+            let route = workspace
+                .route
+                .as_ref()
+                .filter(|route| &route.root == root)
+                .ok_or("Connect this folder in Dev Containers or explicitly choose Host")?;
+            match target {
+                Destination::Ready(folder) if &folder.route == route => Some(folder.clone()),
+                Destination::Probing(_) => return Err("Reading the container folder…".into()),
+                Destination::Failed(error) => return Err(error.clone()),
+                Destination::Probe => {
+                    return Err("Read the container folder to preview this task.".into())
+                }
+                _ => return Err("Container changed. Reopen Run Task.".into()),
+            }
+        };
         let mut task = Task::resolve(
             &self.source.defaults,
             &self.task,
             root,
             workspace.file.as_deref(),
             &workspace.folders,
+            container,
         )?;
         task.label = self.title();
         Ok(Arc::new(task))
+    }
+}
+
+enum Destination {
+    Host,
+    Probe,
+    Probing(tokio::sync::oneshot::Receiver<Result<TaskFolder, String>>),
+    Failed(String),
+    Ready(Arc<TaskFolder>),
+}
+
+impl Destination {
+    fn on_host(&self) -> bool {
+        matches!(self, Self::Host)
+    }
+
+    fn platform(&self) -> &'static str {
+        if self.on_host() {
+            PLATFORM
+        } else {
+            "linux"
+        }
     }
 }
 
@@ -105,6 +158,8 @@ struct Picker {
     trusted: bool,
     focus_filter: bool,
     reveal: bool,
+    build_only: bool,
+    target: Destination,
 }
 
 struct Task {
@@ -113,6 +168,7 @@ struct Task {
     args: Vec<String>,
     cwd: PathBuf,
     env: Vec<(String, String)>,
+    container: Option<Arc<TaskFolder>>,
 }
 
 const PLATFORM: &str = if cfg!(windows) {
@@ -200,8 +256,13 @@ fn read_tasks(text: &str, workspace: bool) -> Result<(Value, Vec<Value>), String
     Ok((document, tasks))
 }
 
-fn group(task: &Value) -> &Value {
-    task[PLATFORM].get("group").unwrap_or(&task["group"])
+fn group<'a>(task: &'a Value, platform: &str) -> &'a Value {
+    task[platform].get("group").unwrap_or(&task["group"])
+}
+
+fn is_build(task: &Value, platform: &str) -> bool {
+    let group = group(task, platform);
+    group == "build" || group["kind"] == "build"
 }
 
 fn load_source(
@@ -221,7 +282,11 @@ fn load_source(
     *remaining = remaining.checked_sub(text.len()).ok_or("Task catalog exceeds 8 MiB")?;
     let (defaults, mut tasks) = read_tasks(&text, folder.is_none())?;
     if build_only {
-        tasks.retain(|task| group(task) == "build" || group(task)["kind"] == "build");
+        let connected = workspace
+            .route
+            .as_ref()
+            .is_some_and(|r| r.root == workspace.folders[folder.unwrap_or(0)].0);
+        tasks.retain(|task| is_build(task, PLATFORM) || (connected && is_build(task, "linux")));
     }
     if tasks.is_empty() {
         return Ok(());
@@ -281,7 +346,11 @@ impl Picker {
             .iter()
             .enumerate()
             .min_by_key(|(_, entry)| {
-                (group(&entry.task)["isDefault"] != true, entry.source.folder != Some(active))
+                (
+                    build_only && !is_build(&entry.task, PLATFORM),
+                    group(&entry.task, PLATFORM)["isDefault"] != true,
+                    entry.source.folder != Some(active),
+                )
             })
             .map(|(i, _)| i)
             .ok_or_else(|| {
@@ -294,9 +363,10 @@ impl Picker {
                     .into()
                 })
             })?;
-        let preview = tasks[selected].resolve(workspace);
-        Ok(Self {
-            visible: (0..tasks.len()).collect(),
+        let target = Destination::Host;
+        let preview = tasks[selected].resolve(workspace, &target);
+        let mut picker = Self {
+            visible: Vec::new(),
             tasks,
             warnings,
             selected,
@@ -305,14 +375,24 @@ impl Picker {
             trusted: false,
             focus_filter: true,
             reveal: true,
-        })
+            build_only,
+            target,
+        };
+        picker.filter_tasks(workspace);
+        Ok(picker)
+    }
+
+    fn set_target(&mut self, workspace: &Workspace, target: Destination) {
+        self.target = target;
+        self.filter_tasks(workspace);
+        self.preview = self.tasks[self.selected].resolve(workspace, &self.target);
     }
 
     fn select(&mut self, workspace: &Workspace, index: usize) {
         if index != self.selected {
             self.trusted = false;
             self.selected = index;
-            self.preview = self.tasks[index].resolve(workspace);
+            self.preview = self.tasks[index].resolve(workspace, &self.target);
         }
     }
 
@@ -325,6 +405,9 @@ impl Picker {
             .iter()
             .enumerate()
             .filter_map(|(i, entry)| {
+                if self.build_only && !is_build(&entry.task, self.target.platform()) {
+                    return None;
+                }
                 (needle.is_empty()
                     || entry.label().to_lowercase().contains(&needle)
                     || entry.source.name.to_lowercase().contains(&needle))
@@ -353,15 +436,26 @@ impl Task {
         root: &Path,
         file: Option<&Path>,
         folders: &[(PathBuf, String)],
+        container: Option<Arc<TaskFolder>>,
     ) -> Result<Self, String> {
-        let task = task_config(defaults, task, PLATFORM)?;
+        if container.as_ref().is_some_and(|folder| folder.route.root != root) {
+            return Err("The chosen Dev Container belongs to another folder".into());
+        }
+        let platform = if container.is_some() { "linux" } else { PLATFORM };
+        let task = task_config(defaults, task, platform)?;
         if task.get("dependsOn").is_some() {
             return Err("Unsupported task option dependsOn".into());
         }
         let mut remaining = MAX_BYTES as usize;
         let mut expand = |value: &Value| {
             let text = value.as_str().ok_or("Expected a string")?;
-            let expanded = expand_variables(text, root, file, folders)?;
+            let expanded = variables::expand_for(
+                text,
+                root,
+                file,
+                folders,
+                container.as_ref().map(|c| c.path.as_str()),
+            )?;
             remaining =
                 remaining.checked_sub(expanded.len()).ok_or("Expanded task exceeds 1 MiB")?;
             Ok::<_, String>(expanded)
@@ -384,26 +478,39 @@ impl Task {
         if options.get("shell").is_some() {
             return Err("Custom task shells are unsupported".into());
         }
-        let base = PathBuf::from(variables::command_path(root)?.as_ref());
-        let cwd = match options.get("cwd") {
-            Some(value) => base.join(expand(value)?),
-            None => base,
+        let directory = options.get("cwd").map(&mut expand).transpose()?;
+        let cwd = if let Some(folder) = &container {
+            variables::container_cwd(&folder.path, directory.as_deref().unwrap_or("."))?
+        } else {
+            let base = PathBuf::from(variables::command_path(root)?.as_ref());
+            let cwd = if let Some(dir) = directory { base.join(dir) } else { base };
+            if !cwd.is_absolute() {
+                return Err("Task directory must resolve to an absolute path".into());
+            }
+            cwd
         };
-        if !cwd.is_absolute() {
-            return Err("Task directory must resolve to an absolute path".into());
-        }
         let mut env = Vec::new();
         if let Some(value) = options.get("env") {
             for (key, value) in value.as_object().ok_or("Expected an env object")? {
                 if key.is_empty() || key.contains(['=', '\0']) || key.contains("${") {
                     return Err("Invalid task environment variable name".into());
                 }
+                if container.is_some()
+                    && (key == "__proto__"
+                        || !key.bytes().enumerate().all(|(i, b)| {
+                            b == b'_' || b.is_ascii_alphabetic() || (i > 0 && b.is_ascii_digit())
+                        }))
+                {
+                    return Err(
+                        "Expected a POSIX environment variable name for this container task".into(),
+                    );
+                }
                 env.push((key.clone(), expand(value)?));
             }
         }
         let (executable, args) = match task["type"].as_str() {
             Some("process") => (command, args),
-            Some("shell") if cfg!(windows) => {
+            Some("shell") if platform == "windows" => {
                 let mut script = command;
                 for arg in args {
                     script.push_str(" '");
@@ -423,35 +530,77 @@ impl Task {
             }
             _ => return Err("Expected task type shell or process".into()),
         };
+        if let Some(folder) = &container {
+            // Check for unsafe CLI option names before enabling Run.
+            folder.check_command(&executable, cwd.to_str().ok_or("Expected a UTF-8 directory")?)?;
+        }
         Ok(Self {
             label: task["label"].as_str().ok_or("Missing task label")?.to_owned(),
             executable,
             args,
             cwd,
             env,
+            container,
         })
     }
 
     fn validate(&self, source: &Source) -> Result<(), String> {
+        if let Some(folder) = &self.container {
+            if source.folder.is_some()
+                && !source
+                    .path
+                    .canonicalize()
+                    .map_err(|e| e.to_string())?
+                    .starts_with(&folder.route.root)
+            {
+                return Err("The task source is outside the selected container folder".into());
+            }
+        }
         if read_text(&source.path)?.as_ref() != Some(&source.text) {
             return Err(format!(
                 "{} changed. Reopen Run Task to review it.",
                 source.path.display()
             ));
         }
-        if !self.cwd.is_dir() {
+        if self.container.is_none() && !self.cwd.is_dir() {
             return Err(format!("Task directory does not exist: {}", self.cwd.display()));
         }
         Ok(())
     }
 
     fn run(&self, state: &mut VsrAppState) {
+        match self.terminal_options(state.container_shell.as_ref()) {
+            Ok(opts) => {
+                let title = match &self.container {
+                    Some(folder) => {
+                        format!("Dev Container {:.12} · {}", folder.route.id, self.label)
+                    }
+                    None => self.label.clone(),
+                };
+                state.start_terminal(opts, Some(title));
+            }
+            Err(error) => state.toast(vsr_core::NotificationLevel::Error, error),
+        }
+    }
+
+    fn terminal_options(&self, active: Option<&Route>) -> Result<TerminalSpawnOptions, String> {
+        if let Some(folder) = &self.container {
+            if active != Some(&folder.route) {
+                return Err("The selected container changed. Reopen Run Task.".into());
+            }
+            return folder.terminal(
+                &self.executable,
+                &self.args,
+                self.cwd.to_str().ok_or("Expected a UTF-8 directory")?,
+                &self.env,
+            );
+        }
         let mut options = TerminalSpawnOptions::default()
             .with_shell(self.executable.clone())
             .with_args(self.args.clone())
             .with_cwd(self.cwd.clone());
         options.env.clone_from(&self.env);
-        state.start_terminal(options, Some(self.label.clone()));
+        Ok(options)
     }
 }
 
@@ -472,7 +621,12 @@ mod tests {
     }
 
     fn single(root: &Path, file: Option<PathBuf>) -> Workspace {
-        Workspace { folders: vec![(root.to_owned(), "Root".into())], workspace_file: None, file }
+        Workspace {
+            folders: vec![(root.to_owned(), "Root".into())],
+            workspace_file: None,
+            file,
+            route: None,
+        }
     }
 
     #[test]
@@ -555,7 +709,7 @@ mod tests {
             json!({"label":"A","type":"shell","command":"${file}"}),
             json!({"label":"A","type":"shell","command":"${command:other}"}),
         ] {
-            assert!(Task::resolve(&json!({}), &task, root.path(), None, &[]).is_err());
+            assert!(Task::resolve(&json!({}), &task, root.path(), None, &[], None).is_err());
         }
     }
 
@@ -593,6 +747,7 @@ mod tests {
                 root.path(),
                 None,
                 &[],
+                None,
             )
             .unwrap();
             task.run(&mut state);
@@ -638,6 +793,7 @@ mod tests {
             folders: vec![(api.clone(), "API".into()), (web.clone(), "Client".into())],
             workspace_file: Some(config),
             file: Some(file.clone()),
+            route: None,
         };
         let mut picker = Picker::load(&workspace, true, || false).unwrap();
         assert_eq!(picker.tasks.len(), 4);
@@ -701,7 +857,7 @@ mod tests {
         }"#,
         )
         .unwrap();
-        let scope = Workspace { folders, workspace_file: None, file: None };
+        let scope = Workspace { folders, workspace_file: None, file: None, route: None };
         let picker = Picker::load(&scope, false, || false).unwrap();
         assert_eq!(picker.tasks.len(), 1);
         assert_eq!(picker.warnings.len(), 1);
@@ -742,6 +898,7 @@ mod tests {
             root.path(),
             None,
             &folders,
+            None,
         )
         .unwrap();
         // Hosted Windows runners often expose TEMP with an 8.3 alias. Check
