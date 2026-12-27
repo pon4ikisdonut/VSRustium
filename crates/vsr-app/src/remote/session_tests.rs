@@ -113,11 +113,29 @@ fn mixed_roots_block_detach_but_a_different_local_project_is_kept() -> anyhow::R
     assert!(disconnect(&mut state).is_err());
     assert_eq!(state.folders.len(), 2);
     assert!(state.remote.is_mounted());
+    // This fixture uses an ordinary directory. On Windows the Git probe
+    // holds its cwd open and a queued watcher can still own the directory.
+    // Poll the workbench until it can drop both on the folder switch.
+    #[cfg(windows)]
+    {
+        use std::time::{Duration, Instant};
+        let start = Instant::now();
+        while state.git.discovering || state.watcher.is_none() {
+            state.drain_async_messages();
+            anyhow::ensure!(
+                start.elapsed() < Duration::from_secs(15),
+                "Mixed workspace startup timed out (Git active: {}, watcher ready: {})",
+                state.git.discovering,
+                state.watcher.is_some()
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
     state.open_folder(&root.join("server"));
     disconnect(&mut state).unwrap();
     assert_eq!(state.workspace_id(), Some(&root.join("server")));
     assert!(!state.remote.is_mounted());
-    assert!(!local.exists());
+    assert!(!local.try_exists()?);
     Ok(())
 }
 
