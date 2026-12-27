@@ -34,29 +34,25 @@ impl Tracker {
         editor_focused: bool,
         now: Instant,
     ) -> Option<Duration> {
-        let mode = state.settings.files_auto_save;
+        let (workspace, user) = state.auto_save_options();
         let blurred = self.window_focused && !window_focused;
         self.window_focused = window_focused;
         let active = state.active_tab.filter(|_| editor_focused);
         let previous = std::mem::replace(&mut self.focused_tab, active);
-        if mode != AutoSave::AfterDelay {
+        if workspace.mode != AutoSave::AfterDelay && user.mode != AutoSave::AfterDelay {
             self.pending.clear();
         }
-        if mode == AutoSave::Off
-            || (mode == AutoSave::OnWindowChange && !blurred)
-            || (mode == AutoSave::OnFocusChange && previous == active && !blurred)
+        let triggered = |mode| match mode {
+            AutoSave::Off => false,
+            AutoSave::OnWindowChange => blurred,
+            AutoSave::OnFocusChange => blurred || previous != active,
+            AutoSave::AfterDelay => true,
+        };
+        if (!triggered(workspace.mode) && !triggered(user.mode))
             || matches!(state.overlay, Overlay::ConfirmQuit | Overlay::ConfirmCloseTab { .. })
         {
             return None;
         }
-        let delay = Duration::from_millis(
-            state
-                .settings
-                .extra
-                .get("files.autoSaveDelay")
-                .and_then(serde_json::Value::as_u64)
-                .unwrap_or(1000),
-        );
         let mut due = Vec::new();
         let mut wait = None;
         for tab in &state.tabs {
@@ -69,10 +65,15 @@ impl Tracker {
             {
                 continue;
             }
-            if mode == AutoSave::OnFocusChange && !blurred && previous != Some(tab.id) {
+            // A workspace change can leave other projects' dirty editors open.
+            let policy =
+                if workspace == user || state.workspace_owns_file(path) { workspace } else { user };
+            if !triggered(policy.mode)
+                || (policy.mode == AutoSave::OnFocusChange && !blurred && previous != Some(tab.id))
+            {
                 continue;
             }
-            if mode == AutoSave::AfterDelay {
+            if policy.mode == AutoSave::AfterDelay {
                 let revision = (doc.version, doc.encoding);
                 let fresh = || Pending { revision, changed: now, attempted: false, present: true };
                 let entry = self.pending.entry(tab.id).or_insert_with(fresh);
@@ -83,7 +84,8 @@ impl Tracker {
                 if entry.attempted {
                     continue;
                 }
-                let remaining = delay.saturating_sub(now.saturating_duration_since(entry.changed));
+                let remaining =
+                    policy.delay.saturating_sub(now.saturating_duration_since(entry.changed));
                 if !remaining.is_zero() {
                     wait = Some(wait.map_or(remaining, |old: Duration| old.min(remaining)));
                     continue;
@@ -107,13 +109,131 @@ impl Tracker {
 mod tests {
     use super::*;
     use std::fs;
+    use std::path::Path;
+
+    fn test_state(base: &Path, user: &str) -> anyhow::Result<VsrAppState> {
+        let paths = vsr_core::AppPaths::from_root_dirs(
+            base.join("config"),
+            base.join("data"),
+            base.join("cache"),
+        );
+        paths.ensure_dirs()?;
+        fs::write(paths.settings_path(), user)?;
+        VsrAppState::new_with_paths(None, crate::LogBuffer::default(), paths)
+    }
+
+    #[test]
+    fn switching_folders_expires_the_old_timer_without_writing_the_draft() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let base = dir.path().canonicalize()?;
+        let a = base.join("project-old");
+        let b = base.join("project");
+        for root in [&a, &b] {
+            fs::create_dir_all(root.join(".vscode"))?;
+            fs::write(root.join("note.txt"), "text  ")?;
+            fs::write(
+                root.join(".vscode/settings.json"),
+                r#"{"files.autoSave":"afterDelay","files.autoSaveDelay":50,
+                    "files.trimTrailingWhitespace":true,"files.insertFinalNewline":true}"#,
+            )?;
+        }
+        let mut state = test_state(&base, "{}")?;
+        let mut tracker = Tracker::default();
+        let start = Instant::now();
+        let delay = Duration::from_millis(50);
+        state.open_folder(&a);
+        let old = state.open_file(&a.join("note.txt")).unwrap();
+        state.active_doc_mut().unwrap().insert_text("old ");
+        assert_eq!(tracker.update(&mut state, true, true, start), Some(delay));
+
+        state.open_folder(&b);
+        state.open_file(&b.join("note.txt")).unwrap();
+        state.active_doc_mut().unwrap().insert_text("new ");
+        assert_eq!(tracker.update(&mut state, true, true, start + delay), Some(delay));
+        assert!(!tracker.pending.contains_key(&old));
+        assert_eq!(tracker.update(&mut state, true, true, start + delay * 2), None);
+        assert_eq!(fs::read_to_string(b.join("note.txt"))?, "new text\n");
+        assert_eq!(fs::read_to_string(a.join("note.txt"))?, "text  ");
+        assert!(state.tabs.iter().any(|tab| tab.id == old && tab.is_dirty()));
+        assert!(state.save_tab(old));
+        assert_eq!(fs::read_to_string(a.join("note.txt"))?, "old text  ");
+        Ok(())
+    }
+
+    #[test]
+    fn removed_folder_uses_profile_delay_and_whitespace_rules() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let base = dir.path().canonicalize()?;
+        let workspace = base.join("both.code-workspace");
+        fs::write(
+            &workspace,
+            r#"{"folders":[{"path":"one"},{"path":"two"}],"settings":{
+                "files.autoSave":"off","files.autoSaveDelay":1,
+                "editor.formatOnSave":true,"files.insertFinalNewline":false}}"#,
+        )?;
+        for folder in ["one", "two"] {
+            fs::create_dir(base.join(folder))?;
+            fs::write(base.join(folder).join("note.txt"), "body  ")?;
+        }
+        let mut state = test_state(
+            &base,
+            r#"{"files.autoSave":"afterDelay","files.autoSaveDelay":700,
+                "files.insertFinalNewline":true}"#,
+        )?;
+        let mut tracker = Tracker::default();
+        let start = Instant::now();
+        let tick = |tracker: &mut Tracker, state: &mut VsrAppState, ms| {
+            tracker.update(state, true, true, start + Duration::from_millis(ms))
+        };
+        state.open_workspace(&workspace);
+        for folder in ["one", "two"] {
+            state.open_file(&base.join(folder).join("note.txt")).unwrap();
+            state.active_doc_mut().unwrap().insert_text("draft ");
+        }
+        assert_eq!(tick(&mut tracker, &mut state, 0), None);
+        state.remove_folder(&base.join("two"));
+        assert_eq!(tick(&mut tracker, &mut state, 1), Some(Duration::from_millis(700)));
+        assert_eq!(tick(&mut tracker, &mut state, 700), Some(Duration::from_millis(1)));
+        assert_eq!(fs::read_to_string(base.join("two/note.txt"))?, "body  ");
+        assert_eq!(tick(&mut tracker, &mut state, 701), None);
+        assert_eq!(fs::read_to_string(base.join("two/note.txt"))?, "draft body  \n");
+        assert_eq!(fs::read_to_string(base.join("one/note.txt"))?, "body  ");
+        Ok(())
+    }
+
+    #[test]
+    fn workspace_timer_does_not_trigger_external_focus_or_window_saves() -> anyhow::Result<()> {
+        for mode in ["onFocusChange", "onWindowChange"] {
+            let dir = tempfile::tempdir()?;
+            let base = dir.path().canonicalize()?;
+            let root = base.join("app");
+            let outside = base.join("other.txt");
+            fs::create_dir_all(root.join(".vscode"))?;
+            fs::write(root.join(".vscode/settings.json"), r#"{"files.autoSave":"afterDelay"}"#)?;
+            fs::write(&outside, "text")?;
+            let mut state = test_state(&base, &format!(r#"{{"files.autoSave":"{mode}"}}"#))?;
+            state.open_folder(&root);
+            state.open_file(&outside).unwrap();
+            state.active_doc_mut().unwrap().insert_text("draft ");
+            let mut tracker = Tracker::default();
+            let now = Instant::now();
+            tracker.update(&mut state, true, true, now);
+            tracker.update(&mut state, true, true, now + Duration::from_secs(2));
+            assert_eq!(fs::read_to_string(&outside)?, "text");
+            tracker.update(&mut state, true, false, now + Duration::from_secs(3));
+            assert_eq!(state.active_doc().unwrap().is_dirty(), mode == "onWindowChange");
+            tracker.update(&mut state, false, false, now + Duration::from_secs(4));
+            assert_eq!(fs::read_to_string(&outside)?, "draft text");
+        }
+        Ok(())
+    }
 
     #[test]
     fn delay_restarts_on_edit_and_never_overwrites_an_external_change() -> anyhow::Result<()> {
         let dir = tempfile::tempdir()?;
         let path = dir.path().join("notes.txt");
         fs::write(&path, "original")?;
-        let mut state = VsrAppState::new(None, crate::LogBuffer::default())?;
+        let mut state = test_state(dir.path(), "{}")?;
         state.open_file(&path).expect("opened file");
         let mut tracker = Tracker::default();
         let start = Instant::now();
@@ -199,7 +319,7 @@ mod tests {
         let dir = tempfile::tempdir()?;
         let path = dir.path().join("focus.txt");
         fs::write(&path, "")?;
-        let mut state = VsrAppState::new(None, crate::LogBuffer::default())?;
+        let mut state = test_state(dir.path(), "{}")?;
         state.open_file(&path).expect("opened file");
         let mut tracker = Tracker::default();
         let now = Instant::now();

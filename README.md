@@ -122,6 +122,8 @@ Build `dev` from source to try these changes. The [stable downloads](https://git
 
 **Merge Editor** — Open **Merge Changes** in Source Control. Compare aligned Current and Incoming lines, or compare either side with Base when the file has diff3 markers. Toggle sides, reverse their order or edit the result. Use **F7** and **Shift+F7** to move between conflicts while keeping separate drafts. Apply each result and inspect the complete text before **Save and Finish**. Stage the file separately. Unapplied drafts live only in this window. Auto Save skips this file while you review it. Closing the dialog leaves applied changes in the editor and restores the normal save policy. Files without text conflicts, inputs with NUL bytes and files with malformed UTF-8 cannot be saved through this dialog.
 
+**Switching projects** — Open files outside the active roots follow your User settings for Auto Save, trailing whitespace and the final newline. Save As uses the rules of the destination. Settings for the new folder can still change how the window looks.
+
 ### New in 0.2.1
 
 Workspace Replace All now applies only the lines shown in its preview. Older versions could also replace across a line break. If you use regular expressions across a workspace, upgrade before applying changes.

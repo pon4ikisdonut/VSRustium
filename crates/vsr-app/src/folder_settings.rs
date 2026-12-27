@@ -10,9 +10,10 @@ use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
+use std::time::Duration;
 use vsr_config::{
-    parse_jsonc_value, AutoClosingBrackets, CursorBlinking, LineNumbers, RenderWhitespace,
-    Settings, SettingsPatch, WordWrap,
+    parse_jsonc_value, AutoClosingBrackets, AutoSave, CursorBlinking, LineNumbers,
+    RenderWhitespace, Settings, SettingsPatch, WordWrap,
 };
 use vsr_core::NotificationLevel;
 use vsr_editor::EditorDocument;
@@ -184,12 +185,40 @@ impl Options {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) struct AutoSaveOptions {
+    pub mode: AutoSave,
+    pub delay: Duration,
+}
+
+impl AutoSaveOptions {
+    fn from_settings(settings: &Settings) -> Self {
+        let mode = settings.files_auto_save;
+        let delay = if mode == AutoSave::AfterDelay {
+            let ms = settings.extra.get("files.autoSaveDelay").and_then(Value::as_u64);
+            Duration::from_millis(ms.unwrap_or(1000))
+        } else {
+            Duration::ZERO
+        };
+        Self { mode, delay }
+    }
+}
+
+// Documents outside the current roots keep the profile's write policy, even
+// when the workspace still supplies window-wide presentation preferences.
+#[derive(Clone, Copy)]
+struct UserWrites {
+    auto_save: AutoSaveOptions,
+    rules: (bool, bool),
+}
+
 /// Shared by indexing, Quick Open, search and replace workers. Swapping the slot for
 /// one directory invalidates it without sharing late replies with a fresh workspace.
 #[derive(Clone, Default)]
 pub(crate) struct Cache {
     roots: BTreeMap<PathBuf, Arc<OnceLock<Layer>>>,
     base: Arc<BTreeMap<String, bool>>,
+    user_writes: Option<UserWrites>,
 }
 
 #[derive(Default)]
@@ -275,36 +304,69 @@ impl Cache {
 }
 
 impl VsrAppState {
-    pub(crate) fn workspace_settings(&self) -> Result<Settings> {
-        let mut settings = Settings::load_from_file(&self.paths.settings_path())?;
+    fn apply_workspace_layer(&self, settings: &mut Settings) -> Result<()> {
         if let Some(file) = &self.workspace_file {
-            apply_workspace(&mut settings, file)?;
+            apply_workspace(settings, file)?;
         } else if self.folders.len() <= 1 {
             if let Some(root) = &self.workspace_root {
                 let path = root.join(FOLDER_FILE);
                 if path.is_file() {
                     Scope::Workspace
-                        .apply(&mut settings, parse_jsonc_value(&fs::read_to_string(path)?)?)?;
+                        .apply(settings, parse_jsonc_value(&fs::read_to_string(path)?)?)?;
                 }
             }
         }
-        Ok(settings)
+        Ok(())
     }
 
     pub(crate) fn reload_workspace_settings(&mut self) {
-        self.settings = self.workspace_settings().unwrap_or_else(|err| {
+        let (mut settings, mut error) = match Settings::load_from_file(&self.paths.settings_path())
+        {
+            Ok(settings) => (settings, None),
+            Err(err) => (Settings::default(), Some(err.into())),
+        };
+        self.folder_settings.user_writes = self.workspace_root.as_ref().map(|_| UserWrites {
+            auto_save: AutoSaveOptions::from_settings(&settings),
+            rules: Options::resolve(&settings, None).save_rules(),
+        });
+        // Scope::apply validates the complete patch before mutating the user layer.
+        if error.is_none() {
+            error = self.apply_workspace_layer(&mut settings).err();
+        }
+        if let Some(err) = error {
             self.toast(
                 NotificationLevel::Warning,
                 format!("Could not load workspace settings: {err}"),
             );
-            Settings::load_from_file(&self.paths.settings_path()).unwrap_or_default()
-        });
+        }
+        self.settings = settings;
         let theme = self.settings.workbench_color_theme.clone();
         self.set_theme(&theme);
         self.apply_settings_to_open_docs();
     }
 
+    /// Membership is based on the canonical destination, never the active tab.
+    /// A folder slot counts even when its settings have not been read yet.
+    pub(crate) fn workspace_owns_file(&self, path: &Path) -> bool {
+        self.workspace_root.as_ref().is_some_and(|root| path.starts_with(root))
+            || (self.folders.len() > 1
+                && path.ancestors().any(|dir| self.folder_settings.roots.contains_key(dir)))
+    }
+
+    pub(crate) fn auto_save_options(&self) -> (AutoSaveOptions, AutoSaveOptions) {
+        let workspace = AutoSaveOptions::from_settings(&self.settings);
+        let user = self.folder_settings.user_writes.map_or(workspace, |user| user.auto_save);
+        (workspace, user)
+    }
+
     pub(crate) fn resource_options(&mut self, path: &Path) -> Options {
+        if let Some(user) = self.folder_settings.user_writes {
+            if !self.workspace_owns_file(path) {
+                let mut options = Options::resolve(&self.settings, None);
+                (options.trim_trailing, options.final_newline) = user.rules;
+                return options;
+            }
+        }
         if self.workspace_file.is_none() && self.folders.len() <= 1 {
             return Options::resolve(&self.settings, None);
         }
@@ -361,7 +423,8 @@ impl VsrAppState {
     }
 
     pub(crate) fn apply_resource_settings(&mut self) {
-        self.folder_settings = Cache::default();
+        self.folder_settings =
+            Cache { user_writes: self.folder_settings.user_writes, ..Cache::default() };
         if self.workspace_file.is_some() || self.folders.len() > 1 {
             self.folder_settings.base = Arc::new(self.settings.files_exclude.clone());
             for (root, _) in &self.folders {

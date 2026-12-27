@@ -14,6 +14,41 @@ fn window(paths: AppPaths) -> anyhow::Result<VsrAppState> {
 }
 
 #[test]
+fn save_as_uses_profile_rules_outside_the_destination_workspace() -> anyhow::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let base = dir.path().canonicalize()?;
+    let root = base.join("project");
+    fs::create_dir_all(root.join(".vscode"))?;
+    fs::write(
+        root.join(".vscode/settings.json"),
+        r#"{"editor.formatOnSave":false,"files.insertFinalNewline":true}"#,
+    )?;
+    let paths = profile(&base);
+    paths.ensure_dirs()?;
+    fs::write(paths.settings_path(), r#"{"editor.formatOnSave":true}"#)?;
+    let mut state = window(paths)?;
+    state.open_folder(&root);
+    let original = root.join("input.txt");
+    let outside = base.join("copy.txt");
+    let inside = root.join("copy.txt");
+    let contents = "\u{feff}строка   \r\ntext  ";
+    fs::write(&original, contents)?;
+    let id = state.open_file(&original).unwrap();
+    assert!(state.save_tab_as(id, outside.clone()));
+    assert_eq!(fs::read_to_string(&outside)?, "\u{feff}строка\r\ntext");
+    assert_eq!(fs::read_to_string(&original)?, contents);
+
+    fs::write(state.paths.settings_path(), "{}")?;
+    state.reload_workspace_settings();
+    assert!(state.active_doc_mut().unwrap().undo());
+    assert!(state.save_tab(id));
+    assert_eq!(fs::read_to_string(&outside)?, contents);
+    assert!(state.save_tab_as(id, inside.clone()));
+    assert_eq!(fs::read_to_string(inside)?, format!("{contents}\r\n"));
+    Ok(())
+}
+
+#[test]
 fn failed_save_as_never_edits_the_original_buffer() -> anyhow::Result<()> {
     let dir = tempfile::tempdir()?;
     let base = dir.path().canonicalize()?;
