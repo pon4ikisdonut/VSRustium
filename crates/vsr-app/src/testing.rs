@@ -1,5 +1,6 @@
 //! Test Explorer. Discovery and execution both require trust in the active folder.
 mod cargo;
+mod coverage;
 mod runner;
 #[cfg(test)]
 mod tests;
@@ -222,6 +223,7 @@ struct Explorer {
     lines: Vec<std::ops::Range<usize>>,
     history: VecDeque<String>,
     pending: Option<Pending>,
+    coverage: coverage::Panel,
 }
 
 impl Explorer {
@@ -258,6 +260,7 @@ impl Explorer {
                 in_container: self.in_container,
                 route: self.route(state).cloned(),
                 python: std::mem::take(&mut self.python),
+                coverage: std::mem::take(&mut self.coverage),
                 ..Self::default()
             };
             publish_diagnostics(state, &self.tests);
@@ -300,6 +303,7 @@ impl Explorer {
 
     fn poll(&mut self, state: &mut VsrAppState) {
         self.reset_if_changed(state);
+        self.coverage.poll();
         let Some(mut pending) = self.pending.take() else { return };
         match pending.result.try_recv() {
             Ok(report) => {
@@ -439,6 +443,7 @@ fn settings(ui: &mut Ui, state: &mut VsrAppState, model: &mut Explorer) {
                 in_container: model.in_container,
                 route: model.route(state).cloned(),
                 python: std::mem::take(&mut model.python),
+                coverage: std::mem::take(&mut model.coverage),
                 ..Explorer::default()
             };
             publish_diagnostics(state, &model.tests);
@@ -525,6 +530,7 @@ fn draw(ui: &mut Ui, state: &mut VsrAppState, model: &mut Explorer) -> bool {
     }
     settings(ui, state, model);
     actions(ui, state, model);
+    let coverage_source = model.coverage.show(ui, state, &model.root);
     if ui
         .add(
             egui::TextEdit::singleline(&mut model.tree.filter)
@@ -542,7 +548,7 @@ fn draw(ui: &mut Ui, state: &mut VsrAppState, model: &mut Explorer) -> bool {
         model.tests.len(),
         model.tree.failed.len()
     ));
-    let mut open = model.tree.show(ui, &state.palette, &model.tests, height);
+    let mut open = model.tree.show(ui, &state.palette, &model.tests, height).or(coverage_source);
     if let Some(id) = model.tree.selected_test() {
         let case = &model.tests[id];
         ui.add(egui::Label::new(id.name.as_ref()).truncate()).on_hover_text(id.name.as_ref());
