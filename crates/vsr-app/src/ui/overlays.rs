@@ -1,13 +1,11 @@
 //! Floating overlays: Command Palette, Quick Open, Theme Picker, Go To Line, About, FS modals,
 //! and LSP pickers (References, Document Symbols, Rename, Code Actions).
 
-use std::path::PathBuf;
+mod quick_input;
 
 use egui::{Align2, Context, CornerRadius, Key, RichText, ScrollArea, Stroke, Ui};
-use vsr_config::builtin_themes;
-use vsr_core::{builtin_commands, NotificationLevel};
+use vsr_core::NotificationLevel;
 
-use crate::actions::execute_command;
 use crate::state::{CodeActionOutcome, Overlay, RenamePickerPhase, VsrAppState};
 
 /// Renders whichever overlay is currently open.
@@ -18,7 +16,7 @@ pub fn show(state: &mut VsrAppState, ctx: &Context) {
         return;
     }
     if state.document_symbol_picker.is_some() {
-        show_document_symbol_picker(state, ctx);
+        quick_input::show(state, ctx);
         return;
     }
     if state.rename_picker.is_some() {
@@ -36,16 +34,16 @@ pub fn show(state: &mut VsrAppState, ctx: &Context) {
     }
 
     if ctx.input(|i| i.key_pressed(Key::Escape)) {
+        quick_input::release_focus(ctx);
         state.overlay = Overlay::None;
         return;
     }
 
     match overlay {
         Overlay::None => {}
-        Overlay::CommandPalette => show_command_palette(state, ctx),
-        Overlay::QuickOpen => show_quick_open(state, ctx),
-        Overlay::ThemePicker => show_theme_picker(state, ctx),
-        Overlay::GoToLine => show_goto_line(state, ctx),
+        Overlay::CommandPalette | Overlay::QuickOpen | Overlay::ThemePicker | Overlay::GoToLine => {
+            quick_input::show(state, ctx)
+        }
         Overlay::About => show_about(state, ctx),
         Overlay::CreateEntry { parent_dir, is_dir } => {
             show_create_entry(state, ctx, &parent_dir, is_dir);
@@ -84,229 +82,6 @@ fn palette_window(
                 .inner_margin(egui::Margin::same(8)),
         )
         .show(ctx, content);
-}
-
-fn show_command_palette(state: &mut VsrAppState, ctx: &Context) {
-    let p = state.palette.clone();
-    let q = state.overlay_query.trim().to_ascii_lowercase();
-    let commands: Vec<_> = builtin_commands()
-        .into_iter()
-        .filter(|c| {
-            q.is_empty()
-                || c.label().to_ascii_lowercase().contains(&q)
-                || c.id.as_str().to_ascii_lowercase().contains(&q)
-        })
-        .collect();
-
-    if !commands.is_empty() {
-        state.overlay_selected_idx = state.overlay_selected_idx.min(commands.len() - 1);
-    } else {
-        state.overlay_selected_idx = 0;
-    }
-
-    let mut run_cmd: Option<String> = None;
-    let enter = ctx.input(|i| i.key_pressed(Key::Enter));
-    if ctx.input(|i| i.key_pressed(Key::ArrowDown)) && !commands.is_empty() {
-        state.overlay_selected_idx = (state.overlay_selected_idx + 1) % commands.len();
-    }
-    if ctx.input(|i| i.key_pressed(Key::ArrowUp)) && !commands.is_empty() {
-        state.overlay_selected_idx =
-            (state.overlay_selected_idx + commands.len() - 1) % commands.len();
-    }
-
-    palette_window(ctx, &p, "command_palette", 600.0, |ui| {
-        let resp = ui.add(
-            egui::TextEdit::singleline(&mut state.overlay_query)
-                .hint_text("> Type a command to run...")
-                .desired_width(f32::INFINITY),
-        );
-        if state.overlay_focus_requested {
-            resp.request_focus();
-            state.overlay_focus_requested = false;
-        }
-        if enter && !commands.is_empty() {
-            run_cmd = Some(commands[state.overlay_selected_idx].id.as_str().to_owned());
-        }
-        ui.add_space(6.0);
-        ScrollArea::vertical().max_height(320.0).show(ui, |ui| {
-            for (idx, cmd) in commands.iter().enumerate() {
-                let selected = idx == state.overlay_selected_idx;
-                let row = ui.horizontal(|ui| {
-                    let resp = ui.selectable_label(selected, RichText::new(cmd.label()).size(12.5));
-                    if let Some(hint) = cmd.keybinding_hint {
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            ui.label(RichText::new(hint).size(11.0).monospace().color(p.muted_fg));
-                        });
-                    }
-                    resp
-                });
-                if row.inner.clicked() {
-                    run_cmd = Some(cmd.id.as_str().to_owned());
-                }
-            }
-        });
-    });
-
-    if let Some(id) = run_cmd {
-        state.overlay = Overlay::None;
-        execute_command(state, ctx, &id);
-    }
-}
-
-fn show_quick_open(state: &mut VsrAppState, ctx: &Context) {
-    let p = state.palette.clone();
-    let root = state.workspace_root.clone().unwrap_or_default();
-    let matches =
-        vsr_workspace::fuzzy_filter_files(&state.file_index, &root, &state.overlay_query, 60);
-
-    if !matches.is_empty() {
-        state.overlay_selected_idx = state.overlay_selected_idx.min(matches.len() - 1);
-    } else {
-        state.overlay_selected_idx = 0;
-    }
-
-    let enter = ctx.input(|i| i.key_pressed(Key::Enter));
-    if ctx.input(|i| i.key_pressed(Key::ArrowDown)) && !matches.is_empty() {
-        state.overlay_selected_idx = (state.overlay_selected_idx + 1) % matches.len();
-    }
-    if ctx.input(|i| i.key_pressed(Key::ArrowUp)) && !matches.is_empty() {
-        state.overlay_selected_idx =
-            (state.overlay_selected_idx + matches.len() - 1) % matches.len();
-    }
-
-    let mut open_path: Option<PathBuf> = None;
-
-    palette_window(ctx, &p, "quick_open", 600.0, |ui| {
-        let resp = ui.add(
-            egui::TextEdit::singleline(&mut state.overlay_query)
-                .hint_text("Search files by name...")
-                .desired_width(f32::INFINITY),
-        );
-        if state.overlay_focus_requested {
-            resp.request_focus();
-            state.overlay_focus_requested = false;
-        }
-        if enter && !matches.is_empty() {
-            open_path = Some(matches[state.overlay_selected_idx].path.clone());
-        }
-        ui.add_space(6.0);
-        if matches.is_empty() {
-            ui.label(
-                RichText::new(if state.workspace_root.is_none() {
-                    "Open a folder first to search files."
-                } else {
-                    "No matching files."
-                })
-                .size(12.0)
-                .color(p.muted_fg),
-            );
-        } else {
-            ScrollArea::vertical().max_height(320.0).show(ui, |ui| {
-                for (idx, m) in matches.iter().enumerate() {
-                    let selected = idx == state.overlay_selected_idx;
-                    if ui
-                        .selectable_label(selected, RichText::new(&m.relative_path).size(12.5))
-                        .clicked()
-                    {
-                        open_path = Some(m.path.clone());
-                    }
-                }
-            });
-        }
-    });
-
-    if let Some(path) = open_path {
-        state.overlay = Overlay::None;
-        state.open_file(&path);
-    }
-}
-
-fn show_theme_picker(state: &mut VsrAppState, ctx: &Context) {
-    let p = state.palette.clone();
-    let themes = builtin_themes();
-    let ext_themes: Vec<(String, std::path::PathBuf)> = state
-        .extensions
-        .all_themes()
-        .into_iter()
-        .map(|(ext, t)| (t.label.clone(), ext.path.join(&t.path)))
-        .collect();
-    let mut picked: Option<String> = None;
-    let mut picked_file: Option<(String, std::path::PathBuf)> = None;
-
-    palette_window(ctx, &p, "theme_picker", 420.0, |ui| {
-        ui.label(RichText::new("Select Color Theme").size(13.0).strong().color(p.foreground));
-        ui.add_space(6.0);
-        ScrollArea::vertical().max_height(320.0).show(ui, |ui| {
-            for theme in &themes {
-                let active = theme.name == state.theme.name;
-                if ui.selectable_label(active, RichText::new(&theme.name).size(13.0)).clicked() {
-                    picked = Some(theme.name.clone());
-                }
-            }
-            if !ext_themes.is_empty() {
-                ui.separator();
-                ui.label(RichText::new("EXTENSION THEMES").size(10.5).strong().color(p.muted_fg));
-                for (label, path) in &ext_themes {
-                    let active = label == &state.theme.name;
-                    if ui.selectable_label(active, RichText::new(label).size(12.5)).clicked() {
-                        picked_file = Some((label.clone(), path.clone()));
-                    }
-                }
-            }
-        });
-    });
-
-    if let Some(name) = picked {
-        state.set_theme(&name);
-        state.overlay = Overlay::None;
-    } else if let Some((label, path)) = picked_file {
-        match vsr_config::load_theme_from_file(&path) {
-            Ok(theme) => {
-                state.settings.workbench_color_theme = theme.name.clone();
-                state.palette = crate::theme::ThemePalette::from_theme(&theme);
-                state.theme = theme;
-                state.toast(NotificationLevel::Info, format!("Loaded theme {label}"));
-            }
-            Err(err) => {
-                state
-                    .toast(NotificationLevel::Error, format!("Theme load failed ({label}): {err}"));
-            }
-        }
-        state.overlay = Overlay::None;
-    }
-}
-
-fn show_goto_line(state: &mut VsrAppState, ctx: &Context) {
-    let p = state.palette.clone();
-    let mut jump: Option<usize> = None;
-
-    palette_window(ctx, &p, "goto_line", 360.0, |ui| {
-        let resp = ui.add(
-            egui::TextEdit::singleline(&mut state.overlay_query)
-                .hint_text("Type a line number to go to...")
-                .desired_width(f32::INFINITY),
-        );
-        if state.overlay_focus_requested {
-            resp.request_focus();
-            state.overlay_focus_requested = false;
-        }
-        if ctx.input(|i| i.key_pressed(Key::Enter)) {
-            if let Ok(line) = state.overlay_query.trim().parse::<usize>() {
-                jump = Some(line);
-            }
-        }
-    });
-
-    if let Some(line_1based) = jump {
-        state.overlay = Overlay::None;
-        if let Some(doc) = state.active_doc_mut() {
-            let target =
-                line_1based.saturating_sub(1).min(doc.buffer.len_lines().saturating_sub(1));
-            let ch = doc.buffer.line_to_char(target);
-            doc.cursors = vec![vsr_editor::Cursor::collapsed(ch)];
-            doc.scroll.first_visible_line = target.saturating_sub(5);
-        }
-    }
 }
 
 fn show_about(state: &mut VsrAppState, ctx: &Context) {
@@ -675,6 +450,17 @@ fn uri_display_name(uri: &str) -> String {
         .unwrap_or_else(|| uri.to_owned())
 }
 
+// Only retain the most recent request per picker, so new requests start at the top.
+fn picker_selection(ctx: &Context, kind: &str, request_id: u64, len: usize) -> (usize, bool) {
+    let id = egui::Id::new(("lsp_selection", kind));
+    let previous =
+        ctx.data(|d| d.get_temp::<(u64, usize)>(id)).filter(|(request, _)| *request == request_id);
+    let old = previous.map_or(0, |(_, index)| index);
+    let index = quick_input::navigation(ctx, 14)(old, len);
+    ctx.data_mut(|d| d.insert_temp(id, (request_id, index)));
+    (index, previous.is_none() || index != old)
+}
+
 /// Renders the References picker with click/keyboard jump to locations.
 fn show_references_picker(state: &mut VsrAppState, ctx: &Context) {
     let p = state.palette.clone();
@@ -687,21 +473,12 @@ fn show_references_picker(state: &mut VsrAppState, ctx: &Context) {
         return;
     }
 
-    let mut selected_idx = 0usize;
-    let mut jump_to: Option<vsr_lsp::LspLocation> = None;
-
-    // Keyboard navigation
-    if !picker.loading && !picker.locations.is_empty() {
-        if ctx.input(|i| i.key_pressed(Key::ArrowDown)) {
-            selected_idx = (selected_idx + 1) % picker.locations.len();
-        }
-        if ctx.input(|i| i.key_pressed(Key::ArrowUp)) {
-            selected_idx = (selected_idx + picker.locations.len() - 1) % picker.locations.len();
-        }
-        if ctx.input(|i| i.key_pressed(Key::Enter)) {
-            jump_to = Some(picker.locations[selected_idx].clone());
-        }
-    }
+    let (selected_idx, moved) =
+        picker_selection(ctx, "locations", picker.request_id, picker.locations.len());
+    let mut jump_to = (!picker.loading
+        && !picker.locations.is_empty()
+        && ctx.input(|i| i.key_pressed(Key::Enter)))
+    .then(|| picker.locations[selected_idx].clone());
 
     palette_window(ctx, &p, "references_picker", 600.0, |ui| {
         ui.horizontal(|ui| {
@@ -756,6 +533,9 @@ fn show_references_picker(state: &mut VsrAppState, ctx: &Context) {
                         ui.label(RichText::new(&detail).size(11.0).color(p.muted_fg));
                         resp
                     });
+                    if selected && moved {
+                        row.response.scroll_to_me(None);
+                    }
                     if row.inner.clicked() {
                         jump_to = Some(loc.clone());
                     }
@@ -777,123 +557,16 @@ fn show_references_picker(state: &mut VsrAppState, ctx: &Context) {
 }
 
 /// Flattens a hierarchical document symbol tree for display.
-fn flatten_symbols(
-    symbols: &[vsr_lsp::LspDocumentSymbol],
+fn flatten_symbols<'a>(
+    symbols: &'a [vsr_lsp::LspDocumentSymbol],
     depth: usize,
-    out: &mut Vec<(usize, vsr_lsp::LspDocumentSymbol)>,
+    out: &mut Vec<(usize, &'a vsr_lsp::LspDocumentSymbol)>,
 ) {
     for symbol in symbols {
-        out.push((depth, symbol.clone()));
+        out.push((depth, symbol));
         if !symbol.children.is_empty() {
             flatten_symbols(&symbol.children, depth + 1, out);
         }
-    }
-}
-
-/// Renders the Document Symbol picker with click/keyboard jump.
-fn show_document_symbol_picker(state: &mut VsrAppState, ctx: &Context) {
-    let p = state.palette.clone();
-    let Some(picker) = state.document_symbol_picker.clone() else {
-        return;
-    };
-
-    if ctx.input(|i| i.key_pressed(Key::Escape)) {
-        state.document_symbol_picker = None;
-        return;
-    }
-
-    let mut flat: Vec<(usize, vsr_lsp::LspDocumentSymbol)> = Vec::new();
-    flatten_symbols(&picker.symbols, 0, &mut flat);
-
-    let mut selected_idx = 0usize;
-    let mut jump_to: Option<vsr_lsp::LspDocumentSymbol> = None;
-
-    // Keyboard navigation
-    if !picker.loading && !flat.is_empty() {
-        if ctx.input(|i| i.key_pressed(Key::ArrowDown)) {
-            selected_idx = (selected_idx + 1) % flat.len();
-        }
-        if ctx.input(|i| i.key_pressed(Key::ArrowUp)) {
-            selected_idx = (selected_idx + flat.len() - 1) % flat.len();
-        }
-        if ctx.input(|i| i.key_pressed(Key::Enter)) {
-            jump_to = Some(flat[selected_idx].1.clone());
-        }
-    }
-
-    palette_window(ctx, &p, "document_symbol_picker", 600.0, |ui| {
-        ui.horizontal(|ui| {
-            ui.label(RichText::new("Document Symbols").size(13.0).strong().color(p.foreground));
-            if picker.loading {
-                ui.spinner();
-                ui.label(RichText::new("Loading…").size(11.0).color(p.muted_fg));
-            } else {
-                ui.label(
-                    RichText::new(format!("{} symbol(s)", flat.len())).size(11.0).color(p.muted_fg),
-                );
-            }
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if ui.small_button("×").clicked() {
-                    state.document_symbol_picker = None;
-                }
-            });
-        });
-        ui.add_space(6.0);
-
-        if let Some(err) = &picker.error {
-            ui.colored_label(p.error_fg, err);
-            ui.add_space(4.0);
-        }
-
-        if picker.loading {
-            ui.label(
-                RichText::new("Requesting document symbols from language server…")
-                    .size(12.0)
-                    .color(p.muted_fg),
-            );
-        } else if flat.is_empty() {
-            ui.label(
-                RichText::new("No symbols found in this document.").size(12.0).color(p.muted_fg),
-            );
-        } else {
-            ScrollArea::vertical().max_height(320.0).show(ui, |ui| {
-                for (idx, (depth, symbol)) in flat.iter().enumerate() {
-                    let selected = idx == selected_idx;
-                    let indent = "  ".repeat(*depth);
-                    let kind_label = symbol_kind_label(symbol.kind);
-                    let label = format!(
-                        "{}{} [{}]  line {}",
-                        indent,
-                        symbol.name,
-                        kind_label,
-                        symbol.selection_range.start.line + 1
-                    );
-                    let row = ui.horizontal(|ui| {
-                        let resp = ui.selectable_label(
-                            selected,
-                            RichText::new(&label).size(12.5).monospace(),
-                        );
-                        if let Some(detail) = &symbol.detail {
-                            ui.label(RichText::new(detail).size(10.5).color(p.muted_fg));
-                        }
-                        resp
-                    });
-                    if row.inner.clicked() {
-                        jump_to = Some(symbol.clone());
-                    }
-                }
-            });
-        }
-    });
-
-    if let Some(symbol) = jump_to {
-        let path = picker.path.clone();
-        state.document_symbol_picker = None;
-        state.open_file_at(
-            &path,
-            symbol.selection_range.start.line.saturating_add(1),
-            symbol.selection_range.start.character.saturating_add(1),
-        );
     }
 }
 
@@ -1108,21 +781,11 @@ fn show_code_action_picker(state: &mut VsrAppState, ctx: &Context) {
         return;
     }
 
-    let mut selected_idx = 0usize;
-    let mut apply_idx: Option<usize> = None;
-
-    // Keyboard navigation
-    if !picker.loading && !picker.actions.is_empty() {
-        if ctx.input(|i| i.key_pressed(Key::ArrowDown)) {
-            selected_idx = (selected_idx + 1) % picker.actions.len();
-        }
-        if ctx.input(|i| i.key_pressed(Key::ArrowUp)) {
-            selected_idx = (selected_idx + picker.actions.len() - 1) % picker.actions.len();
-        }
-        if ctx.input(|i| i.key_pressed(Key::Enter)) {
-            apply_idx = Some(selected_idx);
-        }
-    }
+    let (selected_idx, moved) =
+        picker_selection(ctx, "actions", picker.request_id, picker.actions.len());
+    let mut apply_idx =
+        (!picker.loading && !picker.actions.is_empty() && ctx.input(|i| i.key_pressed(Key::Enter)))
+            .then(|| selected_idx);
 
     palette_window(ctx, &p, "code_action_picker", 600.0, |ui| {
         ui.horizontal(|ui| {
@@ -1179,6 +842,9 @@ fn show_code_action_picker(state: &mut VsrAppState, ctx: &Context) {
                     let row = ui.horizontal(|ui| {
                         ui.selectable_label(selected, RichText::new(&label).size(12.5))
                     });
+                    if selected && moved {
+                        row.response.scroll_to_me(None);
+                    }
                     if row.inner.clicked() {
                         apply_idx = Some(idx);
                     }
@@ -1253,7 +919,8 @@ mod tests {
             children: vec![child],
         };
         let mut flat = Vec::new();
-        flatten_symbols(&[parent], 0, &mut flat);
+        let tree = [parent];
+        flatten_symbols(&tree, 0, &mut flat);
         assert_eq!(flat.len(), 2);
         assert_eq!(flat[0].0, 0); // depth 0
         assert_eq!(flat[0].1.name, "parent_fn");
