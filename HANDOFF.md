@@ -1,7 +1,7 @@
 # VSRustium — Engineering Handoff & Parity Snapshot
 
 > **Purpose:** Self-contained context transfer document so any engineer or AI model can pick up **VSRustium** cold with zero lost context.  
-> **Last Updated:** 2026-12-27 (board head `#50`, **Phase 2 pushed as `d567f36`** — 104/104 tests, 0 warnings, 28,962 lines)  
+> **Last Updated:** 2026-12-27 (Phase 3 working tree: advanced LSP/DAP, Replace/conflicts, incremental sync and CI; uncommitted)  
 > **Maintainer Role:** `@handoff` (exclusive owner of `HANDOFF.md`; never edits code, manifests, or git state)
 
 ---
@@ -14,7 +14,7 @@
 | **Design Goal** | 1:1 Visual Studio Code fidelity in pure native Rust — faster startup, lower RAM, zero Electron / zero Node.js runtime |
 | **GitHub Repository** | `https://github.com/pon4ikisdonut/VSRustium` (public, `origin` configured) |
 | **Local Path** | `/home/pon4ikisdonut/agravity/VSRustium` |
-| **Git State** | Branch `main` tracking `origin/main`; v0.1.0 baseline **`1657dde`** (`#34`) → Phase 2 **`d567f36`** (`d567f367a0bdd37215c5e0308bed0b70ac32a65b`, 55 files, +6,722 / -521, incl. `Cargo.lock` & `HANDOFF.md`) pushed (`#50`) |
+| **Git State** | Branch `main` tracking `origin/main`; v0.1.0 **`1657dde`** (`#34`) → Phase 2 **`d567f36`** (`#50`) → copyright **`551e34a`** (`#60`, `chore: set copyright and author to pon4ikisdonut`) |
 | **Codebase Size** | **28,962 lines** of Rust across 9 workspace crates (up from 22,811 in v0.1.0; see Section 4) |
 | **Toolchain** | `rustc 1.100.1 (20ddd0171 2026-11-25)` / `cargo 1.100.1 (3acc79c0c 2026-11-05)` |
 | **Edition / MSRV** | Rust `edition = "2021"`, `rust-version = "1.82"`, `resolver = "2"` |
@@ -74,6 +74,8 @@ Skills from `~/.gemini/config/skills/` assigned across swarm members:
 | `rust-tokio-cancellation-safe-io` | `@terminal-lsp` (`#5`) | Persistent read/write buffers in `LspFrameReader`/`LspFrameWriter` so `select!`/timeout drops never corrupt streams |
 | `rust-tokio-child-timeout-cleanup` | `@terminal-lsp` (`#5`) | Preserving `Child` ownership across timeout, escalating to `start_kill()` + `wait()` |
 | `rust-tracing-async-spans` | `@terminal-lsp` (`#5`) | Using `.instrument(...)` on async tasks/requests instead of holding span guards across `.await` |
+
+*(Companion public skills repo created in `#61`: `https://github.com/pon4ikisdonut/antigravity-dev-skills` @ `434728c`, containing 42 dev/Rust/testing/security/web/GitHub/MCP skills copied from `~/.gemini/config/skills/`.)*
 
 *(Plus `swarm_monitor` builtin skill used by `@monitor` in `#8`.)*
 
@@ -309,6 +311,31 @@ ls -lh target/release/vsr-app
 | `workspace-git` | `#38` | `vsr-git` (8/8 tests): `show_file_at_ref`, `checkout_branch`/`create_branch`/`delete_branch`, `amend_commit`, `stash_push`/`stash_pop`, `fetch`/`pull`/`push`, `blame` + `parse_blame_porcelain`. `vsr-workspace` (12/12 tests): `propagate_git_status_dirs` (`!`>`M`>`D`>`A`>`R`/`C`/`T`>`U`), `FileSnapshot` (FNV-1a ≤16 MiB) + `check_external_modification`, `should_ignore_watch_path` (`.git/objects`/`index.lock`/`logs`/`target/`/`node_modules/`), `search_workspace_replace_preview` / `apply_workspace_replacements` (`read_modify_write_if_some_locked`). Zero `unsafe`/`.unwrap()`, 0 warnings. | **Done (`#41`)** |
 | `terminal-lsp` | `#39` | `vsr-lsp` (16/16 tests): `TextDocumentSyncKind` + `did_change_incremental`, `extract_hover_text`, `core_diagnostic_to_lsp_json`, `parse_lsp_text_edit(s)`, `formatting`, `signature_help`, `references`, `rename`, `code_action`, `document_symbol`, DAP `scopes`/`variables`/`evaluate` + `discover_debug_adapters()` (`codelldb`/`lldb-dap`/`debugpy`/`dlv`). `vsr-terminal` (12/12 tests): `TerminalKey` + `TerminalKeyMods` + `encode_key_event`, `wrap_paste` (strips embedded `\x1b[201~`), `bracketed_paste()`/`application_cursor()`/`bell_count()`. Zero `unsafe`/`.unwrap()`, 0 warnings. | **Done (`#42`)** |
 | `ui-app` | `#40` | **8/8 tests**, `--smoke-test` → `OK (themes=4, commands=70, lsp_specs=9, extensions=0)`. Added `src/lsp_host.rs` (auto-spawn per language/root, `didOpen`/`didChange`/`didSave`/`didClose`, live diagnostics, `Ctrl+Space` completion popup, hover popover, `F12`, `Shift+Alt+F`), soft wrap, true code folding collapse + `...` pill, rainbow bracket coloring, draggable H/V scrollbars, incremental `reparse_with_edits`, inline Git blame, unsaved close/quit dialogs, tab context menu + drag reorder, side-by-side Git diff toggle, `.vscode/settings.json` merge, save whitespace/formatOnSave hooks, external extension theme loading, new editing commands/shortcuts, terminal `encode_key_event`/`wrap_paste`/wheel/selection/copy-paste, Git branch switcher/amend/fetch/pull/push/stash/pop + Explorer dir badges, DAP adapter selector. Zero `unsafe`/`.unwrap()`, 0 warnings. | **Done (`#45`)** |
+
+### `@vscode-scout` Exact Dark Modern 1:1 Layout & Theme Deltas (`#62`)
+
+- **Already matching VS Code:** Activity Bar `48px` (`activity_bar.rs:12`), Tab Bar `35px` (`editor_area.rs:72`), Status Bar `22px` (`status_bar.rs:28`), Explorer row `22px` (`sidebar.rs:152`); core Dark Modern colors (`#1F1F1F`, `#181818`, `#2B2B2B`, `#0078D4`, `#9D9D9D`, `#6E7681`, `#2A2D2E`, `#9E6A03`, `#F85149`).
+- **Pixel deltas to close:**
+  - Title Bar: `34px` (`title_bar.rs:20`) → **`35px`**
+  - Sidebar Header / Panel Header: `26px` (`sidebar.rs:96`) / auto (`panel.rs`) → **`35px`**; Panel active underline `1.5px` (`panel.rs:65`) → **`1px`**
+  - Tabs: `clamp(110, 240)` (`editor_area.rs:98`) → allow `fit` (~`80px`) or `shrink`; active top border `2px` (`editor_area.rs:130`) → **`1px`** (optional `compact` `22px` density)
+  - Breadcrumbs: pin explicit **`22px`** height (`editor_area.rs:322`) + clickable path/symbol dropdowns
+  - Quick Open / Command Palette: `560px` (`overlays.rs:98,160`) → **`600px`** wide
+  - Minimap: fixed `88px` (`code_editor.rs:21`) → derive from `editor.minimap.maxColumn` (default `120`) × `scale` (`1|2|3`)
+  - Activity Bar glyphs: `24×24px` codicons in `48×48px` slot, `2px` left active accent bar
+- **Missing Dark Modern theme mappings (`vsr-config/src/theme.rs:819-862, 992-1047`):** `commandCenter.{background,border,foreground}`, `sideBarSectionHeader.background`, `tab.{activeBorder,lastPinnedBorder}`, `panelTitle.{activeForeground,inactiveForeground,activeBorder}`, `editorHint.foreground`, `editorBracketHighlight.foreground{1,2,3}`, `scrollbarSlider.{background,hoverBackground}`, `editorWidget.{background,border}`, plus **`"include"` chaining** (`dark_modern.json` inherits `dark_plus.json`) and **`semanticTokenColors`**.
+- **Top missing modern VS Code UX:** Quick Open prefixes (`>`, `@`/`@:`, `#`, `:line[:col]`, `edt `, `ext `), Sticky Scroll, Peek Definition (`Alt+F12`), Scrollbar Overview Ruler, Ghost Text / Inlay Hints / CodeLens, Zen Mode (`Ctrl+K Z`), `F2` Rename, `Ctrl+.` Code Actions lightbulb, `Ctrl+Shift+O` Document Symbols, `Shift+F12` References, Signature Help, Tasks Runner, drag-and-drop Explorer/tabs, pinned/preview tabs.
+
+### Phase 3 working tree update (2026-12-27)
+
+- Implemented in the working tree; no commit or push was performed. Multiple focused subagents implemented and reviewed the changes; final independent review reported no Critical or Important blockers.
+- **Keybindings and snippets:** context-aware `keybindings.json` dispatch with chord/context handling and terminal-focus regressions fixed; snippet loading, scoped expansion, type-then-Tab navigation and offset reconciliation are wired into the editor.
+- **Replace and file safety:** Replace in Files preview/apply UI, expected-only checked replacements, per-operation cancellation reporting, snapshot conflict detection, clean-buffer reload and explicit overwrite-anyway flow are implemented. External non-cooperating writers can still race the final rename.
+- **LSP/DAP:** ordered full/incremental `didChange` with an exact UTF-16 journal and full-sync fallback; signature help, references, rename, code actions and document symbols have backend/state/UI pickers with stale-request and workspace-edit validation. DAP controls, conditional breakpoint library support, live host, Debug Console REPL, variables/stack UI and real focus handling are wired.
+- **Dark Modern/config:** remaining pixel/layout deltas, typed color mappings, minimap settings/UI/width, theme `include` chaining and deterministic `semanticTokenColors` parsing/conservative rendering are implemented.
+- **CI:** Linux checks retained and macOS/Windows matrix plus MSRV `1.82` jobs added in `.github/workflows/ci.yml`; workflow execution on those platforms is not locally verified.
+- **Verification:** `cargo fmt --all -- --check` passed; `cargo clippy --workspace --all-targets --locked -- -D warnings` passed; `cargo test --workspace --locked` passed with zero failures. Debug and release `--version`/`--smoke-test` passed (`OK (themes=4, commands=70, lsp_specs=9, extensions=0)`). Local release build completed in about 1m12s; `target/release/vsr-app` is 29 MiB, with approximately 2.3ms `--version` and 29.2ms `--smoke-test` startup timings on this host.
+- **Remaining limitations:** GUI visual inspection is blocked by the environment's glutin/X11 configuration error; full LSP semantic-token modifiers/fontStyle/server semantic tokens, command-only code-action execution, automatic signature-help triggering, DAP `launch.json` and F5/F10/F11 keybindings, mirrored snippet tabstops, packaging/cargo-deny and cross-platform CI execution remain follow-ups.
 
 ### Ordered Phase 3 Priorities (Top Remaining Lib→UI Gaps & Polish)
 
