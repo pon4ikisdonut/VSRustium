@@ -535,10 +535,8 @@ fn mark_consumed(events: &[Event], consumed: &mut [bool], index: usize) {
         return;
     }
     consumed[index] = true;
-    // egui-winit emits no paired text for Ctrl/Cmd. Text immediately after
-    // such a shortcut belongs to the next edit, even without a key release.
-    if matches!(events.get(index), Some(Event::Key { modifiers, .. })
-        if !(modifiers.command || modifiers.ctrl || modifiers.mac_cmd))
+    if matches!(events.get(index), Some(Event::Key { key, modifiers, .. })
+        if input_queue::can_emit_text(*key, *modifiers))
         && matches!(events.get(index + 1), Some(Event::Text(_)))
     {
         consumed[index + 1] = true;

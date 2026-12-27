@@ -26,6 +26,7 @@ impl OrderedInput {
         let mut released = false;
         while let Some(event) = self.pending.front() {
             let mut submit = false;
+            let mut paired_text = false;
             match event {
                 Event::PointerButton { pressed, .. } => {
                     if keyboard || (pointer && *pressed) {
@@ -36,13 +37,25 @@ impl OrderedInput {
                 }
                 Event::PointerMoved(_) if released => break,
                 Event::Key { key, pressed: true, modifiers, .. } => {
-                    if pointer || (keyboard && starts_shortcut(*key, *modifiers, bindings)) {
+                    let bound = key_event_specs(*key, *modifiers)
+                        .iter()
+                        .any(|spec| has_rule_or_prefix(bindings, std::slice::from_ref(spec)));
+                    if pointer
+                        || (keyboard
+                            && (bound
+                                || modifiers.ctrl
+                                || modifiers.command
+                                || modifiers.alt
+                                || modifiers.mac_cmd))
+                    {
                         break;
                     }
                     keyboard = true;
-                    // Accepting a file or dismissing an overlay transfers text
-                    // focus. Give the current widget the key before typing on.
-                    submit = matches!(key, Key::Enter | Key::Escape);
+                    // A shortcut can create a TextEdit (e.g. Quick Open). It
+                    // needs a layout pass to receive focus before typing starts.
+                    // Enter and Escape can return focus to a different document.
+                    submit = bound || matches!(key, Key::Enter | Key::Escape);
+                    paired_text = bound && can_emit_text(*key, *modifiers);
                 }
                 Event::Text(_) | Event::Paste(_) | Event::Cut | Event::Copy | Event::Ime(_) => {
                     if pointer {
@@ -54,6 +67,11 @@ impl OrderedInput {
             }
             input.events.push(self.pending.pop_front().unwrap());
             if submit {
+                // Keep a printable user binding with its own character. This
+                // also preserves the input if its when-clause is inactive.
+                if paired_text && matches!(self.pending.front(), Some(Event::Text(_))) {
+                    input.events.push(self.pending.pop_front().unwrap());
+                }
                 break;
             }
         }
@@ -81,14 +99,9 @@ impl OrderedInput {
     }
 }
 
-// Keep ordinary typing in one frame. Include unmodified user bindings and
-// legacy Ctrl/Alt shortcuts even if their focus conditions change this frame.
-fn starts_shortcut(key: Key, mods: Modifiers, bindings: &KeybindingMatcher) -> bool {
-    mods.ctrl
-        || mods.command
-        || mods.alt
-        || mods.mac_cmd
-        || key_event_specs(key, mods)
-            .iter()
-            .any(|spec| has_rule_or_prefix(bindings, std::slice::from_ref(spec)))
+// egui-winit omits text for Ctrl/Cmd and non-printable keys. An immediately
+// following Text event in those cases is the next edit, not part of the key.
+pub(super) fn can_emit_text(key: Key, mods: Modifiers) -> bool {
+    !(mods.ctrl || mods.command || mods.mac_cmd)
+        && (matches!(key, Key::Space | Key::Minus | Key::Quote) || key.symbol_or_name().len() == 1)
 }

@@ -26,6 +26,8 @@ Workspace replacement uses a single line-based preview across all roots. Keep th
 
 Global shortcuts run before editor widgets. The raw input queue separates preceding edits from a later command or pointer click and defers a native close until the queue drains. Keep the desktop test that suspends only its own editor while typing into two groups. It reproduced a misplaced edit and a stale save that intermittent, normally paced runs missed.
 
+Quick Open needs a layout pass for its text field before the query arrives. Test Ctrl+P, the entire filename, Enter and the first character together. The saved text and checkpoint must belong to the selected file even when all four arrive before the next frame.
+
 The Search sidebar uses workspace names for display only. Duplicate names have an ordinal. Keep the original absolute paths as click and replacement targets. Preview offsets are cached by generation and change index. A Unicode edit beyond the first screen and a stale second folder are important regression cases.
 
 ## First ten minutes in a new checkout

@@ -117,14 +117,25 @@ fn batched_custom_binding_sees_the_text_before_it() -> anyhow::Result<()> {
     run_batch(
         &mut app,
         &ctx,
-        vec![
-            Event::Text("replace".into()),
-            key_event(Key::F3, true),
-            key_event(Key::F3, false),
-            Event::Text("result".into()),
-        ],
+        vec![Event::Text("replace".into()), key_event(Key::F3, true), Event::Text("result".into())],
     );
     assert_eq!(app.state.active_doc().unwrap().buffer.text(), "result");
+    app.state.keybindings.extend_from_jsonc(
+        r#"[{"key":"q","command":"editor.action.selectAll","when":"editorTextFocus"},{"key":"w","command":"undo","when":"terminalFocus"}]"#,
+    )?;
+    run_batch(
+        &mut app,
+        &ctx,
+        vec![
+            key_event(Key::Q, true),
+            Event::Text("q".into()),
+            key_event(Key::Q, false),
+            key_event(Key::W, true),
+            Event::Text("w".into()),
+            key_event(Key::W, false),
+        ],
+    );
+    assert_eq!(app.state.active_doc().unwrap().buffer.text(), "w");
     Ok(())
 }
 
@@ -168,12 +179,14 @@ fn quick_open_does_not_take_text_typed_after_enter() -> anyhow::Result<()> {
     let sibling = root.path().join("sibling.txt");
     std::fs::write(&sibling, "original")?;
     let file = app.state.open_file(&sibling).unwrap();
-    app.state.new_untitled_tab();
-    run_batch(&mut app, &ctx, vec![shortcut(Key::P)]);
+    let other = root.path().join("other.txt");
+    std::fs::write(&other, "other")?;
+    app.state.open_file(&other).unwrap();
     run_batch(
         &mut app,
         &ctx,
         vec![
+            shortcut(Key::P),
             Event::Text("sibling".into()),
             key_event(Key::Enter, true),
             key_event(Key::Enter, false),
@@ -183,6 +196,7 @@ fn quick_open_does_not_take_text_typed_after_enter() -> anyhow::Result<()> {
         ],
     );
     assert_eq!(app.state.overlay, Overlay::None);
+    assert_eq!(std::fs::read_to_string(&other)?, "other");
     assert_eq!(app.state.active_tab, Some(file));
     assert_eq!(std::fs::read_to_string(&sibling)?, "xoriginal");
     Ok(())
@@ -236,6 +250,8 @@ fn batched_close_waits_for_edits_and_prompts_when_hot_exit_is_disabled() -> anyh
     assert!(matches!(app.state.overlay, Overlay::None));
     // Newly arriving text follows the previously queued select-all and edit.
     frame(&mut app, egui::RawInput { events: vec![Event::Text("!".into())], ..Default::default() });
+    assert!(matches!(app.state.overlay, Overlay::None));
+    frame(&mut app, egui::RawInput::default());
     assert_eq!(app.state.active_doc().unwrap().buffer.text(), "draft!");
     assert!(matches!(app.state.overlay, Overlay::ConfirmQuit));
     assert!(!app.state.should_quit);

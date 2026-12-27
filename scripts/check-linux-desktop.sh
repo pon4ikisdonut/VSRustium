@@ -149,12 +149,14 @@ with tempfile.TemporaryDirectory(prefix="vsr-desktop-") as temp:
         # Open a second file in a right-hand editor. The first file has a
         # Unicode name and a BOM. The second uses plain UTF-8 with LF.
         key("ctrl+2")
-        key("ctrl+p")
-        xdo("type", "--delay", 30, "sibling")
-        time.sleep(0.3)
-        key("Return")
-        wait_for(proc, lambda: backups(profile, sibling) == [],
-                 "Quick Open added the second document to this workspace")
+        with queued_input(proc):
+            key("ctrl+p")
+            xdo("type", "--delay", 30, "sibling.txt")
+            key("Return")
+            xdo("type", "--delay", 25, "new ")
+        wait_for(proc, lambda: backups(profile, sibling) == ["new independent\n"]
+                 and backups(profile, target) == [],
+                 "Quick Open routed immediate typing to the selected file")
         with queued_input(proc):
             prefix("right ")
             key("ctrl+1")
@@ -162,12 +164,12 @@ with tempfile.TemporaryDirectory(prefix="vsr-desktop-") as temp:
             key("ctrl+s")
         check_files(proc, "left rescued edited ", b"independent\n",
                     "Ctrl+1 and Save wrote the left document only")
-        wait_for(proc, lambda: backups(profile, sibling) == ["right independent\n"]
+        wait_for(proc, lambda: backups(profile, sibling) == ["right new independent\n"]
                  and backups(profile, target) == [],
                  "queued typing stayed in the right draft after saving the left file")
         key("ctrl+2")
         key("ctrl+s")
-        check_files(proc, "left rescued edited ", b"right independent\n",
+        check_files(proc, "left rescued edited ", b"right new independent\n",
                     "Ctrl+2 and Save wrote the right document only")
         # Click the physical panes to exercise the same routing as the keyboard.
         for x, edit in [(515, "one "), (1090, "two ")]:
@@ -175,6 +177,6 @@ with tempfile.TemporaryDirectory(prefix="vsr-desktop-") as temp:
             prefix(edit)
         key("ctrl+k")
         key("s")
-        check_files(proc, "one left rescued edited ", b"two right independent\n",
+        check_files(proc, "one left rescued edited ", b"two right new independent\n",
                     "mouse clicks kept both panes in place and Save All wrote both documents")
 PY
