@@ -24,6 +24,8 @@ The old Phase 2/3 ownership lists, stale task numbers and old test counts have b
 
 Workspace replacement uses a single line-based preview across all roots. Keep the snapshots from the same reads, the global line and memory limits and the under-lock check at apply. Verify mixed line endings, zero-width matches, captures and a changed second root when modifying this code.
 
+The Search sidebar uses workspace names for display only. Duplicate names have an ordinal. Keep the original absolute paths as click and replacement targets. Preview offsets are cached by generation and change index. A Unicode edit beyond the first screen and a stale second folder are important regression cases.
+
 ## First ten minutes in a new checkout
 
 Clone once if needed. Run subsequent commands from the repository root. Inspect local changes before syncing an existing clone. Preserve unrelated edits and user files.

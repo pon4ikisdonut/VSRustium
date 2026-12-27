@@ -22,6 +22,7 @@ Estimated non-AI workflow coverage is **67.5%**, up **15 percentage points** fro
 
 ### Interface and tools
 
+- Search and replacement previews show the workspace folder beside each file. Long previews show the first change, including spaces and tabs. Expand **Skipped files** to inspect affected paths and reasons.
 - The profile picker uses the theme’s selected text color and keeps the reminder about unsaved edits visible at narrow widths.
 - Use Ctrl+1 and Ctrl+2 to focus the left or right editor. Ctrl+2 creates the second pane when needed. Choose View → Editor Layout → Join All Editor Groups to keep both tabs in a single view.
 - Pin enclosing scopes in the editor and parent folders in Explorer with Sticky Scroll. Click a pinned line to go to its declaration. Adjusted active-line contrast and profile selection at small window sizes.

@@ -2,7 +2,7 @@ use std::collections::BTreeSet;
 use std::path::Path;
 
 use egui::{text::LayoutJob, Align2, FontId, Key, Response, TextEdit, TextFormat, UiBuilder};
-use vsr_workspace::{ReplacePreview, SearchResult};
+use vsr_workspace::SearchResult;
 
 use super::{
     controls, explorer_button, header_bar, icons, vec2, BTreeMap, Overlay, PathBuf, Rect, RichText,
@@ -10,6 +10,8 @@ use super::{
 };
 use crate::state::WorkspaceSearchState;
 use crate::theme::ThemePalette;
+
+mod labels;
 
 #[derive(Clone, Default)]
 struct SearchView {
@@ -19,6 +21,7 @@ struct SearchView {
     confirm_generation: Option<u64>,
     applying: bool,
     selected: Option<(PathBuf, usize)>,
+    offsets: labels::PreviewOffsets,
 }
 
 pub(super) fn show_search(state: &mut VsrAppState, ui: &mut Ui) {
@@ -207,7 +210,8 @@ pub(super) fn show_search(state: &mut VsrAppState, ui: &mut Ui) {
         } else {
             let count: usize = search.replace_preview.iter().map(|r| r.replacement_count).sum();
             let message = format!(
-                "Write the {count} previewed replacement(s) for “{}” to disk? Files changed since preview will be skipped.",
+                "Apply {} for “{}”? Files changed since preview will be skipped.",
+                labels::quantity(count, "replacement"),
                 search.query
             );
             if let Some(confirmed) = controls::confirmation(ui, &p, "Replace All", &message) {
@@ -286,7 +290,7 @@ fn icon(
 enum Row<'a> {
     File(&'a Path, usize),
     Match(&'a SearchResult),
-    Change(&'a ReplacePreview, bool),
+    Change(usize, bool),
 }
 
 fn results(
@@ -300,10 +304,10 @@ fn results(
     let replacing = search.show_replace && !search.replace_preview.is_empty();
     let mut groups = BTreeMap::<&Path, Vec<Row<'_>>>::new();
     if replacing {
-        for change in &search.replace_preview {
+        for (index, change) in search.replace_preview.iter().enumerate() {
             let group = groups.entry(&change.path).or_default();
-            group.push(Row::Change(change, false));
-            group.push(Row::Change(change, true));
+            group.push(Row::Change(index, false));
+            group.push(Row::Change(index, true));
         }
     } else if !search.running && search.error.is_none() && !search.query.is_empty() {
         for hit in &search.summary.results {
@@ -319,7 +323,7 @@ fn results(
             .map(|r| match r {
                 Row::Match(hit) if hit.match_count == 0 => hit.match_ranges.len().max(1),
                 Row::Match(hit) => hit.match_count,
-                Row::Change(change, true) => change.replacement_count,
+                Row::Change(index, true) => search.replace_preview[*index].replacement_count,
                 _ => 0,
             })
             .sum::<usize>();
@@ -384,18 +388,7 @@ fn results(
                     p.side_bar_fg,
                 );
                 rect.min.x += 26.0;
-                let rel = state
-                    .workspace_root
-                    .as_ref()
-                    .and_then(|r| path.strip_prefix(r).ok())
-                    .unwrap_or(path);
-                controls::file_label(
-                    ui,
-                    p,
-                    controls::count_badge(ui, p, rect, count),
-                    rel,
-                    p.side_bar_fg,
-                );
+                labels::file(ui, state, controls::count_badge(ui, p, rect, count), path);
                 if resp.on_hover_text(path.display().to_string()).clicked()
                     && !view.collapsed.remove(path)
                 {
@@ -408,17 +401,21 @@ fn results(
                 Row::Match(hit) => {
                     (&hit.path, hit.line, hit.column, match_label(p, hit, rect.width()))
                 }
-                Row::Change(change, new) => {
+                Row::Change(index, new) => {
+                    let change = &search.replace_preview[index];
+                    let offset = view.offsets.for_line(search.replace_generation, index, change);
                     let (sign, color, text) = if new {
                         ("+", p.git_added, &change.new_line)
                     } else {
                         ("−", p.git_deleted, &change.old_line)
                     };
-                    let job = LayoutJob::simple_singleline(
-                        format!("{sign} {}", text.trim().chars().take(128).collect::<String>()),
+                    let mut job = LayoutJob::simple_singleline(
+                        format!("{sign} {}", labels::excerpt(text, offset, rect.width())),
                         FontId::monospace(12.0),
                         color,
                     );
+                    job.wrap =
+                        egui::text::TextWrapping::truncate_at_width((rect.width() - 54.0).max(1.0));
                     (&change.path, change.line, 1, job)
                 }
                 Row::File(..) => continue,
@@ -480,24 +477,72 @@ fn replace_status(ui: &mut Ui, search: &WorkspaceSearchState, p: &ThemePalette) 
             applied.results.iter().filter(|r| matches!(r.outcome, Modified(_) | Deleted)).count();
         let errors = applied.results.iter().filter(|r| matches!(r.outcome, Error(_))).count();
         let mut parts = vec![format!(
-            "Replaced {} occurrence(s) in {} file(s)",
-            applied.replacements_applied, applied.files_modified
+            "Replaced {} in {}",
+            labels::quantity(applied.replacements_applied, "occurrence"),
+            labels::quantity(applied.files_modified, "file")
         )];
         if applied.cancelled {
             parts.push("cancelled".to_owned());
         }
         if conflicts > 0 {
-            parts.push(format!("{conflicts} conflict(s)"));
+            parts.push(labels::quantity(conflicts, "conflict"));
         }
         if errors > 0 {
-            parts.push(format!("{errors} error(s)"));
-        }
-        if applied.cancelled || (applied.files_modified > 0 && conflicts + errors > 0) {
-            parts.push("partial apply".to_owned());
+            parts.push(labels::quantity(errors, "error"));
         }
         let color =
             if conflicts + errors > 0 || applied.cancelled { p.warning_fg } else { p.muted_fg };
-        ui.label(RichText::new(parts.join(" — ")).size(12.0).color(color));
+        ui.label(RichText::new(parts.join(" · ")).size(12.0).color(color));
+        if conflicts + errors > 0 {
+            ui.collapsing(RichText::new("Skipped files").size(12.0).color(p.side_bar_fg), |ui| {
+                // Keep every conflict inspectable without laying out thousands
+                // of paths in a narrow sidebar or relying on a hover timeout.
+                let skipped = applied
+                    .results
+                    .iter()
+                    .filter_map(|item| {
+                        let reason = match &item.outcome {
+                            Modified(_) => "Changed since preview",
+                            Deleted => "Deleted since preview",
+                            Error(message) => message.as_str(),
+                            _ => return None,
+                        };
+                        Some((&item.path, reason))
+                    })
+                    .collect::<Vec<_>>();
+                let id = ui.id().with(("skipped-file", search.replace_generation));
+                let mut index =
+                    ui.data(|d| d.get_temp::<usize>(id)).unwrap_or(0).min(skipped.len() - 1);
+                if skipped.len() > 1 {
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 4.0;
+                        if ui.small_button("‹").clicked() {
+                            index = (index + skipped.len() - 1) % skipped.len();
+                        }
+                        ui.label(format!("{} / {}", index + 1, skipped.len()));
+                        if ui.small_button("›").clicked() {
+                            index = (index + 1) % skipped.len();
+                        }
+                    });
+                    ui.data_mut(|d| d.insert_temp(id, index));
+                }
+                let (path, reason) = skipped[index];
+                ScrollArea::vertical().id_salt((id, index)).max_height(110.0).show(ui, |ui| {
+                    ui.add(
+                        egui::Label::new(RichText::new(reason).size(12.0).color(p.warning_fg))
+                            .wrap(),
+                    );
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(path.display().to_string())
+                                .size(12.0)
+                                .color(p.side_bar_fg),
+                        )
+                        .wrap(),
+                    );
+                });
+            });
+        }
     } else if !search.replace_preview.is_empty() {
         ui.label(RichText::new("Preview changes").size(12.0).color(p.muted_fg));
     }
