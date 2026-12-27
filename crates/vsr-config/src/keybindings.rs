@@ -181,6 +181,16 @@ impl KeybindingMatcher {
             ("ctrl+o", "workbench.action.files.openFile", None),
             ("ctrl+k ctrl+o", "workbench.action.files.openFolder", Some("!terminalFocus")),
             ("ctrl+k s", "workbench.action.files.saveAll", Some("!terminalFocus")),
+            (
+                "ctrl+1",
+                "workbench.action.focusFirstEditorGroup",
+                Some("!terminalFocus && !overlayVisible"),
+            ),
+            (
+                "ctrl+2",
+                "workbench.action.focusSecondEditorGroup",
+                Some("!terminalFocus && !overlayVisible"),
+            ),
             ("ctrl+k ctrl+w", "workbench.action.closeAllEditors", Some("!terminalFocus")),
             ("ctrl+k u", "workbench.action.closeSavedEditors", Some("!terminalFocus")),
             ("ctrl+n", "workbench.action.files.newUntitledFile", None),

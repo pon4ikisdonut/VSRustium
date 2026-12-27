@@ -14,10 +14,26 @@ impl VsrAppState {
         }
     }
 
-    pub(super) fn join_editors(&mut self) {
+    pub(crate) fn join_editors(&mut self) {
         self.secondary_tab = None;
         self.right_pane_active = false;
         self.split_editor = false;
+    }
+
+    /// A request for the right group creates a second view only once. Later
+    /// requests keep the two tabs in place and transfer keyboard focus.
+    pub(crate) fn focus_group(&mut self, right: bool) {
+        let Some(id) = self.active_tab else { return };
+        if right && !self.split_editor {
+            self.toggle_split();
+        }
+        if right != self.right_pane_active {
+            self.focus_other_pane();
+        } else {
+            self.find_bar.open = false;
+            self.find_bar.request_focus = false;
+            self.select_tab(id);
+        }
     }
 
     /// Return the visible tabs in screen order, independently of keyboard focus.

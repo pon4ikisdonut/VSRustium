@@ -103,6 +103,8 @@ with tempfile.TemporaryDirectory(prefix="vsr-desktop-") as temp:
     def contents(prefix):
         return (prefix + "example\r\nпривет, 世界\r\n").encode("utf-8-sig")
 
+    sibling = work / "sibling.txt"
+    sibling.write_bytes(b"independent\n")
     target.write_bytes(contents(""))
     with editor(root, profile, target) as proc:
         prefix("edited ")
@@ -120,4 +122,35 @@ with tempfile.TemporaryDirectory(prefix="vsr-desktop-") as temp:
         wait_for(proc, lambda: target.read_bytes() == contents("rescued edited "),
                  "opening the folder restored the edit into the correct document")
         wait_for(proc, lambda: backups(profile, target) == [], "saved document cleared its backup")
+
+        # Open a second file in a right-hand editor. The first file has a
+        # Unicode name and a BOM. The second uses plain UTF-8 with LF.
+        key("ctrl+2")
+        key("ctrl+p")
+        xdo("type", "--delay", 30, "sibling")
+        time.sleep(0.3)
+        key("Return")
+        wait_for(proc, lambda: backups(profile, sibling) == [],
+                 "Quick Open added the second document to this workspace")
+        prefix("right ")
+        key("ctrl+1")
+        prefix("left ")
+        key("ctrl+s")
+        wait_for(proc, lambda: target.read_bytes() == contents("left rescued edited "),
+                 "Ctrl+1 and Save wrote the left document only")
+        if sibling.read_bytes() != b"independent\n":
+            raise RuntimeError("Saving the left editor also changed its neighbor")
+        key("ctrl+2")
+        key("ctrl+s")
+        wait_for(proc, lambda: sibling.read_bytes() == b"right independent\n",
+                 "Ctrl+2 and Save wrote the right document only")
+        # Click the physical panes to exercise the same routing as the keyboard.
+        for x, edit in [(515, "one "), (1090, "two ")]:
+            xdo("mousemove", "--window", xdo("getwindowfocus"), x, 116, "click", "1")
+            prefix(edit)
+        key("ctrl+k")
+        key("s")
+        wait_for(proc, lambda: target.read_bytes() == contents("one left rescued edited ")
+                 and sibling.read_bytes() == b"two right independent\n",
+                 "mouse clicks kept both panes in place and Save All wrote both documents")
 PY

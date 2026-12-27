@@ -85,7 +85,7 @@ Set `"update.mode": "manual"` in **User** settings for on-demand checks or `"non
 
 **Test Explorer** — Use the activity bar or **Terminal → Test Explorer**. Choose Cargo, Python unittest, pytest or Node.js, check the active folder and interpreter, and confirm trust before running project code. Cargo and Python discovery can run project code. Install pytest in the selected Python environment. Cargo package and target names distinguish identically named Rust tests. Expand the tree, filter, run a test or a group, or rerun failures even when hidden by the filter. Double-click to visit a source location. Failures with a location also appear in Problems. The last eight summaries are kept until the folder or provider changes.
 
-For **JS / TS · node:test**, install Node.js 22.18+ with built-in TypeScript support. Discovery uses Tree-sitter to find literal `test` and `it` calls in conventional test files importing `node:test`, including nested `describe` and `suite` groups. **Auto Discover** refreshes the visible tree after saved file changes using the workspace watcher. Static discovery runs without executing project code. If file notifications are unavailable, use **Discover**. **Run All** can also find dynamic cases. Files and groups distinguish identical names. Duplicates within a group are combined. Jest, Vitest, custom loaders and TypeScript syntax requiring a compiler transform are unsupported.
+For **JS / TS · node:test**, install Node.js 22.18+ with built-in TypeScript support. Discovery uses Tree-sitter to find literal `test` and `it` calls in conventional test files importing `node:test`, including nested `describe` and `suite` groups. **Auto Discover** refreshes the visible tree after saved file changes using the workspace watcher. **Discover** scans saved files on demand even when Auto Discover is off. Neither scan executes project code. **Run Group** includes nested suites. **Run All** can find dynamic cases. Results for locally declared dynamic tests survive a refresh while their source file is unchanged. Rerun after editing dependencies. Files and groups distinguish identical names. Duplicates within a group are combined. Jest, Vitest, custom loaders and TypeScript syntax requiring a compiler transform are unsupported.
 
 **Debug a Python test** — Install `debugpy-adapter` on PATH. Select one discovered local unittest or pytest case, choose **Debug Test**, check the folder, exact test ID, Python executable and adapter, then choose **Start Debugging**. Save the source first. Parameters are part of the selection. Container runs and other providers cannot use this action.
 
@@ -144,6 +144,7 @@ Use the Settings JSON editor to override individual workbench colors. Global val
 
 - **Navigate a project.** Open a folder, reveal the active file in Explorer, browse symbols in Outline and see file history in Git Timeline. In Quick Open, type a filename followed by `:line:column` to jump to a location. Use `>` for commands, `@` for document symbols, `:` for a line number or `edt ` for open tabs.
 - **Edit code.** Use multiple cursors, folding, soft wrap, bracket matching, snippets and grouped undo. The minimap previews the document. The overview ruler marks search hits, changes and diagnostics. The status bar lets you change indentation, language mode, UTF-8 BOM and line endings.
+- **Edit two files side by side.** Press `Ctrl+2` for a second view, then use `Ctrl+P` to open a different document there. Click a pane or press `Ctrl+1` or `Ctrl+2` before editing. `Ctrl+S` saves the selected file. `Ctrl+K S` saves both and asks for a destination for each untitled draft. **View → Editor Layout → Join All Editor Groups** keeps both tabs. The two panes share a tab bar. Two views of the same file share the cursor and scrolling.
 - **Search and replace.** Search the current file or the workspace with case, whole-word and regular expression options. Workspace searches match one line at a time. Replace All writes only the reviewed rows, skips files changed after preview and preserves line endings. Narrow the search if the preview exceeds 5,000 matching lines or 32 MiB of text across all folders.
 - **Work with Git.** Review side-by-side diffs and inline blame, stage or discard changes, commit or amend, switch branches, stash, fetch, pull and push using the local Git CLI.
 - **Run commands.** Open multiple PTY terminals, split a terminal or maximize the panel. Filter Problems, Output and Debug Console entries.
@@ -304,6 +305,8 @@ Place `.json` or `.code-snippets` files in the snippets directory before startin
 | Explorer / Search / Source Control | `Ctrl+Shift+E` / `Ctrl+Shift+F` / `Ctrl+Shift+G` |
 | Run and Debug / Extensions / Problems | `Ctrl+Shift+D` / `Ctrl+Shift+X` / `Ctrl+Shift+M` |
 | Save / save all | `Ctrl+S` / `Ctrl+K S` |
+| Toggle split view | `Ctrl+\` |
+| Focus the first / second editor group | `Ctrl+1` / `Ctrl+2` |
 | Find / replace in editor | `Ctrl+F` / `Ctrl+H` |
 | Toggle line / block comment | `Ctrl+/` / `Ctrl+Shift+A` |
 | Go to the beginning or end of the document | `Ctrl+Home` / `Ctrl+End`, add `Shift` to select |

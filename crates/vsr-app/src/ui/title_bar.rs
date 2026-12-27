@@ -178,7 +178,23 @@ const MENUS: &[(&str, Key, &[Item])] = &[
             Command("Command Palette...", "workbench.action.showCommands", "Ctrl+Shift+P"),
             Separator,
             Submenu("Appearance", APPEARANCE),
-            Submenu("Editor Layout", &[Command("Split Right", SPLIT, "Ctrl+\\")]),
+            Submenu(
+                "Editor Layout",
+                &[
+                    Command("Split Right", SPLIT, "Ctrl+\\"),
+                    Command(
+                        "Focus First Editor Group",
+                        "workbench.action.focusFirstEditorGroup",
+                        "Ctrl+1",
+                    ),
+                    Command(
+                        "Focus Second Editor Group",
+                        "workbench.action.focusSecondEditorGroup",
+                        "Ctrl+2",
+                    ),
+                    Command("Join All Editor Groups", "workbench.action.joinAllGroups", ""),
+                ],
+            ),
             Separator,
             Command("Explorer", "workbench.view.explorer", "Ctrl+Shift+E"),
             Command("Search", "workbench.view.search", "Ctrl+Shift+F"),
@@ -657,7 +673,10 @@ fn show_items(
                     | "actions.find" => state.active_doc().is_some(),
                     "workbench.action.closeActiveEditor"
                     | "workbench.action.closeAllEditors"
+                    | "workbench.action.focusFirstEditorGroup"
+                    | "workbench.action.focusSecondEditorGroup"
                     | SPLIT => !state.tabs.is_empty(),
+                    "workbench.action.joinAllGroups" => state.split_editor,
                     "workbench.action.files.saveAll" => state.has_dirty_tabs(),
                     _ => true,
                 };

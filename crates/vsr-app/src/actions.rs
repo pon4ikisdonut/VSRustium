@@ -153,6 +153,17 @@ pub fn execute_command(state: &mut VsrAppState, ctx: &Context, command_id: &str)
             ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(state.full_screen));
         }
         "workbench.action.splitEditor" => state.toggle_split(),
+        "workbench.action.focusFirstEditorGroup" | "workbench.action.focusSecondEditorGroup" => {
+            ctx.memory_mut(|memory| memory.stop_text_input());
+            state.focus_group(command_id == "workbench.action.focusSecondEditorGroup");
+        }
+        "workbench.action.joinAllGroups" => {
+            if state.split_editor {
+                ctx.memory_mut(|memory| memory.stop_text_input());
+                state.join_editors();
+                state.focus_group(false);
+            }
+        }
         "workbench.action.zoomIn" => {
             state.settings.editor_font_size = (state.settings.editor_font_size + 1.0).min(36.0);
         }

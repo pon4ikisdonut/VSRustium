@@ -723,6 +723,58 @@ mod tests {
     use vsr_config::eval_when;
 
     #[test]
+    fn numbered_group_shortcuts_keep_both_drafts_and_respect_context() -> anyhow::Result<()> {
+        let root = tempfile::tempdir()?;
+        let paths = vsr_core::AppPaths::from_root_dirs(
+            root.path().join("config"),
+            root.path().join("data"),
+            root.path().join("cache"),
+        );
+        let mut state = VsrAppState::new_with_paths(None, crate::LogBuffer::default(), paths)?;
+        let first = state.new_untitled_tab();
+        state.active_doc_mut().unwrap().insert_text("left");
+        let ctx = Context::default();
+        let mut app = VsrApp::new(&eframe::CreationContext::_new_kittest(ctx.clone()), state);
+        let press = |app: &mut VsrApp, key| {
+            let modifiers = egui::Modifiers { ctrl: true, command: true, ..Default::default() };
+            let event =
+                |pressed| Event::Key { key, physical_key: None, pressed, repeat: false, modifiers };
+            let input = egui::RawInput {
+                events: vec![event(true), event(false)],
+                modifiers,
+                ..Default::default()
+            };
+            let _ = ctx.run(input, |cx| app.handle_global_shortcuts(cx));
+        };
+        app.state.overlay = Overlay::CommandPalette;
+        press(&mut app, Key::Num2);
+        assert!(!app.state.split_editor);
+        app.state.overlay = Overlay::None;
+        press(&mut app, Key::Num2);
+        assert_eq!(app.state.split_tabs(), Some([first, first]));
+        assert!(app.state.right_pane_active);
+        let second = app.state.new_untitled_tab();
+        app.state.active_doc_mut().unwrap().insert_text("right");
+        press(&mut app, Key::Num2);
+        assert_eq!(app.state.active_tab, Some(second));
+        press(&mut app, Key::Num1);
+        assert_eq!(app.state.split_tabs(), Some([first, second]));
+        assert_eq!(app.state.active_doc().unwrap().buffer.text(), "left");
+        app.state.panel_visible = true;
+        app.state.active_panel_tab = PanelTab::Terminal;
+        app.state.terminal_focused = true;
+        press(&mut app, Key::Num2);
+        assert_eq!(app.state.active_tab, Some(first));
+        app.state.terminal_focused = false;
+        press(&mut app, Key::Num2);
+        assert_eq!(app.state.active_doc().unwrap().buffer.text(), "right");
+        execute_command(&mut app.state, &ctx, "workbench.action.joinAllGroups");
+        assert!(!app.state.split_editor && app.state.active_tab == Some(second));
+        assert_eq!(app.state.tabs.iter().filter(|t| t.is_dirty()).count(), 2);
+        Ok(())
+    }
+
+    #[test]
     fn live_hot_exit_changes_prompt_on_quit_and_preserve_current_tabs() -> anyhow::Result<()> {
         use std::fs;
 

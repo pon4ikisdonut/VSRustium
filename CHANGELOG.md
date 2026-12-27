@@ -22,6 +22,7 @@ Estimated non-AI workflow coverage is **67.5%**, up **15 percentage points** fro
 
 ### Interface and tools
 
+- Use Ctrl+1 and Ctrl+2 to focus the left or right editor. Ctrl+2 creates the second pane when needed. Choose View → Editor Layout → Join All Editor Groups to keep both tabs in a single view.
 - Pin enclosing scopes in the editor and parent folders in Explorer with Sticky Scroll. Click a pinned line to go to its declaration. Adjusted active-line contrast and profile selection at small window sizes.
 - CommonJS extensions can register editor commands, read lines with UTF-16 positions, inspect workspace folders and receive changes between approved command snapshots.
 - The Linux SSHFS workflow restores a saved multi-root workspace on disconnect. If the mount disappears, save a local copy outside the mount.

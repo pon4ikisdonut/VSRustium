@@ -166,6 +166,19 @@ pub fn builtin_commands() -> Vec<CommandDescriptor> {
         ),
         cmd!("workbench.action.toggleFullScreen", "Toggle Full Screen", Some("View"), Some("F11")),
         cmd!("workbench.action.splitEditor", "Split Editor Right", Some("View"), Some("Ctrl+\\")),
+        cmd!(
+            "workbench.action.focusFirstEditorGroup",
+            "Focus First Editor Group",
+            Some("View"),
+            Some("Ctrl+1")
+        ),
+        cmd!(
+            "workbench.action.focusSecondEditorGroup",
+            "Focus Second Editor Group",
+            Some("View"),
+            Some("Ctrl+2")
+        ),
+        cmd!("workbench.action.joinAllGroups", "Join All Editor Groups", Some("View"), None),
         cmd!("workbench.action.zoomIn", "Zoom In", Some("View"), Some("Ctrl+=")),
         cmd!("workbench.action.zoomOut", "Zoom Out", Some("View"), Some("Ctrl+-")),
         cmd!("workbench.action.zoomReset", "Reset Zoom", Some("View"), Some("Ctrl+0")),
