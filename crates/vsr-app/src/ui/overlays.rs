@@ -67,6 +67,7 @@ pub fn show(state: &mut VsrAppState, ctx: &Context) {
         }
         Overlay::CommandPalette
         | Overlay::QuickOpen
+        | Overlay::RecentFolders
         | Overlay::ThemePicker
         | Overlay::BranchPicker
         | Overlay::GoToLine => quick_input::show(state, ctx),

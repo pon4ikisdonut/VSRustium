@@ -62,6 +62,7 @@ pub enum Overlay {
     None,
     CommandPalette,
     QuickOpen,
+    RecentFolders,
     ThemePicker,
     BranchPicker,
     Tasks,
@@ -633,6 +634,7 @@ pub struct VsrAppState {
     pub snippets: BTreeMap<String, Snippet>,
     pub snippet_session: Option<SnippetSession>,
     pub tabs: Vec<EditorTab>,
+    closed_files: Vec<(PathBuf, Position)>,
     pub active_tab: Option<u64>,
     pub secondary_tab: Option<u64>,
     pub split_editor: bool,
@@ -841,6 +843,7 @@ impl VsrAppState {
             snippets,
             snippet_session: None,
             tabs: Vec::new(),
+            closed_files: Vec::new(),
             active_tab: None,
             secondary_tab: None,
             split_editor: false,
@@ -1786,6 +1789,11 @@ impl VsrAppState {
         let removed = self.tabs.remove(pos);
         if let TabContent::Editor(doc) = removed.content {
             if let Some(path) = &doc.path {
+                self.closed_files.retain(|(file, _)| file != path);
+                if self.closed_files.len() >= 32 {
+                    self.closed_files.remove(0);
+                }
+                self.closed_files.push((path.clone(), doc.cursor_position()));
                 self.lsp_host.did_close(path, doc.language);
                 self.remove_file_snapshot(path);
             }
@@ -1806,6 +1814,23 @@ impl VsrAppState {
         if self.tabs.is_empty() {
             self.split_editor = false;
         }
+    }
+
+    /// Restore the last closed file from disk, skipping stale history entries.
+    pub fn reopen_closed_file(&mut self) {
+        while let Some((path, pos)) = self.closed_files.pop() {
+            if self
+                .tabs
+                .iter()
+                .any(|t| matches!(&t.content,TabContent::Editor(d) if d.path.as_ref()==Some(&path)))
+                || !path.is_file()
+            {
+                continue;
+            }
+            self.open_file_at(&path, pos.line + 1, pos.character + 1);
+            return;
+        }
+        self.toast(NotificationLevel::Info, "No recently closed files to reopen");
     }
 
     /// Requests closing a tab, prompting for confirmation if it has unsaved changes.

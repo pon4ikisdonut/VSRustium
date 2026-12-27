@@ -236,3 +236,24 @@ fn command_modals_close_without_changing_the_active_document() {
         assert!(w.app.state.terminal_manager.is_empty());
     }
 }
+
+#[test]
+fn reopen_closed_file_restores_position_and_recent_folder_filter() {
+    let mut w = Workbench::new();
+    let path = w.dir.path().join("hello.txt");
+    fs::write(&path, "a\nабвг\n").unwrap();
+    w.app.state.open_file_at(&path, 2, 3);
+    w.ctrl(Key::W);
+    assert!(w.app.state.active_doc().is_none());
+    w.ctrl_shift(Key::T);
+    let doc = w.app.state.active_doc().unwrap();
+    assert_eq!(doc.cursor_position(), vsr_core::Position { line: 1, character: 2 });
+    let folder = w.dir.path().join("recent-demo");
+    fs::create_dir(&folder).unwrap();
+    w.app.state.recent_workspaces.record_open(&folder, 10);
+    w.ctrl(Key::R);
+    w.type_text("recent-demo");
+    assert_eq!(w.app.state.overlay, Overlay::RecentFolders);
+    w.key(Key::Enter, Modifiers::NONE);
+    assert_eq!(w.app.state.workspace_root, Some(folder.canonicalize().unwrap()));
+}

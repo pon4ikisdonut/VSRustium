@@ -109,6 +109,8 @@ pub fn execute_command(state: &mut VsrAppState, ctx: &Context, command_id: &str)
         "workbench.action.showCommands" => {
             open_overlay(state, Overlay::CommandPalette);
         }
+        "workbench.action.openRecent" => open_overlay(state, Overlay::RecentFolders),
+        "workbench.action.reopenClosedEditor" => state.reopen_closed_file(),
         "workbench.action.quickOpen" => {
             open_overlay(state, Overlay::QuickOpen);
         }

@@ -28,6 +28,7 @@ fn resolve_theme(label: &str, path: Option<&Path>) -> anyhow::Result<vsr_config:
 
 enum Action {
     Command(String),
+    Folder(PathBuf),
     Checkout,
     Theme(Option<PathBuf>),
     File(PathBuf, Option<Position>),
@@ -50,6 +51,7 @@ impl Item {
 
     fn run(self, state: &mut VsrAppState, ctx: &Context) {
         match self.action {
+            Action::Folder(path) => state.open_folder(&path),
             Action::Command(id) => execute_command(state, ctx, &id),
             Action::Checkout => {
                 if state.git_status.branch.as_deref() != Some(&self.label) {
@@ -145,7 +147,19 @@ struct Results<'a> {
 fn results<'a>(state: &VsrAppState, query: &'a str) -> Results<'a> {
     let mut out =
         Results { items: Vec::new(), filter: query.trim(), empty: "No matching results.".into() };
-    if state.overlay == Overlay::BranchPicker {
+    if state.overlay == Overlay::RecentFolders {
+        out.empty = "No matching recent folders.".into();
+        for entry in state.recent_workspaces.entries() {
+            let detail = entry.path.display().to_string();
+            if matches(&entry.name, out.filter).is_none() && matches(&detail, out.filter).is_none()
+            {
+                continue;
+            }
+            let mut item = Item::new(entry.name.clone(), Action::Folder(entry.path.clone()));
+            item.detail = detail;
+            out.items.push(item);
+        }
+    } else if state.overlay == Overlay::BranchPicker {
         out.empty = if state.git_repo_root.is_none() {
             "Open a Git repository to switch branches.".into()
         } else {
@@ -360,6 +374,7 @@ pub(super) fn release_focus(ctx: &Context) {
 pub(super) fn show(state: &mut VsrAppState, ctx: &Context) {
     let field_id = Id::new("quick-input-field");
     let is_theme = state.overlay == Overlay::ThemePicker;
+    let recent = state.overlay == Overlay::RecentFolders;
     let is_branch = state.overlay == Overlay::BranchPicker;
     let first = std::mem::take(&mut state.overlay_focus_requested);
     if first {
@@ -432,6 +447,8 @@ pub(super) fn show(state: &mut VsrAppState, ctx: &Context) {
                     );
                     let hint = if is_theme {
                         "Select Color Theme"
+                    } else if recent {
+                        "Open Recent Folder"
                     } else if is_branch {
                         "Select a local branch to check out"
                     } else {
@@ -453,7 +470,7 @@ pub(super) fn show(state: &mut VsrAppState, ctx: &Context) {
                             .desired_width(f32::INFINITY)
                             .hint_text(hint),
                     );
-                    if !is_theme && !is_branch {
+                    if !is_theme && !is_branch && !recent {
                         state.overlay = match state.overlay_query.chars().next() {
                             Some('>') => Overlay::CommandPalette,
                             Some(':') => Overlay::GoToLine,

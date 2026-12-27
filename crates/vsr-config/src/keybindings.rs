@@ -168,6 +168,12 @@ impl KeybindingMatcher {
             ("ctrl+shift+p", "workbench.action.showCommands", None),
             ("f1", "workbench.action.showCommands", None),
             ("ctrl+p", "workbench.action.quickOpen", None),
+            ("ctrl+r", "workbench.action.openRecent", Some("!terminalFocus && !overlayVisible")),
+            (
+                "ctrl+shift+t",
+                "workbench.action.reopenClosedEditor",
+                Some("!terminalFocus && !overlayVisible"),
+            ),
             ("ctrl+g", "workbench.action.gotoLine", None),
             ("ctrl+shift+o", "workbench.action.gotoSymbol", Some("editorTextFocus")),
             ("ctrl+s", "workbench.action.files.save", Some("!terminalFocus")),
