@@ -135,6 +135,11 @@ fn source(dest: &str, path: &str) -> Option<String> {
     }
 }
 
+impl Session {
+    pub(crate) fn is_mounted(&self) -> bool {
+        self.mounted.is_some()
+    }
+}
 impl Mount {
     fn connect(source: String, previous: Option<PathBuf>, hot_exit: bool) -> Result<Self, String> {
         let local = std::env::temp_dir().canonicalize().map_err(|e| e.to_string())?.join(format!(

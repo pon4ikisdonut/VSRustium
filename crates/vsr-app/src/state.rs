@@ -659,6 +659,7 @@ pub struct VsrAppState {
     pub active_panel_tab: PanelTab,
     pub full_screen: bool,
     pub hot_exit_enabled: bool,
+    pub(crate) session_lock: Option<vsr_workspace::FileLockGuard>,
     pub should_quit: bool,
 
     // Overlays & quick inputs
@@ -863,6 +864,7 @@ impl VsrAppState {
             active_panel_tab: PanelTab::Terminal,
             full_screen: false,
             hot_exit_enabled: false,
+            session_lock: None,
             should_quit: false,
 
             overlay: Overlay::None,
