@@ -44,7 +44,7 @@ fn outputs(cell: &Value) -> String {
                 end -= 1;
             }
             result.truncate(end);
-            result.push_str("…");
+            result.push('…');
             break;
         }
     }

@@ -207,3 +207,32 @@ fn theme_picker_previews_cancels_and_saves_without_losing_jsonc() {
     assert_eq!(saved.workbench_color_theme, "Orchid");
     assert_eq!(saved.editor_tab_size, 3);
 }
+
+#[test]
+fn command_modals_close_without_changing_the_active_document() {
+    let mut w = Workbench::new();
+    w.ctrl(Key::N);
+    for (command, expected, text) in [
+        ("remote.ssh.terminal", Overlay::RemoteSsh, "local"),
+        (
+            "git.openMergeEditor",
+            Overlay::MergeEditor,
+            "<<<<<<< HEAD\na\n=======\nb\n>>>>>>> topic\n",
+        ),
+        (
+            "jupyter.openNotebook",
+            Overlay::Notebook,
+            r#"{"nbformat":4,"cells":[{"cell_type":"code","source":["print(1)"],"outputs":[]}]}"#,
+        ),
+    ] {
+        w.app.state.active_doc_mut().unwrap().replace_all_text(text);
+        vsr_app::actions::execute_command(&mut w.app.state, &w.ctx, command);
+        w.input(vec![]);
+        assert_eq!(w.app.state.overlay, expected);
+        w.type_text("test");
+        w.key(Key::Escape, Modifiers::NONE);
+        assert_eq!(w.app.state.overlay, Overlay::None, "{command}");
+        assert_eq!(w.text(), text);
+        assert!(w.app.state.terminal_manager.is_empty());
+    }
+}
