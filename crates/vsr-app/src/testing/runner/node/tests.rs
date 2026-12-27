@@ -1,0 +1,231 @@
+use super::*;
+use crate::testing::Provider;
+use std::fs;
+use std::time::Duration;
+
+fn available() -> bool {
+    let result = std::process::Command::new("node")
+        .args([
+            "-p",
+            "const [major, minor] = process.versions.node.split('.').map(Number); \
+             (major > 22 || major === 22 && minor >= 18) && Boolean(process.features.typescript)",
+        ])
+        .output();
+    let usable = result
+        .as_ref()
+        .is_ok_and(|r| r.status.success() && String::from_utf8_lossy(&r.stdout).trim() == "true");
+    if std::env::var("VSRUSTIUM_TEST_NODE").as_deref() == Ok("1") {
+        assert!(usable, "Expected Node.js 22.18+ with type stripping: {result:?}");
+    }
+    usable
+}
+
+fn runner(root: &Path) -> Runner {
+    Runner {
+        root: root.to_owned(),
+        provider: Provider::Node,
+        in_container: false,
+        route: None,
+        python: String::new(),
+    }
+}
+
+async fn execute(root: &Path, action: Action) -> Report {
+    let (_tx, rx) = oneshot::channel();
+    runner(root).run(action, rx).await
+}
+
+fn id(file: &str, suite: &[&str], name: &str) -> TestId {
+    TestId {
+        target: Target::Node {
+            file: file.into(),
+            suite: suite.iter().map(|s| s.to_string()).collect(),
+        },
+        name: name.into(),
+    }
+}
+
+#[tokio::test]
+async fn discovery_is_static_bounded_and_ignores_unrelated_files() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let source = r#"const {describe,it} = require('node:test');
+require('node:fs').writeFileSync('executed','bad');
+describe('outer', () => {
+    describe('inner', () => {
+        it("a [1] / 👀", () => {});
+        it.skip('can\'t', () => {});
+        it('computed ' + 2, () => {});
+    });
+});
+"#;
+    fs::write(root.join("ok.test.cjs"), source).unwrap();
+    fs::write(root.join("helper.js"), source).unwrap();
+    fs::write(
+        root.join("other.test.js"),
+        "// import test from 'node:test';\ntest('unrelated', () => {});",
+    )
+    .unwrap();
+    fs::write(root.join("big.test.js"), format!("{source}{}", " ".repeat(1024 * 1024))).unwrap();
+    for name in ["node_modules", "target", ".git"] {
+        let folder = root.join(name);
+        fs::create_dir(&folder).unwrap();
+        fs::write(folder.join("skip.test.js"), source).unwrap();
+    }
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(root.join("ok.test.cjs"), root.join("skip.test.js")).unwrap();
+
+    let report = execute(root, Action::Discover).await;
+    assert_eq!(report.status, "Finished", "{}", report.output);
+    assert!(!root.join("executed").exists());
+    assert_eq!(report.tests.len(), 2, "{:?}", report.tests.keys());
+    let found = &report.tests[&id("ok.test.cjs", &["outer", "inner"], "a [1] / 👀")];
+    assert_eq!(found.status, Status::Ready);
+    assert_eq!(found.source.as_ref().unwrap().line, 5);
+    assert!(report.tests.contains_key(&id("ok.test.cjs", &["outer", "inner"], "can't")));
+    assert!(report.output.contains("Skipped 1"));
+}
+
+#[tokio::test]
+async fn ambiguous_or_stale_names_cannot_broaden_the_selection() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let name = "ambiguous.test.cjs";
+    fs::write(
+        root.join(name),
+        r#"const {describe,it} = require('node:test');
+require('node:fs').writeFileSync('executed','bad');
+it('same', () => {});
+describe('suite', () => it('same', () => {}));
+"#,
+    )
+    .unwrap();
+    let selected = Action::Selected(vec![id(name, &[], "same")]);
+    let ambiguous = execute(root, selected.clone()).await;
+    assert_eq!(ambiguous.status, "Could not run tests");
+    assert!(ambiguous.output.contains("cannot isolate"));
+    fs::write(root.join(name), "throw new Error('stale');").unwrap();
+    let stale = execute(root, selected).await;
+    assert_eq!(stale.status, "Could not run tests");
+    assert!(stale.output.contains("changed"));
+    assert!(!root.join("executed").exists());
+}
+
+#[tokio::test]
+async fn node_runs_nested_javascript_and_typescript_and_reruns_failures() {
+    if !available() {
+        return;
+    }
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let js = "имя & one.test.cjs";
+    let ts = "other.spec.mts";
+    fs::write(
+        root.join(js),
+        r#"const {describe, it, test} = require('node:test');
+const fs=require('node:fs');
+describe('parent', () => {
+    describe('nested', () => {
+        it('same [a+b] / 👀', () => console.log('only nested'));
+        it('second', () => {});
+        it.skip('skip', () => {});
+    });
+    it('same [a+b] / 👀', () => {
+        if (!fs.existsSync('fixed')) throw new Error('failed JS');
+    });
+});
+for (const n of [1, 2]) test('dynamic ' + n, () => {});
+"#,
+    )
+    .unwrap();
+    fs::write(
+        root.join(ts),
+        r#"import {describe,it} from 'node:test';
+import {existsSync} from 'node:fs';
+const message: string = 'failed TS';
+describe('parent', () => {
+    it('same [a+b] / 👀', () => {
+        if(!existsSync('fixed')) throw new Error(message);
+    });
+});
+"#,
+    )
+    .unwrap();
+    let nested = id(js, &["parent", "nested"], "same [a+b] / 👀");
+    let second = id(js, &["parent", "nested"], "second");
+    let skip = id(js, &["parent", "nested"], "skip");
+    let first = id(js, &["parent"], "same [a+b] / 👀");
+    let other = id(ts, &["parent"], "same [a+b] / 👀");
+    let discovery = execute(root, Action::Discover).await;
+    assert_eq!(discovery.tests.len(), 5, "{}", discovery.output);
+    assert_eq!(discovery.tests[&other].source.as_ref().unwrap().line, 5);
+
+    let one = execute(root, Action::Selected(vec![nested.clone()])).await;
+    assert_eq!(one.status, "Finished", "{}", one.output);
+    assert_eq!(one.tests.len(), 1);
+    assert_eq!(one.tests[&nested].status, Status::Passed);
+    assert!(one.output.contains("only nested"));
+    let group =
+        execute(root, Action::Selected(vec![nested.clone(), second.clone(), skip.clone()])).await;
+    assert_eq!(group.status, "Finished", "{}", group.output);
+    assert_eq!(group.tests.len(), 3);
+    assert_eq!(group.tests[&skip].status, Status::Skipped);
+    assert_eq!(group.tests[&second].status, Status::Passed);
+
+    let all = execute(root, Action::All).await;
+    assert_eq!(all.status, "Failed", "{}", all.output);
+    assert_eq!(all.tests.len(), 7, "{:?}\n{}", all.tests.keys(), all.output);
+    assert_eq!(all.tests[&id(js, &[], "dynamic 2")].status, Status::Passed);
+    assert_eq!(all.tests[&first].failed_at().unwrap().line, 10);
+    assert_eq!(all.tests[&other].failed_at().unwrap().line, 6);
+    assert!(all.tests[&other].failed_at().unwrap().path.ends_with(ts));
+    assert!(all.output.contains("failed JS") && all.output.contains("failed TS"));
+    fs::write(root.join("fixed"), "").unwrap();
+    let failed = all
+        .tests
+        .iter()
+        .filter(|(_, c)| c.status == Status::Failed)
+        .map(|(id, _)| id.clone())
+        .collect();
+    let rerun = execute(root, Action::Selected(failed)).await;
+    assert_eq!(rerun.status, "Finished", "{}", rerun.output);
+    assert_eq!(rerun.tests.len(), 2);
+    assert_eq!(rerun.tests[&first].status, Status::Passed);
+    assert_eq!(rerun.tests[&other].status, Status::Passed);
+    assert!(!rerun.output.contains("only nested"));
+    let stale = execute(root, Action::Selected(vec![id(js, &[], "missing")])).await;
+    assert_eq!(stale.status, "No result");
+    assert!(stale.tests.is_empty());
+}
+
+#[tokio::test]
+async fn cancellation_interrupts_node_tests() {
+    if !available() {
+        return;
+    }
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    fs::write(
+        root.join("slow.test.cjs"),
+        r#"const test = require('node:test');
+test('slow',async () => {
+    require('node:fs').writeFileSync('started','');
+    await new Promise(resolve=>setTimeout(resolve,60000));
+});
+"#,
+    )
+    .unwrap();
+    let (tx, rx) = oneshot::channel();
+    let task = tokio::spawn(runner(root).run(Action::All, rx));
+    tokio::time::timeout(Duration::from_secs(15), async {
+        while !root.join("started").is_file() {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap();
+    tx.send(()).unwrap();
+    let report = tokio::time::timeout(Duration::from_secs(10), task).await.unwrap().unwrap();
+    assert_eq!(report.status, "Cancelled");
+    assert!(report.tests.is_empty());
+}

@@ -1,0 +1,248 @@
+//! Static discovery never imports project modules. Scan only test-like files
+//! with an explicit node:test import and keep the work off the UI thread.
+use super::{Case, Cases, Target, TestId, MAX_CASES, RESULT_BUDGET};
+use crate::testing::Source;
+use std::collections::BTreeSet;
+use std::io::{self, Read};
+use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use tree_sitter::{Node, Parser};
+use vsr_core::LanguageId;
+
+const FILE_LIMIT: usize = 50_000;
+const SOURCE_LIMIT: u64 = 1024 * 1024;
+const TOTAL_LIMIT: u64 = 16 * SOURCE_LIMIT;
+
+#[derive(Default)]
+pub(super) struct Inventory {
+    pub files: BTreeSet<Arc<str>>,
+    pub tests: Cases,
+    pub skipped: usize,
+}
+
+fn language(path: &Path) -> Option<LanguageId> {
+    let kind = match path.extension()?.to_str()? {
+        "js" | "mjs" | "cjs" => LanguageId::JavaScript,
+        "ts" | "mts" | "cts" => LanguageId::TypeScript,
+        _ => return None,
+    };
+    let stem = path.file_stem()?.to_str()?;
+    let test_folder =
+        path.iter().any(|part| matches!(part.to_str(), Some("test" | "tests" | "__tests__")));
+    (test_folder
+        || stem == "test"
+        || stem.starts_with("test-")
+        || [".test", "-test", "_test", ".spec"].iter().any(|suffix| stem.ends_with(suffix)))
+    .then_some(kind)
+}
+
+fn literal(node: Node<'_>, bytes: &[u8]) -> Option<String> {
+    if !matches!(node.kind(), "string" | "template_string") {
+        return None;
+    }
+    let raw = node.utf8_text(bytes).ok()?;
+    if raw.len() < 2 || raw.len() > 4096 {
+        return None;
+    }
+    let body = raw.get(1..raw.len() - 1)?;
+    if node.kind() == "template_string" && body.contains("${") {
+        return None;
+    }
+    if !body.contains('\\') {
+        return Some(body.into());
+    }
+    // Only decode escapes we know how to interpret. Run All can still discover
+    // the runtime names of computed strings or unsupported escape sequences.
+    if raw.starts_with('"') {
+        serde_json::from_str(raw).ok()
+    } else {
+        let mut escaped = String::from("\"");
+        let mut chars = body.chars();
+        while let Some(c) = chars.next() {
+            match c {
+                '"' => escaped.push_str("\\\""),
+                '\\' => match chars.next()? {
+                    c @ ('\'' | '\x60') => escaped.push(c),
+                    c => {
+                        escaped.push('\\');
+                        escaped.push(c);
+                    }
+                },
+                _ => escaped.push(c),
+            }
+        }
+        escaped.push('"');
+        serde_json::from_str(&escaped).ok()
+    }
+}
+
+fn first_argument(call: Node<'_>) -> Option<Node<'_>> {
+    let args = call.child_by_field_name("arguments")?;
+    let mut cursor = args.walk();
+    let first = args.named_children(&mut cursor).find(|n| !n.is_extra());
+    first
+}
+
+fn imported(node: Node<'_>, bytes: &[u8]) -> bool {
+    let source = match node.kind() {
+        "import_statement" => node.child_by_field_name("source"),
+        "call_expression"
+            if node
+                .child_by_field_name("function")
+                .and_then(|f| f.utf8_text(bytes).ok())
+                .is_some_and(|s| matches!(s, "require" | "import")) =>
+        {
+            first_argument(node)
+        }
+        _ => None,
+    };
+    source.and_then(|s| literal(s, bytes)).as_deref() == Some("node:test")
+}
+
+fn declaration(node: Node<'_>, bytes: &[u8]) -> Option<bool> {
+    if node.kind() != "call_expression" {
+        return None;
+    }
+    let callee = node.child_by_field_name("function")?.utf8_text(bytes).ok()?;
+    let base = [".todo", ".only", ".skip"]
+        .iter()
+        .find_map(|suffix| callee.strip_suffix(suffix))
+        .unwrap_or(callee);
+    match base {
+        "test" | "it" | "test.it" | "test.test" => Some(false),
+        "describe" | "suite" | "test.describe" | "test.suite" => Some(true),
+        _ => None,
+    }
+}
+
+fn identity(file: &Arc<str>, node: Node<'_>, bytes: &[u8]) -> Option<TestId> {
+    let name = literal(first_argument(node)?, bytes)?;
+    if name.is_empty() {
+        return None;
+    }
+    let mut suite = Vec::new();
+    let mut ancestor = node.parent();
+    for _ in 0..128 {
+        let Some(parent) = ancestor else {
+            suite.reverse();
+            return Some(TestId {
+                target: Target::Node { file: file.clone(), suite: suite.into() },
+                name: name.into(),
+            });
+        };
+        match declaration(parent, bytes) {
+            Some(true) => suite.push(literal(first_argument(parent)?, bytes)?),
+            Some(false) => return None,
+            None => {}
+        }
+        ancestor = parent.parent();
+    }
+    None
+}
+
+fn scan_file(
+    index: &mut Inventory,
+    parser: &mut Parser,
+    file: Arc<str>,
+    bytes: &[u8],
+    budget: &mut usize,
+) -> io::Result<()> {
+    if !bytes.windows(9).any(|w| w == b"node:test") {
+        return Ok(());
+    }
+    let Some(tree) = parser.parse(bytes, None) else {
+        index.skipped += 1;
+        return Ok(());
+    };
+    let mut found = false;
+    let mut cases = Vec::new();
+    let mut cursor = tree.walk();
+    loop {
+        let node = cursor.node();
+        found |= imported(node, bytes);
+        if declaration(node, bytes) == Some(false) {
+            if let Some(id) = identity(&file, node, bytes) {
+                let Target::Node { suite, .. } = &id.target else { unreachable!() };
+                let size =
+                    file.len() + id.name.len() + suite.iter().map(String::len).sum::<usize>();
+                *budget = budget.checked_sub(size).ok_or_else(|| {
+                    io::Error::other("Node test index exceeds its memory budget.")
+                })?;
+                if cases.len() + index.tests.len() >= MAX_CASES {
+                    return Err(io::Error::other("Too many Node tests. Open a smaller folder."));
+                }
+                let source =
+                    Source { path: file.as_ref().into(), line: node.start_position().row + 1 };
+                cases.push((id, Case { source: Some(source), ..Case::default() }));
+            }
+        }
+        if cursor.goto_first_child() {
+            continue;
+        }
+        while !cursor.goto_next_sibling() {
+            if !cursor.goto_parent() {
+                if found {
+                    index.files.insert(file);
+                    index.tests.extend(cases);
+                }
+                return Ok(());
+            }
+        }
+    }
+}
+
+pub(super) fn scan(
+    root: &Path,
+    cancel: &Arc<AtomicBool>,
+    selected: &BTreeSet<Arc<str>>,
+) -> io::Result<Inventory> {
+    let mut index = Inventory::default();
+    let paths = vsr_workspace::index_workspace_files(root, &[], FILE_LIMIT + 1, Some(cancel))
+        .map_err(io::Error::other)?;
+    if paths.len() > FILE_LIMIT {
+        return Err(io::Error::other(
+            "More than 50,000 files. Open a smaller folder for Node tests.",
+        ));
+    }
+    let mut parser = Parser::new();
+    let mut budget = TOTAL_LIMIT;
+    let mut result_budget = RESULT_BUDGET;
+    for path in paths {
+        if cancel.load(Ordering::Relaxed) {
+            return Err(super::cancelled());
+        }
+        let Ok(relative) = path.strip_prefix(root) else { continue };
+        let Some(lang) = language(relative) else { continue };
+        let Some(file) = relative.to_str() else {
+            index.skipped += 1;
+            continue;
+        };
+        #[cfg(windows)]
+        let file = file.replace('\\', "/");
+        let file: Arc<str> = file.into();
+        if !selected.is_empty() && !selected.contains(&file) {
+            continue;
+        }
+        if !path.canonicalize().is_ok_and(|p| p == path)
+            || !path.symlink_metadata().is_ok_and(|m| m.is_file() && m.len() <= SOURCE_LIMIT)
+        {
+            index.skipped += 1;
+            continue;
+        }
+        let mut bytes = Vec::new();
+        let n = std::fs::File::open(&path)?.take(SOURCE_LIMIT + 1).read_to_end(&mut bytes)? as u64;
+        if n > SOURCE_LIMIT {
+            index.skipped += 1;
+            continue;
+        }
+        budget = budget.checked_sub(n).ok_or_else(|| {
+            io::Error::other("Node test sources exceed 16 MiB. Open a smaller folder.")
+        })?;
+        let (grammar, _) = vsr_syntax::grammar_spec(lang)
+            .ok_or_else(|| io::Error::other("Missing Node source grammar."))?;
+        parser.set_language(&grammar).map_err(io::Error::other)?;
+        scan_file(&mut index, &mut parser, file, &bytes, &mut result_budget)?;
+    }
+    Ok(index)
+}

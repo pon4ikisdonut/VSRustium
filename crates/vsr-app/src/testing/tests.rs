@@ -29,7 +29,7 @@ async fn run(root: &Path, provider: Provider, action: Action) -> Report {
 }
 
 fn python_test(name: &str) -> TestId {
-    TestId { target: None, name: name.into() }
+    TestId { target: Target::Python, name: name.into() }
 }
 
 #[tokio::test]
@@ -64,7 +64,7 @@ async fn cargo_discovers_and_runs_exact_test() {
     let find = |target: &str| {
         alpha
             .iter()
-            .find(|id| id.target.as_ref().unwrap().label() == target)
+            .find(|id| matches!(&id.target, Target::Cargo(t) if t.label() == target))
             .map(|id| (*id).clone())
             .unwrap()
     };

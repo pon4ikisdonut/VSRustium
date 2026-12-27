@@ -1,5 +1,5 @@
 //! Cached, virtualized test hierarchy. Filtering only changes the visible selection.
-use super::{Cases, Provider, Source, Status, TestId};
+use super::{Cases, Provider, Source, Status, Target, TestId};
 use crate::theme::ThemePalette;
 use crate::ui::icons;
 use egui::{Align, Button, Layout, RichText, ScrollArea, Ui};
@@ -32,7 +32,10 @@ type Groups = BTreeMap<String, BTreeMap<Option<String>, Vec<(TestId, String)>>>;
 
 fn path(provider: Provider, id: &TestId) -> (String, Option<String>, String) {
     let name = id.name.as_ref();
-    if let Some(target) = &id.target {
+    if let Target::Node { file, suite } = &id.target {
+        return (file.to_string(), (!suite.is_empty()).then(|| suite.join(" › ")), name.into());
+    }
+    if let Target::Cargo(target) = &id.target {
         let group = target.label();
         if !target.is_doc() {
             if let Some((module, function)) = name.rsplit_once("::") {
@@ -74,6 +77,7 @@ impl Tree {
             if !filter.is_empty()
                 && !id.name.to_lowercase().contains(&filter)
                 && !group.to_lowercase().contains(&filter)
+                && !class.as_deref().is_some_and(|s| s.to_lowercase().contains(&filter))
             {
                 continue;
             }
@@ -242,8 +246,38 @@ mod tests {
     use crate::testing::Case;
 
     #[test]
+    fn node_groups_keep_distinct_files_and_filter_on_nested_suite_names() {
+        let test = |file: &str, suite: &[&str], name: &str| TestId {
+            target: Target::Node {
+                file: file.into(),
+                suite: suite.iter().map(|s| s.to_string()).collect(),
+            },
+            name: name.into(),
+        };
+        let first = test("a.test.ts", &["outer", "nested"], "test [a]");
+        let second = test("a.test.ts", &["outer", "nested"], "test [b]");
+        let other = test("b.test.ts", &["outer", "nested"], "test [a]");
+        let top = test("a.test.ts", &[], "test [a]");
+        let cases = BTreeMap::from([
+            (first.clone(), Case::default()),
+            (second.clone(), Case::default()),
+            (other.clone(), Case { status: Status::Failed, ..Case::default() }),
+            (top, Case::default()),
+        ]);
+        let mut tree = Tree { filter: "nEstEd".into(), ..Tree::default() };
+        tree.rebuild(Provider::Node, &cases);
+        assert_eq!(tree.matched, 3);
+        tree.selected = tree.rows.iter().position(|r| r.label == "outer › nested (2)");
+        assert_eq!(tree.selected_ids(), [first.clone(), second]);
+        tree.filter = "[a]".into();
+        tree.rebuild(Provider::Node, &cases);
+        assert_eq!(tree.selected_ids(), [first]);
+        assert_eq!(tree.failed, [other]);
+    }
+
+    #[test]
     fn hierarchy_respects_exact_parameter_ids_and_visible_groups() {
-        let test = |name: &str| TestId { target: None, name: name.into() };
+        let test = |name: &str| TestId { target: Target::Python, name: name.into() };
         let first = test("file.py::Pair::test_a[a::b]");
         let second = test("file.py::Pair::test_a[c]");
         let other = test("file.py::Other::test_a[d]");

@@ -150,7 +150,8 @@ fn libtest_line(line: &str, discover: bool) -> Option<(&str, Status)> {
 }
 
 pub(super) fn parse(target: &Arc<CargoTarget>, stdout: &str, discover: bool, tests: &mut Cases) {
-    let id = |name: &str| TestId { target: Some(target.clone()), name: name.into() };
+    let id =
+        |name: &str| TestId { target: super::Target::Cargo(target.clone()), name: name.into() };
     let mut results = true;
     let mut current = None;
     let mut lines = stdout.lines().peekable();
@@ -190,7 +191,7 @@ pub(super) fn parse(target: &Arc<CargoTarget>, stdout: &str, discover: bool, tes
 pub(super) fn locate(root: &Path, tests: &mut Cases) {
     let mut groups = BTreeMap::<_, BTreeMap<&str, &mut Case>>::new();
     for (id, case) in tests {
-        let Some(target) = &id.target else { continue };
+        let super::Target::Cargo(target) = &id.target else { continue };
         if target.is_doc() {
             if let Some((file, suffix)) = id.name.split_once(" - ") {
                 if let Some(line) = suffix

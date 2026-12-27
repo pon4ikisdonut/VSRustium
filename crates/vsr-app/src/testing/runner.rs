@@ -1,15 +1,19 @@
 //! Background execution. All provider and target names are separate argv entries.
+mod node;
+
 use super::{cargo, Action, Case, Cases, Provider, Status, Target, TestId};
 use serde::Deserialize;
 use std::collections::BTreeMap;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use tokio::io::{AsyncRead, AsyncReadExt};
+use std::sync::Arc;
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
 use tokio::process::Command;
 use tokio::sync::oneshot;
 
 const PYTHON: &str = include_str!("python.py");
+type CargoBatch = Option<Arc<cargo::CargoTarget>>;
 const CAP: usize = 512 * 1024;
 const MAX_CASES: usize = 25_000;
 const RESULT_BUDGET: usize = 4 * 1024 * 1024;
@@ -54,7 +58,7 @@ impl Report {
                 .and_then(|line| serde_json::from_str::<Event>(line).ok())
                 .filter(|e| !e.name.is_empty() && (e.case.status == Status::Ready) == discover)
             {
-                let id = TestId { target: None, name: record.name.into() };
+                let id = TestId { target: Target::Python, name: record.name.into() };
                 self.tests.insert(id, record.case);
             } else if !line.is_empty() {
                 self.append(line);
@@ -79,7 +83,7 @@ impl Runner {
         cmd
     }
 
-    fn test_command(&self, target: &Target, discover: bool, names: &[&str]) -> Command {
+    fn test_command(&self, target: &CargoBatch, discover: bool, names: &[&str]) -> Command {
         if let Some(target) = target {
             let mut cmd = self.command("cargo");
             target.configure(&mut cmd);
@@ -149,14 +153,48 @@ impl Runner {
         cancel: &mut oneshot::Receiver<()>,
         report: &mut Report,
     ) -> io::Result<()> {
-        let mut batches: BTreeMap<Target, Vec<&str>> = BTreeMap::new();
+        let canonical = self.root.canonicalize()?;
+        if self.provider == Provider::Node {
+            node::run(self, &canonical, action, cancel, report).await?;
+        } else {
+            self.run_batches(action, cancel, report).await?;
+        }
+        let mut tests = std::mem::take(&mut report.tests);
+        let indexed = tokio::task::spawn_blocking(move || {
+            cargo::locate(&canonical, &mut tests);
+            let mut cache = std::collections::HashMap::new();
+            for case in tests.values_mut() {
+                case.validate_sources(&canonical, &mut cache);
+            }
+            tests
+        });
+        report.tests = tokio::select! {
+            biased;
+            _ = cancel => return Err(cancelled()),
+            results = indexed => results?,
+        };
+        Ok(())
+    }
+
+    async fn run_batches(
+        &self,
+        action: &Action,
+        cancel: &mut oneshot::Receiver<()>,
+        report: &mut Report,
+    ) -> io::Result<()> {
+        let mut batches: BTreeMap<CargoBatch, Vec<&str>> = BTreeMap::new();
         let discover = matches!(action, Action::Discover);
         if let Action::Selected(selected) = action {
             if selected.is_empty() {
                 return Err(io::Error::other("Select a test first."));
             }
             for test in selected {
-                batches.entry(test.target.clone()).or_default().push(&test.name);
+                let target = match (&test.target, self.provider) {
+                    (Target::Cargo(target), Provider::Rust) => Some(target.clone()),
+                    (Target::Python, Provider::Python | Provider::Pytest) => None,
+                    _ => return Err(io::Error::other("Test provider changed. Discover again.")),
+                };
+                batches.entry(target).or_default().push(&test.name);
             }
         } else if self.provider == Provider::Rust {
             let mut cmd = self.command("cargo");
@@ -175,7 +213,6 @@ impl Runner {
             batches.insert(None, Vec::new());
         }
 
-        let canonical = self.root.canonicalize()?;
         let mut remaining_bytes = RESULT_BUDGET;
         for (target, names) in batches {
             if let Some(cargo) = &target {
@@ -256,20 +293,6 @@ impl Runner {
             }
         }
 
-        let mut tests = std::mem::take(&mut report.tests);
-        let indexed = tokio::task::spawn_blocking(move || {
-            cargo::locate(&canonical, &mut tests);
-            let mut cache = std::collections::HashMap::new();
-            for case in tests.values_mut() {
-                case.validate_sources(&canonical, &mut cache);
-            }
-            tests
-        });
-        report.tests = tokio::select! {
-            biased;
-            _ = cancel => return Err(cancelled()),
-            results = indexed => results?,
-        };
         Ok(())
     }
 }
@@ -306,15 +329,28 @@ fn cancelled() -> io::Error {
 }
 
 async fn execute(
+    cmd: Command,
+    root: &Path,
+    cancel: &mut oneshot::Receiver<()>,
+    stdout_limit: usize,
+) -> io::Result<ProcessOutput> {
+    execute_with_input(cmd, root, cancel, stdout_limit, None).await
+}
+
+async fn execute_with_input(
     mut cmd: Command,
     root: &Path,
     cancel: &mut oneshot::Receiver<()>,
     stdout_limit: usize,
+    input: Option<&[u8]>,
 ) -> io::Result<ProcessOutput> {
     if !matches!(cancel.try_recv(), Err(oneshot::error::TryRecvError::Empty)) {
         return Err(cancelled());
     }
     cmd.current_dir(root).stdout(Stdio::piped()).stderr(Stdio::piped()).kill_on_drop(true);
+    if input.is_some() {
+        cmd.stdin(Stdio::piped());
+    }
     #[cfg(unix)]
     cmd.process_group(0);
     #[cfg(windows)]
@@ -322,9 +358,21 @@ async fn execute(
     let mut child = cmd.spawn()?;
     let stdout = child.stdout.take().ok_or_else(|| io::Error::other("Missing test stdout"))?;
     let stderr = child.stderr.take().ok_or_else(|| io::Error::other("Missing test stderr"))?;
+    let stdin = child.stdin.take();
     let wait = async {
-        let (exit, (stdout, out_cut), (stderr, err_cut)) =
-            tokio::try_join!(child.wait(), drain(stdout, stdout_limit), drain(stderr, CAP))?;
+        let send = async move {
+            if let (Some(mut stream), Some(input)) = (stdin, input) {
+                if let Err(e) = stream.write_all(input).await {
+                    // The CLI may reject the command before reading its input.
+                    if e.kind() != io::ErrorKind::BrokenPipe {
+                        return Err(e);
+                    }
+                }
+            }
+            Ok(())
+        };
+        let (exit, (stdout, out_cut), (stderr, err_cut), ()) =
+            tokio::try_join!(child.wait(), drain(stdout, stdout_limit), drain(stderr, CAP), send)?;
         Ok(ProcessOutput { success: exit.success(), stdout, stderr, truncated: out_cut || err_cut })
     };
     tokio::select! {

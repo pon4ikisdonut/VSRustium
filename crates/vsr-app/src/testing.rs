@@ -18,8 +18,14 @@ use tree::Tree;
 use vsr_core::{Diagnostic, DiagnosticSeverity, NotificationLevel, Position, Range};
 
 const TEST_SOURCE: &str = "VSRustium Test Explorer";
-type Target = Option<Arc<cargo::CargoTarget>>;
 type Cases = BTreeMap<TestId, Case>;
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+enum Target {
+    Cargo(Arc<cargo::CargoTarget>),
+    Python,
+    Node { file: Arc<str>, suite: Arc<[String]> },
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 struct TestId {
@@ -33,6 +39,7 @@ enum Provider {
     Rust,
     Python,
     Pytest,
+    Node,
 }
 
 impl Provider {
@@ -41,7 +48,12 @@ impl Provider {
             Self::Rust => "Rust · Cargo",
             Self::Python => "Python · unittest",
             Self::Pytest => "Python · pytest",
+            Self::Node => "JS / TS · node:test",
         }
+    }
+
+    fn uses_python(self) -> bool {
+        matches!(self, Self::Python | Self::Pytest)
     }
 }
 
@@ -153,7 +165,11 @@ fn publish_diagnostics(state: &mut VsrAppState, tests: &Cases) {
         let Some(source) = case.failed_at() else { continue };
         let row = source.line - 1;
         let message = case.failure.as_ref().map_or("Test failed", |f| &f.message);
-        let prefix = id.target.as_ref().map_or_else(String::new, |t| format!("{} · ", t.label()));
+        let prefix = match &id.target {
+            Target::Cargo(t) => format!("{} · ", t.label()),
+            Target::Node { suite, .. } if !suite.is_empty() => format!("{} · ", suite.join(" › ")),
+            _ => String::new(),
+        };
         let diagnostic = Diagnostic::new(
             Range::new(Position::new(row, 0), Position::new(row, 1)),
             DiagnosticSeverity::Error,
@@ -251,9 +267,7 @@ impl Explorer {
     fn can_start(&self) -> bool {
         self.trusted
             && self.pending.is_none()
-            && (self.provider == Provider::Rust
-                || self.in_container
-                || !self.python.trim().is_empty())
+            && (!self.provider.uses_python() || self.in_container || !self.python.trim().is_empty())
     }
 
     fn start(&mut self, app: &VsrAppState, ctx: &Context, action: Action) {
@@ -402,13 +416,13 @@ fn settings(ui: &mut Ui, state: &mut VsrAppState, model: &mut Explorer) {
             .selected_text(provider.label())
             .width(ui.available_width().min(300.))
             .show_ui(ui, |ui| {
-                for item in [Provider::Rust, Provider::Python, Provider::Pytest] {
+                for item in [Provider::Rust, Provider::Python, Provider::Pytest, Provider::Node] {
                     ui.selectable_value(&mut provider, item, item.label());
                 }
             });
         let mut changed = provider != model.provider;
         changed |= ui.checkbox(&mut model.in_container, "Run in Dev Container").changed();
-        if provider != Provider::Rust && !model.in_container {
+        if provider.uses_python() && !model.in_container {
             changed |= ui
                 .add(
                     egui::TextEdit::singleline(&mut model.python)
@@ -434,10 +448,16 @@ fn settings(ui: &mut Ui, state: &mut VsrAppState, model: &mut Explorer) {
         } else if model.in_container {
             ui.label("Use the existing Dev Container for this folder.");
         }
-        ui.checkbox(
-            &mut model.trusted,
-            "I trust this folder. Discovery and tests run project code.",
-        );
+        if provider == Provider::Node {
+            ui.weak("Discover reads literal names in local files. Run All includes generated tests. Requires Node.js 22.18+.")
+                .on_hover_text("Use the built-in node:test module. TypeScript needs erasable types and type stripping enabled.");
+            ui.checkbox(&mut model.trusted, "I trust this folder. Running tests executes project code.");
+        } else {
+            ui.checkbox(
+                &mut model.trusted,
+                "I trust this folder. Discovery and tests run project code.",
+            );
+        }
     });
 }
 

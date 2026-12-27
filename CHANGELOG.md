@@ -11,6 +11,7 @@
 - Edit workspace and per-folder settings separately. Apply indentation, display and whitespace rules to each file using its own folder.
 - Switch repositories in Source Control. Keep drafts, branches and changes separate. Files with the same relative path in two repositories now open separate diff tabs. Failed commits keep the message.
 - Discover and run Cargo, unittest and pytest tests in a tree. Track Cargo targets independently, run groups, repeat failures, jump to sources and see test diagnostics alongside language server errors.
+- Discover JavaScript and TypeScript tests statically and run files, groups or individual examples through Node's built-in test runner.
 - Search Open VSX and install extensions from the registry or local VSIX files in the background. Running extension code requires a separate action.
 - Check Open VSX package hashes, review newer versions, disable or enable local extensions, and uninstall with confirmation. A failed replacement attempts to restore the previous package.
 - Browse project recommendations from each folder and the saved workspace, see the source of each ID and choose which ones to look up on Open VSX.
