@@ -191,6 +191,14 @@ fn results<'a>(state: &VsrAppState, query: &'a str) -> Results<'a> {
         out.empty = "No matching commands.".into();
         let needle = out.filter.to_lowercase();
         let mut ranked = Vec::new();
+        for (id, title) in &state.host.commands {
+            let label = format!("Extension: {title}");
+            if matches(&label, out.filter).is_some() || id.to_lowercase().contains(&needle) {
+                let mut item = Item::new(label, Action::Command(format!("vsrustium.host:{id}")));
+                item.detail = id.clone();
+                ranked.push((1, item));
+            }
+        }
         for cmd in builtin_commands() {
             let label = cmd.label();
             let lower = label.to_lowercase();

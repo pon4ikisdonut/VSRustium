@@ -663,6 +663,7 @@ pub struct VsrAppState {
 
     // Overlays & quick inputs
     pub overlay: Overlay,
+    pub(crate) host: crate::host::Host,
     pub(crate) remote: crate::remote::Session,
     pub overlay_query: String,
     pub overlay_selected_idx: usize,
@@ -865,6 +866,7 @@ impl VsrAppState {
             should_quit: false,
 
             overlay: Overlay::None,
+            host: Default::default(),
             remote: Default::default(),
             overlay_query: String::new(),
             overlay_selected_idx: 0,

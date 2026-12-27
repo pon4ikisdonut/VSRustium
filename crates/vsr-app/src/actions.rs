@@ -11,6 +11,14 @@ use crate::state::{ActivityView, AsyncMessage, Overlay, PanelTab, VsrAppState};
 pub fn execute_command(state: &mut VsrAppState, ctx: &Context, command_id: &str) {
     match command_id {
         "markdown.showPreview" => open_overlay(state, Overlay::MarkdownPreview),
+        "extensions.runLocal" => crate::host::pick(state),
+        "extensions.stopLocal" => {
+            state.host = Default::default();
+            state.toast(NotificationLevel::Info, "Extension host stopped");
+        }
+        id if id.starts_with("vsrustium.host:") => {
+            crate::host::execute(state, &id["vsrustium.host:".len()..])
+        }
         "workbench.extensions.installFromFolder" => crate::install::pick(state),
         "jupyter.openNotebook" => open_overlay(state, Overlay::Notebook),
         "remote.ssh.terminal" => open_overlay(state, Overlay::RemoteSsh),

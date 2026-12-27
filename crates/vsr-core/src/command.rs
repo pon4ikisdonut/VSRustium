@@ -246,6 +246,8 @@ pub fn builtin_commands() -> Vec<CommandDescriptor> {
             None
         ),
         cmd!("markdown.showPreview", "Open Preview", Some("Markdown"), Some("Ctrl+Shift+V")),
+        cmd!("extensions.runLocal", "Run Local Node Extension...", Some("Extensions"), None),
+        cmd!("extensions.stopLocal", "Stop Extension Host", Some("Extensions"), None),
         cmd!(
             "workbench.extensions.installFromFolder",
             "Install from Folder...",
