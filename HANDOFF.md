@@ -10,6 +10,16 @@
 
 This section supersedes older task lists and historic test counts below. The target is a lightweight native Rust workbench with VS Code Dark Modern appearance and editing workflows. Exclude AI features, assistants, chat, Copilot commands and related UI. Keep ordinary language servers, diagnostics, completions and debugging. Commit verified changes in small groups and keep this section current. Development commits are local until publication is requested.
 
+### Local development after 0.1.3
+
+- Ten built-in themes. Ctrl+K Ctrl+T previews with arrows, Esc rolls back, selection updates JSONC. Check Orchid and Glacier for dark/light regressions.
+- Terminal menu and Ctrl+Shift+B open a confirmation picker for shell and process tasks from .vscode/tasks.json. Supports variables, cwd, environment and default build groups. No task chains, platform overrides, custom shells or problem matchers yet.
+- Desktop sessions checkpoint changed tabs at two-second intervals. Set `files.hotExit` to `off` before startup to disable recovery. Conflicting edits recover as separate unsaved tabs. Backups are plain local JSON under sessions-v1. Concurrent windows on one workspace can replace each other's checkpoint. Test cross-window coordination next.
+- Local History stores up to 20 prior UTF-8 versions per path up to 1 MiB each under history-v1. Disable with `workbench.localHistory.enabled` set to false. Restore opens an unsaved copy.
+- Markdown preview (Ctrl+Shift+V in Markdown) renders a limited subset up to 128 KiB. Links and images remain literal. Emmet command supports single-caret HTML tags, classes, IDs, children, siblings and repetition. No CSS or Tab expansion.
+- Linux workspace tests passed (335), strict Clippy passed. Changes are local. Release 0.1.3 does not include them.
+- Outstanding parity work includes extension execution and distribution, workspace trust, multi-root, remote environments, notebooks, test discovery, profiles and sync, merge editor, updates and localization. Continue testing editor, Git, terminal, language tooling and debug workflows against VS Code.
+
 ### Published release 0.1.3
 
 The release push includes workbench keyboard and mouse regression tests, literal Git file operations, bounded PTY reader shutdown, multicursor edits, regex replacement, DAP event ordering and LSP server requests. The Linux workspace suite passed 318 tests, along with formatting and strict Clippy. The CI fixes use canonical paths for autosave conflicts and isolated Python mocks for debugger tests. GitHub Actions run 52075830103 passed Linux, macOS, Windows and Rust 1.91. Release v0.1.3 at 2454deb includes the Linux executable, Debian package, Arch/Artix x86_64 package, PKGBUILD and SHA256SUMS. The Arch package was built using makepkg and checked using pacman metadata, dependency checks and a smoke test of the extracted binary. Update the version and Debian checksum in packaging/arch/PKGBUILD for future releases.

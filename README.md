@@ -37,7 +37,8 @@ The VS Code Extension Host, Marketplace installation, remote development and not
 - **Search and replace.** Search the current file or the workspace with case, whole-word and regular expression options. Preview workspace replacements before applying Replace All. VSRustium checks for changes to files since the preview.
 - **Work with Git.** Review side-by-side diffs and inline blame, stage or discard changes, commit or amend, switch branches, stash, fetch, pull and push using the local Git CLI.
 - **Run commands.** Open multiple PTY terminals, split a terminal or maximize the panel. Filter Problems, Output and Debug Console entries.
-- **Customize the workbench.** Choose Dark Modern, Dark+, Light Modern, High Contrast Dark or a theme from a local extension. The Extensions view reads manifests and can optionally inspect `~/.vscode/extensions`.
+- **Recover edits on the development branch.** Unsaved edits and local history are stored unencrypted in the app data directory. To disable them, set `"files.hotExit": "off"` and `"workbench.localHistory.enabled": false` in user settings and restart. Existing backups remain on disk.
+- **Customize the workbench.** The development branch has ten built-in themes, including Midnight Tide, Ember, Orchid, Parchment, Glacier and High Contrast Light. Preview with the arrow keys in the theme picker and press Esc to cancel. The Extensions view reads manifests and can optionally inspect `~/.vscode/extensions`.
 
 Files over 512 KiB use viewport-based syntax highlighting and a sampled minimap.
 
@@ -180,6 +181,8 @@ Place `.json` or `.code-snippets` files in the snippets directory before startin
 | Open keyboard shortcuts (JSONC) | `Ctrl+K Ctrl+S` |
 | Quick Open | `Ctrl+P` |
 | Go to line / document symbol | `Ctrl+G` / `Ctrl+Shift+O` |
+| Build task picker (development branch) | `Ctrl+Shift+B` |
+| Markdown preview (development branch) | `Ctrl+Shift+V` |
 | Settings / color theme | `Ctrl+,` / `Ctrl+K Ctrl+T` |
 | Toggle sidebar / bottom panel | `Ctrl+B` / `Ctrl+J` |
 | Explorer / Search / Source Control | `Ctrl+Shift+E` / `Ctrl+Shift+F` / `Ctrl+Shift+G` |
@@ -243,7 +246,7 @@ flowchart TD
 | Crate | Responsibility |
 | --- | --- |
 | `vsr-core` | Shared primitives (`DocumentId`, `Position`, `Range`, `Selection`, `TextEdit`, `LanguageId`, `Diagnostic`), VS Code-style command registry (`CommandId`), `VsrError`, `AppPaths`, async `VsrEvent` enums. |
-| `vsr-config` | JSONC `settings.json` parser with unknown-key preservation and explicit omitted/`null`/supplied partial update semantics; built-in VS Code themes (`Default Dark Modern`, `Default Dark+`, `Default Light Modern`, `Default High Contrast Dark`) plus external theme JSON loader; `keybindings.json` and snippet parsers. |
+| `vsr-config` | JSONC `settings.json` parser with unknown-key preservation and explicit omitted/`null`/supplied partial update semantics; ten built-in themes plus external theme JSON loader; `keybindings.json` and snippet parsers. |
 | `vsr-editor` | `ropey::Rope`-backed `TextBuffer`, incremental UTF-8 byte decoder, grouped undo/redo transactions, multi-cursor selections, bracket pair matching, find/replace (literal/case/word/regex), code folding ranges, `EditorDocument`. |
 | `vsr-syntax` | `tree-sitter` 0.25 syntax highlighting engine (Rust, JS/JSX, TS/TSX, JSON/JSONC, Python, HTML, CSS, TOML, Go, C, C++, Bash/Shell, YAML) with incremental `InputEdit` reparsing, safe UTF-8 boundaries, nested capture precedence, viewport range queries, and lexical fallback (SQL, Markdown, PlainText). |
 | `vsr-workspace` | Lazy sorted file explorer tree, `globset` `files.exclude` matching, OS-locked atomic file writes (`fs2`), parallel workspace search (`ignore` + `rayon`), `notify` filesystem watcher, recent folders persistence. |
