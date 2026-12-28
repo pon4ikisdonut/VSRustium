@@ -1,4 +1,6 @@
-//! Bounded HTML abbreviation expansion for the editor command.
+//! Bounded HTML and CSS abbreviation expansion for the editor command.
+mod css;
+
 use crate::VsrAppState;
 use vsr_core::{LanguageId, NotificationLevel};
 use vsr_editor::{Cursor, EditGroup, EditOp, EditorDocument};
@@ -9,37 +11,43 @@ pub(crate) fn expand(state: &mut VsrAppState) {
     } else {
         state.toast(
             NotificationLevel::Info,
-            "Place one caret after an HTML abbreviation such as ul>li.item*3",
+            "Place one caret after an HTML abbreviation (ul>li.item*3) or CSS shorthand (m10-20)",
         );
     }
 }
 
 fn expand_document(doc: &mut EditorDocument) -> bool {
     let cursor = doc.primary_cursor();
-    if doc.language != LanguageId::Html || doc.cursors.len() != 1 || !cursor.is_collapsed() {
+    if doc.cursors.len() != 1 || !cursor.is_collapsed() || cursor.head > doc.buffer.len_chars() {
         return false;
     }
+    let expansion = match doc.language {
+        LanguageId::Html => html_edit(doc, cursor.head),
+        LanguageId::Css => css::edit(&doc.buffer, cursor.head),
+        _ => None,
+    };
+    let Some((op, caret)) = expansion else {
+        return false;
+    };
+    doc.apply_ops(vec![op], vec![Cursor::collapsed(caret)], EditGroup::Command);
+    true
+}
+
+fn html_edit(doc: &EditorDocument, head: usize) -> Option<(EditOp, usize)> {
     let line = doc.buffer.line_to_char(doc.cursor_position().line);
-    let prefix = doc.buffer.slice_chars(line.max(cursor.head.saturating_sub(513)), cursor.head);
+    let prefix = doc.buffer.slice_chars(line.max(head.saturating_sub(513)), head);
     let abbr = &prefix[operators(&prefix)
         .filter(|(_, c)| c.is_whitespace())
         .map(|(i, c)| i + c.len_utf8())
         .last()
         .unwrap_or(0)..];
     if abbr.len() > 512 {
-        return false;
+        return None;
     }
-    let Some(text) = render(abbr, 0) else {
-        return false;
-    };
-    let start = cursor.head - abbr.chars().count();
+    let text = render(abbr, 0)?;
+    let start = head - abbr.chars().count();
     let caret = start + text[..text.find("</").unwrap_or(text.len())].chars().count();
-    doc.apply_ops(
-        vec![EditOp::new(start, abbr.to_owned(), text)],
-        vec![Cursor::collapsed(caret)],
-        EditGroup::Command,
-    );
-    true
+    Some((EditOp::new(start, abbr.to_owned(), text), caret))
 }
 
 // Attribute values and text may contain operators, spaces and Unicode.

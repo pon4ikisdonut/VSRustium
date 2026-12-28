@@ -94,6 +94,8 @@ Profiles, selective settings sync, and a limited extension test adapter API are 
 
 ### In development after 0.2.2
 
+**Expand a CSS abbreviation** — Inside a CSS rule, type `m10-20` and run **Emmet: Expand Abbreviation** from the Command Palette. It becomes `margin: 10px 20px;`. Try `w100p`, `bgc#fff`, `d:f` or `fz14`. An existing semicolon is reused. **Ctrl+Z** restores the shorthand in one step. Use a single caret without a selection. The command supports a subset of CSS in files up to 2 MiB. Tab keeps its existing behavior.
+
 **Choose Python for a notebook** — In the notebook editor choose **Select Python** and enter the absolute path to the Python executable in an environment with `jupyter_client` and `ipykernel`. On Windows use a local drive path to a `.exe` file. Choose **Use Python**, then **Run Cell**. Check the interpreter, working directory and code before **Trust and Run Locally**. Cancel returns to the cell. Use **Shut Down Kernel** before switching. **Use Default** restores `VSRUSTIUM_JUPYTER_PYTHON` or the PATH search. Closing the notebook editor forgets your selection.
 
 **Compare test runs** — After running tests, choose **History** in Test Explorer. Pick one of the last eight runs, search names or messages and filter failures. Choose a source location to open it in the active folder. Lines can move after edits. Counts cover the full report, with up to 1,024 saved details per run. History stays in memory across folder switches in the same workspace. Clear it from the panel or reopen the workspace.
@@ -135,7 +137,11 @@ Profiles, selective settings sync, and a limited extension test adapter API are 
 On `dev`, periodic Hot Exit writes run in the background. The workbench keeps one recovery writer per window. Switching workspaces, disabling recovery or closing the app waits for any unfinished checkpoint. In a paired WSL2 run of the [input benchmark](scripts/measure-input.sh), 17 of 480 keystrokes took over 50 ms with foreground recovery. None crossed that threshold with the background writer. Median delay stayed near 9.5 ms. These figures include the X11 display and exclude physical monitor latency.
 
 <details>
-<summary>See the Git index comparison and a notebook plot</summary>
+<summary>See a test failure, a Git comparison and a notebook plot</summary>
+
+**Test Explorer** shows one passing test and one deliberate failure in a sample Cargo project. **Go to Failure** opens the assertion at the recorded line.
+
+![Test history filtered to a failed discount calculation, with the assertion open in the editor](docs/test-history.png)
 
 **Merge Editor** shows the common ancestor from Git next to the current branch. Select **Base only** to keep the original text for this conflict.
 

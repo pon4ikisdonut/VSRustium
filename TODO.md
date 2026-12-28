@@ -86,6 +86,7 @@ The goal is a fast native Rust editor for everyday use with familiar VS Code wor
 
 ## P2 — Daily use and remaining parity
 
+- [x] Verify native Wayland rendering and edits under nested Weston with an isolated profile, UTF-8, CRLF and exact saved file checks.
 - [x] Preserve Shift on desktop clipboard events. Test opening Extensions with selected text, user overrides and mixed input batches.
 - [x] **Notebooks** — decode bounded PNG output, apply the edited cell, interrupt an active execution and verify reuse of the same kernel.
 - [x] **Git merges** — read all three regular Git stages, match each conflict before offering Base and preserve drafts, line endings and Undo.
@@ -119,7 +120,8 @@ The goal is a fast native Rust editor for everyday use with familiar VS Code wor
 - [ ] **Settings** — profile management and optional account sync with reviewed conflict resolution.
 - [x] **Notebook interpreter** — choose a local Python executable, review the first launch, detect a changed target and preserve unapplied work on cancellation.
 - [ ] **Notebooks and remote** — interactive output, non-Python kernels, SSH reconnect, port forwarding and WSL.
-- [ ] **Workbench** — Markdown fidelity, CSS Emmet and Tab expansion, icon themes, keyboard-only navigation, accessibility and localization.
+- [x] **CSS Emmet** — expand common CSS shorthands through the command, preserve semicolons and support one-step undo.
+- [ ] **Workbench** — Markdown fidelity, Emmet Tab expansion, icon themes, keyboard-only navigation, accessibility and localization.
 - [x] **Performance** — reproducible [startup, memory and editor measurements](docs/PERFORMANCE.md) with a controlled executable page cache on Linux.
 - [x] **Input latency** — measure the first settled text and the delay to an updated line in Xvfb. Test 4 KiB and 8 MiB files with and without recovery. Move periodic recovery writes off the UI thread.
 - [ ] **Performance** — repeat on native Linux storage and with large real repositories. Check Windows input latency, breakpoint metadata and exit stalls.

@@ -6,6 +6,8 @@ The [workflow score](docs/PARITY.md) remains **67.5%**. The fixes improve existi
 
 ### Workbench
 
+- Add an optional [Wayland check](scripts/check-wayland-desktop.sh) for typing, CSS expansion, Undo and Ctrl+Shift+X under Weston.
+- Expand common CSS declarations with the **Expand Abbreviation** command. An existing terminator is preserved. One Undo restores the original shorthand and caret.
 - Choose Python for one notebook session and review the interpreter, working directory and cell before starting a local kernel. Cancelling preserves unapplied edits.
 - Route Ctrl+Shift+X to Extensions when the desktop delivers it as Cut. Respect custom shortcuts, preserve ordinary clipboard actions and handle shifted copy in the terminal.
 - Review Node launches in the editor even when the desktop has no Zenity installation. Recheck approved files before replacing the current host.

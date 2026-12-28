@@ -15,6 +15,16 @@ On [500fcf9](https://github.com/pon4ikisdonut/VSRustium/actions/runs/52254396600
 - Loaded the common ancestor for two conflicts, changed a choice, undid it and saved the resolved file. Git still reported the same three unmerged index entries.
 - Ran a cell that emitted a PNG, interrupted a long-running cell, then read a variable from the same kernel in a third cell. The saved PNG matched the input bytes.
 
+The next Linux debug build also passed these checks in isolated X11 sessions.
+
+- Opened two C++ roots and confirmed both before any server started. Closed one tab, stopped only its idle clangd and reopened it. The first server retained its process ID. Revocation stopped both processes and stayed in effect after a tab change.
+- Ran two Cargo tests with one intentional failure. Filtered History by name and failure status. **Go to Failure** opened the assertion on line 11 of the sample source.
+- Selected the Rust source and pressed Ctrl+Shift+X. Extensions opened without cutting the selection. Ctrl+Q did not dismiss the approval dialog. Escape cancelled it. After a second request and explicit approval, the Node module received the exact Rust text. Normal Cut and Paste restored the file byte for byte.
+- Overrode a deliberately missing Python default through **Select Python**. The first cell verified the virtual environment prefix. The notebook retained its PNG, metadata and kernel state through interruption and closed the kernel on exit.
+- Expanded `m10-20` before an existing terminator and `bgc#fff` at the end of a CSS declaration. Verified the saved text, Undo and Redo with CRLF and Cyrillic content.
+
+Local suites including CSS expansion passed 872 tests on Windows GNU and 908 on Debian 12 under WSL2. Live Open VSX and GitHub release checks passed on both. The debug and release builds also passed the native Wayland typing, expansion, Undo and Ctrl+Shift+X checks under nested Weston. These runs do not cover a physical desktop, IME or fractional scaling.
+
 ## Workbench changes after the issue fixes
 
 **Profile creation** — `profiles/template.rs` shares the 13 editor fields with manual sync. It stages the selected User files in one directory and checks the source again under the write lock. `publish_directory` refuses an existing target. Exercise the race between creators, dirty editors and a second process changing a source file. A process that ignores the app lock can still change a source after the final check. A crash can leave an unpublished temporary directory or a reserved data root.
@@ -36,6 +46,8 @@ On [500fcf9](https://github.com/pon4ikisdonut/VSRustium/actions/runs/52254396600
 **Test history** — `testing/history.rs` keeps up to eight accepted runs with 1,024 details and 256 KiB of variable data per run. Counts cover the full report. Failures get priority. Compiler failures can include a short output excerpt. Timings cover whole runs. The workspace token clears old data on reopen, and adapter revocation drops extension runs. History rechecks the active root and source path before navigating. Run `cargo test --locked -p vsr-app testing::history` with the narrow egui tests.
 
 **Jupyter interpreter** — `notebook/interpreter.rs` holds the selected Python only in the open notebook. Preserve the selected path to keep virtual environments working. Check the target during selection, approval and startup. Stop the active kernel before changing Python. Exercise the chooser with a virtual environment and an invalid default, then run `VSRUSTIUM_TEST_JUPYTER_PYTHON=/absolute/path/to/python cargo test --locked -p vsr-app notebook::`. The interpreter metadata check cannot protect imports, other files in the environment or replacements after the final check.
+
+**CSS Emmet** — `emmet/css.rs` handles a single caret at a declaration boundary or a standalone abbreviation. Keep the 2 MiB document, 64 byte abbreviation and 64 level nesting limits. Test unit suffixes, negative margins, comments, Unicode and CRLF, including undo and redo with the caret on either side of the semicolon. Tab expansion and full preprocessor syntax are still open.
 
 ## Issue fixes on dev
 
@@ -81,7 +93,7 @@ The product is a native Rust workbench inspired by VS Code, designed for respons
 | Local verification | Version 0.2.1 passed 568 tests on Windows GNU and 578 on Debian 12 under WSL2 with optional providers. Smoke checks found 10 themes, 9 language server specs, 105 Windows commands and 106 Linux commands in clean profiles. X11 checks covered two profiles, grouped editing, rapid input around Save and Quit, Quick Open and stale multi-root replacements. |
 | Environments | Windows x64 GNU, Debian 12 under WSL2 with Xvfb, Docker and FUSE. Visual comparison against VS Code 1.144.1 on Windows included title and tab height, breadcrumb spacing, the active line and editor density. Checked the new profile dialog at 1360×840 and 640×420, including 125% at the narrow size. |
 | 0.2.1 package checks | Clean installs and AppImage smoke checks passed on Debian 12, Ubuntu 24.04, Arch and Artix. The 0.1.6 → 0.2.1 → 0.1.6 → 0.2.1 cycle preserved settings in separate portable Windows directories and in disposable Ubuntu 26.04, Arch and Artix installations. Ubuntu also recovered and saved a draft on the first upgrade. These were manual operations. |
-| Open validation gaps | Native Wayland and macOS visual review, signed updates, automatic install and rollback, lossy network reconnects and full extension compatibility. A working Xvfb session does not test every compositor. |
+| Open validation gaps | Physical Linux and macOS desktop review, signed updates, automatic install and rollback, lossy network reconnects and full extension compatibility. A working Xvfb session does not test every compositor. |
 
 The old Phase 2/3 ownership lists, stale task numbers and old test counts have been retired. The [complete historical handoff](https://github.com/pon4ikisdonut/VSRustium/blob/425a6e563267d2bf02c9207663e77bd6caf411e6/HANDOFF.md) remains available for archaeology. There are no standing agent assignments from that snapshot.
 
@@ -256,6 +268,8 @@ Use `dev` and push to `origin/dev`. Never force-push or change the default branc
 Both release jobs use the same checked-in version and SHA. Linux builds on Debian 12, checks glibc and Debian metadata and packages an AppImage using the pinned type-2 runtime and deterministic SquashFS. A disposable Arch build uses the generated recipe. `scripts/check-linux-install.sh` verifies packages and the AppImage on Debian 12, Ubuntu 24.04, Arch and Artix. Windows tests an extracted ZIP. Packaging does not wait for macOS. The checked-in PKGBUILD follows the latest published package. Use the generated recipe for a particular build. Workflow permissions are read-only. Publishing requires a separate authorized action.
 
 To repeat the [keyboard and recovery check](scripts/check-linux-desktop.sh), run `bash scripts/check-linux-desktop.sh target/release/vsr-app` with Xvfb, xauth, xdotool, software OpenGL and Python 3. The script creates its own display, folder and profile, checks the exact Unicode file bytes, interrupts its own editor process after a checkpoint, reopens the folder and saves the restored document. It then opens a second file via Quick Open, verifies Ctrl+1, Ctrl+2 and Ctrl+S in each pane, edits both through the mouse and checks Ctrl+K S byte for byte. A session without `right_pane_active` restores the earlier left-side default.
+
+For the optional [Wayland desktop check](scripts/check-wayland-desktop.sh), run `bash scripts/check-wayland-desktop.sh target/release/vsr-app` on Debian 12 with Weston 10 (X11 backend and kiosk shell), Xvfb, xauth, xdotool, Mesa and Python 3. Weston runs on a private Xvfb output. The editor connects only to the private Wayland socket. The script checks the editor surface, waits for input and frame events, compares the saved bytes after each edit and requires a clean exit.
 
 ### Stable release checklist
 
