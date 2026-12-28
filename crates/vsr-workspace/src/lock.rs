@@ -80,6 +80,31 @@ fn open_lock_file(lock_path: &Path) -> Result<File> {
 }
 
 #[cfg(unix)]
+fn open_sidecar(dir: &rustix::fd::OwnedFd, name: &std::ffi::OsStr) -> io::Result<File> {
+    use rustix::fs::{openat, Mode, OFlags};
+    use rustix::io::Errno;
+
+    // Two windows can encounter the same new lock. Establish one creator
+    // atomically and open the winner's file relative to the *same* directory
+    // handle. Never remove a lock, follow a symlink, or retry flock here.
+    let flags = OFlags::RDWR | OFlags::CLOEXEC | OFlags::NOFOLLOW | OFlags::NONBLOCK;
+    let existing = || openat(dir, name, flags, Mode::empty());
+    let fd = match existing() {
+        Err(Errno::NOENT) => {
+            let create = flags | OFlags::CREATE | OFlags::EXCL;
+            match openat(dir, name, create, Mode::RUSR | Mode::WUSR) {
+                // A competing creation has also surfaced as ENOENT on the
+                // macOS runner. A missing file on the final open is an error.
+                Err(Errno::EXIST | Errno::NOENT) => existing()?,
+                result => result?,
+            }
+        }
+        result => result?,
+    };
+    Ok(fd.into())
+}
+
+#[cfg(unix)]
 fn open_lock(lock_path: &Path) -> io::Result<File> {
     use rustix::fs::{self as sys, Mode, OFlags};
     use std::os::unix::fs::{DirBuilderExt, MetadataExt};
@@ -109,7 +134,7 @@ fn open_lock(lock_path: &Path) -> io::Result<File> {
             ));
         }
         let name = lock_path.file_name().ok_or(io::ErrorKind::InvalidInput)?;
-        File::from(sys::openat(&handle, name, flags, Mode::RUSR | Mode::WUSR)?)
+        open_sidecar(&handle, name)?
     } else {
         create_lock_parent(lock_path)?;
         File::from(sys::open(lock_path, flags, Mode::RUSR | Mode::WUSR)?)
