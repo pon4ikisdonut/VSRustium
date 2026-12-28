@@ -54,6 +54,118 @@ fn editing_app(root: &Path) -> anyhow::Result<(VsrApp, Context)> {
     Ok((app, ctx))
 }
 
+// Inspect the events left for widgets without accessing the system clipboard.
+fn dispatch_frame(
+    app: &mut VsrApp,
+    ctx: &Context,
+    modifiers: egui::Modifiers,
+    events: Vec<Event>,
+) -> Vec<Event> {
+    let mut input = egui::RawInput { events, modifiers, ..Default::default() };
+    eframe::App::raw_input_hook(app, ctx, &mut input);
+    let mut remaining = Vec::new();
+    let _ = ctx.run(input, |ctx| {
+        app.handle_global_shortcuts(ctx);
+        remaining = ctx.input(|i| i.events.clone());
+    });
+    remaining
+}
+
+fn shifted_command() -> egui::Modifiers {
+    egui::Modifiers { ctrl: true, command: true, shift: true, ..Default::default() }
+}
+
+#[test]
+fn native_shift_cut_opens_extensions_once_and_respects_user_rules() -> anyhow::Result<()> {
+    use crate::state::ActivityView;
+    let dir = tempfile::tempdir()?;
+    let (mut app, ctx) = editing_app(dir.path())?;
+    let path = dir.path().join("main.rs");
+    std::fs::write(&path, "fn main() {}")?;
+    app.state.open_file(&path).unwrap();
+    app.state.active_doc_mut().unwrap().select_all();
+    let shifted = shifted_command();
+    let none = egui::Modifiers::NONE;
+    // On X11 the press arrives as Cut, followed by a separate unmodified release.
+    assert!(dispatch_frame(&mut app, &ctx, shifted, vec![Event::Cut]).is_empty());
+    dispatch_frame(&mut app, &ctx, none, vec![key_event(Key::X, false)]);
+    assert_eq!(app.state.active_view, ActivityView::Extensions);
+    assert!(app.state.sidebar_visible);
+
+    app.state
+        .keybindings
+        .extend_from_jsonc(r#"[{"key":"ctrl+shift+x","command":"-workbench.view.extensions"}]"#)?;
+    assert!(dispatch_frame(&mut app, &ctx, shifted, vec![Event::Cut]).is_empty());
+    assert!(app.state.sidebar_visible);
+    app.state.keybindings.extend_from_jsonc(
+        r#"[{"key":"ctrl+shift+x","command":"workbench.view.search","when":"editorTextFocus"}]"#,
+    )?;
+    let commit = Event::Ime(egui::ImeEvent::Commit("文".into()));
+    assert_eq!(dispatch_frame(&mut app, &ctx, shifted, vec![commit.clone(), Event::Cut]), [commit]);
+    assert_eq!(app.state.active_view, ActivityView::Extensions);
+    assert!(dispatch_frame(&mut app, &ctx, none, vec![]).is_empty());
+    assert_eq!(app.state.active_view, ActivityView::Search);
+    Ok(())
+}
+
+#[test]
+fn clipboard_dispatch_keeps_widget_payloads_and_markdown_context() -> anyhow::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let (mut app, ctx) = editing_app(dir.path())?;
+    let path = dir.path().join("notes.md");
+    std::fs::write(&path, "# Notes")?;
+    app.state.open_file(&path).unwrap();
+    let shifted = shifted_command();
+    let plain = egui::Modifiers { shift: false, ..shifted };
+    let paste = Event::Paste("original clipboard".into());
+    for event in [Event::Cut, Event::Copy, paste.clone()] {
+        assert_eq!(dispatch_frame(&mut app, &ctx, plain, vec![event.clone()]), [event]);
+    }
+    app.state.panel_visible = true;
+    app.state.active_panel_tab = crate::state::PanelTab::Terminal;
+    app.state.terminal_focused = true;
+    for event in [Event::Copy, paste.clone()] {
+        assert_eq!(dispatch_frame(&mut app, &ctx, shifted, vec![event.clone()]), [event]);
+    }
+    app.state.terminal_focused = false;
+    let _ = ctx.run(Default::default(), |ctx| {
+        egui::CentralPanel::default().show(ctx, |ui| {
+            ui.text_edit_singleline(&mut String::new()).request_focus();
+        });
+    });
+    assert!(crate::app::editing_text_field(&ctx));
+    assert_eq!(
+        dispatch_frame(&mut app, &ctx, shifted, vec![paste.clone()]),
+        std::slice::from_ref(&paste)
+    );
+    assert_eq!(app.state.overlay, Overlay::None);
+    ctx.memory_mut(|m| m.stop_text_input());
+    let mac = egui::Modifiers { mac_cmd: true, ctrl: false, ..shifted };
+    assert!(dispatch_frame(&mut app, &ctx, mac, vec![paste]).is_empty());
+    assert_eq!(app.state.overlay, Overlay::MarkdownPreview);
+    Ok(())
+}
+
+#[test]
+fn mixed_clipboard_batch_keeps_modifiers_with_the_matching_key() -> anyhow::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let (mut app, ctx) = editing_app(dir.path())?;
+    app.state.new_untitled_tab();
+    app.state
+        .keybindings
+        .extend_from_jsonc(r#"[{"key":"ctrl+shift+c","command":"workbench.view.search"}]"#)?;
+    let mut release = key_event(Key::X, false);
+    if let Event::Key { modifiers, .. } = &mut release {
+        *modifiers = egui::Modifiers { shift: false, ..shifted_command() };
+    }
+    let batch = vec![Event::Cut, release.clone(), Event::Copy];
+    assert_eq!(dispatch_frame(&mut app, &ctx, shifted_command(), batch), [Event::Cut]);
+    assert_eq!(app.state.active_view, crate::state::ActivityView::Explorer);
+    assert_eq!(dispatch_frame(&mut app, &ctx, egui::Modifiers::NONE, vec![]), [release]);
+    assert_eq!(app.state.active_view, crate::state::ActivityView::Search);
+    Ok(())
+}
+
 #[test]
 fn batched_edits_stay_in_their_groups_and_save_only_preceding_input() -> anyhow::Result<()> {
     use std::fs;
@@ -431,6 +543,7 @@ fn modal_shortcuts_preserve_pending_closes_and_file_dialogs() -> anyhow::Result<
     let path = dir.path().join("entry");
     for overlay in [
         Overlay::ConfirmQuit,
+        Overlay::ExtensionTrust,
         Overlay::ConfirmCloseTab { tab_id: second, remaining: vec![first] },
         Overlay::ConfirmDelete { path: path.clone(), is_dir: false },
         Overlay::CreateEntry { parent_dir: dir.path().to_owned(), is_dir: true },

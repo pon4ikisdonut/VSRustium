@@ -86,6 +86,7 @@ The goal is a fast native Rust editor for everyday use with familiar VS Code wor
 
 ## P2 — Daily use and remaining parity
 
+- [x] Preserve Shift on desktop clipboard events. Test opening Extensions with selected text, user overrides and mixed input batches.
 - [x] **Notebooks** — decode bounded PNG output, apply the edited cell, interrupt an active execution and verify reuse of the same kernel.
 - [x] **Git merges** — read all three regular Git stages, match each conflict before offering Base and preserve drafts, line endings and Undo.
 - [x] **Debug and tasks** — run a reviewed local preLaunchTask and sequential prerequisites, then start the debugger only if the approved inputs still match.

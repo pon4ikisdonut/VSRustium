@@ -11,7 +11,7 @@ mod tests;
 
 #[derive(Default)]
 pub(super) struct OrderedInput {
-    pending: VecDeque<Event>,
+    pending: VecDeque<(Event, Modifiers)>,
     deferred_close: bool,
 }
 
@@ -20,11 +20,29 @@ impl OrderedInput {
         if self.pending.is_empty() && input.events.len() < 2 {
             return;
         }
-        self.pending.extend(input.events.drain(..));
+        // egui-winit 0.31 replaces Command+X/C/V presses with modifier-less
+        // clipboard events even with Shift held. Save the original modifiers
+        // before splitting the batch. A repaint may have different modifiers.
+        let mut events = input.events.drain(..).peekable();
+        while let Some(event) = events.next() {
+            let clipboard =
+                clipboard_key(&event).map_or(Modifiers::NONE, |key| match events.peek() {
+                    Some(Event::Key { key: released, pressed: false, modifiers, .. })
+                        if *released == key =>
+                    {
+                        *modifiers
+                    }
+                    None => input.modifiers,
+                    // A later unrelated action's modifiers cannot identify this press.
+                    _ => Modifiers::NONE,
+                });
+            self.pending.push_back((event, clipboard));
+        }
+        drop(events);
         let mut keyboard = false;
         let mut pointer = false;
         let mut released = false;
-        while let Some(event) = self.pending.front() {
+        while let Some((event, clipboard)) = self.pending.front() {
             let mut submit = false;
             let mut paired_text = false;
             match event {
@@ -57,7 +75,14 @@ impl OrderedInput {
                     submit = bound || matches!(key, Key::Enter | Key::Escape);
                     paired_text = bound && can_emit_text(*key, *modifiers);
                 }
-                Event::Text(_) | Event::Paste(_) | Event::Cut | Event::Copy | Event::Ime(_) => {
+                Event::Paste(_) | Event::Cut | Event::Copy => {
+                    if pointer || keyboard {
+                        break;
+                    }
+                    input.modifiers = *clipboard;
+                    submit = true;
+                }
+                Event::Text(_) | Event::Ime(_) => {
                     if pointer {
                         break;
                     }
@@ -65,12 +90,12 @@ impl OrderedInput {
                 }
                 _ => {}
             }
-            input.events.push(self.pending.pop_front().unwrap());
+            input.events.push(self.pending.pop_front().unwrap().0);
             if submit {
                 // Keep a printable user binding with its own character. This
                 // also preserves the input if its when-clause is inactive.
-                if paired_text && matches!(self.pending.front(), Some(Event::Text(_))) {
-                    input.events.push(self.pending.pop_front().unwrap());
+                if paired_text && matches!(self.pending.front(), Some((Event::Text(_), _))) {
+                    input.events.push(self.pending.pop_front().unwrap().0);
                 }
                 break;
             }
@@ -102,6 +127,15 @@ impl OrderedInput {
         } else if close && crate::multi::guard::intercept_quit(state, ctx, false) {
             ctx.send_viewport_cmd(ViewportCommand::CancelClose);
         }
+    }
+}
+
+pub(super) fn clipboard_key(event: &Event) -> Option<Key> {
+    match event {
+        Event::Cut => Some(Key::X),
+        Event::Copy => Some(Key::C),
+        Event::Paste(_) => Some(Key::V),
+        _ => None,
     }
 }
 

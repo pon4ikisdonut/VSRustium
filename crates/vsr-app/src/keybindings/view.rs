@@ -66,14 +66,19 @@ pub(crate) fn capture(state: &VsrAppState, ctx: &Context) -> bool {
         let mut done = false;
         let mut cancel = false;
         ctx.input_mut(|i| {
+            let clipboard_modifiers = if crate::app::shifted_clipboard(i.modifiers) {
+                i.modifiers
+            } else {
+                egui::Modifiers::CTRL
+            };
             i.events.retain(|e| {
                 let k = match e {
                     Event::Key { key, pressed: true, repeat: false, modifiers, .. } => {
                         Some(record_key(*key, *modifiers))
                     }
-                    Event::Paste(_) => Some(record_key(Key::V, egui::Modifiers::CTRL)),
-                    Event::Copy => Some(record_key(Key::C, egui::Modifiers::CTRL)),
-                    Event::Cut => Some(record_key(Key::X, egui::Modifiers::CTRL)),
+                    Event::Paste(_) => Some(record_key(Key::V, clipboard_modifiers)),
+                    Event::Copy => Some(record_key(Key::C, clipboard_modifiers)),
+                    Event::Cut => Some(record_key(Key::X, clipboard_modifiers)),
                     Event::Key { .. } | Event::Text(_) | Event::Ime(_) => None,
                     _ => return true,
                 };

@@ -421,15 +421,20 @@ fn grid(state: &mut VsrAppState, ui: &Ui, grid_rect: Rect, id: TerminalId) {
             && !crate::app::editing_text_field(ui.ctx())
             && matches!(state.overlay, crate::state::Overlay::None)
         {
-            let events = ui.input(|i| i.events.clone());
+            let (events, modifiers) = ui.input(|i| (i.events.clone(), i.modifiers));
             for ev in events {
-                if let Event::Key { key: Key::C, pressed: true, modifiers, .. } = &ev {
-                    if (modifiers.ctrl || modifiers.command) && modifiers.shift {
-                        if let Some(sel) = state.terminal_selection {
-                            copy_text_out = Some(extract_terminal_selection(&snap, sel));
-                        }
-                        continue;
+                let copy = match &ev {
+                    Event::Copy => crate::app::shifted_clipboard(modifiers),
+                    Event::Key { key: Key::C, pressed: true, modifiers, .. } => {
+                        (modifiers.ctrl || modifiers.command) && modifiers.shift
                     }
+                    _ => false,
+                };
+                if copy {
+                    if let Some(sel) = state.terminal_selection {
+                        copy_text_out = Some(extract_terminal_selection(&snap, sel));
+                    }
+                    continue;
                 }
                 if let Event::Key { key: Key::V, pressed: true, modifiers, .. } = &ev {
                     if (modifiers.ctrl || modifiers.command) && modifiers.shift {

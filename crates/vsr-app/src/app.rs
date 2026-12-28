@@ -168,7 +168,7 @@ impl VsrApp {
             self.pending_chord_since = None;
         }
 
-        let events = ctx.input(|input| input.events.clone());
+        let (events, frame_modifiers) = ctx.input(|input| (input.events.clone(), input.modifiers));
         let mut consumed = vec![false; events.len()];
 
         for (index, event) in events.iter().enumerate() {
@@ -176,11 +176,19 @@ impl VsrApp {
             if self.state.overlay != Overlay::None || self.state.lsp_picker_open() {
                 break;
             }
-            let Event::Key { key, pressed: true, modifiers, .. } = event else {
-                continue;
+            let (key, modifiers) = match event {
+                Event::Key { key, pressed: true, modifiers, .. } => (*key, *modifiers),
+                _ if shifted_clipboard(frame_modifiers) => {
+                    let Some(key) = input_queue::clipboard_key(event) else { continue };
+                    if editing_text_field(ctx) {
+                        continue;
+                    }
+                    (key, frame_modifiers)
+                }
+                _ => continue,
             };
 
-            let candidates = key_event_specs(*key, *modifiers);
+            let candidates = key_event_specs(key, modifiers);
             let mut context = context_keys(&self.state);
             if editing_text_field(ctx) {
                 context =
@@ -197,11 +205,13 @@ impl VsrApp {
                 {
                     execute_command(&mut self.state, ctx, command);
                     mark_consumed(&events, &mut consumed, index);
-                } else if should_consume_inactive_editor_chord(
-                    &candidates,
-                    &self.default_keybindings,
-                    &context,
-                ) {
+                } else if !matches!(event, Event::Paste(_) | Event::Copy)
+                    && should_consume_inactive_editor_chord(
+                        &candidates,
+                        &self.default_keybindings,
+                        &context,
+                    )
+                {
                     // The editor widget has legacy editing handlers of its own. Do not
                     // let an unbound or inactive default chord bypass the matcher, but
                     // leave terminal/find/overlay input alone.
@@ -238,6 +248,11 @@ impl VsrApp {
             self.state.editor_focused = true;
         }
     }
+}
+
+// On macOS egui's command is Cmd. Physical Ctrl produces regular key events.
+pub(crate) fn shifted_clipboard(modifiers: egui::Modifiers) -> bool {
+    modifiers.command && modifiers.shift && !modifiers.alt
 }
 
 #[derive(Debug, PartialEq, Eq)]
