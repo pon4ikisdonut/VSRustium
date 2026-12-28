@@ -9,7 +9,8 @@ use ignore::WalkBuilder;
 use rayon::prelude::*;
 use regex::{Regex, RegexBuilder};
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::cmp::Reverse;
+use std::collections::{BTreeMap, BinaryHeap};
 use std::fs::File;
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -538,32 +539,53 @@ pub fn fuzzy_filter_files_by(
     files: &[PathBuf],
     query: &str,
     limit: usize,
+    display_path: impl FnMut(&Path) -> String,
+) -> Vec<FuzzyFileMatch> {
+    fuzzy_filter_files_iter_by(files.iter().map(PathBuf::as_path), query, limit, display_path)
+}
+
+/// Rank a stream of borrowed filesystem targets after any scope or exclusion
+/// filters. For a nonzero limit, visit every path and format it once in input order.
+pub fn fuzzy_filter_files_iter_by<'a>(
+    files: impl IntoIterator<Item = &'a Path>,
+    query: &str,
+    limit: usize,
     mut display_path: impl FnMut(&Path) -> String,
 ) -> Vec<FuzzyFileMatch> {
     if limit == 0 {
         return Vec::new();
     }
     let q = query.trim().to_lowercase();
-    let mut matches: Vec<FuzzyFileMatch> = files
-        .iter()
-        .filter_map(|path| {
-            let rel = display_path(path);
-            if q.is_empty() {
-                return Some(FuzzyFileMatch { path: path.clone(), relative_path: rel, score: 0 });
+    // Smaller keys rank first, so the max-heap exposes the worst retained hit.
+    // The unique input index preserves stable ties before any path comparison.
+    // Grow on demand: the caller may request usize::MAX or supply a sparse filter.
+    let mut best = BinaryHeap::new();
+    for (index, path) in files.into_iter().enumerate() {
+        let label = display_path(path);
+        let score = if q.is_empty() {
+            0
+        } else if let Some(score) = fuzzy_score(&label, &q) {
+            score
+        } else {
+            continue;
+        };
+        let hit = (Reverse(score), label.len(), label, index, path);
+        if best.len() < limit {
+            best.push(hit);
+        } else if let Some(mut worst) = best.peek_mut() {
+            if hit < *worst {
+                *worst = hit;
             }
-            let score = fuzzy_score(&rel, &q)?;
-            Some(FuzzyFileMatch { path: path.clone(), relative_path: rel, score })
+        }
+    }
+    best.into_sorted_vec()
+        .into_iter()
+        .map(|(Reverse(score), _, relative_path, _, path)| FuzzyFileMatch {
+            path: path.to_owned(),
+            relative_path,
+            score,
         })
-        .collect();
-
-    matches.sort_by(|a, b| {
-        b.score
-            .cmp(&a.score)
-            .then_with(|| a.relative_path.len().cmp(&b.relative_path.len()))
-            .then_with(|| a.relative_path.cmp(&b.relative_path))
-    });
-    matches.truncate(limit);
-    matches
+        .collect()
 }
 
 fn fuzzy_score(candidate: &str, query_lower: &str) -> Option<i64> {
@@ -1027,3 +1049,6 @@ fn apply_checked_to_file(
     atomic_write_while_locked(path, &updated)?;
     Ok(ReplaceFileOutcome::Applied { replacements })
 }
+
+#[cfg(test)]
+mod quick_open_tests;
