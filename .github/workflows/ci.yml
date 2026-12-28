@@ -79,7 +79,7 @@ jobs:
   windows:
     name: Check & Test (Windows)
     runs-on: windows-latest
-    steps: &platform-check
+    steps:
       - uses: actions/checkout@v7
         with:
           persist-credentials: false
@@ -92,7 +92,40 @@ jobs:
   macos:
     name: Check & Test (macOS)
     runs-on: macos-latest
-    steps: *platform-check
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo check --workspace --all-targets --locked
+      - run: cargo test --workspace --locked
+      - run: cargo run -p vsr-app --locked -- --smoke-test
+      # Reuse this Mac instead of waiting for two more hosted runners.
+      - name: Build and verify both macOS app bundles
+        id: bundles
+        if: >-
+          github.event_name == 'workflow_dispatch' ||
+          (github.event_name == 'push' &&
+           (github.ref_type == 'tag' || contains(github.event.head_commit.message, '[BUILD]')))
+        run: |
+          version=$(cargo metadata --locked --no-deps --format-version 1 | jq -er '.packages[] | select(.name=="vsr-app") | .version')
+          if [[ "$GITHUB_REF_TYPE" == tag ]]; then
+            test "$GITHUB_REF_NAME" = "v$version"
+          fi
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          rustup target add aarch64-apple-darwin x86_64-apple-darwin
+          for target in aarch64-apple-darwin x86_64-apple-darwin; do
+            cargo build --locked --release -p vsr-app --target "$target"
+            VERSION="$version" bash scripts/package-macos.sh "$target"
+          done
+      - uses: actions/upload-artifact@v7
+        if: steps.bundles.outputs.version != ''
+        with:
+          name: vsrustium-${{ steps.bundles.outputs.version }}-both-apple-darwin-${{ github.sha }}
+          path: target/macos/*/*.zip*
+          if-no-files-found: error
+          compression-level: 0
 
   msrv:
     name: MSRV Check (Rust 1.91)
@@ -184,34 +217,3 @@ jobs:
             --volume "$RUNNER_TEMP/install-input:/release:ro" \
             --volume "$GITHUB_WORKSPACE/scripts/check-linux-install.sh:/check-install.sh:ro" \
             "$DISTRO_IMAGE" bash /check-install.sh
-
-  macos-package:
-    name: Package macOS (${{ matrix.target }})
-    needs: [check, msrv]
-    if: needs.check.outputs.package_version != ''
-    runs-on: macos-latest
-    strategy:
-      fail-fast: false
-      matrix:
-        target: [aarch64-apple-darwin, x86_64-apple-darwin]
-    env:
-      VERSION: ${{ needs.check.outputs.package_version }}
-      TARGET: ${{ matrix.target }}
-    steps:
-      - uses: actions/checkout@v7
-        with:
-          persist-credentials: false
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          targets: ${{ matrix.target }}
-      - uses: Swatinem/rust-cache@v2
-        with:
-          key: ${{ matrix.target }}
-      - run: cargo build --locked --release -p vsr-app --target "$TARGET"
-      - run: bash scripts/package-macos.sh "$TARGET"
-      - uses: actions/upload-artifact@v7
-        with:
-          name: vsrustium-${{ env.VERSION }}-${{ matrix.target }}-${{ github.sha }}
-          path: target/macos/*/*.zip*
-          if-no-files-found: error
-          compression-level: 0
