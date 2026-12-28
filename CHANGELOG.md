@@ -6,6 +6,16 @@
 
 The [20-workflow estimate](docs/PARITY.md) remains **67.5%**. The updates below extend existing workflows. The same seven qualify for everyday use and thirteen remain partial.
 
+### Fixes on dev
+
+- Recover update checks after a clock rollback or stale rate limit. Apply the same release version rules to downloaded and cached metadata. Use system curl for Open VSX.
+- Keep terminal and language-tool I/O responsive, bound protocol queues, and clean up failed PTY launches. Refresh syntax trees when incremental edits are unavailable.
+- Preserve selections during line and case commands, handle nested snippet placeholders, and report malformed key chords and JSONC comments.
+- Watch changes relative to each project root and rank adjacent Unicode matches correctly. Handle dangling links as existing directory entries and scope Unix file locks to the current user.
+- Handle untracked Windows paths, unborn Git branches and multi-file diff headers. Allow reapplying a Watch expression without treating it as its own duplicate.
+- Reject duplicate LSP edits targeting the same file through aliases. Check the remote mount before applying changes to unopened files.
+- Run container tasks from a custom directory with a POSIX shell. Accept supported three-part glibc versions in Debian package audits.
+
 ### Changes on dev
 
 - Preserve comments and per-folder metadata when renaming roots or saving a workspace elsewhere. Refuse writes over changed folder definitions or unsaved workspace JSON.

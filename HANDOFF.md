@@ -1,8 +1,14 @@
 # VSRustium engineering handoff
 
-Updated **2026-12-27**. Repository [pon4ikisdonut/VSRustium](https://github.com/pon4ikisdonut/VSRustium). Work on the `dev` branch and track `origin/dev`. Read [TODO.md](TODO.md) for acceptance criteria, [README.md](README.md) for end-user controls and [CHANGELOG.md](CHANGELOG.md) for release history.
+Updated **2026-12-28**. Repository [pon4ikisdonut/VSRustium](https://github.com/pon4ikisdonut/VSRustium). Work on the `dev` branch and track `origin/dev`. Read [TODO.md](TODO.md) for acceptance criteria, [README.md](README.md) for end-user controls and [CHANGELOG.md](CHANGELOG.md) for release history.
 
 Use an absolute `VSRUSTIUM_USER_DATA_DIR` for isolated GUI and test runs on every platform. This cycle started from [8cc3c02](https://github.com/pon4ikisdonut/VSRustium/commit/8cc3c02) on `main`. The current development branch is `dev`. Check for concurrent upstream changes before integrating.
+
+## Issue fixes on dev
+
+This pass addresses [Issues #1–31](https://github.com/pon4ikisdonut/VSRustium/issues) from the review of dev. The fixes cover update deadlines and tag parsing, protocol queues and framing, PTY lifecycle, syntax caches, editor commands, Git paths, watchers and locks, LSP edits, debug watches, Open VSX curl resolution, Debian audits and POSIX container tasks. See Unreleased for user-visible changes.
+
+Unix coordination locks now use a private directory scoped to the effective user and independent of the active profile. Older binaries use another directory. Close older instances before editing the same files with the updated build. Test container execution on a running Docker host. The argument and configuration tests use fixtures and do not start an Alpine container.
 
 ## Start here
 
