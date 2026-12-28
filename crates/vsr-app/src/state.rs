@@ -3779,10 +3779,6 @@ impl VsrAppState {
                 return;
             }
         };
-        if vsr_lsp::find_in_path(spec.command).is_none() {
-            self.debug.report_error(format!("Adapter '{}' not available on PATH", spec.command));
-            return;
-        }
         self.launch_debug_target(spec, config, None);
     }
 

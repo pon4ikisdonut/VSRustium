@@ -113,9 +113,15 @@ mod linux {
                 })
                 .unwrap_or_else(|| panic!("Missing review field {query}"))
         };
-        for detail in
-            [id, "debugpy-adapter", "devcontainer.json", "launch.json", "/work space/src/файл.py"]
-        {
+        for detail in [
+            id,
+            "debugpy-adapter",
+            "devcontainer.json",
+            "launch.json",
+            "/work space/src/файл.py",
+            "Environment overrides (1)",
+            r#""PROJECT" = "/work space""#,
+        ] {
             text(detail);
         }
         let pos = text(button);

@@ -94,6 +94,8 @@ Profiles, selective settings sync, and a limited extension test adapter API are 
 
 ### In development after 0.2.2
 
+**Review launch settings** — Both debug confirmations show all environment overrides. Use absolute directories in `PATH` for language servers, debug adapters and Node. The extension host ignores `NODE_OPTIONS` and `NODE_PATH`.
+
 **Build errors in Problems** — Add `"problemMatcher": "$gcc"` or `"problemMatcher": "$tsc"` to an executable step in a local task. Check the matcher in the task preview. After the plan finishes or a compiler exits with an error, open **Problems** with **Ctrl+Shift+M**. Click a message to jump to its location. Editing the file clears outdated task markers. On Windows the terminal inherits PATH from the process that launched the editor. A task can override it in `options.env`. Use `[]` to disable a matcher. Custom patterns can match one line of output. Remote and container matching, background tasks and multiline patterns are unavailable.
 
 **Extension Views** — Start a trusted local CommonJS extension that registers a tree data provider. Open **Extension Views** in the Activity Bar or use **Extensions → More Actions → Show Extension Views**. Choose a view, expand an item to load its children and select **Refresh** to reload the visible tree. Stable item IDs preserve expansion. For a command, choose **Run…**, check its ID and argument count, then select **Run Command**. Only commands registered by the active extension are available. Expanding a node calls the provider code with your account permissions. It does not send the editor text. No webviews, checkboxes or drag and drop are provided.

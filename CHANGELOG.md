@@ -4,6 +4,8 @@
 
 ### Workbench
 
+- Resolve adapters and servers using absolute PATH entries. Isolate Node extension launches from inherited startup options and show debugger environment overrides before approval (#39, #41, #44).
+
 - Ask before starting any local language server. Limit the approval to the folders in this window. Stop the servers from the same review (#35).
 
 - Preserve the launching shell’s PATH in Windows terminals, including compiler directories added for the current session. Explicit task environment values still take precedence.

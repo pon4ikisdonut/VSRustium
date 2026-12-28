@@ -151,13 +151,7 @@ fn launch_review(state: &mut VsrAppState, ui: &mut Ui, p: &ThemePalette) {
                 ui.label(RichText::new(label).size(12.0).color(p.muted_fg));
                 ui.monospace(value);
             }
-            if !config.env.is_empty() {
-                ui.collapsing(format!("Environment ({})", config.env.len()), |ui| {
-                    for (key, value) in &config.env {
-                        ui.monospace(format!("{key:?} = {value:?}"));
-                    }
-                });
-            }
+            crate::launch::review_environment(ui, &config.env);
             if config.stop_on_entry {
                 ui.label("Stop on entry");
             }

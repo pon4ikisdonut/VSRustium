@@ -68,8 +68,7 @@ exports.activate = ({subscriptions}) => {
 "#;
 
 fn with_node() -> bool {
-    std::env::var("VSRUSTIUM_TEST_NODE").as_deref() == Ok("1")
-        || Command::new("node").arg("--version").output().is_ok()
+    std::env::var("VSRUSTIUM_TEST_NODE").as_deref() == Ok("1") || process::node_command().is_ok()
 }
 
 fn extension(root: &Path) -> Result<Value> {

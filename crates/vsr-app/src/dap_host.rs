@@ -179,8 +179,16 @@ impl DapHost {
             return;
         }
         let _guard = self.runtime.enter();
-        let command = python.as_ref().map_or(spec.command, |p| p.adapter.as_str());
-        let session = match DapSession::spawn(command, spec.args) {
+        // Tests pin a reviewed interpreter and adapter. All other launches
+        // resolve the executable once here, including direct host callers.
+        let executable = match &python {
+            Some(review) => Some(PathBuf::from(&review.adapter)).filter(|p| p.is_absolute()),
+            None => vsr_lsp::find_in_path(spec.command),
+        };
+        let session = match executable
+            .ok_or_else(|| format!("Adapter '{}' not available on PATH", spec.command))
+            .and_then(|path| DapSession::spawn(path, spec.args).map_err(|e| e.to_string()))
+        {
             Ok(session) => Arc::new(session),
             Err(err) => {
                 let _ = self.tx.send(DapHostMessage::LaunchFailed {

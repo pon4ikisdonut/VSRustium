@@ -98,16 +98,23 @@ pub fn discover_available_servers() -> Vec<DiscoveredServer> {
         .collect()
 }
 
-/// Searches `PATH` for an executable named `binary`.
+/// Accept an explicit absolute executable or search only absolute PATH entries.
+/// Preserve symlinks so virtual environments keep their selected interpreter.
 #[must_use]
 pub fn find_in_path(binary: &str) -> Option<PathBuf> {
     let direct = Path::new(binary);
-    if direct.components().count() > 1 {
+    if direct.is_absolute() {
         return is_executable(direct).then(|| direct.to_path_buf());
     }
-
+    if direct.file_name()? != direct.as_os_str() {
+        return None;
+    }
     let path_var = std::env::var_os("PATH")?;
-    for dir in std::env::split_paths(&path_var) {
+    search_directories(binary, std::env::split_paths(&path_var))
+}
+
+fn search_directories(binary: &str, dirs: impl Iterator<Item = PathBuf>) -> Option<PathBuf> {
+    for dir in dirs.filter(|path| path.is_absolute()) {
         let candidate = dir.join(binary);
         if is_executable(&candidate) {
             return Some(candidate);
@@ -143,6 +150,22 @@ fn is_executable(path: &Path) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn executable_search_skips_empty_and_relative_directories() {
+        let exe = std::env::current_exe().expect("test binary");
+        let name = exe.file_name().expect("file name").to_str().expect("UTF-8 binary name");
+        let dirs = [
+            PathBuf::new(),
+            ".".into(),
+            "relative".into(),
+            exe.parent().expect("test directory").to_owned(),
+        ];
+        assert_eq!(search_directories(name, dirs.into_iter()), Some(exe.clone()));
+        assert_eq!(find_in_path(exe.to_str().expect("UTF-8 test path")), Some(exe.clone()));
+        assert!(find_in_path(&format!("./{name}")).is_none());
+        assert!(find_in_path("").is_none());
+    }
 
     #[test]
     fn maps_popular_languages() {

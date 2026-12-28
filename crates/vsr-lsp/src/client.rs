@@ -322,7 +322,9 @@ impl LspClient {
             .ok_or_else(|| LspError::ServerUnavailable(language.display_name().to_string()))?;
         let exe = find_in_path(spec.command)
             .ok_or_else(|| LspError::ServerUnavailable(spec.command.to_string()))?;
-        Self::spawn(exe.to_string_lossy().to_string(), spec.args, root_uri)
+        let mut command = Command::new(&exe);
+        command.args(spec.args);
+        Self::spawn_command(exe.to_string_lossy().into_owned(), command, root_uri.into(), None)
     }
 
     /// Returns the server command name or executable path.

@@ -78,13 +78,7 @@ impl VsrAppState {
             }
             ui.label("Program arguments");
             ui.monospace(format!("{:?}", local.config.args));
-            if !local.config.env.is_empty() {
-                ui.collapsing(format!("Environment ({})", local.config.env.len()), |ui| {
-                    for (key, value) in &local.config.env {
-                        ui.monospace(format!("{key:?} = {value:?}"));
-                    }
-                });
-            }
+            crate::launch::review_environment(ui, &local.config.env);
             if local.config.stop_on_entry { ui.label("Stop on entry"); }
             ui.label("This runs Python code and debugger expressions in the selected container. It can change mounted files. No host fallback or published port.");
             let (start, cancel) = ui.horizontal_wrapped(|ui| (

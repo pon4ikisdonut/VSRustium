@@ -40,6 +40,25 @@ impl Drop for Process {
     }
 }
 
+pub(super) fn node_command() -> Result<Command> {
+    let name = if cfg!(windows) { "node.exe" } else { "node" };
+    let path = vsr_lsp::find_in_path(name)
+        .filter(|path| path.file_name() == Some(std::ffi::OsStr::new(name)))
+        .ok_or_else(|| anyhow::anyhow!("Node.js not found on an absolute PATH entry"))?;
+    Ok(host_command(&path))
+}
+
+fn host_command(path: &std::path::Path) -> Command {
+    let mut command = Command::new(path);
+    command.env_remove("NODE_OPTIONS").env_remove("NODE_PATH");
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        command.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+    }
+    command
+}
+
 impl Process {
     #[cfg(test)]
     pub fn spawn() -> Result<Self> {
@@ -47,7 +66,7 @@ impl Process {
     }
 
     pub fn start(repaint: Repaint) -> Result<Self> {
-        let mut child = Command::new("node")
+        let mut child = node_command()?
             .args(["-e", LOADER])
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -129,6 +148,16 @@ fn read_replies(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn host_command_keeps_absolute_program_and_removes_node_overrides() {
+        let program = std::env::current_exe().unwrap();
+        let command = host_command(&program);
+        assert_eq!(command.get_program(), program.as_os_str());
+        for name in ["NODE_OPTIONS", "NODE_PATH"] {
+            assert!(command.get_envs().any(|(key, value)| key == name && value.is_none()));
+        }
+    }
 
     #[test]
     fn coalesced_notices_cannot_consume_the_next_reply_or_reuse_a_sequence() -> Result<()> {

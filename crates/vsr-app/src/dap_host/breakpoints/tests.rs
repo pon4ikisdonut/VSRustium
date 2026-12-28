@@ -93,6 +93,7 @@ respond(read('disconnect'))
     );
     runtime.block_on(async {
         let session = host.session().unwrap();
+        assert!(std::path::Path::new(session.adapter_cmd()).is_absolute());
         let mut replies = 0;
         let mut resumed = false;
         tokio::time::timeout(Duration::from_secs(20), async {

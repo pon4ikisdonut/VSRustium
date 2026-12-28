@@ -22,6 +22,17 @@ const PLATFORM: &str = if cfg!(windows) {
 };
 type Launch = (&'static DebugAdapterSpec, DapLaunchConfig);
 
+// Environment overrides can change which code runs. Keep them visible before
+// approval, with debug formatting so control characters cannot hide entries.
+pub(crate) fn review_environment(ui: &mut egui::Ui, env: &[(String, String)]) {
+    if !env.is_empty() {
+        ui.strong(format!("Environment overrides ({})", env.len()));
+        for (key, value) in env {
+            ui.monospace(format!("{key:?} = {value:?}"));
+        }
+    }
+}
+
 // Identity is the file and unqualified name, never a UI label or list index.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Target {
@@ -609,6 +620,23 @@ fn resolve_for(
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn environment_overrides_are_visible_before_interaction() {
+        let ctx = egui::Context::default();
+        let env = vec![("PATH".into(), "tools".into()), ("LABEL".into(), "a\nb".into())];
+        let output = ctx.run(egui::RawInput::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| review_environment(ui, &env));
+        });
+        for expected in [r#""PATH" = "tools""#, r#""LABEL" = "a\nb""#] {
+            assert!(
+                output.shapes.iter().any(|s| {
+                    matches!(&s.shape, egui::Shape::Text(t) if t.galley.text() == expected)
+                }),
+                "Missing override: {expected}"
+            );
+        }
+    }
 
     fn workspace(contents: &str) -> tempfile::TempDir {
         let root = tempfile::tempdir().expect("workspace");

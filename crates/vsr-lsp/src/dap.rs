@@ -327,11 +327,14 @@ pub struct DapSession {
 
 impl DapSession {
     /// Spawns a stdio debug adapter subprocess (e.g. `lldb-dap`, `debugpy-adapter`).
-    pub fn spawn(adapter_cmd: impl Into<String>, args: &[&str]) -> Result<Self, LspError> {
-        let adapter_cmd = adapter_cmd.into();
-        let mut command = Command::new(&adapter_cmd);
+    pub fn spawn(
+        adapter_cmd: impl AsRef<std::ffi::OsStr>,
+        args: &[&str],
+    ) -> Result<Self, LspError> {
+        let adapter_cmd = adapter_cmd.as_ref();
+        let mut command = Command::new(adapter_cmd);
         command.args(args);
-        Self::spawn_command(adapter_cmd, command, None)
+        Self::spawn_command(adapter_cmd.to_string_lossy().into_owned(), command, None)
     }
 
     /// Use a caller-verified stdio transport. The logical adapter name controls

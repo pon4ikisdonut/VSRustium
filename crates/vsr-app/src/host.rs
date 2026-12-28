@@ -19,8 +19,6 @@ pub(crate) use on_command::{activate_command, offers};
 use process::Process;
 use serde::Deserialize;
 use serde_json::{json, Value};
-#[cfg(test)]
-use std::process::Command;
 use std::{
     path::{Path, PathBuf},
     sync::mpsc::{self, Receiver},
@@ -655,7 +653,7 @@ mod tests {
 
     #[test]
     fn node_activates_and_executes_registered_edit() -> Result<()> {
-        if Command::new("node").arg("--version").output().is_err() {
+        if process::node_command().is_err() {
             return Ok(());
         }
         let dir = tempfile::tempdir()?;

@@ -6,6 +6,8 @@ Use an absolute `VSRUSTIUM_USER_DATA_DIR` for isolated GUI and test runs on ever
 
 ## Issue fixes on dev
 
+**#39, #41, #44** — `vsr-lsp` filters executable search paths. `DapHost` passes the resolved path into the adapter launch. Check Node startup through both the one-shot and long-running bridges. Confirm environment values are visible in local and container launch reviews.
+
 **#35** — `lsp_host/trust.rs` keeps the local language server decision in memory. All process routes pass through `launch_at`. Changing membership or opening a different workspace requires a new review. Label changes alone preserve approval. Verify both shared rust-analyzer and per-folder clangd with unsaved edits. Docker uses its existing separate confirmation.
 
 This pass addresses [Issues #1–31](https://github.com/pon4ikisdonut/VSRustium/issues) from the review of dev. The fixes cover update deadlines and tag parsing, protocol queues and framing, PTY lifecycle, syntax caches, editor commands, Git paths, watchers and locks, LSP edits, debug watches, Open VSX curl resolution, Debian audits and POSIX container tasks. See Unreleased for user-visible changes.
