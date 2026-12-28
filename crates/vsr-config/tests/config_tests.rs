@@ -474,7 +474,13 @@ fn keybindings_parse_match_and_override() {
         Some(&CommandId::from_static("workbench.action.openSettings"))
     );
 
-    assert!(KeyChord::parse("ctrl+").is_err() || KeyChord::parse("ctrl++").is_ok());
+    for bad in ["", "ctrl+", "ctrl+ ", "ctrl+++a", "++", "ctrl+a+b", "a++"] {
+        assert!(KeyChord::parse(bad).is_err(), "{bad:?}");
+    }
+    assert_eq!(KeyChord::parse("+").unwrap().key, "+");
+    let plus = KeyChord::parse("ctrl++").unwrap();
+    assert_eq!(plus.key, "+");
+    assert!(plus.modifiers.ctrl);
 }
 
 #[test]
@@ -1158,4 +1164,19 @@ fn conditional_file_exclusions_round_trip_without_enabling_their_globs() {
         let input = json!({"files.exclude":{"*.js":invalid}}).to_string();
         assert!(Settings::from_jsonc(&input).is_err(), "{input}");
     }
+}
+
+#[test]
+fn jsonc_rejects_unterminated_block_comments() {
+    for raw in [
+        r#"{"a": 1, /*/ "b": 2}"#,
+        r#"{"a": 1} /*/"#,
+        "/*/",
+        "{} /*",
+        "/*
+",
+    ] {
+        assert!(vsr_config::parse_jsonc_value(raw).is_err(), "{raw:?}");
+    }
+    assert!(vsr_config::parse_jsonc_value(r#"{"a":"/*/"} /**/"#).is_ok());
 }

@@ -228,7 +228,7 @@ pub fn colorize_brackets_in_lines(
     let mut out: Vec<BracketColorSpan> = Vec::new();
     let mut state = ScanState::default();
 
-    scan_rope_range(rope, 0, end_char, &mut state, |char_idx, kind, is_open| {
+    let resume_at = scan_rope_range(rope, 0, end_char, &mut state, |char_idx, kind, is_open| {
         let visible = char_idx >= start_char;
         if is_open {
             let depth = stack.len();
@@ -281,11 +281,11 @@ pub fn colorize_brackets_in_lines(
     // Check whether any visible opening brackets left on the stack close shortly
     // after the viewport (bounded lookahead so 100k-line files stay instant).
     let has_visible_open = stack.iter().any(|&(_, _, _, oi)| oi.is_some());
-    if has_visible_open && end_char < rope.len_chars() {
+    if has_visible_open && resume_at < rope.len_chars() {
         let lookahead_end = end_char.saturating_add(MAX_LOOKAHEAD_CHARS).min(rope.len_chars());
-        let mut iter = rope.chars_at(end_char).peekable();
+        let mut iter = rope.chars_at(resume_at).peekable();
         let mut offset = 0usize;
-        while end_char + offset < lookahead_end {
+        while resume_at + offset < lookahead_end {
             let Some(ch) = iter.next() else {
                 break;
             };
@@ -302,7 +302,7 @@ pub fn colorize_brackets_in_lines(
             if let Some((kind, is_open)) = BracketKind::classify(ch) {
                 if is_open {
                     let depth = stack.len();
-                    stack.push((end_char + offset, kind, depth, None));
+                    stack.push((resume_at + offset, kind, depth, None));
                 } else if let Some(s_idx) = stack.iter().rposition(|&(_, k, _, _)| k == kind) {
                     let (_, _, _, open_out_idx) = stack.remove(s_idx);
                     stack.truncate(s_idx);
@@ -327,7 +327,7 @@ fn scan_rope_range(
     to_char: usize,
     state: &mut ScanState,
     mut on_bracket: impl FnMut(usize, BracketKind, bool),
-) {
+) -> usize {
     let mut iter = rope.chars_at(from_char).peekable();
     let mut char_idx = from_char;
     while char_idx < to_char {
@@ -349,6 +349,7 @@ fn scan_rope_range(
         }
         char_idx += 1;
     }
+    char_idx
 }
 
 #[derive(Debug, Default)]
@@ -404,5 +405,25 @@ impl ScanState {
             return true;
         }
         false
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn resuming_after_a_split_comment_delimiter_does_not_rescan_its_second_char() {
+        let rope = Rope::from_str("(/*/ ) */ )");
+        let mut state = ScanState::default();
+        let next = scan_rope_range(&rope, 0, 2, &mut state, |_, _, _| {});
+        assert_eq!(next, 3);
+        let mut closings = Vec::new();
+        scan_rope_range(&rope, next, rope.len_chars(), &mut state, |index, _, is_open| {
+            if !is_open {
+                closings.push(index);
+            }
+        });
+        assert_eq!(closings, [10]);
     }
 }

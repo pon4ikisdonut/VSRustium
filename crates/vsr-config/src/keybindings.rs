@@ -30,26 +30,31 @@ pub struct KeyChord {
 impl KeyChord {
     /// Parses a single chord such as `"ctrl+shift+p"`, `"alt+up"`, or `"ctrl+`"`.
     pub fn parse(input: &str) -> Result<Self> {
+        let invalid = || VsrError::Config(format!("invalid key chord: '{input}'"));
         let mut modifiers = Modifiers::default();
-        let mut key: Option<String> = None;
+        let input = input.trim();
+        if input == "+" {
+            return Ok(Self { modifiers, key: "+".to_owned() });
+        }
+        let (parts, mut key) = match input.strip_suffix("++") {
+            Some(prefix) => (prefix, Some("+".to_owned())),
+            None => (input, None),
+        };
 
-        for raw_part in input.split('+') {
+        for raw_part in parts.split('+') {
             let part = raw_part.trim().to_ascii_lowercase();
-            if part.is_empty() {
-                // Handle literal `+` key like `ctrl++`.
-                key = Some("+".to_owned());
-                continue;
-            }
             match part.as_str() {
                 "ctrl" | "control" => modifiers.ctrl = true,
                 "shift" => modifiers.shift = true,
                 "alt" | "option" => modifiers.alt = true,
                 "meta" | "cmd" | "win" | "super" => modifiers.meta = true,
-                other => key = Some(normalize_key(other)),
+                "" => return Err(invalid()),
+                other if key.is_none() => key = Some(normalize_key(other)),
+                _ => return Err(invalid()),
             }
         }
 
-        let key = key.ok_or_else(|| VsrError::Config(format!("invalid key chord: '{input}'")))?;
+        let key = key.ok_or_else(invalid)?;
         Ok(Self { modifiers, key })
     }
 

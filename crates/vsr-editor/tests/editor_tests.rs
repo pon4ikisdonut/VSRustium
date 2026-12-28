@@ -791,3 +791,50 @@ fn forward_delete_at_both_halves_of_crlf_preserves_next_line() {
     assert!(doc.undo());
     assert_eq!(doc.buffer.text(), "я\r\n🔑!");
 }
+
+#[test]
+fn duplicate_full_lines_moves_both_selection_endpoints() {
+    let mut doc = EditorDocument::from_text(
+        DocumentId::new(1),
+        None,
+        LanguageId::PlainText,
+        "aaa\r\nbbb\r\nccc",
+    );
+    doc.cursors = vec![Cursor::selection(5, 0), Cursor::collapsed(13)];
+    doc.duplicate_lines_down();
+    assert_eq!(doc.buffer.text(), "aaa\r\naaa\r\nbbb\r\nccc\r\nccc");
+    assert_eq!(doc.cursors, [Cursor::selection(10, 5), Cursor::collapsed(23)]);
+}
+
+#[test]
+fn joining_and_changing_case_preserve_unedited_cursors() {
+    use vsr_editor::CaseTransform;
+    let mut doc = EditorDocument::from_text(
+        DocumentId::new(1),
+        None,
+        LanguageId::PlainText,
+        "ß + ABC\n  b\nlast",
+    );
+    doc.cursors = vec![Cursor::selection(0, 1), Cursor::selection(4, 7), Cursor::collapsed(14)];
+    doc.transform_case(CaseTransform::Upper);
+    assert_eq!(doc.buffer.text(), "SS + ABC\n  b\nLAST");
+    assert_eq!(
+        doc.cursors,
+        [Cursor::selection(0, 2), Cursor::selection(5, 8), Cursor::collapsed(17)]
+    );
+
+    doc.cursors = vec![Cursor::collapsed(0), Cursor::collapsed(15)];
+    doc.join_lines();
+    assert_eq!(doc.buffer.text(), "SS + ABC b\nLAST");
+    assert_eq!(doc.cursors, [Cursor::collapsed(8), Cursor::collapsed(13)]);
+}
+
+#[test]
+fn line_comment_respects_unicode_whitespace_without_deleting_any_of_it() {
+    let mut doc =
+        EditorDocument::from_text(DocumentId::new(1), None, LanguageId::Rust, "\u{a0}// foo");
+    assert!(doc.toggle_line_comment());
+    assert_eq!(doc.buffer.text(), "// \u{a0}// foo");
+    assert!(doc.toggle_line_comment());
+    assert_eq!(doc.buffer.text(), "\u{a0}// foo");
+}

@@ -521,7 +521,9 @@ pub fn build_toggle_comment_ops(
     let target_lines = if non_empty_lines.is_empty() { lines } else { non_empty_lines };
 
     let all_commented = !target_lines.is_empty()
-        && target_lines.iter().all(|&l| buffer.line_content(l).trim_start().starts_with(prefix));
+        && target_lines
+            .iter()
+            .all(|&l| buffer.line_content(l).trim_start_matches([' ', '\t']).starts_with(prefix));
 
     let prefix_with_space = format!("{prefix} ");
     let prefix_len = prefix.chars().count();
@@ -803,20 +805,9 @@ pub fn build_join_lines_ops(buffer: &TextBuffer, cursors: &[Cursor]) -> (Vec<Edi
     let total_lines = buffer.len_lines();
     let ranges = selected_line_ranges(buffer, cursors);
     let mut ops = Vec::new();
-    let mut new_cursors = Vec::with_capacity(ranges.len());
-    let mut shift_acc: Vec<(usize, isize)> = Vec::new();
-
-    for &(start_line, raw_end_line) in ranges.iter().rev() {
-        let end_line = if raw_end_line == start_line {
-            if start_line + 1 < total_lines {
-                start_line + 1
-            } else {
-                continue;
-            }
-        } else {
-            raw_end_line
-        };
-
+    for (start_line, end_line) in ranges.into_iter().rev() {
+        let end_line =
+            if start_line == end_line { (end_line + 1).min(total_lines - 1) } else { end_line };
         for l in (start_line..end_line).rev() {
             let line_end = buffer.line_to_char(l) + buffer.line_len_chars(l);
             let next_start = buffer.line_to_char(l + 1);
@@ -833,33 +824,46 @@ pub fn build_join_lines_ops(buffer: &TextBuffer, cursors: &[Cursor]) -> (Vec<Edi
             } else {
                 " ".to_string()
             };
-            let delta = new_text.chars().count() as isize - old_text.chars().count() as isize;
             ops.push(EditOp::new(line_end, old_text, new_text));
-            shift_acc.push((line_end, delta));
         }
-        let caret = buffer.line_to_char(start_line) + buffer.line_len_chars(start_line);
-        new_cursors.push(Cursor::collapsed(caret));
     }
 
-    new_cursors.reverse();
-    shift_acc.reverse();
-    if new_cursors.is_empty() {
-        new_cursors = cursors.to_vec();
-    } else {
-        for c in &mut new_cursors {
-            let mut adj: isize = 0;
-            for &(s, delta) in &shift_acc {
-                if s < c.head {
-                    adj += delta;
+    let new_cursors = cursors
+        .iter()
+        .map(|cursor| {
+            let line = buffer.char_to_line(cursor.start());
+            if ops.is_empty() || line + 1 >= total_lines {
+                Cursor {
+                    anchor: position_after_edits(cursor.anchor, &ops),
+                    head: position_after_edits(cursor.head, &ops),
+                    preferred_col: cursor.preferred_col,
                 }
+            } else {
+                let caret = buffer.line_to_char(line) + buffer.line_len_chars(line);
+                Cursor::collapsed(position_after_edits(caret, &ops))
             }
-            let pos = (c.head as isize + adj).max(0) as usize;
-            c.anchor = pos;
-            c.head = pos;
-        }
-    }
+        })
+        .collect();
 
     (ops, new_cursors)
+}
+
+/// Maps an original position through a batch of reverse-ordered, disjoint edits.
+fn position_after_edits(position: usize, ops: &[EditOp]) -> usize {
+    let mut offset = 0;
+    for op in ops.iter().rev() {
+        if position <= op.start_char {
+            break;
+        }
+        let old_len = op.old_text.chars().count();
+        let new_len = op.new_text.chars().count();
+        let relative = position - op.start_char;
+        if relative < old_len {
+            return (op.start_char + relative.min(new_len)).saturating_add_signed(offset);
+        }
+        offset += new_len as isize - old_len as isize;
+    }
+    position.saturating_add_signed(offset)
 }
 
 /// Builds reverse-ordered ops transforming selected text (or word under caret)
@@ -869,57 +873,59 @@ pub fn build_transform_case_ops(
     cursors: &[Cursor],
     transform: CaseTransform,
 ) -> (Vec<EditOp>, Vec<Cursor>) {
-    let mut targets: Vec<(usize, usize, bool)> = cursors
+    let cursor_target = |cursor: &Cursor| {
+        if cursor.is_collapsed() {
+            word_range_at(buffer, cursor.head)
+        } else {
+            cursor.range()
+        }
+    };
+    let mut targets: Vec<_> = cursors.iter().map(cursor_target).filter(|(s, e)| s < e).collect();
+    targets.sort_unstable();
+
+    let mut ops = Vec::new();
+    for (start, end) in merge_overlapping_ranges(targets).into_iter().rev() {
+        let old_text = buffer.slice_chars(start, end);
+        let new_text = transform.apply(&old_text);
+        if old_text != new_text {
+            ops.push(EditOp::new(start, old_text, new_text));
+        }
+    }
+
+    let new_cursors = cursors
         .iter()
-        .map(|c| {
-            if c.is_collapsed() {
-                let (s, e) = word_range_at(buffer, c.head);
-                (s, e, true)
-            } else {
-                (c.start(), c.end(), false)
+        .map(|cursor| {
+            let (start, end) = cursor_target(cursor);
+            let matching_edit = ops.iter().find(|op| {
+                op.start_char == start && op.start_char + op.old_text.chars().count() == end
+            });
+            if matching_edit.is_some() && cursor.is_collapsed() {
+                return Cursor::collapsed(position_after_edits(end, &ops));
+            }
+            Cursor {
+                anchor: position_after_edits(cursor.anchor, &ops),
+                head: position_after_edits(cursor.head, &ops),
+                preferred_col: cursor.preferred_col,
             }
         })
         .collect();
-    targets.sort_by_key(|&(s, e, _)| (s, e));
-    targets.dedup_by_key(|t| (t.0, t.1));
-
-    let mut ops = Vec::new();
-    let mut new_cursors = Vec::with_capacity(targets.len());
-    let mut deltas = Vec::with_capacity(targets.len());
-
-    for &(s, e, was_collapsed) in targets.iter().rev() {
-        if s >= e {
-            continue;
-        }
-        let old_text = buffer.slice_chars(s, e);
-        let new_text = transform.apply(&old_text);
-        if old_text != new_text {
-            let old_len = old_text.chars().count() as isize;
-            let new_len = new_text.chars().count() as isize;
-            ops.push(EditOp::new(s, old_text, new_text));
-            deltas.push(new_len - old_len);
-            if was_collapsed {
-                new_cursors.push(Cursor::collapsed(s + new_len as usize));
-            } else {
-                new_cursors.push(Cursor::selection(s, s + new_len as usize));
-            }
-        }
-    }
-
-    if ops.is_empty() {
-        return (ops, cursors.to_vec());
-    }
-
-    deltas.reverse();
-    new_cursors.reverse();
-    let mut cumulative: isize = 0;
-    for (idx, delta) in deltas.iter().enumerate() {
-        new_cursors[idx].anchor = (new_cursors[idx].anchor as isize + cumulative).max(0) as usize;
-        new_cursors[idx].head = (new_cursors[idx].head as isize + cumulative).max(0) as usize;
-        cumulative += *delta;
-    }
 
     (ops, new_cursors)
+}
+
+/// Merges sorted overlapping ranges while keeping adjacent ranges independent.
+fn merge_overlapping_ranges(ranges: Vec<(usize, usize)>) -> Vec<(usize, usize)> {
+    let mut merged: Vec<(usize, usize)> = Vec::with_capacity(ranges.len());
+    for (start, end) in ranges {
+        if let Some(last) = merged.last_mut() {
+            if start < last.1 || (start, end) == *last {
+                last.1 = last.1.max(end);
+                continue;
+            }
+        }
+        merged.push((start, end));
+    }
+    merged
 }
 
 /// Builds reverse-ordered ops toggling block comments (`/* ... */`, `<!-- ... -->`)
@@ -934,14 +940,20 @@ pub fn build_toggle_block_comment_ops(
     let mut new_cursors = Vec::with_capacity(cursors.len());
     let mut deltas = Vec::with_capacity(cursors.len());
 
-    for c in cursors.iter().rev() {
-        let (s, e) = if c.is_collapsed() {
-            let line = buffer.char_to_line(c.head);
-            let ls = buffer.line_to_char(line);
-            (ls, ls + buffer.line_len_chars(line))
-        } else {
-            c.range()
-        };
+    let mut targets: Vec<_> = cursors
+        .iter()
+        .map(|cursor| {
+            if cursor.is_collapsed() {
+                let line = buffer.char_to_line(cursor.head);
+                let start = buffer.line_to_char(line);
+                (start, start + buffer.line_len_chars(line))
+            } else {
+                cursor.range()
+            }
+        })
+        .collect();
+    targets.sort_unstable();
+    for (s, e) in merge_overlapping_ranges(targets).into_iter().rev() {
         let old_text = buffer.slice_chars(s, e);
         let trimmed = old_text.trim();
         let (new_text, sel_start, sel_end) = if trimmed.starts_with(open)
@@ -998,7 +1010,7 @@ pub fn build_duplicate_lines_down_ops(
     let ranges = selected_line_ranges(buffer, cursors);
     let ending = buffer.line_ending().as_str();
     let mut ops = Vec::with_capacity(ranges.len());
-    let mut shifts: Vec<(usize, usize)> = Vec::new(); // (insert_pos, inserted_len)
+    let mut shifts = Vec::with_capacity(ranges.len());
 
     for &(start_line, end_line) in ranges.iter().rev() {
         let block: String = (start_line..=end_line)
@@ -1009,39 +1021,51 @@ pub fn build_duplicate_lines_down_ops(
         let insert_at = buffer.line_to_char(end_line) + buffer.line_len_chars(end_line);
         let insert_len = insert_text.chars().count();
         ops.push(EditOp::insert(insert_at, insert_text));
-        shifts.push((insert_at, insert_len));
+        shifts.push((end_line, insert_len));
     }
     shifts.reverse();
-
-    let shift_pos = |idx: usize| -> usize {
-        let mut out = idx;
-        for &(at, len) in &shifts {
-            if idx > at {
-                out += len;
-            }
-        }
-        out
-    };
-
-    // Move cursors onto the duplicated lines (VS Code "Copy Line Down" semantics).
-    let mut new_cursors = Vec::with_capacity(cursors.len());
-    for c in cursors {
-        let base_anchor = shift_pos(c.anchor);
-        let base_head = shift_pos(c.head);
-        if let Some((_, len)) = shifts.iter().find(|&&(at, _)| c.end() <= at) {
-            new_cursors.push(Cursor {
-                anchor: base_anchor + len,
-                head: base_head + len,
-                preferred_col: c.preferred_col,
-            });
-        } else {
-            new_cursors.push(Cursor {
-                anchor: base_anchor,
-                head: base_head,
-                preferred_col: c.preferred_col,
-            });
-        }
+    let mut total_shift = 0;
+    for (_, shift) in &mut shifts {
+        total_shift += *shift;
+        *shift = total_shift;
     }
 
+    // Move both endpoints by the same amount, including an endpoint at
+    // column zero on the line following a full-line selection.
+    let new_cursors = cursors
+        .iter()
+        .map(|cursor| {
+            let start_line = buffer.char_to_line(cursor.start());
+            let block = shifts.partition_point(|&(end_line, _)| end_line < start_line);
+            let shift = shifts.get(block).map_or(0, |&(_, shift)| shift);
+            Cursor {
+                anchor: cursor.anchor + shift,
+                head: cursor.head + shift,
+                preferred_col: cursor.preferred_col,
+            }
+        })
+        .collect();
+
     (ops, new_cursors)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn block_comment_edits_merge_duplicate_and_overlapping_unsorted_targets() {
+        let buffer = TextBuffer::from_text("abc\ndef");
+        let cursors = [
+            Cursor::collapsed(5),
+            Cursor::collapsed(1),
+            Cursor::selection(1, 3),
+            Cursor::collapsed(2),
+        ];
+        let (edits, selections) = build_toggle_block_comment_ops(&buffer, &cursors, "/*", "*/");
+        assert_eq!(edits.len(), 2);
+        assert_eq!((edits[0].start_char, edits[0].new_text.as_str()), (4, "/* def */"));
+        assert_eq!((edits[1].start_char, edits[1].new_text.as_str()), (0, "/* abc */"));
+        assert_eq!(selections, [Cursor::selection(0, 9), Cursor::selection(10, 19)]);
+    }
 }
