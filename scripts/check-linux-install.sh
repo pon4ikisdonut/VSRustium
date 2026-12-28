@@ -21,8 +21,23 @@ case "$ID" in
         dpkg-query -S /usr/bin/vsr-app
         ;;
     arch|artix)
-        pacman -Syu --noconfirm
-        pacman -U --noconfirm "./vsrustium-$release_version-1-x86_64.pkg.tar.zst"
+        # A mirror can time out and the next one may reject a ranged request.
+        # Retry downloads from scratch only inside this disposable container.
+        pacman_retry() {
+            local attempt
+            for attempt in 1 2 3; do
+                if pacman --noconfirm "$@"; then
+                    return 0
+                fi
+                if (( attempt == 3 )); then
+                    return 1
+                fi
+                rm -f /var/cache/pacman/pkg/*.part
+                sleep 3
+            done
+        }
+        pacman_retry -Syu
+        pacman_retry -U "./vsrustium-$release_version-1-x86_64.pkg.tar.zst"
         [[ "$(pacman -Q vsrustium)" == "vsrustium $release_version-1" ]]
         pacman -Qk vsrustium
         pacman -Qo /usr/bin/vsr-app
