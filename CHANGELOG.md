@@ -1,6 +1,13 @@
 # Changelog
 
-## [Unreleased](https://github.com/pon4ikisdonut/VSRustium/compare/v0.2.2...dev)
+## [Unreleased](https://github.com/pon4ikisdonut/VSRustium/compare/v0.2.3...dev)
+
+## [0.2.3](https://github.com/pon4ikisdonut/VSRustium/compare/v0.2.2...v0.2.3) — 2026-12-28
+
+### Downloads
+
+- Windows x64 portable ZIP and Linux x86_64 standalone, AppImage, Debian/Ubuntu and Arch/Artix packages.
+- macOS app bundles for Apple Silicon (arm64) and Intel (x86_64). Each ZIP has a SHA-256 file. The bundles use ad hoc signatures and have no Apple notarization.
 
 The [workflow score](docs/PARITY.md) remains **67.5%**. The fixes improve existing workflows without changing their coverage categories.
 

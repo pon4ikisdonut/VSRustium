@@ -4,7 +4,7 @@
 
 VSRustium is an independent, native reimplementation of the VS Code workbench and editor. It opens straight into a familiar Dark Modern workspace with the Explorer on the left, tabs and breadcrumbs above your code, and a terminal one shortcut away. No Electron, no bundled Node.js, no AI chat or Copilot.
 
-Illustrated guides for portable builds are available for [stable 0.2.2](https://github.com/pon4ikisdonut/VSRustium/blob/v0.2.2/README.md) and [the development branch](https://github.com/pon4ikisdonut/VSRustium/blob/dev/README.md).
+Illustrated guides for portable builds are available for [stable 0.2.3](https://github.com/pon4ikisdonut/VSRustium/blob/v0.2.3/README.md) and [the development branch](https://github.com/pon4ikisdonut/VSRustium/blob/dev/README.md).
 
 ![VSRustium editing its own Rust source on Windows with Sticky Scroll](docs/workbench.png)
 
@@ -12,24 +12,24 @@ Illustrated guides for portable builds are available for [stable 0.2.2](https://
 
 ## Windows x64 portable builds
 
-Download the [Windows x64 ZIP](https://github.com/pon4ikisdonut/VSRustium/releases/download/v0.2.2/vsrustium-0.2.2-windows-x86_64.zip) and its [SHA-256 checksum](https://github.com/pon4ikisdonut/VSRustium/releases/download/v0.2.2/vsrustium-0.2.2-windows-x86_64.zip.sha256). Extract the ZIP and launch `vsr-app.exe`. The ZIP uses the Microsoft Visual C++ x64 runtime, including `VCRUNTIME140.dll`. Settings and recovery files use your Windows user profile. Verify the download with `Get-FileHash .\vsrustium-0.2.2-windows-x86_64.zip -Algorithm SHA256` and compare the result with the checksum before extracting.
+Download the [Windows x64 ZIP](https://github.com/pon4ikisdonut/VSRustium/releases/download/v0.2.3/vsrustium-0.2.3-windows-x86_64.zip) and its [SHA-256 checksum](https://github.com/pon4ikisdonut/VSRustium/releases/download/v0.2.3/vsrustium-0.2.3-windows-x86_64.zip.sha256). Extract the ZIP and launch `vsr-app.exe`. The ZIP uses the Microsoft Visual C++ x64 runtime, including `VCRUNTIME140.dll`. Settings and recovery files use your Windows user profile. Verify the download with `Get-FileHash .\vsrustium-0.2.3-windows-x86_64.zip -Algorithm SHA256` and compare the result with the checksum before extracting.
 
 For development snapshots, select a [packaging run on dev](https://github.com/pon4ikisdonut/VSRustium/actions/workflows/ci.yml?query=branch%3Adev) and look for the Windows x86_64 artifact with the version and commit in its name. Download the artifact while signed in to GitHub. Extract the artifact and then the portable ZIP inside it. Regular checks do not create an archive.
 
 ## Install on Linux
 
-Choose a Linux file from [VSRustium 0.2.2](https://github.com/pon4ikisdonut/VSRustium/releases/tag/v0.2.2). These builds target x86-64 with glibc 2.36 or newer. Save `SHA256SUMS` in the same directory and run `sha256sum --ignore-missing --check SHA256SUMS`. Check that your chosen file reports `OK` before running it.
+Choose a Linux file from [VSRustium 0.2.3](https://github.com/pon4ikisdonut/VSRustium/releases/tag/v0.2.3). These builds target x86-64 with glibc 2.36 or newer. Save `SHA256SUMS` in the same directory and run `sha256sum --ignore-missing --check SHA256SUMS`. Check that your chosen file reports `OK` before running it.
 
 **Arch Linux and Artix Linux**
 
 ```sh
-sudo pacman -U ./vsrustium-0.2.2-1-x86_64.pkg.tar.zst
+sudo pacman -U ./vsrustium-0.2.3-1-x86_64.pkg.tar.zst
 ```
 
 **Debian and Ubuntu**
 
 ```sh
-sudo apt install ./vsrustium_0.2.2_amd64.deb
+sudo apt install ./vsrustium_0.2.3_amd64.deb
 ```
 
 Run `vsr-app .` in your project directory. For the standalone binary, run `chmod +x vsr-app` once and launch it with `./vsr-app .`. To rebuild the Arch package, download `PKGBUILD` from the same release and run `makepkg` in a fresh directory as an ordinary user.
@@ -37,15 +37,19 @@ Run `vsr-app .` in your project directory. For the standalone binary, run `chmod
 **AppImage**
 
 ```sh
-chmod +x vsrustium-0.2.2-x86_64.AppImage
-./vsrustium-0.2.2-x86_64.AppImage .
+chmod +x vsrustium-0.2.3-x86_64.AppImage
+./vsrustium-0.2.3-x86_64.AppImage .
 ```
 
-If FUSE is unavailable, use `./vsrustium-0.2.2-x86_64.AppImage --appimage-extract-and-run .`. The desktop still requires a graphical session and the system graphics libraries.
+If FUSE is unavailable, use `./vsrustium-0.2.3-x86_64.AppImage --appimage-extract-and-run .`. The desktop still requires a graphical session and the system graphics libraries.
+
+## Install on macOS
+
+Download the [Apple Silicon ZIP](https://github.com/pon4ikisdonut/VSRustium/releases/download/v0.2.3/vsrustium-0.2.3-macos-arm64.zip) or [Intel ZIP](https://github.com/pon4ikisdonut/VSRustium/releases/download/v0.2.3/vsrustium-0.2.3-macos-x86_64.zip) and its matching `.sha256` file. Run `shasum -a 256 -c vsrustium-0.2.3-macos-arm64.zip.sha256` in Downloads, substituting `x86_64` for Intel. Extract the archive and move VSRustium.app to Applications. These builds are ad hoc signed. Gatekeeper may block launch because they lack Apple notarization.
 
 ## Build on macOS
 
-These steps build the v0.2.2 desktop executable for Apple Silicon or Intel. Use a native Terminal session. On Apple Silicon, `uname -m` should print `arm64`. On Intel it should print `x86_64`.
+These steps build the v0.2.3 desktop executable for Apple Silicon or Intel. Use a native Terminal session. On Apple Silicon, `uname -m` should print `arm64`. On Intel it should print `x86_64`.
 
 **1. Install the build tools.** If the Xcode Command Line Tools are missing, run the following command and finish the installer before continuing.
 
@@ -60,18 +64,18 @@ curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh
 . "$HOME/.cargo/env"
 ```
 
-**3. Build and verify the release.** Run these commands in the same Terminal window. To build the latest development version instead, replace `--branch v0.2.2` with `--branch dev`.
+**3. Build and verify the release.** Run these commands in the same Terminal window. To build the latest development version instead, replace `--branch v0.2.3` with `--branch dev`.
 
 ```sh
 rustc --version
-git clone --branch v0.2.2 https://github.com/pon4ikisdonut/VSRustium.git
+git clone --branch v0.2.3 https://github.com/pon4ikisdonut/VSRustium.git
 cd VSRustium
 cargo build --locked --release -p vsr-app
 ./target/release/vsr-app --version
 ./target/release/vsr-app --smoke-test
 ```
 
-Expect `VSRustium 0.2.2` and a line starting with `OK`. If you set `CARGO_TARGET_DIR`, use that directory in place of `target`.
+Expect `VSRustium 0.2.3` and a line starting with `OK`. If you set `CARGO_TARGET_DIR`, use that directory in place of `target`.
 
 **4. Launch the editor.** The build produces a native executable. It does not create a signed `.app` bundle or a `.dmg` installer. Run the following to open the cloned repository, or replace `.` with the path to another project.
 
@@ -83,16 +87,16 @@ Expect `VSRustium 0.2.2` and a line starting with `OK`. If you set `CARGO_TARGET
 
 The interface is drawn with Rust’s `egui` and `eframe`. The text editor uses a Ropey buffer and Tree-sitter syntax highlighting. Familiar shortcuts, JSONC configuration, local Git, terminals, language servers and debugging work today. Some language servers require their own runtimes.
 
-**Estimated non-AI workflow coverage is 67.5% in 0.2.2.** The [20-workflow checklist](docs/PARITY.md) gives one point for an everyday workflow, half a point for partial support and zero for a prototype or missing workflow. The total is 7 + 13 × 0.5 = 13.5 out of 20. The [main snapshot at 8cc3c02](https://github.com/pon4ikisdonut/VSRustium/tree/8cc3c0207b73d0568d621c034add1356ca54c346) scored 62.5% and release 0.1.6 scored 52.5%. The estimate measures breadth. It cannot predict extension compatibility, reliability or visual fidelity.
+**Estimated non-AI workflow coverage is 67.5% in 0.2.3.** The [20-workflow checklist](docs/PARITY.md) gives one point for an everyday workflow, half a point for partial support and zero for a prototype or missing workflow. The total is 7 + 13 × 0.5 = 13.5 out of 20. The [main snapshot at 8cc3c02](https://github.com/pon4ikisdonut/VSRustium/tree/8cc3c0207b73d0568d621c034add1356ca54c346) scored 62.5% and release 0.1.6 scored 52.5%. The estimate measures breadth. It cannot predict extension compatibility, reliability or visual fidelity.
 
 | Status | Workflows |
 | --- | --- |
 | Usable for everyday work · 7 | Single-folder navigation, text editing, workspace search and replace, local Git operations, integrated terminals, theme switching, settings and shortcuts |
 | Partial · 13 | Language intelligence, debugging, build tasks, conflict resolution, extension execution, notebooks, remote editing, multi-root workspaces, Test Explorer, Marketplace installation, Dev Containers, profiles, manual settings sync |
 
-Profiles, selective settings sync, and a limited extension test adapter API are included in 0.2.2. Cloud sync, remote extension execution, arbitrary editor groups and webviews remain missing. See the [roadmap](TODO.md) for acceptance criteria.
+Profiles, selective settings sync, and a limited extension test adapter API are included in 0.2.3. Cloud sync, remote extension execution, arbitrary editor groups and webviews remain missing. See the [roadmap](TODO.md) for acceptance criteria.
 
-### In development after 0.2.2
+### New in 0.2.3
 
 **Expand a CSS abbreviation** — Inside a CSS rule, type `m10-20` and run **Emmet: Expand Abbreviation** from the Command Palette. It becomes `margin: 10px 20px;`. Try `w100p`, `bgc#fff`, `d:f` or `fz14`. An existing semicolon is reused. **Ctrl+Z** restores the shorthand in one step. Use a single caret without a selection. The command supports a subset of CSS in files up to 2 MiB.
 
@@ -320,7 +324,7 @@ Files over 512 KiB use viewport-based syntax highlighting and a sampled minimap.
 
 ## Language servers and debugging
 
-**Local servers start disabled on `dev` after 0.2.2.** Open a folder, select **LSP off** in the status bar or run **Manage Language Server Trust** in the Command Palette. Inspect the folder paths before choosing **Trust and Enable**. Servers can read unsaved files and run build scripts or plugins on your computer. **Keep Off** preserves ordinary editing and syntax highlighting. Use **Stop Local Servers** in the same dialog to revoke permission. The choice lasts for the current folders in this window. Adding or removing a folder, opening another workspace or restarting requires another review. Dev Container servers have a separate approval.
+**Local servers start disabled in 0.2.3.** Open a folder, select **LSP off** in the status bar or run **Manage Language Server Trust** in the Command Palette. Inspect the folder paths before choosing **Trust and Enable**. Servers can read unsaved files and run build scripts or plugins on your computer. **Keep Off** preserves ordinary editing and syntax highlighting. Use **Stop Local Servers** in the same dialog to revoke permission. The choice lasts for the current folders in this window. Adding or removing a folder, opening another workspace or restarting requires another review. Dev Container servers have a separate approval.
 
 VSRustium discovers these optional language servers on `PATH` and communicates over stdio.
 
@@ -495,7 +499,7 @@ Place `.json` or `.code-snippets` files in the snippets directory before startin
 
 [GitHub Actions](.github/workflows/ci.yml) checks pushes and pull requests to `dev` and `main`. Linux checks formatting, Clippy, workspace tests, each crate independently, packaging fixtures and the headless CLI. A separate Linux job checks the minimum Rust version. macOS and Windows check all targets, run tests and exercise the CLI.
 
-A `[BUILD]` marker in the head commit of a branch push, a version tag or a manual CI run requests packages. Both build jobs use the same checked-in Cargo version and Git commit. Neither waits for macOS. The Windows job checks the portable ZIP and its SHA-256. Linux builds on Debian 12, exercises keyboard edits and interrupted-session recovery under Xvfb, compares the Debian executable, builds and checks a reproducible AppImage, then builds the Arch/Artix package in a disposable Arch container. The PKGBUILD pins the Debian package checksum. Clean Debian 12, Ubuntu 24.04, Arch and Artix containers install the packages and run the installed binary and AppImage as an ordinary user. Release artifacts include the commit in their names. Publishing a stable release is a separate maintainer action.
+A `[BUILD]` marker in the head commit of a branch push, a version tag or a manual CI run requests packages. All package jobs use the same Cargo version and Git commit. macOS builds separate Intel and Apple Silicon bundles. The Windows job checks the portable ZIP and its SHA-256. Linux builds on Debian 12, exercises keyboard edits and interrupted-session recovery under Xvfb, compares the Debian executable, builds and checks a reproducible AppImage, then builds the Arch/Artix package in a disposable Arch container. The PKGBUILD pins the Debian package checksum. Clean Debian 12, Ubuntu 24.04, Arch and Artix containers install the packages and run the installed binary and AppImage as an ordinary user. Release artifacts include the commit in their names. Publishing a stable release is a separate maintainer action.
 
 ## Architecture
 

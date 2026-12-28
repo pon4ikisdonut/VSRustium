@@ -4,6 +4,10 @@ Updated **2026-12-28**. Repository [pon4ikisdonut/VSRustium](https://github.com/
 
 Use an absolute `VSRUSTIUM_USER_DATA_DIR` for isolated GUI and test runs on every platform. This cycle started from [8cc3c02](https://github.com/pon4ikisdonut/VSRustium/commit/8cc3c02) on `main`. The current development branch is `dev`. Check for concurrent upstream changes before integrating.
 
+## Release 0.2.3
+
+Build from the version tag. In addition to the eight Windows and Linux assets, collect both macOS ZIPs and their individual SHA-256 files. The macOS runner uses the Apple SDK for both Rust targets. Check the packaging logs for runtime smoke results and verify both architectures and signatures after extraction. These are ad hoc signed builds without Apple notarization. The checked-in Arch recipe follows the final Debian artifact.
+
 ## Desktop verification on dev
 
 [fd612a2](https://github.com/pon4ikisdonut/VSRustium/actions/runs/52270510544) passed 888 tests on Windows GNU and 924 on Debian 12 in WSL2. Both hosts also passed the live Open VSX and stable release metadata tests. Linux passed the private SSHFS round trip, the X11 and nested Wayland checks, and Rust 1.91. Both package jobs and all four Linux install jobs passed. Check the linked run for the macOS result. Several macOS jobs in this series waited for hosted arm64 capacity.
