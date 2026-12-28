@@ -6,6 +6,10 @@ Use an absolute `VSRUSTIUM_USER_DATA_DIR` for isolated GUI and test runs on ever
 
 ## Desktop verification on dev
 
+[fd612a2](https://github.com/pon4ikisdonut/VSRustium/actions/runs/52270510544) passed 888 tests on Windows GNU and 924 on Debian 12 in WSL2. Both hosts also passed the live Open VSX and stable release metadata tests. Linux passed the private SSHFS round trip, the X11 and nested Wayland checks, and Rust 1.91. Both package jobs and all four Linux install jobs passed. Check the linked run for the macOS result. Several macOS jobs in this series waited for hosted arm64 capacity.
+
+In an isolated repository, Amend from the palette left HEAD and the index unchanged through Ctrl+Q, Ctrl+Shift+X and cancellation. Explicit approval rewrote a single commit with the staged tree. In the second root of a C++ workspace, clangd previewed a rename on lines 2 and 3. Applying, saving and undoing restored the original UTF-8 bytes and CRLF.
+
 [00dbcfb](https://github.com/pon4ikisdonut/VSRustium/actions/runs/52253280436) passed all ten jobs after retrying a macOS runner allocation. Local suites passed 805 tests on Windows GNU and 840 on Debian 12 under WSL2. The live GitHub release metadata and Open VSX checks also passed separately. The packaged Linux app started two independent clangd processes only after approval and stopped both when trust was revoked.
 
 On [500fcf9](https://github.com/pon4ikisdonut/VSRustium/actions/runs/52254396600), the Linux debug executable passed these X11 checks with isolated user data.
@@ -70,7 +74,9 @@ The following Linux desktop checks used X11 and separate temporary profiles.
 
 **#50–52** — Both Amend entry points share a confirmation. Recheck the selected repository, message and mode before dispatch. Shortcut dispatch must stop inside the current input batch as soon as a modal opens. Keep bounded Debug Console output across all writers.
 
-**#48, #49, #53** — Rename previews store validated UTF-8 byte ranges for each document. Snippet limits cover source, variables, mirrored fields and the expanded result. Sticky Scroll uses the original document position for semantic highlighting even when syntax is computed per line.
+**#48, #49, #53** — Rename previews store validated UTF-8 byte ranges for each document. Snippet limits cover source, variables, mirrored fields and the expanded result. Sticky Scroll and the viewport use document-relative bytes for syntax and semantic colors. Above 512 KiB, LSP semantic tokens are disabled. `highlight_fragment` parses the viewport and each pinned line separately, then rebases their spans. Keep the viewport and header size limits. Evict the full tree when skipping edits during fragment rendering. A later incremental edit cannot reconstruct those missed changes.
+
+**Recheck large files** — In a 602,829-byte C++ fixture, the declaration on line 7502 started at byte 600016. On fd612a2 the parameter changed from blue to gray when scrolling to line 7600. After the fix, X11 showed matching parameter colors in the pinned and ordinary rows. The regression test compares syntax spans and the cache test grows a document beyond the limit, changes the declaration and shrinks it again.
 
 **#45** — SSHFS requires `contain_symlinks`. A private SSHFS run on Debian 12 verified save, undo, unmount, draft recovery and rescue. Repeat the test using a compatible build when changing mount options. Windows test cancellation uses System32. On Unix, Git checks each directory using a handle and removes a file relative to its verified parent. On Windows, Git rechecks the full path and refuses reparse points. Neither workflow excludes every concurrent replacement of the final name.
 

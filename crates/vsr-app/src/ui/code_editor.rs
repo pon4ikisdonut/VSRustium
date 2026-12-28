@@ -19,7 +19,7 @@ use vsr_editor::{
     colorize_brackets_in_lines, BracketColorSpan, Cursor, CursorBoundary, EditorDocument,
     GitDiffMarker, JournalEntry,
 };
-use vsr_syntax::HighlightKind;
+use vsr_syntax::{HighlightKind, HighlightSpan, SyntaxHighlighter};
 
 use crate::actions::{copy_to_clipboard, read_from_clipboard};
 use crate::lsp_host::semantic::Highlights;
@@ -44,6 +44,22 @@ fn cached<T: Send + Sync + 'static>(
 }
 
 const FULL_SYNTAX_LIMIT: usize = 512 * 1024;
+
+/// Large viewports and pinned declarations share a fragment parser. Keep all
+/// paint inputs in document bytes, including spans from the lexer fallback.
+fn highlight_fragment(
+    highlighter: &mut SyntaxHighlighter,
+    language: LanguageId,
+    text: &str,
+    start: usize,
+) -> Vec<HighlightSpan> {
+    let mut spans = highlighter.highlight_range(language, text, 0, text.len());
+    for span in &mut spans {
+        span.byte_start += start;
+        span.byte_end += start;
+    }
+    spans
+}
 
 /// Keep large scans off the paint thread. Each pane has at most one running
 /// job per operation. If the document changes meanwhile, the repaint starts
@@ -424,8 +440,8 @@ pub fn show(state: &mut VsrAppState, ui: &mut Ui, tab_idx: usize, is_primary: bo
         state.signature_help = None;
     }
 
-    // Compute byte offsets after input. For large files the highlighter sees
-    // only a bounded slice and its spans are relative to that slice.
+    // Compute document byte offsets after input. Only parse a bounded slice
+    // of large files, even when the viewport contains a very long line.
     let Some(TabContent::Editor(doc)) = state.tabs.get_mut(tab_idx).map(|t| &mut t.content) else {
         return;
     };
@@ -446,12 +462,14 @@ pub fn show(state: &mut VsrAppState, ui: &mut Ui, tab_idx: usize, is_primary: bo
     };
     let version = egui::Id::new((doc_id, post_ver, doc_lang));
     let full = doc.buffer.len_bytes() <= FULL_SYNTAX_LIMIT;
-    let offset = if full { 0 } else { start };
     let semantic = state.lsp_host.semantic_tokens(doc, &p, &ctx);
     let spans = cached(ui, pane.with("syntax"), version.with((start, end)), || {
         if !full {
+            // These edits are not applied to the full tree. It cannot be
+            // reused if a later edit brings the file back below the limit.
+            state.highlighter.remove_document(doc_id);
             let slice = doc.buffer.slice_bytes(start, (start + 128 * 1024).min(end));
-            return state.highlighter.highlight_range(doc_lang, &slice, 0, slice.len());
+            return highlight_fragment(&mut state.highlighter, doc_lang, &slice, start);
         }
         let text = cached(ui, pane.with("text"), version, || doc.buffer.text());
         if !pending_syntax_edits.is_empty() {
@@ -808,7 +826,7 @@ pub fn show(state: &mut VsrAppState, ui: &mut Ui, tab_idx: usize, is_primary: bo
                 &p,
                 doc_lang,
                 &line_str,
-                line_byte_start - offset,
+                line_byte_start,
                 &spans,
                 &semantic,
                 &selected,
@@ -2292,6 +2310,68 @@ mod input_tests {
         );
         frame(&ctx, &mut state, vec![key(Key::End, Modifiers::SHIFT)]);
         assert_eq!(selected_text(state.active_doc().unwrap()).unwrap(), "a\nb");
+    }
+
+    #[test]
+    fn lexer_fragments_preserve_document_bytes_after_multibyte_text() {
+        let mut syntax = SyntaxHighlighter::new();
+        let lang = LanguageId::Sql;
+        assert!(!SyntaxHighlighter::has_tree_sitter_grammar(lang));
+        let prefix = "-- комментарий 🌍\r\n";
+        let query = "SELECT 'мир', 42 FROM books;";
+        let start = prefix.len();
+        let spans = highlight_fragment(&mut syntax, lang, query, start);
+        let full = format!("{prefix}{query}");
+        let number = full.find("42").unwrap();
+        assert!(spans.iter().any(|s| s.byte_start == number && s.kind == HighlightKind::Number));
+        for span in spans {
+            assert!(span.byte_start >= start && span.byte_end <= full.len());
+            assert!(full.is_char_boundary(span.byte_start) && full.is_char_boundary(span.byte_end));
+        }
+    }
+
+    #[test]
+    fn edits_above_the_fragment_threshold_discard_the_old_syntax_tree() {
+        let (ctx, mut state) = editor();
+        let initial = "fn first() { work(); }\n";
+        let changed = "const LIMIT: i32 = 42;\n";
+        let doc = state.active_doc_mut().unwrap();
+        doc.language = LanguageId::Rust;
+        doc.replace_all_text(initial);
+        let (id, version, lang) = (doc.id, doc.version, doc.language);
+        frame(&ctx, &mut state, vec![]);
+        assert!(state.highlighter.enclosing_scopes(id, version, lang, 0).is_some());
+
+        // Paint two frames above the limit. The final deletion alone is not
+        // a complete edit history relative to the original syntax tree.
+        let doc = state.active_doc_mut().unwrap();
+        doc.cursors = vec![Cursor::selection(initial.len(), initial.len())];
+        doc.insert_text(&format!("//{}", "x".repeat(FULL_SYNTAX_LIMIT)));
+        frame(&ctx, &mut state, vec![]);
+        assert!(state.highlighter.enclosing_scopes(id, version, lang, 0).is_none());
+        let doc = state.active_doc_mut().unwrap();
+        doc.cursors = vec![Cursor::selection(0, initial.len())];
+        doc.insert_text(changed);
+        frame(&ctx, &mut state, vec![]);
+        let doc = state.active_doc_mut().unwrap();
+        doc.cursors = vec![Cursor::selection(changed.len(), doc.buffer.len_chars())];
+        doc.delete_selections();
+        assert_eq!(doc.buffer.text(), changed);
+        let version = doc.version;
+        frame(&ctx, &mut state, vec![]);
+        assert!(state.highlighter.enclosing_scopes(id, version, lang, 0).is_some());
+        let expected = SyntaxHighlighter::new().highlight_range(lang, changed, 0, changed.len());
+        assert_eq!(
+            state.highlighter.highlight_document_range(
+                id,
+                version,
+                lang,
+                changed,
+                0,
+                changed.len()
+            ),
+            expected
+        );
     }
 
     #[test]

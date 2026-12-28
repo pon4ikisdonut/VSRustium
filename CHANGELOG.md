@@ -23,7 +23,8 @@ The [workflow score](docs/PARITY.md) remains **67.5%**. The fixes improve existi
 - Run a reviewed local preLaunchTask from a named debug configuration. Stop the launch if a prerequisite fails or a reviewed file changes.
 - Create a profile with reviewed editor preferences, appearance or supported keyboard shortcuts from the active profile.
 - Require confirmation for Amend through both the palette and Source Control. Suspend global shortcuts during dialogs and cap the Debug Console history (#50–52).
-- Show the actual edited text in rename previews, bound snippet expansion and preserve semantic colors in Sticky Scroll on large files (#48, #49, #53).
+- Show the actual edited text in rename previews and bound snippet expansion (#48, #49).
+- Keep Sticky Scroll and the editor on the same document byte offsets. Use the same syntax parser for large-file headers and visible text, and discard stale trees when crossing the 512 KiB limit (#53).
 - Require SSHFS symlink containment, resolve unmount and test cancellation tools by absolute path and check Git discard targets before removing untracked files (#45).
 - Constrain file creation and deletion to the selected workspace. Recheck remote writes and keep extension themes and their includes inside the extension directory (#46, #47).
 - Bind local extension installation to the exact reviewed files. Reject redirected or non-private local history snapshots (#42, #43).

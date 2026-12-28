@@ -4,7 +4,7 @@
 use egui::{pos2, Align2, FontId, Id, Rect, Sense, Ui};
 use vsr_core::LanguageId;
 use vsr_editor::{EditorDocument, TextBuffer};
-use vsr_syntax::{lex_highlight_range, HighlightSpan, SyntaxHighlighter};
+use vsr_syntax::{HighlightSpan, SyntaxHighlighter};
 
 use super::{line_number, paint_highlighted_row, rows::Row, FULL_SYNTAX_LIMIT};
 use crate::{folder_settings::Options, theme::ThemePalette};
@@ -112,13 +112,7 @@ fn headers(
                 byte + text.len(),
             )
         } else {
-            // The row painter uses document bytes for lexical and semantic tokens.
-            let mut spans = lex_highlight_range(doc.language, &text, 0, text.len());
-            for span in &mut spans {
-                span.byte_start += byte;
-                span.byte_end += byte;
-            }
-            spans
+            super::highlight_fragment(highlighter, doc.language, &text, byte)
         };
         rows.push(Header { line, text, byte, spans });
         lower = line + 1;
@@ -285,6 +279,29 @@ mod tests {
         assert_eq!(unobscured(&rows, &visible, &doc).len(), 1);
         doc.folded_lines.insert(0);
         assert!(unobscured(&rows, &visible, &doc).is_empty());
+    }
+
+    #[test]
+    fn large_cpp_header_keeps_the_same_token_colors_as_the_body() {
+        let declaration = "int render_total(int book_count) {";
+        let body = format!("{declaration}\r\n    book_count++;\r\n    book_count++;\r\n    return book_count;\r\n}}\r\n");
+        let prefix = format!("//{}\r\n", "🌍".repeat(FULL_SYNTAX_LIMIT / 4));
+        let source = format!("{prefix}{body}");
+        let doc = EditorDocument::from_text(DocumentId(1), None, LanguageId::Cpp, &source);
+        let mut syntax = SyntaxHighlighter::new();
+        let pinned = headers(&doc, &mut syntax, &[3, 4], 4, None);
+        assert_eq!(pinned.len(), 1);
+        assert_eq!(pinned[0].byte, prefix.len());
+        assert_eq!(pinned[0].text, declaration);
+        // The visible viewport parses a slice with the function body in it.
+        let mut expected = syntax.highlight_range(doc.language, &body, 0, declaration.len());
+        let parameter = declaration.find("book_count").unwrap();
+        assert!(expected.iter().any(|s| s.byte_start == parameter && s.byte_end == parameter + 10));
+        for span in &mut expected {
+            span.byte_start += prefix.len();
+            span.byte_end += prefix.len();
+        }
+        assert_eq!(pinned[0].spans, expected);
     }
 
     #[test]

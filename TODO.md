@@ -96,6 +96,7 @@ The goal is a fast native Rust editor for everyday use with familiar VS Code wor
 - [x] **Profiles** — review the editor, appearance and shortcut categories separately. Verify skipped rules, competing creators and changes after preview.
 - [x] Review Amend requests, keep global shortcuts out of modal dialogs and bound console history.
 - [x] Verify multiline Unicode rename previews, snippet budgets and Sticky Scroll on large files.
+- [x] Compare pinned C++ parameter colors with the declaration above 512 KiB. Check the lexer fallback and edits that cross the size limit in both directions.
 - [x] Require SSHFS link containment and refuse redirected paths when discarding untracked files.
 - [x] Keep Explorer changes inside the owning root and check extension theme files and all includes.
 - [x] Compare local extensions with the reviewed bytes before installation and restrict local history access.
