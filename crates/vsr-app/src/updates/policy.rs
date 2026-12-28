@@ -35,6 +35,14 @@ pub(super) struct Summary {
     pub notes: String,
     windows: Option<u64>,
     linux: Option<u64>,
+    // Absent from older caches. An empty pair means we actually checked both names.
+    macos: Option<MacDownloads>,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+struct MacDownloads {
+    arm64: Option<u64>,
+    x86_64: Option<u64>,
 }
 
 fn stable(tag: &str) -> Result<Version> {
@@ -74,6 +82,10 @@ impl Summary {
             tag: r.tag_name,
             windows: size(&format!("vsrustium-{v}-windows-x86_64.zip")),
             linux: size("vsr-app"),
+            macos: Some(MacDownloads {
+                arm64: size(&format!("vsrustium-{v}-macos-arm64.zip")),
+                x86_64: size(&format!("vsrustium-{v}-macos-x86_64.zip")),
+            }),
             notes: visible,
         })
     }
@@ -87,6 +99,8 @@ impl Summary {
 pub(super) enum Platform {
     Windows,
     Linux,
+    MacArm,
+    MacIntel,
     Source,
 }
 impl Platform {
@@ -95,8 +109,32 @@ impl Platform {
             Self::Windows
         } else if cfg!(all(target_os = "linux", target_arch = "x86_64")) {
             Self::Linux
+        } else if cfg!(all(target_os = "macos", target_arch = "aarch64")) {
+            Self::MacArm
+        } else if cfg!(all(target_os = "macos", target_arch = "x86_64")) {
+            Self::MacIntel
         } else {
             Self::Source
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Windows => "Windows x64 ZIP",
+            Self::Linux => "Linux x86_64 binary",
+            Self::MacArm => "macOS Apple Silicon ZIP",
+            Self::MacIntel => "macOS Intel ZIP",
+            Self::Source => "Source code",
+        }
+    }
+
+    fn size(self, release: &Summary) -> Option<u64> {
+        match self {
+            Self::Windows => release.windows,
+            Self::Linux => release.linux,
+            Self::MacArm => release.macos.as_ref()?.arm64,
+            Self::MacIntel => release.macos.as_ref()?.x86_64,
+            Self::Source => None,
         }
     }
 }
@@ -137,6 +175,7 @@ pub(super) struct Offer {
     pub release: Summary,
     pub version: String,
     pub skipped: bool,
+    pub platform: Platform,
     pub size: Option<u64>,
     pub pending: bool,
     // Keep ownership across frames, without holding the HTTP check lock.
@@ -245,7 +284,11 @@ pub(super) fn check(
         }
     }
     history.limited_until = 0;
-    let etag = history.etag.as_deref().filter(|s| history.cached.is_some() && valid_etag(s));
+    // A 304 cannot supply architecture data missing from a pre-macOS cache.
+    let reusable = history.cached.as_ref().is_some_and(|cached| {
+        !matches!(platform, Platform::MacArm | Platform::MacIntel) || cached.macos.is_some()
+    });
+    let etag = history.etag.as_deref().filter(|s| reusable && valid_etag(s));
     let response = transport.get(etag, now);
     history.last_check = now;
     history.next_check = now.saturating_add(RETRY);
@@ -291,11 +334,7 @@ pub(super) fn check(
         }
     };
     let newer = version.cmp_precedence(&Version::parse(installed)?).is_gt();
-    let size = match platform {
-        Platform::Windows => release.windows,
-        Platform::Linux => release.linux,
-        Platform::Source => None,
-    };
+    let size = platform.size(release);
     let pending = newer && platform != Platform::Source && size.is_none();
     let wait = if pending { RETRY } else { DAY };
     history.next_check = now.saturating_add(wait);
@@ -319,6 +358,7 @@ pub(super) fn check(
             release: history.cached.context("Missing release metadata")?,
             version,
             skipped,
+            platform,
             size,
             pending,
             _lock: lock,

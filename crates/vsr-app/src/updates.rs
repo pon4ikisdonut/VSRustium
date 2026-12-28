@@ -230,12 +230,9 @@ fn notification(
                     });
                     ui.label(format!("Installed {VERSION}    →    Latest {}", offer.version));
                     if offer.pending {
-                        ui.label(
-                            "The platform download is still pending. Checking again in 15 minutes.",
-                        );
+                        ui.label(format!("{} is not available yet.", offer.platform.label()));
                     } else if let Some(size) = offer.size {
-                        let kind =
-                            if cfg!(windows) { "Windows x64 ZIP" } else { "Linux x86_64 binary" };
+                        let kind = offer.platform.label();
                         ui.weak(format!("{kind}  ·  {:.1} MiB", size as f64 / 1048576.));
                     } else {
                         ui.weak("See the release page for source and build instructions.");
@@ -281,6 +278,9 @@ fn notification(
                                 .clicked()
                             {
                                 ctx.open_url(egui::OpenUrl::new_tab(offer.release.url()));
+                            }
+                            if offer.pending && ui.button("Check Again").clicked() {
+                                request(ctx);
                             }
                             if offer.skipped {
                                 if ui.button("Stop Skipping").clicked() {

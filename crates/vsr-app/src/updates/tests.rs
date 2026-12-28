@@ -96,6 +96,86 @@ fn semver_comparison_and_fixed_release_page() {
 }
 
 #[test]
+fn mac_offers_match_the_build_architecture_even_after_a_304() -> Result<()> {
+    let (_dir, p) = profile();
+    let mut fake = Fake::default();
+    let mut data = release("v0.2.3");
+    data["assets"] = json!([
+        {"name":"vsrustium-0.2.3-macos-arm64.zip","size":8596042,"state":"uploaded"},
+        {"name":"vsrustium-0.2.3-macos-x86_64.zip","size":9181757,"state":"uploaded"},
+        {"name":"vsrustium-0.2.3-macos-arm64.zip.sha256","size":98,"state":"uploaded"}
+    ]);
+    fake.send(&data);
+    for (platform, size, label) in [
+        (Platform::MacArm, 8596042, "macOS Apple Silicon ZIP"),
+        (Platform::MacIntel, 9181757, "macOS Intel ZIP"),
+    ] {
+        let report = check(&p, Request::Manual, NOW, INSTALLED, platform, &mut fake)?;
+        let Outcome::Offered(o) = report.outcome else { panic!("missing Mac offer") };
+        assert_eq!(o.platform.label(), label);
+        assert_eq!(o.size, Some(size));
+        assert!(!o.pending);
+        fake.reply = Some(Response::Unchanged);
+    }
+    assert_eq!(fake.requests, [None, Some("\"version-1\"".into())]);
+    Ok(())
+}
+
+#[test]
+fn mac_ignores_wrong_stale_missing_or_ambiguous_bundles() -> Result<()> {
+    let (_dir, p) = profile();
+    let mut fake = Fake::default();
+    let arm = json!({"name":"vsrustium-0.2.3-macos-arm64.zip","size":30,"state":"uploaded"});
+    let mut data = release("0.2.3");
+    for entries in [
+        json!([{"name":"vsrustium-0.2.3-macos-x86_64.zip","size":50,"state":"uploaded"}]),
+        json!([{"name":"vsrustium-0.2.2-macos-arm64.zip","size":40,"state":"uploaded"}]),
+        json!([{"name":"vsrustium-0.2.3-macos-arm64.zip","size":40,"state":"new"}]),
+        json!([{"name":"vsrustium-0.2.3-macos-arm64.zip","size":0,"state":"uploaded"}]),
+        json!([arm, arm]),
+    ] {
+        data["assets"] = entries;
+        fake.send(&data);
+        let manual = check(&p, Request::Manual, NOW, INSTALLED, Platform::MacArm, &mut fake)?;
+        assert_eq!(manual.wait, 900);
+        assert!(matches!(manual.outcome, Outcome::Offered(ref o) if o.pending && o.size.is_none()));
+        drop(manual);
+        fake.reply = Some(Response::Unchanged);
+        let auto =
+            check(&p, Request::Automatic, NOW + 900, INSTALLED, Platform::MacArm, &mut fake)?;
+        assert!(matches!(auto.outcome, Outcome::Quiet));
+        assert_eq!(auto.wait, 900);
+    }
+    data["assets"] = json!([arm]);
+    fake.send(&data);
+    let auto = check(&p, Request::Automatic, NOW + 1800, INSTALLED, Platform::MacArm, &mut fake)?;
+    assert!(matches!(auto.outcome, Outcome::Offered(o) if o.size == Some(30)));
+    Ok(())
+}
+
+#[test]
+fn mac_refreshes_pre_bundle_cache_without_forgetting_skip() -> Result<()> {
+    let (_dir, p) = profile();
+    let mut fake = Fake::default();
+    let mut data = release("v0.2.3");
+    fake.send(&data);
+    assert!(matches!(run(&p, Request::Manual, NOW, &mut fake), Outcome::Offered(_)));
+    run(&p, Request::Skip("0.2.3".into()), NOW, &mut fake);
+    let path = p.data_dir.join("updates-v1/history.json");
+    let mut history: Value = serde_json::from_slice(&fs::read(&path)?)?;
+    history["cached"].as_object_mut().unwrap().remove("macos");
+    fs::write(&path, history.to_string())?;
+    data["assets"] = json!([
+        {"name":"vsrustium-0.2.3-macos-x86_64.zip","size":42,"state":"uploaded"}
+    ]);
+    fake.send(&data);
+    let report = check(&p, Request::Manual, NOW, INSTALLED, Platform::MacIntel, &mut fake)?;
+    assert_eq!(fake.requests.last(), Some(&None));
+    assert!(matches!(report.outcome, Outcome::Offered(o) if o.skipped && o.size == Some(42)));
+    Ok(())
+}
+
+#[test]
 fn rejects_prereleases_unpublished_invalid_and_malformed_replies() {
     let (_dir, p) = profile();
     let mut fake = Fake::default();
@@ -328,6 +408,28 @@ fn compact_notification_is_clickable_and_never_opens_links_from_notes() {
     let Outcome::Offered(offer) = run(&p, Request::Manual, NOW, &mut fake) else {
         panic!("no offer")
     };
+    let (action, _) = click_offer(&offer, "Skip This Version");
+    assert!(matches!(action,super::Action::Save(Request::Skip(v)) if v=="0.1.10"));
+}
+
+#[test]
+fn pending_mac_offer_retries_only_after_a_click() -> Result<()> {
+    let (_dir, p) = profile();
+    let mut fake = Fake::default();
+    fake.send(&release("v0.2.3"));
+    let report = check(&p, Request::Manual, NOW, INSTALLED, Platform::MacArm, &mut fake)?;
+    let Outcome::Offered(o) = report.outcome else { panic!("no offer") };
+    assert!(o.pending);
+    let (action, ctx) = click_offer(&o, "Check Again");
+    assert!(matches!(action, super::Action::None));
+    assert_eq!(
+        ctx.data_mut(|d| d.remove_temp::<bool>(egui::Id::new("check-for-update"))),
+        Some(true)
+    );
+    Ok(())
+}
+
+fn click_offer(offer: &super::policy::Offer, button: &str) -> (super::Action, egui::Context) {
     let palette = crate::theme::ThemePalette::from_theme(&vsr_config::find_theme("Dark Modern"));
     let ctx = egui::Context::default();
     let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(640., 420.));
@@ -337,7 +439,7 @@ fn compact_notification_is_clickable_and_never_opens_links_from_notes() {
         let frame = ctx.run(
             egui::RawInput { screen_rect: Some(screen), events, ..Default::default() },
             |ctx| {
-                action = super::notification(ctx, &palette, &offer, &mut notes, true);
+                action = super::notification(ctx, &palette, offer, &mut notes, true);
             },
         );
         (frame, action)
@@ -362,8 +464,10 @@ fn compact_notification_is_clickable_and_never_opens_links_from_notes() {
             .unwrap_or_else(|| panic!("missing {label}"))
     };
     target("View Release");
-    target("Remind Me Later");
-    let pos = target("Skip This Version");
+    if !offer.pending {
+        target("Remind Me Later");
+    }
+    let pos = target(button);
     draw(vec![egui::Event::PointerMoved(pos)]);
     let click = |pressed| egui::Event::PointerButton {
         pos,
@@ -374,7 +478,7 @@ fn compact_notification_is_clickable_and_never_opens_links_from_notes() {
     draw(vec![click(true)]);
     let (out, action) = draw(vec![click(false)]);
     assert!(out.platform_output.commands.is_empty());
-    assert!(matches!(action,super::Action::Save(Request::Skip(v)) if v=="0.1.10"));
+    (action, ctx)
 }
 
 #[test]

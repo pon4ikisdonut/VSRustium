@@ -2,6 +2,10 @@
 
 ## [Unreleased](https://github.com/pon4ikisdonut/VSRustium/compare/v0.2.3...dev)
 
+### Updates
+
+- Check for Updates now shows the Apple Silicon or Intel ZIP size for the running Mac build. If the matching download is still pending, use **Check Again** in the notification.
+
 ## [0.2.3](https://github.com/pon4ikisdonut/VSRustium/compare/v0.2.2...v0.2.3) — 2026-12-28
 
 ### Downloads
