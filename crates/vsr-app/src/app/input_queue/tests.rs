@@ -305,6 +305,52 @@ fn emmet_unknown_input_selection_and_shift_tab_keep_normal_indentation() -> anyh
 }
 
 #[test]
+fn tab_drag_escape_precedes_shortcuts_and_mirror_typing_is_applied_once() -> anyhow::Result<()> {
+    let root = tempfile::tempdir()?;
+    let (mut app, ctx) = editing_app(root.path())?;
+    // VsrApp opens Welcome on startup. The pointer below targets the first
+    // tab, which must be the document for this single-editor drag scenario.
+    if let Some(welcome) = app.state.active_tab {
+        app.state.close_tab(welcome);
+    }
+    let id = app.state.new_untitled_tab();
+    app.state.active_doc_mut().unwrap().insert_text("x🌍z");
+    app.state.active_doc_mut().unwrap().cursors = vec![vsr_editor::Cursor::collapsed(2)];
+    app.state.keybindings.extend_from_jsonc(
+        r#"[{"key":"esc","command":"editor.action.selectAll","when":"editorTextFocus"}]"#,
+    )?;
+    let start = egui::pos2(34., 23.);
+    let end = egui::pos2(55., 240.);
+    let button = |pressed| Event::PointerButton {
+        pos: if pressed { start } else { end },
+        button: egui::PointerButton::Primary,
+        pressed,
+        modifiers: egui::Modifiers::NONE,
+    };
+    for cancel in [true, false] {
+        run_batch(&mut app, &ctx, vec![Event::PointerMoved(start)]);
+        run_batch(&mut app, &ctx, vec![button(true)]);
+        run_batch(&mut app, &ctx, vec![Event::PointerMoved(end)]);
+        assert_eq!(app.state.dragged_tab_id, Some(id));
+        if cancel {
+            run_batch(&mut app, &ctx, vec![key_event(Key::Escape, true)]);
+            assert_eq!(app.state.dragged_tab_id, None);
+        }
+        run_batch(&mut app, &ctx, vec![button(false)]);
+        assert_eq!(app.state.split_editor, !cancel);
+        assert_eq!(app.state.active_doc().unwrap().primary_cursor().range(), (2, 2));
+    }
+    assert_eq!(app.state.split_tabs(), Some([id, id]));
+    assert!(!app.state.right_pane_active);
+    assert_eq!(app.state.tabs.len(), 1);
+    run_batch(&mut app, &ctx, vec![Event::Text("!".into())]);
+    assert_eq!(app.state.active_doc().unwrap().buffer.text(), "x🌍!z");
+    run_batch(&mut app, &ctx, vec![shortcut(Key::Z)]);
+    assert_eq!(app.state.active_doc().unwrap().buffer.text(), "x🌍z");
+    Ok(())
+}
+
+#[test]
 fn batched_custom_binding_sees_the_text_before_it() -> anyhow::Result<()> {
     let root = tempfile::tempdir()?;
     let (mut app, ctx) = editing_app(root.path())?;

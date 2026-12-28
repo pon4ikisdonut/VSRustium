@@ -71,12 +71,82 @@ fn shrink_tab_widths(fit: Vec<f32>, available_width: f32) -> Vec<f32> {
         .collect()
 }
 
+fn pane_rects(area: Rect) -> Option<[Rect; 2]> {
+    if !area.is_positive() || area.width() < 320.0 {
+        return None;
+    }
+    let middle = area.center().x.floor();
+    let mut left = area;
+    left.max.x = middle;
+    let mut right = area;
+    right.min.x = middle + 1.0;
+    Some([left, right])
+}
+
+// Before a split, only the outer quarters start a new group. Once both
+// groups are visible, their actual rectangles are the drop targets.
+fn drop_target(area: Rect, pos: egui::Pos2, split: bool) -> Option<(bool, Rect)> {
+    let [left, right] = pane_rects(area)?;
+    let edge = area.width() * 0.25;
+    if left.contains(pos) && (split || pos.x <= area.left() + edge) {
+        Some((false, left))
+    } else if right.contains(pos) && (split || pos.x >= area.right() - edge) {
+        Some((true, right))
+    } else {
+        None
+    }
+}
+
+fn tab_drag_allowed(state: &VsrAppState, ui: &Ui) -> bool {
+    matches!(state.overlay, crate::state::Overlay::None)
+        && !state.lsp_picker_open()
+        && !ui.memory(|m| m.any_popup_open() || m.top_modal_layer().is_some())
+        && ui.input(|i| {
+            i.focused
+                && (i.pointer.primary_down() || i.pointer.primary_released())
+                && !i.key_pressed(egui::Key::Escape)
+                && !i.events.iter().any(|e| {
+                    matches!(e, egui::Event::PointerGone | egui::Event::WindowFocused(false))
+                })
+        })
+}
+
+fn tab_drop_preview(state: &mut VsrAppState, ui: &Ui, area: Rect) -> Option<Rect> {
+    let id = state.dragged_tab_id?;
+    let released = ui.input(|i| i.pointer.primary_released());
+    // A release ends the gesture even outside the viewport or on the tab strip.
+    if released {
+        state.dragged_tab_id = None;
+    }
+    if !tab_drag_allowed(state, ui) || !ui.rect_contains_pointer(area) {
+        return None;
+    }
+    let pos = ui.input(|i| i.pointer.interact_pos())?;
+    let (right, rect) = drop_target(area, pos, state.split_editor)?;
+    state.tab_drop_peer(id, right)?;
+    if released {
+        ui.memory_mut(|m| m.stop_text_input());
+        state.place_tab(id, right);
+        ui.ctx().request_repaint();
+        return None;
+    }
+    Some(rect)
+}
+
 /// Renders the central editor area (tabs, breadcrumbs, active view or Welcome tab).
 pub fn show(state: &mut VsrAppState, ui: &mut Ui) {
+    let can_drag = tab_drag_allowed(state, ui);
+    if !can_drag
+        || ui.input(|i| i.pointer.primary_pressed())
+        || state.dragged_tab_id.is_some_and(|id| !state.tabs.iter().any(|tab| tab.id == id))
+    {
+        state.dragged_tab_id = None;
+    }
     if !state.tabs.is_empty() {
-        show_tab_bar(state, ui);
+        show_tab_bar(state, ui, can_drag);
     }
     let area = ui.available_rect_before_wrap();
+    let preview = tab_drop_preview(state, ui, area);
     if !area.is_positive() {
         return;
     }
@@ -85,12 +155,8 @@ pub fn show(state: &mut VsrAppState, ui: &mut Ui) {
         return;
     }
 
-    if let Some([left_id, right_id]) = state.split_tabs().filter(|_| area.width() >= 320.0) {
-        let middle = area.center().x.floor();
-        let mut left = area;
-        left.max.x = middle;
-        let mut right = area;
-        right.min.x = middle + 1.0;
+    if let (Some([left_id, right_id]), Some([left, right])) = (state.split_tabs(), pane_rects(area))
+    {
         // Resolve focus before either editor consumes input. Switch only on press,
         // so a selection dragged across the divider stays with its source.
         let other = if state.right_pane_active { left } else { right };
@@ -118,6 +184,17 @@ pub fn show(state: &mut VsrAppState, ui: &mut Ui) {
         ui.painter().rect_filled(separator, 0, state.palette.border);
     } else {
         show_active_content(state, ui, state.active_tab, true);
+    }
+    if let Some(rect) = preview {
+        let painter = ui.painter_at(rect);
+        painter.rect_filled(rect, 0, state.palette.accent.gamma_multiply(0.24));
+        painter.rect_stroke(
+            rect,
+            0,
+            Stroke::new(1.0_f32, state.palette.focus_border),
+            egui::StrokeKind::Inside,
+        );
+        ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
     }
 }
 
@@ -169,7 +246,7 @@ fn tab_menu(ui: &mut Ui, state: &VsrAppState, tab: &EditorTab, action: &mut Opti
     }
 }
 
-fn show_tab_bar(state: &mut VsrAppState, ui: &mut Ui) {
+fn show_tab_bar(state: &mut VsrAppState, ui: &mut Ui, can_drag: bool) {
     let p = &state.palette;
     let bar = strip(ui, 35.0);
     let mut action = None;
@@ -295,7 +372,7 @@ fn show_tab_bar(state: &mut VsrAppState, ui: &mut Ui) {
         }
         close_resp.on_hover_text("Close (Ctrl+W)");
         resp.context_menu(|ui| tab_menu(ui, state, tab, &mut action));
-        if resp.drag_started() {
+        if can_drag && resp.drag_started_by(egui::PointerButton::Primary) {
             state.dragged_tab_id = Some(tab.id);
         }
         if let Some(dragged) = state.dragged_tab_id {
@@ -321,10 +398,6 @@ fn show_tab_bar(state: &mut VsrAppState, ui: &mut Ui) {
             });
         }
     }
-    if released {
-        state.dragged_tab_id = None;
-    }
-
     let tool = |x: f32, glyph: char| {
         let r = Rect::from_center_size(pos2(bar.right() - x, bar.center().y), vec2(22.0, 22.0));
         let resp = ui.interact(r.intersect(bar), ui.id().with(glyph), Sense::click());

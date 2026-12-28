@@ -53,6 +53,158 @@ fn ctrl_s(ctx: &Context, state: &mut VsrAppState) {
 }
 
 #[test]
+fn drop_targets_match_the_panes_and_leave_the_center_and_separator_clear() {
+    let area = Rect::from_min_max(pos2(20., 45.), pos2(921., 590.));
+    let [left, right] = pane_rects(area).unwrap();
+    assert_eq!(left.right(), 470.);
+    assert_eq!(right.left(), 471.);
+    assert_eq!(drop_target(area, pos2(24., 60.), false), Some((false, left)));
+    assert_eq!(drop_target(area, pos2(900., 60.), false), Some((true, right)));
+    assert_eq!(drop_target(area, pos2(410., 60.), false), None);
+    assert_eq!(drop_target(area, pos2(410., 60.), true), Some((false, left)));
+    assert_eq!(drop_target(area, pos2(500., 60.), true), Some((true, right)));
+    for pos in [pos2(19., 90.), pos2(80., 30.), pos2(470.5, 90.), pos2(700., 591.)] {
+        assert_eq!(drop_target(area, pos, true), None);
+    }
+    let narrow = Rect::from_min_size(Pos2::ZERO, vec2(319., 600.));
+    assert_eq!(drop_target(narrow, pos2(15., 30.), true), None);
+}
+
+#[test]
+fn placing_active_visible_and_hidden_tabs_reuses_two_panes() -> anyhow::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let (_, mut state) = window(dir.path())?;
+    let a = state.new_untitled_tab();
+    let b = state.new_untitled_tab();
+    let c = state.new_untitled_tab();
+    state.place_tab(c, false);
+    assert_eq!(state.split_tabs(), Some([c, b]));
+    state.place_tab(a, true);
+    assert_eq!(state.split_tabs(), Some([c, a]));
+    state.place_tab(a, false);
+    assert_eq!(state.split_tabs(), Some([a, c]));
+    state.place_tab(c, true);
+    assert!(state.right_pane_active);
+    assert_eq!(state.active_tab, Some(c));
+    state.place_tab(b, false);
+    state.place_tab(u64::MAX, true);
+    assert_eq!(state.split_tabs(), Some([b, c]));
+    assert_eq!(state.tabs.iter().map(|t| t.id).collect::<Vec<_>>(), [a, b, c]);
+    Ok(())
+}
+
+fn drag_first_tab(ctx: &Context, state: &mut VsrAppState, to: Pos2) -> Option<Rect> {
+    let start = pos2(35., 24.);
+    frame(ctx, state, 1000., vec![Event::PointerMoved(start)]);
+    frame(ctx, state, 1000., vec![press(start, true)]);
+    let input = RawInput {
+        screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1000., 600.))),
+        events: vec![Event::PointerMoved(to)],
+        ..Default::default()
+    };
+    let mut area = Rect::NOTHING;
+    let output = ctx.run(input, |ctx| {
+        egui::CentralPanel::default().show(ctx, |ui| {
+            area = ui.available_rect_before_wrap();
+            area.min.y += 35.;
+            show(state, ui);
+        });
+    });
+    assert_eq!(state.dragged_tab_id, Some(state.tabs[0].id));
+    let fill = state.palette.accent.gamma_multiply(0.24);
+    let painted = output.shapes.iter().find_map(|s| match &s.shape {
+        egui::Shape::Rect(r) if r.fill == fill => Some(r.rect),
+        _ => None,
+    });
+    assert_eq!(painted, drop_target(area, to, state.split_editor).map(|(_, rect)| rect));
+    painted
+}
+
+#[test]
+fn tab_drag_preserves_dirty_selection_save_and_undo_across_a_swap() -> anyhow::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let (ctx, mut state) = window(dir.path())?;
+    let first = dir.path().join("a.txt");
+    let second = dir.path().join("b.txt");
+    fs::write(&first, "one")?;
+    fs::write(&second, "two")?;
+    let a = state.open_file(&first).unwrap();
+    let selection = vsr_editor::Cursor::selection(0, 5);
+    let doc = state.active_doc_mut().unwrap();
+    doc.insert_text("draft🚀");
+    doc.cursors = vec![selection];
+    let b = state.open_file(&second).unwrap();
+    let end = pos2(890., 180.);
+    assert!(drag_first_tab(&ctx, &mut state, end).is_some());
+    assert_eq!(state.active_tab, Some(b));
+    assert!(!state.split_editor);
+    frame(&ctx, &mut state, 1000., vec![press(end, false)]);
+    assert_eq!(state.split_tabs(), Some([b, a]));
+    assert_eq!(state.dragged_tab_id, None);
+    assert!(state.right_pane_active && state.editor_focused);
+    assert_eq!(state.active_doc().unwrap().primary_cursor(), selection);
+    assert!(state.active_doc().unwrap().is_dirty());
+    ctrl_s(&ctx, &mut state);
+    assert_eq!(fs::read_to_string(&first)?, "draft🚀one");
+    assert_eq!(fs::read_to_string(&second)?, "two");
+    let left = pos2(410., 180.);
+    assert!(drag_first_tab(&ctx, &mut state, left).is_some());
+    frame(&ctx, &mut state, 1000., vec![press(left, false)]);
+    assert_eq!(state.split_tabs(), Some([a, b]));
+    assert!(!state.right_pane_active);
+    frame(&ctx, &mut state, 1000., vec![Event::Text("edit".into())]);
+    assert_eq!(state.active_doc().unwrap().buffer.text(), "edit🚀one");
+    let doc = state.active_doc_mut().unwrap();
+    assert!(doc.undo());
+    assert_eq!(doc.buffer.text(), "draft🚀one");
+    assert!(!doc.is_dirty());
+    Ok(())
+}
+
+#[test]
+fn canceled_tab_drags_never_reorder_or_change_focus() -> anyhow::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let (ctx, mut state) = window(dir.path())?;
+    let a = state.new_untitled_tab();
+    let b = state.new_untitled_tab();
+    let end = pos2(72., 240.);
+    for cancel in [
+        Event::PointerGone,
+        Event::Key {
+            key: egui::Key::Escape,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: Modifiers::NONE,
+        },
+    ] {
+        assert!(drag_first_tab(&ctx, &mut state, end).is_some());
+        frame(&ctx, &mut state, 1000., vec![cancel]);
+        assert_eq!(state.dragged_tab_id, None);
+        frame(&ctx, &mut state, 1000., vec![press(end, false)]);
+    }
+    assert!(drag_first_tab(&ctx, &mut state, end).is_some());
+    state.overlay = Overlay::CommandPalette;
+    frame(&ctx, &mut state, 1000., vec![press(end, false)]);
+    state.overlay = Overlay::None;
+    for outside in [pos2(440., 180.), pos2(1010., 180.)] {
+        assert!(drag_first_tab(&ctx, &mut state, outside).is_none());
+        frame(&ctx, &mut state, 1000., vec![press(outside, false)]);
+    }
+    assert_eq!(state.dragged_tab_id, None);
+    assert_eq!(state.active_tab, Some(b));
+    assert!(!state.split_editor);
+    assert_eq!(state.tabs[0].id, a);
+    let other_tab = pos2(172., 23.);
+    assert!(drag_first_tab(&ctx, &mut state, other_tab).is_none());
+    frame(&ctx, &mut state, 1000., vec![press(other_tab, false)]);
+    assert_eq!(state.tabs[0].id, b);
+    assert_eq!(state.active_tab, Some(b));
+    assert!(!state.split_editor);
+    Ok(())
+}
+
+#[test]
 fn split_click_typing_and_save_follow_the_visible_file_on_each_side() -> anyhow::Result<()> {
     let dir = tempfile::tempdir()?;
     let (ctx, mut state) = window(dir.path())?;

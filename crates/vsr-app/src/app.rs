@@ -163,6 +163,12 @@ impl VsrApp {
             self.pending_chord_since = None;
             return;
         }
+        // Cancel the drag before Escape reaches a keybinding or an open find field.
+        if self.state.dragged_tab_id.is_some()
+            && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, Key::Escape))
+        {
+            self.state.dragged_tab_id = None;
+        }
         if self.pending_chord_since.is_some_and(|since| since.elapsed() > KEY_CHORD_TIMEOUT) {
             self.pending_chords.clear();
             self.pending_chord_since = None;

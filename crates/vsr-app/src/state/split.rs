@@ -1,9 +1,48 @@
 //! The active tab is the target of commands, even when it is on the right.
 //! The inactive tab stays in its physical pane as keyboard focus changes.
 
-use super::VsrAppState;
+use super::{TabContent, VsrAppState};
 
 impl VsrAppState {
+    /// Resolve by stable IDs, without selecting a tab during the drag. Moving a
+    /// visible editor across the divider swaps the pair. A hidden tab replaces
+    /// only its destination, leaving the displaced tab open in the strip.
+    pub(crate) fn tab_drop_peer(&self, id: u64, right: bool) -> Option<u64> {
+        let editor = |tab: &super::EditorTab| matches!(tab.content, TabContent::Editor(_));
+        let index = self.tabs.iter().position(|tab| tab.id == id && editor(tab))?;
+        let active = self.active_tab?;
+        let peer = if let Some(pair) = self.split_tabs() {
+            let other = pair[usize::from(!right)];
+            if other == id {
+                pair[usize::from(right)]
+            } else {
+                other
+            }
+        } else if active != id {
+            active
+        } else {
+            // Prefer a nearby editor. A lone document gets two views of the
+            // same tab, just like Split Editor Right.
+            self.tabs[..index]
+                .iter()
+                .rev()
+                .chain(&self.tabs[index + 1..])
+                .find(|tab| editor(tab))
+                .map_or(id, |tab| tab.id)
+        };
+        self.tabs.iter().any(|tab| tab.id == peer && editor(tab)).then_some(peer)
+    }
+
+    pub(crate) fn place_tab(&mut self, id: u64, right: bool) {
+        let Some(peer) = self.tab_drop_peer(id, right) else { return };
+        self.find_bar.open = false;
+        self.find_bar.request_focus = false;
+        self.select_tab(id);
+        self.secondary_tab = Some(peer);
+        self.right_pane_active = right;
+        self.split_editor = true;
+    }
+
     pub(crate) fn toggle_split(&mut self) {
         if self.split_editor {
             self.join_editors();
