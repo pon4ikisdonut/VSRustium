@@ -1,5 +1,97 @@
 use super::*;
 use serde_json::json;
+use vsr_lsp::path_to_file_uri;
+
+#[test]
+fn mixed_file_uris_and_paths_keep_exact_jsonc_on_rename_save_and_save_as() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let base = temp.path().canonicalize()?;
+    let root = base.join("проект #1 🚀");
+    let web = base.join("web");
+    fs::create_dir(&root)?;
+    fs::create_dir(&web)?;
+    fs::create_dir(base.join("copies"))?;
+    let file = base.join("mixed.code-workspace");
+    let copy = base.join("copies/copy.code-workspace");
+    let uri =
+        path_to_file_uri(&root).replacen("file://", "file://LOCALHOST", 1).replace("%D0", "%d0");
+    assert!(uri.contains("%20%231%20"));
+    let source = r#"{
+    "folders": [
+        { /* preserve */ "u\u0072i": "ROOT", "extra": {"path":"web","uri":45}, },
+        // relative
+        {"path":".\/web", "name": "Web"}
+    ],
+    "settings":{"editor.fontSize":17}
+}"#
+    .replace("ROOT", &uri.replace('/', r"\/"))
+    .replace('\n', "\r\n");
+    fs::write(&file, &source)?;
+    let mut state = isolated(&base)?;
+    assert!(state.open_workspace(&file));
+    assert_eq!(state.folders, vec![(root.clone(), "проект #1 🚀".into()), (web, "Web".into())]);
+    assert_eq!(state.saved_folders[0].1["uri"], uri);
+    state.save_workspace(&file)?;
+    assert_eq!(fs::read_to_string(&file)?, source);
+    state.rename_workspace_folder(&root, "Service")?;
+    state.save_workspace(&file)?;
+    let saved = source.replace("{ /* preserve", r#"{ "name": "Service", /* preserve"#);
+    assert_eq!(fs::read_to_string(&file)?, saved);
+    state.rename_workspace_folder(&root, "API")?;
+    state.save_workspace(&copy)?;
+    let expected = saved.replace("Service", "API").replace(r#".\/web"#, "../web");
+    assert_eq!(fs::read_to_string(&copy)?, expected);
+    assert_eq!(fs::read_to_string(&file)?, saved);
+    assert_eq!(read(&copy)?, (state.folders.clone(), state.saved_folders.clone()));
+    assert!(!state.workspace_folders_changed());
+    Ok(())
+}
+
+#[test]
+fn ambiguous_duplicate_nested_and_stale_folder_uris_cannot_replace_roots() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let base = temp.path().canonicalize()?;
+    let root = base.join("a");
+    let child = root.join("child");
+    fs::create_dir_all(&child)?;
+    let uri = path_to_file_uri(&root);
+    let nested = path_to_file_uri(&child);
+    let file = base.join("roots.code-workspace");
+    let copy = base.join("copy.code-workspace");
+    let source = json!({"folders":[{"uri":uri,"tag":1}]}).to_string();
+    fs::write(&file, &source)?;
+    fs::write(&copy, "unchanged")?;
+    let (mut roots, saved) = read(&file)?;
+    roots[0].1 = "Edited".into();
+    for entries in [
+        format!(r#"{{"uri":"{uri}","u\u0072i":"{uri}","tag":1}}"#),
+        format!(r#"{{"uri":"{uri}","pa\u0074h":"a"}}"#),
+        format!(r#"{{"path":null,"uri":"{uri}"}}"#),
+        format!(r#"{{"path":"a"}},{{"uri":"{uri}"}}"#),
+        format!(r#"{{"uri":"{nested}"}},{{"uri":"{uri}"}}"#),
+        format!(r#"{{"path":"a"}},{{"uri":"{nested}"}}"#),
+        r#"{"uri":123}"#.into(),
+    ] {
+        let changed = format!(r#"{{"folders":[{entries}]}}"#);
+        fs::write(&file, &changed)?;
+        assert!(read(&file).is_err(), "{changed}");
+        assert!(file::save(&file, Some(&file), &saved, &roots).is_err());
+        assert_eq!(fs::read_to_string(&file)?, changed);
+    }
+    for changed in [
+        source.replace(&uri, &nested),
+        source.replace("file://", "file://localhost"),
+        json!({"folders":[{"path":"a","tag":1}]}).to_string(),
+    ] {
+        fs::write(&file, &changed)?;
+        for target in [&file, &copy] {
+            assert!(file::save(target, Some(&file), &saved, &roots).is_err());
+            assert_eq!(fs::read_to_string(&file)?, changed);
+            assert_eq!(fs::read_to_string(&copy)?, "unchanged");
+        }
+    }
+    Ok(())
+}
 
 #[test]
 fn remove_rename_add_and_save_as_preserve_exact_jsonc_and_the_original() -> Result<()> {
@@ -277,6 +369,27 @@ fn retargeting_a_folder_symlink_cannot_transfer_its_metadata() -> Result<()> {
     }
     assert_eq!(fs::read_to_string(file)?, source);
     assert!(!copy.exists());
+    Ok(())
+}
+
+#[test]
+fn save_as_checks_the_existing_workspace_size_before_overwriting() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let base = temp.path().canonicalize()?;
+    let root = base.join("project");
+    fs::create_dir(&root)?;
+    let target = base.join("existing.code-workspace");
+    let file = fs::File::create(&target)?;
+    let oversized = 4 * 1024 * 1024 + 1;
+    file.set_len(oversized)?;
+    drop(file);
+    let active = [(root, "project".to_owned())];
+    let error = file::save(&target, None, &[], &active).unwrap_err();
+    assert!(error.to_string().contains("exceeds"), "{error:#}");
+    assert_eq!(target.metadata()?.len(), oversized);
+    fs::write(&target, "{}")?;
+    file::save(&target, None, &[], &active)?;
+    assert_eq!(read(&target)?.0, active);
     Ok(())
 }
 

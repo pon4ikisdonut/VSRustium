@@ -27,6 +27,10 @@ Local suites including CSS expansion passed 872 tests on Windows GNU and 908 on 
 
 ## Workbench changes after the issue fixes
 
+**Workspace folder URIs** — `multi/file.rs` accepts one local path or an absolute `file` URI per folder. `multi/layout.rs` checks the original keys, including escaped duplicates. Reuse the LSP decoder for percent escapes and authority checks, then require native absolute paths. Save As rebases relative paths and preserves URI tokens, comments and extra keys. Existing destinations pass the workspace size and regular-file checks twice. Verify the mixed URI/path tests in `multi/tests/metadata.rs`. A local address can point to an existing mount.
+
+**Quick Open** — `ui/overlays/quick_input/files.rs` uses the displayed root labels for open tabs and indexed files. A fuzzy match against an absolute parent directory previously put an unrelated tab above an exact match. Verify both directions between a local path and a URL-encoded folder, including dirty editors, a line suffix and duplicate filenames.
+
 **Profile creation** — `profiles/template.rs` shares the 13 editor fields with manual sync. It stages the selected User files in one directory and checks the source again under the write lock. `publish_directory` refuses an existing target. Exercise the race between creators, dirty editors and a second process changing a source file. A process that ignores the app lock can still change a source after the final check. A crash can leave an unpublished temporary directory or a reserved data root.
 
 **Pre-launch tasks** — `launch/prelaunch.rs` hands a single request to `tasks/prelaunch.rs` and the existing PTY runner. Recheck the launch selection, worktree paths, debug adapter and both JSONC files at each step. A change after the final check remains possible. Exercise a first build creating the target, Stop Debugging, task termination and a configuration change during an earlier step. Set `VSRUSTIUM_TEST_DEBUGPY=1` for the live adapter.

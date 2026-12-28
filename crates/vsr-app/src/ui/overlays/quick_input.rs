@@ -14,6 +14,8 @@ use crate::{
     ui::icons,
 };
 
+mod files;
+
 const ROW: f32 = 22.;
 const FIELD: f32 = 26.;
 
@@ -318,54 +320,12 @@ fn results<'a>(state: &VsrAppState, query: &'a str) -> Results<'a> {
             out.items.push(item);
         }
     } else {
-        let root = state.workspace_root.as_deref().unwrap_or(Path::new(""));
         let editors = query.strip_prefix("edt ");
         let (name, location) = split_location(editors.unwrap_or(query));
         out.filter = name.trim();
         out.empty =
             if editors.is_some() { "No matching editors." } else { "No matching files." }.into();
-        for tab in &state.tabs {
-            let title = tab.title();
-            let rel = tab.file_path().map(|path| path.strip_prefix(root).unwrap_or(path));
-            if matches(&title, out.filter).is_none()
-                && !rel.is_some_and(|p| matches(&p.to_string_lossy(), out.filter).is_some())
-            {
-                continue;
-            }
-            let action = match (tab.file_path(), location) {
-                (Some(path), Some(pos)) => Action::File(path.to_owned(), Some(pos)),
-                _ => Action::Tab(tab.id),
-            };
-            let mut item = Item::new(title, action);
-            item.detail =
-                rel.and_then(Path::parent).map(|p| p.display().to_string()).unwrap_or_default();
-            if tab.is_dirty() {
-                item.detail.push_str("  ●");
-            }
-            out.items.push(item);
-        }
-        if editors.is_none() {
-            if out.filter.is_empty() {
-                out.items.sort_by_key(
-                    |item| !matches!(item.action,Action::Tab(id) if Some(id)==state.active_tab),
-                );
-            }
-            let index = if out.filter.is_empty() {
-                &state.file_index[..state.file_index.len().min(100)]
-            } else {
-                &state.file_index
-            };
-            for file in vsr_workspace::fuzzy_filter_files(index, root, out.filter, 100) {
-                if state.tabs.iter().any(|t| t.file_path() == Some(&file.path)) {
-                    continue;
-                }
-                let (folder, name) =
-                    file.relative_path.rsplit_once('/').unwrap_or(("", &file.relative_path));
-                let mut item = Item::new(name.to_owned(), Action::File(file.path, location));
-                item.detail = folder.to_owned();
-                out.items.push(item);
-            }
-        }
+        out.items = files::items(state, out.filter, location, editors.is_some());
     }
     out
 }

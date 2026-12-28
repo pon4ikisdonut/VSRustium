@@ -527,6 +527,19 @@ pub fn fuzzy_filter_files(
     query: &str,
     limit: usize,
 ) -> Vec<FuzzyFileMatch> {
+    fuzzy_filter_files_by(files, query, limit, |path| {
+        path.strip_prefix(root).unwrap_or(path).to_string_lossy().replace('\\', "/")
+    })
+}
+
+/// Rank using the workspace's display paths while preserving the original
+/// filesystem targets. Display paths use forward slashes.
+pub fn fuzzy_filter_files_by(
+    files: &[PathBuf],
+    query: &str,
+    limit: usize,
+    mut display_path: impl FnMut(&Path) -> String,
+) -> Vec<FuzzyFileMatch> {
     if limit == 0 {
         return Vec::new();
     }
@@ -534,7 +547,7 @@ pub fn fuzzy_filter_files(
     let mut matches: Vec<FuzzyFileMatch> = files
         .iter()
         .filter_map(|path| {
-            let rel = path.strip_prefix(root).unwrap_or(path).to_string_lossy().replace('\\', "/");
+            let rel = display_path(path);
             if q.is_empty() {
                 return Some(FuzzyFileMatch { path: path.clone(), relative_path: rel, score: 0 });
             }
@@ -556,6 +569,14 @@ pub fn fuzzy_filter_files(
 fn fuzzy_score(candidate: &str, query_lower: &str) -> Option<i64> {
     let cand_lower = candidate.to_lowercase();
     let file_name_start = cand_lower.rfind('/').map_or(0, |i| i + 1);
+    // Reserve the first two ranks before truncation. An early fuzzy hit
+    // inside a directory must never hide an exact name in a deep folder.
+    if cand_lower == query_lower {
+        return Some(i64::MAX);
+    }
+    if &cand_lower[file_name_start..] == query_lower {
+        return Some(i64::MAX - 1);
+    }
     let mut score = 0i64;
     let mut search_from = 0usize;
     let mut prev_match_end = None;

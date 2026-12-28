@@ -12,7 +12,8 @@ struct Slot<'a> {
     object: &'a str,
     before_comma: &'a str,
     comma: bool,
-    path: Range<usize>,
+    // Only relative paths can need rebasing. Absolute URI tokens stay intact.
+    path: Option<Range<usize>>,
     name: Option<Range<usize>>,
 }
 
@@ -25,8 +26,8 @@ impl<'a> Slot<'a> {
         }
         let mut text = self.object.to_owned();
         let mut edits = Vec::new();
-        if before["path"] != after["path"] {
-            edits.push((self.path.clone(), after["path"].to_string()));
+        if let Some(path) = self.path.as_ref().filter(|_| before["path"] != after["path"]) {
+            edits.push((path.clone(), after["path"].to_string()));
         }
         if before.get("name") != after.get("name") {
             let label = after["name"].to_string();
@@ -69,14 +70,16 @@ impl<'a> Layout<'a> {
             let object = &array[range.clone()];
             ensure!(object.starts_with('{'), "Expected a workspace folder object");
             let end = item.comma.unwrap_or(range.end);
+            // serde_json collapses duplicate keys, including escaped spellings.
+            let path = member_range(object, "path")?;
+            let uri = member_range(object, "uri")?;
+            ensure!(path.is_some() != uri.is_some(), "Expected exactly one of path or uri");
             slots.push(Slot {
                 leading: &array[cursor..range.start],
                 object,
                 before_comma: &array[range.end..end],
                 comma: item.comma.is_some(),
-                // serde_json collapses duplicate keys. Check the original,
-                // including escaped keys, even if no value needs an edit.
-                path: member_range(object, "path")?.context("Expected a local folder path")?,
+                path,
                 name: member_range(object, "name")?,
             });
             cursor = item.comma.map_or(range.end, |comma| comma + 1);

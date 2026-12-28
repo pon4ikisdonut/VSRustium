@@ -6,6 +6,8 @@ The [workflow score](docs/PARITY.md) remains **67.5%**. The fixes improve existi
 
 ### Workbench
 
+- Match named folders in Quick Open and prefer an exact filename over a partial match in another open tab.
+- Open local `file:///` folders alongside relative paths in a `.code-workspace` file. Keep their original URI spelling on Save As and check the size of the existing destination before overwriting it.
 - Add an optional [Wayland check](scripts/check-wayland-desktop.sh) for typing, CSS expansion, Undo and Ctrl+Shift+X under Weston.
 - Expand common CSS declarations with the **Expand Abbreviation** command. An existing terminator is preserved. One Undo restores the original shorthand and caret.
 - Choose Python for one notebook session and review the interpreter, working directory and cell before starting a local kernel. Cancelling preserves unapplied edits.

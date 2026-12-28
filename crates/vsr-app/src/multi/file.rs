@@ -2,6 +2,7 @@
 
 use super::{add, layout::Layout, Folders, SavedFolders};
 use crate::folder_settings::{read_workspace, validate_workspace_size};
+use crate::lsp_host::file_uri_to_path;
 use crate::tasks::variables::{command_path, relative};
 use anyhow::{ensure, Context, Result};
 use serde_json::{json, Value};
@@ -47,19 +48,50 @@ fn local_path(path: &str) -> bool {
     })
 }
 
+fn local_uri(uri: &str) -> Option<PathBuf> {
+    // Keep workspace URIs stricter than LSP locations. Reject extra leading
+    // slashes, extended prefixes and ambiguous separators before decoding.
+    let (_, tail) = uri.strip_prefix("file://")?.split_once('/')?;
+    if tail.starts_with('/')
+        || uri.contains(['?', '#', '\\'])
+        || uri.bytes().any(|b| b.is_ascii_control() || b == b' ')
+        || uri
+            .as_bytes()
+            .windows(3)
+            .any(|s| s.eq_ignore_ascii_case(b"%2f") || s.eq_ignore_ascii_case(b"%5c"))
+    {
+        return None;
+    }
+    let path = file_uri_to_path(uri)?;
+    // A drive path is relative on Unix, and a bare /path lacks a drive on
+    // Windows. Never turn either into an absolute path via the workspace.
+    let text = path.to_str()?;
+    if !path.is_absolute() || !local_path(text) {
+        return None;
+    }
+    #[cfg(windows)]
+    if text.get(2..)?.contains([':', '?']) {
+        return None;
+    }
+    Some(path)
+}
+
 fn resolve(base: &Path, entries: &[Value]) -> Result<Folders> {
     ensure!(!entries.is_empty(), "Workspace has no folders");
     let mut folders = Vec::with_capacity(entries.len());
     for entry in entries {
-        let dir = entry["path"]
-            .as_str()
-            .filter(|path| local_path(path) && entry.get("uri").is_none())
-            .context("Only local folder paths are supported")?;
+        let dir = match (entry.get("path"), entry.get("uri")) {
+            (Some(Value::String(path)), None) if local_path(path) => base.join(path),
+            (None, Some(Value::String(uri))) => {
+                local_uri(uri).context("Expected an absolute local file URI")?
+            }
+            _ => anyhow::bail!("Expected one local folder path or file URI"),
+        };
         let name = entry
             .get("name")
             .map(|v| v.as_str().context("Expected a workspace folder name"))
             .transpose()?;
-        add(&mut folders, &base.join(dir), name)?;
+        add(&mut folders, &dir, name)?;
     }
     Ok(folders)
 }
@@ -153,11 +185,13 @@ pub(super) fn destination_path(path: &Path) -> Result<PathBuf> {
     }
 }
 
-fn destination(path: &Path) -> io::Result<Option<Vec<u8>>> {
-    match fs::read(path) {
-        Ok(bytes) => Ok(Some(bytes)),
+fn destination(path: &Path) -> Result<Option<String>> {
+    // The existing Save As target is a workspace snapshot too. Observe the
+    // same file type and size limits before and under the write lock.
+    match path.symlink_metadata() {
+        Ok(_) => read_workspace(path).map(Some),
         Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(None),
-        Err(err) => Err(err),
+        Err(err) => Err(err.into()),
     }
 }
 
@@ -204,4 +238,81 @@ pub(super) fn save(
     }
     write.commit(text.as_bytes())?;
     Ok(active.iter().map(|(root, _)| root.clone()).zip(entries).collect())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn invalid_folder_uris_are_rejected_without_filesystem_access() {
+        for uri in [
+            "",
+            "relative",
+            "file:relative",
+            "file:/tmp",
+            "file://localhost",
+            "http://localhost/path",
+            "vscode-remote://localhost/path",
+            "file://server/share",
+            "file://127.0.0.1/share",
+            "file://user@localhost/tmp",
+            "file://localhost:80/tmp",
+            "file:////server/share",
+            "file://localhost//server/share",
+            "file:///%2fserver/share",
+            "file://localhost/%5Cserver/share",
+            "file:////?/C:/folder",
+            "file:////%3f/C:/folder",
+            "file:///%2F%3f/C:/folder",
+            "file:////?/UNC/server/share",
+            r"file:///\\server\share",
+            "file:///C:relative",
+        ] {
+            assert!(local_uri(uri).is_none(), "{uri}");
+        }
+        let valid = if cfg!(windows) { "file:///C:/root" } else { "file:///root" };
+        assert!(local_uri(valid).is_some());
+        for suffix in [
+            "?",
+            "?query",
+            "#",
+            "#fragment",
+            "\0",
+            "%00",
+            "%",
+            "%0",
+            "%zz",
+            "%ff",
+            " raw space",
+            "\\child",
+            "%2Fchild",
+            "%5cchild",
+        ] {
+            let uri = format!("{valid}{suffix}");
+            assert!(local_uri(&uri).is_none(), "{uri}");
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn folder_uris_require_a_local_drive_on_windows() {
+        for uri in ["file:///C:/My%20Folder", "file://LOCALHOST/C%3a/My%20Folder"] {
+            assert_eq!(local_uri(uri).as_deref(), Some(Path::new(r"C:\My Folder")));
+        }
+        for uri in ["file:///relative", "file:///C:/root:stream", "file:///C:/dir%3F"] {
+            assert!(local_uri(uri).is_none(), "{uri}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn folder_uris_require_a_native_absolute_path_on_unix() {
+        assert!(local_uri("file:///C:/folder").is_none());
+        assert!(local_uri("file://localhost/C%3A/folder").is_none());
+        assert_eq!(
+            local_uri("file://LOCALHOST/tmp/a%20b%3F%23%25").as_deref(),
+            Some(Path::new("/tmp/a b?#%"))
+        );
+    }
 }
