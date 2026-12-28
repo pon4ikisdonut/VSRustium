@@ -710,6 +710,8 @@ pub struct VsrAppState {
     pub workspace_root: Option<PathBuf>,
     pub(crate) container_shell: Option<crate::containers::Route>,
     pub(crate) workspace_file: Option<PathBuf>,
+    // Keep an untitled workspace's recovery lock when its first row moves.
+    pub(crate) untitled_origin: Option<PathBuf>,
     pub(crate) saved_folders: Vec<(PathBuf, serde_json::Value)>,
     pub(crate) folders: Vec<(PathBuf, String)>,
     pub file_tree: Option<FileTree>,
@@ -941,6 +943,7 @@ impl VsrAppState {
             workspace_root: None,
             container_shell: None,
             workspace_file: None,
+            untitled_origin: None,
             saved_folders: Vec::new(),
             folders: Vec::new(),
             file_tree: None,
@@ -1200,6 +1203,13 @@ impl VsrAppState {
         crate::tasks::reset(self);
         self.stop_container_debug();
         self.stop_container_language();
+        if !editing_workspace
+            || file.is_some()
+            || folders.len() == 1
+            || !folders.iter().any(|(path, _)| Some(path) == self.untitled_origin.as_ref())
+        {
+            self.untitled_origin = None;
+        }
         self.workspace_file = file;
         self.container_shell = None;
         self.folders = folders;

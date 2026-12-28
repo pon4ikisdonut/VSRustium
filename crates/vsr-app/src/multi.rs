@@ -14,6 +14,21 @@ use vsr_core::NotificationLevel;
 type Folders = Vec<(PathBuf, String)>;
 type SavedFolders = Vec<(PathBuf, Value)>;
 
+#[derive(Clone, Copy)]
+pub(crate) enum FolderMove {
+    Up,
+    Down,
+}
+
+impl FolderMove {
+    pub(crate) fn destination(self, index: usize, count: usize) -> Option<usize> {
+        match self {
+            Self::Up => index.checked_sub(1),
+            Self::Down => index.checked_add(1).filter(|&next| next < count),
+        }
+    }
+}
+
 fn add(folders: &mut Folders, path: &Path, label: Option<&str>) -> Result<()> {
     let path = path.canonicalize()?;
     ensure!(path.is_dir(), "{} is not a directory", path.display());
@@ -37,7 +52,10 @@ impl VsrAppState {
         self.folders.iter().map(|(p, _)| p.clone()).collect()
     }
     pub(crate) fn workspace_id(&self) -> Option<&PathBuf> {
-        self.workspace_file.as_ref().or(self.workspace_root.as_ref())
+        self.workspace_file
+            .as_ref()
+            .or(self.untitled_origin.as_ref())
+            .or(self.workspace_root.as_ref())
     }
     pub(crate) fn workspace_folders_changed(&self) -> bool {
         if self.workspace_file.is_none() {
@@ -92,6 +110,7 @@ impl VsrAppState {
             &self.folders,
         )?;
         self.workspace_file = Some(target.canonicalize()?);
+        self.untitled_origin = None;
         self.stop_container_debug();
         self.switch_breakpoint_workspace(true);
         self.stop_container_language();
@@ -102,7 +121,7 @@ impl VsrAppState {
         }
         self.reload_extension_scope();
         self.reload_workspace_settings();
-        self.reload_launch_profiles();
+        self.reload_launch_after_workspace_edit();
         self.record_workspace();
         self.toast(NotificationLevel::Info, format!("Saved {}", path.display()));
         Ok(())
@@ -147,6 +166,54 @@ impl VsrAppState {
         let mut next = self.folders.clone();
         next.retain(|(p, _)| p != path);
         self.set_folders(next, self.workspace_file.clone(), true);
+    }
+
+    pub(crate) fn move_workspace_folder(
+        &mut self,
+        path: &Path,
+        direction: FolderMove,
+    ) -> Result<()> {
+        let index = self
+            .folders
+            .iter()
+            .position(|(root, _)| root == path)
+            .ok_or_else(|| anyhow::anyhow!("This folder is no longer open"))?;
+        let next = direction
+            .destination(index, self.folders.len())
+            .ok_or_else(|| anyhow::anyhow!("Cannot move this folder any farther"))?;
+        // The approved task plan pins the folder order, including between
+        // steps and while a pre-launch build owns the debug continuation.
+        ensure!(
+            !self.task_runner.busy(),
+            "Wait for the running task to finish or stop it before moving folders."
+        );
+        let upper = index.min(next);
+        let first = &self.folders[upper].0;
+        let second = &self.folders[upper + 1].0;
+        ensure!(
+            self.file_tree.as_mut().is_some_and(|tree| tree.swap_workspace_folders(first, second)),
+            "The Explorer folder list changed. Try again."
+        );
+        // Membership is unchanged. Keep open editors, watchers,
+        // breakpoint storage and Git operations attached to their original paths.
+        if self.workspace_file.is_none() && self.untitled_origin.is_none() {
+            self.untitled_origin.clone_from(&self.workspace_root);
+        }
+        self.folders.swap(index, next);
+        let root = self.folders[0].0.clone();
+        self.workspace_root = Some(root.clone());
+        self.git.update_labels(&self.folders);
+        self.reset_lsp_folders();
+        crate::host::refresh_workspace(self);
+        self.reload_launch_after_workspace_edit();
+        self.spawn_file_index(&root);
+        if self.workspace_folders_changed() {
+            self.toast(
+                NotificationLevel::Info,
+                "Folder moved. Use Save Workspace to keep the order.",
+            );
+        }
+        Ok(())
     }
 }
 
@@ -220,6 +287,7 @@ pub(crate) fn command(state: &mut VsrAppState, ctx: &egui::Context, id: &str) {
 #[cfg(test)]
 mod tests {
     mod metadata;
+    mod order;
 
     use super::*;
     use std::fs;

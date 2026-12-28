@@ -10,6 +10,7 @@ use vsr_git::GitFileChange;
 use crate::actions::{
     copy_to_clipboard, execute_command, open_overlay, spawn_git_diff, spawn_git_op, GitOp,
 };
+use crate::multi::FolderMove;
 use crate::state::{ActivityView, Overlay, VsrAppState};
 use crate::ui::icons;
 
@@ -75,6 +76,7 @@ struct ExplorerView {
     timeline: bool,
     last_file: Option<PathBuf>,
     selected_dir: Option<PathBuf>,
+    moved_folder: Option<PathBuf>,
 }
 
 fn explorer_button(
@@ -134,7 +136,7 @@ fn section_header(
 
 fn show_explorer(state: &mut VsrAppState, ui: &mut Ui) {
     let p = state.palette.clone();
-    let id = ui.id().with(("explorer", &state.workspace_root));
+    let id = ui.id().with(("explorer", state.workspace_id()));
     let mut view = ui.data_mut(|d| d.remove_temp::<ExplorerView>(id)).unwrap_or_default();
     ui.spacing_mut().item_spacing.y = 0.0;
     header_bar(ui, &p, "EXPLORER", |ui| {
@@ -430,6 +432,7 @@ fn explorer_tree(
         .and_then(|path| state.folders.iter().find(|(f, _)| path.starts_with(f)))
         .map_or(root, |(f, _)| f.as_path());
     let mut remove = None;
+    let mut reorder = None;
     let multi = tree.root().path.as_os_str().is_empty();
     if let Some(path) = active.filter(|path| reveal && path.starts_with(root)) {
         if multi {
@@ -451,7 +454,10 @@ fn explorer_tree(
         0
     };
     let mut scroll = ScrollArea::vertical().id_salt(root).auto_shrink([false, false]);
-    if let Some(path) = active.filter(|path| reveal && path.starts_with(root)) {
+    let moved = view.moved_folder.take();
+    if let Some(path) =
+        moved.as_deref().or_else(|| active.filter(|path| reveal && path.starts_with(root)))
+    {
         let index = rows.slices.iter().find_map(|(start, _, nodes)| {
             nodes.iter().position(|node| node.path == path).map(|pos| start + pos)
         });
@@ -608,6 +614,21 @@ fn explorer_tree(
                             Some(Overlay::RenameWorkspaceFolder { path: row.path.clone() });
                         ui.close_menu();
                     }
+                    if state.folders.len() > 1 {
+                        let index = state.folders.iter().position(|(path, _)| path == &row.path);
+                        for (title, direction) in [
+                            ("Move Folder Up", FolderMove::Up),
+                            ("Move Folder Down", FolderMove::Down),
+                        ] {
+                            let enabled = index
+                                .and_then(|i| direction.destination(i, state.folders.len()))
+                                .is_some();
+                            if ui.add_enabled(enabled, egui::Button::new(title)).clicked() {
+                                reorder = Some((row.path.clone(), direction));
+                                ui.close_menu();
+                            }
+                        }
+                    }
                     if state.folders.len() > 1
                         && ui.button("Remove Folder from Workspace").clicked()
                     {
@@ -678,7 +699,15 @@ fn explorer_tree(
             }
         }
     }
-    if let Some(path) = remove {
+    if let Some((path, direction)) = reorder {
+        match state.move_workspace_folder(&path, direction) {
+            Ok(()) => {
+                view.moved_folder = Some(path);
+                ui.ctx().request_repaint();
+            }
+            Err(error) => state.toast(NotificationLevel::Error, error.to_string()),
+        }
+    } else if let Some(path) = remove {
         state.remove_folder(&path);
     }
     if let Some(path) = open_file {

@@ -21,7 +21,7 @@ pub(crate) struct Runner {
 }
 
 impl Runner {
-    pub(super) fn busy(&self) -> bool {
+    pub(crate) fn busy(&self) -> bool {
         self.active.is_some()
     }
 

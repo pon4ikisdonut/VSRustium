@@ -216,6 +216,17 @@ enum TabAction {
     Command(&'static str),
 }
 
+// A context menu or breadcrumb can belong to the inactive split pane.
+// Resolve by the tab's own path, independent of the order in Explorer.
+fn tab_root<'a>(state: &'a VsrAppState, path: &Path) -> Option<&'a Path> {
+    state
+        .folders
+        .iter()
+        .map(|(root, _)| root.as_path())
+        .chain(state.workspace_root.as_deref())
+        .find(|root| path.starts_with(root))
+}
+
 fn tab_menu(ui: &mut Ui, state: &VsrAppState, tab: &EditorTab, action: &mut Option<TabAction>) {
     ui.set_min_width(180.0);
     for (name, event) in [
@@ -235,9 +246,7 @@ fn tab_menu(ui: &mut Ui, state: &VsrAppState, tab: &EditorTab, action: &mut Opti
             crate::actions::copy_to_clipboard(ui.ctx(), &path.to_string_lossy());
             ui.close_menu();
         }
-        if let Some(rel) =
-            state.workspace_root.as_ref().and_then(|root| path.strip_prefix(root).ok())
-        {
+        if let Some(rel) = tab_root(state, path).and_then(|root| path.strip_prefix(root).ok()) {
             if ui.button("Copy Relative Path").clicked() {
                 crate::actions::copy_to_clipboard(ui.ctx(), &rel.to_string_lossy());
                 ui.close_menu();
@@ -455,7 +464,7 @@ fn breadcrumbs(state: &mut VsrAppState, ui: &mut Ui, index: usize) {
     let p = &state.palette;
     let bar = strip(ui, 22.0);
     let painter = ui.painter_at(bar);
-    let workspace = state.workspace_root.as_deref().filter(|root| path.starts_with(root));
+    let workspace = tab_root(state, path);
     let mut parts = Vec::new();
     let mut width = 0.0;
     for part in path.ancestors().take_while(|part| Some(*part) != workspace) {
@@ -1204,6 +1213,52 @@ fn show_empty(state: &mut VsrAppState, ui: &mut Ui, area: Rect) {
 mod tests {
     use super::*;
     use crate::state::Overlay;
+
+    #[test]
+    fn tab_menu_and_breadcrumbs_follow_the_files_root_after_a_move() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let base = dir.path().canonicalize()?;
+        let paths = vsr_core::AppPaths::from_root_dirs(
+            base.join("config"),
+            base.join("data"),
+            base.join("cache"),
+        );
+        let mut state = VsrAppState::new_with_paths(None, crate::LogBuffer::default(), paths)?;
+        let first = base.join("first-root");
+        let second = base.join("second-root");
+        for root in [&first, &second] {
+            std::fs::create_dir_all(root.join("src"))?;
+            std::fs::write(root.join("src/example.txt"), "test")?;
+        }
+        assert!(state.activate_folders(
+            vec![(first.clone(), "Same".into()), (second.clone(), "Same".into())],
+            None
+        ));
+        let inactive = state.open_file(&first.join("src/example.txt")).unwrap();
+        let active = state.open_file(&second.join("src/example.txt")).unwrap();
+        state.move_workspace_folder(&second, crate::multi::FolderMove::Up)?;
+        assert_eq!(state.active_tab, Some(active));
+        let index = state.tabs.iter().position(|tab| tab.id == inactive).unwrap();
+        assert_eq!(tab_root(&state, state.tabs[index].file_path().unwrap()), Some(first.as_path()));
+        assert!(tab_root(&state, &base.join("outside.txt")).is_none());
+        let ctx = egui::Context::default();
+        crate::fonts::install_fonts(&ctx, None);
+        let frame = ctx.run(Default::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                breadcrumbs(&mut state, ui, index);
+                tab_menu(ui, &state, &state.tabs[index], &mut None);
+            });
+        });
+        let painted = |name| {
+            frame
+                .shapes
+                .iter()
+                .any(|s| matches!(&s.shape, egui::Shape::Text(t) if t.galley.text() == name))
+        };
+        assert!(painted("Copy Relative Path") && painted("src") && painted("example.txt"));
+        assert!(!painted("first-root"));
+        Ok(())
+    }
 
     #[test]
     fn welcome_is_singleton_and_respects_startup_and_open_files() {

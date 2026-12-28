@@ -107,7 +107,14 @@ fn independent_remotes_drafts_decorations_and_staging_survive_async_switch() {
     assert_eq!(app.git.current.commit_message, "back draft");
     assert_eq!(app.git.ordered()[0].label, "Website");
     app.spawn_git_discover();
+    // The pending discovery still carries the old order. The selected
+    // repository and both drafts must survive its response and the move.
+    app.move_workspace_folder(&b, crate::multi::FolderMove::Up).unwrap();
+    assert_eq!(app.workspace_root.as_ref(), Some(&b));
+    assert_eq!(app.workspace_id(), Some(&a));
+    assert_eq!(app.git.ordered()[0].label, "API");
     wait(&mut app, |git| git.multiple());
+    assert_eq!(app.git.ordered()[0].label, "API");
     assert_eq!(app.git.current.root.as_ref(), Some(&b));
     assert_eq!(app.git.current.commit_message, "back draft");
     app.remove_folder(&b);

@@ -115,6 +115,27 @@ fn waiting() -> Value {
 }
 
 #[test]
+fn moving_a_folder_waits_until_the_whole_task_plan_finishes() {
+    let mut f = Fixture::new();
+    let second = f.root.parent().unwrap().join("second");
+    fs::create_dir(&second).unwrap();
+    f.state.folders.push((second.clone(), "Second".into()));
+    f.state.file_tree = Some(vsr_workspace::FileTree::from_folders(&f.state.folders, &[]).unwrap());
+    f.write(marker("first", 0));
+    let id = f.start();
+    let error = f.state.move_workspace_folder(&second, crate::multi::FolderMove::Up).unwrap_err();
+    assert!(error.to_string().contains("running task"));
+    assert_eq!(f.state.workspace_root.as_ref(), Some(&f.root));
+    assert_eq!(f.state.file_tree.as_ref().unwrap().root().children[0].path, f.root);
+    assert_eq!(f.state.terminal_manager.active_id(), Some(id));
+    f.drain();
+    assert_eq!(f.trace(), ["first", "last"]);
+    f.state.move_workspace_folder(&second, crate::multi::FolderMove::Up).unwrap();
+    assert_eq!(f.state.workspace_root.as_ref(), Some(&second));
+    f.state.terminal_manager.close_all();
+}
+
+#[test]
 fn success_advances_only_the_owned_pty_and_rerun_reads_a_new_plan_without_trust() {
     let mut f = Fixture::new();
     f.write(marker("first", 0));

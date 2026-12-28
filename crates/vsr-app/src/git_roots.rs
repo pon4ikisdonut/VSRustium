@@ -151,14 +151,26 @@ impl WorkspaceGit {
         }
     }
 
-    /// Use current workspace labels even if discovery started before a rename.
-    /// A shared repository keeps its own label.
+    /// Apply the current labels and ordering even to a discovery that started
+    /// before a move. A shared repository follows its first folder and keeps
+    /// its own label. Never change which repository owns a pending operation.
     pub(crate) fn update_labels(&mut self, folders: &[(PathBuf, String)]) {
+        let mut positions = HashMap::new();
+        for (index, (path, label)) in folders.iter().enumerate() {
+            if let Some((root, _)) = self.for_path(path) {
+                positions
+                    .entry(root.clone())
+                    .and_modify(|(_, label)| *label = None)
+                    .or_insert((index, Some(label)));
+            }
+        }
         for repo in std::iter::once(&mut self.current).chain(&mut self.others) {
             let Some(root) = repo.root.as_ref() else { continue };
-            let mut found = folders.iter().filter(|(path, _)| path.starts_with(root));
-            if let (Some((_, label)), None) = (found.next(), found.next()) {
-                repo.label.clone_from(label);
+            if let Some(&(order, label)) = positions.get(root) {
+                repo.order = order;
+                if let Some(label) = label {
+                    repo.label.clone_from(label);
+                }
             }
         }
     }

@@ -161,6 +161,23 @@ pub(crate) struct LaunchProfiles {
 }
 
 impl VsrAppState {
+    /// Reordering and Save As keep the same configurations. Rebind only the
+    /// workspace file itself, never a similarly named profile in another root.
+    /// Reloading still drops any review or approval tied to the old layout.
+    pub(crate) fn reload_launch_after_workspace_edit(&mut self) {
+        let profiles = &self.debug.launch;
+        let mut selection = profiles.selection.clone();
+        if let Selection::Named(target) = &mut selection {
+            if profiles.project.workspace_file.as_ref() == Some(target.path.as_ref()) {
+                if let Some(path) = &self.workspace_file {
+                    target.path = Arc::new(path.clone());
+                }
+            }
+        }
+        self.reload_launch_profiles();
+        self.debug.launch.selection = selection;
+    }
+
     pub(crate) fn reload_launch_profiles(&mut self) {
         self.debug.container.cancel();
         let project = Arc::new(Project {

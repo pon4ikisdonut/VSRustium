@@ -201,6 +201,10 @@ fn successful_build(live: bool) {
     f.approve();
     assert!(f.state.task_runner.prelaunch());
     assert!(!f.state.terminal_focused);
+    let error = f.state.move_workspace_folder(&f.root, crate::multi::FolderMove::Up).unwrap_err();
+    assert!(error.to_string().contains("running task"));
+    assert_eq!(f.state.folders[0].0, f.sibling);
+    assert!(f.state.task_runner.prelaunch());
     f.state.start_debug_session(); // F5 while building cannot start another run.
     let received = f.root.join("target dir/received");
     f.wait(|state| received.exists() && !state.task_runner.prelaunch());
