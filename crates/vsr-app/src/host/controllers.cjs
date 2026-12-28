@@ -1,0 +1,195 @@
+// One host owns the controllers. Listing registrations must never call a
+// refresh, resolve or run handler. Discovery is a separate, trusted action.
+function installTesting(api) {
+  const controllers = new Map(), owner = new WeakMap();
+  let sequence = 0;
+  const Kind = {Run:1, Debug:2, Coverage:3};
+  const token = Object.freeze({
+    isCancellationRequested:false,
+    onCancellationRequested:() => new Disposable(() => {})
+  });
+  function text(value) {
+    if (typeof value !== 'string' || !value.trim() || display(value) !== value ||
+        /[\u0000-\u001f\u007f-\u009f]/u.test(value) || Buffer.byteLength(value) > 512)
+      throw Error('Expected a single-line test ID or label (1–512 bytes)');
+    return value;
+  }
+  function source(uri, range) {
+    if (!uri) return;
+    if (uri.scheme !== 'file' || !path.isAbsolute(uri.fsPath))
+      throw Error('Tests require local file URIs');
+    return {path:uri.fsPath, line:(range?.start?.line ?? 0) + 1};
+  }
+  function createTestController(id, label) {
+    text(id);
+    if (controllers.has(id) || controllers.size >= 16) throw Error('Duplicate or excess test controller');
+    const profiles = new Set(), serial = ++sequence;
+    let catalog;
+    function collection(parent) {
+      const values = new Map();
+      function check(item) {
+        const meta = owner.get(item);
+        if (!meta || meta.serial !== serial || (meta.collection && meta.collection !== list))
+          throw Error('Test item belongs to another collection');
+        for (let p = parent; p; p = p.parent) {
+          if (p === item) throw Error('Cyclic test tree');
+        }
+      }
+      function attach(item) {
+        values.set(item.id, item);
+        Object.assign(owner.get(item), {parent, collection:list});
+        catalog = undefined;
+      }
+      const list = {
+        get size() { return values.size; },
+        get:key => values.get(key),
+        forEach:(fn, receiver) => values.forEach((item, key) => fn.call(receiver, item, key, list)),
+        [Symbol.iterator]:() => values.entries(),
+        add(item) {
+          check(item);
+          if (values.get(item.id) === item) return;
+          if (values.has(item.id) || values.size >= 2048) throw Error('Duplicate or excess test item');
+          attach(item);
+        },
+        delete(key) {
+          const old = values.get(key);
+          if (!old) return;
+          values.delete(key);
+          Object.assign(owner.get(old), {parent:undefined, collection:undefined});
+          catalog = undefined;
+        },
+        replace(items) {
+          if (!Array.isArray(items) || items.length > 2048) throw Error('Expected at most 2048 test items');
+          const seen = new Set();
+          for (const item of items) {
+            check(item);
+            if (seen.has(item.id)) throw Error('Duplicate test ID');
+            seen.add(item.id);
+          }
+          for (const key of values.keys()) list.delete(key);
+          items.forEach(attach);
+        }
+      };
+      return list;
+    }
+    const ctrl = {
+      id, label:text(label), items:collection(),
+      createTestItem(key, title, uri) {
+        const meta = {serial};
+        const item = {label:text(title), tags:[], busy:false, canResolveChildren:false};
+        Object.defineProperties(item, {
+          id:{value:text(key)}, uri:{value:uri}, parent:{get:() => meta.parent},
+          children:{value:collection(item)}
+        });
+        owner.set(item, meta);
+        return item;
+      },
+      createRunProfile(name, kind, runHandler, isDefault = false, tag) {
+        if (typeof runHandler !== 'function' || profiles.size >= 32) throw Error('Invalid test profile');
+        const profile = {label:text(name), kind, runHandler, isDefault, tag,
+          serial:++sequence, dispose:() => profiles.delete(profile)};
+        profiles.add(profile);
+        return profile;
+      },
+      createTestRun(request, name) {
+        const task = calls.getStore()?.testTask;
+        if (task?.controller !== ctrl || task.request !== request || task.run)
+          throw Error('Expected one test run for the current request');
+        return task.create(name);
+      },
+      dispose() {
+        if (controllers.get(id)?.serial === serial) controllers.delete(id);
+        profiles.clear();
+        catalog = undefined;
+      }
+    };
+    function choose(kind) {
+      const list = [...profiles].filter(p => p.kind === kind && !p.tag);
+      return list.find(p => p.isDefault) || list[0];
+    }
+    function describe(profile) {
+      return profile && {serial:profile.serial, label:text(profile.label)};
+    }
+    async function discover() {
+      catalog = undefined;
+      if (ctrl.refreshHandler) await ctrl.refreshHandler(token);
+      else await ctrl.resolveHandler?.(undefined, token);
+      let budget = 2 * 1024 * 1024;
+      const entries = new Map(), visited = new Set();
+      async function visit(item, ids, labels, uri) {
+        if (visited.has(item) || visited.size >= 4096 || ids.length >= 16)
+          throw Error('Test tree exceeds 4096 nodes or 16 levels');
+        visited.add(item);
+        if (item.canResolveChildren && !item.children.size && ctrl.resolveHandler)
+          await ctrl.resolveHandler(item, token);
+        if (item.error) throw Error(display(item.error.value ?? item.error));
+        // An empty lazy suite is not an executable leaf after resolution.
+        if (item.canResolveChildren && !item.children.size) return;
+        ids = ids.concat(item.id);
+        labels = labels.concat(text(item.label));
+        uri = item.uri || uri;
+        if (item.children.size) {
+          for (const [,child] of item.children) await visit(child, ids, labels, uri);
+        } else {
+          const entry = {ids, labels, source:source(uri, item.range), status:'ready'};
+          const key = JSON.stringify(ids);
+          budget -= Buffer.byteLength(JSON.stringify(entry));
+          if (budget < 0 || entries.size >= 2048 || entries.has(key))
+            throw Error('Duplicate test ID or discovery exceeds 2048 tests / 2 MiB');
+          entries.set(key, {entry, item});
+        }
+      }
+      for (const [,item] of ctrl.items) await visit(item, [], []);
+      catalog = {generation:++sequence, entries};
+      return {generation:catalog.generation, items:[...entries.values()].map(v => v.entry)};
+    }
+    async function execute(input) {
+      verifyTestSources(input);
+      if (input.action === 'discover') return discover();
+      if (input.action !== 'run' && input.action !== 'coverage') throw Error('Unknown test operation');
+      const current = catalog;
+      if (!current || current.generation !== input.generation) throw Error('Tests changed. Discover again.');
+      const profile = choose(input.action === 'coverage' ? Kind.Coverage : Kind.Run);
+      if (!profile || profile.serial !== input.profile) throw Error('Test profile changed');
+      const result = await runTests(ctrl, profile, current, input, source, token);
+      if (catalog !== current) throw Error('Test tree changed while running. Discover again.');
+      return result;
+    }
+    controllers.set(id, {
+      serial, execute,
+      info:() => ({id, label:text(ctrl.label), serial,
+        run:describe(choose(Kind.Run)), coverage:describe(choose(Kind.Coverage))})
+    });
+    return ctrl;
+  }
+  Object.assign(api, {
+    tests:{createTestController}, TestRunProfileKind:Kind,
+    TestRunRequest:class {
+      constructor(include, exclude, profile, continuous = false) {
+        Object.assign(this, {include, exclude, profile, continuous});
+      }
+    },
+    TestTag:class { constructor(id) { this.id = id; } },
+    Location:class {
+      constructor(uri, position) {
+        this.uri = uri;
+        this.range = position?.start ? position : new Range(position, position);
+      }
+    },
+    TestMessage:class {
+      constructor(message) { this.message = message; }
+      static diff(message, expectedOutput, actualOutput) {
+        return Object.assign(new this(message), {expectedOutput, actualOutput});
+      }
+    }
+  });
+  installCoverage(api);
+  return {
+    list:() => [...controllers.values()].map(c => c.info()),
+    execute(input) {
+      const controller = controllers.get(input.id);
+      if (!controller || controller.serial !== input.serial) throw Error('Test controller changed');
+      return controller.execute(input);
+    }
+  };
+}

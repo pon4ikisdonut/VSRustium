@@ -1,4 +1,5 @@
 //! Test Explorer. Executing project code requires trust in the active folder.
+pub(crate) mod adapter;
 mod auto;
 mod cargo;
 mod coverage;
@@ -29,6 +30,7 @@ enum Target {
     Cargo(Arc<cargo::CargoTarget>),
     Python,
     Node { file: Arc<str>, suite: Arc<[String]> },
+    Extension { controller: Arc<str>, parents: Arc<[String]> },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
@@ -44,6 +46,7 @@ enum Provider {
     Python,
     Pytest,
     Node,
+    Extension,
 }
 
 impl Provider {
@@ -53,6 +56,7 @@ impl Provider {
             Self::Python => "Python · unittest",
             Self::Pytest => "Python · pytest",
             Self::Node => "JS / TS · node:test",
+            Self::Extension => "Extension adapter",
         }
     }
 
@@ -81,7 +85,7 @@ enum Status {
     Missing,
 }
 
-#[derive(Clone, Debug, Deserialize)]
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
 struct Source {
     path: PathBuf,
     line: usize,
@@ -133,9 +137,26 @@ struct Case {
     // At least two runtime results share this exact file, suite and name.
     #[serde(skip)]
     node_duplicate: bool,
+    // Stable extension IDs are independent of these display labels.
+    #[serde(skip)]
+    adapter_labels: Option<Arc<[String]>>,
 }
 
 impl Case {
+    fn label<'a>(&'a self, id: &'a TestId) -> &'a str {
+        self.adapter_labels
+            .as_ref()
+            .and_then(|names| names.last())
+            .map_or(id.name.as_ref(), String::as_str)
+    }
+
+    fn group_label<'a>(&'a self, depth: usize, fallback: &'a str) -> &'a str {
+        self.adapter_labels
+            .as_ref()
+            .and_then(|names| names.get(depth))
+            .map_or(fallback, String::as_str)
+    }
+
     fn validate_sources(&mut self, root: &Path, cache: &mut HashMap<PathBuf, Option<PathBuf>>) {
         if self.source.as_mut().is_some_and(|s| !s.validate(root, cache)) {
             self.source = None;
@@ -179,12 +200,15 @@ fn publish_diagnostics(state: &mut VsrAppState, tests: &Cases) {
         let prefix = match &id.target {
             Target::Cargo(t) => format!("{} · ", t.label()),
             Target::Node { suite, .. } if !suite.is_empty() => format!("{} · ", suite.join(" › ")),
+            Target::Extension { controller, .. } => {
+                format!("{} · ", case.group_label(0, controller))
+            }
             _ => String::new(),
         };
         let diagnostic = Diagnostic::new(
             Range::new(Position::new(row, 0), Position::new(row, 1)),
             DiagnosticSeverity::Error,
-            format!("{prefix}{}: {message}", id.name),
+            format!("{prefix}{}: {message}", case.label(id)),
         )
         .with_source(TEST_SOURCE);
         failures.entry(source.path.clone()).or_default().push(diagnostic);
@@ -237,6 +261,7 @@ struct Explorer {
     auto: auto::Auto,
     debug_review: Option<debug::Review>,
     coverage: coverage::Panel,
+    adapter: adapter::Binding,
 }
 
 impl Explorer {
@@ -271,8 +296,18 @@ impl Explorer {
                 next.provider = Provider::Node;
                 next.in_container = self.in_container;
                 next.route = next.route(state).cloned();
+            } else if self.provider == Provider::Extension {
+                next.provider = Provider::Extension;
             }
             *self = next;
+            publish_diagnostics(state, &self.tests);
+        } else if self.adapter.revoked(state) {
+            self.stop();
+            *self = Self {
+                provider: Provider::Extension,
+                status: "Extension stopped or changed. Choose an adapter again.",
+                ..Self::new(self.root.clone())
+            };
             publish_diagnostics(state, &self.tests);
         } else if self.route.as_ref() != self.route(state) {
             self.stop();
@@ -298,6 +333,9 @@ impl Explorer {
     }
 
     fn start(&mut self, app: &VsrAppState, ctx: &Context, action: Action) {
+        if self.provider == Provider::Extension {
+            return;
+        }
         // Keep the untrusted path separate from every executable runner.
         if self.provider == Provider::Node && matches!(action, Action::Discover) {
             self.discover_local(app, ctx);
@@ -373,6 +411,10 @@ impl Explorer {
                         };
                     return;
                 }
+                if self.provider == Provider::Extension && pending.changed {
+                    self.status = "Adapter sources changed. Discover again.";
+                    return;
+                }
                 if let Action::Coverage(selection) = &pending.action {
                     if pending.changed || !selection.current(self, state) {
                         self.status = "Coverage target changed. Discover again.";
@@ -421,6 +463,13 @@ impl Explorer {
                 self.status
             ));
             self.history.truncate(8);
+        }
+        if self.provider == Provider::Extension && matches!(action, Action::Discover) {
+            self.adapter.index = report.adapter_index;
+            if matches!(&self.last, Some(Action::Selected(ids)) if ids.iter().any(|id| !report.tests.contains_key(id)))
+            {
+                self.last = None;
+            }
         }
         let selected = match action {
             Action::Selected(ids) => Some(ids),
@@ -525,12 +574,16 @@ fn settings(ui: &mut Ui, state: &mut VsrAppState, model: &mut Explorer) {
             .selected_text(provider.label())
             .width(ui.available_width().min(300.))
             .show_ui(ui, |ui| {
-                for item in [Provider::Rust, Provider::Python, Provider::Pytest, Provider::Node] {
+                for item in [Provider::Rust, Provider::Python, Provider::Pytest, Provider::Node, Provider::Extension] {
                     ui.selectable_value(&mut provider, item, item.label());
                 }
             });
         let mut changed = provider != model.provider;
-        changed |= ui.checkbox(&mut model.in_container, "Run in Dev Container").changed();
+        if provider == Provider::Extension {
+            model.in_container = false;
+        } else {
+            changed |= ui.checkbox(&mut model.in_container, "Run in Dev Container").changed();
+        }
         if provider.uses_python() && !model.in_container {
             changed |= ui
                 .add(
@@ -555,6 +608,10 @@ fn settings(ui: &mut Ui, state: &mut VsrAppState, model: &mut Explorer) {
             };
             publish_diagnostics(state, &model.tests);
         }
+        if provider == Provider::Extension {
+            adapter::settings(ui, state, model);
+            return;
+        }
         if let Some(route) = &model.route {
             ui.label(format!("Container {:.12}", route.id)).on_hover_text(&route.id);
         } else if model.in_container {
@@ -573,12 +630,15 @@ fn settings(ui: &mut Ui, state: &mut VsrAppState, model: &mut Explorer) {
     });
 }
 
-fn actions(ui: &mut Ui, state: &VsrAppState, model: &mut Explorer) {
-    let enabled = model.can_start();
+fn actions(ui: &mut Ui, state: &mut VsrAppState, model: &mut Explorer) {
+    let extension = model.provider == Provider::Extension;
+    let enabled = model.can_start() && (!extension || adapter::can_run(model, state));
     let mut action = None;
     ui.horizontal_wrapped(|ui| {
         let discover = if model.provider == Provider::Node {
             model.can_discover_local(state)
+        } else if extension {
+            adapter::can_discover(model, state)
         } else {
             enabled
         };
@@ -601,7 +661,9 @@ fn actions(ui: &mut Ui, state: &VsrAppState, model: &mut Explorer) {
         if ui
             .add_enabled(eligibility.is_ok(), Button::new("Run with Coverage"))
             .on_disabled_hover_text(eligibility.err().unwrap_or_default())
-            .on_hover_text(if model.provider == Provider::Node {
+            .on_hover_text(if extension {
+                "Run the selected test or filtered group with the extension’s coverage profile."
+            } else if model.provider == Provider::Node {
                 "Run the selected saved tests once with Node.js line coverage. Node may exclude the test file itself."
             } else {
                 "Run the selected local Python test or filtered group with coverage.py"
@@ -623,7 +685,8 @@ fn actions(ui: &mut Ui, state: &VsrAppState, model: &mut Explorer) {
         {
             action = Some(Action::Selected(model.tree.failed.clone()));
         }
-        if model.pending.is_some() && ui.button("Cancel").clicked() {
+        let cancel = if extension { "Cancel & Stop Host" } else { "Cancel" };
+        if model.pending.is_some() && ui.button(cancel).clicked() {
             model.stop();
         }
         if !model.status.is_empty() {
@@ -631,7 +694,11 @@ fn actions(ui: &mut Ui, state: &VsrAppState, model: &mut Explorer) {
         }
     });
     if let Some(action) = action {
-        model.start(state, ui.ctx(), action);
+        if extension {
+            adapter::start(model, state, action);
+        } else {
+            model.start(state, ui.ctx(), action);
+        }
     }
 }
 
@@ -688,7 +755,7 @@ fn draw(ui: &mut Ui, state: &mut VsrAppState, model: &mut Explorer) -> bool {
     debug::show(ui, state, model);
     if let Some(id) = model.tree.selected_test() {
         let case = &model.tests[id];
-        ui.add(egui::Label::new(id.name.as_ref()).truncate()).on_hover_text(id.name.as_ref());
+        ui.add(egui::Label::new(case.label(id)).truncate()).on_hover_text(id.name.as_ref());
         if let Some(source) = &case.source {
             if ui.link(format!("Go to Test · line {}", source.line)).clicked() {
                 open = Some(source.clone());

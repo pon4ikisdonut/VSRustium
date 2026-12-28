@@ -42,7 +42,10 @@ class Disposable {
     release?.();
   }
 }
-const Uri = {file:fsPath => ({fsPath, scheme:'file', path:fsPath, toString:() => pathToFileURL(fsPath).href})};
+const Uri = {
+  file:fsPath => ({fsPath, scheme:'file', path:fsPath, toString:() => pathToFileURL(fsPath).href}),
+  joinPath:(base,...parts) => Uri.file(path.join(base.fsPath, ...parts))
+};
 const EndOfLine = {LF:1, CRLF:2};
 // Unicode-mode regexes match unpaired surrogates only. Rust strings require
 // valid UTF-8. Clean display text, but reject any edit that would lose data.
@@ -114,6 +117,7 @@ const api = {
     async getCommands() { return [...commands.keys()]; }
   }
 };
+const testing = installTesting(api);
 const load = Module._load;
 Module._load = function(id, ...args) { return id === 'vscode' ? api : load.call(this, id, ...args); };
 
@@ -227,6 +231,12 @@ async function handle(request) {
     editor:snapshot(request.doc), messages:[], canEdit:!request.activateOnly,
     folders:roots?.map(([file,name],index) => ({uri:Uri.file(file), name, index}))
   };
+  if (request.test) {
+    if (!extension || request.doc || request.command) throw Error('Unexpected test request');
+    // A test action neither shares editor contents nor fires editor events.
+    const tests = await calls.run({...call, canEdit:false}, () => testing.execute(request.test));
+    return {tests, messages:call.messages};
+  }
   calls.run({...call, canEdit:false}, () => observe(request.doc, call));
   try {
     await calls.run(call, async () => {
@@ -244,6 +254,8 @@ async function handle(request) {
   for await (const line of require('node:readline').createInterface({input:process.stdin})) {
     let reply;
     try { reply = await handle(JSON.parse(line)); }
+    catch (error) { reply = {error:display(error)}; }
+    try { reply.controllers = testing.list(); }
     catch (error) { reply = {error:display(error)}; }
     reply.commands = [...commands.keys()].map(id => [id, display(titles?.get(id) || id)]);
     send(JSON.stringify(reply) + '\n');

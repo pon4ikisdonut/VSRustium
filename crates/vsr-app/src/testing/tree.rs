@@ -1,5 +1,5 @@
 //! Cached, virtualized test hierarchy. Filtering only changes the visible selection.
-use super::{Cases, Provider, Source, Status, Target, TestId};
+use super::{Case, Cases, Provider, Source, Status, Target, TestId};
 use crate::theme::ThemePalette;
 use crate::ui::icons;
 use egui::{Align, Button, Layout, RichText, ScrollArea, Ui};
@@ -66,7 +66,10 @@ pub(super) struct Tree {
 
 type Groups = BTreeMap<Arc<str>, BTreeMap<Arc<[String]>, Vec<(TestId, String)>>>;
 
-fn path(provider: Provider, id: &TestId) -> (Arc<str>, Arc<[String]>, String) {
+fn path(provider: Provider, id: &TestId, case: &Case) -> (Arc<str>, Arc<[String]>, String) {
+    if let Target::Extension { controller, parents } = &id.target {
+        return (controller.clone(), parents.clone(), case.label(id).to_owned());
+    }
     if let Target::Node { file, suite } = &id.target {
         return (file.clone(), suite.clone(), id.name.to_string());
     }
@@ -114,11 +117,14 @@ impl Tree {
             if case.status == Status::Failed {
                 self.failed.push(id.clone());
             }
-            let (group, suite, label) = path(provider, id);
+            let (group, suite, label) = path(provider, id, case);
             if !filter.is_empty()
                 && !id.name.to_lowercase().contains(&filter)
                 && !group.to_lowercase().contains(&filter)
                 && !suite.join(" › ").to_lowercase().contains(&filter)
+                && !case.adapter_labels.as_ref().is_some_and(|labels| {
+                    labels.iter().any(|label| label.to_lowercase().contains(&filter))
+                })
             {
                 continue;
             }
@@ -129,14 +135,18 @@ impl Tree {
         // Keep one open row per common prefix, even for suites with no direct tests.
         for (group, suites) in groups {
             let count: usize = suites.values().map(Vec::len).sum();
+            let Some((first, _)) = suites.values().find_map(|members| members.first()) else {
+                continue;
+            };
+            let title = tests[first].group_label(0, &group);
             self.rows.push(Row {
                 key: Key::Group(group.clone(), Suite::default()),
                 depth: 0,
-                label: format!("{group} ({count})"),
+                label: format!("{title} ({count})"),
             });
             let mut open: Vec<(usize, usize)> = Vec::new();
             let mut previous: Arc<[String]> = Arc::default();
-            for (suite, tests) in suites {
+            for (suite, members) in suites {
                 let shared = previous.iter().zip(suite.iter()).take_while(|(a, b)| a == b).count();
                 for (index, count) in open.drain(shared..) {
                     self.rows[index].label.push_str(&format!(" ({count})"));
@@ -145,13 +155,14 @@ impl Tree {
                     let depth = i + 1;
                     let key = Key::Group(group.clone(), Suite { names: suite.clone(), depth });
                     open.push((self.rows.len(), 0));
-                    self.rows.push(Row { key, depth, label: name.clone() });
+                    let label = tests[&members[0].0].group_label(depth, name).to_owned();
+                    self.rows.push(Row { key, depth, label });
                 }
                 for (_, count) in &mut open {
-                    *count += tests.len();
+                    *count += members.len();
                 }
                 let depth = suite.len() + 1;
-                for (id, label) in tests {
+                for (id, label) in members {
                     self.rows.push(Row { key: Key::Test(id), depth, label });
                 }
                 previous = suite;
@@ -297,7 +308,6 @@ impl Tree {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::testing::Case;
 
     #[test]
     fn node_groups_keep_distinct_files_and_filter_on_nested_suite_names() {

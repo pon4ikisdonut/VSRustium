@@ -198,6 +198,13 @@ pub(super) fn parse(
         }
     }
     ensure!(current.is_none(), "Missing end_of_record");
+    assemble(name, data)
+}
+
+pub(super) fn assemble(
+    name: PathBuf,
+    data: BTreeMap<PathBuf, BTreeMap<usize, bool>>,
+) -> Result<Report> {
     let mut files = Vec::new();
     let mut unmeasured = 0;
     for (relative, lines) in data {

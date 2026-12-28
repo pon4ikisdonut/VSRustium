@@ -18,6 +18,7 @@ The [20-workflow estimate](docs/PARITY.md) remains **67.5%**. The updates below 
 - List commands from enabled managed CommonJS packages before activation. Confirm the exact source, check dependencies and recheck the editor before dispatch.
 - Run a language server from a pinned local Linux container after separate confirmation. Translate project paths and reject stale sessions, remote endpoints and targets outside the bind mount.
 - Measure selected JS and TS tests in one run. Match nested node:test selections by their complete names and reject extra, repeated or missing results.
+- Discover and run tests supplied by a trusted local CommonJS extension. Keep IDs across refresh, rerun failures and inspect reported statement locations in Code Coverage.
 - Share folder-specific file exclusions across Explorer, Quick Open, search and replace. Skip excluded directories and discard old previews after a filter change.
 - Support `files.exclude` sibling conditions in user, workspace and folder JSONC. Recheck the previewed rules when applying replacements and report files hidden by new siblings.
 - Show session-local Watch expressions, values, types and errors in the selected debug frame. Ignore stale responses after a step, stop, edit or removal.

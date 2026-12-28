@@ -26,6 +26,7 @@ fn node_results_require_exact_suite_file_line_and_revision_even_if_coverage_fail
         python: String::new(),
         ids: vec![id.clone()],
         locations: BTreeMap::new(),
+        adapter_index: None,
         node: Some(coverage::NodeSource {
             file: "sample.test.cjs".into(),
             revision: Arc::new(Sha256::digest(content).into()),
@@ -69,6 +70,7 @@ fn reports_use_unique_private_directories_and_reject_substituted_sources() -> io
         ids: vec![TestId { name: "test".into(), target: Target::Python }],
         locations: BTreeMap::from([("test".into(), (PathBuf::from("test.py"), 1))]),
         node: None,
+        adapter_index: None,
     };
     let (directory, _file) = private_report(&root)?;
     assert!(!directory.path().starts_with(&root));

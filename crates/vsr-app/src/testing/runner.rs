@@ -37,6 +37,7 @@ pub(super) struct Report {
     pub tests: Cases,
     pub incomplete: bool,
     pub coverage: Option<Result<super::coverage::Report, String>>,
+    pub adapter_index: Option<Arc<super::adapter::Index>>,
 }
 
 impl Report {
@@ -157,6 +158,9 @@ impl Runner {
         cancel: &mut oneshot::Receiver<()>,
         report: &mut Report,
     ) -> io::Result<()> {
+        if self.provider == Provider::Extension {
+            return Err(io::Error::other("Extension tests require their approved extension host."));
+        }
         let canonical = self.root.canonicalize()?;
         if let Action::Coverage(selection) = action {
             measured::run(self, selection, cancel, report).await?;

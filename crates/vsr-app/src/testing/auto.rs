@@ -54,6 +54,7 @@ fn relevant(provider: Provider, path: &Path) -> bool {
         }
         // Cargo can create its own lockfile while listing tests.
         Provider::Rust => extension == Some("rs") || name == "Cargo.toml",
+        Provider::Extension => false,
         Provider::Python | Provider::Pytest => {
             extension == Some("py")
                 || matches!(name, "pytest.ini" | "pyproject.toml" | "setup.cfg" | "tox.ini")
@@ -139,6 +140,11 @@ impl Explorer {
                 .or_else(|| path.strip_prefix(Path::new(ordinary.as_deref()?)).ok())
                 .is_some_and(|relative| {
                     relevant(self.provider, relative)
+                        || (self.provider == Provider::Extension
+                            && (self.adapter.tracks(relative)
+                                || self.coverage.measured_file(relative)
+                                || (measuring
+                                    && !vsr_workspace::should_ignore_watch_path(relative))))
                         || (self.provider == Provider::Node
                             && (self.coverage.measured_file(relative)
                                 || (measuring
@@ -157,7 +163,8 @@ impl Explorer {
         self.coverage.clear_generated();
         if let Some(pending) = &mut self.pending {
             pending.changed = true;
-            if matches!(pending.action, Action::Coverage(_)) {
+            if self.provider != Provider::Extension && matches!(pending.action, Action::Coverage(_))
+            {
                 if let Some(cancel) = pending.cancel.take() {
                     let _ = cancel.send(());
                 }

@@ -12,7 +12,7 @@ pub(in crate::testing) fn eligible(
         return Err("Coverage cannot run in a Dev Container.");
     }
     if model.provider == Provider::Rust {
-        return Err("Coverage requires local unittest, pytest or node:test.");
+        return Err("Choose a Python, node:test or extension coverage provider.");
     }
     if state.active_root() != Some(&model.root) || !model.trusted {
         return Err("Trust the active folder before running tests.");
@@ -25,6 +25,10 @@ pub(in crate::testing) fn eligible(
     }
     if model.auto.stale() {
         return Err("Saved files changed. Discover tests again before measuring coverage.");
+    }
+    if model.provider == Provider::Extension && !crate::testing::adapter::can_measure(model, state)
+    {
+        return Err("Select an available extension adapter with a Coverage profile.");
     }
     if !model.tree.has_selection() {
         return Err("Select a discovered test or group first.");
@@ -39,6 +43,7 @@ pub(in crate::testing) struct Selection {
     pub ids: Vec<TestId>,
     pub locations: BTreeMap<String, (PathBuf, usize)>,
     pub node: Option<NodeSource>,
+    pub adapter_index: Option<Arc<crate::testing::adapter::Index>>,
 }
 
 // A group in the Node tree belongs to one entry file. Keep the full ID,
@@ -110,6 +115,8 @@ impl Selection {
             let source = NodeSource::capture(model, &ids)?;
             crate::testing::runner::node::validate_known(&ids, &model.tests)?;
             Some(source)
+        } else if model.provider == Provider::Extension {
+            None
         } else {
             for id in &ids {
                 let (relative, line) = location(model, id)?;
@@ -129,6 +136,7 @@ impl Selection {
             ids,
             locations,
             node,
+            adapter_index: model.adapter.index.clone(),
         })
     }
 
@@ -142,6 +150,13 @@ impl Selection {
                 Some(source) => {
                     self.provider == Provider::Node
                         && NodeSource::capture(model, &self.ids).as_ref() == Ok(source)
+                }
+                None if self.provider == Provider::Extension => {
+                    self.adapter_index
+                        .as_ref()
+                        .zip(model.adapter.index.as_ref())
+                        .is_some_and(|(before, now)| Arc::ptr_eq(before, now))
+                        && self.ids.iter().all(|id| model.tests.contains_key(id))
                 }
                 None => {
                     self.provider.uses_python()

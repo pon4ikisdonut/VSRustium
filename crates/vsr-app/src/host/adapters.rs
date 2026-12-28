@@ -1,0 +1,125 @@
+//! Registrations live only as long as the exact approved host. An adapter
+//! request uses the existing serial stdio channel and never targets an editor.
+use super::{node_path, Host, Pending, Reply, VsrAppState};
+use crate::testing::adapter::Job;
+use anyhow::{ensure, Result};
+use serde::Deserialize;
+use serde_json::{json, Value};
+use std::sync::Arc;
+use std::time::Instant;
+use vsr_core::NotificationLevel;
+
+#[derive(Debug, Deserialize, PartialEq, Eq)]
+pub(crate) struct Profile {
+    pub serial: u32,
+    pub label: String,
+}
+
+#[derive(Debug, Deserialize, PartialEq, Eq)]
+pub(crate) struct Controller {
+    pub id: String,
+    pub label: String,
+    serial: u32,
+    pub run: Option<Profile>,
+    pub coverage: Option<Profile>,
+}
+
+pub(super) fn update(host: &mut Host, registrations: Vec<Controller>) -> Result<()> {
+    fn valid(value: &str) -> bool {
+        value.len() <= 512 && !value.trim().is_empty() && !value.chars().any(char::is_control)
+    }
+    ensure!(registrations.len() <= 16, "Too many extension test controllers");
+    let mut active: Vec<Arc<Controller>> = Vec::new();
+    for item in registrations {
+        ensure!(
+            valid(&item.id)
+                && valid(&item.label)
+                && item.run.iter().chain(&item.coverage).all(|p| valid(&p.label))
+                && !active.iter().any(|other| other.id == item.id || other.serial == item.serial),
+            "Invalid or duplicate extension test controller"
+        );
+        // Keep identity across refresh. A replacement process starts with an
+        // empty list, even if it reuses all the same IDs and serial numbers.
+        let existing = host.controllers.iter().find(|old| old.as_ref() == &item);
+        active.push(existing.cloned().unwrap_or_else(|| Arc::new(item)));
+    }
+    host.controllers = active;
+    Ok(())
+}
+
+pub(crate) fn available(state: &VsrAppState) -> &[Arc<Controller>] {
+    if !state.remote.is_mounted()
+        && state.folders.len() == 1
+        && state.workspace_root.as_ref() == Some(&state.folders[0].0)
+        && state.host.workspace.as_ref().is_some_and(|w| w.matches(state))
+        && state.host.process.is_some()
+    {
+        &state.host.controllers
+    } else {
+        &[]
+    }
+}
+
+pub(crate) fn current(state: &VsrAppState, controller: &Arc<Controller>) -> bool {
+    available(state).iter().any(|active| Arc::ptr_eq(active, controller))
+}
+
+pub(crate) fn busy(state: &VsrAppState) -> bool {
+    state.host.checking.is_some() || state.host.pending.is_some()
+}
+
+pub(crate) fn submit(
+    state: &mut VsrAppState,
+    controller: &Arc<Controller>,
+    mut test: Value,
+    job: Job,
+) -> Result<()> {
+    ensure!(!busy(state), "Extension host is busy");
+    ensure!(current(state, controller), "Test controller changed. Select an adapter again.");
+    let (root, label) = &state.folders[0];
+    test["id"] = json!(controller.id);
+    test["serial"] = json!(controller.serial);
+    let request = json!({"folders":[[node_path(root)?, label]], "test":test});
+    ensure!(serde_json::to_vec(&request)?.len() <= 3 * 1024 * 1024, "Test request exceeds 3 MiB");
+    state.host.send(
+        request,
+        Pending {
+            started: Instant::now(),
+            activation: false,
+            after_activation: None,
+            target: None,
+            test: Some(job),
+        },
+    )?;
+    state.request_repaint();
+    Ok(())
+}
+
+pub(super) fn cancel_if_requested(state: &mut VsrAppState) {
+    let Some(job) = state.host.pending.as_mut().and_then(|p| p.test.as_mut()) else { return };
+    if job.cancelled() {
+        // Arbitrary synchronous JS cannot reliably be interrupted in-process.
+        state.host = Host::default();
+        state.toast(NotificationLevel::Info, "Tests cancelled. Extension host stopped.");
+    }
+}
+
+pub(super) fn finish(state: &mut VsrAppState, ctx: &egui::Context, job: Job, reply: Reply) {
+    state.host.commands = reply.commands;
+    for message in reply.messages.into_iter().take(8) {
+        state.toast(NotificationLevel::Info, message);
+    }
+    let result = if reply.edited.is_some() {
+        Err("Test adapters cannot submit editor edits.".to_owned())
+    } else {
+        reply.tests.ok_or_else(|| reply.error.unwrap_or_else(|| "Missing adapter response".into()))
+    };
+    job.finish(state, ctx, result);
+}
+
+#[cfg(test)]
+pub(crate) fn approve_fixture(state: &mut VsrAppState, directory: &std::path::Path) -> Result<()> {
+    let scope = super::Scope::capture(state).map_err(anyhow::Error::msg)?;
+    super::Launch::prepare(&state.paths.data_dir, directory.to_owned(), Some(&scope), None)?
+        .start_approved(state)
+}

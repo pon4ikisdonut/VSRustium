@@ -1,4 +1,5 @@
 //! One explicitly trusted local Node extension per window.
+pub(crate) mod adapters;
 mod on_command;
 
 use crate::{
@@ -29,6 +30,8 @@ use vsr_lsp::{ExtensionManifest, ExtensionRegistry, ExtensionSource};
 #[serde(default)]
 struct Reply {
     commands: Vec<(String, String)>,
+    controllers: Vec<adapters::Controller>,
+    tests: Option<crate::testing::adapter::Response>,
     messages: Vec<String>,
     edited: Option<String>,
     error: Option<String>,
@@ -45,9 +48,17 @@ impl Drop for Process {
     }
 }
 impl Process {
+    const BRIDGE: &str = concat!(
+        include_str!("host/controllers.cjs"),
+        "\n",
+        include_str!("host/test_run.cjs"),
+        "\n",
+        include_str!("extension_host.cjs")
+    );
+
     fn spawn() -> Result<Self> {
         let mut child = Command::new("node")
-            .args(["-e", include_str!("extension_host.cjs")])
+            .args(["-e", Self::BRIDGE])
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
@@ -149,6 +160,7 @@ struct Pending {
     activation: bool,
     target: Option<EditTarget>,
     after_activation: Option<String>,
+    test: Option<crate::testing::adapter::Job>,
 }
 
 #[derive(Default)]
@@ -161,6 +173,7 @@ pub(crate) struct Host {
     // The package that owns this host, never one of its dependencies.
     pub owner: Option<String>,
     pub commands: Vec<(String, String)>,
+    controllers: Vec<std::sync::Arc<adapters::Controller>>,
     pending: Option<Pending>,
 }
 // Rust canonicalization returns extended-length Windows paths. CommonJS
@@ -411,7 +424,8 @@ fn payload(
         .map(|(folder, name)| Ok((node_path(folder)?, name)))
         .collect::<Result<Vec<_>>>()?;
     request["folders"] = json!(folders);
-    let pending = Pending { started: Instant::now(), activation, target, after_activation };
+    let pending =
+        Pending { started: Instant::now(), activation, target, after_activation, test: None };
     Ok((request, pending))
 }
 impl Host {
@@ -446,6 +460,7 @@ pub(crate) fn execute(state: &mut VsrAppState, id: &str) {
 }
 pub(crate) fn poll(state: &mut VsrAppState, ctx: &egui::Context) {
     stop_if_workspace_changed(state);
+    adapters::cancel_if_requested(state);
     if state.should_quit || ctx.input(|input| input.viewport().close_requested()) {
         state.host.checking = None;
         if state.host.pending.as_ref().is_some_and(|pending| pending.after_activation.is_some()) {
@@ -456,9 +471,10 @@ pub(crate) fn poll(state: &mut VsrAppState, ctx: &egui::Context) {
     poll_launch(state, ctx);
     let Some(pending) = &state.host.pending else { return };
     let Some(process) = &state.host.process else { return };
+    let timeout = if pending.test.is_some() { 120 } else { 20 };
     let result = match process.output.try_recv() {
         Ok(reply) => reply,
-        Err(mpsc::TryRecvError::Empty) if pending.started.elapsed().as_secs() < 20 => {
+        Err(mpsc::TryRecvError::Empty) if pending.started.elapsed().as_secs() < timeout => {
             ctx.request_repaint_after(std::time::Duration::from_millis(32));
             return;
         }
@@ -470,7 +486,18 @@ pub(crate) fn poll(state: &mut VsrAppState, ctx: &egui::Context) {
             state.host = Host::default();
             state.toast(NotificationLevel::Error, e.to_string());
         }
-        Ok(reply) => {
+        Ok(mut reply) => {
+            if let Err(error) =
+                adapters::update(&mut state.host, std::mem::take(&mut reply.controllers))
+            {
+                state.host = Host::default();
+                state.toast(NotificationLevel::Error, error.to_string());
+                return;
+            }
+            if let Some(job) = pending.test {
+                adapters::finish(state, ctx, job, reply);
+                return;
+            }
             if let Some(e) = reply.error {
                 if pending.activation {
                     state.host = Host::default();
@@ -484,7 +511,11 @@ pub(crate) fn poll(state: &mut VsrAppState, ctx: &egui::Context) {
             if pending.activation && pending.after_activation.is_none() {
                 state.toast(
                     NotificationLevel::Info,
-                    format!("Extension registered {} commands", reply.commands.len()),
+                    format!(
+                        "Extension registered {} commands and {} test controllers",
+                        reply.commands.len(),
+                        state.host.controllers.len()
+                    ),
                 );
             }
             state.host.commands = reply.commands;
@@ -529,6 +560,15 @@ mod snapshot_tests;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn node_bridge_fits_windows_command_line_even_with_crlf_and_quoting() {
+        // Upper bound for the MS CRT quoting rules, including a possible
+        // extra CR per line and room for the executable, -e and trailing NUL.
+        let text = Process::BRIDGE;
+        let escaped = text.encode_utf16().count() + text.matches(['\n', '\\', '"']).count();
+        assert!(escaped + 1024 <= 32_767, "Node bridge needs up to {escaped} UTF-16 units");
+    }
 
     #[test]
     fn launch_rechecks_dependencies_and_never_requests_their_activation() -> Result<()> {

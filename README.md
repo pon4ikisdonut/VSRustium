@@ -90,7 +90,7 @@ The interface is drawn with Rust’s `egui` and `eframe`. The text editor uses a
 | Usable for everyday work · 7 | Single-folder navigation, text editing, workspace search and replace, local Git operations, integrated terminals, theme switching, settings and shortcuts |
 | Partial · 13 | Language intelligence, debugging, build tasks, conflict resolution, extension execution, notebooks, remote editing, multi-root workspaces, Test Explorer, Marketplace installation, Dev Containers, profiles, manual settings sync |
 
-Profiles and selective settings sync each account for half a point in 0.2.1. Cloud sync, remote extension execution, arbitrary editor groups, reconstruction of missing merge bases, extension test adapters and webviews remain missing. See the [roadmap](TODO.md) for acceptance criteria.
+Profiles and selective settings sync each account for half a point in 0.2.1. Cloud sync, remote extension execution, arbitrary editor groups, reconstruction of missing merge bases and webviews remain missing. Only `dev` includes a limited extension test adapter API. See the [roadmap](TODO.md) for acceptance criteria.
 
 ### On dev since 0.2.1
 
@@ -108,6 +108,10 @@ Build `dev` from source or download a [development artifact](https://github.com/
 **Workspace files** — Rename or remove a folder, then use **Save Workspace** or **Save Workspace As**. Surviving folders retain unknown fields, comments and their original path spelling where possible. Save As updates relative paths when the destination directory changes. Save or revert any open workspace JSON first. If another window changed the folders on disk, reopen the workspace before saving.
 
 **Python test coverage** — With `coverage.py` supporting LCOV installed in the chosen Python environment, select a saved local unittest or pytest case or a filtered group. **Run with Coverage** displays measured project files, including imports and tests, even after an assertion failure. Unvisited modules have no data. A normal rerun runs the same IDs without coverage. The isolated interpreter ignores `PYTHONPATH` and user site packages. Put pytest in that environment as well for pytest projects.
+
+**Tests from an extension** — In a single local folder, open **Test Explorer → Extension adapter**. Use **Load Extension…** to approve a trusted CommonJS extension in Node, or use an already active host. Choose its controller, review the folder, confirm trust and click **Discover**. Select a test or group to run it. **Rerun Failed** uses the original test IDs. **Run with Coverage** shows statement start lines when the adapter supplies detailed locations. Double-click a test to open its source.
+
+The extension runs with your permissions. Activation can share the active editor. Test requests omit editor content and cannot submit edits through the bridge. **Cancel & Stop Host** stops the shared extension host. Detached child processes can survive. Debug profiles, continuous execution and remote adapters are unsupported. For a local example, open the [arithmetic fixture](crates/vsr-app/src/testing/adapter/fixture) as the project, then load that same folder as the extension. Its five cases include one intentional failure and a skipped case.
 
 **Workspace extensions** — In Extensions, choose a managed package and select **Disable (Workspace)**. The command, language and theme lists respect this choice. **Enable (Workspace)** leaves any profile-wide block in place. Other windows pick up changes on **Refresh Extensions** or reopen. Stop a host in another window of the same project before changing its active dependencies. Save an unnamed multi-folder workspace first. Save As creates a separate scope.
 
@@ -177,7 +181,7 @@ For **JS / TS · node:test**, install Node.js 22.18+ with built-in TypeScript su
 
 **Debug a Python test** — Install `debugpy-adapter` on PATH. Select one discovered local unittest or pytest case, choose **Debug Test**, check the folder, exact test ID, Python executable and adapter, then choose **Start Debugging**. Save the source first. Parameters are part of the selection. Container runs and other providers cannot use this action.
 
-**Code Coverage** — In 0.2.1, generate LCOV externally. On `dev`, you can also measure selected local Python and node:test cases. Open **Code Coverage → Load LCOV** for `coverage/lcov.info` or browse for a report in the active folder. Sort by missed lines or path and click a line to open the source. The viewer reads line data and caps input at 16 MiB. Branch coverage and third-party test adapters are unavailable. Generated tests, custom harnesses, nonstandard module layouts and some doctest filters can limit discovery or navigation.
+**Code Coverage** — In 0.2.1, generate LCOV externally. On `dev`, you can also measure selected local Python and node:test cases or use an extension’s Coverage profile. Open **Code Coverage → Load LCOV** for `coverage/lcov.info` or browse for a report in the active folder. Sort by missed lines or path and click a line to open the source. The viewer reads line data and caps input at 16 MiB. Branch coverage and third-party test adapters are unavailable. Generated tests, custom harnesses, nonstandard module layouts and some doctest filters can limit discovery or navigation.
 
 **Extension recommendations** — Open Extensions and enter `@recommended` to see suggestions from `.vscode/extensions.json` in each folder and from the saved workspace's `extensions` section. Each suggestion shows its source. Already installed packages and IDs in `unwantedRecommendations` are hidden. Choose **Search Open VSX** to look up an ID. Discovery is local and never installs or runs a package.
 
