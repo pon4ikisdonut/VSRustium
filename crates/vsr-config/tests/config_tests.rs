@@ -1180,3 +1180,60 @@ fn jsonc_rejects_unterminated_block_comments() {
     }
     assert!(vsr_config::parse_jsonc_value(r#"{"a":"/*/"} /**/"#).is_ok());
 }
+
+#[test]
+fn extension_theme_checks_manifest_and_nested_includes() -> std::io::Result<()> {
+    use std::{fs, path::Path};
+    use vsr_config::load_extension_theme;
+
+    let tmp = tempfile::tempdir()?;
+    let root = tmp.path().join("extension");
+    fs::create_dir_all(root.join("themes"))?;
+    let outside = tmp.path().join("outside.json");
+    fs::write(&outside, "{}")?;
+    fs::write(root.join("base.json"), r##"{"colors":{"editor.background":"#112233"}}"##)?;
+    let entry = Path::new("./themes/child.json");
+    fs::write(root.join(entry), r#"{"include":"../base.json"}"#)?;
+    let theme = load_extension_theme(&root, entry).expect("relative include inside extension");
+    assert_eq!(theme.colors.editor_bg, "#112233");
+    assert!(load_extension_theme(&root, Path::new("../outside.json")).is_err());
+    assert!(load_extension_theme(&root, &root.join("base.json")).is_err());
+    assert!(load_extension_theme(&root, Path::new("themes")).is_err());
+    for invalid in [json!("../outside.json"), json!(outside)] {
+        fs::write(root.join("base.json"), json!({"include":invalid}).to_string())?;
+        assert!(load_extension_theme(&root, entry).is_err());
+    }
+    #[cfg(unix)]
+    {
+        fs::remove_file(root.join("base.json"))?;
+        std::os::unix::fs::symlink(&outside, root.join("base.json"))?;
+        assert!(load_extension_theme(&root, entry).is_err());
+        assert!(load_extension_theme(&root, Path::new("base.json")).is_err());
+    }
+    Ok(())
+}
+
+#[test]
+fn extension_theme_limits_total_bytes_and_include_depth() -> std::io::Result<()> {
+    use std::{fs, path::Path};
+    use vsr_config::load_extension_theme;
+
+    let tmp = tempfile::tempdir()?;
+    let root = tmp.path();
+    let entry = Path::new("0.json");
+    fs::write(root.join(entry), r#"{"include":"1.json"}"#)?;
+    fs::write(root.join("1.json"), format!("{{}}{}", " ".repeat(4 * 1024 * 1024 - 2)))?;
+    let error = load_extension_theme(root, entry).expect_err("combined byte limit");
+    assert!(error.to_string().contains("4 MiB"));
+    for i in 1..16 {
+        fs::write(
+            root.join(format!("{i}.json")),
+            json!({"include": format!("{}.json", i + 1)}).to_string(),
+        )?;
+    }
+    fs::write(root.join("16.json"), "{}")?;
+    let error = load_extension_theme(root, entry).expect_err("include depth limit");
+    assert!(error.to_string().contains("16 files"));
+    assert!(load_extension_theme(root, Path::new("1.json")).is_ok());
+    Ok(())
+}

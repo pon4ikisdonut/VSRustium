@@ -1300,38 +1300,108 @@ pub fn load_theme_from_json(json: &str) -> Result<ColorTheme> {
     Ok(theme)
 }
 
-/// Loads a VS Code theme JSON/JSONC file from disk, resolving relative `include` chains.
+// Match the standalone theme import limit, shared across all included files.
+const MAX_THEME_BYTES: u64 = 4 * 1024 * 1024;
+const MAX_THEME_FILES: usize = 16;
+
+/// Loads a user-selected theme JSON/JSONC file from disk.
 pub fn load_theme_from_file(path: &Path) -> Result<ColorTheme> {
-    let mut stack = Vec::new();
-    let canonical = std::fs::canonicalize(path).map_err(|e| VsrError::io_path(path, e))?;
-    load_theme_from_canonical_file(&canonical, &mut stack)
+    let path = path.canonicalize().map_err(|e| VsrError::io_path(path, e))?;
+    load_theme_chain(path, None)
 }
 
-fn load_theme_from_canonical_file(path: &Path, stack: &mut Vec<PathBuf>) -> Result<ColorTheme> {
-    if let Some(start) = stack.iter().position(|entry| entry.as_path() == path) {
-        let mut cycle = stack[start..].to_vec();
-        cycle.push(path.to_path_buf());
-        return Err(VsrError::Config(format!(
-            "Theme include cycle detected: {}",
-            format_theme_path_chain(&cycle)
-        )));
+/// Resolve both the manifest entry and its includes inside the same extension.
+pub fn load_extension_theme(extension: &Path, entry: &Path) -> Result<ColorTheme> {
+    let root = extension.canonicalize().map_err(|e| VsrError::io_path(extension, e))?;
+    if !root.is_dir() {
+        return Err(VsrError::Config("Expected an extension directory".into()));
     }
-
-    let raw = std::fs::read_to_string(path).map_err(|e| VsrError::io_path(path, e))?;
-    let raw: RawVsCodeTheme = parse_jsonc(&raw)?;
-    stack.push(path.to_path_buf());
-    let result = load_raw_theme_file(raw, path, stack);
-    let _ = stack.pop();
-    result
+    let path = extension_theme_path(&root, &root, entry)?;
+    load_theme_chain(path, Some(&root))
 }
 
-fn load_raw_theme_file(
-    raw: RawVsCodeTheme,
-    path: &Path,
-    stack: &mut Vec<PathBuf>,
-) -> Result<ColorTheme> {
-    let include = raw.include.clone();
-    let mut theme = if let Some(include) = include.as_deref() {
+fn extension_theme_path(root: &Path, parent: &Path, relative: &Path) -> Result<PathBuf> {
+    use std::path::Component;
+
+    let mut path = parent.to_owned();
+    for component in relative.components() {
+        match component {
+            Component::CurDir => continue,
+            Component::ParentDir if path != root => {
+                path.pop();
+            }
+            Component::Normal(name) if !name.to_string_lossy().contains(':') => {
+                path.push(name);
+                let meta = path.symlink_metadata().map_err(|e| VsrError::io_path(&path, e))?;
+                if !meta.is_dir() && !meta.is_file() {
+                    return Err(VsrError::Config(
+                        "Expected a regular theme file or directory".into(),
+                    ));
+                }
+                #[cfg(windows)]
+                {
+                    use std::os::windows::fs::MetadataExt;
+                    if meta.file_attributes() & 0x400 != 0 {
+                        return Err(VsrError::Config(
+                            "Theme paths cannot use reparse points".into(),
+                        ));
+                    }
+                }
+            }
+            _ => {
+                return Err(VsrError::Config(
+                    "Expected a relative theme path inside the extension".into(),
+                ))
+            }
+        }
+    }
+    let path = path.canonicalize().map_err(|e| VsrError::io_path(&path, e))?;
+    if !path.starts_with(root) {
+        return Err(VsrError::Config("Theme path leaves the extension".into()));
+    }
+    Ok(path)
+}
+
+fn read_theme_file(path: &Path, remaining: &mut u64) -> Result<RawVsCodeTheme> {
+    use std::io::Read;
+
+    let meta = path.symlink_metadata().map_err(|e| VsrError::io_path(path, e))?;
+    if !meta.is_file() {
+        return Err(VsrError::Config(format!("Expected a regular theme file: {}", path.display())));
+    }
+    let too_large = || VsrError::Config("Theme and includes exceed 4 MiB".into());
+    if meta.len() > *remaining {
+        return Err(too_large());
+    }
+    let mut text = String::new();
+    std::fs::File::open(path)
+        .and_then(|file| file.take(*remaining + 1).read_to_string(&mut text))
+        .map_err(|e| VsrError::io_path(path, e))?;
+    *remaining = remaining.checked_sub(text.len() as u64).ok_or_else(too_large)?;
+    parse_jsonc(&text)
+}
+
+fn load_theme_chain(mut path: PathBuf, root: Option<&Path>) -> Result<ColorTheme> {
+    let mut paths = Vec::new();
+    let mut layers = Vec::new();
+    let mut remaining = MAX_THEME_BYTES;
+    let mut theme = loop {
+        if paths.contains(&path) {
+            paths.push(path);
+            return Err(VsrError::Config(format!(
+                "Theme include cycle detected: {}",
+                format_theme_path_chain(&paths)
+            )));
+        }
+        if paths.len() >= MAX_THEME_FILES {
+            return Err(VsrError::Config("Theme include chain exceeds 16 files".into()));
+        }
+        let raw = read_theme_file(&path, &mut remaining)?;
+        let Some(include) = raw.include.as_deref() else {
+            let mut theme = builtin_theme_for_kind(theme_kind_from_type(raw.theme_type.as_deref()));
+            apply_raw_theme(&mut theme, raw);
+            break theme;
+        };
         let include = include.trim();
         if include.is_empty() {
             return Err(VsrError::Config(format!(
@@ -1339,32 +1409,26 @@ fn load_raw_theme_file(
                 path.display()
             )));
         }
-        let include_path = resolve_theme_include(path, include);
-        let canonical_include = std::fs::canonicalize(&include_path).map_err(|e| {
+        let parent =
+            path.parent().ok_or_else(|| VsrError::Config("Missing theme folder".into()))?;
+        let next = match root {
+            Some(root) => extension_theme_path(root, parent, Path::new(include)),
+            None => parent.join(include).canonicalize().map_err(|e| VsrError::io_path(&path, e)),
+        }
+        .map_err(|e| {
             VsrError::Config(format!(
-                "Unable to load theme include '{include}' from '{}' (resolved to '{}'): {e}",
-                path.display(),
-                include_path.display()
+                "Unable to load theme include '{include}' from '{}': {e}",
+                path.display()
             ))
         })?;
-        load_theme_from_canonical_file(&canonical_include, stack)?
-    } else {
-        builtin_theme_for_kind(theme_kind_from_type(raw.theme_type.as_deref()))
+        paths.push(path);
+        layers.push(raw);
+        path = next;
     };
-
-    apply_raw_theme(&mut theme, raw);
+    for raw in layers.into_iter().rev() {
+        apply_raw_theme(&mut theme, raw);
+    }
     Ok(theme)
-}
-
-fn resolve_theme_include(parent_file: &Path, include: &str) -> PathBuf {
-    let include = Path::new(include);
-    if include.is_absolute() {
-        return include.to_path_buf();
-    }
-    match parent_file.parent() {
-        Some(parent) => parent.join(include),
-        None => include.to_path_buf(),
-    }
 }
 
 fn format_theme_path_chain(paths: &[PathBuf]) -> String {

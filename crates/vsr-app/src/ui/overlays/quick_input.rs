@@ -17,9 +17,17 @@ use crate::{
 const ROW: f32 = 22.;
 const FIELD: f32 = 26.;
 
-fn resolve_theme(label: &str, path: Option<&Path>) -> anyhow::Result<vsr_config::ColorTheme> {
+struct ExtensionTheme {
+    root: PathBuf,
+    entry: PathBuf,
+}
+
+fn resolve_theme(
+    label: &str,
+    path: Option<&ExtensionTheme>,
+) -> anyhow::Result<vsr_config::ColorTheme> {
     let mut theme = match path {
-        Some(file) => vsr_config::load_theme_from_file(file)?,
+        Some(file) => vsr_config::load_extension_theme(&file.root, &file.entry)?,
         None => vsr_config::find_theme(label),
     };
     theme.name = label.to_owned();
@@ -31,7 +39,7 @@ enum Action {
     Activate { package: String, command: String },
     Folder(PathBuf),
     Checkout,
-    Theme(Option<PathBuf>),
+    Theme(Option<ExtensionTheme>),
     File(PathBuf, Option<Position>),
     Tab(u64),
     Line(Position),
@@ -73,7 +81,7 @@ impl Item {
                 state.open_file(&path);
             }
             Action::Theme(path) => {
-                match resolve_theme(&self.label, path.as_deref()).and_then(|theme| {
+                match resolve_theme(&self.label, path.as_ref()).and_then(|theme| {
                     crate::ui::settings_view::save_theme(state, ctx, &self.label)?;
                     Ok(theme)
                 }) {
@@ -180,11 +188,12 @@ fn results<'a>(state: &VsrAppState, query: &'a str) -> Results<'a> {
             vsr_config::builtin_themes().into_iter().map(|t| t.name).collect()
         });
         let themes = NAMES.iter().cloned().map(|name| (name, None)).chain(
-            state
-                .extensions
-                .all_themes()
-                .into_iter()
-                .map(|(ext, t)| (t.label.clone(), Some(ext.path.join(&t.path)))),
+            state.extensions.all_themes().into_iter().map(|(ext, t)| {
+                (
+                    t.label.clone(),
+                    Some(ExtensionTheme { root: ext.path.clone(), entry: PathBuf::from(&t.path) }),
+                )
+            }),
         );
         for (name, path) in themes {
             if matches(&name, out.filter).is_none() {
@@ -520,7 +529,7 @@ pub(super) fn show(state: &mut VsrAppState, ctx: &Context) {
                         if let Some(Item { label, action: Action::Theme(path), .. }) =
                             data.items.get(index)
                         {
-                            preview = resolve_theme(label, path.as_deref()).ok();
+                            preview = resolve_theme(label, path.as_ref()).ok();
                         }
                     }
                     let mut picked = (enter && !data.items.is_empty()).then_some(index);

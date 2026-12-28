@@ -204,25 +204,13 @@ fn show_create_entry(
         return;
     }
     if create {
-        let name = state.overlay_query.trim().to_owned();
+        let name = state.overlay_query.clone();
         state.overlay = Overlay::None;
         if name.is_empty() {
             return;
         }
-        let target = parent_dir.join(name);
-        let res = if is_dir {
-            vsr_workspace::create_dir(&target)
-        } else {
-            vsr_workspace::create_file(&target, b"")
-        };
-        match res {
-            Ok(()) => {
-                if let (Some(root), Some(tree)) =
-                    (state.workspace_root.clone(), &mut state.file_tree)
-                {
-                    let _ = tree.refresh_dir(&root);
-                    state.spawn_file_index(&root);
-                }
+        match state.create_explorer_entry(parent_dir, &name, is_dir) {
+            Ok(target) => {
                 if !is_dir {
                     state.open_file(&target);
                 }
@@ -332,14 +320,8 @@ fn show_confirm_delete(
     }
     if confirm {
         state.overlay = Overlay::None;
-        match vsr_workspace::delete_entry(path, vsr_workspace::DeleteConfirmation::Confirmed) {
+        match state.delete_explorer_entry(path, is_dir) {
             Ok(()) => {
-                if let (Some(root), Some(tree)) =
-                    (state.workspace_root.clone(), &mut state.file_tree)
-                {
-                    let _ = tree.refresh_dir(&root);
-                    state.spawn_file_index(&root);
-                }
                 state.spawn_git_status();
                 state.toast(NotificationLevel::Info, "Deleted");
             }

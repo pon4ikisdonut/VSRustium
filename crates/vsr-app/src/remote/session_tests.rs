@@ -140,6 +140,22 @@ fn mixed_roots_block_detach_but_a_different_local_project_is_kept() -> anyhow::R
 }
 
 #[test]
+fn lost_mount_blocks_explorer_creation_and_deletion() -> anyhow::Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let root = tmp.path().canonicalize()?;
+    let mut state = setup(&root)?;
+    let local = root.join("server");
+    let file = local.join("keep.txt");
+    fs::write(&file, "before")?;
+    state.remote.mounted = Some(Mount::fixture(local.clone(), Workspace::default(), Some(123)));
+    assert!(state.create_explorer_entry(&local, "new", true).is_err());
+    assert!(state.delete_explorer_entry(&file, false).is_err());
+    assert!(!local.join("new").exists());
+    assert_eq!(fs::read_to_string(&file)?, "before");
+    Ok(())
+}
+
+#[test]
 fn lost_mount_blocks_editor_writes_and_allows_an_explicit_local_copy() -> anyhow::Result<()> {
     let tmp = tempfile::tempdir()?;
     let root = tmp.path().canonicalize()?;

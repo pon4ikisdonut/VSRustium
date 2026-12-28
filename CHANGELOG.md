@@ -4,6 +4,8 @@
 
 ### Workbench
 
+- Constrain file creation and deletion to the selected workspace. Recheck remote writes and keep extension themes and their includes inside the extension directory (#46, #47).
+
 - Bind local extension installation to the exact reviewed files. Reject redirected or non-private local history snapshots (#42, #43).
 
 - Limit project settings to 1 MiB and reject linked settings files. Create private temporary files on Unix and reject nonlocal language server file URIs (#37, #38, #40).

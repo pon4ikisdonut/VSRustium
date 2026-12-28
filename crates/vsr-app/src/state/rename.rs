@@ -1,4 +1,5 @@
-//! Explorer renames move a disk entry and rebind its open editors in place.
+//! Explorer creates and deletes check the selected folder and remote mount.
+//! Renames move a disk entry and rebind its open editors in place.
 //! Keep the original disk baselines. A rename never saves a dirty document.
 
 use super::{TabContent, VsrAppState};
@@ -74,6 +75,62 @@ pub(super) fn remap(path: &Path, from: &Path, to: &Path) -> Option<PathBuf> {
 }
 
 impl VsrAppState {
+    fn check_explorer_write(&self, parent: &Path, target: &Path) -> Result<()> {
+        ensure!(
+            parent.is_absolute() && self.roots().iter().any(|root| parent.starts_with(root)),
+            "Choose an entry inside an open workspace folder"
+        );
+        self.remote.check_write(target).map_err(anyhow::Error::msg)?;
+        ensure!(
+            parent.is_dir() && parent.canonicalize()? == parent,
+            "The folder changed. Refresh Explorer"
+        );
+        Ok(())
+    }
+
+    fn refresh_explorer_parent(&mut self, parent: &Path) {
+        if let Some(tree) = &mut self.file_tree {
+            let _ = tree.refresh_dir(parent);
+        }
+        self.spawn_file_index_if_root();
+    }
+
+    pub(crate) fn create_explorer_entry(
+        &mut self,
+        parent: &Path,
+        name: &str,
+        is_dir: bool,
+    ) -> Result<PathBuf> {
+        ensure!(valid_name(name), "Enter one valid file or folder name without a path");
+        let target = parent.join(name);
+        self.check_explorer_write(parent, &target)?;
+        if is_dir {
+            fs::create_dir(&target)?;
+        } else {
+            vsr_workspace::create_file(&target, b"")?;
+        }
+        self.refresh_explorer_parent(parent);
+        Ok(target)
+    }
+
+    pub(crate) fn delete_explorer_entry(&mut self, path: &Path, is_dir: bool) -> Result<()> {
+        let parent = path.parent().context("Choose a workspace entry")?;
+        ensure!(path.file_name().is_some(), "Choose a workspace entry");
+        self.check_explorer_write(parent, path)?;
+        ensure!(
+            !self.roots().iter().any(|root| root.starts_with(path)),
+            "Remove the open folder from the workspace before deleting it or a parent"
+        );
+        // A file confirmation must never become recursive directory removal.
+        ensure!(
+            vsr_workspace::snapshot::regular_metadata(&path.symlink_metadata()?, is_dir),
+            "The entry changed or is a link. Refresh Explorer"
+        );
+        vsr_workspace::delete_entry(path, vsr_workspace::DeleteConfirmation::Confirmed)?;
+        self.refresh_explorer_parent(parent);
+        Ok(())
+    }
+
     pub(crate) fn rename_explorer_entry(&mut self, from: &Path, name: &str) -> Result<()> {
         ensure!(valid_name(name), "Enter one valid file or folder name without a path");
         ensure!(

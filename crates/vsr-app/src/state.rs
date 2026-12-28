@@ -1089,7 +1089,7 @@ impl VsrAppState {
             .into_iter()
             .find(|(_, entry)| entry.label == name_or_id)
             .and_then(|(ext, entry)| {
-                vsr_config::load_theme_from_file(&ext.path.join(&entry.path)).ok()
+                vsr_config::load_extension_theme(&ext.path, entry.path.as_ref()).ok()
             });
         let mut theme = if let Some(mut loaded) = external {
             loaded.name = name_or_id.to_owned();

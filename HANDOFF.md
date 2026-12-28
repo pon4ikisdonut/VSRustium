@@ -6,6 +6,8 @@ Use an absolute `VSRUSTIUM_USER_DATA_DIR` for isolated GUI and test runs on ever
 
 ## Issue fixes on dev
 
+**#46, #47** — `state/rename.rs` validates Explorer targets and rechecks SSHFS before changes. Verify create and delete in the second root and on a disconnected mount. The extension theme loader checks each include against the canonical package directory, file count and cumulative bytes.
+
 **#42, #43** — Local extension review covers the manifest, dependency declarations, file contents and empty directories. Compare the staged copy with the review before replacing any installed package. Test private local history directories and regular, single-link snapshots on Unix.
 
 **#37, #38, #40** — `folder_settings.rs` checks file type and size before decoding project settings. Workspace JSONC allows 4 MiB total so long folder lists and comments survive Save As. Data outside the folder list is limited to 1 MiB. `vsr_workspace::snapshot` opens regular files without following a final link. On Unix, `atomic_write_while_locked` creates private temporary files and propagates permission failures. Only local file URIs can reach path resolution.

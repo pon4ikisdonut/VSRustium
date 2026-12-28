@@ -126,7 +126,7 @@ mod tests {
         registry.scan_dir(&root.path().join("extensions"), ExtensionSource::VsRustium).unwrap();
         let (ext, entry) = registry.all_themes()[0];
         assert_eq!(entry.label, "Snow");
-        let loaded = vsr_config::load_theme_from_file(&ext.path.join(&entry.path)).unwrap();
+        let loaded = vsr_config::load_extension_theme(&ext.path, entry.path.as_ref()).unwrap();
         assert_eq!(loaded.raw_colors["editor.background"], "#ffffff");
         fs::write(&path, r##"{"name":"sNow","colors":{"editor.background":"#000000"}}"##).unwrap();
         assert!(import(&path, root.path(), &registry).is_err());

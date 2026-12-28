@@ -82,6 +82,8 @@ The goal is a fast native Rust editor for everyday use with familiar VS Code wor
 
 ## P2 — Daily use and remaining parity
 
+- [x] Keep Explorer changes inside the owning root and check extension theme files and all includes.
+
 - [x] Compare local extensions with the reviewed bytes before installation and restrict local history access.
 
 - [x] Bound reads and saves of workspace settings, keep temporary writes private on Unix and reject network file URIs from language servers.

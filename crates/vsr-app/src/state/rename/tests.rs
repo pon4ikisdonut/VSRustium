@@ -201,3 +201,53 @@ fn rejects_dangling_destinations_and_redirected_source_directories() -> Result<(
     assert_eq!(fs::read_to_string(outside)?, "untouched");
     Ok(())
 }
+
+#[test]
+fn explorer_creates_and_deletes_only_inside_an_open_folder() -> Result<()> {
+    let (_dir, root, mut state) = project()?;
+    let other = root.with_file_name("other");
+    fs::create_dir(&other)?;
+    assert!(state.create_explorer_entry(&other, "new", true).is_err());
+    assert!(!other.join("new").exists());
+    for name in ["", ".", "..", "../new", "nested/new", r"nested\new", "NUL", "a:stream"] {
+        assert!(state.create_explorer_entry(&root, name, false).is_err());
+    }
+    assert_eq!(fs::read_dir(&root)?.count(), 0);
+    state.folders = vec![(root, "First".into()), (other.clone(), "Second".into())];
+    state.file_tree = Some(FileTree::from_folders(&state.folders, &[])?);
+    let folder = state.create_explorer_entry(&other, "notes", true)?;
+    state.file_tree.as_mut().unwrap().expand(&folder)?;
+    let file = state.create_explorer_entry(&folder, "new.txt", false)?;
+    assert!(state.file_tree.as_ref().unwrap().find_node(&file).is_some());
+    assert!(state.delete_explorer_entry(&folder, false).is_err());
+    assert!(file.is_file());
+    state.delete_explorer_entry(&file, false)?;
+    assert!(!file.exists());
+    assert!(state.file_tree.as_ref().unwrap().find_node(&file).is_none());
+    assert!(state.delete_explorer_entry(&other, true).is_err());
+    let nested = state.create_explorer_entry(&folder, "nested", true)?;
+    state.folders.push((nested.clone(), "Nested".into()));
+    assert!(state.delete_explorer_entry(&folder, true).is_err());
+    assert!(state.delete_explorer_entry(&nested, true).is_err());
+    assert!(nested.is_dir());
+    state.folders.pop();
+    state.delete_explorer_entry(&folder, true)?;
+    assert!(!folder.exists());
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn explorer_rejects_redirected_parent() -> Result<()> {
+    let (_dir, root, mut state) = project()?;
+    let other = root.with_file_name("other");
+    fs::create_dir(&other)?;
+    fs::write(other.join("keep"), "original")?;
+    let linked = root.join("linked");
+    std::os::unix::fs::symlink(&other, &linked)?;
+    assert!(state.create_explorer_entry(&linked, "new", true).is_err());
+    assert!(state.delete_explorer_entry(&linked.join("keep"), false).is_err());
+    assert_eq!(fs::read_to_string(other.join("keep"))?, "original");
+    assert!(!other.join("new").exists());
+    Ok(())
+}

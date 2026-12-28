@@ -26,8 +26,8 @@ pub use snippets::{
     SnippetBody, SnippetContext, SnippetPrefix, SnippetTabstop,
 };
 pub use theme::{
-    builtin_themes, find_theme, load_theme_from_file, load_theme_from_json, parse_font_style,
-    parse_hex_color, resolve_semantic_token_color, ColorTheme, Rgba, SemanticTokenColor,
-    SemanticTokenSelector, ThemeColors, ThemeKind, TokenColorRule, TokenColors, TokenStyle,
-    TokenStyles, KNOWN_TOKEN_MODIFIERS,
+    builtin_themes, find_theme, load_extension_theme, load_theme_from_file, load_theme_from_json,
+    parse_font_style, parse_hex_color, resolve_semantic_token_color, ColorTheme, Rgba,
+    SemanticTokenColor, SemanticTokenSelector, ThemeColors, ThemeKind, TokenColorRule, TokenColors,
+    TokenStyle, TokenStyles, KNOWN_TOKEN_MODIFIERS,
 };
