@@ -29,6 +29,8 @@ The [20-workflow estimate](docs/PARITY.md) remains **67.5%**. The updates below 
 - Run selected Python tests once and inspect line coverage in Test Explorer. Reject changed files, stale selections and incomplete reports.
 - Disable a managed extension for one project, stop affected running commands and retain profile-wide restrictions across updates.
 - Add a searchable keyboard shortcut editor, key recording, conflict checks, removal and reset. Keep JSONC comments and update the menu and palette after a change.
+- Preserve the launching shell’s PATH in Windows terminals, including compiler directories added for the current session. Explicit task environment values still take precedence.
+- Show local task diagnostics for GCC, TypeScript and custom single-line matchers. Link Problems to source locations and clear stale task results after edits.
 - Resolve sequential task dependencies by label, preview the entire plan and stop before the next step on failure, cancellation or a changed definition.
 - Keep breakpoints for closed local files across restarts. Check the saved source before applying markers and leave restored conditions and log messages off until reviewed.
 - Edit DAP conditional breakpoints, hit counts and logpoints while debugging. Keep markers with edited lines through Undo and Redo and report unsupported modes.

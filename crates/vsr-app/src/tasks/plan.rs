@@ -105,6 +105,15 @@ impl Graph<'_> {
             if deps.is_empty() {
                 return Err("Expected a command or a non-empty dependsOn".into());
             }
+            if definition[platform]
+                .get("problemMatcher")
+                .or_else(|| definition.get("problemMatcher"))
+                .is_some_and(|value| !value.as_array().is_some_and(Vec::is_empty))
+            {
+                return Err(
+                    "Set problemMatcher on the command steps. A group has no output.".into()
+                );
+            }
             if config.get("type").is_some_and(|t| t != "process" && t != "shell")
                 || config.get("args").is_some()
                 || config["options"].get("shell").is_some()

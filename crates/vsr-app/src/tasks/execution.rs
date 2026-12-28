@@ -10,6 +10,8 @@ use std::{
 };
 use vsr_terminal::TerminalId;
 
+mod problems;
+
 struct Fixture {
     state: VsrAppState,
     root: PathBuf,

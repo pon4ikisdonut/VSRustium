@@ -51,6 +51,10 @@ impl fmt::Display for TerminalId {
 /// Callback invoked from the PTY reader thread whenever new output is parsed.
 pub type OutputCallback = Arc<dyn Fn() + Send + Sync + 'static>;
 
+/// A non-blocking observer scoped to this PTY only. The last notification
+/// uses None, independently of the exit status of the original child.
+pub type OutputTap = Arc<dyn Fn(Option<&[u8]>) + Send + Sync + 'static>;
+
 /// Configuration used when spawning a [`TerminalSession`].
 #[derive(Clone)]
 pub struct TerminalSpawnOptions {
@@ -70,6 +74,8 @@ pub struct TerminalSpawnOptions {
     pub scrollback: usize,
     /// Optional non-blocking callback invoked after each output chunk (e.g. `ctx.request_repaint()`).
     pub on_output: Option<OutputCallback>,
+    /// Optional observer for raw output before terminal wrapping or scrollback.
+    pub output_tap: Option<OutputTap>,
     /// Optional external [`Notify`] handle to wake async observers on output or exit.
     pub notify: Option<Arc<Notify>>,
 }
@@ -85,6 +91,7 @@ impl Default for TerminalSpawnOptions {
             cols: DEFAULT_COLS,
             scrollback: DEFAULT_SCROLLBACK,
             on_output: None,
+            output_tap: None,
             notify: None,
         }
     }
@@ -336,6 +343,13 @@ impl TerminalSession {
             .map_err(|e| TerminalError::PtyOpen(e.to_string()))?;
 
         let mut cmd = CommandBuilder::new(&shell);
+        // On Windows portable-pty refreshes PATH from the registry. That loses
+        // toolchains added by the developer shell that launched this window.
+        // Explicit terminal and task environment entries still win below.
+        #[cfg(windows)]
+        if let Some(path) = std::env::var_os("PATH") {
+            cmd.env("PATH", path);
+        }
         for arg in &opts.args {
             cmd.arg(arg);
         }
@@ -367,6 +381,7 @@ impl TerminalSession {
         let reader_stop = Arc::clone(&stop_reader);
         let reader_notify = Arc::clone(&notify);
         let reader_cb = opts.on_output;
+        let tap = opts.output_tap;
 
         let mut child = pair
             .slave
@@ -385,6 +400,9 @@ impl TerminalSession {
                         Ok(n) => {
                             #[cfg(windows)]
                             initial_cursor(&buf[..n]);
+                            if let Some(tap) = &tap {
+                                tap(Some(&buf[..n]));
+                            }
                             {
                                 let mut guard = lock_unpoisoned(&reader_parser);
                                 guard.process(&buf[..n]);
@@ -401,6 +419,9 @@ impl TerminalSession {
                             break;
                         }
                     }
+                }
+                if let Some(tap) = &tap {
+                    tap(None);
                 }
                 reader_alive.store(false, Ordering::Release);
                 reader_notify.notify_waiters();

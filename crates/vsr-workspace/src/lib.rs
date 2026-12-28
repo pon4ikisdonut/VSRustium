@@ -13,6 +13,7 @@ pub mod lock;
 pub mod recent;
 pub mod search;
 pub mod snapshot;
+pub mod task_matcher;
 pub mod tree;
 pub mod watcher;
 

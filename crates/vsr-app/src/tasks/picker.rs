@@ -399,6 +399,21 @@ pub(super) fn review(ui: &mut Ui, plan: &Plan) {
             let command = format!("{:?} {:?}", task.executable, task.args);
             ui.add(egui::Label::new(egui::RichText::new(command).monospace()).wrap());
             ui.label(format!("Working directory  {:?}", task.cwd));
+            match &task.matcher {
+                Ok(Some(matcher)) => {
+                    ui.label(format!(
+                        "Problems  {} · local files in this folder",
+                        matcher.summary()
+                    ));
+                }
+                Err(reason) => {
+                    ui.colored_label(
+                        ui.visuals().warn_fg_color,
+                        format!("problemMatcher disabled. {reason}"),
+                    );
+                }
+                Ok(None) => {}
+            }
             for (key, value) in &task.env {
                 ui.monospace(format!("{key:?} = {value:?}"));
             }

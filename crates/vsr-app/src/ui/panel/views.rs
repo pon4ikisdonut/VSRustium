@@ -90,15 +90,31 @@ fn files(state: &VsrAppState) -> BTreeMap<String, File<'_>> {
 }
 
 pub(super) fn problem_count(state: &VsrAppState) -> usize {
-    if state.workspace_diagnostics.is_empty() {
-        let (errors, warnings) = state.total_diagnostics();
-        return errors + warnings;
+    let (errors, warnings) = state.total_diagnostics();
+    errors + warnings
+}
+
+fn directory_label(state: &VsrAppState, dir: &Path) -> String {
+    if state.folders.len() > 1 {
+        if let Some((root, label)) = state.folders.iter().find(|(root, _)| dir.starts_with(root)) {
+            if state.folders.iter().filter(|(_, other)| other == label).count() == 1 {
+                let sub = dir.strip_prefix(root).unwrap_or(dir);
+                return if sub.as_os_str().is_empty() {
+                    label.clone()
+                } else {
+                    format!("{label} · {}", sub.display())
+                };
+            }
+        }
+        return dir.display().to_string();
     }
-    files(state)
-        .values()
-        .flat_map(|file| file.diagnostics)
-        .filter(|d| matches!(d.severity, DiagnosticSeverity::Error | DiagnosticSeverity::Warning))
-        .count()
+    state
+        .workspace_root
+        .as_deref()
+        .and_then(|root| dir.strip_prefix(root).ok())
+        .unwrap_or(dir)
+        .display()
+        .to_string()
 }
 
 fn matches_filter(text: &str, filter: &str) -> bool {
@@ -176,17 +192,13 @@ pub(super) fn problems(state: &mut VsrAppState, ui: &mut Ui, options: &mut Probl
                         );
                         let mut x = name.right() + 8.0;
                         if let Some(dir) = file.path.and_then(Path::parent) {
-                            let relative = state
-                                .workspace_root
-                                .as_deref()
-                                .and_then(|root| dir.strip_prefix(root).ok())
-                                .unwrap_or(dir);
-                            if !relative.as_os_str().is_empty() {
+                            let relative = directory_label(state, dir);
+                            if !relative.is_empty() {
                                 x = painter
                                     .text(
                                         egui::pos2(x, center.y),
                                         Align2::LEFT_CENTER,
-                                        relative.display(),
+                                        relative,
                                         FontId::proportional(12.0),
                                         p.muted_fg,
                                     )
@@ -244,12 +256,23 @@ pub(super) fn problems(state: &mut VsrAppState, ui: &mut Ui, options: &mut Probl
                         painter.text(
                             text.right_center() + vec2(8.0, 0.0),
                             Align2::LEFT_CENTER,
-                            location,
+                            &location,
                             FontId::proportional(12.0),
                             p.muted_fg,
                         );
-                        if response.on_hover_text(&d.message).clicked() {
-                            jump = Some((file.path.map(Path::to_owned), file.tab, pos));
+                        if response
+                            .on_hover_ui(|ui| {
+                                ui.label(&d.message);
+                                ui.weak(&location);
+                            })
+                            .clicked()
+                        {
+                            jump = Some((
+                                file.path.map(Path::to_owned),
+                                file.tab,
+                                pos,
+                                crate::tasks::problems::owns(d),
+                            ));
                         }
                     }
                 }
@@ -270,8 +293,11 @@ pub(super) fn problems(state: &mut VsrAppState, ui: &mut Ui, options: &mut Probl
             p.foreground,
         );
     }
-    if let Some((path, tab, pos)) = jump {
+    if let Some((path, tab, pos, task_problem)) = jump {
         if let Some(path) = path {
+            if task_problem && !crate::tasks::problems::can_jump(state, &path) {
+                return;
+            }
             state.open_file_at(&path, pos.line + 1, pos.character + 1);
         } else if let Some(tab) = tab {
             state.select_tab(tab);

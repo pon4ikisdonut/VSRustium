@@ -185,7 +185,7 @@ pub(crate) fn merge_diagnostics(
         previous
             .into_iter()
             .flatten()
-            .filter(|d| d.source.as_deref() == Some(TEST_SOURCE))
+            .filter(|d| d.source.as_deref() == Some(TEST_SOURCE) || crate::tasks::problems::owns(d))
             .cloned(),
     );
     incoming

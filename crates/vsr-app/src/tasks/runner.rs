@@ -3,6 +3,7 @@
 
 use super::{
     picker::{checked, receive, request, Pending},
+    problems::{self, Capture, Registry, Report},
     Destination, Picker, Plan, Route, Workspace,
 };
 use crate::state::{Overlay, VsrAppState};
@@ -15,6 +16,7 @@ use vsr_terminal::TerminalId;
 pub(crate) struct Runner {
     active: Option<Run>,
     pub(super) last: Option<LastTask>,
+    pub(super) problems: Registry,
 }
 
 impl Runner {
@@ -76,6 +78,8 @@ struct Run {
     step: usize,
     terminal: TerminalId,
     checking: Option<Pending<Arc<Plan>>>,
+    capture: Option<Capture>,
+    report: Report,
 }
 
 fn launch(
@@ -83,9 +87,10 @@ fn launch(
     plan: &Plan,
     index: usize,
     previous: Option<TerminalId>,
-) -> Result<TerminalId, String> {
+) -> Result<(TerminalId, Option<Capture>), String> {
     let task = &plan.steps[index];
-    let options = task.terminal_options(state.container_shell.as_ref())?;
+    let mut options = task.terminal_options(state.container_shell.as_ref())?;
+    let capture = Capture::attach(state, plan, index, &mut options);
     let mut title = match &task.container {
         Some(folder) => format!("Dev Container {:.12} · {}", folder.route.id, task.label),
         None => task.label.clone(),
@@ -99,7 +104,7 @@ fn launch(
             && state.terminal_manager.active_id() == previous);
     let id = state.try_start_terminal(options, Some(title), reveal)?;
     state.request_repaint();
-    Ok(id)
+    Ok((id, capture))
 }
 
 pub(super) fn start(
@@ -110,9 +115,20 @@ pub(super) fn start(
     if state.task_runner.busy() || !workspace.is_current(state) {
         return Err("Task selection changed. Reopen Run Task.".into());
     }
-    let terminal = launch(state, &plan, 0, None)?;
+    let (terminal, capture) = launch(state, &plan, 0, None)?;
+    if plan.steps.iter().any(|step| matches!(step.matcher, Ok(Some(_)))) {
+        problems::clear(state, Some(&plan.source.canonical_root));
+    }
     state.task_runner.last = Some(LastTask::capture(&workspace, &plan));
-    state.task_runner.active = Some(Run { workspace, plan, step: 0, terminal, checking: None });
+    state.task_runner.active = Some(Run {
+        workspace,
+        plan,
+        step: 0,
+        terminal,
+        checking: None,
+        capture,
+        report: Report::default(),
+    });
     Ok(())
 }
 
@@ -141,11 +157,29 @@ impl Run {
             .get(self.terminal)
             .ok_or("Task terminal closed. Remaining steps cancelled.")?;
         let Some(status) = tab.session.exit_status() else { return Ok(false) };
-        if !status.success() {
+        // A cancelled command must not send an incomplete transcript for
+        // matching or publish earlier steps from the interrupted plan.
+        if status.signal.is_some() || matches!(status.exit_code, 130 | 0xc000013a) {
             let reason = status.signal.unwrap_or_else(|| format!("exit {}", status.exit_code));
             return Err(format!(
-                "Task {:?} failed ({reason}). Plan stopped.",
+                "Task {:?} interrupted ({reason}). Plan stopped.",
                 self.plan.steps[self.step].label
+            ));
+        }
+        if let Some(capture) = &mut self.capture {
+            match capture.finish(state, &self.plan, self.step, &mut self.report) {
+                Ok(false) => return Ok(false),
+                Ok(true) => {}
+                Err(error) => self.report.warn(error),
+            }
+            self.capture = None;
+        }
+        if !status.success() {
+            // A failed compiler is the most useful source of diagnostics.
+            let summary = std::mem::take(&mut self.report).publish(state);
+            return Err(format!(
+                "Task {:?} failed (exit {}). Plan stopped.{summary}",
+                self.plan.steps[self.step].label, status.exit_code
             ));
         }
         let next = self.step + 1;
@@ -154,7 +188,8 @@ impl Run {
         }
         if let Some(request) = &mut self.checking {
             if receive(request)?.is_some() {
-                self.terminal = launch(state, &self.plan, next, Some(self.terminal))?;
+                (self.terminal, self.capture) =
+                    launch(state, &self.plan, next, Some(self.terminal))?;
                 self.step = next;
                 self.checking = None;
             }
@@ -175,6 +210,7 @@ pub(crate) fn terminate(state: &mut VsrAppState) {
 }
 
 pub(crate) fn poll(state: &mut VsrAppState, ctx: &Context) {
+    problems::edited(state);
     let Some(mut run) = state.task_runner.active.take() else { return };
     // The approved file substitutions are fixed. Users can keep editing or
     // switch tabs, but a different workspace or container voids the plan.
@@ -194,8 +230,19 @@ pub(crate) fn poll(state: &mut VsrAppState, ctx: &Context) {
             ctx.request_repaint_after(Duration::from_millis(100));
         }
         Ok(true) => {
-            state.toast(NotificationLevel::Info, format!("Task {:?} completed.", run.plan.label))
+            let summary = run.report.publish(state);
+            state.toast(
+                NotificationLevel::Info,
+                format!("Task {:?} completed.{summary}", run.plan.label),
+            )
         }
         Err(error) => state.toast(NotificationLevel::Error, error),
     }
+}
+
+pub(crate) fn reset(state: &mut VsrAppState) {
+    if state.task_runner.active.is_some() {
+        terminate(state);
+    }
+    problems::clear(state, None);
 }

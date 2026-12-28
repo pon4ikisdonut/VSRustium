@@ -1170,6 +1170,7 @@ impl VsrAppState {
         if self.workspace_file != file {
             self.saved_folders.clear();
         }
+        crate::tasks::reset(self);
         self.stop_container_language();
         self.workspace_file = file;
         self.container_shell = None;
@@ -1816,6 +1817,7 @@ impl VsrAppState {
         let mut doc = EditorDocument::from_bytes(doc_id, Some(canonical.clone()), &bytes);
         self.resource_options(&canonical).apply(&mut doc);
         self.debug.breakpoints.catalog.attach(&mut doc, snapshot);
+        crate::tasks::problems::opened(self, &canonical, &snapshot);
         if let Some(diags) = self.workspace_diagnostics.get(&canonical) {
             doc.set_diagnostics(diags.clone());
         }
@@ -3076,6 +3078,7 @@ impl VsrAppState {
                         continue;
                     }
                     self.test_watch.changed(&paths);
+                    crate::tasks::problems::changed(self, &paths);
                     let previous_index = Arc::downgrade(&self.index_cancel);
                     self.reload_changed_settings(&paths);
                     // Check open files for external modifications
@@ -3832,11 +3835,24 @@ impl VsrAppState {
     pub fn total_diagnostics(&self) -> (usize, usize) {
         let mut errors = 0usize;
         let mut warnings = 0usize;
+        let mut open = std::collections::HashSet::new();
         for tab in &self.tabs {
             if let TabContent::Editor(doc) = &tab.content {
                 let (e, w) = doc.diagnostic_counts();
                 errors += e;
                 warnings += w;
+                if !self.workspace_diagnostics.is_empty() {
+                    if let Some(path) = &doc.path {
+                        open.insert(path);
+                    }
+                }
+            }
+        }
+        for (path, diagnostics) in &self.workspace_diagnostics {
+            if !open.contains(path) {
+                let counts = vsr_core::DiagnosticCounts::from_slice(diagnostics);
+                errors += counts.errors;
+                warnings += counts.warnings;
             }
         }
         (errors, warnings)

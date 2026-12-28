@@ -11,6 +11,7 @@ mod dependencies;
 mod execution;
 mod picker;
 mod plan;
+pub(crate) mod problems;
 mod runner;
 pub(crate) mod variables;
 
@@ -27,7 +28,7 @@ use crate::state::VsrAppState;
 
 pub(crate) use picker::{is_open, open, rerun, show};
 use plan::Plan;
-pub(crate) use runner::{poll, terminate, Runner};
+pub(crate) use runner::{poll, reset, terminate, Runner};
 pub(crate) use variables::expand_variables;
 
 const MAX_BYTES: u64 = 1024 * 1024;
@@ -183,6 +184,7 @@ struct Task {
     cwd: PathBuf,
     env: Vec<(String, String)>,
     container: Option<Arc<TaskFolder>>,
+    matcher: Result<Option<vsr_workspace::task_matcher::Matchers>, String>,
 }
 
 const PLATFORM: &str = if cfg!(windows) {
@@ -210,6 +212,7 @@ fn task_config(defaults: &Value, task: &Value, platform: &str) -> Result<Value, 
                 "dependsOrder",
                 "isBackground",
                 "isWatching",
+                "problemMatcher",
             ] {
                 if let Some(value) = layer.get(key) {
                     result[key] = value.clone();
@@ -600,6 +603,12 @@ impl Task {
             // Check for unsafe CLI option names before enabling Run.
             folder.check_command(&executable, cwd.to_str().ok_or("Expected a UTF-8 directory")?)?;
         }
+        let matcher = match task.get("problemMatcher") {
+            None => Ok(None),
+            Some(Value::Array(items)) if items.is_empty() => Ok(None),
+            Some(_) if container.is_some() => Err("Unsupported for Dev Container tasks".into()),
+            Some(value) => vsr_workspace::task_matcher::Matchers::parse(value),
+        };
         Ok(Self {
             label: task["label"].as_str().ok_or("Missing task label")?.to_owned(),
             executable,
@@ -607,6 +616,7 @@ impl Task {
             cwd,
             env,
             container,
+            matcher,
         })
     }
 
