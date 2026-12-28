@@ -6,6 +6,8 @@
 //! sessions are discarded by the consumer.
 
 mod breakpoints;
+#[cfg(test)]
+mod startup_tests;
 use breakpoints::{Request, Requests};
 
 use std::collections::BTreeMap;
@@ -32,6 +34,8 @@ pub(crate) struct PythonCode {
 /// messages from stale (replaced or shut-down) sessions.
 #[derive(Debug)]
 pub enum DapHostMessage {
+    /// Progress from startup or an explicit Stop. Never changes the session.
+    Status { generation: u64, message: &'static str },
     /// Session lifecycle state changed.
     StateChanged { generation: u64, state: DapState },
     /// A debug adapter event was received (e.g. `stopped`, `continued`).
@@ -84,7 +88,7 @@ pub struct DapHost {
     runtime: Arc<Runtime>,
     session: Option<Arc<DapSession>>,
     session_task: Option<tokio::task::JoinHandle<()>>,
-    closing_containers: Vec<tokio::task::JoinHandle<()>>,
+    closing_sessions: Vec<tokio::task::JoinHandle<()>>,
     requests: Option<mpsc::UnboundedSender<Request>>,
     generation: u64,
     // Adapters can reuse thread and frame IDs at consecutive stops. The event
@@ -102,7 +106,7 @@ impl DapHost {
             runtime,
             session: None,
             session_task: None,
-            closing_containers: Vec::new(),
+            closing_sessions: Vec::new(),
             requests: None,
             generation: 0,
             revision: Arc::default(),
@@ -283,8 +287,20 @@ impl DapHost {
                 Ok::<(), String>(())
             };
             tokio::pin!(controller);
+            let notice = tokio::time::sleep(std::time::Duration::from_secs(3));
+            tokio::pin!(notice);
+            let mut notified = false;
             loop {
                 tokio::select! {
+                    _ = &mut notice, if !notified && starting.load(Ordering::Relaxed) => {
+                        notified = true;
+                        if session.state().await == DapState::Initializing {
+                            let _ = tx.send(DapHostMessage::Status {
+                                generation,
+                                message: "Waiting for the debug adapter to initialize. Use Stop (Shift+F5) to cancel.",
+                            });
+                        }
+                    }
                     result = &mut controller => {
                         if let Err(message) = result {
                             let _ = tx.send(DapHostMessage::LaunchFailed { generation, message });
@@ -336,28 +352,52 @@ impl DapHost {
     /// Increments the generation so any in-flight messages from the old
     /// session are treated as stale by the consumer.
     pub fn shutdown_session(&mut self) {
+        self.close(false);
+    }
+
+    /// Unlike replacement and automatic shutdown, an explicit Stop owns a
+    /// visible completion status. Only the next idle generation may show it.
+    pub(crate) fn stop_session(&mut self) {
+        self.close(true);
+    }
+
+    fn close(&mut self, user_stop: bool) {
         self.revision.fetch_add(1, Ordering::AcqRel);
         self.revision = Arc::default();
         self.watch_gate = Arc::default();
         self.requests = None;
-        if let Some(task) = self.session_task.take() {
+        let controller = self.session_task.take();
+        if let Some(task) = &controller {
             task.abort();
         }
+        self.generation += 1;
         if let Some(session) = self.session.take() {
-            let old_gen = self.generation;
-            self.generation += 1;
+            let generation = self.generation;
             let tx = self.tx.clone();
-            let mapped = session.is_mapped();
+            let repaint = self.repaint_cb.clone();
             let closing = self.runtime.spawn(async move {
-                let _ = session.shutdown().await;
-                let _ = tx.send(DapHostMessage::Terminated { generation: old_gen });
+                if let Some(task) = controller {
+                    let _ = task.await;
+                }
+                let result = session.shutdown().await;
+                if user_stop {
+                    let message = match result {
+                        Ok(()) => {
+                            DapHostMessage::Status { generation, message: "Debug session stopped." }
+                        }
+                        Err(error) => DapHostMessage::Error {
+                            generation,
+                            message: format!("Stopping debug adapter failed: {error}"),
+                        },
+                    };
+                    let _ = tx.send(message);
+                    if let Some(cb) = repaint {
+                        cb();
+                    }
+                }
             });
-            if mapped {
-                self.closing_containers.retain(|task| !task.is_finished());
-                self.closing_containers.push(closing);
-            }
-        } else {
-            self.generation += 1;
+            self.closing_sessions.retain(|task| !task.is_finished());
+            self.closing_sessions.push(closing);
         }
     }
 
@@ -629,14 +669,13 @@ impl DapHost {
     /// Cleanly shuts down the active session and releases all resources.
     pub fn shutdown(&mut self) {
         self.shutdown_session();
-        // Killing the local Docker client alone cannot guarantee that the
-        // Python process stops. Let disconnect reach the adapter before the
-        // desktop runtime is dropped, including an immediately preceding Stop.
-        // Interactive stops and switches always use shutdown_session instead.
-        if self.closing_containers.is_empty() || tokio::runtime::Handle::try_current().is_ok() {
+        // Desktop exit only. Give a preceding Stop time to reap local helpers
+        // or forward disconnect over Docker before the runtime is dropped.
+        // Interactive stops and switches never block the UI.
+        if self.closing_sessions.is_empty() || tokio::runtime::Handle::try_current().is_ok() {
             return;
         }
-        let pending = std::mem::take(&mut self.closing_containers);
+        let pending = std::mem::take(&mut self.closing_sessions);
         self.runtime.block_on(async move {
             let finish = async {
                 for task in pending {
@@ -644,7 +683,7 @@ impl DapHost {
                 }
             };
             if tokio::time::timeout(std::time::Duration::from_secs(3), finish).await.is_err() {
-                tracing::warn!("Timed out waiting for Dev Container debugger shutdown");
+                tracing::warn!("Timed out waiting for debugger shutdown");
             }
         });
     }
@@ -673,8 +712,13 @@ async fn configure_session(
         config.program = adapter_path(session, &config.program)?;
         config.cwd = config.cwd.as_deref().map(|p| adapter_path(session, p)).transpose()?;
     }
-    let capabilities =
-        session.initialize().await.map_err(|err| format!("initialize failed: {err}"))?;
+    let capabilities = session.initialize().await.map_err(|err| match err {
+        vsr_lsp::LspError::Timeout(ms) => format!(
+            "The debug adapter did not answer initialize within {} seconds. Check the adapter and try again.",
+            ms / 1_000
+        ),
+        _ => format!("initialize failed: {err}"),
+    })?;
     let supports_done = capabilities["supportsConfigurationDoneRequest"].as_bool() == Some(true);
     let launch = async {
         match code {
@@ -782,7 +826,7 @@ respond(read('disconnect'))
             let mut stopped = false;
             let mut configured = false;
             let mut launched = false;
-            // Allow the 10s DAP request timeout to report the actual failing command.
+            // Allow the interactive request timeout to report a failing command.
             tokio::time::timeout(std::time::Duration::from_secs(15), async {
                 while let Some(message) = rx.recv().await {
                     match message {

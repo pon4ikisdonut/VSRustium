@@ -3598,7 +3598,8 @@ impl VsrAppState {
         self.sync_all_breakpoints();
         while let Ok(msg) = self.dap_rx.try_recv() {
             let generation = match &msg {
-                crate::dap_host::DapHostMessage::StateChanged { generation, .. }
+                crate::dap_host::DapHostMessage::Status { generation, .. }
+                | crate::dap_host::DapHostMessage::StateChanged { generation, .. }
                 | crate::dap_host::DapHostMessage::Event { generation, .. }
                 | crate::dap_host::DapHostMessage::BreakpointsSet { generation, .. }
                 | crate::dap_host::DapHostMessage::ThreadsReady { generation, .. }
@@ -3634,6 +3635,10 @@ impl VsrAppState {
                 _ => {}
             }
             match msg {
+                crate::dap_host::DapHostMessage::Status { message, .. } => {
+                    self.debug.console_lines.push(format!("[info] {message}"));
+                    self.debug.status_message = message.to_owned();
+                }
                 crate::dap_host::DapHostMessage::StateChanged { state, .. } => {
                     self.debug.dap_state = Some(state);
                     self.debug.running = matches!(state, DapState::Running | DapState::Stopped);
@@ -3864,10 +3869,14 @@ impl VsrAppState {
                 return;
             }
         }
-        self.dap_host.shutdown_session();
+        let active = self.dap_host.has_session();
+        self.dap_host.stop_session();
         self.debug.reset_session();
-        self.debug.status_message = "Stopping...".to_owned();
-        self.debug.console_lines.push("[info] Stopping debug session".to_owned());
+        self.debug.status_message =
+            if active { "Stopping..." } else { "No active debug session." }.to_owned();
+        if active {
+            self.debug.console_lines.push("[info] Stopping debug session".to_owned());
+        }
     }
 
     /// Evaluates an expression in the debuggee (Debug Console REPL).
@@ -4936,8 +4945,7 @@ mod tests {
     fn stop_debug_session_updates_status() {
         let mut state = VsrAppState::new(None, LogBuffer::default()).expect("state init");
         state.stop_debug_session();
-        assert_eq!(state.debug.status_message, "Stopping...");
-        assert!(state.debug.console_lines.iter().any(|l| l.contains("Stopping debug session")));
+        assert_eq!(state.debug.status_message, "No active debug session.");
     }
 
     #[test]

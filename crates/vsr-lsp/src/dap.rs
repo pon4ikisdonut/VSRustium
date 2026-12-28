@@ -13,12 +13,22 @@ use tokio::task::JoinHandle;
 use tracing::Instrument;
 
 mod mounted;
+mod shutdown;
 use crate::client::workspace::WorkspaceMap;
 use crate::codec::{LspFrameReader, LspFrameWriter};
 use crate::error::LspError;
 use crate::servers::find_in_path;
 
 const DEFAULT_DAP_TIMEOUT: Duration = Duration::from_secs(10);
+
+// The first request includes interpreter startup and cold module imports.
+// Never retry it. All later requests keep the interactive deadline.
+fn request_timeout(command: &str) -> Duration {
+    match command {
+        "initialize" => Duration::from_secs(30),
+        _ => DEFAULT_DAP_TIMEOUT,
+    }
+}
 
 /// Built-in debug adapter launch specification.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -334,6 +344,10 @@ impl DapSession {
         let adapter_cmd = adapter_cmd.as_ref();
         let mut command = Command::new(adapter_cmd);
         command.args(args);
+        // Only a local adapter owns a process group. A mapped adapter is
+        // reached through a transport with a separate shutdown protocol.
+        #[cfg(unix)]
+        command.process_group(0);
         Self::spawn_command(adapter_cmd.to_string_lossy().into_owned(), command, None)
     }
 
@@ -770,11 +784,12 @@ impl DapSession {
             writer.send(DapWriterCmd::Frame(payload)).await.map_err(|_| LspError::Closed)?;
             rx.await.map_err(|_| LspError::Closed)?
         };
-        let result = match tokio::time::timeout(DEFAULT_DAP_TIMEOUT, exchange).await {
+        let timeout = request_timeout(command);
+        let result = match tokio::time::timeout(timeout, exchange).await {
             Ok(result) => result,
-            Err(_) => Err(LspError::Timeout(
-                u64::try_from(DEFAULT_DAP_TIMEOUT.as_millis()).unwrap_or(u64::MAX),
-            )),
+            Err(_) => {
+                Err(LspError::Timeout(u64::try_from(timeout.as_millis()).unwrap_or(u64::MAX)))
+            }
         };
         if result.is_err() {
             self.pending.lock().await.remove(&seq);
@@ -784,37 +799,6 @@ impl DapSession {
             mount.incoming(command, source.as_deref(), &mut body)?;
         }
         Ok(body)
-    }
-
-    /// Closes stdin, waits briefly for adapter exit, and kills + reaps on timeout.
-    pub async fn shutdown(&self) -> Result<(), LspError> {
-        let _ = self.disconnect().await;
-
-        let sender = self.writer_tx.lock().await.take();
-        if let Some(tx) = sender {
-            let (ack_tx, ack_rx) = oneshot::channel();
-            let _ = tokio::time::timeout(Duration::from_secs(1), async {
-                if tx.send(DapWriterCmd::CloseStdin(ack_tx)).await.is_ok() {
-                    let _ = ack_rx.await;
-                }
-            })
-            .await;
-        }
-
-        let mut child_guard = self.child.lock().await;
-        if let Some(mut child) = child_guard.take() {
-            if tokio::time::timeout(Duration::from_secs(2), child.wait()).await.is_err() {
-                let _ = child.start_kill();
-                let _ = tokio::time::timeout(Duration::from_secs(2), child.wait()).await;
-            }
-        }
-
-        let tasks = std::mem::take(&mut *self.tasks.lock().await);
-        for task in tasks {
-            let _ = tokio::time::timeout(Duration::from_secs(1), task).await;
-        }
-        self.state.lock().await.transition(DapState::Terminated);
-        Ok(())
     }
 }
 
@@ -936,6 +920,14 @@ async fn handle_dap_message(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_initialize_gets_the_cold_start_deadline() {
+        assert_eq!(request_timeout("initialize"), Duration::from_secs(30));
+        for request in ["launch", "configurationDone", "threads", "next", "disconnect"] {
+            assert_eq!(request_timeout(request), Duration::from_secs(10));
+        }
+    }
 
     #[test]
     fn launch_arguments_preserve_strings_and_omit_missing_cwd() {
