@@ -468,6 +468,39 @@ impl Picker {
     }
 }
 
+/// Quote a single literal argument for PowerShell `-Command`.
+/// PowerShell treats Unicode typographic single quotes (U+2018..=U+201B) as
+/// single-quoted string delimiters alongside ASCII `'`, so double all five.
+fn quote_powershell_arg(arg: &str) -> String {
+    let mut out = String::with_capacity(arg.len() + 2);
+    out.push('\'');
+    for ch in arg.chars() {
+        match ch {
+            '\'' | '\u{2018}' | '\u{2019}' | '\u{201a}' | '\u{201b}' => {
+                out.push(ch);
+                out.push(ch);
+            }
+            _ => out.push(ch),
+        }
+    }
+    out.push('\'');
+    out
+}
+
+fn powershell_executable() -> String {
+    #[cfg(windows)]
+    {
+        if let Some(root) = std::env::var_os("SystemRoot") {
+            let candidate =
+                PathBuf::from(root).join(r"System32\WindowsPowerShell\v1.0\powershell.exe");
+            if candidate.is_file() {
+                return candidate.to_string_lossy().into_owned();
+            }
+        }
+    }
+    "powershell.exe".into()
+}
+
 impl Task {
     fn resolve(
         task: &Value,
@@ -547,11 +580,10 @@ impl Task {
             Some("shell") if platform == "windows" => {
                 let mut script = command;
                 for arg in args {
-                    script.push_str(" '");
-                    script.push_str(&arg.replace('\'', "''"));
-                    script.push('\'');
+                    script.push(' ');
+                    script.push_str(&quote_powershell_arg(&arg));
                 }
-                ("powershell.exe".into(), vec!["-NoProfile".into(), "-Command".into(), script])
+                (powershell_executable(), vec!["-NoProfile".into(), "-Command".into(), script])
             }
             Some("shell") => {
                 let mut script = command;
@@ -931,5 +963,14 @@ mod tests {
             .unwrap();
         assert!(result.status.success(), "{}", String::from_utf8_lossy(&result.stderr));
         assert_eq!(String::from_utf8_lossy(&result.stdout).trim_end(), literal);
+    }
+
+    #[test]
+    fn quote_powershell_arg_doubles_ascii_and_unicode_single_quotes() {
+        let input = "a'b\u{2018}c\u{2019}d\u{201a}e\u{201b}f$(Calc)";
+        assert_eq!(
+            quote_powershell_arg(input),
+            "'a''b\u{2018}\u{2018}c\u{2019}\u{2019}d\u{201a}\u{201a}e\u{201b}\u{201b}f$(Calc)'"
+        );
     }
 }

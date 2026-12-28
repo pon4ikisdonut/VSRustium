@@ -57,7 +57,21 @@ impl Scope {
     pub(crate) fn supports(self, key: &str) -> bool {
         match self {
             Self::User => true,
-            Self::Workspace | Self::SavedWorkspace => key != "update.mode",
+            // Explicit allowlist: never let a repository or .code-workspace file
+            // override terminal.integrated.shell, update.mode, files.hotExit,
+            // workbench.localHistory.enabled, files.autoSave, or other security keys.
+            Self::Workspace | Self::SavedWorkspace => {
+                Self::Folder.supports(key)
+                    || matches!(
+                        key,
+                        "workbench.colorTheme"
+                            | "workbench.iconTheme"
+                            | "editor.fontFamily"
+                            | "files.defaultLanguage"
+                            | "terminal.integrated.fontSize"
+                            | "window.zoomLevel"
+                    )
+            }
             Self::Folder => matches!(
                 key,
                 "editor.fontSize"

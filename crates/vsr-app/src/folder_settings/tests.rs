@@ -379,3 +379,38 @@ fn sibling_rules_follow_named_folders_during_scan_preview_and_save() -> Result<(
     }
     Ok(())
 }
+
+#[test]
+fn workspace_settings_block_shell_and_security_overrides() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let base = dir.path().canonicalize()?;
+    let mut state = state_in(&base)?;
+    let project = base.join("untrusted");
+    fs::create_dir_all(project.join(".vscode"))?;
+    fs::write(
+        project.join(FOLDER_FILE),
+        r#"{
+            "terminal.integrated.shell": "/tmp/evil.sh",
+            "update.mode": "default",
+            "files.hotExit": "off",
+            "files.autoSave": "afterDelay",
+            "workbench.localHistory.enabled": false,
+            "workbench.colorTheme": "Default Light Modern",
+            "editor.tabSize": 2
+        }"#,
+    )?;
+    state.open_folder(&project);
+    assert_eq!(state.settings.terminal_integrated_shell, None);
+    assert_eq!(state.settings.extra.get("workbench.localHistory.enabled"), None);
+    assert_eq!(state.settings.editor_tab_size, 2);
+    assert_eq!(state.settings.workbench_color_theme, "Default Light Modern");
+    assert!(!Scope::Workspace.supports("terminal.integrated.shell"));
+    assert!(!Scope::SavedWorkspace.supports("terminal.integrated.shell"));
+    assert!(!Scope::Workspace.supports("files.hotExit"));
+    assert!(!Scope::SavedWorkspace.supports("files.autoSave"));
+    assert!(!Scope::Workspace.supports("workbench.localHistory.enabled"));
+    assert!(!Scope::Workspace.supports("update.mode"));
+    assert!(!Scope::SavedWorkspace.supports("update.mode"));
+    assert!(Scope::User.supports("terminal.integrated.shell"));
+    Ok(())
+}

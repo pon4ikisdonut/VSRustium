@@ -476,3 +476,51 @@ async fn phase2_branches_amend_stash_show_blame_and_remote_sync() {
     fetch(root).await.expect("fetch");
     pull(root).await.expect("pull");
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn background_git_reads_do_not_execute_fsmonitor_or_textconv() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let tmp = init_temp_repo();
+    let root = tmp.path();
+
+    let marker_fsmonitor = root.join("fsmonitor-ran");
+    let marker_textconv = root.join("textconv-ran");
+    let hook_fs = root.join("hook-fs.sh");
+    let hook_tc = root.join("hook-tc.sh");
+    fs::write(&hook_fs, format!("#!/bin/sh\ntouch '{}'\n", marker_fsmonitor.display()))
+        .expect("write hook_fs");
+    fs::write(&hook_tc, format!("#!/bin/sh\ntouch '{}'\ncat \"$1\"\n", marker_textconv.display()))
+        .expect("write hook_tc");
+    fs::set_permissions(&hook_fs, fs::Permissions::from_mode(0o755)).expect("chmod hook_fs");
+    fs::set_permissions(&hook_tc, fs::Permissions::from_mode(0o755)).expect("chmod hook_tc");
+
+    fs::write(root.join(".gitattributes"), "*.txt diff=evil\n").expect("write gitattributes");
+    fs::write(root.join("a.txt"), "one\n").expect("write a.txt");
+    stage_all(root).await.expect("stage");
+    commit(root, "initial").await.expect("commit");
+    fs::write(root.join("a.txt"), "two\n").expect("modify a.txt");
+
+    let cfg = [
+        ("core.fsmonitor", hook_fs.to_string_lossy().into_owned()),
+        ("diff.evil.textconv", hook_tc.to_string_lossy().into_owned()),
+    ];
+    for (k, v) in cfg {
+        let ok = Command::new("git")
+            .current_dir(root)
+            .args(["config", k, &v])
+            .status()
+            .expect("git config");
+        assert!(ok.success());
+    }
+
+    let svc = GitService::new();
+    let _ = svc.status(root).await.expect("status");
+    let _ = svc.file_diff(root, Path::new("a.txt"), false).await.expect("file_diff");
+    let _ = svc.line_gutter_diff(root, Path::new("a.txt")).await.expect("line_gutter_diff");
+    let _ = svc.blame(root, Path::new("a.txt")).await.expect("blame");
+
+    assert!(!marker_fsmonitor.exists(), "core.fsmonitor must not execute");
+    assert!(!marker_textconv.exists(), "diff textconv must not execute");
+}
