@@ -25,6 +25,8 @@ On [500fcf9](https://github.com/pon4ikisdonut/VSRustium/actions/runs/52254396600
 
 **Notebook output** — `notebook/output.rs` shares native rendering between saved cells and kernel replies. `notebook/png.rs` filters PNG chunks and checks dimensions before decoding on a worker. `notebook/bridge.rs` matches replies by request ID and uses the Python executable shown in the review. Exercise a long cell, Interrupt, a later read of a kernel variable, preview without trust and a document switch. A five-second interrupt timeout closes the kernel.
 
+**Language activation** — `host/on_language.rs` offers enabled, unambiguous managed packages that declare an exact `onLanguage:<id>` event. A saved multi-root workspace uses the innermost matching folder. Reject plaintext, external and remote files, buffers above 2 MiB and stale selections. `host/selection.rs` shares eligibility with command activation. Review and post-approval workers check the package, file and dependencies under shared locks. The request uses `activateOnly` and has no edit target. Run `VSRUSTIUM_TEST_NODE=1 cargo test --locked -p vsr-app host::on_language` for a real host.
+
 ## Issue fixes on dev
 
 [Changes after the 0.2.2 packaging update](https://github.com/pon4ikisdonut/VSRustium/compare/2fe4658...570e927e0ed4f55cdcbb33dcea802a4e029bd082) address the 18 reported issues #35 and #37–53. The public 0.2.2 packages predate these fixes. A reference here records the implementation and does not change the issue status.

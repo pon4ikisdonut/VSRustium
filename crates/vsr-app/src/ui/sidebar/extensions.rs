@@ -9,6 +9,7 @@ use super::{
     Sense, Ui, VsrAppState,
 };
 use crate::{
+    host::on_language,
     install::dependencies::{Declarations, Report, Snapshot, Status},
     install::workspace::{disabled_label, Scope},
     marketplace::{self, Action},
@@ -164,6 +165,8 @@ fn installed(state: &mut VsrAppState, ui: &mut Ui, p: &ThemePalette, refresh: bo
     }
     let mut manifest = None;
     let mut launch = None;
+    let languages = on_language::offers(state);
+    let mut activate = None;
     let mut manage = None;
     let mut navigation = None;
     let mut selected_id = state.extensions_selected_id.clone();
@@ -210,6 +213,22 @@ fn installed(state: &mut VsrAppState, ui: &mut Ui, p: &ThemePalette, refresh: bo
                     ui.close_menu();
                 }
             });
+            if let Some(offer) = languages.get(ext.path.as_path()).filter(|_| owned) {
+                let ready = !on_language::busy(state) && !marketplace::busy(ui.ctx());
+                let label = format!("Activate for {}…", offer.language);
+                egui::Frame::new().inner_margin(egui::Margin::symmetric(12, 3)).show(ui, |ui| {
+                    if ui.add_enabled(ready, egui::Button::new(label))
+                        .on_disabled_hover_text("Wait for the current extension operation to finish.")
+                        .on_hover_text(format!(
+                            "Review onLanguage:{} for {}\n{}\nRuns local Node.js with your permissions only after approval.",
+                            offer.language.as_str(), ext.id, offer.file.display()
+                        ))
+                        .clicked()
+                    {
+                        activate = Some((ext.id.clone(), offer.language));
+                    }
+                });
+            }
             if selected_id.as_deref() == Some(&ext.id) && source == Some(ext.source) {
                 let (action, link) = details(state, ui, p, ext, owned, refresh);
                 navigation = link;
@@ -225,6 +244,9 @@ fn installed(state: &mut VsrAppState, ui: &mut Ui, p: &ThemePalette, refresh: bo
     }
     if let Some(path) = launch {
         crate::host::run_folder(state, &path);
+    }
+    if let Some((package, language)) = activate {
+        on_language::activate(state, &package, language);
     }
     if let Some(path) = manifest {
         state.open_file(&path);
@@ -609,6 +631,56 @@ mod tests {
             assert!(start.elapsed() < Duration::from_secs(5), "missing text {label}");
             std::thread::sleep(Duration::from_millis(5));
         }
+    }
+
+    #[test]
+    fn language_offer_in_a_narrow_sidebar_only_requests_review_after_a_click() -> anyhow::Result<()>
+    {
+        let ctx = Context::default();
+        crate::fonts::install_fonts(&ctx, None);
+        let temp = tempfile::tempdir()?;
+        let root = temp.path().canonicalize()?;
+        let paths = vsr_core::AppPaths::from_root_dirs(
+            root.join("config"),
+            root.join("data"),
+            root.join("cache"),
+        );
+        let workspace = root.join("workspace");
+        let source = root.join("source");
+        fs::create_dir(&workspace)?;
+        fs::create_dir(&source)?;
+        fs::write(
+            source.join("package.json"),
+            serde_json::json!({
+                "publisher":"demo","name":"language","version":"1.0.0",
+                "main":"index.cjs", "activationEvents":["onLanguage:rust"]
+            })
+            .to_string(),
+        )?;
+        fs::write(source.join("index.cjs"), "throw Error('must never run')")?;
+        crate::install::install_folder(&source, &paths.data_dir, None, None)?;
+        let file = workspace.join("main.rs");
+        fs::write(&file, "fn main() {}")?;
+        let mut app = VsrAppState::new_with_paths(None, crate::LogBuffer::default(), paths)?;
+        app.workspace_root = Some(workspace.clone());
+        app.folders.push((workspace, "Workspace".into()));
+        app.active_view = ActivityView::Extensions;
+        app.extensions_selected_id = Some("demo.language".into());
+        app.refresh_extensions();
+        let label = "Activate for Rust…";
+        assert!(!contains(&frame(&ctx, &mut app, vec![]), label));
+        app.open_file(&file).unwrap();
+        wait_for_text(&ctx, &mut app, label);
+        assert!(!on_language::busy(&app));
+        app.active_doc_mut().unwrap().language = vsr_core::LanguageId::Go;
+        assert!(!contains(&frame(&ctx, &mut app, vec![]), label));
+        app.active_doc_mut().unwrap().language = vsr_core::LanguageId::Rust;
+        click(&ctx, &mut app, label);
+        assert!(on_language::busy(&app));
+        assert!(app.host.owner.is_none() && app.host.commands.is_empty());
+        crate::host::before_disable(&mut app, "demo.language");
+        assert!(!on_language::busy(&app));
+        Ok(())
     }
 
     #[test]

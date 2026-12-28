@@ -4,8 +4,10 @@ use crate::host::{
     snapshot_tests::{isolated, wait},
     Launch, Scope,
 };
+use anyhow::{ensure, Context, Result};
 use serde_json::json;
-use std::{fs, time::Duration};
+use std::{fs, path::Path, time::Duration};
+use vsr_lsp::ExtensionSource;
 
 fn project(dir: &Path) -> Result<VsrAppState> {
     let mut state = isolated(dir)?;

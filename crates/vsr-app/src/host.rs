@@ -1,7 +1,9 @@
 //! One explicitly trusted local Node extension per window.
 pub(crate) mod adapters;
 mod on_command;
+pub(crate) mod on_language;
 mod process;
+mod selection;
 pub(crate) mod trees;
 
 use crate::{
@@ -14,9 +16,9 @@ use crate::{
     VsrAppState,
 };
 use anyhow::{ensure, Result};
-use on_command::Selection;
 pub(crate) use on_command::{activate_command, offers};
 use process::Process;
+use selection::{Selection, Trigger};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::{
@@ -26,6 +28,22 @@ use std::{
 };
 use vsr_core::{DocumentId, NotificationLevel};
 use vsr_lsp::{ExtensionManifest, ExtensionRegistry, ExtensionSource};
+
+const MAX_EDITOR_BYTES: usize = 2 * 1024 * 1024;
+
+// Keep file names from inserting extra lines or directional controls into a
+// trust dialog while preserving ordinary Windows separators.
+fn review_path(path: &Path) -> String {
+    let mut label = String::new();
+    for ch in path.to_string_lossy().chars() {
+        if matches!(ch, '\\' | '\'' | '"') {
+            label.push(ch);
+        } else {
+            label.extend(ch.escape_debug());
+        }
+    }
+    label
+}
 
 #[derive(Default, Deserialize)]
 #[serde(default)]
@@ -45,6 +63,7 @@ struct Reply {
 /// aliases) so a label change doesn't stop the host. Comparing raw paths does
 /// no filesystem work or allocation on the UI thread.
 struct Workspace {
+    paths: vsr_core::AppPaths,
     file: Option<PathBuf>,
     root: Option<PathBuf>,
     folders: Vec<PathBuf>,
@@ -53,6 +72,7 @@ struct Workspace {
 impl Workspace {
     fn capture(state: &VsrAppState) -> Self {
         Self {
+            paths: state.paths.clone(),
             file: state.workspace_file.clone(),
             root: state.workspace_root.clone(),
             folders: state.folders.iter().map(|(path, _)| path.clone()).collect(),
@@ -61,7 +81,8 @@ impl Workspace {
     }
 
     fn matches(&self, state: &VsrAppState) -> bool {
-        self.remote == state.remote.is_mounted()
+        self.paths == state.paths
+            && self.remote == state.remote.is_mounted()
             && self.file.as_deref().map(Path::as_os_str)
                 == state.workspace_file.as_deref().map(Path::as_os_str)
             && self.root.as_deref().map(Path::as_os_str)
@@ -75,9 +96,16 @@ impl Workspace {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Next {
+    Review,
+    StartApproved,
+}
+
 struct Checking {
     workspace: Workspace,
     result: Receiver<Result<Launch>>,
+    next: Next,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -185,11 +213,11 @@ impl Launch {
         data: &Path,
         folder: PathBuf,
         scope: Option<&Scope>,
-        selection: Option<Selection>,
+        mut selection: Option<Selection>,
     ) -> Result<Self> {
         let mut locks: Vec<_> = lock_for_host(data, &folder)?.into_iter().collect();
         let owner = locks.first().map(|lock| lock.id.clone());
-        if let Some(selection) = &selection {
+        if let Some(selection) = &mut selection {
             selection.verify(&folder, owner.as_deref())?;
         }
         let (request, manifest) = activation(&folder)?;
@@ -198,8 +226,18 @@ impl Launch {
             "Selected package changed during the check."
         );
         let mut registry = ExtensionRegistry::new();
-        if manifest.extra.contains_key("extensionDependencies") {
+        if manifest.extra.contains_key("extensionDependencies") || selection.is_some() {
             registry.scan_dir(&data.join("extensions"), ExtensionSource::VsRustium)?;
+        }
+        if let Some(selection) = &selection {
+            let mut candidates = registry
+                .extensions()
+                .iter()
+                .filter(|ext| ext.id.eq_ignore_ascii_case(&selection.extension.id));
+            ensure!(
+                candidates.next() == Some(&selection.extension) && candidates.next().is_none(),
+                "Installed package changed or is ambiguous. Refresh Extensions."
+            );
         }
         let report = Snapshot::capture(data, &registry, &manifest).resolve()?;
         locks.extend(report.lock_required(data, &registry)?);
@@ -223,15 +261,18 @@ impl Launch {
             ""
         };
         format!(
-            "{selected}Folder: {}\n\nThis runs unsandboxed JavaScript with your permissions, including file and network access. The active editor (up to 2 MiB, including unsaved text) is shared now and when you run its commands. Only continue if you trust this folder.{replace}{note}",
-            self.folder.display()
+            "{selected}Extension folder: {}\n\nThis runs unsandboxed JavaScript with your permissions, including file and network access and the ability to start processes.\n\nIt receives workspace folder names and paths, plus the active editor (up to 2 MiB, including unsaved text) now and when you run its commands. Only continue if you trust this folder.{replace}{note}",
+            review_path(&self.folder)
         )
     }
 
     fn confirm(self, state: &mut VsrAppState) -> Result<()> {
         let title = if let Some(selection) = &self.selection {
             selection.check_current(state)?;
-            "Trust this extension and run the selected command?"
+            match selection.trigger {
+                Trigger::Command(_) => "Trust this extension and run the selected command?",
+                Trigger::Language(_) => "Trust and activate this extension for the active file?",
+            }
         } else {
             "Trust and run this extension?"
         };
@@ -245,13 +286,54 @@ impl Launch {
         {
             return Ok(());
         }
-        self.start_approved(state)
+        self.approve(state)
+    }
+
+    fn approve(self, state: &mut VsrAppState) -> Result<()> {
+        if !matches!(self.selection.as_ref().map(|s| &s.trigger), Some(Trigger::Language(_))) {
+            return self.start_approved(state);
+        }
+        // The native dialog can remain open while files change. Keep the
+        // original locks until the second worker has acquired and verified
+        // its own. Only an explicit Yes can schedule StartApproved.
+        let scope = Scope::capture(state).map_err(anyhow::Error::msg)?;
+        let data = state.paths.data_dir.clone();
+        schedule(state, Next::StartApproved, move || {
+            let checked = Self::prepare(&data, self.folder, Some(&scope), self.selection)?;
+            ensure!(
+                self.request == checked.request
+                    && self.owner == checked.owner
+                    && self.requires_code == checked.requires_code
+                    && self
+                        .locks
+                        .iter()
+                        .map(|lock| &lock.id)
+                        .eq(checked.locks.iter().map(|lock| &lock.id)),
+                "Extension or dependencies changed. Review activation again."
+            );
+            Ok(checked)
+        });
+        Ok(())
     }
 
     fn start_approved(self, state: &mut VsrAppState) -> Result<()> {
-        let command = self.selection.map(|selection| selection.command);
+        if let Some(selection) = &self.selection {
+            selection.check_current(state)?;
+        }
+        let mut request = self.request;
+        let (command, activation_only) = match self.selection.map(|selection| selection.trigger) {
+            Some(Trigger::Command(id)) => (Some(id), false),
+            Some(Trigger::Language(_)) => {
+                request["activateOnly"] = Value::Bool(true);
+                (None, true)
+            }
+            None => (None, false),
+        };
         // Validate and capture the exact editor input before replacing an existing host.
-        let (request, pending) = payload(state, self.request, command)?;
+        let (request, mut pending) = payload(state, request, command)?;
+        if activation_only {
+            pending.target = None;
+        }
         state.host = Host {
             process: Some(Process::start(state.repaint_cb.clone())?),
             source: Some(self.folder),
@@ -283,13 +365,23 @@ fn begin(state: &mut VsrAppState, folder: PathBuf, selection: Option<Selection>)
         state.toast(NotificationLevel::Warning, "Extension host is busy. Try again shortly.");
         return;
     }
-    let (tx, rx) = mpsc::channel();
     let data = state.paths.data_dir.clone();
     let scope = Scope::capture(state).ok();
+    schedule(state, Next::Review, move || {
+        Launch::prepare(&data, folder, scope.as_ref(), selection)
+    });
+}
+
+fn schedule(
+    state: &mut VsrAppState,
+    next: Next,
+    job: impl FnOnce() -> Result<Launch> + Send + 'static,
+) {
+    let (tx, rx) = mpsc::channel();
     let repaint = state.repaint_cb.clone();
-    state.host.checking = Some(Checking { workspace: Workspace::capture(state), result: rx });
+    state.host.checking = Some(Checking { workspace: Workspace::capture(state), result: rx, next });
     state.runtime.spawn_blocking(move || {
-        if tx.send(Launch::prepare(&data, folder, scope.as_ref(), selection)).is_ok() {
+        if tx.send(job()).is_ok() {
             if let Some(wake) = repaint {
                 wake();
             }
@@ -312,8 +404,12 @@ fn poll_launch(state: &mut VsrAppState, ctx: &egui::Context) {
         }
         Err(_) => Err(anyhow::anyhow!("Extension check was interrupted")),
     };
+    let next = check.next;
     state.host.checking = None;
-    if let Err(error) = ready.and_then(|launch| launch.confirm(state)) {
+    if let Err(error) = ready.and_then(|launch| match next {
+        Next::Review => launch.confirm(state),
+        Next::StartApproved => launch.start_approved(state),
+    }) {
         state.toast(NotificationLevel::Error, format!("Cannot start Node extension: {error:#}"));
     }
 }
@@ -366,7 +462,7 @@ fn payload(
     }
     let target = EditTarget::capture(state);
     if let Some(doc) = state.active_doc() {
-        ensure!(doc.buffer.len_bytes() <= 2 * 1024 * 1024, "Extension input exceeds 2 MiB");
+        ensure!(doc.buffer.len_bytes() <= MAX_EDITOR_BYTES, "Extension input exceeds 2 MiB");
         let cursor = doc.primary_cursor();
         let path = doc.path.as_deref().map(node_path).transpose()?;
         request["doc"] = json!({

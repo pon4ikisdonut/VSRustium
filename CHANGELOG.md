@@ -6,6 +6,7 @@ The [workflow score](docs/PARITY.md) remains **67.5%**. The fixes improve existi
 
 ### Workbench
 
+- Activate an installed CommonJS extension for the active file’s language from the Extensions panel after reviewing the package and editor. Opening a document alone never starts the extension.
 - Display bounded, static PNG output in notebooks. Interrupt a running cell and keep the Python kernel when it acknowledges cancellation.
 - Load missing Base sections for ordinary Git text conflicts. Compare the regenerated conflict with the document before offering Base choices.
 - Run a reviewed local preLaunchTask from a named debug configuration. Stop the launch if a prerequisite fails or a reviewed file changes.
