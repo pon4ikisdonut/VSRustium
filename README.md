@@ -94,6 +94,8 @@ Profiles, selective settings sync, and a limited extension test adapter API are 
 
 ### In development after 0.2.2
 
+**Local language servers** — Open a folder, select **LSP off** and review the folders before choosing **Trust and Enable**. To withdraw approval in this window, run **Manage Language Server Trust** and choose **Stop Local Servers**. Changing the set of folders requires another review.
+
 **Confirmation and console limits** — Amend asks for confirmation even from the Command Palette. Global shortcuts pause while a dialog has focus. The Debug Console retains the latest 10,000 lines within 4 MiB, with up to 64 KiB per entry.
 
 **Rename and snippets** — Inspect the full replaced text in multi-line rename previews. Snippet expansion is limited to 1 MiB. If an edit would exceed the linked field budget, the editor keeps the primary edit and stops mirroring it.

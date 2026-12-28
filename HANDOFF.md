@@ -6,11 +6,13 @@ Use an absolute `VSRUSTIUM_USER_DATA_DIR` for isolated GUI and test runs on ever
 
 ## Issue fixes on dev
 
+[Changes after the 0.2.2 packaging update](https://github.com/pon4ikisdonut/VSRustium/compare/2fe4658...570e927e0ed4f55cdcbb33dcea802a4e029bd082) address the 18 reported issues #35 and #37–53. The public 0.2.2 packages predate these fixes. A reference here records the implementation and does not change the issue status.
+
 **#50–52** — Both Amend entry points share a confirmation. Recheck the selected repository, message and mode before dispatch. Shortcut dispatch must stop inside the current input batch as soon as a modal opens. Keep bounded Debug Console output across all writers.
 
 **#48, #49, #53** — Rename previews store validated UTF-8 byte ranges for each document. Snippet limits cover source, variables, mirrored fields and the expanded result. Sticky Scroll uses the original document position for semantic highlighting even when syntax is computed per line.
 
-**#45** — SSHFS requires `contain_symlinks`. Verify mount and unmount with a compatible build. Windows test cancellation uses System32. On Unix, Git checks each directory using a handle and removes a file relative to its verified parent. On Windows, Git rechecks the full path and refuses reparse points. Neither workflow excludes every concurrent replacement of the final name.
+**#45** — SSHFS requires `contain_symlinks`. A private SSHFS run on Debian 12 verified save, undo, unmount, draft recovery and rescue. Repeat the test using a compatible build when changing mount options. Windows test cancellation uses System32. On Unix, Git checks each directory using a handle and removes a file relative to its verified parent. On Windows, Git rechecks the full path and refuses reparse points. Neither workflow excludes every concurrent replacement of the final name.
 
 **#46, #47** — `state/rename.rs` validates Explorer targets and rechecks SSHFS before changes. Verify create and delete in the second root and on a disconnected mount. The extension theme loader checks each include against the canonical package directory, file count and cumulative bytes.
 
@@ -20,9 +22,11 @@ Use an absolute `VSRUSTIUM_USER_DATA_DIR` for isolated GUI and test runs on ever
 
 **#39, #41, #44** — `vsr-lsp` filters executable search paths. `DapHost` passes the resolved path into the adapter launch. Check Node startup through both the one-shot and long-running bridges. Confirm environment values are visible in local and container launch reviews.
 
-**#35** — `lsp_host/trust.rs` keeps the local language server decision in memory. All process routes pass through `launch_at`. Changing membership or opening a different workspace requires a new review. Label changes alone preserve approval. Verify both shared rust-analyzer and per-folder clangd with unsaved edits. Docker uses its existing separate confirmation.
+**#35** — `lsp_host/trust.rs` keeps the local language server decision in memory. All process routes pass through `launch_at`. Changing membership or opening a different workspace requires a new review. Label changes alone preserve approval. Linux checks exercised separate clangd processes in two roots and unsaved edits after a rust-analyzer restart. Keep both cases in the test matrix. Docker uses its existing separate confirmation.
 
-This pass addresses [Issues #1–31](https://github.com/pon4ikisdonut/VSRustium/issues) from the review of dev. The fixes cover update deadlines and tag parsing, protocol queues and framing, PTY lifecycle, syntax caches, editor commands, Git paths, watchers and locks, LSP edits, debug watches, Open VSX curl resolution, Debian audits and POSIX container tasks. See Unreleased for user-visible changes.
+## Included in 0.2.2
+
+The previous pass addressed [issues #1–31](https://github.com/pon4ikisdonut/VSRustium/issues) from the review of dev. The fixes cover update deadlines and tag parsing, protocol queues and framing, PTY lifecycle, syntax caches, editor commands, Git paths, watchers and locks, LSP edits, debug watches, Open VSX curl resolution, Debian audits and POSIX container tasks. See the 0.2.2 section in [CHANGELOG.md](CHANGELOG.md) for user-visible changes.
 
 Unix coordination locks now use a private directory scoped to the effective user and independent of the active profile. Older binaries use another directory. Close older instances before editing the same files with the updated build. Test container execution on a running Docker host. The argument and configuration tests use fixtures and do not start an Alpine container.
 
@@ -34,15 +38,16 @@ The product is a native Rust workbench inspired by VS Code, designed for respons
 
 | Baseline | Verified state |
 | --- | --- |
-| Latest stable release | [v0.2.1](https://github.com/pon4ikisdonut/VSRustium/releases/tag/v0.2.1) at [e1f8f74](https://github.com/pon4ikisdonut/VSRustium/commit/e1f8f74241f4430654b07fef6bf12660b05f2c86) on dev. All eight public files matched the SHA-256 digests of the reviewed tag artifacts. No maintainer signature or automatic installation. |
+| Latest stable release | [v0.2.2](https://github.com/pon4ikisdonut/VSRustium/releases/tag/v0.2.2) at [782ed71](https://github.com/pon4ikisdonut/VSRustium/commit/782ed71fa2dfb808f517a4abb9e544d5af80a76e). The [tag workflow](https://github.com/pon4ikisdonut/VSRustium/actions/runs/52242293709) passed. All eight public downloads matched the GitHub asset digests. Both checksum files matched the payloads. The Windows ZIP and Linux executable passed clean-profile smoke tests. The Debian, pacman and AppImage packages contained that same Linux executable. These checks do not authenticate the publisher. |
+| Previous stable release | [v0.2.1](https://github.com/pon4ikisdonut/VSRustium/releases/tag/v0.2.1) at [e1f8f74](https://github.com/pon4ikisdonut/VSRustium/commit/e1f8f74241f4430654b07fef6bf12660b05f2c86) on dev. All eight public files matched the SHA-256 digests of the reviewed tag artifacts. No maintainer signature or automatic installation. |
 | Withheld tag | Keep [v0.2.0](https://github.com/pon4ikisdonut/VSRustium/tree/v0.2.0) at 718b766 for history only. A post-tag regression test caught an unreviewed cross-line replacement. No release was published for that tag. Version 0.2.1 limits replacements to the previewed rows and rechecks the file under the write lock. |
 | Development package | The [ee00fd4 snapshot](https://github.com/pon4ikisdonut/VSRustium/actions/runs/52190996215) passed ten CI jobs. Local runs passed 687 Windows GNU and 705 Linux tests. The Linux rerun used one test thread after four processes timed out during unrelated disk activity. The extracted Windows executable and Linux standalone file passed clean-profile smoke tests. The Linux AppImage, Debian and pacman packages contained the same executable. This artifact predates sibling exclusions, extension test adapters, split language servers, restored breakpoints and the Stashes view. Both this build and the public release report version 0.2.1. |
-| Release coverage | 0.2.1 covers 67.5% of the [20 non-AI workflows](docs/PARITY.md), up 15 percentage points from 0.1.6. Seven are usable for everyday work and thirteen remain partial. Profiles and manual file sync are two of the partial workflows. |
+| Release coverage | 0.2.2 and the current dev branch cover 67.5% of the [20 non-AI workflows](docs/PARITY.md), up 15 percentage points from 0.1.6. Seven are usable for everyday work and thirteen remain partial. Profiles and manual file sync are two of the partial workflows. |
 | Workbench | [73a105b](https://github.com/pon4ikisdonut/VSRustium/commit/73a105b) uses exact replacement previews. [34ba449](https://github.com/pon4ikisdonut/VSRustium/commit/34ba449) routes keyboard and pointer input to the selected pane and projected row. [4b79207](https://github.com/pon4ikisdonut/VSRustium/commit/4b79207) prompts for untitled files on Save All. |
-| CI | The [release commit](https://github.com/pon4ikisdonut/VSRustium/actions/runs/52178310614) and [annotated tag](https://github.com/pon4ikisdonut/VSRustium/actions/runs/52180616590) each passed all ten checks. Windows x64 MSVC and Linux x86_64 artifacts are built from the same revision. macOS runs source tests only. |
+| 0.2.1 CI | The [release commit](https://github.com/pon4ikisdonut/VSRustium/actions/runs/52178310614) and [annotated tag](https://github.com/pon4ikisdonut/VSRustium/actions/runs/52180616590) each passed all ten checks. Windows x64 MSVC and Linux x86_64 artifacts are built from the same revision. macOS runs source tests only. |
 | Local verification | Version 0.2.1 passed 568 tests on Windows GNU and 578 on Debian 12 under WSL2 with optional providers. Smoke checks found 10 themes, 9 language server specs, 105 Windows commands and 106 Linux commands in clean profiles. X11 checks covered two profiles, grouped editing, rapid input around Save and Quit, Quick Open and stale multi-root replacements. |
 | Environments | Windows x64 GNU, Debian 12 under WSL2 with Xvfb, Docker and FUSE. Visual comparison against VS Code 1.144.1 on Windows included title and tab height, breadcrumb spacing, the active line and editor density. Checked the new profile dialog at 1360×840 and 640×420, including 125% at the narrow size. |
-| Package checks | Clean installs and AppImage smoke checks passed on Debian 12, Ubuntu 24.04, Arch and Artix. The 0.1.6 → 0.2.1 → 0.1.6 → 0.2.1 cycle preserved settings in separate portable Windows directories and in disposable Ubuntu 26.04, Arch and Artix installations. Ubuntu also recovered and saved a draft on the first upgrade. These were manual operations. |
+| 0.2.1 package checks | Clean installs and AppImage smoke checks passed on Debian 12, Ubuntu 24.04, Arch and Artix. The 0.1.6 → 0.2.1 → 0.1.6 → 0.2.1 cycle preserved settings in separate portable Windows directories and in disposable Ubuntu 26.04, Arch and Artix installations. Ubuntu also recovered and saved a draft on the first upgrade. These were manual operations. |
 | Open validation gaps | Native Wayland and macOS visual review, signed updates, automatic install and rollback, lossy network reconnects and full extension compatibility. A working Xvfb session does not test every compositor. |
 
 The old Phase 2/3 ownership lists, stale task numbers and old test counts have been retired. The [complete historical handoff](https://github.com/pon4ikisdonut/VSRustium/blob/425a6e563267d2bf02c9207663e77bd6caf411e6/HANDOFF.md) remains available for archaeology. There are no standing agent assignments from that snapshot.
@@ -55,13 +60,13 @@ Quick Open needs a layout pass for its text field before the query arrives. Test
 
 The Search sidebar uses workspace names for display only. Duplicate names have an ordinal. Keep the original absolute paths as click and replacement targets. Preview offsets are cached by generation and change index. A Unicode edit beyond the first screen and a stale second folder are important regression cases.
 
-## Development after 0.2.1
+## Development and verification
 
-Use the Git SHA to distinguish a development package from the stable 0.2.1 files. Check the [dev workflow](https://github.com/pon4ikisdonut/VSRustium/actions/workflows/ci.yml?query=branch%3Adev) for the current build. Do not redistribute an artifact as a stable release. GitHub sometimes cancels macOS arm64 jobs before assigning a runner. Check the job annotations and retry a capacity failure separately from a compilation or test failure.
+Use the Git SHA to distinguish a development package from the stable 0.2.2 files. Check the [dev workflow](https://github.com/pon4ikisdonut/VSRustium/actions/workflows/ci.yml?query=branch%3Adev) for the current build. Do not redistribute an artifact as a stable release. GitHub sometimes cancels macOS arm64 jobs before assigning a runner. Check the job annotations and retry a capacity failure separately from a compilation or test failure.
 
 Manual Linux desktop checks reproduced two identical filenames in separate roots. Rename kept the dirty buffer, Save wrote the new path, Undo restored the original UTF-8 BOM and CRLF, and the second root did not change. Saving a renamed workspace folder and a hidden User JSON draft on exit preserved comments and root metadata. Discard left both files intact. The updated native close tests passed on Windows and Linux.
 
-These changes are on `dev`. No new Cargo dependencies are required. See the [changelog](CHANGELOG.md) for the user-facing summary.
+The following implementation notes include changes already shipped in 0.2.2. See the [changelog](CHANGELOG.md) for the user-facing summary.
 
 - **Workspace files** — `multi/file.rs` binds each folder object to its canonical directory. `multi/layout.rs` patches spans from the shared `jsonc.rs` scanner. A workspace save rechecks source and destination under the destination lock. Keep the BOM, mixed comments, vanished roots, link retargeting and open-editor tests in `multi/tests/metadata.rs`. Changes outside `folders` carry over from disk. A comment inside a deleted object leaves with it.
 - **Python test coverage** — `testing/coverage/selection.rs` captures the provider, local root and exact test locations. `testing/runner/measured.rs` uses an isolated Python driver with a 120-second timeout and private results outside the project. It disables pytest addopts, cov, cacheprovider and xdist. Use `VSRUSTIUM_TEST_COVERAGE_PYTHON` with pytest and coverage.py to test a single parameter, a failing group and stale results.
@@ -100,7 +105,7 @@ git status -sb
 git remote -v
 git fetch origin --tags
 git log -10 --oneline --decorate
-git diff --stat v0.2.1..HEAD
+git diff --stat v0.2.2..HEAD
 rustc --version
 cargo --version
 gh auth status

@@ -2,24 +2,18 @@
 
 ## [Unreleased](https://github.com/pon4ikisdonut/VSRustium/compare/v0.2.2...dev)
 
+The [workflow score](docs/PARITY.md) remains **67.5%**. The fixes improve existing workflows without changing their coverage categories.
+
 ### Workbench
 
 - Require confirmation for Amend through both the palette and Source Control. Suspend global shortcuts during dialogs and cap the Debug Console history (#50–52).
-
 - Show the actual edited text in rename previews, bound snippet expansion and preserve semantic colors in Sticky Scroll on large files (#48, #49, #53).
-
 - Require SSHFS symlink containment, resolve unmount and test cancellation tools by absolute path and check Git discard targets before removing untracked files (#45).
-
 - Constrain file creation and deletion to the selected workspace. Recheck remote writes and keep extension themes and their includes inside the extension directory (#46, #47).
-
 - Bind local extension installation to the exact reviewed files. Reject redirected or non-private local history snapshots (#42, #43).
-
 - Limit project settings to 1 MiB and reject linked settings files. Create private temporary files on Unix and reject nonlocal language server file URIs (#37, #38, #40).
-
 - Resolve adapters and servers using absolute PATH entries. Isolate Node extension launches from inherited startup options and show debugger environment overrides before approval (#39, #41, #44).
-
 - Ask before starting any local language server. Limit the approval to the folders in this window. Stop the servers from the same review (#35).
-
 - Preserve the launching shell’s PATH in Windows terminals, including compiler directories added for the current session. Explicit task environment values still take precedence.
 - Show local task diagnostics for GCC, TypeScript and custom single-line matchers. Link Problems to source locations and clear stale task results after edits.
 - Display trees from approved local extensions. Load child items on demand and require confirmation for tree commands. Pass the host bridge over stdin and preserve Unicode line separators inside documents.

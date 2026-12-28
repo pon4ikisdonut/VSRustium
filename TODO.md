@@ -1,6 +1,6 @@
 # VSRustium development backlog
 
-Updated 2026-12-27 for `dev`. Read [HANDOFF.md](HANDOFF.md) for the architecture and verification commands. [CHANGELOG.md](CHANGELOG.md) records completed work. [PARITY.md](docs/PARITY.md) explains which workflows remain partial.
+Updated 2026-12-28 for `dev`. Read [HANDOFF.md](HANDOFF.md) for the architecture and verification commands. [CHANGELOG.md](CHANGELOG.md) records completed work. [PARITY.md](docs/PARITY.md) explains which workflows remain partial.
 
 The goal is a fast native Rust editor for everyday use with familiar VS Code workflows. Keep AI features out of the product. Priorities reflect the next development pass. Check off work only when the user path works, tests cover failures and the limitations are documented.
 
@@ -83,21 +83,13 @@ The goal is a fast native Rust editor for everyday use with familiar VS Code wor
 ## P2 — Daily use and remaining parity
 
 - [x] Review Amend requests, keep global shortcuts out of modal dialogs and bound console history.
-
 - [x] Verify multiline Unicode rename previews, snippet budgets and Sticky Scroll on large files.
-
 - [x] Require SSHFS link containment and refuse redirected paths when discarding untracked files.
-
 - [x] Keep Explorer changes inside the owning root and check extension theme files and all includes.
-
 - [x] Compare local extensions with the reviewed bytes before installation and restrict local history access.
-
 - [x] Bound reads and saves of workspace settings, keep temporary writes private on Unix and reject network file URIs from language servers.
-
 - [x] Resolve developer tools from absolute directories and show all debug environment overrides during review.
-
 - [x] Start local language servers only after a workspace review. Test cancellation, changing roots, revocation and secondary servers.
-
 - [x] **Recovery** — guard writes against competing editors, save conflicts and a lost SSHFS mount. Retain drafts when disabling Hot Exit.
 - [ ] **Trust** — centralize per-folder trust and verify recovery across upgrades, crashes and network outages.
 - [x] **Editor** — add Sticky Scroll for the editor and Explorer and reduce the cost of Unicode input and file loading.

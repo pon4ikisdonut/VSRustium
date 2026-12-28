@@ -14,7 +14,9 @@ Multiply total points by five to obtain a percentage. Test counts, release forma
 | [main at 8cc3c02](https://github.com/pon4ikisdonut/VSRustium/tree/8cc3c0207b73d0568d621c034add1356ca54c346) | 7 | 11 | 2 | 12.5 | 62.5% |
 | [dev after local profiles](https://github.com/pon4ikisdonut/VSRustium/commit/15883a9) | 7 | 12 | 1 | 13 | 65% |
 | [dev after manual settings sync](https://github.com/pon4ikisdonut/VSRustium/commit/25d875d) | 7 | 13 | 0 | 13.5 | 67.5% |
-| [v0.2.1](https://github.com/pon4ikisdonut/VSRustium/releases/tag/v0.2.1) | 7 | 13 | 0 | 13.5 | **67.5%** |
+| [v0.2.1](https://github.com/pon4ikisdonut/VSRustium/releases/tag/v0.2.1) | 7 | 13 | 0 | 13.5 | 67.5% |
+| [v0.2.2](https://github.com/pon4ikisdonut/VSRustium/releases/tag/v0.2.2) | 7 | 13 | 0 | 13.5 | 67.5% |
+| [dev after the issue fixes](https://github.com/pon4ikisdonut/VSRustium/commit/570e927e0ed4f55cdcbb33dcea802a4e029bd082) | 7 | 13 | 0 | 13.5 | **67.5%** |
 
 Multi-root workspaces, Test Explorer, Marketplace installation and Dev Containers each moved from missing to partial on main. Local profiles and selective sync through a user-managed file each add another half point on dev. The latter score requires a working two-profile round trip and a refusal to overwrite a change made after preview. A user who requires an integrated cloud service should count sync as missing for their own assessment.
 
@@ -45,7 +47,7 @@ Use an isolated profile and disposable projects for these checks. [HANDOFF.md](.
 | Profiles | 0.5 | Open the same project in two profiles and verify independent settings and recovery. | Profiles use separate windows. No profile migration or full management UI. |
 | Settings Sync | 0.5 | Export editor preferences to a new file, import selected keys into another profile, then reconcile a changed value. | Manual transfer of 13 editor keys through a folder the user synchronizes. No account, transport, background merge or shortcut sync. |
 
-## Changes on dev since 0.2.1
+## Changes on dev since 0.2.2
 
 On development builds after 0.2.2, choose **Manage Language Server Trust** before checking language features. Include a second run with local servers off. Editing and syntax highlighting should still work.
 
