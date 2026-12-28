@@ -1,5 +1,6 @@
 //! nbformat 4 editing, native static PNG output and opt-in local Python execution.
 mod bridge;
+mod interpreter;
 mod output;
 mod png;
 
@@ -124,6 +125,10 @@ pub(crate) fn show(state: &mut VsrAppState, ctx: &egui::Context) {
         .unwrap_or_default();
     draft.exec.poll(ctx);
     let mut applied = false;
+    let prompting = draft.exec.prompt_open();
+    let mut approval = None;
+    let escape = prompting
+        && ctx.input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::Escape));
     let dialog = egui::Modal::new(id).show(ctx, |ui| {
         ui.set_width((ctx.screen_rect().width() - 60.).clamp(240., 960.));
         // A modal remembers the small loading frame. Allow it to grow when
@@ -131,6 +136,19 @@ pub(crate) fn show(state: &mut VsrAppState, ctx: &egui::Context) {
         ui.set_max_height((ctx.screen_rect().height() - 42.).max(100.));
         let top = ui.cursor().top();
         ui.heading("Jupyter Notebook");
+        if prompting {
+            let cwd = state
+                .active_doc()
+                .and_then(|doc| doc.path.as_deref())
+                .and_then(|p| p.parent())
+                .map(|p| p.to_owned());
+            if let Some(code) = draft.edited.as_deref() {
+                approval = draft.exec.prompt(ui, code, cwd.as_deref()).map(|python| (python, cwd));
+            } else {
+                draft.exec.cancel_prompt();
+            }
+            return false;
+        }
         ui.weak(
             "Apply Cell keeps edits and results in the document · Esc discards unapplied changes",
         );
@@ -192,17 +210,13 @@ pub(crate) fn show(state: &mut VsrAppState, ctx: &egui::Context) {
         let edited = draft.edited.get_or_insert_with(|| source.clone());
         // Keep Interrupt reachable even for long cells or large output.
         if cell["cell_type"] == "code" {
-            draft.exec.controls(
-                ui,
-                edited,
-                doc.path.as_deref().and_then(|p| p.parent()).map(|p| p.to_owned()),
-            );
+            draft.exec.controls(ui, edited);
         }
         let height = ctx.screen_rect().height() - (ui.cursor().top() - top) - 100.;
         egui::ScrollArea::vertical().id_salt((id, index)).max_height(height.max(60.)).show(
             ui,
             |ui| {
-                draft.exec.show_error(ui);
+                draft.exec.show_status(ui);
                 if ui
                     .add_enabled(
                         !draft.exec.busy(),
@@ -256,7 +270,13 @@ pub(crate) fn show(state: &mut VsrAppState, ctx: &egui::Context) {
         draft.preview = Preview::default();
         draft.apply_error = false;
     }
-    if dialog.inner || dialog.should_close() {
+    let dismiss = escape || dialog.should_close();
+    if prompting && dismiss {
+        draft.exec.cancel_prompt();
+    } else if let (Some((python, cwd)), Some(code)) = (approval, draft.edited.as_deref()) {
+        draft.exec.approve(python, code, cwd);
+    }
+    if dialog.inner || (!prompting && dismiss) {
         state.overlay = Overlay::None;
     } else {
         draft.binding = Some(binding(state));

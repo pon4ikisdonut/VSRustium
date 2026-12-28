@@ -1,4 +1,5 @@
 use super::bridge::{Kernel, Request};
+use super::interpreter::Interpreter;
 use super::output::plain;
 use super::*;
 use base64ct::{Base64, Encoding};
@@ -67,6 +68,7 @@ fn bounds_and_invalid_data() {
 struct Notebook {
     ctx: egui::Context,
     state: VsrAppState,
+    screen: egui::Vec2,
     _profile: tempfile::TempDir,
 }
 
@@ -105,12 +107,12 @@ impl Notebook {
         state.active_doc_mut().unwrap().replace_all_text(&book.to_string());
         state.overlay = Overlay::Notebook;
         let ctx = egui::Context::default();
-        Self { ctx, state, _profile: temp }
+        Self { ctx, state, screen: egui::vec2(440., 560.), _profile: temp }
     }
 
     fn frame(&mut self, events: Vec<Event>) -> FullOutput {
         let input = egui::RawInput {
-            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(440., 560.))),
+            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, self.screen)),
             events,
             ..Default::default()
         };
@@ -134,6 +136,25 @@ impl Notebook {
 
     fn draft(&self) -> Draft {
         self.ctx.data(|d| d.get_temp(slot()).unwrap())
+    }
+
+    fn enter_python(&mut self, path: &str) {
+        self.click("Select Python");
+        self.frame(vec![]);
+        self.frame(vec![]);
+        self.frame(vec![Event::Paste(path.into())]);
+        self.click("Use Python");
+    }
+
+    fn escape(&mut self) {
+        self.frame(vec![Event::Key {
+            key: egui::Key::Escape,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        }]);
+        self.frame(vec![]);
     }
 
     fn mock(&mut self) -> Mock {
@@ -185,7 +206,7 @@ fn saved_png_is_painted_once_at_the_available_width_without_trusting_code() {
     assert!(label(&frame, "before").unwrap().y < label(&frame, "after").unwrap().y);
     assert!(notebook.draft().exec.kernel.is_none());
     notebook.click("Run Cell");
-    assert!(notebook.draft().exec.confirm && notebook.draft().exec.kernel.is_none());
+    assert!(notebook.draft().exec.prompt_open() && notebook.draft().exec.kernel.is_none());
     notebook.click("Cancel");
     notebook.click("Next");
     notebook.frame(vec![]);
@@ -244,13 +265,126 @@ fn failed_interrupt_and_document_changes_revoke_trust() {
     notebook.frame(vec![]);
     assert!(!notebook.draft().exec.busy() && notebook.draft().exec.kernel.is_none());
     notebook.click("Run Cell");
-    assert!(notebook.draft().exec.confirm);
+    assert!(notebook.draft().exec.prompt_open());
     notebook.click("Cancel");
     let mock = notebook.mock();
     notebook.state.active_doc_mut().unwrap().replace_all_text(r#"{"nbformat":4,"cells":[]}"#);
     notebook.frame(vec![]);
     assert!(notebook.draft().exec.kernel.is_none());
     assert!(matches!(mock.commands.try_recv(), Err(mpsc::TryRecvError::Disconnected)));
+}
+
+#[test]
+fn session_python_needs_separate_approval_and_preserves_unapplied_work() {
+    let mut notebook = Notebook::new(json!([]));
+    let original = notebook.state.active_doc().unwrap().buffer.text();
+    let mock = notebook.mock();
+    let mut draft = notebook.draft();
+    draft.edited = Some("print('unapplied')".into());
+    draft.exec.reply = Some(Arc::new(json!({"outputs":[], "execution_count":1})));
+    notebook.ctx.data_mut(|d| d.insert_temp(slot(), draft));
+    let frame = notebook.frame(vec![]);
+    assert!(label(&frame, "Select Python").is_none());
+    notebook.click("Shut Down Kernel");
+    assert!(matches!(mock.commands.try_recv(), Err(mpsc::TryRecvError::Disconnected)));
+    notebook.enter_python("relative/python");
+    assert!(notebook.draft().exec.prompt_open());
+    let frame = notebook.frame(vec![]);
+    assert!(label(&frame, "Enter an absolute path without quotes or arguments.").is_some());
+    notebook.escape();
+    assert!(!notebook.draft().exec.prompt_open());
+
+    let python = std::env::current_exe().unwrap();
+    notebook.enter_python(python.to_str().unwrap());
+    assert!(!notebook.draft().exec.prompt_open());
+    assert!(notebook.draft().exec.kernel.is_none());
+    notebook.click("Select Python");
+    notebook.click("Cancel");
+    notebook.click("Run Cell");
+    notebook.frame(vec![]);
+    let frame = notebook.frame(vec![]);
+    assert!(label(&frame, &format!("Python: {}", python.display())).is_some());
+    assert!(label(&frame, "print('unapplied')").is_some());
+    assert!(label(&frame, "Trust and Run Locally").is_some());
+    assert!(notebook.draft().exec.kernel.is_none());
+    notebook.escape();
+    let draft = notebook.draft();
+    assert!(!draft.exec.prompt_open());
+    assert_eq!(draft.edited.as_deref(), Some("print('unapplied')"));
+    assert!(draft.exec.reply.is_some());
+    assert_eq!(notebook.state.active_doc().unwrap().buffer.text(), original);
+    notebook.click("Apply Cell");
+    notebook.click("Next");
+    notebook.click("Run Cell");
+    notebook.frame(vec![]);
+    let frame = notebook.frame(vec![]);
+    assert!(label(&frame, &format!("Python: {}", python.display())).is_some());
+    notebook.click("Cancel");
+    notebook.click("Select Python");
+    notebook.click("Use Default");
+    assert!(!notebook.draft().exec.prompt_open());
+    let frame = notebook.frame(vec![]);
+    assert!(label(&frame, &format!("Session Python: {}", python.display())).is_none());
+    assert!(!notebook.state.active_doc().unwrap().buffer.text().contains("Session Python"));
+}
+
+#[test]
+fn narrow_review_keeps_cancel_reachable_and_document_replacement_clears_selection() {
+    let mut notebook = Notebook::new(json!([]));
+    notebook.screen = egui::vec2(300., 300.);
+    let python = std::env::current_exe().unwrap();
+    notebook.enter_python(python.to_str().unwrap());
+    assert!(!notebook.draft().exec.prompt_open());
+    notebook.click("Run Cell");
+    notebook.frame(vec![]);
+    notebook.frame(vec![]);
+    let frame = notebook.frame(vec![]);
+    let trust = label(&frame, "Trust and Run Locally").unwrap();
+    assert!(trust.y < notebook.screen.y);
+    notebook.click("Cancel");
+    assert!(!notebook.draft().exec.prompt_open());
+    notebook.click("Run Cell");
+    notebook
+        .state
+        .active_doc_mut()
+        .unwrap()
+        .replace_all_text(r#"{"nbformat":4,"cells":[{"cell_type":"code","source":"new"}]}"#);
+    notebook.frame(vec![]);
+    let draft = notebook.draft();
+    assert!(!draft.exec.prompt_open() && draft.exec.kernel.is_none());
+    assert_eq!(draft.edited.as_deref(), Some("new"));
+    let frame = notebook.frame(vec![]);
+    assert!(label(&frame, &format!("Session Python: {}", python.display())).is_none());
+}
+
+#[test]
+fn executable_replacement_after_review_prevents_start() {
+    let mut notebook = Notebook::new(json!([]));
+    let folder = tempfile::tempdir().unwrap();
+    let python = folder.path().join("Python 環境.exe");
+    std::fs::write(&python, b"fixture").unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&python, std::fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    notebook.enter_python(python.to_str().unwrap());
+    notebook.click("Run Cell");
+    std::fs::write(&python, b"changed fixture").unwrap();
+    notebook.click("Trust and Run Locally");
+    let start = Instant::now();
+    while notebook.draft().exec.kernel.is_some() {
+        assert!(start.elapsed() < Duration::from_secs(5));
+        notebook.frame(vec![]);
+        std::thread::yield_now();
+    }
+    let frame = notebook.frame(vec![]);
+    assert!(label(&frame, "Python changed or became unavailable. Select Python again.").is_some());
+    notebook.click("Run Cell");
+    notebook.frame(vec![]);
+    let frame = notebook.frame(vec![]);
+    assert!(label(&frame, "Trust and Run Locally").is_none());
+    notebook.click("Cancel");
 }
 
 fn receive(kernel: &Kernel) -> Value {
@@ -261,6 +395,7 @@ fn receive(kernel: &Kernel) -> Value {
 fn local_kernel_when_configured() {
     let Some(python) = std::env::var_os("VSRUSTIUM_TEST_JUPYTER_PYTHON") else { return };
     let folder = tempfile::tempdir().unwrap();
+    let python = Interpreter::check(std::path::Path::new(&python)).unwrap();
     let kernel = Kernel::start(python, Some(folder.path().to_owned()));
     let run = |id, source: &str| {
         kernel.input.send(Request::Run { id, source: source.into() }).unwrap();

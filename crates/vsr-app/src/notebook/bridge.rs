@@ -1,4 +1,5 @@
 //! Single-flight requests to the local, explicitly approved Jupyter bridge.
+use super::interpreter::{Interpreter, Selection};
 use super::MAX_CELL;
 use serde::Serialize;
 use serde_json::Value;
@@ -52,30 +53,17 @@ fn read_reply(reader: &mut impl BufRead) -> Result<Value, String> {
     Ok(reply)
 }
 
-fn interpreter(configured: Option<&Path>) -> Option<PathBuf> {
-    if let Some(path) = configured {
-        if !path.is_absolute() {
-            return None;
-        }
-        #[cfg(windows)]
-        if !path.extension()?.eq_ignore_ascii_case("exe") {
-            return None;
-        }
-        return vsr_lsp::find_in_path(path.to_str()?);
-    }
-    let candidates =
-        if cfg!(windows) { ["python.exe", "python3.exe"] } else { ["python3", "python"] };
-    candidates.into_iter().find_map(vsr_lsp::find_in_path)
-}
-
 impl Kernel {
-    pub(super) fn start(python: std::ffi::OsString, cwd: Option<std::path::PathBuf>) -> Self {
+    pub(super) fn start(python: Interpreter, cwd: Option<PathBuf>) -> Self {
         let (input, rx) = mpsc::sync_channel::<Request>(2);
         let (tx, results) = mpsc::sync_channel(1);
         std::thread::spawn(move || {
-            let Some(python) = interpreter(Some(Path::new(&python))) else {
-                let _ = tx.send(Err("The selected Python executable is unavailable.".to_owned()));
-                return;
+            let python = match python.recheck() {
+                Ok(path) => path,
+                Err(message) => {
+                    let _ = tx.send(Err(message.to_owned()));
+                    return;
+                }
             };
             let mut command = Command::new(python);
             #[cfg(windows)]
@@ -133,8 +121,7 @@ struct Running {
 #[derive(Clone, Default)]
 pub(super) struct Execution {
     pub(super) kernel: Option<Kernel>,
-    pub(super) confirm: bool,
-    executable: Option<PathBuf>,
+    selection: Selection,
     pub(super) reply: Option<Arc<Value>>,
     running: Option<Running>,
     sequence: u64,
@@ -148,8 +135,7 @@ impl Execution {
     }
 
     pub(super) fn leave_cell(&mut self) {
-        self.confirm = false;
-        self.executable = None;
+        self.selection.cancel();
         self.reply = None;
         self.error = None;
         self.notice = None;
@@ -160,7 +146,7 @@ impl Execution {
         self.running = None;
         self.error = Some(message);
         self.notice = None;
-        self.confirm = false;
+        self.selection.cancel();
     }
 
     fn run(&mut self, code: &str) {
@@ -220,12 +206,32 @@ impl Execution {
         }
     }
 
-    pub(super) fn controls(
+    pub(super) fn prompt_open(&self) -> bool {
+        self.selection.open()
+    }
+
+    pub(super) fn cancel_prompt(&mut self) {
+        self.selection.cancel();
+    }
+
+    pub(super) fn prompt(
         &mut self,
         ui: &mut egui::Ui,
         code: &str,
-        cwd: Option<std::path::PathBuf>,
-    ) {
+        cwd: Option<&Path>,
+    ) -> Option<Interpreter> {
+        self.selection.show(ui, code, cwd)
+    }
+
+    pub(super) fn approve(&mut self, python: Interpreter, code: &str, cwd: Option<PathBuf>) {
+        self.selection.cancel();
+        if self.kernel.is_none() && code.len() <= MAX_CELL {
+            self.kernel = Some(Kernel::start(python, cwd));
+            self.run(code);
+        }
+    }
+
+    pub(super) fn controls(&mut self, ui: &mut egui::Ui, code: &str) {
         let valid = code.len() <= MAX_CELL;
         ui.horizontal_wrapped(|ui| {
             if let Some(running) = self.running {
@@ -238,16 +244,20 @@ impl Execution {
                         self.interrupt();
                     }
                 }
-            } else if ui
-                .add_enabled(valid && !self.confirm, egui::Button::new("Run Cell"))
-                .clicked()
-            {
+            } else if ui.add_enabled(valid, egui::Button::new("Run Cell")).clicked() {
                 if self.kernel.is_some() {
                     self.run(code);
                 } else {
-                    let configured = std::env::var_os("VSRUSTIUM_JUPYTER_PYTHON");
-                    self.executable = interpreter(configured.as_deref().map(Path::new));
-                    self.confirm = true;
+                    self.selection.review();
+                }
+            }
+            if self.kernel.is_none() {
+                let button = ui.button("Select Python");
+                if button.clicked() {
+                    self.selection.choose();
+                }
+                if let Some(path) = self.selection.selected_path() {
+                    button.on_hover_text(path.display().to_string());
                 }
             }
             if self.kernel.is_some() && ui.button("Shut Down Kernel").clicked() {
@@ -259,38 +269,6 @@ impl Execution {
         if !valid {
             ui.colored_label(ui.visuals().error_fg_color, "Cell exceeds 128 KiB.");
         }
-        if self.confirm {
-            ui.colored_label(
-                ui.visuals().warn_fg_color,
-                "Only run notebooks you trust. Python code can access your files, network and credentials. This kernel remains active until you close the notebook editor.",
-            );
-            if let Some(python) = &self.executable {
-                ui.label(format!("Python: {python:?}"));
-                if let Some(folder) = &cwd {
-                    ui.label(format!("Working directory: {folder:?}"));
-                }
-            } else {
-                ui.label("Set VSRUSTIUM_JUPYTER_PYTHON to the absolute path of a Python executable with jupyter_client and ipykernel installed.");
-            }
-            ui.horizontal_wrapped(|ui| {
-                if ui
-                    .add_enabled(
-                        valid && self.executable.is_some(),
-                        egui::Button::new("Trust and Run Locally"),
-                    )
-                    .clicked()
-                {
-                    let Some(python) = self.executable.take() else { return };
-                    self.kernel = Some(Kernel::start(python.into_os_string(), cwd));
-                    self.confirm = false;
-                    self.run(code);
-                }
-                if ui.button("Cancel").clicked() {
-                    self.executable = None;
-                    self.confirm = false;
-                }
-            });
-        }
         if let Some(message) = self.notice {
             ui.weak(message);
         }
@@ -299,10 +277,18 @@ impl Execution {
         }
     }
 
-    pub(super) fn show_error(&self, ui: &mut egui::Ui) {
+    pub(super) fn show_status(&self, ui: &mut egui::Ui) {
+        if let Some(path) = self.selection.selected_path() {
+            ui.add(
+                egui::Label::new(
+                    egui::RichText::new(format!("Session Python: {}", path.display())).weak(),
+                )
+                .wrap(),
+            );
+        }
         if let Some(error) = &self.error {
             ui.colored_label(ui.visuals().error_fg_color, error);
-            ui.weak("Set VSRUSTIUM_JUPYTER_PYTHON to a Python interpreter with jupyter_client and ipykernel installed.");
+            ui.weak("Select a Python interpreter with jupyter_client and ipykernel installed.");
         }
     }
 }
@@ -311,14 +297,6 @@ impl Execution {
 mod tests {
     use super::*;
     use std::io::Cursor;
-
-    #[test]
-    fn explicit_kernel_path_must_be_absolute_and_executable() {
-        assert!(super::interpreter(Some(std::path::Path::new("python"))).is_none());
-        assert!(super::interpreter(Some(std::path::Path::new("./python"))).is_none());
-        let this = std::env::current_exe().unwrap();
-        assert_eq!(super::interpreter(Some(&this)), Some(this));
-    }
 
     #[test]
     fn bounded_framing_distinguishes_stale_cancel_and_incomplete_replies() {

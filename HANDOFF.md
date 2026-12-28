@@ -35,6 +35,8 @@ On [500fcf9](https://github.com/pon4ikisdonut/VSRustium/actions/runs/52254396600
 
 **Test history** — `testing/history.rs` keeps up to eight accepted runs with 1,024 details and 256 KiB of variable data per run. Counts cover the full report. Failures get priority. Compiler failures can include a short output excerpt. Timings cover whole runs. The workspace token clears old data on reopen, and adapter revocation drops extension runs. History rechecks the active root and source path before navigating. Run `cargo test --locked -p vsr-app testing::history` with the narrow egui tests.
 
+**Jupyter interpreter** — `notebook/interpreter.rs` holds the selected Python only in the open notebook. Preserve the selected path to keep virtual environments working. Check the target during selection, approval and startup. Stop the active kernel before changing Python. Exercise the chooser with a virtual environment and an invalid default, then run `VSRUSTIUM_TEST_JUPYTER_PYTHON=/absolute/path/to/python cargo test --locked -p vsr-app notebook::`. The interpreter metadata check cannot protect imports, other files in the environment or replacements after the final check.
+
 ## Issue fixes on dev
 
 [Changes after the 0.2.2 packaging update](https://github.com/pon4ikisdonut/VSRustium/compare/2fe4658...570e927e0ed4f55cdcbb33dcea802a4e029bd082) address the 18 reported issues #35 and #37–53. The public 0.2.2 packages predate these fixes. A reference here records the implementation and does not change the issue status.

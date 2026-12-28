@@ -94,6 +94,8 @@ Profiles, selective settings sync, and a limited extension test adapter API are 
 
 ### In development after 0.2.2
 
+**Choose Python for a notebook** — In the notebook editor choose **Select Python** and enter the absolute path to the Python executable in an environment with `jupyter_client` and `ipykernel`. On Windows use a local drive path to a `.exe` file. Choose **Use Python**, then **Run Cell**. Check the interpreter, working directory and code before **Trust and Run Locally**. Cancel returns to the cell. Use **Shut Down Kernel** before switching. **Use Default** restores `VSRUSTIUM_JUPYTER_PYTHON` or the PATH search. Closing the notebook editor forgets your selection.
+
 **Compare test runs** — After running tests, choose **History** in Test Explorer. Pick one of the last eight runs, search names or messages and filter failures. Choose a source location to open it in the active folder. Lines can move after edits. Counts cover the full report, with up to 1,024 saved details per run. History stays in memory across folder switches in the same workspace. Clear it from the panel or reopen the workspace.
 
 **Free a language server slot** — Run **Manage Language Server Trust** in the Command Palette. A server marked **Idle** has no open documents, including background tabs. Its own indexing may still be running. Use **Stop Idle** to free that slot without revoking trust. Reopening a matching file can restart the server. **Stop Local Servers** stops all local servers and revokes approval. Container sessions have separate controls.

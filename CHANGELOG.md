@@ -6,6 +6,7 @@ The [workflow score](docs/PARITY.md) remains **67.5%**. The fixes improve existi
 
 ### Workbench
 
+- Choose Python for one notebook session and review the interpreter, working directory and cell before starting a local kernel. Cancelling preserves unapplied edits.
 - Route Ctrl+Shift+X to Extensions when the desktop delivers it as Cut. Respect custom shortcuts, preserve ordinary clipboard actions and handle shifted copy in the terminal.
 - Review Node launches in the editor even when the desktop has no Zenity installation. Recheck approved files before replacing the current host.
 - Open History in Test Explorer to compare recent runs, search failures and revisit a recorded source line. The last eight runs stay in memory for the current workspace session.
