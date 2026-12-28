@@ -1,6 +1,6 @@
 # Repackage the verified Linux release without rebuilding Rust dependencies.
 pkgname=vsrustium
-pkgver=0.2.1
+pkgver=0.2.2
 pkgrel=1
 pkgdesc='Native Rust code editor with a VS Code-style workbench'
 url='https://github.com/pon4ikisdonut/VSRustium'
@@ -14,7 +14,7 @@ optdepends=('openssh: SSH terminal' 'sshfs: remote folders' 'nodejs: trusted Com
 options=('!strip' '!debug')
 source=("$url/releases/download/v$pkgver/vsrustium_${pkgver}_amd64.deb")
 noextract=("vsrustium_${pkgver}_amd64.deb")
-sha256sums=('e25bb5f05922ef025109fda3234e1d3a6e06e8f43835464a2044f952212d9ffa')
+sha256sums=('972acb6d1c04b6eabde961d886d6c4159af5c5776d756106eedf3d8481030917')
 
 package() {
     bsdtar -xOf "$srcdir/vsrustium_${pkgver}_amd64.deb" data.tar.gz |
