@@ -28,7 +28,7 @@ pub(in crate::testing) fn eligible(
     }
     if model.provider == Provider::Extension && !crate::testing::adapter::can_measure(model, state)
     {
-        return Err("Select an available extension adapter with a Coverage profile.");
+        return Err("Select tests supported by the active Coverage profile.");
     }
     if !model.tree.has_selection() {
         return Err("Select a discovered test or group first.");
@@ -43,7 +43,7 @@ pub(in crate::testing) struct Selection {
     pub ids: Vec<TestId>,
     pub locations: BTreeMap<String, (PathBuf, usize)>,
     pub node: Option<NodeSource>,
-    pub adapter_index: Option<Arc<crate::testing::adapter::Index>>,
+    pub adapter_index: Option<(Arc<crate::testing::adapter::Index>, u32)>,
 }
 
 // A group in the Node tree belongs to one entry file. Keep the full ID,
@@ -104,9 +104,17 @@ fn location<'a>(model: &'a Explorer, id: &TestId) -> Result<(&'a Path, usize), &
 }
 
 impl Selection {
+    fn selected(model: &Explorer) -> Vec<TestId> {
+        let mut ids = model.tree.selected_ids();
+        if model.provider == Provider::Extension {
+            ids.retain(|id| model.adapter.allows(id, true));
+        }
+        ids
+    }
+
     pub fn capture(model: &Explorer, state: &VsrAppState) -> Result<Self, &'static str> {
         eligible(model, state)?;
-        let ids = model.tree.selected_ids();
+        let ids = Self::selected(model);
         if ids.is_empty() {
             return Err("Select a discovered test or group first.");
         }
@@ -136,7 +144,11 @@ impl Selection {
             ids,
             locations,
             node,
-            adapter_index: model.adapter.index.clone(),
+            adapter_index: model
+                .adapter
+                .index
+                .clone()
+                .zip(model.adapter.profile(true).map(|p| p.serial)),
         })
     }
 
@@ -145,18 +157,19 @@ impl Selection {
             && self.provider == model.provider
             && self.python == model.python
             && eligible(model, state).is_ok()
-            && self.ids == model.tree.selected_ids()
+            && self.ids == Self::selected(model)
             && match &self.node {
                 Some(source) => {
                     self.provider == Provider::Node
                         && NodeSource::capture(model, &self.ids).as_ref() == Ok(source)
                 }
                 None if self.provider == Provider::Extension => {
-                    self.adapter_index
-                        .as_ref()
-                        .zip(model.adapter.index.as_ref())
-                        .is_some_and(|(before, now)| Arc::ptr_eq(before, now))
-                        && self.ids.iter().all(|id| model.tests.contains_key(id))
+                    self.adapter_index.as_ref().zip(model.adapter.index.as_ref()).is_some_and(
+                        |((before, serial), now)| {
+                            Arc::ptr_eq(before, now)
+                                && model.adapter.profile(true).is_some_and(|p| p.serial == *serial)
+                        },
+                    ) && self.ids.iter().all(|id| model.tests.contains_key(id))
                 }
                 None => {
                     self.provider.uses_python()

@@ -11,13 +11,17 @@ fn review(root: &Path) -> Review {
         controller: Arc::new(
             serde_json::from_value(json!({
                 "id":"math", "label":"Arithmetic", "serial":1,
-                "run":{"serial":2, "label":"Check"}
+                "profiles":[
+                    {"serial":2,"label":"Check","coverage":false,"isDefault":true},
+                    {"serial":3,"label":"Measure","coverage":true,"isDefault":false,"tag":"fast"}
+                ]
             }))
             .unwrap(),
         ),
         expected: BTreeMap::new(),
         sources: BTreeMap::new(),
         generation: None,
+        profile: None,
         coverage: false,
     }
 }
@@ -29,8 +33,45 @@ fn validate(plan: Review, value: Value) -> Result<Report> {
 fn entry(file: &Path) -> Value {
     json!({
         "ids":["suite","test"], "labels":["Group","Pass"], "status":"ready",
-        "source":{"path":file,"line":2}
+        "source":{"path":file,"line":2}, "profiles":[2,3]
     })
+}
+
+#[test]
+fn tagged_only_profiles_bind_to_serials_and_complete_test_paths() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let root = temp.path().canonicalize()?;
+    let registrations = json!({
+        "id":"runner","label":"Runner","serial":1,
+        "profiles":[
+            {"serial":2,"label":"Check","coverage":false,"isDefault":false,"tag":"slow"},
+            {"serial":3,"label":"Check","coverage":false,"isDefault":true,"tag":"fast"},
+            {"serial":4,"label":"Check","coverage":true,"isDefault":false,"tag":"fast"}
+        ]
+    });
+    let controller = Arc::new(serde_json::from_value::<Controller>(registrations)?);
+    let mut binding = Binding::new(controller.clone());
+    let mut plan = review(&root);
+    plan.controller = controller;
+    let report = validate(
+        plan,
+        json!({"generation":10, "items":[
+            {"ids":["one","x"],"labels":["Same","X"],"status":"ready","profiles":[3,4]},
+            {"ids":["two","x"],"labels":["Same","X"],"status":"ready","profiles":[2]},
+            {"ids":["three","x"],"labels":["Same","X"],"status":"ready","profiles":[]}
+        ]}),
+    )?;
+    binding.index = report.adapter_index;
+    assert_eq!(binding.profile(false).unwrap().serial, 3);
+    assert_eq!(binding.profile(true).unwrap().serial, 4);
+    assert_eq!(binding.count(false), 1);
+    assert_eq!(binding.count(true), 1);
+    for id in report.tests.keys() {
+        let Target::Extension { parents, .. } = &id.target else { unreachable!() };
+        assert_eq!(binding.allows(id, false), parents[0] == "one");
+        assert_eq!(binding.allows(id, true), parents[0] == "one");
+    }
+    Ok(())
 }
 
 #[test]
@@ -54,6 +95,10 @@ fn registration_limits_duplicates_and_unsafe_sources_are_rejected() -> Result<()
         ("ids", json!(["suite", "a\nb"])),
         ("ids", json!(["suite", "x".repeat(513)])),
         ("labels", json!(["suite", ""])),
+        ("profiles", json!([2, 2])),
+        ("profiles", json!([3])),
+        ("profiles", json!([2, 4])),
+        ("profiles", Value::Null),
         ("status", json!("passed")),
         ("source", json!({"path":file,"line":0})),
         ("source", json!({"path":file,"line":5})),
@@ -93,12 +138,14 @@ fn generation_exact_selection_and_line_coverage_are_independent_checks() -> Resu
         expected: BTreeMap::from([(id.clone(), Some(Source { path: file.clone(), line: 2 }))]),
         sources: index.sources.clone(),
         generation: Some(2),
+        profile: Some(3),
         coverage: true,
         ..review(&root)
     };
     let mut item = entry(&file);
+    item.as_object_mut().unwrap().remove("profiles");
     item["status"] = json!("passed");
-    let data = json!({"generation":2, "items":[item], "coverage":[
+    let data = json!({"generation":2, "profile":3, "items":[item], "coverage":[
         {"path":file,"lines":[[1,false],[1,true],[3,false]]}
     ]});
     let mut result = validate(plan(), data.clone())?;
@@ -108,6 +155,7 @@ fn generation_exact_selection_and_line_coverage_are_independent_checks() -> Resu
     assert!(panel.measured_file(Path::new("input")));
     for (pointer, replacement) in [
         ("/generation", json!(3)),
+        ("/profile", json!(2)),
         ("/items", json!([])),
         ("/items/0/ids/1", json!("other")),
         ("/items/0/source/line", json!(3)),

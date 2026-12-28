@@ -30,7 +30,8 @@ exports.activate = ({subscriptions}) => {
     mode = undefined;
   }
   function test(id, title, line) {
-    const item = controller.createTestItem(id, title, uri);
+    const item = controller.createTestItem(id, title, id === 'x' ? undefined : uri);
+    if (id === 'x') item.tags = [new v.TestTag('quick')];
     item.range = new v.Range(line, 0, line, 1);
     return item;
   }
@@ -39,8 +40,10 @@ exports.activate = ({subscriptions}) => {
     assert.equal(v.window.activeTextEditor, undefined);
     assert.equal(token.isCancellationRequested, false);
     if (mode === 'cancelRefresh') return pause(token);
+    if (mode === 'stale') mode = undefined;
     assert.equal(rows().length, 5);
     const first = controller.createTestItem('a/b', 'Arithmetic', uri);
+    first.tags = [new v.TestTag('math')];
     first.children.replace([
       test('x', 'Pass ' + ++refreshes, 1), test('y', 'Fail', 2), test('z', 'Skip', 3)
     ]);
@@ -62,8 +65,19 @@ exports.activate = ({subscriptions}) => {
     assert.equal(request.continuous, false);
     assert.equal(token.isCancellationRequested, false);
     assert.ok(request.include.length);
+    if (request.profile.tag?.id === 'quick') {
+      assert.ok(request.include.every(item => item.id === 'x' && !item.children.size));
+    }
+    if (request.profile.tag?.id === 'math') {
+      assert.ok(request.include.every(item => item.parent.id === 'a/b'));
+    }
     if (mode === 'hang') return new Promise(() => {});
     if (mode === 'throw') throw Error('Fixture profile error');
+    if (mode === 'stale') throw Error('Stale handler was called');
+    if (mode === 'renameDuringRun') {
+      mode = undefined;
+      request.include[0].label += ' updated';
+    }
     const run = controller.createTestRun(request);
     const text = rows(), visited = new Set();
     try {
@@ -110,6 +124,10 @@ exports.activate = ({subscriptions}) => {
       run.end();
     }
   }
+  const quick = () => controller.createRunProfile('Fast', v.TestRunProfileKind.Run, runProfile,
+    false, new v.TestTag('quick'));
+  let fast = quick();
+  controller.createRunProfile('Suite', v.TestRunProfileKind.Run, runProfile, false, new v.TestTag('math'));
   controller.createRunProfile('Check', v.TestRunProfileKind.Run, runProfile, true);
   const profile = controller.createRunProfile('Lines', v.TestRunProfileKind.Coverage, runProfile, true);
   profile.loadDetailedCoverage = async (run, file, token) => {
@@ -117,7 +135,26 @@ exports.activate = ({subscriptions}) => {
     if (mode === 'cancelDetails') await pause(token);
     return details.get(file);
   };
-  for (const action of ['throw', 'hang', 'dispose', 'change', 'cancelRefresh', 'cancelRun', 'cancelDetails']) {
+  const focused = controller.createRunProfile('Focus', v.TestRunProfileKind.Coverage, runProfile,
+    false, new v.TestTag('quick'));
+  focused.loadDetailedCoverage = profile.loadDetailedCoverage;
+  subscriptions.push(v.commands.registerCommand('fixture.relocate', () => {
+    controller.items.get('a/b').children.get('x').range = new v.Range(2, 0, 2, 1);
+    mode = 'stale';
+  }));
+  subscriptions.push(v.commands.registerCommand('fixture.relabel', () => {
+    controller.items.get('a/b').label = 'Changed suite';
+    mode = 'stale';
+  }));
+  subscriptions.push(v.commands.registerCommand('fixture.retag', () => {
+    controller.items.get('a/b').tags = [];
+  }));
+  subscriptions.push(v.commands.registerCommand('fixture.replace', () => {
+    fast.dispose();
+    fast = quick();
+  }));
+  for (const action of ['throw', 'hang', 'dispose', 'change', 'cancelRefresh', 'cancelRun',
+                        'cancelDetails', 'renameDuringRun']) {
     subscriptions.push(v.commands.registerCommand('fixture.' + action, () => {
       if (action === 'dispose') controller.dispose();
       else if (action === 'change') controller.items.replace([]);

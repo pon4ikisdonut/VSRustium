@@ -176,6 +176,108 @@ fn extension_tests_refresh_exact_ids_run_groups_failures_and_show_line_coverage(
 }
 
 #[test]
+fn tagged_profiles_filter_groups_coverage_and_reruns_without_changing_test_ids() -> Result<()> {
+    if std::env::var("VSRUSTIUM_TEST_NODE").as_deref() != Ok("1") {
+        return Ok(());
+    }
+    let mut live = Fixture::new()?;
+    live.click("Run · Check");
+    live.click("Fast · quick");
+    live.click("Arithmetic (3)");
+    live.click("Run Group");
+    live.wait();
+    {
+        let model = live.stored.lock().unwrap();
+        assert_eq!(model.output.trim(), "a/b → x");
+        assert_eq!(model.tests.len(), 5);
+        assert_eq!(model.tests.values().filter(|case| case.status == Status::Ready).count(), 4);
+    }
+    live.click("Run All");
+    live.wait();
+    let both = live.stored.lock().unwrap().output.clone();
+    assert_eq!(both.lines().collect::<Vec<_>>(), ["a → x", "a/b → x"]);
+    live.command("fixture.cancelRun");
+    live.click("Rerun");
+    live.click("Cancel");
+    live.wait();
+    assert_eq!(live.stored.lock().unwrap().status, "Cancelled");
+    live.click("Rerun");
+    live.wait();
+    assert_eq!(live.stored.lock().unwrap().output, format!("Observed cancelRun\r\n{both}"));
+    live.click("Fail");
+    live.click("Run Selected");
+    assert!(!adapters::busy(&live.state));
+    live.click("Arithmetic (3)");
+    let old = coverage::Selection::capture(&live.stored.lock().unwrap(), &live.state)
+        .map_err(anyhow::Error::msg)?;
+    live.click("Coverage · Lines");
+    live.click("Focus · quick");
+    {
+        let model = live.stored.lock().unwrap();
+        assert!(!old.current(&model, &live.state));
+        assert!(model.last.is_none());
+    }
+    live.click("Run with Coverage");
+    live.wait();
+    {
+        let model = live.stored.lock().unwrap();
+        assert_eq!(model.output.trim(), "a/b → x");
+        assert!(model.coverage.measured_file(Path::new(FILE)));
+        assert_eq!(model.tests.len(), 5);
+    }
+    live.click("Run · Fast · quick");
+    live.click("Suite · math");
+    live.click("Run All");
+    live.wait();
+    assert_eq!(
+        live.stored.lock().unwrap().output.lines().collect::<Vec<_>>(),
+        ["a/b → x", "a/b → y", "a/b → z"]
+    );
+    live.click("Rerun Failed");
+    live.wait();
+    assert_eq!(live.stored.lock().unwrap().output.trim(), "a/b → y");
+    live.command("fixture.retag");
+    live.click("Run All");
+    live.wait();
+    assert!(live.stored.lock().unwrap().output.contains("Test tags changed"));
+    live.command("fixture.replace");
+    let model = live.stored.lock().unwrap();
+    assert!(!model.trusted && model.tests.is_empty() && model.history.is_empty());
+    Ok(())
+}
+
+#[test]
+fn changed_test_location_and_labels_require_rediscovery() -> Result<()> {
+    if std::env::var("VSRUSTIUM_TEST_NODE").as_deref() != Ok("1") {
+        return Ok(());
+    }
+    let mut live = Fixture::new()?;
+    for (command, reason) in [
+        ("fixture.relocate", "Test location changed"),
+        ("fixture.relabel", "labels changed"),
+        ("fixture.renameDuringRun", "labels changed"),
+    ] {
+        live.command(command);
+        live.click("Run All");
+        live.wait();
+        {
+            let model = live.stored.lock().unwrap();
+            assert!(model.output.contains(reason), "{command}: {}", model.output);
+            assert!(model.tests.values().all(|case| case.status == Status::Ready));
+            assert!(live.state.workspace_diagnostics.is_empty());
+        }
+        live.click("Discover");
+        live.wait();
+    }
+    live.click("Run All");
+    live.wait();
+    let model = live.stored.lock().unwrap();
+    assert_eq!(model.status, "Failed", "{}", model.output);
+    assert_eq!(model.tests.values().filter(|case| case.source.is_some()).count(), 5);
+    Ok(())
+}
+
+#[test]
 fn extension_cooperative_cancel_keeps_host_and_drops_incomplete_results() -> Result<()> {
     if std::env::var("VSRUSTIUM_TEST_NODE").as_deref() != Ok("1") {
         return Ok(());

@@ -466,10 +466,8 @@ impl Explorer {
         }
         if self.provider == Provider::Extension && matches!(action, Action::Discover) {
             self.adapter.index = report.adapter_index;
-            if matches!(&self.last, Some(Action::Selected(ids)) if ids.iter().any(|id| !report.tests.contains_key(id)))
-            {
-                self.last = None;
-            }
+            // Same IDs can now belong to different tagged profiles.
+            self.last = None;
         }
         let selected = match action {
             Action::Selected(ids) => Some(ids),
@@ -492,7 +490,9 @@ impl Explorer {
                 self.tests.insert(id.clone(), case);
             }
             // Rerun repeats the IDs. Only the explicit coverage action measures them.
-            self.last = Some(Action::Selected(ids));
+            self.last = (self.provider != Provider::Extension
+                || ids.iter().all(|id| self.adapter.allows(id, false)))
+            .then_some(Action::Selected(ids));
         } else {
             self.tests = report.tests;
         }
@@ -652,8 +652,9 @@ fn actions(ui: &mut Ui, state: &mut VsrAppState, model: &mut Explorer) {
         }
         let group = model.tree.has_selection() && model.tree.selected_test().is_none();
         let label = if group { "Run Group" } else { "Run Selected" };
+        let matches_profile = !extension || model.adapter.any(model.tree.selected_ids().iter(), false);
         if ui
-            .add_enabled(enabled && model.tree.has_selection(), Button::new(label))
+            .add_enabled(enabled && model.tree.has_selection() && matches_profile, Button::new(label))
             .on_hover_text("Run the selected test or the matching tests in the selected group")
             .clicked()
         {
@@ -681,8 +682,9 @@ fn actions(ui: &mut Ui, state: &mut VsrAppState, model: &mut Explorer) {
             action = model.last.clone();
         }
         if ui
-            .add_enabled(enabled && !model.tree.failed.is_empty(), Button::new("Rerun Failed"))
-            .on_hover_text("Rerun every failed test, including filtered tests")
+            .add_enabled(enabled && !model.tree.failed.is_empty()
+                && (!extension || model.adapter.any(model.tree.failed.iter(), false)), Button::new("Rerun Failed"))
+            .on_hover_text("Rerun failed tests supported by this profile, including hidden tests")
             .clicked()
         {
             action = Some(Action::Selected(model.tree.failed.clone()));

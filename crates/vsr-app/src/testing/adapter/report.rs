@@ -14,12 +14,14 @@ pub(super) struct Review {
     pub expected: BTreeMap<TestId, Option<Source>>,
     pub sources: BTreeMap<PathBuf, String>,
     pub generation: Option<u32>,
+    pub profile: Option<u32>,
     pub coverage: bool,
 }
 
 #[derive(Deserialize)]
 pub(crate) struct Response {
     generation: u32,
+    profile: Option<u32>,
     items: Vec<Entry>,
     #[serde(default)]
     output: String,
@@ -32,6 +34,7 @@ pub(crate) struct Response {
 struct Entry {
     ids: Vec<String>,
     labels: Vec<String>,
+    profiles: Option<Vec<u32>>,
     #[serde(flatten)]
     case: Case,
 }
@@ -50,15 +53,21 @@ impl Review {
             "Tests changed. Discover again."
         );
         ensure!(
+            self.profile == response.profile && discover == self.profile.is_none(),
+            "Unexpected test profile"
+        );
+        ensure!(
             response.items.len() <= 2048 && response.output.len() <= 512 * 1024,
             "Adapter results exceed 2048 tests or 512 KiB of output"
         );
         let mut sources = Sources::new(&self.root)?;
         let mut checked = BTreeMap::new();
+        let mut allowed = BTreeMap::new();
+        let mut counts = BTreeMap::new();
         let mut report = Report { output: response.output, ..Report::default() };
         let controller: Arc<str> = self.controller.id.as_str().into();
         let mut budget = 3 * 1024 * 1024usize;
-        for Entry { mut ids, mut labels, mut case } in response.items {
+        for Entry { mut ids, mut labels, mut case, profiles } in response.items {
             ensure!(!cancelled(), "Cancelled");
             ensure!(
                 (1..=16).contains(&ids.len()) && ids.len() == labels.len(),
@@ -102,7 +111,29 @@ impl Review {
             }
             if discover {
                 ensure!(case.status == Status::Ready, "Unexpected run during discovery");
+                let mut profiles = profiles.context("Missing profile list")?;
+                ensure!(profiles.len() <= self.controller.profiles.len(), "Too many test profiles");
+                profiles.sort_unstable();
+                ensure!(
+                    !profiles.windows(2).any(|p| p[0] == p[1])
+                        && profiles.iter().all(|serial| self
+                            .controller
+                            .profiles
+                            .iter()
+                            .any(|p| p.serial == *serial))
+                        && self
+                            .controller
+                            .profiles
+                            .iter()
+                            .all(|p| p.tag.is_some() || profiles.contains(&p.serial)),
+                    "Invalid profile list"
+                );
+                for serial in &profiles {
+                    *counts.entry(*serial).or_default() += 1;
+                }
+                allowed.insert(id.clone(), profiles);
             } else {
+                ensure!(profiles.is_none(), "Unexpected profile list during run");
                 let expected =
                     self.expected.remove(&id).context("Unexpected adapter test result")?;
                 ensure!(case.source == expected, "Test location changed. Discover again.");
@@ -114,8 +145,12 @@ impl Review {
         }
         ensure!(self.expected.is_empty(), "Incomplete adapter results");
         if discover {
-            report.adapter_index =
-                Some(Arc::new(Index { generation: response.generation, sources: checked }));
+            report.adapter_index = Some(Arc::new(Index {
+                generation: response.generation,
+                sources: checked,
+                allowed,
+                counts,
+            }));
         } else {
             ensure!(
                 checked == self.sources,

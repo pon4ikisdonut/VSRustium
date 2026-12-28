@@ -80,10 +80,12 @@ async function runTests(controller, profile, catalog, input, source, token) {
   for (const ids of input.include) {
     const match = catalog.entries.get(JSON.stringify(ids));
     if (!match || selected.has(match.item)) throw Error('Unknown or duplicate test. Discover again.');
+    if (!match.entry.profiles.includes(profile.serial)) throw Error('Test excluded by this profile.');
     let attached = controller;
     for (const key of ids) attached = (attached.items || attached.children).get(key);
     if (attached !== match.item || attached.children.size) throw Error('Test moved. Discover again.');
-    selected.set(match.item, {...match.entry});
+    const {ids:chain, labels, source:location} = match.entry;
+    selected.set(match.item, {ids:chain, labels, source:location, status:'ready'});
     for (let p = match.item.parent; p; p = p.parent) parents.add(p);
   }
   if (!selected.size) throw Error('Empty test selection');
@@ -143,7 +145,8 @@ async function runTests(controller, profile, catalog, input, source, token) {
     await profile.runHandler(request, token);
     if (token.isCancellationRequested) throw Error('Test run cancelled');
     if (!task.run || !ended) throw Error('The profile must finish its test run before returning');
-    const response = {generation:catalog.generation, items:[...selected.values()], output:display(output)};
+    const response = {generation:catalog.generation, profile:profile.serial,
+      items:[...selected.values()], output:display(output)};
     if (input.action === 'coverage') {
       try { response.coverage = await readCoverage(files, profile, task.run, token); }
       catch (error) { response.coverageError = short(error); }

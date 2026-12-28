@@ -13,6 +13,10 @@ use vsr_core::NotificationLevel;
 pub(crate) struct Profile {
     pub serial: u32,
     pub label: String,
+    pub coverage: bool,
+    #[serde(rename = "isDefault")]
+    pub is_default: bool,
+    pub tag: Option<String>,
 }
 
 #[derive(Debug, Deserialize, PartialEq, Eq)]
@@ -20,8 +24,7 @@ pub(crate) struct Controller {
     pub id: String,
     pub label: String,
     serial: u32,
-    pub run: Option<Profile>,
-    pub coverage: Option<Profile>,
+    pub profiles: Vec<Profile>,
 }
 
 pub(super) fn update(host: &mut Host, registrations: Vec<Controller>) -> Result<()> {
@@ -31,10 +34,17 @@ pub(super) fn update(host: &mut Host, registrations: Vec<Controller>) -> Result<
     ensure!(registrations.len() <= 16, "Too many extension test controllers");
     let mut active: Vec<Arc<Controller>> = Vec::new();
     for item in registrations {
+        let mut serials = std::collections::BTreeSet::new();
         ensure!(
             valid(&item.id)
                 && valid(&item.label)
-                && item.run.iter().chain(&item.coverage).all(|p| valid(&p.label))
+                && item.profiles.len() <= 32
+                && item.profiles.iter().all(|p| {
+                    p.serial > 0
+                        && serials.insert(p.serial)
+                        && valid(&p.label)
+                        && p.tag.as_deref().is_none_or(valid)
+                })
                 && !active.iter().any(|other| other.id == item.id || other.serial == item.serial),
             "Invalid or duplicate extension test controller"
         );
@@ -136,4 +146,24 @@ pub(crate) fn approve_fixture(state: &mut VsrAppState, directory: &std::path::Pa
     let scope = super::Scope::capture(state).map_err(anyhow::Error::msg)?;
     super::Launch::prepare(&state.paths.data_dir, directory.to_owned(), Some(&scope), None)?
         .start_approved(state)
+}
+
+#[cfg(test)]
+#[test]
+fn profile_registry_rejects_duplicate_serials_bad_tags_and_excess_entries() -> Result<()> {
+    let mut host = Host::default();
+    let row = |serial: u32| json!({"serial":serial,"label":"Run","coverage":false,"isDefault":false,"tag":"fast"});
+    let mut controller =
+        json!({"id":"tests","label":"Tests","serial":1,"profiles":[row(2), row(3)]});
+    update(&mut host, vec![serde_json::from_value(controller.clone())?])?;
+    let previous = host.controllers[0].clone();
+    for (field, invalid) in [("serial", json!(2)), ("tag", json!("bad\nvalue"))] {
+        let mut changed = controller.clone();
+        changed["profiles"][1][field] = invalid;
+        assert!(update(&mut host, vec![serde_json::from_value(changed)?]).is_err());
+    }
+    controller["profiles"] = (2..35).map(row).collect::<Vec<_>>().into();
+    assert!(update(&mut host, vec![serde_json::from_value(controller)?]).is_err());
+    assert!(Arc::ptr_eq(&previous, &host.controllers[0]));
+    Ok(())
 }

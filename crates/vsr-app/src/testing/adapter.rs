@@ -1,5 +1,6 @@
 //! An explicit provider, independent from every local or container runner.
 //! No watch event, activation event or paint can ask it to discover or run.
+mod profiles;
 mod report;
 mod sources;
 #[cfg(test)]
@@ -23,6 +24,8 @@ use tokio::sync::oneshot;
 #[derive(Default)]
 pub(super) struct Binding {
     controller: Option<Arc<Controller>>,
+    run: Option<u32>,
+    coverage: Option<u32>,
     pub index: Option<Arc<Index>>,
 }
 
@@ -31,6 +34,8 @@ pub(super) struct Binding {
 pub(super) struct Index {
     generation: u32,
     sources: BTreeMap<PathBuf, String>,
+    allowed: BTreeMap<super::TestId, Vec<u32>>,
+    counts: BTreeMap<u32, usize>,
 }
 
 impl Binding {
@@ -78,7 +83,7 @@ pub(super) fn settings(ui: &mut Ui, state: &mut VsrAppState, model: &mut Explore
     if !model.adapter.controller.as_ref().is_some_and(|c| Arc::ptr_eq(c, &controller)) {
         *model = Explorer {
             provider: Provider::Extension,
-            adapter: Binding { controller: Some(controller.clone()), ..Binding::default() },
+            adapter: Binding::new(controller.clone()),
             auto: super::auto::Auto::new(model.auto.enabled),
             history: std::mem::take(&mut model.history),
             ..Explorer::new(model.root.clone())
@@ -87,14 +92,7 @@ pub(super) fn settings(ui: &mut Ui, state: &mut VsrAppState, model: &mut Explore
     }
     let owner = state.host.owner.as_deref().unwrap_or("Local extension");
     ui.weak(format!("{owner} · {}", controller.id));
-    if let Some(run) = &controller.run {
-        ui.label(format!("Run · {}", run.label));
-    } else {
-        ui.weak("No untagged Run profile.");
-    }
-    if let Some(coverage) = &controller.coverage {
-        ui.label(format!("Coverage · {}", coverage.label));
-    }
+    profiles::settings(ui, model, state, &controller);
     ui.checkbox(
         &mut model.trusted,
         "I trust this folder and adapter. Discovery and tests can run project code.",
@@ -120,11 +118,11 @@ fn ready(model: &Explorer, state: &VsrAppState) -> bool {
 }
 
 pub(super) fn can_run(model: &Explorer, state: &VsrAppState) -> bool {
-    ready(model, state) && model.adapter.controller.as_ref().is_some_and(|c| c.run.is_some())
+    ready(model, state) && model.adapter.count(false) > 0
 }
 
 pub(super) fn can_measure(model: &Explorer, state: &VsrAppState) -> bool {
-    ready(model, state) && model.adapter.controller.as_ref().is_some_and(|c| c.coverage.is_some())
+    ready(model, state) && model.adapter.any(model.tree.selected_ids().iter(), true)
 }
 
 pub(crate) struct Job {
@@ -171,7 +169,7 @@ impl Job {
     }
 }
 
-fn submit(model: &Explorer, state: &mut VsrAppState, action: Action) -> Result<Pending> {
+fn submit(model: &Explorer, state: &mut VsrAppState, mut action: Action) -> Result<Pending> {
     ensure!(can_discover(model, state), "Choose and trust an available test controller first.");
     let controller = model.adapter.controller.as_ref().context("Missing test controller")?;
     let mut review = Review {
@@ -180,11 +178,12 @@ fn submit(model: &Explorer, state: &mut VsrAppState, action: Action) -> Result<P
         expected: BTreeMap::new(),
         sources: BTreeMap::new(),
         generation: None,
+        profile: None,
         coverage: false,
     };
     let mut input = json!({"action":"discover"});
     if !matches!(action, Action::Discover) {
-        let ids = match &action {
+        let mut ids = match &action {
             Action::All => model.tests.keys().cloned().collect(),
             Action::Selected(ids) => ids.clone(),
             Action::Coverage(selection) => {
@@ -196,9 +195,18 @@ fn submit(model: &Explorer, state: &mut VsrAppState, action: Action) -> Result<P
         };
         ensure!(!ids.is_empty() && ids.len() <= 2048, "Select 1–2048 tests.");
         ensure!(ready(model, state), "Tests changed. Discover again.");
-        let profile = if review.coverage { &controller.coverage } else { &controller.run };
-        let profile = profile.as_ref().context("This adapter has no matching test profile.")?;
+        let profile = model
+            .adapter
+            .profile(review.coverage)
+            .context("This adapter has no matching test profile.")?;
+        review.profile = Some(profile.serial);
         let index = model.adapter.index.as_ref().context("Discover tests first.")?;
+        ensure!(
+            ids.iter().all(|id| index.allowed.contains_key(id)),
+            "Unknown test. Discover again."
+        );
+        ids.retain(|id| model.adapter.allows(id, review.coverage));
+        ensure!(!ids.is_empty(), "No tests match the selected profile.");
         review.generation = Some(index.generation);
         let mut include = Vec::with_capacity(ids.len());
         for id in &ids {
@@ -223,6 +231,11 @@ fn submit(model: &Explorer, state: &mut VsrAppState, action: Action) -> Result<P
         input = json!({"action":if review.coverage {"coverage"} else {"run"},
             "generation":review.generation, "profile":profile.serial, "include":include,
             "sources":review.sources});
+        // A tagged Run All only updates matching leaves. Keep the other cases
+        // and their IDs in the tree. Rerun repeats this exact filtered set.
+        if !review.coverage && (!matches!(action, Action::All) || ids.len() != model.tests.len()) {
+            action = Action::Selected(ids);
+        }
     }
     let (cancel, signal) = oneshot::channel();
     let (tx, result) = oneshot::channel();
