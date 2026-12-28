@@ -82,6 +82,8 @@ The goal is a fast native Rust editor for everyday use with familiar VS Code wor
 
 ## P2 — Daily use and remaining parity
 
+- [x] Review Amend requests, keep global shortcuts out of modal dialogs and bound console history.
+
 - [x] Verify multiline Unicode rename previews, snippet budgets and Sticky Scroll on large files.
 
 - [x] Require SSHFS link containment and refuse redirected paths when discarding untracked files.

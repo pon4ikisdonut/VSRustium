@@ -103,6 +103,36 @@ pub fn show(state: &mut VsrAppState, ctx: &Context) {
         Overlay::ConfirmCloseTab { tab_id, remaining } => {
             show_confirm_close_tab(state, ctx, tab_id, remaining);
         }
+        Overlay::ConfirmAmend { root, message } => {
+            let repo = &state.git.current;
+            if repo.root.as_ref() != Some(&root)
+                || !repo.amend
+                || repo.commit_message.trim() != message.as_deref().unwrap_or_default()
+            {
+                state.overlay = Overlay::None;
+                state.toast(
+                    NotificationLevel::Warning,
+                    "Git selection changed. Review the commit again.",
+                );
+                return;
+            }
+            let prompt = format!(
+                "Amend the last commit in {}? This rewrites the current commit and changes its ID.",
+                root.display()
+            );
+            if let Some(confirmed) = super::sidebar::confirmation_modal(
+                ctx,
+                egui::Id::new("confirm_amend"),
+                &state.palette,
+                "Amend",
+                &prompt,
+            ) {
+                state.overlay = Overlay::None;
+                if confirmed {
+                    crate::actions::spawn_git_op(state, crate::actions::GitOp::Amend(message));
+                }
+            }
+        }
         Overlay::ConfirmQuit => {
             show_confirm_quit(state, ctx);
         }

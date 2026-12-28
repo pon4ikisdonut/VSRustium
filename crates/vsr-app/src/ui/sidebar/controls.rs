@@ -26,7 +26,17 @@ pub(super) fn popup(ui: &Ui, button: &Response, contents: impl FnOnce(&mut Ui)) 
 }
 
 pub(super) fn confirmation(ui: &Ui, p: &ThemePalette, action: &str, message: &str) -> Option<bool> {
-    let dialog = egui::Modal::new(ui.id().with(action)).show(ui.ctx(), |ui| {
+    confirmation_modal(ui.ctx(), ui.id().with(action), p, action, message)
+}
+
+pub(in crate::ui) fn confirmation_modal(
+    ctx: &egui::Context,
+    id: egui::Id,
+    p: &ThemePalette,
+    action: &str,
+    message: &str,
+) -> Option<bool> {
+    let dialog = egui::Modal::new(id).show(ctx, |ui| {
         ui.set_width((ui.ctx().screen_rect().width() - 70.0).clamp(170.0, 360.0));
         ui.add_space(8.0);
         ui.label(RichText::new(message).size(14.0).color(p.foreground));
@@ -118,6 +128,7 @@ mod tests {
                 .default_width(170.0)
                 .show(ctx, |ui| super::super::show(app, ui));
             assert_eq!(panel.response.rect.width(), 170.0);
+            crate::ui::overlays::show(app, ctx);
         })
     }
 
@@ -240,6 +251,13 @@ mod tests {
         assert_eq!(app.git.current.commit_message, "update");
         let amend = label_center(&ctx, &mut app, "Amend");
         click(&ctx, &mut app, amend);
+        assert_eq!(
+            app.overlay,
+            crate::state::Overlay::ConfirmAmend {
+                root: "repo".into(),
+                message: Some("update".into()),
+            }
+        );
         assert!(ctx.memory(|m| m.top_modal_layer().is_some()));
         assert_eq!(app.git.current.commit_message, "update");
     }

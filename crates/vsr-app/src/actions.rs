@@ -476,8 +476,12 @@ pub fn execute_command(state: &mut VsrAppState, ctx: &Context, command_id: &str)
         "git.commit" => {
             let msg = state.git.current.commit_message.trim().to_owned();
             if state.git.current.amend {
-                let opt = if msg.is_empty() { None } else { Some(msg) };
-                spawn_git_op(state, GitOp::Amend(opt));
+                if let Some(root) = state.git.current.root.clone() {
+                    let message = (!msg.is_empty()).then_some(msg);
+                    open_overlay(state, Overlay::ConfirmAmend { root, message });
+                } else {
+                    state.toast(NotificationLevel::Warning, "Select a Git repository first");
+                }
             } else if msg.is_empty() {
                 state.toast(NotificationLevel::Warning, "Enter a commit message first");
             } else {

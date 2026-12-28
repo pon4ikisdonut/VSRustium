@@ -18,7 +18,7 @@ struct SourceView {
     hide_staged: bool,
     hide_changes: bool,
     hide_conflicts: bool,
-    confirm: Option<GitOp>,
+    confirm_discard: Option<String>,
 }
 
 pub(super) fn show_source_control(state: &mut VsrAppState, ui: &mut Ui) {
@@ -50,7 +50,7 @@ pub(super) fn show_source_control(state: &mut VsrAppState, ui: &mut Ui) {
         }
     });
     if state.git.multiple() && select_repository(ui, state) {
-        view.confirm = None;
+        view.confirm_discard = None;
         ui.data_mut(|d| d.insert_temp(id, view));
         ui.ctx().request_repaint();
         return;
@@ -77,7 +77,7 @@ pub(super) fn show_source_control(state: &mut VsrAppState, ui: &mut Ui) {
     };
 
     if stash::show(ui, state) {
-        view.confirm = None;
+        view.confirm_discard = None;
         ui.data_mut(|d| d.insert_temp(id, view));
         return;
     }
@@ -140,8 +140,8 @@ pub(super) fn show_source_control(state: &mut VsrAppState, ui: &mut Ui) {
             }
         });
         if let Some(op) = pending {
-            if matches!(op, GitOp::Discard(_)) {
-                view.confirm = Some(op);
+            if let GitOp::Discard(path) = op {
+                view.confirm_discard = Some(path);
             } else {
                 spawn_git_op(state, op);
             }
@@ -160,10 +160,7 @@ pub(super) fn show_source_control(state: &mut VsrAppState, ui: &mut Ui) {
     }
 
     if commit {
-        if state.git.current.amend {
-            let msg = state.git.current.commit_message.trim();
-            view.confirm = Some(GitOp::Amend((!msg.is_empty()).then(|| msg.to_owned())));
-        } else if state.git.current.commit_message.trim().is_empty() {
+        if !state.git.current.amend && state.git.current.commit_message.trim().is_empty() {
             view.collapsed = false;
             ui.memory_mut(|m| m.request_focus(message_id));
             controls::take_keyboard(state);
@@ -171,24 +168,14 @@ pub(super) fn show_source_control(state: &mut VsrAppState, ui: &mut Ui) {
             execute_command(state, ui.ctx(), "git.commit");
         }
     }
-    if let Some(op) = &view.confirm {
+    if let Some(path) = &view.confirm_discard {
         controls::take_keyboard(state);
-        let (action, message) = match op {
-            GitOp::Discard(path) => (
-                "Discard Changes",
-                format!("Discard the unstaged changes in “{path}”? This cannot be undone."),
-            ),
-            _ => (
-                "Amend",
-                "Amend the last commit? This rewrites the current commit and changes its ID."
-                    .to_owned(),
-            ),
-        };
-        if let Some(confirmed) = controls::confirmation(ui, &p, action, &message) {
+        let message = format!("Discard the unstaged changes in “{path}”? This cannot be undone.");
+        if let Some(confirmed) = controls::confirmation(ui, &p, "Discard Changes", &message) {
             if confirmed {
-                spawn_git_op(state, op.clone());
+                spawn_git_op(state, GitOp::Discard(path.clone()));
             }
-            view.confirm = None;
+            view.confirm_discard = None;
         }
     }
     ui.data_mut(|d| d.insert_temp(id, view));

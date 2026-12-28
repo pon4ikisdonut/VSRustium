@@ -864,6 +864,7 @@ fn show_timeline(state: &VsrAppState, ui: &mut Ui) {
 }
 
 mod controls;
+pub(super) use controls::confirmation_modal;
 mod debug;
 mod extensions;
 mod search;

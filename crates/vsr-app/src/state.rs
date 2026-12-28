@@ -35,6 +35,8 @@ use crate::snippets::{
 use crate::theme::ThemePalette;
 
 pub(crate) mod breakpoints;
+mod debug_console;
+pub use debug_console::DebugConsole;
 mod rename;
 mod saving;
 mod split;
@@ -105,6 +107,10 @@ pub enum Overlay {
     ConfirmCloseTab {
         tab_id: u64,
         remaining: Vec<u64>,
+    },
+    ConfirmAmend {
+        root: PathBuf,
+        message: Option<String>,
     },
     ConfirmQuit,
     ConfirmWorkspace,
@@ -602,7 +608,7 @@ pub struct DebugPanelState {
     pub args_text: String,
     pub status_message: String,
     pub running: bool,
-    pub console_lines: Vec<String>,
+    pub console_lines: DebugConsole,
     /// Current REPL input text in the Debug Console.
     pub console_input: String,
     /// DAP session lifecycle state.
@@ -906,11 +912,13 @@ impl VsrAppState {
         let debug = DebugPanelState {
             selected_adapter: detect_default_dap_adapter(),
             status_message: "Idle — DAP session ready".to_owned(),
-            console_lines: vec![
+            console_lines: [
                 "VSRustium Debug Console (live DAP)".to_owned(),
                 "Select a launch configuration or enter a program path in Run and Debug."
                     .to_owned(),
-            ],
+            ]
+            .into_iter()
+            .collect(),
             ..DebugPanelState::default()
         };
 
@@ -3653,7 +3661,7 @@ impl VsrAppState {
                         }
                         "output" if event.body["category"] != "telemetry" => {
                             if let Some(output) = event.body["output"].as_str() {
-                                self.debug.console_lines.extend(output.lines().map(str::to_owned));
+                                self.debug.console_lines.append_output(output);
                             }
                         }
                         _ => {}
@@ -4883,7 +4891,7 @@ mod tests {
         let lines_before = state.debug.console_lines.len();
         state.debug_control("continue");
         assert_eq!(state.debug.console_lines.len(), lines_before + 1);
-        assert!(state.debug.console_lines.last().is_some_and(|l| l.contains("No thread selected")));
+        assert!(state.debug.console_lines.back().is_some_and(|l| l.contains("No thread selected")));
     }
 
     #[test]

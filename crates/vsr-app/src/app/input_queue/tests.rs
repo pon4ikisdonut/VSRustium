@@ -398,3 +398,107 @@ fn batched_close_waits_for_edits_and_prompts_when_hot_exit_is_disabled() -> anyh
     assert!(!app.state.should_quit);
     Ok(())
 }
+
+#[test]
+fn native_confirmation_without_overlay_keeps_global_shortcuts_out() -> anyhow::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let (mut app, ctx) = editing_app(dir.path())?;
+    let count = app.state.tabs.len();
+    let modal = |ctx: &egui::Context| {
+        egui::Modal::new(egui::Id::new("sidebar-confirm")).show(ctx, |ui| {
+            ui.label("Review workspace changes");
+        });
+    };
+    let _ = ctx.run(Default::default(), modal);
+    let input =
+        egui::RawInput { events: vec![shortcut(Key::P), shortcut(Key::N)], ..Default::default() };
+    let _ = ctx.run(input, |ctx| {
+        app.handle_global_shortcuts(ctx);
+        modal(ctx);
+    });
+    assert_eq!(app.state.tabs.len(), count);
+    assert_eq!(app.state.overlay, Overlay::None);
+    Ok(())
+}
+
+#[test]
+fn modal_shortcuts_preserve_pending_closes_and_file_dialogs() -> anyhow::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let (mut app, ctx) = editing_app(dir.path())?;
+    let first = app.state.new_untitled_tab();
+    let second = app.state.new_untitled_tab();
+    let count = app.state.tabs.len();
+    let path = dir.path().join("entry");
+    for overlay in [
+        Overlay::ConfirmQuit,
+        Overlay::ConfirmCloseTab { tab_id: second, remaining: vec![first] },
+        Overlay::ConfirmDelete { path: path.clone(), is_dir: false },
+        Overlay::CreateEntry { parent_dir: dir.path().to_owned(), is_dir: true },
+        Overlay::RenameEntry { path: path.clone() },
+        Overlay::RenameWorkspaceFolder { path },
+    ] {
+        app.state.overlay = overlay.clone();
+        let input = egui::RawInput {
+            events: [Key::P, Key::N, Key::W, Key::Q].into_iter().map(shortcut).collect(),
+            ..Default::default()
+        };
+        let _ = ctx.run(input, |ctx| app.handle_global_shortcuts(ctx));
+        assert_eq!(app.state.overlay, overlay);
+        assert_eq!(app.state.tabs.len(), count);
+        assert_eq!(app.state.active_tab, Some(second));
+        assert!(!app.state.should_quit);
+    }
+    Ok(())
+}
+
+#[test]
+fn opening_modal_stops_same_batch_and_escape_restores_shortcuts() -> anyhow::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let (mut app, ctx) = editing_app(dir.path())?;
+    let tab_id = app.state.new_untitled_tab();
+    app.state.active_doc_mut().unwrap().insert_text("draft");
+    let count = app.state.tabs.len();
+    let input = egui::RawInput {
+        events: vec![shortcut(Key::W), shortcut(Key::P), shortcut(Key::N)],
+        ..Default::default()
+    };
+    let _ = ctx.run(input, |ctx| app.handle_global_shortcuts(ctx));
+    assert_eq!(app.state.overlay, Overlay::ConfirmCloseTab { tab_id, remaining: vec![] });
+    assert_eq!(app.state.tabs.len(), count);
+    run_batch(&mut app, &ctx, vec![key_event(Key::Escape, true), shortcut(Key::N)]);
+    assert_eq!(app.state.overlay, Overlay::None);
+    assert_eq!(app.state.tabs.len(), count + 1);
+    Ok(())
+}
+
+#[test]
+fn command_amend_requires_confirmation_and_rechecks_selection() -> anyhow::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let (mut app, ctx) = editing_app(dir.path())?;
+    let root = dir.path().to_owned();
+    app.state.git.current.root = Some(root.clone());
+    app.state.git.current.amend = true;
+    for message in [None, Some("updated message".to_owned())] {
+        app.state.git.current.commit_message = message.clone().unwrap_or_default();
+        crate::actions::execute_command(&mut app.state, &ctx, "git.commit");
+        let pending = Overlay::ConfirmAmend { root: root.clone(), message };
+        assert_eq!(app.state.overlay, pending);
+        let _ = ctx.run(Default::default(), |ctx| crate::ui::overlays::show(&mut app.state, ctx));
+        assert_eq!(app.state.overlay, pending);
+        run_batch(&mut app, &ctx, vec![shortcut(Key::P)]);
+        assert_eq!(app.state.overlay, pending);
+        run_batch(
+            &mut app,
+            &ctx,
+            vec![key_event(Key::Escape, true), key_event(Key::Escape, false)],
+        );
+        assert_eq!(app.state.overlay, Overlay::None);
+        assert!(app.state.git.current.amend);
+    }
+    crate::actions::execute_command(&mut app.state, &ctx, "git.commit");
+    app.state.git.current.root = Some(root.join("other"));
+    let _ = ctx.run(Default::default(), |ctx| crate::ui::overlays::show(&mut app.state, ctx));
+    assert_eq!(app.state.overlay, Overlay::None);
+    assert_eq!(app.state.git.current.commit_message, "updated message");
+    Ok(())
+}

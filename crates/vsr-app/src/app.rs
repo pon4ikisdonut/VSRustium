@@ -154,24 +154,13 @@ impl VsrApp {
     }
 
     fn handle_global_shortcuts(&mut self, ctx: &Context) {
-        if crate::keybindings::capture(&self.state, ctx) {
+        if self.state.overlay != Overlay::None
+            || self.state.lsp_picker_open()
+            || ctx.memory(|memory| memory.top_modal_layer().is_some())
+            || crate::keybindings::capture(&self.state, ctx)
+        {
             self.pending_chords.clear();
             self.pending_chord_since = None;
-            return;
-        }
-        if matches!(
-            self.state.overlay,
-            Overlay::MergeEditor
-                | Overlay::LanguageTrust { .. }
-                | Overlay::ConfirmWorkspace
-                | Overlay::RemoteSsh
-                | Overlay::Containers
-                | Overlay::Profiles
-                | Overlay::Testing
-                | Overlay::Marketplace
-                | Overlay::Notebook
-                | Overlay::Tasks
-        ) {
             return;
         }
         if self.pending_chord_since.is_some_and(|since| since.elapsed() > KEY_CHORD_TIMEOUT) {
@@ -183,6 +172,10 @@ impl VsrApp {
         let mut consumed = vec![false; events.len()];
 
         for (index, event) in events.iter().enumerate() {
+            // The previous shortcut in this batch may have opened a dialog.
+            if self.state.overlay != Overlay::None || self.state.lsp_picker_open() {
+                break;
+            }
             let Event::Key { key, pressed: true, modifiers, .. } = event else {
                 continue;
             };

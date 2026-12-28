@@ -6,6 +6,8 @@ Use an absolute `VSRUSTIUM_USER_DATA_DIR` for isolated GUI and test runs on ever
 
 ## Issue fixes on dev
 
+**#50–52** — Both Amend entry points share a confirmation. Recheck the selected repository, message and mode before dispatch. Shortcut dispatch must stop inside the current input batch as soon as a modal opens. Keep bounded Debug Console output across all writers.
+
 **#48, #49, #53** — Rename previews store validated UTF-8 byte ranges for each document. Snippet limits cover source, variables, mirrored fields and the expanded result. Sticky Scroll uses the original document position for semantic highlighting even when syntax is computed per line.
 
 **#45** — SSHFS requires `contain_symlinks`. Verify mount and unmount with a compatible build. Windows test cancellation uses System32. On Unix, Git checks each directory using a handle and removes a file relative to its verified parent. On Windows, Git rechecks the full path and refuses reparse points. Neither workflow excludes every concurrent replacement of the final name.

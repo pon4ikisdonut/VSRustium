@@ -4,6 +4,8 @@
 
 ### Workbench
 
+- Require confirmation for Amend through both the palette and Source Control. Suspend global shortcuts during dialogs and cap the Debug Console history (#50–52).
+
 - Show the actual edited text in rename previews, bound snippet expansion and preserve semantic colors in Sticky Scroll on large files (#48, #49, #53).
 
 - Require SSHFS symlink containment, resolve unmount and test cancellation tools by absolute path and check Git discard targets before removing untracked files (#45).
