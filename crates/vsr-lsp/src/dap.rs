@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::atomic::{AtomicI64, Ordering};
@@ -8,7 +8,7 @@ use std::time::Duration;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use tokio::process::{Child, Command};
-use tokio::sync::{mpsc, oneshot, Mutex};
+use tokio::sync::{mpsc, oneshot, Mutex, Notify};
 use tokio::task::JoinHandle;
 use tracing::Instrument;
 
@@ -236,6 +236,72 @@ pub struct DapEvent {
     pub body: Value,
 }
 
+const EVENT_QUEUE_DEPTH: usize = 64;
+
+#[derive(Default)]
+struct EventQueue {
+    state: Mutex<EventQueueState>,
+    changed: Notify,
+}
+
+#[derive(Default)]
+struct EventQueueState {
+    events: VecDeque<DapEvent>,
+    closed: bool,
+}
+
+impl EventQueue {
+    async fn push(&self, event: DapEvent) {
+        let mut state = self.state.lock().await;
+        if state.events.len() == EVENT_QUEUE_DEPTH {
+            // Preserve lifecycle events when output, modules and other notifications
+            // fill the backlog. If it holds only lifecycle events, keep the newest.
+            if !is_lifecycle_event(&event) {
+                return;
+            }
+            if let Some(index) = state.events.iter().position(|item| !is_lifecycle_event(item)) {
+                state.events.remove(index);
+            } else {
+                state.events.pop_front();
+            }
+        }
+        state.events.push_back(event);
+        self.changed.notify_one();
+    }
+
+    async fn recv(&self) -> Option<DapEvent> {
+        loop {
+            let notified = self.changed.notified();
+            tokio::pin!(notified);
+            // Register before inspecting the queue so concurrent receivers
+            // don't collapse several pushes into a single stored permit.
+            notified.as_mut().enable();
+            {
+                let mut state = self.state.lock().await;
+                if let Some(event) = state.events.pop_front() {
+                    return Some(event);
+                }
+                if state.closed {
+                    return None;
+                }
+            }
+            notified.await;
+        }
+    }
+
+    async fn close(&self) {
+        self.state.lock().await.closed = true;
+        self.changed.notify_waiters();
+    }
+}
+
+fn is_lifecycle_event(event: &DapEvent) -> bool {
+    matches!(
+        event.event.as_str(),
+        "initialized" | "stopped" | "continued" | "exited" | "terminated"
+    )
+}
+
 enum DapWriterCmd {
     Frame(Vec<u8>),
     CloseStdin(oneshot::Sender<()>),
@@ -251,7 +317,7 @@ pub struct DapSession {
     state: Arc<Mutex<Lifecycle>>,
     writer_tx: Mutex<Option<mpsc::Sender<DapWriterCmd>>>,
     pending: DapPendingMap,
-    events_rx: Mutex<mpsc::Receiver<DapEvent>>,
+    events: Arc<EventQueue>,
     child: Mutex<Option<Child>>,
     tasks: Mutex<Vec<JoinHandle<()>>>,
 }
@@ -284,7 +350,7 @@ impl DapSession {
         let state = Arc::new(Mutex::new(Lifecycle::new(DapState::Initializing)));
         let pending: DapPendingMap = Arc::new(Mutex::new(HashMap::new()));
         let (writer_tx, mut writer_rx) = mpsc::channel::<DapWriterCmd>(32);
-        let (events_tx, events_rx) = mpsc::channel::<DapEvent>(64);
+        let events = Arc::new(EventQueue::default());
 
         let writer_span = tracing::debug_span!("dap_writer", adapter = %adapter_cmd);
         let writer_task = tokio::spawn(
@@ -313,6 +379,7 @@ impl DapSession {
             .instrument(writer_span),
         );
 
+        let reader_events = Arc::clone(&events);
         let reader_pending = Arc::clone(&pending);
         let reader_state = Arc::clone(&state);
         let reader_span = tracing::debug_span!("dap_reader", adapter = %adapter_cmd);
@@ -321,9 +388,11 @@ impl DapSession {
                 let mut stdout = stdout;
                 let mut frame_reader = LspFrameReader::default();
                 while let Ok(Some(payload)) = frame_reader.read_frame(&mut stdout).await {
-                    handle_dap_message(&payload, &reader_pending, &events_tx, &reader_state).await;
+                    handle_dap_message(&payload, &reader_pending, &reader_events, &reader_state)
+                        .await;
                 }
                 reader_state.lock().await.transition(DapState::Terminated);
+                reader_events.close().await;
                 let entries: Vec<_> = reader_pending.lock().await.drain().collect();
                 for (_, tx) in entries {
                     let _ = tx.send(Err(LspError::Closed));
@@ -338,7 +407,7 @@ impl DapSession {
             state,
             writer_tx: Mutex::new(Some(writer_tx)),
             pending,
-            events_rx: Mutex::new(events_rx),
+            events,
             child: Mutex::new(Some(child)),
             tasks: Mutex::new(vec![writer_task, reader_task]),
         })
@@ -365,7 +434,7 @@ impl DapSession {
 
     /// Receives the next event emitted by the adapter, if still open.
     pub async fn next_event(&self) -> Option<DapEvent> {
-        self.events_rx.lock().await.recv().await
+        self.events.recv().await
     }
 
     /// Sends DAP `initialize`.
@@ -641,28 +710,22 @@ impl DapSession {
         let (tx, rx) = oneshot::channel();
         self.pending.lock().await.insert(seq, tx);
 
-        let payload = encode_dap_request(seq, command, arguments)?;
-
-        let sender = self.writer_tx.lock().await.clone();
-        let Some(writer_tx) = sender else {
-            self.pending.lock().await.remove(&seq);
-            return Err(LspError::Closed);
+        let exchange = async {
+            let payload = encode_dap_request(seq, command, arguments)?;
+            let writer = self.writer_tx.lock().await.clone().ok_or(LspError::Closed)?;
+            writer.send(DapWriterCmd::Frame(payload)).await.map_err(|_| LspError::Closed)?;
+            rx.await.map_err(|_| LspError::Closed)?
         };
-        if writer_tx.send(DapWriterCmd::Frame(payload)).await.is_err() {
+        let result = match tokio::time::timeout(DEFAULT_DAP_TIMEOUT, exchange).await {
+            Ok(result) => result,
+            Err(_) => Err(LspError::Timeout(
+                u64::try_from(DEFAULT_DAP_TIMEOUT.as_millis()).unwrap_or(u64::MAX),
+            )),
+        };
+        if result.is_err() {
             self.pending.lock().await.remove(&seq);
-            return Err(LspError::Closed);
         }
-
-        match tokio::time::timeout(DEFAULT_DAP_TIMEOUT, rx).await {
-            Ok(Ok(res)) => res,
-            Ok(Err(_)) => Err(LspError::Closed),
-            Err(_) => {
-                self.pending.lock().await.remove(&seq);
-                Err(LspError::Timeout(
-                    u64::try_from(DEFAULT_DAP_TIMEOUT.as_millis()).unwrap_or(u64::MAX),
-                ))
-            }
-        }
+        result
     }
 
     /// Closes stdin, waits briefly for adapter exit, and kills + reaps on timeout.
@@ -672,9 +735,12 @@ impl DapSession {
         let sender = self.writer_tx.lock().await.take();
         if let Some(tx) = sender {
             let (ack_tx, ack_rx) = oneshot::channel();
-            if tx.send(DapWriterCmd::CloseStdin(ack_tx)).await.is_ok() {
-                let _ = tokio::time::timeout(Duration::from_secs(1), ack_rx).await;
-            }
+            let _ = tokio::time::timeout(Duration::from_secs(1), async {
+                if tx.send(DapWriterCmd::CloseStdin(ack_tx)).await.is_ok() {
+                    let _ = ack_rx.await;
+                }
+            })
+            .await;
         }
 
         let mut child_guard = self.child.lock().await;
@@ -770,7 +836,7 @@ fn parse_dap_breakpoints(body: &Value) -> Vec<DapBreakpoint> {
 async fn handle_dap_message(
     payload: &[u8],
     pending: &DapPendingMap,
-    events_tx: &mpsc::Sender<DapEvent>,
+    events: &EventQueue,
     state: &Arc<Mutex<Lifecycle>>,
 ) {
     let Ok(msg) = serde_json::from_slice::<Value>(payload) else {
@@ -803,12 +869,7 @@ async fn handle_dap_message(
                 "terminated" | "exited" => state.lock().await.transition(DapState::Terminated),
                 _ => {}
             }
-            let event = DapEvent { event, body };
-            if event.event == "output" {
-                let _ = events_tx.try_send(event);
-            } else {
-                let _ = events_tx.send(event).await;
-            }
+            events.push(DapEvent { event, body }).await;
         }
         _ => {}
     }
@@ -939,7 +1000,7 @@ mod tests {
         let pending: DapPendingMap = Arc::new(Mutex::new(HashMap::new()));
         let (tx, rx) = oneshot::channel();
         pending.lock().await.insert(9, tx);
-        let (events_tx, _events_rx) = mpsc::channel(4);
+        let events = EventQueue::default();
         let state = Arc::new(Mutex::new(Lifecycle::new(DapState::Ready)));
 
         let payload = serde_json::to_vec(&json!({
@@ -951,7 +1012,7 @@ mod tests {
             "body": { "threads": [] }
         }))
         .expect("serialize");
-        handle_dap_message(&payload, &pending, &events_tx, &state).await;
+        handle_dap_message(&payload, &pending, &events, &state).await;
 
         let body = rx.await.expect("response delivered").expect("success body");
         assert_eq!(body, json!({ "threads": [] }));
@@ -963,7 +1024,7 @@ mod tests {
         let pending: DapPendingMap = Arc::new(Mutex::new(HashMap::new()));
         let (tx, rx) = oneshot::channel();
         pending.lock().await.insert(3, tx);
-        let (events_tx, _events_rx) = mpsc::channel(4);
+        let events = EventQueue::default();
         let state = Arc::new(Mutex::new(Lifecycle::new(DapState::Ready)));
 
         let payload = serde_json::to_vec(&json!({
@@ -975,7 +1036,7 @@ mod tests {
             "message": "not paused"
         }))
         .expect("serialize");
-        handle_dap_message(&payload, &pending, &events_tx, &state).await;
+        handle_dap_message(&payload, &pending, &events, &state).await;
 
         let err = rx.await.expect("response delivered").expect_err("failure expected");
         assert!(matches!(err, LspError::Rpc { message, .. } if message == "not paused"));
@@ -984,7 +1045,7 @@ mod tests {
     #[tokio::test]
     async fn handle_message_updates_state_and_forwards_events() {
         let pending: DapPendingMap = Arc::new(Mutex::new(HashMap::new()));
-        let (events_tx, mut events_rx) = mpsc::channel(4);
+        let events = EventQueue::default();
         let state = Arc::new(Mutex::new(Lifecycle::new(DapState::Running)));
 
         let stopped = serde_json::to_vec(&json!({
@@ -994,9 +1055,9 @@ mod tests {
             "body": { "reason": "pause" }
         }))
         .expect("serialize");
-        handle_dap_message(&stopped, &pending, &events_tx, &state).await;
+        handle_dap_message(&stopped, &pending, &events, &state).await;
         assert_eq!(state.lock().await.state, DapState::Stopped);
-        let event = events_rx.recv().await.expect("stopped event forwarded");
+        let event = events.recv().await.expect("stopped event forwarded");
         assert_eq!(event.event, "stopped");
         assert_eq!(event.body["reason"], "pause");
 
@@ -1007,18 +1068,34 @@ mod tests {
             "body": {}
         }))
         .expect("serialize");
-        handle_dap_message(&terminated, &pending, &events_tx, &state).await;
+        handle_dap_message(&terminated, &pending, &events, &state).await;
         assert_eq!(state.lock().await.state, DapState::Terminated);
+    }
+
+    #[tokio::test]
+    async fn lifecycle_events_survive_a_full_notification_queue() {
+        let events = EventQueue::default();
+        for _ in 0..EVENT_QUEUE_DEPTH {
+            events.push(DapEvent { event: "module".into(), body: Value::Null }).await;
+        }
+        events.push(DapEvent { event: "stopped".into(), body: Value::Null }).await;
+        events.close().await;
+
+        for _ in 0..EVENT_QUEUE_DEPTH - 1 {
+            assert_eq!(events.recv().await.expect("module event").event, "module");
+        }
+        assert_eq!(events.recv().await.expect("lifecycle event").event, "stopped");
+        assert!(events.recv().await.is_none());
     }
 
     #[tokio::test]
     async fn handle_message_ignores_malformed_payloads() {
         let pending: DapPendingMap = Arc::new(Mutex::new(HashMap::new()));
-        let (events_tx, mut events_rx) = mpsc::channel(4);
+        let events = EventQueue::default();
         let state = Arc::new(Mutex::new(Lifecycle::new(DapState::Ready)));
 
-        handle_dap_message(b"not json", &pending, &events_tx, &state).await;
-        assert!(events_rx.try_recv().is_err());
+        handle_dap_message(b"not json", &pending, &events, &state).await;
+        assert!(events.state.lock().await.events.is_empty());
         assert_eq!(state.lock().await.state, DapState::Ready);
     }
 }

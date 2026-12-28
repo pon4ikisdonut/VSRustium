@@ -182,12 +182,29 @@ impl LspClient {
         let (refresh_tx, semantic_refresh) = watch::channel(0);
         let (writer_tx, mut writer_rx) = mpsc::channel::<WriterCmd>(WRITER_QUEUE_DEPTH);
 
+        let (replies, mut reply_rx) = mpsc::channel::<Vec<u8>>(WRITER_QUEUE_DEPTH);
+
         let writer_span = tracing::debug_span!("lsp_writer", server = %server_cmd);
         let writer_task = tokio::spawn(
             async move {
                 let mut stdin_opt = Some(stdin);
                 let mut frame_writer = LspFrameWriter::new();
-                while let Some(cmd) = writer_rx.recv().await {
+                let mut replies_open = true;
+                loop {
+                    let cmd = tokio::select! {
+                        biased;
+                        reply = reply_rx.recv(), if replies_open => {
+                            let Some(payload) = reply else {
+                                replies_open = false;
+                                continue;
+                            };
+                            WriterCmd::Frame(payload)
+                        }
+                        cmd = writer_rx.recv() => {
+                            let Some(cmd) = cmd else { break };
+                            cmd
+                        }
+                    };
                     match cmd {
                         WriterCmd::Frame(payload) => {
                             let Some(pipe) = stdin_opt.as_mut() else {
@@ -213,7 +230,6 @@ impl LspClient {
             .instrument(writer_span),
         );
 
-        let replies = writer_tx.downgrade();
         let reader_pending = Arc::clone(&pending);
         let reader_status = Arc::clone(&status);
         let reader_workspace = workspace.clone();
@@ -227,7 +243,7 @@ impl LspClient {
                 loop {
                     match frame_reader.read_frame(&mut stdout).await {
                         Ok(Some(payload)) => {
-                            handle_incoming_message(
+                            if let Err(err) = handle_incoming_message(
                                 &payload,
                                 &reader_pending,
                                 &diagnostics_tx,
@@ -236,7 +252,11 @@ impl LspClient {
                                 reader_workspace.as_deref(),
                                 reader_folders.get(),
                             )
-                            .await;
+                            .await
+                            {
+                                tracing::debug!(error = %err, "LSP reply queue stopped");
+                                break;
+                            }
                         }
                         Ok(None) => {
                             tracing::debug!("LSP stdout closed cleanly");
@@ -754,19 +774,20 @@ impl LspClient {
                 "params": params
             }))?;
 
-            if let Err(err) = self.send_raw_frame(payload).await {
-                self.pending.lock().await.remove(&id);
-                return Err(err);
-            }
-
-            match tokio::time::timeout(timeout, rx).await {
-                Ok(Ok(result)) => result,
-                Ok(Err(_)) => Err(LspError::Closed),
+            let exchange = async {
+                self.send_raw_frame(payload).await?;
+                rx.await.map_err(|_| LspError::Closed)?
+            };
+            let result = match tokio::time::timeout(timeout, exchange).await {
+                Ok(result) => result,
                 Err(_) => {
-                    self.pending.lock().await.remove(&id);
                     Err(LspError::Timeout(u64::try_from(timeout.as_millis()).unwrap_or(u64::MAX)))
                 }
+            };
+            if result.is_err() {
+                self.pending.lock().await.remove(&id);
             }
+            result
         };
 
         let mut result = fut.instrument(span).await?;
@@ -808,7 +829,7 @@ impl LspClient {
 
             // Best-effort protocol shutdown/exit before closing the write pipe.
             let _ = self.request("shutdown", Value::Null, graceful_timeout).await;
-            let _ = self.notify("exit", Value::Null).await;
+            let _ = tokio::time::timeout(graceful_timeout, self.notify("exit", Value::Null)).await;
 
             // Explicitly close the taken ChildStdin so EOF-driven servers exit promptly.
             self.close_stdin().await;
@@ -849,10 +870,12 @@ impl LspClient {
         };
         if let Some(tx) = sender {
             let (ack_tx, ack_rx) = oneshot::channel();
-            if tx.send(WriterCmd::CloseStdin(ack_tx)).await.is_ok() {
-                let _ = tokio::time::timeout(Duration::from_secs(1), ack_rx).await;
-            }
-            drop(tx);
+            let _ = tokio::time::timeout(Duration::from_secs(1), async {
+                if tx.send(WriterCmd::CloseStdin(ack_tx)).await.is_ok() {
+                    let _ = ack_rx.await;
+                }
+            })
+            .await;
         }
     }
 
@@ -961,15 +984,15 @@ async fn handle_incoming_message(
     pending: &PendingMap,
     diagnostics_tx: &watch::Sender<DiagnosticsMap>,
     refresh_tx: &watch::Sender<u64>,
-    replies: &mpsc::WeakSender<WriterCmd>,
+    replies: &mpsc::Sender<Vec<u8>>,
     workspace: Option<&WorkspaceMap>,
     folders: Option<&Value>,
-) {
+) -> Result<(), LspError> {
     let mut msg: Value = match serde_json::from_slice(payload) {
         Ok(val) => val,
         Err(err) => {
             tracing::warn!(error = %err, "Failed to parse incoming LSP JSON message");
-            return;
+            return Ok(());
         }
     };
 
@@ -992,7 +1015,7 @@ async fn handle_incoming_message(
                 }
             }
         }
-        return;
+        return Ok(());
     }
 
     // Server requests use an independent ID space. A server may wait for
@@ -1019,10 +1042,15 @@ async fn handle_incoming_message(
                 json!({"jsonrpc":"2.0", "id":id, "error":{"code":-32601, "message":"Method not found"}})
             }
         };
-        if let (Some(writer), Ok(payload)) = (replies.upgrade(), serde_json::to_vec(&response)) {
-            let _ = writer.send(WriterCmd::Frame(payload)).await;
-        }
-        return;
+        // Never wait for the write pipe on the reader task. If even the
+        // dedicated reply queue fills, fail the session instead of wedging it.
+        replies.try_send(serde_json::to_vec(&response)?).map_err(|err| match err {
+            mpsc::error::TrySendError::Full(_) => {
+                LspError::Protocol("LSP reply queue is full".into())
+            }
+            mpsc::error::TrySendError::Closed(_) => LspError::Closed,
+        })?;
+        return Ok(());
     }
 
     if let Some("textDocument/publishDiagnostics") = msg.get("method").and_then(Value::as_str) {
@@ -1032,7 +1060,7 @@ async fn handle_incoming_message(
                     let converted: Vec<Diagnostic> =
                         params.diagnostics.iter().map(lsp_diagnostic_to_core).collect();
                     let uri = if let Some(workspace) = workspace {
-                        let Ok(uri) = workspace.incoming_uri(&params.uri) else { return };
+                        let Ok(uri) = workspace.incoming_uri(&params.uri) else { return Ok(()) };
                         uri
                     } else {
                         params.uri
@@ -1047,6 +1075,7 @@ async fn handle_incoming_message(
             }
         }
     }
+    Ok(())
 }
 
 async fn fail_all_pending(pending: &PendingMap) {

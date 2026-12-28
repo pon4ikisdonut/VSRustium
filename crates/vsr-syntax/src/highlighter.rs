@@ -170,39 +170,13 @@ impl SyntaxHighlighter {
         text: &str,
         edits: &[SyntaxEdit],
     ) -> Result<()> {
-        if !self.preload_language(language)? {
-            self.trees.remove(&doc_id);
-            return Ok(());
-        }
-
-        let old_tree = match self.trees.get_mut(&doc_id) {
-            Some(cached) if cached.language == language && cached.version == version => {
-                return Ok(());
-            }
-            Some(cached) if cached.language == language => {
-                for edit in edits {
-                    cached.tree.edit(&edit.to_input_edit());
-                }
-                Some(&cached.tree)
-            }
-            _ => None,
-        };
-
-        let Some(Some(grammar)) = self.grammars.get(&language) else {
-            return Ok(());
-        };
-        self.parser.set_language(&grammar.language).map_err(|err| SyntaxError::LanguageLoad {
-            language: language.display_name(),
-            message: err.to_string(),
-        })?;
-
-        let new_tree = self
-            .parser
-            .parse(text, old_tree)
-            .ok_or(SyntaxError::ParseFailed { language: language.display_name() })?;
-
-        self.trees.insert(doc_id, CachedTree { version, language, tree: new_tree });
-        Ok(())
+        self.parse_with_input_edits(
+            doc_id,
+            version,
+            language,
+            text,
+            edits.iter().copied().map(SyntaxEdit::to_input_edit),
+        )
     }
 
     /// Incrementally reparses `doc_id` if its `version` or `language` changed.
@@ -216,20 +190,33 @@ impl SyntaxHighlighter {
         text: &str,
         edit: Option<InputEdit>,
     ) -> Result<()> {
+        self.parse_with_input_edits(doc_id, version, language, text, edit.into_iter())
+    }
+
+    fn parse_with_input_edits(
+        &mut self,
+        doc_id: DocumentId,
+        version: u64,
+        language: LanguageId,
+        text: &str,
+        edits: impl ExactSizeIterator<Item = InputEdit>,
+    ) -> Result<()> {
         if !self.preload_language(language)? {
             self.trees.remove(&doc_id);
             return Ok(());
         }
 
-        let old_tree = match self.trees.get_mut(&doc_id) {
+        let old_tree = match self.trees.get(&doc_id) {
             Some(cached) if cached.language == language && cached.version == version => {
                 return Ok(());
             }
-            Some(cached) if cached.language == language => {
-                if let Some(input_edit) = edit {
-                    cached.tree.edit(&input_edit);
+            Some(cached) if cached.language == language && edits.len() != 0 => {
+                // Work on a copy so the cached version stays valid if parsing fails.
+                let mut tree = cached.tree.clone();
+                for edit in edits {
+                    tree.edit(&edit);
                 }
-                Some(&cached.tree)
+                Some(tree)
             }
             _ => None,
         };
@@ -244,7 +231,7 @@ impl SyntaxHighlighter {
 
         let new_tree = self
             .parser
-            .parse(text, old_tree)
+            .parse(text, old_tree.as_ref())
             .ok_or(SyntaxError::ParseFailed { language: language.display_name() })?;
 
         self.trees.insert(doc_id, CachedTree { version, language, tree: new_tree });
@@ -357,6 +344,33 @@ fn query_range(
 #[cfg(test)]
 mod scope_tests {
     use super::*;
+
+    #[test]
+    fn reparsing_without_edit_metadata_matches_a_fresh_parse() {
+        let id = DocumentId::new(1);
+        let original = "fn main() { let number = 1; }";
+        let updated = "fn main() { let phrase = \"hello\"; }";
+        let lang = LanguageId::Rust;
+        let expected = SyntaxHighlighter::new().highlight_document_range(
+            id,
+            2,
+            lang,
+            updated,
+            0,
+            updated.len(),
+        );
+
+        for with_explicit_empty_edits in [false, true] {
+            let mut highlighter = SyntaxHighlighter::new();
+            highlighter.reparse(id, 1, lang, original, None).expect("parse original");
+            if with_explicit_empty_edits {
+                highlighter.reparse_with_edits(id, 2, lang, updated, &[]).expect("parse updated");
+            }
+            let actual =
+                highlighter.highlight_document_range(id, 2, lang, updated, 0, updated.len());
+            assert_eq!(actual, expected);
+        }
+    }
 
     #[test]
     fn scopes_use_cached_declarations_and_reject_stale_trees() {
