@@ -4,7 +4,7 @@
 
 VSRustium is an independent, native reimplementation of the VS Code workbench and editor. It opens straight into a familiar Dark Modern workspace with the Explorer on the left, tabs and breadcrumbs above your code, and a terminal one shortcut away. No Electron, no bundled Node.js, no AI chat or Copilot.
 
-Illustrated guides for portable builds are available for [stable 0.2.1](https://github.com/pon4ikisdonut/VSRustium/blob/v0.2.1/README.md) and [the development branch](https://github.com/pon4ikisdonut/VSRustium/blob/dev/README.md).
+Illustrated guides for portable builds are available for [stable 0.2.2](https://github.com/pon4ikisdonut/VSRustium/blob/v0.2.2/README.md) and [the development branch](https://github.com/pon4ikisdonut/VSRustium/blob/dev/README.md).
 
 ![VSRustium editing its own Rust source on Windows with Sticky Scroll](docs/workbench.png)
 
@@ -12,24 +12,24 @@ Illustrated guides for portable builds are available for [stable 0.2.1](https://
 
 ## Windows x64 portable builds
 
-Download the [Windows x64 ZIP](https://github.com/pon4ikisdonut/VSRustium/releases/download/v0.2.1/vsrustium-0.2.1-windows-x86_64.zip) and its [SHA-256 checksum](https://github.com/pon4ikisdonut/VSRustium/releases/download/v0.2.1/vsrustium-0.2.1-windows-x86_64.zip.sha256). Extract the ZIP and launch `vsr-app.exe`. The ZIP uses the Microsoft Visual C++ x64 runtime, including `VCRUNTIME140.dll`. Settings and recovery files use your Windows user profile. Verify the download with `Get-FileHash .\vsrustium-0.2.1-windows-x86_64.zip -Algorithm SHA256` and compare the result with the checksum before extracting.
+Download the [Windows x64 ZIP](https://github.com/pon4ikisdonut/VSRustium/releases/download/v0.2.2/vsrustium-0.2.2-windows-x86_64.zip) and its [SHA-256 checksum](https://github.com/pon4ikisdonut/VSRustium/releases/download/v0.2.2/vsrustium-0.2.2-windows-x86_64.zip.sha256). Extract the ZIP and launch `vsr-app.exe`. The ZIP uses the Microsoft Visual C++ x64 runtime, including `VCRUNTIME140.dll`. Settings and recovery files use your Windows user profile. Verify the download with `Get-FileHash .\vsrustium-0.2.2-windows-x86_64.zip -Algorithm SHA256` and compare the result with the checksum before extracting.
 
 For development snapshots, select a [packaging run on dev](https://github.com/pon4ikisdonut/VSRustium/actions/workflows/ci.yml?query=branch%3Adev) and look for the Windows x86_64 artifact with the version and commit in its name. Download the artifact while signed in to GitHub. Extract the artifact and then the portable ZIP inside it. Regular checks do not create an archive.
 
 ## Install on Linux
 
-Choose a Linux file from [VSRustium 0.2.1](https://github.com/pon4ikisdonut/VSRustium/releases/tag/v0.2.1). These builds target x86-64 with glibc 2.36 or newer. Save `SHA256SUMS` in the same directory and run `sha256sum --ignore-missing --check SHA256SUMS`. Check that your chosen file reports `OK` before running it.
+Choose a Linux file from [VSRustium 0.2.2](https://github.com/pon4ikisdonut/VSRustium/releases/tag/v0.2.2). These builds target x86-64 with glibc 2.36 or newer. Save `SHA256SUMS` in the same directory and run `sha256sum --ignore-missing --check SHA256SUMS`. Check that your chosen file reports `OK` before running it.
 
 **Arch Linux and Artix Linux**
 
 ```sh
-sudo pacman -U ./vsrustium-0.2.1-1-x86_64.pkg.tar.zst
+sudo pacman -U ./vsrustium-0.2.2-1-x86_64.pkg.tar.zst
 ```
 
 **Debian and Ubuntu**
 
 ```sh
-sudo apt install ./vsrustium_0.2.1_amd64.deb
+sudo apt install ./vsrustium_0.2.2_amd64.deb
 ```
 
 Run `vsr-app .` in your project directory. For the standalone binary, run `chmod +x vsr-app` once and launch it with `./vsr-app .`. To rebuild the Arch package, download `PKGBUILD` from the same release and run `makepkg` in a fresh directory as an ordinary user.
@@ -37,15 +37,15 @@ Run `vsr-app .` in your project directory. For the standalone binary, run `chmod
 **AppImage**
 
 ```sh
-chmod +x vsrustium-0.2.1-x86_64.AppImage
-./vsrustium-0.2.1-x86_64.AppImage .
+chmod +x vsrustium-0.2.2-x86_64.AppImage
+./vsrustium-0.2.2-x86_64.AppImage .
 ```
 
-If FUSE is unavailable, use `./vsrustium-0.2.1-x86_64.AppImage --appimage-extract-and-run .`. The desktop still requires a graphical session and the system graphics libraries.
+If FUSE is unavailable, use `./vsrustium-0.2.2-x86_64.AppImage --appimage-extract-and-run .`. The desktop still requires a graphical session and the system graphics libraries.
 
 ## Build on macOS
 
-These steps build the v0.2.1 desktop executable for Apple Silicon or Intel. Use a native Terminal session. On Apple Silicon, `uname -m` should print `arm64`. On Intel it should print `x86_64`.
+These steps build the v0.2.2 desktop executable for Apple Silicon or Intel. Use a native Terminal session. On Apple Silicon, `uname -m` should print `arm64`. On Intel it should print `x86_64`.
 
 **1. Install the build tools.** If the Xcode Command Line Tools are missing, run the following command and finish the installer before continuing.
 
@@ -60,18 +60,18 @@ curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh
 . "$HOME/.cargo/env"
 ```
 
-**3. Build and verify the release.** Run these commands in the same Terminal window. To build the latest development version instead, replace `--branch v0.2.1` with `--branch dev`.
+**3. Build and verify the release.** Run these commands in the same Terminal window. To build the latest development version instead, replace `--branch v0.2.2` with `--branch dev`.
 
 ```sh
 rustc --version
-git clone --branch v0.2.1 https://github.com/pon4ikisdonut/VSRustium.git
+git clone --branch v0.2.2 https://github.com/pon4ikisdonut/VSRustium.git
 cd VSRustium
 cargo build --locked --release -p vsr-app
 ./target/release/vsr-app --version
 ./target/release/vsr-app --smoke-test
 ```
 
-Expect `VSRustium 0.2.1` and a line starting with `OK`. If you set `CARGO_TARGET_DIR`, use that directory in place of `target`.
+Expect `VSRustium 0.2.2` and a line starting with `OK`. If you set `CARGO_TARGET_DIR`, use that directory in place of `target`.
 
 **4. Launch the editor.** The build produces a native executable. It does not create a signed `.app` bundle or a `.dmg` installer. Run the following to open the cloned repository, or replace `.` with the path to another project.
 
@@ -83,18 +83,20 @@ Expect `VSRustium 0.2.1` and a line starting with `OK`. If you set `CARGO_TARGET
 
 The interface is drawn with Rust’s `egui` and `eframe`. The text editor uses a Ropey buffer and Tree-sitter syntax highlighting. Familiar shortcuts, JSONC configuration, local Git, terminals, language servers and debugging work today. Some language servers require their own runtimes.
 
-**Estimated non-AI workflow coverage is 67.5% in 0.2.1.** The [20-workflow checklist](docs/PARITY.md) gives one point for an everyday workflow, half a point for partial support and zero for a prototype or missing workflow. The total is 7 + 13 × 0.5 = 13.5 out of 20. The [main snapshot at 8cc3c02](https://github.com/pon4ikisdonut/VSRustium/tree/8cc3c0207b73d0568d621c034add1356ca54c346) scored 62.5% and release 0.1.6 scored 52.5%. The estimate measures breadth. It cannot predict extension compatibility, reliability or visual fidelity.
+**Estimated non-AI workflow coverage is 67.5% in 0.2.2.** The [20-workflow checklist](docs/PARITY.md) gives one point for an everyday workflow, half a point for partial support and zero for a prototype or missing workflow. The total is 7 + 13 × 0.5 = 13.5 out of 20. The [main snapshot at 8cc3c02](https://github.com/pon4ikisdonut/VSRustium/tree/8cc3c0207b73d0568d621c034add1356ca54c346) scored 62.5% and release 0.1.6 scored 52.5%. The estimate measures breadth. It cannot predict extension compatibility, reliability or visual fidelity.
 
 | Status | Workflows |
 | --- | --- |
 | Usable for everyday work · 7 | Single-folder navigation, text editing, workspace search and replace, local Git operations, integrated terminals, theme switching, settings and shortcuts |
 | Partial · 13 | Language intelligence, debugging, build tasks, conflict resolution, extension execution, notebooks, remote editing, multi-root workspaces, Test Explorer, Marketplace installation, Dev Containers, profiles, manual settings sync |
 
-Profiles and selective settings sync each account for half a point in 0.2.1. Cloud sync, remote extension execution, arbitrary editor groups, reconstruction of missing merge bases and webviews remain missing. Only `dev` includes a limited extension test adapter API. See the [roadmap](TODO.md) for acceptance criteria.
+Profiles, selective settings sync, and a limited extension test adapter API are included in 0.2.2. Cloud sync, remote extension execution, arbitrary editor groups, reconstruction of missing merge bases and webviews remain missing. See the [roadmap](TODO.md) for acceptance criteria.
 
-### On dev since 0.2.1
+### New in 0.2.2
 
-Build `dev` from source or download a [development artifact](https://github.com/pon4ikisdonut/VSRustium/actions/workflows/ci.yml?query=branch%3Adev) from a successful packaging run. Check the commit in the artifact name. Development archives carry the package version **0.2.1** until the next release. For the published build, use the [stable downloads](https://github.com/pon4ikisdonut/VSRustium/releases/tag/v0.2.1).
+This release merges all fixes and features developed since `v0.2.1` together with security hardening from the audit (PR #32). Download it from [VSRustium 0.2.2](https://github.com/pon4ikisdonut/VSRustium/releases/tag/v0.2.2).
+
+**Security and reliability fixes** — Workspace and `.code-workspace` settings now use an explicit allowlist so untrusted repositories cannot override `terminal.integrated.shell`, `update.mode`, `workbench.localHistory.enabled`, or arbitrary keys (while keeping `files.autoSave`, `files.autoSaveDelay`, and `files.hotExit`). Background Git reads strip inherited `GIT_*` overrides and disable lazy fetch, replace objects, pager, `core.fsmonitor`, `textconv`, and external diff drivers. Windows PowerShell shell tasks double both ASCII and Unicode typographic single-quote delimiters (`U+2018..=U+201B`) and resolve `powershell.exe` from `System32`. Additional fixes cover terminal/LSP/DAP I/O and framing, Tree-sitter reparsing, YAML lexing, snippet and key-chord parsing, multi-cursor edits, Git unborn/Windows/multi-file diffs, user-scoped Unix lock directories, dangling symlinks, watcher filtering, Unicode fuzzy scoring, Debug Watch editing, system `curl` for Open VSX, update rate-limit backoff and cache validation, POSIX container tasks, and three-part glibc checks in packaging.
 
 <details>
 <summary>See Keyboard Shortcuts and Merge Editor in the Linux desktop build</summary>
@@ -173,17 +175,17 @@ Set `"update.mode": "manual"` in **User** settings for on-demand checks or `"non
 
 **Multi-root workspaces** — Open a folder, choose **File → Add Folder to Workspace** and then **Save Workspace As**. Save again after changing the folder list. Open the saved file with **File → Open Workspace from File** or `vsr-app project.code-workspace`. Right-click a root in Explorer to remove it or choose **Rename Workspace Folder…** to change its label. Neither action changes the directory on disk. **Save Workspace** writes the list, while **Save Workspace As** rebases relative paths. Check references such as `${workspaceFolder:API}` yourself after renaming a label. Adding or removing folders can rewrite the folder list. Quick Open, search and replace span all folders. Only distinct, non-overlapping local folders are supported.
 
-**Language servers and debugging** — The editor sends named workspace folders to language servers. Changing the folder list restarts the session, resends unsaved documents and rejects replies from the old session. Version 0.2.1 can leave secondary folders without an index. On `dev`, a server that advertises workspace folder support shares one session. For a single-folder server the editor starts a process in each additional folder with open files, up to eight processes per language including the first folder. Further folders show a limit in the status bar. Use **Run and Debug** to choose a launch configuration from a folder or the saved workspace. Review the resolved program, directory and arguments. Renaming a folder label may require updating its named variables.
+**Language servers and debugging** — The editor sends named workspace folders to language servers. Changing the folder list restarts the session, resends unsaved documents and rejects replies from the old session. A server that advertises workspace folder support shares one session. For a single-folder server the editor starts a process in each additional folder with open files, up to eight processes per language including the first folder. Further folders show a limit in the status bar. Use **Run and Debug** to choose a launch configuration from a folder or the saved workspace. Review the resolved program, directory and arguments. Renaming a folder label may require updating its named variables.
 
 **Source Control** — If the folders belong to different Git worktrees, choose a repository at the top of Source Control before staging, committing or switching branches. Each keeps its own draft message and amend option. The activity badge totals changes across repositories. Explorer badges, gutter markers, blame and Timeline follow each file. Use **Refresh** to discover repositories created after the folders were opened.
 
 **Test Explorer** — Use the activity bar or **Terminal → Test Explorer**. Choose Cargo, Python unittest, pytest or Node.js, check the active folder and interpreter, and confirm trust before running project code. Cargo and Python discovery can run project code. Install pytest in the selected Python environment. Cargo package and target names distinguish identically named Rust tests. Expand the tree, filter, run a test or a group, or rerun failures even when hidden by the filter. Double-click to visit a source location. Failures with a location also appear in Problems. The last eight summaries are kept until the folder or provider changes.
 
-For **JS / TS · node:test**, install Node.js 22.18+ with built-in TypeScript support. Discovery uses Tree-sitter to find literal `test` and `it` calls in conventional test files importing `node:test`, including nested `describe` and `suite` groups. **Auto Discover** refreshes the visible tree after saved file changes using the workspace watcher. **Discover** scans saved files on demand even when Auto Discover is off. Neither scan executes project code. **Run Group** includes nested suites. **Run All** can find dynamic cases. Results for locally declared dynamic tests survive a refresh while their source file is unchanged. Rerun after editing dependencies. Files and groups distinguish identical names. In 0.2.1 duplicates within a group are combined, and generated suites can run an extra test with the same name. On `dev`, known ambiguous selections are blocked before execution. Identical paths generated at runtime may still run before Node reports a duplicate. After **Run All**, a duplicate blocks individual runs and coverage for that entry until its source changes or a new run reports unique names. Jest, Vitest, custom loaders and TypeScript syntax requiring a compiler transform are unsupported.
+For **JS / TS · node:test**, install Node.js 22.18+ with built-in TypeScript support. Discovery uses Tree-sitter to find literal `test` and `it` calls in conventional test files importing `node:test`, including nested `describe` and `suite` groups. **Auto Discover** refreshes the visible tree after saved file changes using the workspace watcher. **Discover** scans saved files on demand even when Auto Discover is off. Neither scan executes project code. **Run Group** includes nested suites. **Run All** can find dynamic cases. Results for locally declared dynamic tests survive a refresh while their source file is unchanged. Rerun after editing dependencies. Files and groups distinguish identical names. Known ambiguous selections are blocked before execution. Identical paths generated at runtime may still run before Node reports a duplicate. After **Run All**, a duplicate blocks individual runs and coverage for that entry until its source changes or a new run reports unique names. Jest, Vitest, custom loaders and TypeScript syntax requiring a compiler transform are unsupported.
 
 **Debug a Python test** — Install `debugpy-adapter` on PATH. Select one discovered local unittest or pytest case, choose **Debug Test**, check the folder, exact test ID, Python executable and adapter, then choose **Start Debugging**. Save the source first. Parameters are part of the selection. Container runs and other providers cannot use this action.
 
-**Code Coverage** — In 0.2.1, generate LCOV externally. On `dev`, you can also measure selected local Python and node:test cases or use an extension’s Coverage profile. Open **Code Coverage → Load LCOV** for `coverage/lcov.info` or browse for a report in the active folder. Sort by missed lines or path and click a line to open the source. The viewer reads line data and caps input at 16 MiB. Branch coverage and third-party test adapters are unavailable. Generated tests, custom harnesses, nonstandard module layouts and some doctest filters can limit discovery or navigation.
+**Code Coverage** — You can measure selected local Python and node:test cases, use an extension’s Coverage profile, or generate LCOV externally. Open **Code Coverage → Load LCOV** for `coverage/lcov.info` or browse for a report in the active folder. Sort by missed lines or path and click a line to open the source. The viewer reads line data and caps input at 16 MiB. Branch coverage and third-party test adapters are unavailable. Generated tests, custom harnesses, nonstandard module layouts and some doctest filters can limit discovery or navigation.
 
 **Extension recommendations** — Open Extensions and enter `@recommended` to see suggestions from `.vscode/extensions.json` in each folder and from the saved workspace's `extensions` section. Each suggestion shows its source. Already installed packages and IDs in `unwantedRecommendations` are hidden. Choose **Search Open VSX** to look up an ID. Discovery is local and never installs or runs a package.
 
@@ -193,7 +195,7 @@ Select a VSRustium-managed extension to **Disable**, **Enable**, **Uninstall** o
 
 **Dev Containers** — Install Docker and the Dev Container CLI (`npm install -g @devcontainers/cli`). Put both on PATH and start Docker. In **Terminal → Dev Containers**, review the folder configuration before confirming trust. Configuration scripts can run on the host. Choose **Start Container** and check terminal output. Reopen the panel to inspect matching containers, status and published ports. Select a running container and choose **Open Container Terminal** for a single shell or **Use for New Terminals** for this folder. Test Explorer requires a separate **Run in Dev Container** choice and trust confirmation. Changing the selected container resets the test session.
 
-To reconnect, start the stopped container and open a fresh terminal. **Use Local Terminals** switches future terminals back to the host. Rebuilding can discard changes inside the container and creates a new ID. Select the new container again. Files, Git and debugging still use the host. In 0.2.1 language servers also run on the host. See the container language server instructions above for `dev`.
+To reconnect, start the stopped container and open a fresh terminal. **Use Local Terminals** switches future terminals back to the host. Rebuilding can discard changes inside the container and creates a new ID. Select the new container again. Files, Git and debugging still use the host. See the container language server instructions above to run a language server inside a pinned container.
 
 **Tasks inside a container** — Connect with **Use for New Terminals**, open **Run Task**, choose the container, approve **Read container folder** and review the resolved command. Process tasks and `/bin/sh` tasks use Linux overrides and the selected root. A custom working directory uses the container’s `/bin/sh`. Avoid secrets in `options.env` because the CLI receives them as command arguments. A failed container task never retries on the host.
 
@@ -216,7 +218,7 @@ To reconnect, start the stopped container and open a fresh terminal. **Use Local
 
 Choose **File → Preferences → Import Color Theme** or search for **Import Color Theme** in the Command Palette. Select a self-contained VS Code JSON or JSONC theme up to 4 MiB. VSRustium copies the theme to its local extension directory. Choose a unique name. For themes with relative includes, use a complete declarative extension folder instead.
 
-Try [Borealis](https://github.com/pon4ikisdonut/VSRustium/blob/v0.2.1/docs/themes/Borealis.json). Switch themes with **Ctrl+K Ctrl+T** or the Settings dropdown.
+Try [Borealis](https://github.com/pon4ikisdonut/VSRustium/blob/v0.2.2/docs/themes/Borealis.json). Switch themes with **Ctrl+K Ctrl+T** or the Settings dropdown.
 
 ![Borealis theme in VSRustium](docs/themes/Borealis.png)
 
@@ -261,7 +263,7 @@ VSRustium discovers these optional language servers on `PATH` and communicates o
 
 Depending on the server, the editor supports diagnostics, hover, completion, parameter hints, definitions, references, rename, quick fixes, document symbols and formatting. Tree-sitter highlighting works independently of language servers. Each window shares one session per language across folders. Servers receive the list of workspace folders, but some index only the first. After a disconnect, the replacement session receives the current open buffers, including unsaved text. Stale responses from older sessions are ignored.
 
-For debugging, install `lldb-dap` or `debugpy-adapter` on `PATH`. In Run and Debug, enter a program manually or select a profile. On `dev`, profiles come from each folder's `.vscode/launch.json` and the saved workspace's `launch` object. Press `F5`, review the resolved program, arguments, working directory and environment, then choose **Trust and Start**. A changed target needs a new review. Set breakpoints, step through code, inspect the stack and variables, or evaluate expressions in the Debug Console. Compound launches, attach and `preLaunchTask` remain unsupported.
+For debugging, install `lldb-dap` or `debugpy-adapter` on `PATH`. In Run and Debug, enter a program manually or select a profile from each folder's `.vscode/launch.json` or the saved workspace's `launch` object. Press `F5`, review the resolved program, arguments, working directory and environment, then choose **Trust and Start**. A changed target needs a new review. Set breakpoints, step through code, inspect the stack and variables, or evaluate expressions in the Debug Console. Compound launches, attach and `preLaunchTask` remain unsupported.
 
 For example, this JSONC profile launches the current Python file and pauses at entry.
 
@@ -363,11 +365,11 @@ make release         # build optimized vsr-app binary
 
 ## Configuration and paths
 
-Open Settings with `Ctrl+,`, choose a scope, edit the controls or the JSONC document and press `Ctrl+S`. In a single folder, `.vscode/settings.json` overrides user settings. For a saved workspace, choose **Workspace** to edit the `settings` object in the `.code-workspace` file. Select a folder to change its editor options and whitespace rules. On `dev`, edit `files.exclude` in the folder JSONC to change its file filters. Folder settings apply to files in that folder, including the destination of Save As. They cannot select a theme, terminal or update policy for the whole window.
+Open Settings with `Ctrl+,`, choose a scope, edit the controls or the JSONC document and press `Ctrl+S`. In a single folder, `.vscode/settings.json` overrides user settings. For a saved workspace, choose **Workspace** to edit the `settings` object in the `.code-workspace` file. Select a folder to change its editor options, whitespace rules and `files.exclude` filters. Folder settings apply to files in that folder, including the destination of Save As. Workspace and folder settings use an explicit allowlist and cannot override `terminal.integrated.shell`, `update.mode`, or `workbench.localHistory.enabled`.
 
 Auto Save defaults to `off`. Set `files.autoSave` to `afterDelay`, `onFocusChange` or `onWindowChange`. The delay defaults to 1000 ms and is controlled by `files.autoSaveDelay`. Auto Save skips untitled documents and stops if a file has changed on disk.
 
-In 0.2.1, `Ctrl+K Ctrl+S` opens JSONC. On `dev` it opens Keyboard Shortcuts. Choose **Open JSON** or run **Preferences: Open Keyboard Shortcuts (JSON)** to edit the file. Saving a valid file reloads bindings immediately. Invalid JSONC leaves previous bindings active.
+`Ctrl+K Ctrl+S` opens Keyboard Shortcuts. Choose **Open JSON** or run **Preferences: Open Keyboard Shortcuts (JSON)** to edit the file. Saving a valid file reloads bindings immediately. Invalid JSONC leaves previous bindings active.
 
 VSRustium uses platform directories. These are the default Linux paths.
 
@@ -389,7 +391,7 @@ Place `.json` or `.code-snippets` files in the snippets directory before startin
 | Action | Default shortcut |
 | --- | --- |
 | Command Palette | `Ctrl+Shift+P` / `F1` |
-| Open Keyboard Shortcuts (JSONC in 0.2.1) | `Ctrl+K Ctrl+S` |
+| Open Keyboard Shortcuts | `Ctrl+K Ctrl+S` |
 | Quick Open | `Ctrl+P` |
 | Go to line / document symbol | `Ctrl+G` / `Ctrl+Shift+O` |
 | Build task picker | `Ctrl+Shift+B` |

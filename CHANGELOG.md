@@ -1,13 +1,20 @@
 # Changelog
 
-## [Unreleased](https://github.com/pon4ikisdonut/VSRustium/compare/v0.2.1...dev)
+## [Unreleased](https://github.com/pon4ikisdonut/VSRustium/compare/v0.2.2...dev)
+
+No unreleased changes yet.
+
+## [0.2.2](https://github.com/pon4ikisdonut/VSRustium/compare/v0.2.1...v0.2.2) — 2026-12-28
 
 ### Project readiness
 
 The [20-workflow estimate](docs/PARITY.md) remains **67.5%**. The updates below extend existing workflows. The same seven qualify for everyday use and thirteen remain partial.
 
-### Fixes on dev
+### Fixes
 
+- Restrict workspace and `.code-workspace` settings to an explicit allowlist so untrusted repositories cannot override `terminal.integrated.shell`, `update.mode`, `workbench.localHistory.enabled`, or arbitrary keys (while keeping `files.autoSave`, `files.autoSaveDelay`, and `files.hotExit`).
+- Harden background Git reads by clearing inherited `GIT_*` overrides, disabling lazy fetch, replace objects, pager, `core.fsmonitor`, `textconv`, and external diff drivers.
+- Escape ASCII and Unicode typographic single-quote delimiters (`U+2018..=U+201B`) in Windows PowerShell shell tasks and resolve `powershell.exe` from `System32`.
 - Recover update checks after a clock rollback or stale rate limit. Apply the same release version rules to downloaded and cached metadata. Use system curl for Open VSX.
 - Keep terminal and language-tool I/O responsive, bound protocol queues, and clean up failed PTY launches. Refresh syntax trees when incremental edits are unavailable.
 - Preserve selections during line and case commands, handle nested snippet placeholders, and report malformed key chords and JSONC comments.
@@ -16,7 +23,7 @@ The [20-workflow estimate](docs/PARITY.md) remains **67.5%**. The updates below 
 - Reject duplicate LSP edits targeting the same file through aliases. Check the remote mount before applying changes to unopened files.
 - Run container tasks from a custom directory with a POSIX shell. Accept supported three-part glibc versions in Debian package audits.
 
-### Changes on dev
+### Changes
 
 - Preserve comments and per-folder metadata when renaming roots or saving a workspace elsewhere. Refuse writes over changed folder definitions or unsaved workspace JSON.
 - Run selected Python tests once and inspect line coverage in Test Explorer. Reject changed files, stale selections and incomplete reports.
