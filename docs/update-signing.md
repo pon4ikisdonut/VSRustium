@@ -4,14 +4,15 @@ The editor currently offers a link to the official release. No project signing k
 
 ## Review the build
 
-Use the same reviewed Git checkout as both packaging jobs. Confirm its full commit ID from a trusted release record, inspect the build logs and check the version and smoke-test results on both platforms. Record the highest stable version already approved for publication. Keep that record separately from downloaded files.
+Use the same reviewed commit for the Windows, Linux and macOS builds. Confirm its full ID from a trusted release record. Inspect the logs, including which targets actually ran the version and smoke checks. Keep a separate record of the highest stable version approved for publication.
 
-Copy the two CI artifacts into one new, private staging directory. Unpack only the outer CI containers. Keep the portable ZIP and both package archives intact. There must be exactly eight ordinary files, without links or extra directories.
+For versions from 0.2.3 onward, copy the contents of all three CI artifacts into a new private staging directory. Unpack only the outer CI containers. Move the two Mac ZIPs and their checksum files out of the architecture subdirectories. Keep every distribution archive intact. The staging root must contain exactly twelve ordinary files, with no links or directories.
 
 | Input | Files |
 | --- | --- |
 | Windows | `vsrustium-X.Y.Z-windows-x86_64.zip` and the matching `.zip.sha256` |
 | Linux | `vsr-app`, `vsrustium_X.Y.Z_amd64.deb`, `vsrustium-X.Y.Z-1-x86_64.pkg.tar.zst`, `vsrustium-X.Y.Z-x86_64.AppImage`, `PKGBUILD` and `SHA256SUMS` |
+| macOS | `vsrustium-X.Y.Z-macos-arm64.zip`, `vsrustium-X.Y.Z-macos-x86_64.zip` and both matching `.zip.sha256` files |
 
 Perform the offline review on Linux with Python 3.11 or newer, Git, `desktop-file-utils` and `squashfs-tools`. Use the same Debian 12 versions of the packaging tools as the build job for a byte-identical AppImage comparison. Python 3.11–3.13 also need the `zstd` command. Python 3.14 includes a decoder. Signing, verification and the fixture tests require OpenSSL 3 with Ed25519 support. Use a trusted toolchain on PATH. Keep the staging directory unchanged during review.
 
@@ -21,7 +22,9 @@ Run the following commands from the checkout in a shell with `STAGE`, `SHA` and 
 python3 -B scripts/update-manifest.py check "$STAGE" --commit "$SHA" --previous-version "$PREVIOUS"
 ```
 
-This read-only check works before key enrollment. It validates the version in Cargo.toml and Cargo.lock, the two checksum files, the generated recipe, the archive layouts, PE and ELF architecture, the current CLI version banner, package metadata and the Debian glibc requirement. Both system packages must contain the same executable as the standalone file. The AppImage must start with the pinned [type 2 runtime](https://github.com/AppImage/type2-runtime/releases/tag/20251108). The checker rebuilds the full SquashFS payload from the standalone binary and the reviewed desktop files and licenses. It compares every byte without mounting the supplied image. The tool reads archive members as data and never runs the supplied binaries or the PKGBUILD.
+This read-only check works before key enrollment. It compares Cargo.toml with Cargo.lock, verifies the release recipe and all checksum files, checks the PE, ELF and Mach-O architectures and version banners, validates package layouts and Debian runtime requirements, and reproduces the AppImage payload. It never runs a downloaded executable or the PKGBUILD.
+
+For each Mac ZIP, the checker inspects the exact app layout, file types and permissions, Info.plist identity and versions, license resources, deployment target and embedded signature bounds. On the Mac builder, check the extracted app with `codesign --verify --strict` and `lipo -archs` as in [package-macos.sh](../scripts/package-macos.sh). Record separate runtime results for Intel and Apple Silicon. Ad hoc signing provides no publisher identity or Apple notarization.
 
 Checksums and embedded version strings cannot establish which source was built or who built it. The signer must independently reconcile both job SHAs, the exact files and the release record. A change to packaging, runtime policy or the CLI banner can require a corresponding checker update.
 
@@ -40,15 +43,17 @@ python3 -B scripts/update-manifest.py sign "$STAGE" --commit "$SHA" --previous-v
 python3 -B scripts/update-manifest.py verify "$STAGE" --commit "$SHA" --previous-version "$PREVIOUS"
 ```
 
-For an independent check, transfer the ten public files to a separate trusted machine. Run `verify` there using the same reviewed checkout and recorded previous version. The verifier checks the signature and reconstructs the expected manifest byte for byte. Every accepted release must have a version strictly greater than the supplied previous version. The tool has no persistent release ledger. A stale value of `PREVIOUS` weakens replay protection.
+For an independent check, transfer the fourteen public files to a separate trusted machine. Run `verify` there using the same reviewed checkout and recorded previous version. The verifier checks the signature and reconstructs the expected manifest byte for byte. Every accepted release must have a version strictly greater than the supplied previous version. The tool has no persistent release ledger. A stale value of `PREVIOUS` weakens replay protection.
 
-Publish only after authorization. Keep publication credentials on a protected release job or a separate maintainer machine. Upload and recheck the eight payload and checksum files first, then `update-manifest.json.sig`, then `update-manifest.json`. Verify fresh downloads of all ten files and record the published SHA, version, pin and asset digests. Retain the previous known-good release. Never modify a published release in place to correct a broken build.
+Publish only after authorization. Keep publication credentials on a protected release job or a separate maintainer machine. Upload and recheck the twelve payload and checksum files first, then `update-manifest.json.sig`, then `update-manifest.json`. Verify fresh downloads of all fourteen files and record the published SHA, version, pin and asset digests. Retain the previous known-good release. Never modify a published release in place to correct a broken build.
 
-## Schema 1
+## Manifest formats
+
+Version 0.2.3 introduced Mac bundles. The offline tools require schema 2 from that version onward. A missing Mac build fails the review. Legacy fixtures for earlier versions use schema 1 with eight inputs, ten files after signing, and the first five targets in the table. The version selects the format. No signing key was enrolled in the published 0.2.3 build.
 
 The signature is the raw 64-byte Ed25519 signature over the exact manifest bytes. The manifest uses UTF-8 without BOM, compact JSON with sorted object keys, no insignificant whitespace and a single final LF. It is limited to 16 KiB.
 
-The root members are `schema` (integer 1), `version` (stable X.Y.Z), `commit` (40 lowercase hexadecimal characters), `checksums_sha256` (the digest of the exact Linux SHA256SUMS bytes, including the PKGBUILD entry) and `assets`. Each entry contains `platform`, `arch`, `kind`, `runtime`, `name`, `size` in bytes and `sha256` in lowercase hex. Sizes range from 1 byte to 512 MiB. All five entries are required in the following order.
+The root members are `schema` (integer 2 for current builds), `version` (stable X.Y.Z), `commit` (40 lowercase hexadecimal characters), `checksums_sha256` (the digest of the exact Linux SHA256SUMS bytes, including the PKGBUILD entry) and `assets`. Each entry contains `platform`, `arch`, `kind`, `runtime`, `name`, `size` in bytes and `sha256` in lowercase hex. Sizes range from 1 byte to 512 MiB. All seven entries are required in the following order.
 
 | Platform | Architecture | Kind | Runtime policy |
 | --- | --- | --- | --- |
@@ -57,18 +62,20 @@ The root members are `schema` (integer 1), `version` (stable X.Y.Z), `commit` (4
 | linux | x86_64 | deb | glibc-2.36 |
 | linux | x86_64 | arch | glibc-2.36 |
 | linux | x86_64 | appimage | glibc-2.36 |
+| macos | arm64 | app-zip | macos-11.0 |
+| macos | x86_64 | app-zip | macos-11.0 |
 
-The runtime fields are conservative compatibility floors for this build pipeline. System package dependencies and graphics requirements still apply. The Windows checksum sidecar must exactly match the signed ZIP digest and name.
+The runtime fields record the build policy. The checker accepts a macOS deployment target up to 11.0 for each architecture. These checks do not establish compatibility with a particular OS installation. System package dependencies and graphics requirements still apply. Each ZIP must have a checksum sidecar matching its signed digest and exact filename.
 
 ## Check a downloaded release in the desktop client
 
-Run `vsr-app --verify-update DIRECTORY` with a private, unchanged directory containing the ten files. The command uses the key compiled into the running client. It fails before reading any package when this build has no enrolled public key. There is no runtime key override.
+Run `vsr-app --verify-update DIRECTORY` with a private, unchanged directory containing all fourteen files. The command uses the key compiled into the running client. It fails before reading any package when this build has no enrolled public key. There is no runtime key override.
 
 The client verifies the detached signature with [ed25519-dalek](https://docs.rs/ed25519-dalek/2.2.0/ed25519_dalek/struct.VerifyingKey.html#method.verify_strict) before parsing the manifest. It then checks the exact target list, version against the running version, commit format, runtime declarations, lengths, digests, recipe binding and both checksum files. A successful result prints the version and commit. Compare the commit with a trusted release record. This command checks the distribution set, including files for other platforms. It does not inspect the host OS for compatibility, unpack archives, run code, install files or establish trust for subsequent file changes.
 
 ## Rotation, revocation and recovery
 
-For planned rotation, authenticate the new public key independently and prepare a reviewed transition client before retiring the old key. Schema 1 supports a single pin. Clients that do not yet trust the new key need a separately verified upgrade. Keep the tool and client pins consistent for each signing operation.
+For planned rotation, authenticate the new public key independently and prepare a reviewed transition client before retiring the old key. Both schemas use the same single pin. Clients that do not yet trust the new key need a separately verified upgrade. Keep the tool and client pins consistent for each signing operation.
 
 If compromise is suspected, stop publication, revoke affected credentials, withdraw suspect releases and warn users through independently controlled channels. A compromised key cannot safely authorize its own replacement. Publish an independently verified recovery build with a new pin and a higher version. Recheck any installed files against a previously trusted release and preserve user settings and unsaved work during recovery. There is no remote revocation channel in this format.
 
@@ -77,6 +84,8 @@ If compromise is suspected, stop publication, revoke affected credentials, withd
 ```sh
 python3 -B scripts/test-update-manifest.py -v
 python3 -B scripts/test-update-manifest.py --fixture "$NEW_TEMP_DIRECTORY"
+python3 -B scripts/test-update-manifest.py --fixture "$MAC_TEMP_DIRECTORY" --version 0.2.3 --previous-version 0.2.2
+VSRUSTIUM_TEST_MANIFEST_FIXTURE="$NEW_TEMP_DIRECTORY" VSRUSTIUM_TEST_MANIFEST_MAC_FIXTURE="$MAC_TEMP_DIRECTORY" cargo test --locked -p vsr-app --lib updates::manifest::
 ```
 
-The optional export requires a fresh directory. It contains a disposable public `release-key.hex` next to `stage/` with ten inert test files. The private fixture key exists only in a temporary directory for the duration of generation. Defaults are version `0.2.0`, previous version `0.1.6` and commit `0123456789abcdef0123456789abcdef01234567`. Override them with `--version`, `--previous-version` and `--commit` for interoperability tests. Never publish fixture files or copy the fixture pin into a production build.
+Each export requires a fresh directory. It contains a disposable public `release-key.hex` next to `stage/` with ten legacy files or fourteen files including the Mac fixtures. The private fixture key exists only in a temporary directory for the duration of generation. Defaults are version `0.2.0`, previous version `0.1.6` and commit `0123456789abcdef0123456789abcdef01234567`. Override them with `--version`, `--previous-version` and `--commit` for interoperability tests. Never publish fixture files or copy the fixture pin into a production build.

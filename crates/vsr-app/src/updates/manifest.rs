@@ -19,7 +19,7 @@ const MAX_ASSET: u64 = 512 * 1024 * 1024;
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 struct Manifest {
-    assets: [Asset; 5],
+    assets: Vec<Asset>,
     checksums_sha256: String,
     commit: String,
     schema: u32,
@@ -38,7 +38,7 @@ struct Asset {
     size: u64,
 }
 
-/// Check all ten files using only the public key compiled into this client.
+/// Check the complete release using only the public key compiled into this client.
 /// Returns the stable version and source commit. Does not install any files.
 pub fn verify_update(directory: &Path) -> Result<(String, String)> {
     verify(directory, PIN, super::VERSION)
@@ -110,7 +110,7 @@ fn parse(bytes: &[u8], installed: &str) -> Result<Manifest> {
     let m: Manifest = serde_json::from_slice(bytes).context("Invalid update manifest")?;
     let mut canonical = serde_json::to_vec(&m)?;
     canonical.push(b'\n');
-    ensure!(canonical == bytes && m.schema == 1, "Unsupported manifest format");
+    ensure!(canonical == bytes, "Noncanonical manifest format");
     let version = Version::parse(&m.version)?;
     ensure!(
         version.pre.is_empty()
@@ -122,21 +122,49 @@ fn parse(bytes: &[u8], installed: &str) -> Result<Manifest> {
         hex(&m.commit, 40) && m.commit.bytes().any(|c| c != b'0') && hex(&m.checksums_sha256, 64),
         "Invalid commit or checksum binding"
     );
-    let expected = [
+    // Do not infer this from which packages a mirror happens to return.
+    let macs = version >= Version::new(0, 2, 3);
+    ensure!(m.schema == if macs { 2 } else { 1 }, "Unsupported manifest version");
+    let mut expected = vec![
         (
             "windows",
+            "x86_64",
             "portable-zip",
             "windows-10",
             format!("vsrustium-{version}-windows-x86_64.zip"),
         ),
-        ("linux", "standalone", "glibc-2.36", "vsr-app".into()),
-        ("linux", "deb", "glibc-2.36", format!("vsrustium_{version}_amd64.deb")),
-        ("linux", "arch", "glibc-2.36", format!("vsrustium-{version}-1-x86_64.pkg.tar.zst")),
-        ("linux", "appimage", "glibc-2.36", format!("vsrustium-{version}-x86_64.AppImage")),
+        ("linux", "x86_64", "standalone", "glibc-2.36", "vsr-app".into()),
+        ("linux", "x86_64", "deb", "glibc-2.36", format!("vsrustium_{version}_amd64.deb")),
+        (
+            "linux",
+            "x86_64",
+            "arch",
+            "glibc-2.36",
+            format!("vsrustium-{version}-1-x86_64.pkg.tar.zst"),
+        ),
+        (
+            "linux",
+            "x86_64",
+            "appimage",
+            "glibc-2.36",
+            format!("vsrustium-{version}-x86_64.AppImage"),
+        ),
     ];
-    for (asset, (platform, kind, runtime, name)) in m.assets.iter().zip(expected) {
+    if macs {
+        for arch in ["arm64", "x86_64"] {
+            expected.push((
+                "macos",
+                arch,
+                "app-zip",
+                "macos-11.0",
+                format!("vsrustium-{version}-macos-{arch}.zip"),
+            ));
+        }
+    }
+    ensure!(m.assets.len() == expected.len(), "Unexpected release target count");
+    for (asset, (platform, arch, kind, runtime, name)) in m.assets.iter().zip(expected) {
         ensure!(
-            asset.arch == "x86_64"
+            asset.arch == arch
                 && asset.platform == platform
                 && asset.kind == kind
                 && asset.runtime == runtime
@@ -162,8 +190,14 @@ fn verify(dir: &Path, pin: &str, installed: &str) -> Result<(String, String)> {
 
     // Only exact, validated filenames can reach the filesystem. Count entries and
     // compare spelling too, even on case-insensitive filesystems.
-    let windows_sidecar = format!("{}.sha256", m.assets[0].name);
-    let mut expected = vec![MANIFEST, SIGNATURE, "SHA256SUMS", "PKGBUILD", &windows_sidecar];
+    let sidecars: Vec<_> = m
+        .assets
+        .iter()
+        .filter(|a| a.platform != "linux")
+        .map(|a| format!("{}.sha256", a.name))
+        .collect();
+    let mut expected = vec![MANIFEST, SIGNATURE, "SHA256SUMS", "PKGBUILD"];
+    expected.extend(sidecars.iter().map(String::as_str));
     expected.extend(m.assets.iter().map(|a| a.name.as_str()));
     for entry in fs::read_dir(dir)? {
         let name = entry?.file_name();
@@ -187,13 +221,14 @@ fn verify(dir: &Path, pin: &str, installed: &str) -> Result<(String, String)> {
             asset.name
         );
         let line = format!("{}  {}\n", asset.sha256, asset.name);
-        if asset.platform == "windows" {
-            ensure!(
-                read_small(dir, &windows_sidecar, 1024)? == line.as_bytes(),
-                "Windows checksum sidecar mismatch"
-            );
-        } else {
+        if asset.platform == "linux" {
             linux.push_str(&line);
+        } else {
+            ensure!(
+                read_small(dir, &format!("{}.sha256", asset.name), 1024)? == line.as_bytes(),
+                "Checksum sidecar mismatch for {}",
+                asset.name
+            );
         }
     }
     let recipe = read_small(dir, "PKGBUILD", 65536)?;

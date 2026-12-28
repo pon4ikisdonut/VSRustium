@@ -56,6 +56,40 @@ fn schema_requires_exact_targets_and_a_new_stable_version() -> Result<()> {
         mutate(&mut m);
         assert!(parse(&canonical(&m), installed).is_err());
     }
+    let newer = String::from_utf8(bytes)?.replace("0.2.0", "0.2.3");
+    let mut m: Manifest = serde_json::from_str(&newer)?;
+    // Neither a legacy schema nor an incomplete new schema can omit macOS.
+    assert!(parse(&canonical(&m), installed).is_err());
+    m.schema = 2;
+    for arch in ["arm64", "x86_64"] {
+        assert!(parse(&canonical(&m), installed).is_err());
+        m.assets.push(Asset {
+            arch: arch.into(),
+            kind: "app-zip".into(),
+            name: format!("vsrustium-0.2.3-macos-{arch}.zip"),
+            platform: "macos".into(),
+            runtime: "macos-11.0".into(),
+            sha256: "6".repeat(64),
+            size: 345,
+        });
+    }
+    let complete = canonical(&m);
+    parse(&complete, installed)?;
+    let invalid: &[fn(&mut Manifest)] = &[
+        |m| m.schema = 1,
+        |m| m.assets.swap(5, 6),
+        |m| m.assets[5].arch = "x86_64".into(),
+        |m| m.assets[6].kind = "portable-zip".into(),
+        |m| m.assets[6].runtime = "macos-13.0".into(),
+        |m| m.assets[5].name = m.assets[6].name.clone(),
+        |m| m.assets[5].platform = "linux".into(),
+        |m| m.assets[6].size = 0,
+    ];
+    for mutate in invalid {
+        let mut m = parse(&complete, installed)?;
+        mutate(&mut m);
+        assert!(parse(&canonical(&m), installed).is_err());
+    }
     Ok(())
 }
 
@@ -63,13 +97,23 @@ fn schema_requires_exact_targets_and_a_new_stable_version() -> Result<()> {
 // into a production binary or read by the public command.
 #[test]
 fn openssl_interoperability_and_tampered_files_when_requested() -> Result<()> {
-    let Some(fixture) = std::env::var_os("VSRUSTIUM_TEST_MANIFEST_FIXTURE") else { return Ok(()) };
-    let fixture = Path::new(&fixture);
+    for (variable, expected) in [
+        ("VSRUSTIUM_TEST_MANIFEST_FIXTURE", "0.2.0"),
+        ("VSRUSTIUM_TEST_MANIFEST_MAC_FIXTURE", "0.2.3"),
+    ] {
+        if let Some(fixture) = std::env::var_os(variable) {
+            check_fixture(Path::new(&fixture), expected)?;
+        }
+    }
+    Ok(())
+}
+
+fn check_fixture(fixture: &Path, expected: &str) -> Result<()> {
     let pin = fs::read_to_string(fixture.join("release-key.hex"))?;
     let source = fixture.join("stage");
     let installed = "0.1.6";
     let (version, commit) = verify(&source, &pin, installed)?;
-    assert_eq!(version, "0.2.0");
+    assert_eq!(version, expected);
     assert_eq!(commit, "0123456789abcdef0123456789abcdef01234567");
     assert!(verify(&source, &pin, &version).is_err());
     assert!(verify_update(&source).is_err());

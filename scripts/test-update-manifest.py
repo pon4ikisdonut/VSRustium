@@ -8,6 +8,9 @@ import importlib.util
 import io
 import json
 from pathlib import Path
+import plistlib
+import stat
+import struct
 import subprocess
 import sys
 import tarfile
@@ -67,6 +70,47 @@ def payload(elf, section):
     return items
 
 
+def mac_archive(path, version, arch, *, wrong_cpu=False, extra=False, symlink=False,
+                wrong_version=False, target=0x0B0000, wrong_banner=False, invalid_size=False,
+                mode=0o755):
+    mac = m.macos_bundle
+    info = {
+        "CFBundleName": "VSRustium",
+        "CFBundleIdentifier": "io.github.pon4ikisdonut.vsrustium",
+        "CFBundleExecutable": "vsr-app",
+        "CFBundlePackageType": "APPL",
+        "CFBundleShortVersionString": version,
+        "CFBundleVersion": "0.1.0" if wrong_version else version,
+        "NSHighResolutionCapable": True,
+    }
+    plist = plistlib.dumps(info).split(b"\n", 2)[2]  # Match our generated plist without a DTD.
+    commands = (struct.pack("<6I", 0x32, 24, 1, target, 0, 0) if arch == "arm64"
+                else struct.pack("<4I", 0x24, 16, target, 0))
+    marker = b"no banner" if wrong_banner else f"VSRustium {version}\n".encode()
+    offset = 32 + len(commands) + 16 + len(marker)
+    commands += struct.pack("<4I", 0x1D, 16, offset, 99 if invalid_size else 1)
+    header = struct.pack("<8I", 0xFEEDFACF, 0 if wrong_cpu else mac.TARGETS[arch],
+                         0, 2, 2, len(commands), 0, 0)
+    with zipfile.ZipFile(path, "w") as archive:
+        def put(name, data, mode=stat.S_IFREG | 0o644):
+            entry = zipfile.ZipInfo(name)
+            entry.create_system = 3
+            entry.external_attr = mode << 16
+            archive.writestr(entry, data)
+        for directory in sorted(mac.DIRECTORIES):
+            put(directory, b"", stat.S_IFDIR | 0o755)
+        for name, source in mac.RESOURCES.items():
+            put(mac.CONTENTS + "Resources/" + name, source.read_bytes().replace(b"\r\n", b"\n"))
+        put(mac.SIGNATURE, b"inert")
+        put(mac.PLIST, plist)
+        put(mac.EXECUTABLE, header + commands + marker + b"\0",
+            (stat.S_IFLNK if symlink else stat.S_IFREG) | mode)
+        if extra:
+            put("../out", b"unexpected")
+    line = f"{hashlib.sha256(path.read_bytes()).hexdigest()}  {path.name}\n"
+    (path.parent / (path.name + ".sha256")).write_bytes(line.encode())
+
+
 def stage_files(stage, version, *, machine=b"\x64\x86", elf_arch=b"\x3e\0", glibc="2.36",
                 arch="x86_64", deb_version=None, banner=None, mixed_binary=False, extra=False,
                 corrupt_image=None):
@@ -108,6 +152,8 @@ def stage_files(stage, version, *, machine=b"\x64\x86", elf_arch=b"\x3e\0", glib
     def line(path):
         return f"{hashlib.sha256(path.read_bytes()).hexdigest()}  {path.name}\n".encode()
     (stage / (win.name + ".sha256")).write_bytes(line(win))
+    for name, cpu in m.mac_targets(version).items():
+        mac_archive(stage / name, version, cpu)
     (stage / "SHA256SUMS").write_bytes(b"".join(map(line, (linux, deb, pkg, image, stage / "PKGBUILD"))))
 
 
@@ -150,6 +196,51 @@ class ManifestTests(unittest.TestCase):
         self.assertEqual((self.stage / m.SIGNATURE).stat().st_size, 64)
         with self.assertRaisesRegex(ValueError, "Unexpected or missing"):
             m.sign(*self.args, self.pin, self.key)
+
+    def test_macos_release_requires_both_bundles_and_their_checksums(self):
+        stage = self.stage / "current"
+        stage.mkdir()
+        version = "0.2.3"
+        args = stage, version, COMMIT, "0.2.2"
+        stage_files(stage, version)
+        manifest = json.loads(m.audit(*args))
+        self.assertEqual(manifest["schema"], 2)
+        self.assertEqual([a["arch"] for a in manifest["assets"][5:]], ["arm64", "x86_64"])
+        for path in stage.glob("*-macos-*.zip*"):
+            original = path.read_bytes()
+            path.unlink()
+            with self.assertRaisesRegex(ValueError, "missing release"):
+                m.audit(*args)
+            path.write_bytes(b"bad")
+            with self.assertRaisesRegex(ValueError, "macOS checksum"):
+                m.audit(*args)
+            path.write_bytes(original)
+        m.sign(*args, self.pin, self.key)
+        self.assertEqual(len(list(stage.iterdir())), 14)
+        m.verify(*args, self.pin)
+
+    def test_macos_rejects_mislabeled_or_unsafe_contents_after_rehash(self):
+        stage = self.stage / "newer"
+        stage.mkdir()
+        version = "0.2.4"
+        stage_files(stage, version)
+        name, arch = next(iter(m.mac_targets(version).items()))
+        for options, message in [
+            ({"wrong_cpu": True}, "Mach-O"),
+            ({"extra": True}, "ZIP members"),
+            ({"symlink": True}, "file type"),
+            ({"mode": 0o645}, "file type"),
+            ({"mode": 0o177}, "file type"),
+            ({"mode": 0o777}, "file type"),
+            ({"wrong_version": True}, "Info.plist metadata"),
+            ({"wrong_banner": True}, "version banner"),
+            ({"target": 0x0C0000}, "deployment target"),
+            ({"invalid_size": True}, "signature bounds"),
+        ]:
+            with self.subTest(options=options):
+                mac_archive(stage / name, version, arch, **options)
+                with self.assertRaisesRegex(ValueError, message):
+                    m.audit(stage, version, COMMIT, "0.2.3")
 
     def test_incomplete_extra_linked_and_duplicate_entries(self):
         path = self.stage / "vsr-app"

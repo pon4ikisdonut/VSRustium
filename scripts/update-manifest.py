@@ -16,6 +16,7 @@ import tempfile
 import zipfile
 
 import appimage
+import macos_bundle
 from release import ROOT, SEMVER, release_version
 
 MANIFEST = "update-manifest.json"
@@ -48,6 +49,14 @@ def targets(version):
         ("linux", "arch", f"vsrustium-{version}-1-x86_64.pkg.tar.zst", "glibc-2.36"),
         ("linux", "appimage", appimage.name(version), "glibc-2.36"),
     ]
+
+
+def mac_targets(version):
+    # Never infer the schema from the set of downloaded files. In particular,
+    # dropping both Mac archives cannot turn a new release into a legacy one.
+    if version_tuple(version) < (0, 2, 3):
+        return {}
+    return {f"vsrustium-{version}-macos-{arch}.zip": arch for arch in macos_bundle.TARGETS}
 
 
 def regular(path, maximum):
@@ -239,6 +248,10 @@ def audit(stage, version, commit, previous, signed=False):
     files = targets(version)
     win, linux, deb, arch, image = [name for _, _, name, _ in files]
     expected = {win, linux, deb, arch, image, "PKGBUILD", "SHA256SUMS", win + ".sha256"}
+    macs = mac_targets(version)
+    for name in macs:
+        expected.update({name, name + ".sha256"})
+        files.append(("macos", "app-zip", name, macos_bundle.RUNTIME))
     if signed:
         expected.update({MANIFEST, SIGNATURE})
     require({p.name for p in stage.iterdir()} == expected, "Unexpected or missing release files")
@@ -250,7 +263,7 @@ def audit(stage, version, commit, previous, signed=False):
         with path.open("rb") as stream:
             sums[name] = digest(stream, version if name == linux else None)
             require(stream.tell() == size, f"File changed: {name}")
-        assets.append(dict(platform=platform, arch="x86_64", kind=kind, name=name,
+        assets.append(dict(platform=platform, arch=macs.get(name, "x86_64"), kind=kind, name=name,
                            size=size, sha256=sums[name], runtime=runtime))
 
     build = small(stage / "PKGBUILD", 65536)
@@ -258,9 +271,12 @@ def audit(stage, version, commit, previous, signed=False):
     sums["PKGBUILD"] = hashlib.sha256(build).hexdigest()
     windows_check = f"{sums[win]}  {win}\n".encode()
     require(small(stage / (win + ".sha256"), 1024) == windows_check, "Windows checksum mismatch")
+    for name in macs:
+        require(small(stage / (name + ".sha256"), 1024) == f"{sums[name]}  {name}\n".encode(),
+                "macOS checksum mismatch")
     checksums = "".join(f"{sums[n]}  {n}\n" for n in (linux, deb, arch, image, "PKGBUILD")).encode()
     require(small(stage / "SHA256SUMS", 4096) == checksums, "Linux checksum mismatch")
-    manifest = dict(schema=1, version=version, commit=commit, assets=assets,
+    manifest = dict(schema=2 if macs else 1, version=version, commit=commit, assets=assets,
                     checksums_sha256=hashlib.sha256(checksums).hexdigest())
     message = json.dumps(manifest, separators=(",", ":"), sort_keys=True).encode() + b"\n"
     require(len(message) <= 16384, "Oversized manifest")
@@ -268,6 +284,8 @@ def audit(stage, version, commit, previous, signed=False):
         # Compare exact expected bytes instead of interpreting untrusted JSON.
         require(small(stage / MANIFEST, 16384) == message, "Manifest does not match this build")
     check_zip(stage / win, version)
+    for name, cpu in macs.items():
+        macos_bundle.check(stage / name, version, cpu, MAX_ASSET)
     check_deb(stage / deb, version, sums[linux])
     check_arch(stage / arch, version, sums[linux])
     appimage.check(stage / image, stage / linux)
@@ -334,6 +352,7 @@ def main():
     diff = subprocess.run([*git, "diff", "--quiet", "--no-ext-diff", "--ignore-cr-at-eol",
                            "HEAD", "--", "Cargo.toml", "Cargo.lock", "packaging/arch/PKGBUILD",
                            "scripts/release.py", "scripts/update-manifest.py", "scripts/appimage.py",
+                           "scripts/macos_bundle.py", "scripts/package-macos.sh",
                            "packaging/linux", "crates/vsr-app/assets", "LICENSE", PIN])
     require(diff.returncode == 0, "Release inputs differ from the reviewed checkout")
     version = release_version(ROOT)
