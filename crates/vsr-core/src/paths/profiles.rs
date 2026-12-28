@@ -133,15 +133,57 @@ impl AppPaths {
 
     /// Open an existing profile or initialize a missing one, as requested by the CLI.
     pub fn open_profile(&self, name: &str) -> Result<Self> {
-        self.prepare_profile(name, false)
+        let paths = self.profile_target(name, false)?;
+        if !name.eq_ignore_ascii_case(Self::DEFAULT_PROFILE) {
+            for root in paths.profile_roots() {
+                make_dir(root, false)?;
+            }
+            paths.ensure_dirs()?;
+        }
+        Ok(paths)
     }
 
     /// Reserve a fresh, empty profile. A concurrent creator must receive an error.
     pub fn create_profile(&self, name: &str) -> Result<Self> {
-        self.prepare_profile(name, true)
+        self.create_profile_with(name, |dir| make_dir(dir, true))
     }
 
-    fn prepare_profile(&self, name: &str, fresh: bool) -> Result<Self> {
+    /// Reserve distinct storage roots before publishing the profile in the chooser.
+    /// The publisher must create the configuration directory exclusively, with
+    /// any initial User files already complete. Never merge with an existing one.
+    pub fn create_profile_with(
+        &self,
+        name: &str,
+        publish: impl FnOnce(&Path) -> Result<()>,
+    ) -> Result<Self> {
+        let paths = self.profile_target(name, true)?;
+        let mut reserved = Vec::new();
+        let result = (|| {
+            // Data and cache can share one root on Windows. Some portable
+            // layouts also use the configuration root for all three.
+            for root in [&paths.data_dir, &paths.cache_dir] {
+                if *root != paths.config_dir && !reserved.contains(&root) {
+                    make_dir(root, true)?;
+                    reserved.push(root);
+                }
+            }
+            publish(&paths.config_dir)
+        })();
+        if let Err(err) = result {
+            // A concurrent CLI open may already own the profile. Never delete
+            // its files or a directory we didn't successfully reserve.
+            if matches!(exists(&paths.config_dir), Ok(false)) {
+                for root in reserved {
+                    let _ = fs::remove_dir(root);
+                }
+            }
+            return Err(err);
+        }
+        paths.ensure_dirs()?;
+        Ok(paths)
+    }
+
+    fn profile_target(&self, name: &str, fresh: bool) -> Result<Self> {
         Self::validate_profile_name(name)?;
         let base = self.base_paths();
         if name.eq_ignore_ascii_case(Self::DEFAULT_PROFILE) {
@@ -166,11 +208,6 @@ impl AppPaths {
                 return Err(VsrError::Config("This profile already exists".into()));
             }
         }
-        make_dir(&paths.config_dir, fresh)?;
-        // Some platforms use the same local directory for data and caches.
-        make_dir(&paths.data_dir, false)?;
-        make_dir(&paths.cache_dir, false)?;
-        paths.ensure_dirs()?;
         Ok(paths)
     }
 

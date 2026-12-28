@@ -389,6 +389,42 @@ fn entry_exists(path: &Path) -> Result<bool> {
     }
 }
 
+/// Publish a completed sibling directory in one step. A concurrent creator wins
+/// even if its directory is still empty. Never fall back to replacing it.
+pub fn publish_directory(from: &Path, to: &Path) -> io::Result<()> {
+    let parent = to.parent().ok_or(io::ErrorKind::InvalidInput)?;
+    if from.parent() != Some(parent)
+        || !crate::snapshot::regular_metadata(&parent.symlink_metadata()?, true)
+        || !crate::snapshot::regular_metadata(&from.symlink_metadata()?, true)
+    {
+        return Err(io::ErrorKind::InvalidInput.into());
+    }
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    {
+        use rustix::fs::{open, renameat_with, Mode, OFlags, RenameFlags};
+        let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC | OFlags::NOFOLLOW;
+        let dir = open(parent, flags, Mode::empty())?;
+        let from = from.file_name().ok_or(io::ErrorKind::InvalidInput)?;
+        let to = to.file_name().ok_or(io::ErrorKind::InvalidInput)?;
+        renameat_with(&dir, from, &dir, to, RenameFlags::NOREPLACE)?;
+        Ok(())
+    }
+    #[cfg(windows)]
+    {
+        match to.symlink_metadata() {
+            Ok(_) => return Err(io::ErrorKind::AlreadyExists.into()),
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+            Err(err) => return Err(err),
+        }
+        // Windows cannot move a directory on top of an existing entry.
+        fs::rename(from, to)
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
+    {
+        Err(io::Error::new(io::ErrorKind::Unsupported, "Exclusive directory rename unavailable"))
+    }
+}
+
 /// Explicit confirmation required before deleting filesystem entries.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DeleteConfirmation {

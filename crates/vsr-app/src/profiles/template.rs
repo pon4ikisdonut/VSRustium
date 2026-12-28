@@ -1,0 +1,285 @@
+//! A new local profile starts from reviewed User values, never from a directory copy.
+mod shortcuts;
+
+use super::{Action, Request, VsrAppState};
+use crate::ui::settings_view::{
+    sync::{editor_preferences, Snapshot, PROFILE_LIMIT},
+    user_draft_pending,
+};
+use anyhow::{ensure, Context, Result};
+use serde_json::{Map, Value};
+use std::fs;
+use std::io::Write;
+use std::path::Path;
+use vsr_config::{Keybinding, Settings, SettingsPatch};
+use vsr_core::{AppPaths, VsrError};
+use vsr_workspace::{snapshot::regular_metadata, EditorWrite};
+
+#[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
+pub(super) struct Parts {
+    pub editor: bool,
+    pub appearance: bool,
+    pub shortcuts: bool,
+}
+
+impl Parts {
+    pub fn any(self) -> bool {
+        self.editor || self.appearance || self.shortcuts
+    }
+}
+
+#[derive(Default)]
+struct Contents {
+    settings: Map<String, Value>,
+    bindings: Vec<Keybinding>,
+    skipped: usize,
+    custom_theme: bool,
+}
+
+impl Contents {
+    fn preferences(&mut self, source: &str, parts: Parts) -> Result<()> {
+        let raw = vsr_config::parse_jsonc_value(source)?;
+        ensure!(raw.is_object(), "Expected an object");
+        let json = vsr_config::strip_jsonc(source);
+        let mut settings = Settings::default();
+        if !json.trim().is_empty() {
+            // Direct deserialization catches duplicate fields including escaped names.
+            settings.apply_patch(serde_json::from_str::<SettingsPatch>(&json)?)?;
+        }
+        if parts.editor {
+            self.settings = editor_preferences(&serde_json::to_value(&settings)?)?;
+        }
+        if parts.appearance {
+            let name = settings.workbench_color_theme.trim();
+            if let Some(theme) = vsr_config::builtin_themes().into_iter().find(|theme| {
+                theme.name.eq_ignore_ascii_case(name) || theme.id.eq_ignore_ascii_case(name)
+            }) {
+                self.settings.insert("workbench.colorTheme".into(), theme.name.into());
+            } else {
+                self.custom_theme = true;
+            }
+            self.settings.insert("window.zoomLevel".into(), settings.window_zoom_level.into());
+            const STICKY: &str = "workbench.tree.enableStickyScroll";
+            let sticky = if raw.get(STICKY).is_some() {
+                crate::jsonc::member_range(source, STICKY)?;
+                raw[STICKY].as_bool().context("Expected a boolean")?
+            } else {
+                true
+            };
+            self.settings.insert(STICKY.into(), sticky.into());
+        }
+        ensure!(
+            self.settings.keys().all(|key| !raw.get(key).is_some_and(Value::is_null)),
+            "Unexpected null preference"
+        );
+        Ok(())
+    }
+
+    fn stage(&self, dir: &Path) -> vsr_core::Result<()> {
+        let user = dir.join("User");
+        fs::create_dir(&user)?;
+        fs::create_dir(user.join("snippets"))?;
+        if !self.settings.is_empty() {
+            write_json(&user.join("settings.json"), &self.settings)?;
+        }
+        if !self.bindings.is_empty() {
+            write_json(&user.join("keybindings.json"), &self.bindings)?;
+        }
+        Ok(())
+    }
+}
+
+fn write_json(path: &Path, values: &impl serde::Serialize) -> vsr_core::Result<()> {
+    let mut options = fs::OpenOptions::new();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let mut file = options.create_new(true).write(true).open(path)?;
+    serde_json::to_writer_pretty(&mut file, values).map_err(|e| VsrError::Json(e.to_string()))?;
+    file.write_all(b"\n")?;
+    file.sync_all()?;
+    Ok(())
+}
+
+pub(super) struct Review {
+    pub request: Request,
+    source: AppPaths,
+    snapshots: Vec<Snapshot>,
+    contents: Contents,
+}
+
+fn read(path: &Path) -> Result<(Snapshot, Option<Vec<u8>>)> {
+    let user = path.parent().context("Missing User directory")?;
+    let config = user.parent().context("Missing profile")?;
+    for dir in [config, user] {
+        ensure!(regular_metadata(&dir.symlink_metadata()?, true), "Linked profile directory");
+    }
+    Snapshot::read(path, PROFILE_LIMIT)
+}
+
+impl Review {
+    pub fn draw(&self, ui: &mut egui::Ui, idle: bool) -> Action {
+        let contents = &self.contents;
+        let settings = contents.settings.len();
+        let shortcuts = contents.bindings.len();
+        ui.label(egui::RichText::new(format!("Create “{}”", self.request.name)).strong().size(18.));
+        ui.label(format!(
+            "From {}  ·  {settings} settings  ·  {shortcuts} shortcut rules",
+            self.source.profile_name()
+        ));
+        if contents.custom_theme {
+            ui.label("The custom theme stays here. The new profile uses Default Dark Modern.");
+        }
+        if contents.skipped > 0 {
+            ui.label(format!(
+                "Skipped {} rules with extra fields or unsupported commands, keys or conditions.",
+                contents.skipped
+            ));
+        }
+        if self.request.parts.shortcuts && shortcuts == 0 {
+            ui.label("Keyboard Shortcuts will use the defaults.");
+        }
+        if settings + shortcuts != 0 {
+            ui.separator();
+            let height = (ui.ctx().screen_rect().height() - 268.).clamp(54., 300.);
+            let row = ui.text_style_height(&egui::TextStyle::Monospace);
+            egui::ScrollArea::vertical()
+                .id_salt("profile-details")
+                .max_height(height)
+                .auto_shrink([false, true])
+                .show_rows(ui, row, settings + shortcuts, |ui, range| {
+                    for index in range {
+                        let text = if index < settings {
+                            let Some((key, value)) = contents.settings.iter().nth(index) else {
+                                continue;
+                            };
+                            format!("{key} = {value}")
+                        } else {
+                            let binding = &contents.bindings[index - settings];
+                            let when = binding
+                                .when
+                                .as_deref()
+                                .map(|s| format!("  if {s}"))
+                                .unwrap_or_default();
+                            let id = binding.command.as_str();
+                            let command = id
+                                .strip_prefix('-')
+                                .map_or_else(|| id.to_owned(), |id| format!("remove {id}"));
+                            format!("{}  →  {command}{when}", binding.key)
+                        };
+                        ui.add(egui::Label::new(egui::RichText::new(&text).monospace()).truncate())
+                            .on_hover_text(text);
+                    }
+                });
+            ui.separator();
+        }
+        ui.label("Extensions, trust decisions, history and workspace settings stay separate.");
+        if let Some(path) = &self.request.workspace {
+            ui.add(egui::Label::new(format!("Reopen {}", path.display())).truncate())
+                .on_hover_text(path.display().to_string());
+        } else {
+            ui.label("Open without a folder.");
+        }
+        let mut action = Action::None;
+        ui.horizontal_wrapped(|ui| {
+            let selected = ui.visuals().selection;
+            let primary = egui::Button::new(
+                egui::RichText::new("Create and Open in New Window").color(selected.stroke.color),
+            )
+            .fill(selected.bg_fill);
+            if ui.add_enabled(idle, primary).clicked() {
+                action = Action::Open(self.request.clone());
+            }
+            if ui.add_enabled(idle, egui::Button::new("Back")).clicked() {
+                action = Action::Back;
+            }
+            if ui.add_enabled(idle, egui::Button::new("Cancel")).clicked() {
+                action = Action::Cancel;
+            }
+            if !idle {
+                ui.spinner();
+            }
+        });
+        action
+    }
+
+    pub fn load(paths: &AppPaths, request: Request) -> Result<Self> {
+        let parts = request.parts;
+        ensure!(request.create && parts.any(), "Choose a new profile and what to copy.");
+        AppPaths::validate_profile_name(&request.name)?;
+        ensure!(!paths.profile_names()?.contains(&request.name), "This profile already exists.");
+        let mut snapshots = Vec::new();
+        let mut contents = Contents::default();
+        if parts.editor || parts.appearance {
+            let (snapshot, bytes) = read(&paths.settings_path())
+                .context("Cannot read User settings. Use a regular file up to 1 MiB.")?;
+            contents
+                .preferences(
+                    std::str::from_utf8(bytes.as_deref().unwrap_or_default())
+                        .context("User settings must use UTF-8.")?,
+                    parts,
+                )
+                .context("Check User settings for invalid or duplicate values.")?;
+            snapshots.push(snapshot);
+        }
+        if parts.shortcuts {
+            let (snapshot, bytes) = read(&paths.keybindings_path())
+                .context("Cannot read keyboard shortcuts. Use a regular file up to 1 MiB.")?;
+            if let Some(bytes) = bytes {
+                (contents.bindings, contents.skipped) = shortcuts::collect(&bytes)
+                    .context("Check keybindings.json for invalid or duplicate fields.")?;
+            }
+            snapshots.push(snapshot);
+        }
+        Ok(Self { request, source: paths.clone(), snapshots, contents })
+    }
+
+    pub fn check_drafts(&self, state: &VsrAppState, ctx: &egui::Context) -> Result<()> {
+        let selected =
+            |path: &Path| self.snapshots.iter().any(|s| s.path == path || s.requested == path);
+        ensure!(
+            !state.tabs.iter().any(|tab| tab.is_dirty() && tab.file_path().is_some_and(selected))
+                && !(selected(&state.paths.settings_path()) && user_draft_pending(state, ctx)),
+            "Save or revert the selected User files, then review again."
+        );
+        Ok(())
+    }
+
+    pub fn create(&self, paths: &AppPaths, request: &Request) -> Result<AppPaths> {
+        ensure!(
+            *paths == self.source && *request == self.request,
+            "Profile selection changed. Review again."
+        );
+        let _locks = self
+            .snapshots
+            .iter()
+            .map(|s| EditorWrite::try_begin(&s.path))
+            .collect::<Result<Vec<_>, _>>()
+            .context("User files are busy. Review again.")?;
+        // Stage under a non-profile name. No valid profile ID is visible until
+        // both files have been flushed and all selected sources checked again.
+        Ok(paths.create_profile_with(&request.name, |target| {
+            let parent = target
+                .parent()
+                .ok_or_else(|| VsrError::Config("Missing profiles folder".into()))?;
+            let mut builder = tempfile::Builder::new();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                builder.permissions(fs::Permissions::from_mode(0o700));
+            }
+            let stage = builder.prefix(".new-").tempdir_in(parent)?;
+            self.contents.stage(stage.path())?;
+            for snapshot in &self.snapshots {
+                if !read(&snapshot.requested).is_ok_and(|(current, _)| current == *snapshot) {
+                    return Err(VsrError::Config("User files changed. Review again.".into()));
+                }
+            }
+            vsr_workspace::lock::publish_directory(stage.path(), target)?;
+            let _ = stage.keep();
+            Ok(())
+        })?)
+    }
+}

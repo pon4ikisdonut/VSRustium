@@ -4,6 +4,10 @@ Updated **2026-12-28**. Repository [pon4ikisdonut/VSRustium](https://github.com/
 
 Use an absolute `VSRUSTIUM_USER_DATA_DIR` for isolated GUI and test runs on every platform. This cycle started from [8cc3c02](https://github.com/pon4ikisdonut/VSRustium/commit/8cc3c02) on `main`. The current development branch is `dev`. Check for concurrent upstream changes before integrating.
 
+## Workbench changes after the issue fixes
+
+**Profile creation** — `profiles/template.rs` shares the 13 editor fields with manual sync. It stages the selected User files in one directory and checks the source again under the write lock. `publish_directory` refuses an existing target. Exercise the race between creators, dirty editors and a second process changing a source file. A process that ignores the app lock can still change a source after the final check. A crash can leave an unpublished temporary directory or a reserved data root.
+
 ## Issue fixes on dev
 
 [Changes after the 0.2.2 packaging update](https://github.com/pon4ikisdonut/VSRustium/compare/2fe4658...570e927e0ed4f55cdcbb33dcea802a4e029bd082) address the 18 reported issues #35 and #37–53. The public 0.2.2 packages predate these fixes. A reference here records the implementation and does not change the issue status.

@@ -1,10 +1,13 @@
 //! Separate windows keep their own settings, extension registry and recovery locks.
 
+mod template;
+
 use crate::{state::Overlay, VsrAppState};
 use anyhow::{ensure, Result};
 use egui::{Context, Ui};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
+use template::{Parts, Review};
 use tokio::{process::Command, sync::oneshot};
 use vsr_core::{AppPaths, NotificationLevel};
 
@@ -28,11 +31,12 @@ impl<'a> Workspace<'a> {
     }
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 struct Request {
     name: String,
     create: bool,
     workspace: Option<PathBuf>,
+    parts: Parts,
 }
 
 impl Request {
@@ -47,18 +51,30 @@ impl Request {
         cmd
     }
 
-    fn launch(self, paths: &AppPaths) -> Result<Outcome> {
+    fn prepare(&self, paths: &AppPaths, review: Option<&Review>) -> Result<AppPaths> {
         if let Some(path) = &self.workspace {
             ensure!(path.is_dir() || path.is_file(), "The saved workspace is no longer available");
         }
-        let exe = std::env::current_exe()?;
-        if self.create {
-            paths.create_profile(&self.name)?;
-        } else {
-            paths.open_profile(&self.name)?;
+        if let Some(review) = review {
+            return review.create(paths, self);
         }
+        ensure!(!self.parts.any(), "Review the selected preferences before creating a profile.");
+        if self.create {
+            Ok(paths.create_profile(&self.name)?)
+        } else {
+            Ok(paths.open_profile(&self.name)?)
+        }
+    }
+
+    fn launch(self, paths: &AppPaths, review: Option<&Review>) -> Result<Outcome> {
+        let exe = std::env::current_exe()?;
+        self.prepare(paths, review)?;
         // A spawned window outlives its parent. Reap it if it closes first.
-        let mut child = self.command(&exe).spawn()?;
+        let mut child = self.command(&exe).spawn().map_err(|err| if self.create {
+            anyhow::anyhow!("Profile created, but the window failed to start. Refresh and open it again. {err}")
+        } else {
+            err.into()
+        })?;
         tokio::spawn(async move {
             let _ = child.wait().await;
         });
@@ -68,6 +84,7 @@ impl Request {
 
 enum Outcome {
     Loaded(Vec<String>),
+    Reviewed(Arc<Review>),
     Launched(String),
 }
 
@@ -75,6 +92,8 @@ enum Outcome {
 enum Action {
     None,
     Refresh,
+    Review(Request),
+    Back,
     Open(Request),
     Cancel,
 }
@@ -84,6 +103,8 @@ struct Dialog {
     names: Vec<String>,
     selected: String,
     draft: String,
+    parts: Parts,
+    review: Option<Arc<Review>>,
     reopen: bool,
     error: Option<String>,
     worker: Option<oneshot::Receiver<Result<Outcome>>>,
@@ -91,17 +112,44 @@ struct Dialog {
 }
 
 impl Dialog {
-    fn start(&mut self, state: &VsrAppState, ctx: &Context, request: Option<Request>) {
+    fn start(&mut self, state: &VsrAppState, ctx: &Context, action: Action) {
+        if self.worker.is_some() {
+            return;
+        }
         self.error = None;
-        self.opening = request.is_some();
+        if matches!(action, Action::Back | Action::Refresh) {
+            self.review = None;
+        }
+        if matches!(action, Action::None | Action::Cancel | Action::Back) {
+            return;
+        }
+        if let Action::Open(request) = &action {
+            if let Some(review) = &self.review {
+                if self.selection(Workspace::current(state)).as_ref().ok() != Some(request) {
+                    self.error = Some("The workspace or selection changed. Review again.".into());
+                } else if let Err(error) = review.check_drafts(state, ctx) {
+                    self.error = Some(error.to_string());
+                }
+                if self.error.is_some() {
+                    self.review = None;
+                    return;
+                }
+            }
+        }
+        self.opening = matches!(action, Action::Open(_));
+        let review = self.review.clone();
         let paths = state.paths.clone();
         let ctx = ctx.clone();
         let (tx, rx) = oneshot::channel();
         self.worker = Some(rx);
         state.runtime.spawn_blocking(move || {
-            let result = match request {
-                Some(request) => request.launch(&paths),
-                None => paths.profile_names().map(Outcome::Loaded).map_err(Into::into),
+            let result = match action {
+                Action::Open(request) => request.launch(&paths, review.as_deref()),
+                Action::Review(request) => {
+                    Review::load(&paths, request).map(|r| Outcome::Reviewed(Arc::new(r)))
+                }
+                Action::Refresh => paths.profile_names().map(Outcome::Loaded).map_err(Into::into),
+                _ => return,
             };
             if tx.send(result).is_ok() {
                 ctx.request_repaint();
@@ -126,8 +174,12 @@ impl Dialog {
                     self.selected = AppPaths::DEFAULT_PROFILE.into();
                 }
             }
+            Ok(Outcome::Reviewed(review)) => self.review = Some(review),
             Ok(Outcome::Launched(name)) => return Some(name),
-            Err(err) => self.error = Some(err.to_string()),
+            Err(err) => {
+                self.review = None;
+                self.error = Some(err.to_string());
+            }
         }
         None
     }
@@ -147,6 +199,7 @@ impl Dialog {
         Ok(Request {
             name: name.clone(),
             create,
+            parts: if create { self.parts } else { Parts::default() },
             workspace: match workspace {
                 Workspace::Local(path) if self.reopen => Some(path.to_owned()),
                 _ => None,
@@ -161,17 +214,21 @@ impl Dialog {
         // grow past that initial estimate before resorting to scrolling.
         ui.set_max_height((screen.height() - 52.).max(120.));
         egui::ScrollArea::vertical()
-            .id_salt("profiles-body")
+            .id_salt(("profiles-body", self.review.is_some()))
             .auto_shrink([false, true])
             .show(ui, |ui| self.contents(ui, current, workspace))
             .inner
     }
 
     fn contents(&mut self, ui: &mut Ui, current: &str, workspace: Workspace<'_>) -> Action {
-        ui.spacing_mut().item_spacing = egui::vec2(8., 7.);
+        let compact = ui.ctx().screen_rect().height() < 390.;
+        ui.spacing_mut().item_spacing = egui::vec2(8., if compact { 4. } else { 7. });
         ui.spacing_mut().button_padding = egui::vec2(10., 4.);
         let mut action = Action::None;
         let idle = self.worker.is_none();
+        if let Some(review) = &self.review {
+            return review.draw(ui, idle);
+        }
         ui.horizontal(|ui| {
             ui.label(egui::RichText::new("Profiles").strong().size(18.));
             if !idle {
@@ -183,9 +240,13 @@ impl Dialog {
                 }
             });
         });
-        ui.label(
-            "Each profile keeps separate settings, shortcuts, snippets, extensions and history.",
-        );
+        if self.draft.is_empty() {
+            ui.label("Each profile keeps separate settings, shortcuts, snippets, extensions and history.");
+        } else {
+            ui.label(format!(
+                "Leave all boxes unchecked to start empty, or copy preferences from {current}."
+            ));
+        }
         let height = (ui.ctx().screen_rect().height() - 325.).clamp(56., 168.);
         let row_height = ui.spacing().interact_size.y.max(25.);
         egui::ScrollArea::vertical().id_salt("profile-list").max_height(height).show_rows(
@@ -219,6 +280,7 @@ impl Dialog {
                     {
                         self.selected.clone_from(name);
                         self.draft.clear();
+                        self.parts = Parts::default();
                         self.error = None;
                     }
                 }
@@ -235,11 +297,34 @@ impl Dialog {
         );
         if field.changed() {
             self.error = None;
+            if self.draft.is_empty() {
+                self.parts = Parts::default();
+            }
+        }
+        if !self.draft.is_empty() {
+            let previous = self.parts;
+            ui.add_enabled_ui(idle, |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    ui.checkbox(&mut self.parts.editor, "Editor")
+                        .on_hover_text("The 13 editor preferences supported by Settings Sync");
+                    ui.checkbox(&mut self.parts.appearance, "Appearance")
+                        .on_hover_text("Built-in theme, window zoom and Explorer Sticky Scroll");
+                    ui.checkbox(&mut self.parts.shortcuts, "Keyboard Shortcuts").on_hover_text(
+                        "User shortcuts for built-in commands with supported keys and conditions",
+                    );
+                })
+            });
+            if previous != self.parts {
+                self.error = None;
+            }
         }
         match workspace {
             Workspace::Local(path) => {
-                ui.checkbox(&mut self.reopen, "Reopen the saved workspace or folder")
-                    .on_hover_text(path.display().to_string());
+                ui.add_enabled(
+                    idle,
+                    egui::Checkbox::new(&mut self.reopen, "Reopen the saved workspace or folder"),
+                )
+                .on_hover_text(path.display().to_string());
             }
             Workspace::Mounted => {
                 ui.label("This mount belongs to the current window. The new window opens without a folder.");
@@ -260,6 +345,8 @@ impl Dialog {
         ui.horizontal_wrapped(|ui| {
             let label = if self.draft.is_empty() {
                 "Open in New Window"
+            } else if self.parts.any() {
+                "Review Profile…"
             } else {
                 "Create and Open in New Window"
             };
@@ -272,7 +359,11 @@ impl Dialog {
                 || (idle && field.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)))
             {
                 if let Ok(request) = selection {
-                    action = Action::Open(request);
+                    action = if request.parts.any() {
+                        Action::Review(request)
+                    } else {
+                        Action::Open(request)
+                    };
                 }
             }
             if ui.add_enabled(!self.opening, egui::Button::new("Cancel")).clicked() {
@@ -291,7 +382,7 @@ pub(crate) fn show(state: &mut VsrAppState, ctx: &Context) {
     if model.selected.is_empty() {
         model.selected.clone_from(&current);
         model.reopen = true;
-        model.start(state, ctx, None);
+        model.start(state, ctx, Action::Refresh);
     }
     if let Some(name) = model.poll() {
         state.toast(NotificationLevel::Info, format!("Started a window for {name}"));
@@ -300,10 +391,9 @@ pub(crate) fn show(state: &mut VsrAppState, ctx: &Context) {
             .frame(egui::Frame::popup(&ctx.style()).inner_margin(16))
             .show(ctx, |ui| model.draw(ui, &current, Workspace::current(state)));
         if model.opening || (!modal.should_close() && !matches!(modal.inner, Action::Cancel)) {
-            match modal.inner {
-                Action::Open(request) => model.start(state, ctx, Some(request)),
-                Action::Refresh => model.start(state, ctx, None),
-                Action::None | Action::Cancel => {}
+            if !matches!(modal.inner, Action::None | Action::Cancel) {
+                model.start(state, ctx, modal.inner);
+                ctx.request_repaint();
             }
             return;
         }

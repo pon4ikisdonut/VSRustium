@@ -36,7 +36,7 @@ fn create(path: &Path, write: impl FnOnce(&mut File) -> io::Result<()>) -> Resul
 }
 
 #[derive(Clone, PartialEq, Eq)]
-pub(super) struct Snapshot {
+pub(crate) struct Snapshot {
     pub requested: PathBuf,
     pub path: PathBuf,
     // Never keep a second copy of the user's full settings in the sync panel.
@@ -57,9 +57,9 @@ impl Snapshot {
                     "Choose a regular local file no larger than {} KiB. Links are unsupported.",
                     limit / 1024
                 );
+                let file = vsr_workspace::snapshot::open_regular_nofollow(&path)?;
                 path = path.canonicalize()?;
                 ensure!(path.parent() == Some(dir.as_path()), "The selected folder changed.");
-                let file = File::open(&path)?;
                 ensure!(regular(&file.metadata()?), "The selected file changed.");
                 let mut data = Vec::new();
                 file.take(limit + 1).read_to_end(&mut data)?;

@@ -1,6 +1,8 @@
 use super::*;
 use egui::{Event, Modifiers, PointerButton, Pos2, RawInput, Rect};
 
+mod templates;
+
 fn picker() -> Dialog {
     Dialog {
         names: vec!["Default".into(), "Backend".into()],
@@ -85,15 +87,20 @@ fn new_window_receives_a_single_literal_profile_and_workspace() -> Result<()> {
 }
 
 fn click(ctx: &Context, dialog: &mut Dialog, target: &str) -> Action {
+    click_at_size(ctx, dialog, target, egui::vec2(640., 420.))
+}
+
+fn click_at_size(ctx: &Context, dialog: &mut Dialog, target: &str, size: egui::Vec2) -> Action {
     let mut action = Action::None;
     let mut frame = |events| {
         let input = RawInput {
-            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, egui::vec2(640., 420.))),
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, size)),
             events,
             ..RawInput::default()
         };
         ctx.run(input, |ctx| {
             action = egui::Modal::new(egui::Id::new("chooser"))
+                .frame(egui::Frame::popup(&ctx.style()).inner_margin(16))
                 .show(ctx, |ui| dialog.draw(ui, "Default", Workspace::Local(Path::new("project"))))
                 .inner;
         })

@@ -116,6 +116,34 @@ pub fn eval_when(expr: &str, ctx: &ContextKeys) -> bool {
     result.unwrap_or(false)
 }
 
+/// Check a portable condition using the same grammar as the matcher. Require
+/// every identifier and literal to be approved, even on a short-circuited side.
+#[must_use]
+pub fn portable_when(expr: &str, allowed: impl Fn(&str) -> bool) -> bool {
+    if expr.len() > 256
+        || expr.contains('\\')
+        || !expr.bytes().all(|b| b.is_ascii_graphic() || b == b' ')
+    {
+        return false;
+    }
+    let Some(tokens) = tokenize(expr) else { return false };
+    if tokens.len() > 64
+        || tokens.windows(2).any(|pair| {
+            matches!(pair[0], Token::Eq | Token::Neq)
+                && !matches!(pair[1], Token::Str(_) | Token::Ident(_))
+        })
+        || !tokens.iter().all(|token| match token {
+            Token::Ident(s) | Token::Str(s) => allowed(s),
+            _ => true,
+        })
+    {
+        return false;
+    }
+    let ctx = ContextKeys::default();
+    let mut parser = Parser { tokens, pos: 0, ctx: &ctx };
+    parser.parse_or().is_some() && parser.pos == parser.tokens.len()
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Token {
     And,

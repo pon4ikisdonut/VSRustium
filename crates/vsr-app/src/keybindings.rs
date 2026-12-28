@@ -14,6 +14,15 @@ use vsr_core::NotificationLevel;
 
 use crate::VsrAppState;
 
+/// Restrict copied shortcuts to keys that can be recorded by this window.
+pub(crate) fn portable_keys(input: &str) -> Option<String> {
+    if input.len() > 128 {
+        return None;
+    }
+    let sequence = document::parse_keys(input).ok()?;
+    (sequence.len() <= 2).then(|| document::format_sequence(&sequence))
+}
+
 const TEMPLATE: &str = r#"// Add keyboard shortcuts here to override the defaults.
 [
     // { "key": "ctrl+alt+p", "command": "workbench.action.showCommands" }

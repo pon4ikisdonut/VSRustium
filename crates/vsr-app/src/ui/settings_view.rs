@@ -2,7 +2,7 @@
 mod catalog;
 mod document;
 pub(crate) mod drafts;
-mod sync;
+pub(crate) mod sync;
 
 use crate::folder_settings::Scope;
 use egui::{vec2, Align, Align2, FontId, Layout, Rect, RichText, ScrollArea, Sense, Stroke, Ui};
@@ -90,6 +90,16 @@ impl<'a> Scopes<'a> {
 /// The global keybinding handler consumes Ctrl+S before the editor is drawn.
 pub fn request_save(ctx: &egui::Context) {
     ctx.data_mut(|d| d.insert_temp(egui::Id::new("save_settings"), true));
+}
+
+/// Check the visible or hidden User draft without cloning workspace JSON.
+pub(crate) fn user_draft_pending(state: &VsrAppState, ctx: &egui::Context) -> bool {
+    let scopes = Scopes::for_state(state);
+    ctx.data_mut(|data| {
+        let page = data.get_temp_mut_or_default::<Page>(scopes.id());
+        (page.doc.path == scopes.user && page.doc.dirty())
+            || page.drafts.get(&scopes.user).is_some_and(Document::dirty)
+    })
 }
 
 pub fn show(state: &mut VsrAppState, ui: &mut Ui) {

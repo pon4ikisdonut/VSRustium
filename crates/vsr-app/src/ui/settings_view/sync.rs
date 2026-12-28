@@ -7,7 +7,7 @@ mod tests;
 
 use super::{Document, Scope, VsrAppState};
 use anyhow::{ensure, Context, Result};
-use files::Snapshot;
+pub(crate) use files::Snapshot;
 use serde::Deserialize;
 use serde_json::{Map, Value};
 use std::collections::BTreeSet;
@@ -19,7 +19,7 @@ pub(super) use panel::{Outcome, Panel};
 
 const FORMAT: &str = "vsrustium.editor-settings.v1";
 const SUFFIX: &str = ".vsrustium-settings.json";
-const PROFILE_LIMIT: u64 = 1024 * 1024;
+pub(crate) const PROFILE_LIMIT: u64 = 1024 * 1024;
 const FILE_LIMIT: u64 = 16 * 1024;
 
 // No free-form strings, file operations, extensions, commands or paths.
@@ -87,6 +87,14 @@ fn encode(values: &Values) -> Result<Vec<u8>> {
     Ok(bytes)
 }
 
+/// Both local profile creation and file sync export the same typed editor
+/// values, including defaults. Never serialize the full settings object.
+pub(crate) fn editor_preferences(resolved: &Value) -> Result<Values> {
+    let values = KEYS.iter().map(|&key| (key.to_owned(), resolved[key].clone())).collect();
+    encode(&values)?;
+    Ok(values)
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Direction {
     Import,
@@ -148,8 +156,7 @@ impl Review {
                 .any(|candidate| targets.iter().any(|target| candidate == target.as_path())),
             "Close the editor tabs for User settings and the sync file first."
         );
-        let local: Values =
-            KEYS.iter().map(|&key| (key.to_owned(), doc.values[key].clone())).collect();
+        let local = editor_preferences(&doc.values)?;
         let shared = source.as_deref().map(decode).transpose()?.unwrap_or_default();
         Ok(Self {
             profile,

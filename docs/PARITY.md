@@ -44,7 +44,7 @@ Use an isolated profile and disposable projects for these checks. [HANDOFF.md](.
 | Test Explorer | 0.5 | Discover a test tree, rerun failures, debug one Python test and load an LCOV file. | Static auto-discovery is limited to node:test. On dev, coverage supports local Python, one node:test file and approved extension adapters reporting statement locations. One local extension host. No continuous or remote adapter runs. |
 | Marketplace installation | 0.5 | Search Open VSX, review a version, install, disable, update and uninstall a managed extension. | Registry checksums detect corruption. Publisher authentication and automatic dependency installation remain open. |
 | Dev Containers | 0.5 | Pin a Docker project container, open a terminal, run a task, stop, restart and rebuild. | On dev, a single-folder local Linux container can run one language server and a Python debugger. Editing and Git stay on the host. |
-| Profiles | 0.5 | Open the same project in two profiles and verify independent settings and recovery. | Profiles use separate windows. No profile migration or full management UI. |
+| Profiles | 0.5 | Create a profile with selected preferences. Open the same project in two profiles and verify independent settings and recovery. | Separate windows. No full profile migration, rename or removal UI. |
 | Settings Sync | 0.5 | Export editor preferences to a new file, import selected keys into another profile, then reconcile a changed value. | Manual transfer of 13 editor keys through a folder the user synchronizes. No account, transport, background merge or shortcut sync. |
 
 ## Changes on dev since 0.2.2
