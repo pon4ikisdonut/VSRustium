@@ -10,7 +10,7 @@ use egui::{Color32, Context};
 use tokio::sync::{oneshot, Semaphore};
 use vsr_core::{DocumentId, LanguageId};
 use vsr_editor::{EditorDocument, TextBuffer};
-use vsr_lsp::client::semantic::{Legend, Token};
+use vsr_lsp::client::semantic::{Baseline, Legend, Token};
 use vsr_lsp::{path_to_file_uri, LspStatus, TextDocumentSyncKind};
 
 use super::{LspHost, LspSession};
@@ -72,6 +72,7 @@ impl Cursor<'_> {
 }
 
 struct Decoded {
+    baseline: Option<Baseline>,
     styles: Vec<Token>,
     palette_revision: Option<u64>,
     highlights: Highlights,
@@ -115,7 +116,7 @@ impl Decoded {
             }
         }
         let highlights = Highlights { spans: spans.into(), request_id, ..Default::default() };
-        Some(Self { styles, palette_revision: None, highlights })
+        Some(Self { baseline: None, styles, palette_revision: None, highlights })
     }
 
     /// Theme changes only resolve the bounded style table. Geometry is immutable.
@@ -141,7 +142,7 @@ impl Decoded {
 }
 
 enum Phase {
-    Waiting(Instant),
+    Waiting(Instant, Option<Baseline>),
     Pending(oneshot::Receiver<Option<Decoded>>),
     // Empty, unsupported and failed results do not trigger a request per frame.
     Done(Option<Decoded>),
@@ -158,10 +159,9 @@ struct Entry {
 }
 
 impl Entry {
-    fn current(&self, doc: &EditorDocument, session: &LspSession, refresh: u64) -> bool {
+    fn same_source(&self, doc: &EditorDocument, session: &LspSession, refresh: u64) -> bool {
         self.id == doc.id
             && doc.path.as_ref() == Some(&self.path)
-            && self.version == doc.version
             && self.language == doc.language
             && self.session.ptr_eq(&session.token)
             && self.refresh == refresh
@@ -200,12 +200,12 @@ impl Cache {
         refresh: u64,
         now: Instant,
     ) -> &mut Entry {
-        let entry = self
+        let mut entry = self
             .entries
             .iter()
             .position(|e| e.id == doc.id)
             .and_then(|index| self.entries.remove(index))
-            .filter(|entry| entry.current(doc, session, refresh))
+            .filter(|entry| entry.same_source(doc, session, refresh))
             .unwrap_or_else(|| Entry {
                 id: doc.id,
                 path: path.to_owned(),
@@ -213,8 +213,19 @@ impl Cache {
                 language: doc.language,
                 session: session.token.clone(),
                 refresh,
-                phase: Phase::Waiting(now + DEBOUNCE),
+                phase: Phase::Waiting(now + DEBOUNCE, None),
             });
+        if entry.version != doc.version {
+            // Only reuse validated wire data. Positions and colors belong to
+            // the old buffer. Dropping a pending receiver rejects late replies.
+            let previous = match &mut entry.phase {
+                Phase::Done(Some(decoded)) => decoded.baseline.take(),
+                Phase::Waiting(_, base) => base.take(),
+                Phase::Pending(_) | Phase::Done(None) => None,
+            };
+            entry.version = doc.version;
+            entry.phase = Phase::Waiting(now + DEBOUNCE, previous);
+        }
         self.entries.push_front(entry);
         self.entries.truncate(MAX_DOCUMENTS);
         &mut self.entries[0]
@@ -261,15 +272,15 @@ impl LspHost {
                 Err(oneshot::error::TryRecvError::Empty) => return Highlights::default(),
             };
         }
-        match &mut entry.phase {
+        let mut previous = match &mut entry.phase {
             Phase::Done(Some(decoded)) => return decoded.paint(legend, doc.language, palette),
-            Phase::Waiting(due) if now < *due => {
+            Phase::Waiting(due, _) if now < *due => {
                 ctx.request_repaint_after(*due - now);
                 return Highlights::default();
             }
-            Phase::Waiting(_) => {}
+            Phase::Waiting(_, base) => base.take(),
             _ => return Highlights::default(),
-        }
+        };
 
         let (mut sender, rx) = oneshot::channel();
         entry.phase = Phase::Pending(rx);
@@ -284,31 +295,43 @@ impl LspHost {
                 permit = permits.acquire_owned() => permit.ok()?,
                 _ = sender.closed() => return None,
             };
-            if sender.is_closed()
-                || session.token.strong_count() == 0
-                || client.semantic_revision() != refresh
-            {
-                return None;
-            }
-            let tokens = client.semantic_tokens_full(&uri).await;
-            if sender.is_closed()
-                || session.token.strong_count() == 0
-                || client.semantic_revision() != refresh
-            {
-                return None;
-            }
-            let decoded = match tokens {
-                Ok(tokens) if !tokens.is_empty() => tokio::task::spawn_blocking(move || {
-                    let mut decoded = Decoded::from_tokens(&buffer, &tokens, request_id)?;
-                    decoded.paint(client.semantic_legend()?, session.language, &palette);
-                    Some(decoded)
-                })
-                .await
-                .ok()
-                .flatten(),
-                _ => None,
+            let stale = || {
+                sender.is_closed()
+                    || session.token.strong_count() == 0
+                    || client.status() != LspStatus::Ready
+                    || client.semantic_revision() != refresh
             };
-            if sender.send(decoded).is_ok() {
+            let decoded = loop {
+                if stale() {
+                    return None;
+                }
+                let result = client.semantic_tokens(&uri, previous.as_ref()).await;
+                if stale() {
+                    return None;
+                }
+                if let Ok(set) = result {
+                    let buffer = buffer.clone();
+                    let decoded = tokio::task::spawn_blocking(move || {
+                        let id = if set.tokens.is_empty() { 0 } else { request_id };
+                        let mut decoded = Decoded::from_tokens(&buffer, &set.tokens, id)?;
+                        decoded.baseline = set.baseline;
+                        Some(decoded)
+                    })
+                    .await
+                    .ok()
+                    .flatten();
+                    if let Some(mut decoded) = decoded {
+                        decoded.paint(client.semantic_legend()?, session.language, &palette);
+                        break Some(decoded);
+                    }
+                }
+                // Retry a failed delta once, including a structurally valid
+                // stream that splits a surrogate or exceeds our style limit.
+                if previous.take().is_none() {
+                    break None;
+                }
+            };
+            if !stale() && sender.send(decoded).is_ok() {
                 ctx.request_repaint();
             }
             None
@@ -394,34 +417,34 @@ mod tests {
         let now = Instant::now();
         let later = now + Duration::from_millis(40);
         let first = cache.touch(&doc, &path, &session, 0, now);
-        assert!(matches!(first.phase, Phase::Waiting(due) if due == now + DEBOUNCE));
+        assert!(matches!(first.phase, Phase::Waiting(due, None) if due == now + DEBOUNCE));
         let same = cache.touch(&doc, &path, &session, 0, later);
-        assert!(matches!(same.phase, Phase::Waiting(due) if due == now + DEBOUNCE));
+        assert!(matches!(same.phase, Phase::Waiting(due, None) if due == now + DEBOUNCE));
         let (tx, rx) = oneshot::channel();
         same.phase = Phase::Pending(rx);
         doc.insert_text("x");
         let edited = cache.touch(&doc, &path, &session, 0, later);
         assert!(tx.is_closed(), "an old response must have no path back to the renderer");
-        assert!(matches!(edited.phase, Phase::Waiting(due) if due == later + DEBOUNCE));
+        assert!(matches!(edited.phase, Phase::Waiting(due, None) if due == later + DEBOUNCE));
         edited.phase = Phase::Done(None);
         assert!(matches!(
             cache.touch(&doc, &path, &session, 0, later + DEBOUNCE).phase,
             Phase::Done(None)
         ));
         let refreshed = cache.touch(&doc, &path, &session, 1, later);
-        assert!(matches!(refreshed.phase, Phase::Waiting(_)));
+        assert!(matches!(refreshed.phase, Phase::Waiting(_, None)));
         refreshed.phase = Phase::Done(None);
         let other = Arc::new(());
         let restarted =
             LspSession { language: doc.language, slot: 0, token: Arc::downgrade(&other) };
         let new = cache.touch(&doc, &path, &restarted, 1, later);
-        assert!(matches!(new.phase, Phase::Waiting(_)));
+        assert!(matches!(new.phase, Phase::Waiting(_, None)));
         new.phase = Phase::Done(None);
         doc.path = Some("other.rs".into());
         let new_path = doc.path.clone().unwrap();
         assert!(matches!(
             cache.touch(&doc, &new_path, &restarted, 1, later).phase,
-            Phase::Waiting(_)
+            Phase::Waiting(_, None)
         ));
         cache.remove_path(&new_path);
         assert!(cache.entries.is_empty());

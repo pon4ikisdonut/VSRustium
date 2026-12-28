@@ -1,13 +1,15 @@
-//! Full-document semantic tokens. A server's legend is local to its initialized session.
+//! Full and incremental semantic tokens. The legend and result IDs belong to one session.
 
-use super::{json, watch, Duration, LspClient, LspError, Value};
+use super::{json, watch, Arc, Duration, LspClient, LspError, Value};
 
 const MAX_TOKENS: usize = 65_536;
+const MAX_WORDS: usize = MAX_TOKENS * 5;
+const MAX_ID_BYTES: usize = 4096;
 
 pub(super) fn capabilities() -> Value {
     json!({
         "dynamicRegistration": false,
-        "requests": { "range": false, "full": true },
+        "requests": { "range": false, "full": { "delta": true } },
         "tokenTypes": [
             "namespace", "type", "class", "enum", "interface", "struct", "typeParameter",
             "parameter", "variable", "property", "enumMember", "event", "function", "method",
@@ -42,6 +44,70 @@ pub struct Token {
 pub struct Legend {
     types: Vec<String>,
     modifiers: Vec<String>,
+    delta: Option<Arc<()>>,
+}
+
+/// Retain the original relative integers. Edits can split a token's five words.
+#[derive(Debug)]
+pub struct Baseline {
+    session: Arc<()>,
+    uri: String,
+    result_id: String,
+    words: Vec<u32>,
+}
+
+pub struct TokenSet {
+    pub tokens: Vec<Token>,
+    pub baseline: Option<Baseline>,
+}
+
+fn number(value: &Value) -> Option<u32> {
+    u32::try_from(value.as_u64()?).ok()
+}
+
+/// The server may return edits in any order. All offsets are into the same
+/// unmodified array. Build a single bounded output without repeated splices.
+fn apply_edits(original: &[u32], edits: &[Value]) -> Option<Vec<u32>> {
+    if edits.len() > MAX_TOKENS {
+        return None;
+    }
+    let mut changes = Vec::with_capacity(edits.len());
+    let mut inserted = 0;
+    for edit in edits {
+        let start = number(edit.get("start")?)? as usize;
+        let end = start.checked_add(number(edit.get("deleteCount")?)? as usize)?;
+        let data = match edit.get("data") {
+            None => &[][..],
+            Some(values) => values.as_array()?.as_slice(),
+        };
+        if end > original.len() || data.len() > MAX_WORDS - inserted {
+            return None;
+        }
+        inserted += data.len();
+        changes.push((start, end, data));
+    }
+    changes.sort_by_key(|&(start, _, _)| start);
+    let mut cursor = 0;
+    let mut len = inserted;
+    for &(start, end, _) in &changes {
+        len += start.checked_sub(cursor)?;
+        cursor = end;
+    }
+    len += original.len() - cursor;
+    if len > MAX_WORDS || !len.is_multiple_of(5) {
+        return None;
+    }
+    let mut words = Vec::with_capacity(len);
+    cursor = 0;
+    for (start, end, data) in changes {
+        words.extend_from_slice(&original[cursor..start]);
+        for value in data {
+            words.push(number(value)?);
+        }
+        cursor = end;
+    }
+    words.extend_from_slice(&original[cursor..]);
+    Some(words)
 }
 
 impl Legend {
@@ -69,7 +135,8 @@ impl Legend {
         };
         let types = names("tokenTypes")?;
         let modifiers = names("tokenModifiers")?;
-        (!types.is_empty()).then_some(Self { types, modifiers })
+        let delta = (full["delta"] == true).then(|| Arc::new(()));
+        (!types.is_empty()).then_some(Self { types, modifiers, delta })
     }
 
     /// Look up a style once per distinct (kind, modifiers) pair in the document.
@@ -87,24 +154,42 @@ impl Legend {
         Some((kind, modifiers))
     }
 
-    fn decode(&self, result: &Value) -> Option<Vec<Token>> {
+    fn response(&self, uri: &str, previous: Option<&Baseline>, result: &Value) -> Option<TokenSet> {
         if result.is_null() {
-            return Some(Vec::new());
+            return Some(TokenSet { tokens: Vec::new(), baseline: None });
         }
-        let data = result.get("data")?.as_array()?;
+        let words = match (result.get("data"), result.get("edits")) {
+            (Some(data), None) => {
+                let values = data.as_array()?;
+                if values.len() > MAX_WORDS {
+                    return None;
+                }
+                values.iter().map(number).collect::<Option<Vec<_>>>()?
+            }
+            (None, Some(edits)) => apply_edits(&previous?.words, edits.as_array()?)?,
+            _ => return None,
+        };
+        let tokens = self.decode(&words)?;
+        let baseline = self.delta.as_ref().and_then(|session| {
+            let id = result.get("resultId")?.as_str()?;
+            (!id.is_empty() && id.len() <= MAX_ID_BYTES).then(|| Baseline {
+                session: Arc::clone(session),
+                uri: uri.to_owned(),
+                result_id: id.to_owned(),
+                words,
+            })
+        });
+        Some(TokenSet { tokens, baseline })
+    }
+
+    fn decode(&self, data: &[u32]) -> Option<Vec<Token>> {
         let (groups, rest) = data.as_chunks::<5>();
         if groups.len() > MAX_TOKENS || !rest.is_empty() {
             return None;
         }
         let mut tokens = Vec::with_capacity(groups.len());
         let (mut line, mut start, mut end) = (0_u32, 0_u32, 0_u32);
-        let number = |v: &Value| u32::try_from(v.as_u64()?).ok();
-        for group in groups {
-            let delta_line = number(&group[0])?;
-            let delta_start = number(&group[1])?;
-            let length = number(&group[2])?;
-            let kind = number(&group[3])?;
-            let modifiers = number(&group[4])?;
+        for &[delta_line, delta_start, length, kind, modifiers] in groups {
             if length == 0
                 || kind as usize >= self.types.len()
                 || (self.modifiers.len() < 32 && modifiers >> self.modifiers.len() != 0)
@@ -146,18 +231,32 @@ impl LspClient {
     }
 
     pub async fn semantic_tokens_full(&self, uri: &str) -> Result<Vec<Token>, LspError> {
+        Ok(self.semantic_tokens(uri, None).await?.tokens)
+    }
+
+    /// Ask for a delta only against a validated result for this URI and server.
+    /// A delta request can also return a new full result or no tokens.
+    pub async fn semantic_tokens(
+        &self,
+        uri: &str,
+        previous: Option<&Baseline>,
+    ) -> Result<TokenSet, LspError> {
         let legend = self
             .semantic_legend()
             .ok_or_else(|| LspError::Protocol("Full UTF-16 semantic tokens unavailable".into()))?;
-        let result = self
-            .request(
-                "textDocument/semanticTokens/full",
-                json!({"textDocument":{"uri":uri}}),
-                Duration::from_secs(5),
-            )
-            .await?;
+        let previous = previous.filter(|base| {
+            base.uri == uri && legend.delta.as_ref().is_some_and(|s| Arc::ptr_eq(s, &base.session))
+        });
+        let mut params = json!({"textDocument":{"uri":uri}});
+        let method = if let Some(base) = previous {
+            params["previousResultId"] = json!(base.result_id);
+            "textDocument/semanticTokens/full/delta"
+        } else {
+            "textDocument/semanticTokens/full"
+        };
+        let result = self.request(method, params, Duration::from_secs(5)).await?;
         legend
-            .decode(&result)
+            .response(uri, previous, &result)
             .ok_or_else(|| LspError::Protocol("Invalid or oversized semantic token data".into()))
     }
 }
@@ -176,7 +275,15 @@ mod tests {
     #[test]
     fn negotiate_only_full_utf16_with_a_valid_legend() {
         let mut caps = capabilities_with_legend();
-        assert!(Legend::from_initialize_result(&caps).is_some());
+        assert_eq!(capabilities()["requests"]["full"]["delta"], true);
+        assert!(Legend::from_initialize_result(&caps).unwrap().delta.is_some());
+        for full in [json!(true), json!({}), json!({"delta":false}), json!({"delta":1})] {
+            caps["capabilities"]["semanticTokensProvider"]["full"] = full;
+            let legend = Legend::from_initialize_result(&caps).unwrap();
+            let set =
+                legend.response("file:///a", None, &json!({"data":[], "resultId":"x"})).unwrap();
+            assert!(set.baseline.is_none());
+        }
         for full in [json!(null), json!(false), json!(1)] {
             caps["capabilities"]["semanticTokensProvider"]["full"] = full;
             assert!(Legend::from_initialize_result(&caps).is_none());
@@ -193,13 +300,13 @@ mod tests {
     #[test]
     fn decode_relative_starts_and_server_specific_modifier_bits() {
         let legend = Legend::from_initialize_result(&capabilities_with_legend()).unwrap();
-        let tokens = legend.decode(&json!({"data":[0,4,3,1,0, 0,5,1,0,2, 2,1,4,0,3]})).unwrap();
+        let tokens = legend.decode(&[0, 4, 3, 1, 0, 0, 5, 1, 0, 2, 2, 1, 4, 0, 3]).unwrap();
         assert_eq!(tokens[1], Token { line: 0, start: 9, end: 10, kind: 0, modifiers: 2 });
         assert_eq!(tokens[2], Token { line: 2, start: 1, end: 5, kind: 0, modifiers: 3 });
         assert_eq!(legend.style(tokens[0]), Some(("type", vec![])));
         assert_eq!(legend.style(tokens[1]), Some(("variable", vec!["readonly"])));
         assert_eq!(legend.style(tokens[2]), Some(("variable", vec!["mutable", "readonly"])));
-        assert_eq!(legend.decode(&Value::Null), Some(vec![]));
+        assert!(legend.response("", None, &Value::Null).unwrap().tokens.is_empty());
     }
 
     #[test]
@@ -216,8 +323,80 @@ mod tests {
             json!([u32::MAX, 0, 1, 0, 0, 1, 0, 1, 0, 0]),
             json!([0, 0, 1.5, 0, 0]),
         ] {
-            assert!(legend.decode(&json!({"data":data})).is_none());
+            assert!(legend.response("", None, &json!({"data":data})).is_none());
         }
-        assert!(legend.decode(&json!({"edits":[]})).is_none());
+        assert!(legend.response("", None, &json!({"edits":[]})).is_none());
+    }
+
+    #[test]
+    fn deltas_patch_original_words_and_can_be_replaced_by_a_full_result() {
+        let legend = Legend::from_initialize_result(&capabilities_with_legend()).unwrap();
+        let uri = "file:///test";
+        let first = legend
+            .response(
+                uri,
+                None,
+                &json!({
+                    "data":[0,1,2,0,0, 0,3,1,1,0, 2,1,1,0,0], "resultId":"a"
+                }),
+            )
+            .unwrap()
+            .baseline
+            .unwrap();
+        let edited = legend
+            .response(
+                uri,
+                Some(&first),
+                &json!({
+                    "resultId":"b", "edits":[
+                        {"start":11,"deleteCount":1,"data":[7]},
+                        {"start":0,"deleteCount":5},
+                        {"start":15,"deleteCount":0,"data":[0,1,2,1,0]}
+                    ]
+                }),
+            )
+            .unwrap();
+        assert_eq!(edited.tokens.len(), 3);
+        assert_eq!(edited.tokens[1], Token { line: 2, start: 7, end: 8, kind: 0, modifiers: 0 });
+        let second = edited.baseline.unwrap();
+        assert_eq!(second.result_id, "b");
+        let unchanged = legend.response(uri, Some(&second), &json!({"edits":[]})).unwrap();
+        assert_eq!(unchanged.tokens, edited.tokens);
+        assert!(unchanged.baseline.is_none());
+        let reset =
+            legend.response(uri, Some(&second), &json!({"data":[], "resultId":"c"})).unwrap();
+        assert!(reset.tokens.is_empty());
+        assert_eq!(reset.baseline.unwrap().result_id, "c");
+        let oversized = json!({"data":[], "resultId":"x".repeat(MAX_ID_BYTES + 1)});
+        assert!(legend.response(uri, None, &oversized).unwrap().baseline.is_none());
+    }
+
+    #[test]
+    fn invalid_or_oversized_edits_never_mutate_a_valid_baseline() {
+        let legend = Legend::from_initialize_result(&capabilities_with_legend()).unwrap();
+        let first = legend
+            .response("", None, &json!({"data":[0,0,1,0,0],"resultId":"a"}))
+            .unwrap()
+            .baseline
+            .unwrap();
+        for edits in [
+            json!([{"start":6,"deleteCount":0}]),
+            json!([{"start":3,"deleteCount":3}]),
+            json!([{"start":u32::MAX,"deleteCount":u32::MAX}]),
+            json!([{"start":2,"deleteCount":2,"data":[1,0]},{"start":1,"deleteCount":2,"data":[0,1]}]),
+            json!([{"start":1,"deleteCount":0,"data":[0]}]),
+            json!([{"start":2,"deleteCount":1,"data":[0]}]),
+            json!([{"start":3,"deleteCount":1,"data":[-1]}]),
+            json!([{"start":3,"deleteCount":1,"data":[100]}]),
+            json!([{"start":1,"data":[]}]),
+            json!([{"start":0,"deleteCount":0,"data":null}]),
+        ] {
+            assert!(legend.response("", Some(&first), &json!({"edits": edits})).is_none());
+        }
+        assert!(legend.response("", Some(&first), &json!({"edits":[], "data":[]})).is_none());
+        assert_eq!(first.words, [0, 0, 1, 0, 0]);
+        let append = json!({"start":0,"deleteCount":0,"data":[0,0,1,0,0]});
+        assert!(apply_edits(&vec![0; MAX_WORDS], &[append]).is_none());
+        assert!(apply_edits(&[], &vec![Value::Null; MAX_TOKENS + 1]).is_none());
     }
 }

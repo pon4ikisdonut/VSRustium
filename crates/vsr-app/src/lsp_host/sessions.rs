@@ -319,7 +319,7 @@ while True:
     if method == 'initialize':
         caps = msg['params']['capabilities']
         assert caps['general']['positionEncodings'] == ['utf-16']
-        assert caps['textDocument']['semanticTokens']['requests']['full']
+        assert caps['textDocument']['semanticTokens']['requests']['full'] == dict(delta=True)
         assert caps['workspace']['semanticTokens']['refreshSupport']
         legend = dict(tokenTypes=['type','variable'], tokenModifiers=['unsafe','readonly'])
         provider = dict(full=dict(delta=True), legend=legend)
@@ -330,12 +330,31 @@ while True:
         assert text == 'hello'
     elif method == 'textDocument/didChange':
         text = msg['params']['contentChanges'][0]['text']
-        assert text == 'a\r\n\U0001F600e\u0301foo'
+        assert text.startswith('a\r\n\U0001F600e\u0301foo')
     elif method == 'textDocument/semanticTokens/full':
-        assert msg['params']['textDocument']['uri'] == uri
+        assert msg['params'] == dict(textDocument=dict(uri=uri))
         count += 1
+        assert count in (1, 2, 5, 7, 9, 11)
         data = [0,0,5,1,2] if text == 'hello' else [1,4,3,1,2]
-        send(id=msg['id'], result=dict(data=data))
+        send(id=msg['id'], result=dict(data=data, resultId=str(count)))
+    elif method == 'textDocument/semanticTokens/full/delta':
+        assert msg['params'] == dict(textDocument=dict(uri=uri), previousResultId=str(count))
+        count += 1
+        if count == 3:
+            edits = [dict(start=0, deleteCount=3, data=[1,4,3])]
+        elif count == 4:
+            edits = [dict(start=6, deleteCount=0)]  # past the previous stream
+        elif count == 6:
+            edits = [dict(start=1, deleteCount=1, data=[1])]  # inside a surrogate
+        elif count == 8:
+            send(id=msg['id'], error=dict(code=-32602, message='result expired'))
+            continue
+        elif count == 10:
+            send(id=msg['id'], result=dict(data=[1,4,3,1,2]))  # no new resultId
+            continue
+        else:
+            raise AssertionError(count)
+        send(id=msg['id'], result=dict(edits=edits, resultId=str(count)))
     elif method == 'test/refresh':
         send(method='workspace/semanticTokens/refresh', id=msg['id'])
         assert read() == dict(jsonrpc='2.0', id=msg['id'], result=None)
@@ -419,6 +438,19 @@ while True:
         );
     }
     assert_eq!(probe("test/count"), json!(3));
+    // One full retry on bad edits, invalid UTF-16 and a rejected delta. A
+    // replacement without a result ID forces a full request on the next edit.
+    for expected in [5, 7, 9, 10, 11] {
+        let current = state.active_doc_mut().unwrap();
+        current.replace_all_text(&format!("a\r\n😀e\u{301}foo{expected}"));
+        let current = current.clone();
+        state.lsp_host.did_change(&path, lang, current.version as i32, current.buffer.text());
+        assert_eq!(state.lsp_host.semantic_tokens(&current, &palette, &ctx).request_id, 0);
+        let result = await_highlights(&mut state, &palette);
+        assert_eq!(result.cursor(0).at(10), Some(&Some(Color32::BLUE)));
+        assert_eq!(probe("test/count"), json!(expected));
+    }
+    let doc = state.active_doc().unwrap().clone();
     state.rename_workspace_folder(&b, "Server").unwrap();
     assert_eq!(state.lsp_host.semantic_tokens(&doc, &palette, &ctx).request_id, 0);
     wait_for(&mut state, |_| client.status() == vsr_lsp::LspStatus::Stopped);
