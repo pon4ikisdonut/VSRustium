@@ -334,6 +334,11 @@ async fn drain(mut stream: impl AsyncRead + Unpin, limit: usize) -> io::Result<(
     Ok((String::from_utf8_lossy(&bytes).into_owned(), truncated))
 }
 
+#[cfg(windows)]
+fn taskkill_path(root: &Path) -> Option<PathBuf> {
+    root.is_absolute().then(|| root.join(r"System32\taskkill.exe"))
+}
+
 fn cancelled() -> io::Error {
     io::Error::new(io::ErrorKind::Interrupted, "Cancelled")
 }
@@ -441,8 +446,12 @@ async fn execute_process(
                 let _ = Command::new("/bin/kill")
                     .args(["-KILL", "--", &format!("-{pid}")]).status().await;
                 #[cfg(windows)]
-                let _ = Command::new("taskkill").creation_flags(0x0800_0000)
-                    .args(["/T", "/F", "/PID", &pid.to_string()]).output().await;
+                if let Some(taskkill) = std::env::var_os("SystemRoot")
+                    .and_then(|root| taskkill_path(Path::new(&root)))
+                {
+                    let _ = Command::new(taskkill).creation_flags(0x0800_0000)
+                        .args(["/T", "/F", "/PID", &pid.to_string()]).output().await;
+                }
             }
             let _ = child.kill().await;
             Err(reason)
@@ -454,6 +463,18 @@ async fn execute_process(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(windows)]
+    #[test]
+    fn cancellation_only_uses_absolute_system_taskkill() {
+        assert!(taskkill_path(Path::new("")).is_none());
+        assert!(taskkill_path(Path::new("Windows")).is_none());
+        assert!(taskkill_path(Path::new(r"\Windows")).is_none());
+        assert_eq!(
+            taskkill_path(Path::new(r"D:\Windows")),
+            Some(PathBuf::from(r"D:\Windows\System32\taskkill.exe"))
+        );
+    }
 
     #[tokio::test]
     async fn capped_output_does_not_invent_complete_records() {

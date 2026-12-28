@@ -272,8 +272,7 @@ fn live_sshfs_round_trip_when_requested() -> anyhow::Result<()> {
     let start = Instant::now();
     loop {
         state.remote.mounted.as_ref().unwrap().ensure_attached().unwrap();
-        let output =
-            std::process::Command::new("fusermount3").args(["-u", "--"]).arg(&local).output()?;
+        let output = mount::unmount_command(&local).map_err(anyhow::Error::msg)?.output()?;
         if output.status.success() {
             break;
         }

@@ -310,11 +310,13 @@ impl GitService {
                 let rel_str = rel_str.replace('\\', "/");
                 let is_untracked = st.untracked.iter().any(|c| c.path == rel_str);
                 if is_untracked {
-                    let full = repo_root.join(rel_path);
-                    if full.is_file() {
-                        tokio::fs::remove_file(&full).await?;
-                        return Ok(());
-                    }
+                    let root = repo_root.to_owned();
+                    let relative = rel_path.to_owned();
+                    return tokio::task::spawn_blocking(move || {
+                        remove_untracked_file(&root, &relative)
+                    })
+                    .await
+                    .map_err(std::io::Error::other)?;
                 }
                 Err(GitError::InvalidPath(format!(
                     "path is neither tracked nor an untracked file: {rel_str}"
@@ -583,6 +585,67 @@ fn is_unborn_head_error(stderr: &str) -> bool {
         || lower.contains("unknown revision")
 }
 
+fn invalid_untracked(relative: &Path) -> GitError {
+    GitError::InvalidPath(format!(
+        "Expected an untracked regular file without links: {}",
+        relative.display()
+    ))
+}
+
+// Resolve each folder relative to the preceding handle. A renamed or replaced
+// ancestor cannot redirect the final unlink through a new symlink. A concurrent
+// replacement of the final name is still possible, so never unlink a directory.
+#[cfg(unix)]
+fn remove_untracked_file(root: &Path, relative: &Path) -> Result<()> {
+    use rustix::fs::{open, openat, statat, unlinkat, AtFlags, FileType, Mode, OFlags};
+    let invalid = || invalid_untracked(relative);
+    let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+    let mut parent = open(root, flags, Mode::empty()).map_err(|_| invalid())?;
+    let mut components = relative.components().peekable();
+    while let Some(Component::Normal(name)) = components.next() {
+        if components.peek().is_some() {
+            parent = openat(&parent, name, flags, Mode::empty()).map_err(|_| invalid())?;
+            continue;
+        }
+        let stat =
+            statat(&parent, name, AtFlags::SYMLINK_NOFOLLOW).map_err(std::io::Error::from)?;
+        if FileType::from_raw_mode(stat.st_mode) != FileType::RegularFile {
+            return Err(invalid());
+        }
+        unlinkat(&parent, name, AtFlags::empty()).map_err(std::io::Error::from)?;
+        return Ok(());
+    }
+    Err(invalid())
+}
+
+// Recheck the whole path after status, with no async yield between the
+// metadata checks and unlink. A separate process can still race these calls.
+#[cfg(not(unix))]
+fn remove_untracked_file(root: &Path, relative: &Path) -> Result<()> {
+    let invalid = || invalid_untracked(relative);
+    let mut path = root.to_owned();
+    let mut components = relative.components();
+    loop {
+        let next = components.next();
+        let meta = path.symlink_metadata()?;
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::MetadataExt;
+            if meta.file_attributes() & 0x400 != 0 {
+                return Err(invalid());
+            }
+        }
+        match next {
+            Some(Component::Normal(name)) if meta.is_dir() => path.push(name),
+            None if path != root && meta.is_file() => {
+                std::fs::remove_file(path)?;
+                return Ok(());
+            }
+            _ => return Err(invalid()),
+        }
+    }
+}
+
 fn validate_rel_path(rel_path: &Path) -> Result<()> {
     if rel_path.as_os_str().is_empty() {
         return Err(GitError::InvalidPath("path must not be empty".to_owned()));
@@ -732,4 +795,48 @@ pub async fn blame(
     rel_path: impl AsRef<Path>,
 ) -> Result<Vec<BlameLine>> {
     GitService::new().blame(repo_root.as_ref(), rel_path.as_ref()).await
+}
+
+#[cfg(test)]
+mod discard_tests {
+    use super::*;
+    use std::fs;
+
+    #[test]
+    fn untracked_discard_only_removes_regular_files() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let root = tmp.path();
+        fs::create_dir(root.join("nested"))?;
+        fs::write(root.join("nested/new.txt"), "new")?;
+        assert!(remove_untracked_file(root, Path::new("nested")).is_err());
+        assert!(remove_untracked_file(root, Path::new("../new.txt")).is_err());
+        remove_untracked_file(root, Path::new("nested/new.txt"))?;
+        assert!(!root.join("nested/new.txt").exists());
+        assert!(root.join("nested").is_dir());
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn untracked_discard_rejects_replaced_parent_and_leaf() -> Result<()> {
+        use std::os::unix::fs::symlink;
+        let tmp = tempfile::tempdir()?;
+        let root = tmp.path().join("repo");
+        let outside = tmp.path().join("outside");
+        fs::create_dir(&root)?;
+        fs::create_dir(&outside)?;
+        let file = outside.join("keep.txt");
+        fs::write(&file, "keep")?;
+        symlink(&outside, root.join("folder"))?;
+        symlink(&file, root.join("link"))?;
+        for relative in ["folder/keep.txt", "link"] {
+            assert!(matches!(
+                remove_untracked_file(&root, Path::new(relative)),
+                Err(GitError::InvalidPath(_))
+            ));
+        }
+        assert!(root.join("link").is_symlink());
+        assert_eq!(fs::read_to_string(file)?, "keep");
+        Ok(())
+    }
 }

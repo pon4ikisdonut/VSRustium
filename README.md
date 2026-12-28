@@ -94,6 +94,8 @@ Profiles, selective settings sync, and a limited extension test adapter API are 
 
 ### In development after 0.2.2
 
+**SSHFS and Git** — Use an SSHFS build that supports `contain_symlinks` and install `fusermount3`. Untracked file discard refuses symbolic links and Windows reparse points.
+
 **Explorer and themes** — Create files and folders one name at a time in the selected folder. On an unavailable SSH mount, reconnect before creating or deleting files. Extension themes can include other files inside their package, up to 16 files and 4 MiB total.
 
 **Local installs and history** — If a local extension changes after review, inspect the folder again before installation. On Unix, local history checks ownership and private permissions. A snapshot with an additional hard link is rejected.

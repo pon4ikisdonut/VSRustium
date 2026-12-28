@@ -4,6 +4,8 @@
 
 ### Workbench
 
+- Require SSHFS symlink containment, resolve unmount and test cancellation tools by absolute path and check Git discard targets before removing untracked files (#45).
+
 - Constrain file creation and deletion to the selected workspace. Recheck remote writes and keep extension themes and their includes inside the extension directory (#46, #47).
 
 - Bind local extension installation to the exact reviewed files. Reject redirected or non-private local history snapshots (#42, #43).

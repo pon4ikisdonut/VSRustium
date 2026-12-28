@@ -56,6 +56,28 @@ fn find_mount(entries: &[u8], path: &Path) -> Result<Option<u64>, String> {
     Ok(found)
 }
 
+fn helper(name: &str) -> Result<PathBuf, String> {
+    vsr_lsp::find_in_path(name)
+        .filter(|path| path.is_absolute())
+        .ok_or_else(|| format!("Cannot find {name} in an absolute PATH directory"))
+}
+
+fn mount_command(sshfs: &Path, source: &str, local: &Path) -> Command {
+    let mut command = Command::new(sshfs);
+    // Do not transform remote targets into links that the local host follows.
+    command.args([
+        "-o",
+        "BatchMode=yes,StrictHostKeyChecking=yes,ConnectTimeout=12,contain_symlinks,noexec,nosuid,nodev",
+    ]).arg(source).arg(local);
+    command
+}
+
+pub(super) fn unmount_command(local: &Path) -> Result<Command, String> {
+    let mut command = Command::new(helper("fusermount3")?);
+    command.args(["-u", "--"]).arg(local);
+    Ok(command)
+}
+
 impl Mount {
     pub(super) fn connect(source: String, previous: Workspace) -> Result<Self, String> {
         previous.validate()?;
@@ -80,17 +102,16 @@ impl Mount {
         }
         #[cfg(unix)]
         let underlying = std::fs::File::open(&mount.local).map_err(|e| e.to_string())?;
-        let output = Command::new("sshfs")
-            .args([
-                "-o",
-                "BatchMode=yes,StrictHostKeyChecking=yes,ConnectTimeout=12,transform_symlinks,noexec,nosuid,nodev",
-            ])
-            .arg(source)
-            .arg(&mount.local)
+        // Check the detach helper before starting a new session.
+        helper("fusermount3")?;
+        let output = mount_command(&helper("sshfs")?, &source, &mount.local)
             .output()
             .map_err(|e| format!("Cannot run sshfs: {e}"))?;
         if !output.status.success() {
-            return Err(format!("SSHFS mount failed: {}", String::from_utf8_lossy(&output.stderr)));
+            return Err(format!(
+                "SSHFS mount failed (requires contain_symlinks support): {}",
+                String::from_utf8_lossy(&output.stderr)
+            ));
         }
         mount.id = Some(mount_id(&mount.local)?.ok_or(LOST)?);
         // This descriptor still refers to the hidden *local* directory. If
@@ -121,9 +142,7 @@ impl Mount {
                     "The SSHFS mount changed. Refusing to unmount a different session.".into()
                 );
             }
-            let output = Command::new("fusermount3")
-                .args(["-u", "--"])
-                .arg(&self.local)
+            let output = unmount_command(&self.local)?
                 .output()
                 .map_err(|e| format!("Cannot run fusermount3: {e}"))?;
             if mount_id(&self.local)?.is_some() {
@@ -158,6 +177,30 @@ impl Drop for Mount {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sshfs_uses_resolved_program_and_contains_remote_symlinks() {
+        let path = std::env::current_exe().unwrap();
+        let local = path.with_file_name("mount point");
+        let command = mount_command(&path, "user@example:/project", &local);
+        assert_eq!(command.get_program(), path.as_os_str());
+        let args = command.get_args().collect::<Vec<_>>();
+        assert_eq!(args[0], "-o");
+        let options = args[1].to_str().unwrap().split(',').collect::<Vec<_>>();
+        for required in [
+            "contain_symlinks",
+            "BatchMode=yes",
+            "StrictHostKeyChecking=yes",
+            "noexec",
+            "nosuid",
+            "nodev",
+        ] {
+            assert!(options.contains(&required));
+        }
+        assert!(!options.contains(&"transform_symlinks"));
+        assert_eq!(args[2], "user@example:/project");
+        assert_eq!(args[3], local.as_os_str());
+    }
 
     #[test]
     fn exact_mount_identity_uses_raw_escaped_paths_and_rejects_overlays() {
