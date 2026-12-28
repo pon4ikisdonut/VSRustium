@@ -94,6 +94,8 @@ Profiles, selective settings sync, and a limited extension test adapter API are 
 
 ### In development after 0.2.2
 
+**Local installs and history** — If a local extension changes after review, inspect the folder again before installation. On Unix, local history checks ownership and private permissions. A snapshot with an additional hard link is rejected.
+
 **Project settings** — Keep `.vscode/settings.json` within 1 MiB. A `.code-workspace` file can use up to 4 MiB including the folder list and up to 1 MiB outside that list. Use regular files and a real `.vscode` directory. Links and Windows directory junctions are rejected. The language server accepts local file URIs, including `localhost`.
 
 **Review launch settings** — Both debug confirmations show all environment overrides. Use absolute directories in `PATH` for language servers, debug adapters and Node. The extension host ignores `NODE_OPTIONS` and `NODE_PATH`.

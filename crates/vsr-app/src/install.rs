@@ -4,8 +4,10 @@ mod lifecycle;
 pub(crate) mod workspace;
 pub(crate) use lifecycle::{lock_for_host, managed, newer, toggle, uninstall, Change, PackageLock};
 
-use crate::VsrAppState;
+use crate::{file_access::open_regular, VsrAppState};
 use anyhow::{ensure, Context, Result};
+use sha2::{Digest, Sha256};
+use std::collections::BTreeMap;
 use std::{
     fs,
     io::{self, Read},
@@ -26,14 +28,10 @@ pub(crate) fn pick(state: &mut VsrAppState, ctx: &egui::Context) {
 }
 
 fn regular_dir(folder: &Path) -> Result<()> {
-    let meta = folder.symlink_metadata()?;
-    ensure!(meta.is_dir(), "Choose a regular folder");
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::MetadataExt;
-        // Junctions, like symlinks, can redirect an operation out of the registry.
-        ensure!(meta.file_attributes() & 0x400 == 0, "Unexpected directory reparse point");
-    }
+    ensure!(
+        crate::file_access::regular(&folder.symlink_metadata()?, true),
+        "Choose a regular folder"
+    );
     Ok(())
 }
 
@@ -77,8 +75,7 @@ fn parse_manifest(mut input: impl Read) -> Result<ExtensionManifest> {
 pub(crate) fn read_manifest(folder: &Path) -> Result<ExtensionManifest> {
     regular_dir(folder)?;
     let package = folder.join("package.json");
-    ensure!(package.symlink_metadata()?.is_file(), "Choose a regular package manifest");
-    parse_manifest(fs::File::open(package)?)
+    parse_manifest(open_regular(&package)?)
 }
 
 pub(crate) fn read_vsix(path: &Path) -> Result<(ExtensionManifest, Vec<u8>)> {
@@ -96,35 +93,71 @@ pub(crate) fn read_vsix(path: &Path) -> Result<(ExtensionManifest, Vec<u8>)> {
     Ok((manifest, bytes))
 }
 
-struct Budget {
-    entries: usize,
-    bytes: u64,
+// Relative paths, empty directories, and the exact bytes behind the review dialog.
+#[derive(Default, PartialEq, Eq)]
+pub(crate) struct FolderIdentity(BTreeMap<PathBuf, Option<[u8; 32]>>);
+
+struct FolderScan {
+    identity: FolderIdentity,
+    manifest: Option<ExtensionManifest>,
+    remaining: u64,
 }
 
-fn copy_tree(source: &Path, dest: &Path, depth: usize, budget: &mut Budget) -> Result<()> {
+pub(crate) fn read_folder(folder: &Path) -> Result<(ExtensionManifest, FolderIdentity)> {
+    regular_dir(folder)?;
+    scan_folder(&folder.canonicalize()?, None)
+}
+
+fn scan_folder(source: &Path, stage: Option<&Path>) -> Result<(ExtensionManifest, FolderIdentity)> {
+    let mut scan =
+        FolderScan { identity: FolderIdentity::default(), manifest: None, remaining: MAX_PACKAGE };
+    scan_tree(source, Path::new(""), stage, 0, &mut scan)?;
+    Ok((scan.manifest.context("Missing package.json")?, scan.identity))
+}
+
+fn scan_tree(
+    root: &Path,
+    relative: &Path,
+    stage: Option<&Path>,
+    depth: usize,
+    scan: &mut FolderScan,
+) -> Result<()> {
+    use std::io::Write;
     ensure!(depth <= 16, "Too many nested folders");
+    let source = if depth == 0 { root.to_owned() } else { root.join(relative) };
+    regular_dir(&source)?;
+    ensure!(source.canonicalize()? == source, "Extension folder changed");
     for item in fs::read_dir(source)? {
-        ensure!(budget.entries > 0, "Extension exceeds 2048 entries");
-        budget.entries -= 1;
+        ensure!(scan.identity.0.len() < 2048, "Extension exceeds 2048 entries");
         let item = item?;
         let path = item.path();
         let kind = item.file_type()?;
-        let out = dest.join(item.file_name());
+        let name = item.file_name();
+        let entry = relative.join(&name);
         ensure!(
-            depth > 0 || !item.file_name().to_string_lossy().eq_ignore_ascii_case(DISABLED_MARKER),
+            depth > 0 || !name.to_string_lossy().eq_ignore_ascii_case(DISABLED_MARKER),
             "Reserved extension metadata"
         );
+        ensure!(!scan.identity.0.contains_key(&entry), "Duplicate extension entry");
         if kind.is_dir() {
-            regular_dir(&path)?;
-            fs::create_dir(&out)?;
-            copy_tree(&path, &out, depth + 1, budget)?;
+            if let Some(stage) = stage {
+                fs::create_dir(stage.join(&entry))?;
+            }
+            scan.identity.0.insert(entry.clone(), None);
+            scan_tree(root, &entry, stage, depth + 1, scan)?;
         } else {
             ensure!(kind.is_file(), "Only regular files and folders are allowed");
-            let mut input = fs::File::open(&path)?.take(budget.bytes + 1);
-            let mut file = fs::File::create_new(out)?;
-            let n = io::copy(&mut input, &mut file)?;
-            ensure!(n <= budget.bytes, "Extension exceeds 32 MiB");
-            budget.bytes -= n;
+            let mut bytes = Vec::new();
+            open_regular(&path)?.take(scan.remaining + 1).read_to_end(&mut bytes)?;
+            ensure!(bytes.len() as u64 <= scan.remaining, "Extension exceeds 32 MiB");
+            scan.remaining -= bytes.len() as u64;
+            if depth == 0 && name == "package.json" {
+                scan.manifest = Some(parse_manifest(bytes.as_slice())?);
+            }
+            if let Some(stage) = stage {
+                fs::File::create_new(stage.join(&entry))?.write_all(&bytes)?;
+            }
+            scan.identity.0.insert(entry, Some(Sha256::digest(&bytes).into()));
         }
     }
     Ok(())
@@ -192,7 +225,19 @@ fn validate(stage: &Path) -> Result<ExtensionManifest> {
     Ok(manifest)
 }
 
+#[cfg(test)]
 pub(crate) fn install_folder(
+    folder: &Path,
+    data: &Path,
+    expected: Option<(&str, &str)>,
+    current: Option<&InstalledExtension>,
+) -> Result<Change> {
+    let (_, identity) = read_folder(folder)?;
+    install_reviewed_folder(&identity, folder, data, expected, current)
+}
+
+pub(crate) fn install_reviewed_folder(
+    reviewed: &FolderIdentity,
     folder: &Path,
     data: &Path,
     expected: Option<(&str, &str)>,
@@ -207,7 +252,9 @@ pub(crate) fn install_folder(
         "Choose the extension source folder outside the registry"
     );
     stage_install(data, expected, current, |stage| {
-        copy_tree(&source, stage, 0, &mut Budget { entries: 2048, bytes: MAX_PACKAGE })
+        let (_, actual) = scan_folder(&source, Some(stage))?;
+        ensure!(&actual == reviewed, "Extension files changed. Review the folder again.");
+        Ok(())
     })
 }
 
@@ -487,6 +534,57 @@ mod tests {
         fs::write(root.path().join("theme.json"), "{}").unwrap();
         root
     }
+    #[test]
+    fn folder_review_covers_resources_dependencies_and_empty_directories() -> Result<()> {
+        let folder = sample();
+        let root = folder.path();
+        let data = tempfile::tempdir()?;
+        let (_, identity) = read_folder(root)?;
+        let install = || {
+            install_reviewed_folder(
+                &identity,
+                root,
+                data.path(),
+                Some(("demo.blue", "1.0.0")),
+                None,
+            )
+        };
+        let theme = root.join("theme.json");
+        fs::write(&theme, "[]")?;
+        assert!(install().is_err());
+        fs::write(&theme, "{}")?;
+        let manifest = root.join("package.json");
+        let original = fs::read(&manifest)?;
+        let mut changed: serde_json::Value = serde_json::from_slice(&original)?;
+        changed["extensionDependencies"] = serde_json::json!(["demo.other"]);
+        fs::write(&manifest, changed.to_string())?;
+        assert!(install().is_err());
+        fs::write(&manifest, original)?;
+        fs::create_dir(root.join("extra"))?;
+        assert!(install().is_err());
+        fs::remove_dir(root.join("extra"))?;
+        assert_eq!(install()?.id, "demo.blue");
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn folder_review_rejects_linked_resources() -> Result<()> {
+        let folder = sample();
+        let root = folder.path();
+        let data = tempfile::tempdir()?;
+        let (_, identity) = read_folder(root)?;
+        let theme = root.join("theme.json");
+        let other = data.path().join("other");
+        fs::write(&other, "{}")?;
+        fs::remove_file(&theme)?;
+        std::os::unix::fs::symlink(other, &theme)?;
+        assert!(open_regular(&theme).is_err());
+        assert!(read_folder(root).is_err());
+        assert!(install_reviewed_folder(&identity, root, data.path(), None, None).is_err());
+        Ok(())
+    }
+
     #[test]
     fn install_once() {
         let folder = sample();

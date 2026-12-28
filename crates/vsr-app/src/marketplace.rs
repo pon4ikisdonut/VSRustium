@@ -22,7 +22,7 @@ use vsr_lsp::{ExtensionManifest, ExtensionRegistry, ExtensionSource, InstalledEx
 #[derive(Clone)]
 enum Source {
     Registry(Item),
-    Folder(PathBuf),
+    Folder(PathBuf, Arc<install::FolderIdentity>),
     Archive(PathBuf, Arc<Vec<u8>>),
 }
 
@@ -57,7 +57,9 @@ impl Candidate {
     fn install(self, data: &Path, current: Option<&InstalledExtension>) -> Result<install::Change> {
         let expected = Some((self.id.as_str(), self.version.as_str()));
         match self.source {
-            Source::Folder(path) => install::install_folder(&path, data, expected, current),
+            Source::Folder(path, identity) => {
+                install::install_reviewed_folder(&identity, &path, data, expected, current)
+            }
             Source::Archive(_, bytes) => install::install_vsix(&bytes, data, expected, current),
             Source::Registry(item) => {
                 install::install_vsix(&item.download()?, data, expected, current)
@@ -99,7 +101,7 @@ impl Review {
                         ui.label("Open VSX · SHA-256 checked before extraction");
                         ui.weak("Only this package will be installed. Check its dependencies in Extensions after installation.");
                     }
-                    Source::Archive(path, _) | Source::Folder(path) => {
+                    Source::Archive(path, _) | Source::Folder(path, _) => {
                         ui.label(path.display().to_string());
                     }
                 }
@@ -392,9 +394,9 @@ pub(crate) fn manage(
 
 pub(crate) fn review_folder(state: &mut VsrAppState, ctx: &egui::Context, folder: PathBuf) {
     let Some(mut browser) = available(state, ctx) else { return };
-    browser.start("Reading extension manifest…", move || {
-        let manifest = install::read_manifest(&folder)?;
-        Candidate::local(manifest, Source::Folder(folder)).map(Outcome::Local)
+    browser.start("Reading extension folder…", move || {
+        let (manifest, identity) = install::read_folder(&folder)?;
+        Candidate::local(manifest, Source::Folder(folder, Arc::new(identity))).map(Outcome::Local)
     });
     browser.store(ctx);
     crate::actions::open_overlay(state, Overlay::Marketplace);

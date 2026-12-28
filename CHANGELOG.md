@@ -4,6 +4,8 @@
 
 ### Workbench
 
+- Bind local extension installation to the exact reviewed files. Reject redirected or non-private local history snapshots (#42, #43).
+
 - Limit project settings to 1 MiB and reject linked settings files. Create private temporary files on Unix and reject nonlocal language server file URIs (#37, #38, #40).
 
 - Resolve adapters and servers using absolute PATH entries. Isolate Node extension launches from inherited startup options and show debugger environment overrides before approval (#39, #41, #44).

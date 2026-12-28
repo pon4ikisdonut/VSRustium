@@ -6,6 +6,7 @@ mod containers;
 mod custom_themes;
 pub mod dap_host;
 mod emmet;
+mod file_access;
 mod folder_settings;
 pub mod fonts;
 pub mod git_roots;

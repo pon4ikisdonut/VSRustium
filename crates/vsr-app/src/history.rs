@@ -5,6 +5,7 @@ use std::hash::{DefaultHasher, Hash, Hasher};
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 
+use crate::file_access::{open_regular, private, regular};
 use crate::state::{Overlay, VsrAppState};
 
 const MAX_BYTES: u64 = 1024 * 1024;
@@ -18,10 +19,47 @@ fn directory(state: &VsrAppState, path: &Path) -> Option<PathBuf> {
     }
     let mut hash = DefaultHasher::new();
     path.hash(&mut hash);
-    Some(state.paths.data_dir.join("history-v1").join(format!("{:016x}", hash.finish())))
+    let data = &state.paths.data_dir;
+    if !data.is_absolute() || !regular(&data.symlink_metadata().ok()?, true) {
+        return None;
+    }
+    Some(data.canonicalize().ok()?.join("history-v1").join(format!("{:016x}", hash.finish())))
+}
+
+fn check_directory(dir: &Path, create: bool) -> io::Result<()> {
+    let history = dir.parent().ok_or(io::ErrorKind::InvalidInput)?;
+    let data = history.parent().ok_or(io::ErrorKind::InvalidInput)?;
+    if data.canonicalize()? != data || !regular(&data.symlink_metadata()?, true) {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "Profile directory changed"));
+    }
+    for path in [history, dir] {
+        if create {
+            #[cfg(unix)]
+            let result = {
+                use std::os::unix::fs::DirBuilderExt;
+                fs::DirBuilder::new().mode(0o700).create(path)
+            };
+            #[cfg(not(unix))]
+            let result = fs::create_dir(path);
+            if let Err(err) = result {
+                if err.kind() != io::ErrorKind::AlreadyExists {
+                    return Err(err);
+                }
+            }
+        }
+        let meta = path.symlink_metadata()?;
+        if !regular(&meta, true) || path.canonicalize()? != path {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, "Invalid history directory"));
+        }
+        private(&meta)?;
+    }
+    Ok(())
 }
 
 fn versions(dir: &Path) -> Vec<PathBuf> {
+    if check_directory(dir, false).is_err() {
+        return Vec::new();
+    }
     let mut files: Vec<_> = fs::read_dir(dir)
         .into_iter()
         .flatten()
@@ -34,14 +72,26 @@ fn versions(dir: &Path) -> Vec<PathBuf> {
                 name.len() == 23 && name.bytes().all(|byte| byte.is_ascii_digit())
             })
         })
+        .filter(|path| {
+            path.symlink_metadata().is_ok_and(|meta| {
+                regular(&meta, false) && meta.len() <= MAX_BYTES && private(&meta).is_ok()
+            })
+        })
         .collect();
     files.sort_unstable_by(|a, b| b.cmp(a));
     files
 }
 
 fn read_text(path: &Path) -> io::Result<String> {
+    check_directory(path.parent().ok_or(io::ErrorKind::InvalidInput)?, false)?;
+    let file = open_regular(path)?;
+    private(&file.metadata()?)?;
+    read_contents(file)
+}
+
+fn read_contents(file: File) -> io::Result<String> {
     let mut text = String::new();
-    File::open(path)?.take(MAX_BYTES + 1).read_to_string(&mut text)?;
+    file.take(MAX_BYTES + 1).read_to_string(&mut text)?;
     if text.len() as u64 > MAX_BYTES || text.contains('\0') {
         return Err(io::Error::new(io::ErrorKind::InvalidData, "Unsupported history file"));
     }
@@ -49,22 +99,12 @@ fn read_text(path: &Path) -> io::Result<String> {
 }
 
 fn snapshot(dir: &Path, path: &Path) -> io::Result<()> {
-    let metadata = path.metadata()?;
+    let metadata = path.symlink_metadata()?;
     if !metadata.is_file() || metadata.len() > MAX_BYTES {
         return Ok(());
     }
-    let text = read_text(path)?;
-    let mut builder = fs::DirBuilder::new();
-    builder.recursive(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::DirBuilderExt;
-        builder.mode(0o700);
-    }
-    builder.create(dir)?;
-    if dir.symlink_metadata()?.is_symlink() {
-        return Err(io::Error::new(io::ErrorKind::InvalidInput, "Invalid history directory"));
-    }
+    let text = read_contents(open_regular(path)?)?;
+    check_directory(dir, true)?;
     let existing = versions(dir);
     if existing.first().is_some_and(|last| read_text(last).is_ok_and(|old| old == text)) {
         return Ok(());
@@ -164,7 +204,7 @@ mod tests {
     fn keeps_recent_distinct_versions() {
         let temp = tempfile::tempdir().unwrap();
         let path = temp.path().join("source");
-        let dir = temp.path().join("history");
+        let dir = temp.path().canonicalize().unwrap().join("history-v1/hash");
         for index in 0..=MAX_VERSIONS {
             fs::write(&path, index.to_string()).unwrap();
             snapshot(&dir, &path).unwrap();
@@ -178,11 +218,64 @@ mod tests {
         assert!(chrono::NaiveDateTime::parse_from_str(stem, "%Y%m%d%H%M%S%9f").is_ok());
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn rejects_linked_or_public_history_directories() -> io::Result<()> {
+        use std::os::unix::fs::{symlink, PermissionsExt};
+        let temp = tempfile::tempdir()?;
+        let data = temp.path().canonicalize()?;
+        let source = data.join("source");
+        fs::write(&source, "example")?;
+        let root = data.join("history-v1");
+        let dir = root.join("hash");
+        for path in [&root, &dir] {
+            let other = tempfile::tempdir()?;
+            symlink(other.path(), path)?;
+            assert!(snapshot(&dir, &source).is_err());
+            assert!(versions(&dir).is_empty());
+            assert_eq!(other.path().read_dir()?.count(), 0);
+            fs::remove_file(path)?;
+            fs::create_dir(path)?;
+            fs::set_permissions(path, fs::Permissions::from_mode(0o755))?;
+            assert!(snapshot(&dir, &source).is_err());
+            fs::set_permissions(path, fs::Permissions::from_mode(0o700))?;
+        }
+        snapshot(&dir, &source)?;
+        assert_eq!(versions(&dir).len(), 1);
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn only_reads_private_single_link_snapshots() -> io::Result<()> {
+        use std::os::unix::fs::{symlink, PermissionsExt};
+        let temp = tempfile::tempdir()?;
+        let data = temp.path().canonicalize()?;
+        let source = data.join("source");
+        fs::write(&source, "example")?;
+        let dir = data.join("history-v1/hash");
+        snapshot(&dir, &source)?;
+        let file = versions(&dir).pop().unwrap();
+        fs::set_permissions(&file, fs::Permissions::from_mode(0o644))?;
+        assert!(read_text(&file).is_err());
+        assert!(versions(&dir).is_empty());
+        fs::set_permissions(&file, fs::Permissions::from_mode(0o600))?;
+        let other = data.join("other");
+        fs::hard_link(&file, &other)?;
+        assert!(read_text(&file).is_err());
+        assert!(versions(&dir).is_empty());
+        fs::remove_file(&file)?;
+        symlink(&other, &file)?;
+        assert!(read_text(&file).is_err());
+        assert!(versions(&dir).is_empty());
+        Ok(())
+    }
+
     #[test]
     fn skips_large_and_binary_files() {
         let temp = tempfile::tempdir().unwrap();
         let path = temp.path().join("source");
-        let dir = temp.path().join("history");
+        let dir = temp.path().canonicalize().unwrap().join("history-v1/hash");
         File::create(&path).unwrap().set_len(MAX_BYTES + 1).unwrap();
         snapshot(&dir, &path).unwrap();
         fs::write(&path, b"binary\0").unwrap();

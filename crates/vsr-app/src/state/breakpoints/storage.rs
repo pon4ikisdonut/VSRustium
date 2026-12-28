@@ -4,11 +4,12 @@ use super::{
     catalog::{Entry, Recovery},
     Breakpoint, Breakpoints, Mode, VsrAppState,
 };
+pub(super) use crate::file_access::regular;
 use anyhow::{ensure, Context, Result};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
-use std::fs::{self, File, Metadata};
+use std::fs;
 use std::io::{ErrorKind, Read, Write};
 use std::path::{Component, Path, PathBuf};
 use tempfile::NamedTempFile;
@@ -89,7 +90,7 @@ impl Scope {
             regular(&meta, true) && self.profile.canonicalize()? == self.profile,
             "Linked breakpoint directory"
         );
-        private(&meta)?;
+        crate::file_access::private(&meta)?;
         Ok(true)
     }
 
@@ -102,13 +103,15 @@ impl Scope {
             Err(err) if err.kind() == ErrorKind::NotFound => return Ok(None),
             other => other?,
         };
-        private(&meta)?;
+        crate::file_access::private(&meta)?;
         ensure!(
             regular(&meta, false) && meta.len() <= MAX_BYTES && path.canonicalize()? == path,
             "Invalid breakpoint file"
         );
         let mut bytes = Vec::new();
-        File::open(&path)?.take(MAX_BYTES + 1).read_to_end(&mut bytes)?;
+        let file = crate::file_access::open_regular(&path)?;
+        crate::file_access::private(&file.metadata()?)?;
+        file.take(MAX_BYTES + 1).read_to_end(&mut bytes)?;
         ensure!(bytes.len() as u64 == meta.len(), "Breakpoint file changed");
         Ok(Some(bytes))
     }
@@ -214,33 +217,6 @@ impl Scope {
             }
         }
         Ok(revision)
-    }
-}
-
-fn private(_meta: &Metadata) -> Result<()> {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt;
-        ensure!(
-            _meta.mode() & 0o077 == 0 && (_meta.is_dir() || _meta.nlink() == 1),
-            "Breakpoint data must be private"
-        );
-    }
-    Ok(())
-}
-
-pub(super) fn regular(meta: &Metadata, dir: bool) -> bool {
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::MetadataExt;
-        if meta.file_attributes() & 0x400 != 0 {
-            return false;
-        }
-    }
-    if dir {
-        meta.is_dir()
-    } else {
-        meta.is_file()
     }
 }
 
