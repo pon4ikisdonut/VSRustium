@@ -96,6 +96,7 @@ struct Draft {
     preview: Preview,
     index: usize,
     edited: Option<String>,
+    markdown_preview: bool,
     apply_error: bool,
     menu: Option<cells::Menu>,
 }
@@ -179,6 +180,9 @@ pub(crate) fn show(state: &mut VsrAppState, ctx: &egui::Context) {
         };
         let index = draft.index;
         let source = cells.get(index).and_then(|cell| multiline(&cell["source"], ""));
+        let markdown = cells.get(index).is_some_and(|cell| cell["cell_type"] == "markdown")
+            && source.as_ref().is_some_and(|s| s.len() <= MAX_CELL);
+        let mut focus_source = false;
         let dirty = draft.exec.busy()
             || draft.exec.reply.is_some()
             || (draft.edited.is_some() && draft.edited != source);
@@ -192,6 +196,12 @@ pub(crate) fn show(state: &mut VsrAppState, ctx: &egui::Context) {
                     .clicked()
                 {
                     draft.menu = Some(cells::Menu::Actions);
+                }
+                if markdown {
+                    ui.add_space(4.);
+                    focus_source =
+                        ui.selectable_value(&mut draft.markdown_preview, false, "Source").clicked();
+                    ui.selectable_value(&mut draft.markdown_preview, true, "Preview");
                 }
                 close
             })
@@ -225,6 +235,7 @@ pub(crate) fn show(state: &mut VsrAppState, ctx: &egui::Context) {
             draft.exec.leave_cell();
             draft.preview.clear();
             draft.edited = None;
+            draft.markdown_preview = false;
             draft.apply_error = false;
             ctx.request_repaint();
             return close;
@@ -242,28 +253,40 @@ pub(crate) fn show(state: &mut VsrAppState, ctx: &egui::Context) {
             draft.exec.controls(ui, edited);
         }
         let height = ctx.screen_rect().height() - (ui.cursor().top() - top) - 100.;
-        egui::ScrollArea::vertical().id_salt((id, index)).max_height(height.max(60.)).show(
-            ui,
-            |ui| {
+        let preview = markdown && draft.markdown_preview;
+        egui::ScrollArea::vertical()
+            .id_salt((id, index, preview))
+            .max_height(height.max(60.))
+            .show(ui, |ui| {
                 draft.exec.show_status(ui);
-                if ui
-                    .add_enabled(
-                        !draft.exec.busy(),
-                        egui::TextEdit::multiline(edited)
-                            .id_salt((id, index))
-                            .code_editor()
-                            .desired_width(f32::INFINITY)
-                            .desired_rows(6)
-                            .char_limit(MAX_CELL),
-                    )
-                    .changed()
-                {
+                if preview {
+                    if edited.trim().is_empty() {
+                        ui.weak("Empty Markdown cell. Choose Source to edit.");
+                    } else {
+                        crate::preview::body(ui, edited);
+                    }
+                    return;
+                }
+                let editor = ui.add_enabled(
+                    !draft.exec.busy(),
+                    egui::TextEdit::multiline(edited)
+                        .id_salt((id, index))
+                        .code_editor()
+                        .desired_width(f32::INFINITY)
+                        .desired_rows(6)
+                        .char_limit(MAX_CELL),
+                );
+                if focus_source {
+                    editor.request_focus();
+                }
+                if editor.changed() {
                     draft.exec.leave_cell();
                     draft.apply_error = false;
                 }
-                draft.preview.show(ui, book, index, draft.exec.reply.as_ref());
-            },
-        );
+                if !markdown {
+                    draft.preview.show(ui, book, index, draft.exec.reply.as_ref());
+                }
+            });
         if !draft.exec.busy() && (*edited != source || draft.exec.reply.is_some()) {
             ui.horizontal_wrapped(|ui| {
                 if ui.button("Revert Cell").clicked() {
@@ -304,6 +327,7 @@ pub(crate) fn show(state: &mut VsrAppState, ctx: &egui::Context) {
                     cells::commit(doc, op);
                     draft.index = selected;
                     draft.menu = None;
+                    draft.markdown_preview = false;
                     draft.exec.leave_cell();
                     applied = true;
                 }

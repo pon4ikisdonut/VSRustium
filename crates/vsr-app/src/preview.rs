@@ -119,6 +119,47 @@ fn render<'a>(source: &'a str, visuals: &Visuals) -> Vec<Block<'a>> {
     blocks
 }
 
+// Both notebook drafts and Markdown documents use plain egui text. Never
+// resolve an image, attachment, hyperlink or raw HTML as an external resource.
+pub(crate) fn body(ui: &mut egui::Ui, source: &str) {
+    if source.len() > 128 * 1024 {
+        ui.label("Preview supports up to 128 KiB.");
+        return;
+    }
+    for (i, block) in render(source, ui.visuals()).into_iter().enumerate() {
+        match block {
+            Block::Text(job) => {
+                ui.add(egui::Label::new(job).wrap());
+            }
+            Block::Table(rows) => {
+                // Keep wide tables inside the modal, even on a narrow screen.
+                let width = (ui.available_width() / rows[0].len() as f32 - 10.).max(40.);
+                egui::ScrollArea::horizontal().id_salt(("markdown-scroll", i)).show(ui, |ui| {
+                    egui::Grid::new(("markdown-table", i)).striped(true).max_col_width(width).show(
+                        ui,
+                        |ui| {
+                            for (r, row) in rows.iter().enumerate() {
+                                let color = if r == 0 {
+                                    ui.visuals().strong_text_color()
+                                } else {
+                                    ui.visuals().text_color()
+                                };
+                                let style = TextFormat::simple(FontId::proportional(15.), color);
+                                for cell in row {
+                                    let mut job = LayoutJob::default();
+                                    inline(&mut job, cell, &style, ui.visuals());
+                                    ui.add(egui::Label::new(job).wrap());
+                                }
+                                ui.end_row();
+                            }
+                        },
+                    );
+                });
+            }
+        }
+    }
+}
+
 pub(crate) fn show(state: &mut VsrAppState, ctx: &egui::Context) {
     let dialog = egui::Modal::new(egui::Id::new("markdown-preview")).show(ctx, |ui| {
         ui.set_width((ctx.screen_rect().width() - 90.).clamp(170., 820.));
@@ -130,41 +171,7 @@ pub(crate) fn show(state: &mut VsrAppState, ctx: &egui::Context) {
                     .id_salt(state.active_tab)
                     .max_height((ctx.screen_rect().height() - 160.).max(80.))
                     .show(ui, |ui| {
-                        for (i, block) in
-                            render(&doc.buffer.text(), ui.visuals()).into_iter().enumerate()
-                        {
-                            match block {
-                                Block::Text(job) => {
-                                    ui.label(job);
-                                }
-                                Block::Table(rows) => {
-                                    let width = (ui.available_width() / rows[0].len() as f32 - 10.)
-                                        .max(40.);
-                                    egui::Grid::new(("markdown-table", i))
-                                        .striped(true)
-                                        .max_col_width(width)
-                                        .show(ui, |ui| {
-                                            for (r, row) in rows.iter().enumerate() {
-                                                for cell in row {
-                                                    let color = if r == 0 {
-                                                        ui.visuals().strong_text_color()
-                                                    } else {
-                                                        ui.visuals().text_color()
-                                                    };
-                                                    let style = TextFormat::simple(
-                                                        FontId::proportional(15.),
-                                                        color,
-                                                    );
-                                                    let mut job = LayoutJob::default();
-                                                    inline(&mut job, cell, &style, ui.visuals());
-                                                    ui.label(job);
-                                                }
-                                                ui.end_row();
-                                            }
-                                        });
-                                }
-                            }
-                        }
+                        body(ui, &doc.buffer.text());
                     });
             } else {
                 ui.label("Preview supports documents up to 128 KiB.");
