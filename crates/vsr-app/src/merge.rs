@@ -2,6 +2,7 @@
 //! Apply, Undo and Save actions can mutate the editor or its backing file.
 mod compare;
 mod grid;
+mod index;
 mod session;
 mod source;
 
@@ -25,6 +26,7 @@ enum Action {
     None,
     Close,
     Reload,
+    FetchBase,
     Apply,
     Undo,
     Finish,
@@ -97,7 +99,13 @@ fn confirmation(ui: &mut Ui, session: &mut Session) -> Action {
     action
 }
 
-fn navigate(ui: &mut Ui, session: &Session, current: bool, action: &mut Action) {
+fn navigate(
+    ui: &mut Ui,
+    session: &Session,
+    current: bool,
+    state: &VsrAppState,
+    action: &mut Action,
+) {
     let count = session.source.hunks.len();
     ui.horizontal_wrapped(|ui| {
         if count > 0 {
@@ -125,6 +133,18 @@ fn navigate(ui: &mut Ui, session: &Session, current: bool, action: &mut Action) 
             if number != session.index + 1 {
                 *action = Action::Navigate(number - 1);
             }
+        }
+        if let Some(oid) = session.lookup.label() {
+            ui.label(format!("Base  ·  {oid}"))
+              .on_hover_text("Git index snapshot for this session. Nothing has been staged.");
+        } else if session.lookup.loading() {
+            ui.spinner();
+            ui.label("Comparing the Git index…");
+        } else if session.can_fetch_base(state)
+            && ui.button("Load Base from Git")
+                  .on_hover_text("Compare all conflict blocks with the three Git stages. The working file and index stay untouched.")
+                  .clicked() {
+            *action = Action::FetchBase;
         }
         if ui.add_enabled(current && session.can_undo(), Button::new("Undo Resolution")).clicked() {
             *action = Action::Undo;
@@ -268,11 +288,12 @@ fn result(
 
 fn body(
     ui: &mut Ui,
-    p: &ThemePalette,
+    state: &VsrAppState,
     session: &mut Session,
     current: bool,
     available: f32,
 ) -> Action {
+    let p = &state.palette;
     let mut action = Action::None;
     if !current {
         ui.strong("The editor changed. These results cannot be applied.");
@@ -283,7 +304,10 @@ fn body(
             }
         });
     }
-    navigate(ui, session, current, &mut action);
+    navigate(ui, session, current, state, &mut action);
+    if let Some(error) = &session.lookup.error {
+        ui.label(error);
+    }
     let key = id().with(session.view_key());
     if session.source.hunks.is_empty() {
         if let Some(line) = session.source.problem {
@@ -328,6 +352,7 @@ pub(crate) fn show(state: &mut VsrAppState, ctx: &Context) {
         return;
     };
     let mut session = handle.lock().unwrap_or_else(|error| error.into_inner());
+    session.poll_base(state);
     let current = session.current(state);
     let escape = ctx.input(|input| input.key_pressed(Key::Escape));
     let height = (ctx.screen_rect().height() - 94.).max(80.);
@@ -353,7 +378,7 @@ pub(crate) fn show(state: &mut VsrAppState, ctx: &Context) {
             .id_salt("merge-content")
             .max_height(height)
             .auto_shrink([false, true])
-            .show(ui, |ui| body(ui, &state.palette, &mut session, current, height))
+            .show(ui, |ui| body(ui, state, &mut session, current, height))
             .inner;
         if close {
             Action::Close
@@ -385,6 +410,7 @@ pub(crate) fn show(state: &mut VsrAppState, ctx: &Context) {
             session.confirm = Some(Confirm::Reset)
         }
         Action::Reset | Action::Discard(Confirm::Reset) => session.choose(Pick::Current),
+        Action::FetchBase => session.fetch_base(state, ctx),
         Action::Navigate(index) => session.navigate(index),
         Action::Choose(pick) => {
             if !session.drafts[&session.index].manual {

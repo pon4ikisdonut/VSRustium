@@ -90,9 +90,11 @@ The interface is drawn with Rust’s `egui` and `eframe`. The text editor uses a
 | Usable for everyday work · 7 | Single-folder navigation, text editing, workspace search and replace, local Git operations, integrated terminals, theme switching, settings and shortcuts |
 | Partial · 13 | Language intelligence, debugging, build tasks, conflict resolution, extension execution, notebooks, remote editing, multi-root workspaces, Test Explorer, Marketplace installation, Dev Containers, profiles, manual settings sync |
 
-Profiles, selective settings sync, and a limited extension test adapter API are included in 0.2.2. Cloud sync, remote extension execution, arbitrary editor groups, reconstruction of missing merge bases and webviews remain missing. See the [roadmap](TODO.md) for acceptance criteria.
+Profiles, selective settings sync, and a limited extension test adapter API are included in 0.2.2. Cloud sync, remote extension execution, arbitrary editor groups and webviews remain missing. See the [roadmap](TODO.md) for acceptance criteria.
 
 ### In development after 0.2.2
+
+**Load missing merge bases** — Open a saved, unresolved file in **Merge Editor** and choose **Load Base from Git** before applying any resolution. Review **Base / Current** or **Base / Incoming**, then choose **Base only** if you want to restore the ancestor text. Each of the three Git stages must be a regular UTF-8 file up to 1 MiB. Git must support `merge-file --zdiff3`. The editor checks every conflict and surrounding line before showing the snapshot. A partial resolution or a custom merge may prevent a match. **Save and Finish** leaves staging up to you.
 
 **Build before debugging** — In a named `.vscode/launch.json` configuration, set `"preLaunchTask": "build"` to the exact label in the same folder’s `.vscode/tasks.json`. Press **F5**, inspect the task steps and the local debug adapter, then choose **Trust, Run Task and Debug**. A build may create the program. A failure, cancellation or change to the launch inputs prevents debugging. Sequential dependencies are supported. Background tasks, parallel plans, workspace-level launch configurations and containers cannot use this option.
 

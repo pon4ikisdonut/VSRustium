@@ -82,6 +82,7 @@ The goal is a fast native Rust editor for everyday use with familiar VS Code wor
 
 ## P2 — Daily use and remaining parity
 
+- [x] **Git merges** — read all three regular Git stages, match each conflict before offering Base and preserve drafts, line endings and Undo.
 - [x] **Debug and tasks** — run a reviewed local preLaunchTask and sequential prerequisites, then start the debugger only if the approved inputs still match.
 - [x] **Profiles** — review the editor, appearance and shortcut categories separately. Verify skipped rules, competing creators and changes after preview.
 - [x] Review Amend requests, keep global shortcuts out of modal dialogs and bound console history.
@@ -100,7 +101,7 @@ The goal is a fast native Rust editor for everyday use with familiar VS Code wor
 - [ ] **Language tools** — extend real-server checks beyond rust-analyzer to actions, rename, hints and references. Add delta and range token support.
 - [x] **Merges** — aligned Current, Incoming and diff3 Base comparisons, per-conflict drafts, keyboard navigation and safe save.
 - [x] **Git stashes** — review and save literal paths with optional untracked files, apply by object ID with the index, handle conflicts and retain the entry.
-- [ ] **Git and merges** — expand branch workflows, reconstruct missing base text from the Git index, handle non-text conflicts and improve explicit staging across repositories.
+- [ ] **Git and merges** — expand branch workflows, handle non-text conflicts and improve explicit staging across repositories.
 - [x] **Task diagnostics** — match GCC and TypeScript output, navigate from Problems and preserve unrelated diagnostics. Verify colored stderr and a clean rebuild with GCC.
 - [x] **Tasks** — same-source sequential dependencies with reviewed host and container commands, cancellation and rerun.
 - [x] **Saved breakpoints** — restore local markers by profile and workspace, verify closed files and require fresh approval for expressions. Check recovery, Undo and live removal with debugpy.

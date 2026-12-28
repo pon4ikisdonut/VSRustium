@@ -208,7 +208,11 @@ pub(super) fn show(
                         painter.text(
                             pos2(x - 7., y),
                             Align2::RIGHT_CENTER,
-                            format!("{prefix}{} {mark}", index + 1),
+                            if index >= lines.document_lines {
+                                format!("{prefix}· {mark}")
+                            } else {
+                                format!("{prefix}{} {mark}", index + 1)
+                            },
                             font.clone(),
                             ink.number,
                         );

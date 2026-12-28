@@ -1,9 +1,9 @@
 //! Per-worktree stash drafts and approvals. A review belongs to the selected
 //! repository. Only an already submitted write may finish after switching rows.
-mod git;
+pub(crate) mod git;
 mod plan;
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
 mod worker;
 
 pub(crate) use git::{visible, MAX_STASHES};

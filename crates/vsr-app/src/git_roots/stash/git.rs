@@ -67,7 +67,7 @@ pub(crate) fn visible(s: &str, max: usize) -> String {
     text
 }
 
-pub(super) fn oid(value: &str) -> bool {
+pub(crate) fn oid(value: &str) -> bool {
     matches!(value.len(), 40 | 64) && value.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
@@ -94,7 +94,9 @@ async fn drain(mut pipe: impl AsyncRead + Unpin, cap: usize) -> std::io::Result<
 }
 
 async fn command(root: &Path, args: &[&str], read_only: bool) -> Result<Output> {
-    let mut cmd = Command::new("git");
+    let git = vsr_lsp::find_in_path(if cfg!(windows) { "git.exe" } else { "git" })
+        .context("Git is unavailable in the absolute PATH directories.")?;
+    let mut cmd = Command::new(git);
     // A terminal can launch this app with an inherited index, namespace or
     // worktree. Do not let those override the repository selected in the UI.
     for name in [
@@ -162,7 +164,7 @@ async fn command(root: &Path, args: &[&str], read_only: bool) -> Result<Output> 
     })
 }
 
-pub(super) async fn read(root: &Path, args: &[&str]) -> Result<Vec<u8>> {
+pub(crate) async fn read(root: &Path, args: &[&str]) -> Result<Vec<u8>> {
     let output = tokio::time::timeout(Duration::from_secs(30), command(root, args, true))
         .await
         .context("Git inspection timed out")??;
@@ -170,6 +172,39 @@ pub(super) async fn read(root: &Path, args: &[&str]) -> Result<Vec<u8>> {
         bail!("Git inspection failed. {}", visible(&output.stderr, 512));
     }
     ensure!(!output.truncated, "Git inspection exceeded 4 MiB. Review a smaller change set.");
+    Ok(output.bytes)
+}
+
+/// Run the built-in three-way text comparison on private copies. Unlike
+/// most Git subcommands, 1..=127 is a successful count of conflict blocks.
+pub(crate) async fn merge_view(
+    root: &Path,
+    [current, base, incoming]: [&str; 3],
+) -> Result<Vec<u8>> {
+    let output = command(
+        root,
+        &[
+            "merge-file",
+            "--stdout",
+            "--zdiff3",
+            "-L",
+            "Current",
+            "-L",
+            "Base",
+            "-L",
+            "Incoming",
+            "--",
+            current,
+            base,
+            incoming,
+        ],
+        true,
+    )
+    .await?;
+    ensure!(
+        matches!(output.status.code(), Some(1..=127)) && !output.truncated,
+        "Git could not reproduce a text conflict. Check the index and Git zdiff3 support."
+    );
     Ok(output.bytes)
 }
 

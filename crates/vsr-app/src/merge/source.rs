@@ -24,15 +24,16 @@ pub(super) struct Hunk {
     pub head: usize,
     pub base: Option<usize>,
     divider: usize,
+    base_end: usize,
     pub tail: usize,
 }
 
 impl Hunk {
     pub fn lines(self, side: Side) -> Range<usize> {
         match side {
-            Side::Current => self.head + 1..self.base.unwrap_or(self.divider),
+            Side::Current => self.head + 1..self.base.unwrap_or(self.divider).min(self.divider),
             Side::Incoming => self.divider + 1..self.tail,
-            Side::Base => self.base.map_or(self.divider, |n| n + 1)..self.divider,
+            Side::Base => self.base.map_or(self.divider, |n| n + 1)..self.base_end,
         }
     }
 
@@ -54,6 +55,7 @@ pub(super) struct Lines {
     starts: Vec<usize>,
     jumps: HashMap<usize, Vec<(usize, usize)>>,
     pub columns: usize,
+    pub document_lines: usize,
 }
 
 impl Lines {
@@ -83,7 +85,7 @@ impl Lines {
             // A conservative horizontal extent, including non-ASCII glyphs.
             columns = columns.max(line.len() + 3 * line.matches('\t').count());
         }
-        Self { starts, jumps, columns }
+        Self { document_lines: starts.len() - 1, starts, jumps, columns }
     }
 
     pub fn len(&self) -> usize {
@@ -180,6 +182,40 @@ impl Source {
         &self.text[self.rows.starts[lines.start]..self.rows.starts[lines.end]]
     }
 
+    pub fn original(&self) -> &str {
+        &self.text[..self.rows.starts[self.rows.document_lines]]
+    }
+
+    /// Keep synthetic rows after every real row. Byte offsets, marker positions
+    /// and adjacent context must stay identical to the document on disk.
+    pub fn add_index_rows(&mut self, oid: &str, values: &[String]) -> bool {
+        if self.hunks.len() != values.len()
+            || self.problem.is_some()
+            || self.rows.len() != self.rows.document_lines
+            || self.hunks.iter().any(|h| h.base.is_some())
+        {
+            return false;
+        }
+        let start = self.text.len();
+        let mut line = self.rows.document_lines;
+        for (hunk, value) in self.hunks.iter_mut().zip(values) {
+            hunk.base = Some(line);
+            self.text.push_str("||||||| index ");
+            self.text.push_str(oid);
+            self.text.push('\n');
+            self.text.push_str(value);
+            line += 1 + value.lines().count();
+            hunk.base_end = line;
+        }
+        let more = Lines::index(&self.text, start);
+        let offset = self.rows.document_lines;
+        self.rows.starts.extend(more.starts.into_iter().skip(1));
+        self.rows.jumps.extend(more.jumps.into_iter().map(|(i, jumps)| (i + offset, jumps)));
+        self.rows.columns = self.rows.columns.max(more.columns);
+        debug_assert_eq!(line, self.rows.len());
+        true
+    }
+
     pub fn start(&self, hunk: Hunk) -> usize {
         self.rows.starts[hunk.head]
     }
@@ -211,6 +247,7 @@ impl Source {
                 Some(Marker::Tail) => self.hunks.push(Hunk {
                     head: head.take().ok_or(line)?,
                     base: base.take(),
+                    base_end: divider.ok_or(line)?,
                     divider: divider.take().ok_or(line)?,
                     tail: line,
                 }),

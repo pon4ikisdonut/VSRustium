@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 mod safeguards;
 mod ui;
 
-fn git(root: &Path, args: &[&str]) -> String {
+pub(crate) fn git(root: &Path, args: &[&str]) -> String {
     let output = Command::new("git")
         .current_dir(root)
         .env_remove("GIT_DIR")
@@ -33,7 +33,7 @@ fn git(root: &Path, args: &[&str]) -> String {
     String::from_utf8(output.stdout).unwrap().trim_end().to_owned()
 }
 
-fn repository(parent: &Path, name: &str) -> Result<PathBuf> {
+pub(crate) fn repository(parent: &Path, name: &str) -> Result<PathBuf> {
     let path = parent.join(name);
     fs::create_dir(&path)?;
     git(&path, &["init", "-b", "main"]);
@@ -46,7 +46,7 @@ fn repository(parent: &Path, name: &str) -> Result<PathBuf> {
     Ok(path.canonicalize()?)
 }
 
-fn wait(state: &mut VsrAppState) {
+pub(crate) fn wait(state: &mut VsrAppState) {
     let deadline = Instant::now() + Duration::from_secs(30);
     loop {
         state.drain_async_messages();

@@ -46,7 +46,7 @@ impl Comparison {
         let [a, b] = pair.sides();
         let mut out = Self { pair, ..Self::default() };
         let before = index.checked_sub(1).map_or(0, |i| source.hunks[i].tail + 1);
-        let after = source.hunks.get(index + 1).map_or(source.rows.len(), |h| h.head);
+        let after = source.hunks.get(index + 1).map_or(source.rows.document_lines, |h| h.head);
         let top = before.max(hunk.head.saturating_sub(CONTEXT))..hunk.head;
         let bottom = hunk.tail + 1..after.min(hunk.tail + 1 + CONTEXT);
         out.push(top.clone(), top, false);

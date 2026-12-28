@@ -144,6 +144,7 @@ struct Resolution {
     revision: u64,
     pick: Pick,
     manual: Option<Draft>,
+    index_base: Option<String>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -162,6 +163,7 @@ pub(super) struct Session {
     // Only the current conflict and unfinished drafts are resident.
     pub drafts: BTreeMap<usize, Draft>,
     pub comparison: Comparison,
+    pub lookup: super::index::Lookup,
     undo: Vec<Resolution>,
     pub confirm: Option<Confirm>,
     pub reset_editor: bool,
@@ -188,6 +190,7 @@ impl Session {
             index,
             drafts: BTreeMap::new(),
             comparison: Comparison::default(),
+            lookup: super::index::Lookup::default(),
             undo: Vec::new(),
             confirm: None,
             reset_editor: true,
@@ -215,11 +218,11 @@ impl Session {
 
     // Compare all original bytes at mutation time, even if a caller replaced
     // the buffer without updating the editor's version or history.
-    fn verify(&mut self, state: &VsrAppState) -> bool {
+    pub(super) fn verify(&mut self, state: &VsrAppState) -> bool {
         if !self.current(state) || self.source.problem.is_some() {
             return false;
         }
-        let mut rest = self.source.text.as_str();
+        let mut rest = self.source.original();
         for chunk in state.active_doc().unwrap().buffer.rope().chunks() {
             let Some(next) = rest.strip_prefix(chunk) else {
                 self.stale = true;
@@ -291,6 +294,7 @@ impl Session {
             revision: doc.history.current_revision(),
             pick: draft.pick,
             manual: draft.manual.then_some(draft),
+            index_base: self.lookup.remove(self.index),
         });
         let later = self.drafts.split_off(&self.index);
         self.drafts.extend(later.into_iter().map(|(index, draft)| (index - 1, draft)));
@@ -321,6 +325,7 @@ impl Session {
         if let Some(draft) = step.manual {
             self.drafts.insert(self.index, draft);
         }
+        self.lookup.restore(self.index, step.index_base);
         self.rebuild(doc, step.pick);
         state.invalidate_snippet_session();
         true
@@ -329,6 +334,10 @@ impl Session {
     fn rebuild(&mut self, doc: &EditorDocument, initial: Pick) {
         self.target = Target::capture(self.target.tab, doc);
         self.source = Source::new(doc.buffer.text());
+        if !self.lookup.reattach(&mut self.source) {
+            self.stale = true;
+            return;
+        }
         self.load(initial);
     }
 
