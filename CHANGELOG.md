@@ -6,6 +6,7 @@ The [workflow score](docs/PARITY.md) remains **67.5%**. The fixes improve existi
 
 ### Workbench
 
+- Optionally expand HTML and CSS abbreviations with Tab in small documents. Enable the setting in User Settings. Existing snippets, popup completion and shortcut overrides have priority.
 - Let extension test adapters cancel discovery, runs and coverage without losing the host. Ignore unfinished results and stop a host that fails to return within two seconds.
 - Match named folders in Quick Open and prefer an exact filename over a partial match in another open tab.
 - Open local `file:///` folders alongside relative paths in a `.code-workspace` file. Keep their original URI spelling on Save As and check the size of the existing destination before overwriting it.

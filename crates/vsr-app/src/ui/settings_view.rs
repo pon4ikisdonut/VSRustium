@@ -305,11 +305,11 @@ impl Page {
                             .filter(|s| self.doc.scope.supports(s.key))
                             .filter(|s| s.matches(&query, self.group, &self.doc.overrides))
                             .count();
+                        let label =
+                            if n == 1 { "1 result".to_owned() } else { format!("{n} results") };
                         ui.add_sized(
                             [95., 22.],
-                            egui::Label::new(
-                                RichText::new(format!("{n} results")).size(12.).color(p.muted_fg),
-                            ),
+                            egui::Label::new(RichText::new(label).size(12.).color(p.muted_fg)),
                         );
                     }
                     if !self.query.is_empty()

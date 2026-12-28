@@ -219,6 +219,92 @@ fn batched_edits_stay_in_their_groups_and_save_only_preceding_input() -> anyhow:
 }
 
 #[test]
+fn emmet_tab_is_opt_in_and_respects_user_keybindings() -> anyhow::Result<()> {
+    let root = tempfile::tempdir()?;
+    let (mut app, ctx) = editing_app(root.path())?;
+    app.state.new_untitled_tab();
+    let doc = app.state.active_doc_mut().unwrap();
+    doc.language = vsr_core::LanguageId::Html;
+    doc.insert_spaces = false;
+    let tab = || key_event(Key::Tab, true);
+    run_batch(&mut app, &ctx, vec![Event::Text("ul>li".into()), tab()]);
+    assert_eq!(app.state.active_doc().unwrap().buffer.text(), "ul>li\t");
+    app.state.active_doc_mut().unwrap().backspace();
+    app.state.settings.extra.insert(crate::emmet::TRIGGER_ON_TAB.into(), true.into());
+    run_batch(&mut app, &ctx, vec![tab()]);
+    let doc = app.state.active_doc_mut().unwrap();
+    assert_eq!(doc.buffer.text(), "<ul><li></li></ul>");
+    assert_eq!(doc.primary_cursor().head, 8);
+    assert!(doc.undo());
+    assert_eq!(doc.buffer.text(), "ul>li");
+    app.state.keybindings.extend_from_jsonc(
+        r#"[{"key":"tab","command":"editor.action.selectAll","when":"editorTextFocus"}]"#,
+    )?;
+    run_batch(&mut app, &ctx, vec![tab()]);
+    let doc = app.state.active_doc().unwrap();
+    assert_eq!(doc.primary_cursor().selected_text(&doc.buffer), "ul>li");
+    Ok(())
+}
+
+#[test]
+fn emmet_tab_yields_to_snippets_and_completions() -> anyhow::Result<()> {
+    let root = tempfile::tempdir()?;
+    let (mut app, ctx) = editing_app(root.path())?;
+    app.state.new_untitled_tab();
+    app.state.active_doc_mut().unwrap().language = vsr_core::LanguageId::Css;
+    app.state.settings.extra.insert(crate::emmet::TRIGGER_ON_TAB.into(), true.into());
+    app.state.snippets =
+        vsr_config::load_snippets_from_json(r#"{"Margin":{"prefix":"m10","body":"p0$1$0"}}"#)?;
+    let tab = || key_event(Key::Tab, true);
+    run_batch(&mut app, &ctx, vec![Event::Text("m10".into()), tab()]);
+    assert_eq!(app.state.active_doc().unwrap().buffer.text(), "p0");
+    assert!(app.state.snippet_session.is_some());
+    run_batch(&mut app, &ctx, vec![tab()]);
+    assert!(app.state.snippet_session.is_none());
+    assert_eq!(app.state.active_doc().unwrap().buffer.text(), "p0");
+    app.state.completion_popup.items =
+        vsr_lsp::LspCompletionItem::list_from_json(&serde_json::json!([{"label":"px"}]));
+    app.state.completion_popup.open = true;
+    run_batch(&mut app, &ctx, vec![tab()]);
+    let doc = app.state.active_doc_mut().unwrap();
+    assert_eq!(doc.buffer.text(), "p0px");
+    assert!(doc.undo());
+    run_batch(&mut app, &ctx, vec![tab()]);
+    assert_eq!(app.state.active_doc().unwrap().buffer.text(), "padding: 0;");
+    Ok(())
+}
+
+#[test]
+fn emmet_unknown_input_selection_and_shift_tab_keep_normal_indentation() -> anyhow::Result<()> {
+    let root = tempfile::tempdir()?;
+    let (mut app, ctx) = editing_app(root.path())?;
+    app.state.new_untitled_tab();
+    app.state.settings.extra.insert(crate::emmet::TRIGGER_ON_TAB.into(), true.into());
+    app.state.status_toast = None;
+    let doc = app.state.active_doc_mut().unwrap();
+    doc.language = vsr_core::LanguageId::Html;
+    doc.insert_spaces = false;
+    run_batch(&mut app, &ctx, vec![Event::Text("hello div".into()), key_event(Key::Tab, true)]);
+    let doc = app.state.active_doc_mut().unwrap();
+    assert_eq!(doc.buffer.text(), "hello div\t");
+    doc.select_all();
+    doc.insert_text("div");
+    doc.select_all();
+    run_batch(&mut app, &ctx, vec![key_event(Key::Tab, true)]);
+    let doc = app.state.active_doc_mut().unwrap();
+    assert_eq!(doc.buffer.text(), "\tdiv");
+    doc.cursors = vec![vsr_editor::Cursor::collapsed(4)];
+    let mut back_tab = key_event(Key::Tab, true);
+    if let Event::Key { modifiers, .. } = &mut back_tab {
+        modifiers.shift = true;
+    }
+    run_batch(&mut app, &ctx, vec![back_tab]);
+    assert_eq!(app.state.active_doc().unwrap().buffer.text(), "div");
+    assert!(app.state.status_toast.is_none());
+    Ok(())
+}
+
+#[test]
 fn batched_custom_binding_sees_the_text_before_it() -> anyhow::Result<()> {
     let root = tempfile::tempdir()?;
     let (mut app, ctx) = editing_app(root.path())?;

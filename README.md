@@ -94,7 +94,9 @@ Profiles, selective settings sync, and a limited extension test adapter API are 
 
 ### In development after 0.2.2
 
-**Expand a CSS abbreviation** — Inside a CSS rule, type `m10-20` and run **Emmet: Expand Abbreviation** from the Command Palette. It becomes `margin: 10px 20px;`. Try `w100p`, `bgc#fff`, `d:f` or `fz14`. An existing semicolon is reused. **Ctrl+Z** restores the shorthand in one step. Use a single caret without a selection. The command supports a subset of CSS in files up to 2 MiB. Tab keeps its existing behavior.
+**Expand a CSS abbreviation** — Inside a CSS rule, type `m10-20` and run **Emmet: Expand Abbreviation** from the Command Palette. It becomes `margin: 10px 20px;`. Try `w100p`, `bgc#fff`, `d:f` or `fz14`. An existing semicolon is reused. **Ctrl+Z** restores the shorthand in one step. Use a single caret without a selection. The command supports a subset of CSS in files up to 2 MiB.
+
+**Emmet on Tab** — Open User Settings, search for `Emmet`, then enable **Emmet: Trigger Expansion On Tab**. You can also set `"emmet.triggerExpansionOnTab": true` in user `settings.json`. It starts off. Try `ul>li.item*2` on its own line inside `<main>` or `m10-20` inside a CSS rule. Tab expansion requires one caret, no selection and a file of at most 64 KiB. Completions, snippets and assigned shortcuts take priority. For other contexts use the command in the palette.
 
 **Choose Python for a notebook** — In the notebook editor choose **Select Python** and enter the absolute path to the Python executable in an environment with `jupyter_client` and `ipykernel`. On Windows use a local drive path to a `.exe` file. Choose **Use Python**, then **Run Cell**. Check the interpreter, working directory and code before **Trust and Run Locally**. Cancel returns to the cell. Use **Shut Down Kernel** before switching. **Use Default** restores `VSRUSTIUM_JUPYTER_PYTHON` or the PATH search. Closing the notebook editor forgets your selection.
 

@@ -23,7 +23,14 @@ The next Linux debug build also passed these checks in isolated X11 sessions.
 - Overrode a deliberately missing Python default through **Select Python**. The first cell verified the virtual environment prefix. The notebook retained its PNG, metadata and kernel state through interruption and closed the kernel on exit.
 - Expanded `m10-20` before an existing terminator and `bgc#fff` at the end of a CSS declaration. Verified the saved text, Undo and Redo with CRLF and Cyrillic content.
 
-Local suites including CSS expansion passed 872 tests on Windows GNU and 908 on Debian 12 under WSL2. Live Open VSX and GitHub release checks passed on both. The debug and release builds also passed the native Wayland typing, expansion, Undo and Ctrl+Shift+X checks under nested Weston. These runs do not cover a physical desktop, IME or fractional scaling.
+Local suites for [c6a1c5c](https://github.com/pon4ikisdonut/VSRustium/actions/runs/52264509681) including CSS expansion passed 872 tests on Windows GNU and 908 on Debian 12 under WSL2. Live Open VSX and GitHub release checks passed on both. The debug and release builds also passed the native Wayland typing, expansion, Undo and Ctrl+Shift+X checks under nested Weston. These runs do not cover a physical desktop, IME or fractional scaling.
+
+The following Linux desktop checks used X11 and separate temporary profiles.
+
+- Opened a workspace with a relative folder and a `file://localhost/` URI containing an escaped space, `#`, `%` and Cyrillic text. Saved one file in each. Repeated the test using two `values.txt` files selected by root name, line and column. The workspace JSONC remained byte-for-byte unchanged.
+- Approved a local test extension and requested discovery, Run All, Cancel and Run All again. The cancellation callback and the new run shared the same Node process ID. The second run received a fresh token and passed.
+- Enabled **Emmet: Trigger Expansion On Tab** in the user profile. Expanded HTML and CSS using Tab, then verified Undo and the original CRLF and Cyrillic content.
+- Opened a folder in the 0.2.2 release, left an unsaved draft, then restored it in the development build and saved it with a custom keybinding. Repeated the draft transfer back to 0.2.2. The saved bytes retained the BOM, CRLF and Unicode. User settings, keybindings and the sample extension's manifest and snippets were unchanged. This check switched executables manually and did not invoke the updater.
 
 ## Workbench changes after the issue fixes
 
@@ -53,7 +60,9 @@ Local suites including CSS expansion passed 872 tests on Windows GNU and 908 on 
 
 **Jupyter interpreter** — `notebook/interpreter.rs` holds the selected Python only in the open notebook. Preserve the selected path to keep virtual environments working. Check the target during selection, approval and startup. Stop the active kernel before changing Python. Exercise the chooser with a virtual environment and an invalid default, then run `VSRUSTIUM_TEST_JUPYTER_PYTHON=/absolute/path/to/python cargo test --locked -p vsr-app notebook::`. The interpreter metadata check cannot protect imports, other files in the environment or replacements after the final check.
 
-**CSS Emmet** — `emmet/css.rs` handles a single caret at a declaration boundary or a standalone abbreviation. Keep the 2 MiB document, 64 byte abbreviation and 64 level nesting limits. Test unit suffixes, negative margins, comments, Unicode and CRLF, including undo and redo with the caret on either side of the semicolon. Tab expansion and full preprocessor syntax are still open.
+**Optional Emmet on Tab** — The user-only `emmet.triggerExpansionOnTab` flag defaults to false. `emmet/tab.rs` limits automatic edits to 64 KiB, checks the HTML context in a private Tree-sitter parse and leaves other text to ordinary indentation. Test the keyboard path with `app::input_queue::tests::emmet` and the syntax constraints with `emmet::tab`. Preserve snippet stops, completion acceptance and Shift+Tab.
+
+**CSS Emmet** — `emmet/css.rs` handles a single caret at a declaration boundary or a standalone abbreviation. Keep the 2 MiB document, 64 byte abbreviation and 64 level nesting limits. Test unit suffixes, negative margins, comments, Unicode and CRLF, including undo and redo with the caret on either side of the semicolon. Full preprocessor syntax remains open.
 
 ## Issue fixes on dev
 
@@ -265,7 +274,7 @@ The [20-workflow checklist](docs/PARITY.md) gives **67.5%** on `dev`, with 7 eve
 - **Extensions.** `host.rs` and `extension_host.cjs` support an explicitly trusted CommonJS extension, one per window. Commands, messages, workspace folders, limited active editor snapshots and guarded edits are supported. Preserve tab/version checks. Stop the host from the palette. Multiple extensions, webviews and API compatibility require further work.
 - **Notebook and SSH.** `notebook.rs` and `notebook_kernel.py` run trusted Python cells with a persistent local kernel, bounded text and PNG output, Interrupt and explicit Apply Cell. Interactive renderers and other kernels remain gaps. `remote.rs` and `remote/mount.rs` use strict host verification and Linux mount IDs. Recovery is disabled while mounted. `remote/session_tests.rs` can exercise real SSHFS with `VSRUSTIUM_TEST_SSHFS=1` and `VSRUSTIUM_TEST_SSHFS_PATH` set to a disposable canonical folder shared with `vsrfixture@vsr-loopback`. Provide a regular `note.txt` containing `original`, a pinned host key, noninteractive authentication and FUSE. This test writes, undoes, disconnects, detaches externally and saves a local recovery copy. Never point it at user data.
 - **Rendering.** Check `ui/code_editor/`, `ui/editor_area.rs`, `ui/sidebar/`, `ui/panel/` and `ui/overlays/` together. Large files use viewport-limited highlighting and sampled minimaps. Preserve responsive typing and search. Linux and Windows use custom window controls. Check resizing, maximization and closing with dirty files. See [asset notices](crates/vsr-app/assets/NOTICE.md) for bundled fonts.
-- **Markup.** `preview.rs` supports a limited Markdown subset including tables. `emmet.rs` handles HTML abbreviations with attributes and text. Check nested expansions, CSS and Tab support before advertising parity.
+- **Markup.** `preview.rs` supports a limited Markdown subset including tables. `emmet.rs` handles HTML abbreviations with attributes and text, a subset of CSS declarations and optional Tab expansion in small files.
 
 ## Git, builds and release operations
 

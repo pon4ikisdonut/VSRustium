@@ -121,6 +121,13 @@ pub(super) const SETTINGS: &[Setting] = &[
         true,
     ),
     item(
+        crate::emmet::TRIGGER_ON_TAB,
+        "Emmet: Trigger Expansion On Tab",
+        "Expand HTML and CSS abbreviations with Tab. Snippets and completions take priority. User settings only.",
+        Check,
+        false,
+    ),
+    item(
         "editor.wordWrap",
         "Editor: Word Wrap",
         "Controls how lines should wrap.",

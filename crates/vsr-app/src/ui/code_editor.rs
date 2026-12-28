@@ -1654,6 +1654,7 @@ fn handle_keyboard_input(
         {
             continue;
         }
+        let navigating_snippet = state.snippet_session.is_some();
         // The completion popup is painted after keyboard editing. Leave its
         // Tab event untouched so it can accept the selected completion instead
         // of indenting or expanding a snippet.
@@ -1665,8 +1666,13 @@ fn handle_keyboard_input(
                 if completion_open {
                     continue;
                 }
-                let clipboard = read_from_clipboard().unwrap_or_default();
-                if state.handle_snippet_tab_with_clipboard(tab_idx, modifiers.shift, &clipboard) {
+                if (navigating_snippet || !state.snippets.is_empty())
+                    && state.handle_snippet_tab_with_clipboard(
+                        tab_idx,
+                        modifiers.shift,
+                        &read_from_clipboard().unwrap_or_default(),
+                    )
+                {
                     if let Some(TabContent::Editor(doc)) =
                         state.tabs.get_mut(tab_idx).map(|t| &mut t.content)
                     {
@@ -1772,7 +1778,14 @@ fn handle_keyboard_input(
                                 doc.dedent();
                             }
                             Key::Tab => {
-                                doc.indent();
+                                // Global bindings, popup acceptance and snippet navigation
+                                // have already had first use of this event.
+                                if navigating_snippet
+                                    || modifiers != Modifiers::NONE
+                                    || !crate::emmet::expand_on_tab(&state.settings, doc)
+                                {
+                                    doc.indent();
+                                }
                             }
                             Key::ArrowLeft => {
                                 doc.move_left(shift, false);

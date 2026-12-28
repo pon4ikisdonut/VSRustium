@@ -1,5 +1,8 @@
 //! Bounded HTML and CSS abbreviation expansion for the editor command.
 mod css;
+mod tab;
+
+pub(crate) use tab::{expand_on_tab, TRIGGER_ON_TAB};
 
 use crate::VsrAppState;
 use vsr_core::{LanguageId, NotificationLevel};

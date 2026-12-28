@@ -114,6 +114,46 @@ pub(super) fn click(ctx: &Context, state: &mut VsrAppState, width: f32, label: &
 }
 
 #[test]
+fn emmet_search_counts_only_the_user_control_and_saves_it_in_the_profile() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let mut state = state_in(dir.path())?;
+    let ctx = Context::default();
+    crate::fonts::install_fonts(&ctx, None);
+    let user = state.paths.settings_path();
+    let workspace = state.workspace_file.clone().unwrap();
+    let original = fs::read(&workspace)?;
+    let folder = dir.path().join("a/.vscode/settings.json");
+    let setting = SETTINGS.iter().find(|s| s.key == crate::emmet::TRIGGER_ON_TAB).unwrap();
+    for path in [&workspace, &folder, &user] {
+        let scopes = Scopes::for_state(&state);
+        let mut page = Page { query: "emmet".into(), ..Default::default() };
+        page.switch_scope(path, &scopes);
+        ctx.data_mut(|d| d.insert_temp(scopes.id(), page));
+        let input = RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(910., 700.))),
+            ..Default::default()
+        };
+        let output = ctx.run(input, |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| show(&mut state, ui));
+        });
+        let has = |label: &str| {
+            output
+                .shapes
+                .iter()
+                .any(|s| matches!(&s.shape, egui::Shape::Text(t) if t.galley.text() == label))
+        };
+        assert!(has(if path == &user { "1 result" } else { "0 results" }));
+        assert_eq!(has(setting.name), path == &user);
+    }
+    click(&ctx, &mut state, 910., setting.description);
+    assert_eq!(vsr_config::parse_jsonc_value(&fs::read_to_string(user)?)?[setting.key], true);
+    assert_eq!(state.settings.extra.get(setting.key), Some(&Value::Bool(true)));
+    assert_eq!(fs::read(workspace)?, original);
+    assert!(!folder.exists());
+    Ok(())
+}
+
+#[test]
 fn folder_selector_and_checkbox_target_only_the_chosen_root_even_in_a_narrow_pane() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let mut state = state_in(dir.path())?;
