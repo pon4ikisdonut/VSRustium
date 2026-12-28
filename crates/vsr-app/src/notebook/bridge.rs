@@ -260,11 +260,7 @@ impl Execution {
                     button.on_hover_text(path.display().to_string());
                 }
             }
-            if self.kernel.is_some() && ui.button("Shut Down Kernel").clicked() {
-                self.kernel = None;
-                self.running = None;
-                self.notice = Some("Closing the Python kernel. Run Cell will require approval.");
-            }
+            self.shutdown_control(ui);
         });
         if !valid {
             ui.colored_label(ui.visuals().error_fg_color, "Cell exceeds 128 KiB.");
@@ -274,6 +270,14 @@ impl Execution {
         }
         if self.busy() {
             ui.ctx().request_repaint_after(Duration::from_millis(80));
+        }
+    }
+
+    pub(super) fn shutdown_control(&mut self, ui: &mut egui::Ui) {
+        if self.kernel.is_some() && ui.button("Shut Down Kernel").clicked() {
+            self.kernel = None;
+            self.running = None;
+            self.notice = Some("Closing the Python kernel. Run Cell will require approval.");
         }
     }
 

@@ -1,5 +1,6 @@
 //! nbformat 4 editing, native static PNG output and opt-in local Python execution.
 mod bridge;
+mod cells;
 mod interpreter;
 mod output;
 mod png;
@@ -96,6 +97,7 @@ struct Draft {
     index: usize,
     edited: Option<String>,
     apply_error: bool,
+    menu: Option<cells::Menu>,
 }
 
 fn binding(state: &VsrAppState) -> egui::Id {
@@ -125,7 +127,8 @@ pub(crate) fn show(state: &mut VsrAppState, ctx: &egui::Context) {
         .unwrap_or_default();
     draft.exec.poll(ctx);
     let mut applied = false;
-    let prompting = draft.exec.prompt_open();
+    let prompting = draft.exec.prompt_open() || draft.menu.is_some();
+    let mut structure = None;
     let mut approval = None;
     let escape = prompting
         && ctx.input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::Escape));
@@ -136,6 +139,12 @@ pub(crate) fn show(state: &mut VsrAppState, ctx: &egui::Context) {
         ui.set_max_height((ctx.screen_rect().height() - 42.).max(100.));
         let top = ui.cursor().top();
         ui.heading("Jupyter Notebook");
+        if draft.menu.is_some() {
+            if let Some(items) = draft.book.as_deref().and_then(|b| b["cells"].as_array()) {
+                structure = cells::menu(ui, &mut draft.menu, draft.index, items.len());
+            }
+            return false;
+        }
         if prompting {
             let cwd = state
                 .active_doc()
@@ -152,10 +161,9 @@ pub(crate) fn show(state: &mut VsrAppState, ctx: &egui::Context) {
         ui.weak(
             "Apply Cell keeps edits and results in the document · Esc discards unapplied changes",
         );
-        let close = ui.button("Close").clicked();
         let Some(doc) = state.active_doc_mut() else {
             ui.label("Open a notebook first.");
-            return close;
+            return ui.button("Close").clicked();
         };
         let book = draft.book.get_or_insert_with(|| {
             Arc::new(
@@ -167,17 +175,35 @@ pub(crate) fn show(state: &mut VsrAppState, ctx: &egui::Context) {
         });
         let Some(cells) = book["cells"].as_array() else {
             ui.label("Expected a Jupyter nbformat 4 document up to 4 MiB.");
-            return close;
+            return ui.button("Close").clicked();
         };
         let index = draft.index;
-        let Some(cell) = cells.get(index) else {
-            ui.label("Empty notebook");
-            return close;
-        };
-        let source = cell.get("source").and_then(|value| multiline(value, ""));
+        let source = cells.get(index).and_then(|cell| multiline(&cell["source"], ""));
         let dirty = draft.exec.busy()
             || draft.exec.reply.is_some()
             || (draft.edited.is_some() && draft.edited != source);
+        let close = ui
+            .horizontal_wrapped(|ui| {
+                let close = ui.button("Close").clicked();
+                if ui
+                    .add_enabled(!dirty, egui::Button::new("Cells"))
+                    .on_hover_text("Add, move or delete cells")
+                    .on_disabled_hover_text("Finish execution and apply or revert the cell first.")
+                    .clicked()
+                {
+                    draft.menu = Some(cells::Menu::Actions);
+                }
+                close
+            })
+            .inner;
+        if draft.menu.is_some() {
+            return close;
+        }
+        let Some(cell) = cells.get(index) else {
+            ui.label("Empty notebook. Open Cells to add the first cell.");
+            draft.exec.shutdown_control(ui);
+            return close;
+        };
         ui.horizontal_wrapped(|ui| {
             if ui.add_enabled(!dirty && index > 0, egui::Button::new("Previous")).clicked() {
                 draft.index -= 1;
@@ -202,6 +228,9 @@ pub(crate) fn show(state: &mut VsrAppState, ctx: &egui::Context) {
             draft.apply_error = false;
             ctx.request_repaint();
             return close;
+        }
+        if cell["cell_type"] != "code" || source.as_ref().is_none_or(|s| s.len() > MAX_CELL) {
+            draft.exec.shutdown_control(ui);
         }
         let Some(source) = source.filter(|s| s.len() <= MAX_CELL) else {
             ui.label("Unsupported cell source or larger than 128 KiB.");
@@ -247,7 +276,8 @@ pub(crate) fn show(state: &mut VsrAppState, ctx: &egui::Context) {
                         apply_result(doc.buffer.text(), index, edited, draft.exec.reply.as_deref())
                     {
                         draft.exec.leave_cell();
-                        doc.replace_all_text(&text);
+                        let op = vsr_editor::EditOp::new(0, doc.buffer.text(), text);
+                        cells::commit(doc, op);
                         applied = true;
                     } else {
                         draft.apply_error = true;
@@ -263,18 +293,32 @@ pub(crate) fn show(state: &mut VsrAppState, ctx: &egui::Context) {
         }
         close
     });
+    let dismiss = escape || dialog.should_close();
+    if prompting && dismiss {
+        draft.menu = None;
+        draft.exec.cancel_prompt();
+    } else if let Some(action) = structure {
+        if let (Some(doc), Some(book)) = (state.active_doc_mut(), draft.book.as_deref()) {
+            match cells::edit(&doc.buffer.text(), book, draft.index, action) {
+                Ok((op, selected)) => {
+                    cells::commit(doc, op);
+                    draft.index = selected;
+                    draft.menu = None;
+                    draft.exec.leave_cell();
+                    applied = true;
+                }
+                Err(_) => draft.menu = Some(cells::Menu::Error),
+            }
+        }
+    } else if let (Some((python, cwd)), Some(code)) = (approval, draft.edited.as_deref()) {
+        draft.exec.approve(python, code, cwd);
+    }
     if applied {
         state.invalidate_snippet_session();
         draft.book = None;
         draft.edited = None;
         draft.preview = Preview::default();
         draft.apply_error = false;
-    }
-    let dismiss = escape || dialog.should_close();
-    if prompting && dismiss {
-        draft.exec.cancel_prompt();
-    } else if let (Some((python, cwd)), Some(code)) = (approval, draft.edited.as_deref()) {
-        draft.exec.approve(python, code, cwd);
     }
     if dialog.inner || (!prompting && dismiss) {
         state.overlay = Overlay::None;

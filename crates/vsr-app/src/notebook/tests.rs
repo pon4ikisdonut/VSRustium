@@ -1,4 +1,5 @@
 use super::bridge::{Kernel, Request};
+mod cells;
 use super::interpreter::Interpreter;
 use super::output::plain;
 use super::*;
