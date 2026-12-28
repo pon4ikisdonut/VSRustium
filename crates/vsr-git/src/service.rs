@@ -438,10 +438,28 @@ impl GitService {
 
     /// Create a new branch `name`, optionally checking it out immediately.
     pub async fn create_branch(&self, repo_root: &Path, name: &str, checkout: bool) -> Result<()> {
-        let name = name.trim();
         validate_ref_name(name, "branch name")?;
+        // Git can expand @{-N} to a different branch. Never normalize a
+        // reviewed name, including leading or trailing whitespace.
+        if name != name.trim() || name.contains("@{") || matches!(name, "@" | "HEAD") {
+            return Err(GitError::InvalidPath("Expected a literal branch name".into()));
+        }
         if checkout {
-            let args = [OsStr::new("checkout"), OsStr::new("-b"), OsStr::new(name)];
+            // Create and switch in one operation. Never force, inherit an
+            // upstream, run checkout hooks or recurse into submodules. Pin
+            // discovery to this worktree even if its .git disappears.
+            let args = [
+                "--git-dir=.git",
+                "--work-tree=.",
+                "-c",
+                "core.hooksPath=/dev/null",
+                "switch",
+                "--no-recurse-submodules",
+                "--no-track",
+                "-c",
+                name,
+            ]
+            .map(OsStr::new);
             self.run_raw(repo_root, &args, &[]).await?;
         } else {
             let args = [OsStr::new("branch"), OsStr::new("--"), OsStr::new(name)];

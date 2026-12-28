@@ -75,6 +75,7 @@ pub enum Overlay {
     RecentFolders,
     ThemePicker,
     BranchPicker,
+    CreateBranch,
     Tasks,
     MarkdownPreview,
     Marketplace,
@@ -328,6 +329,7 @@ pub enum AsyncMessage {
         result: Result<Box<crate::git_roots::Snapshot>, String>,
     },
     GitStash(Box<crate::git_roots::stash::Reply>),
+    GitBranch(Box<crate::git_roots::branch::Reply>),
     GitBlameReady {
         session: Weak<()>,
         path: PathBuf,
@@ -3038,6 +3040,7 @@ impl VsrAppState {
                     self.git_status_ready(session, root, result)
                 }
                 AsyncMessage::GitStash(reply) => reply.deliver(self),
+                AsyncMessage::GitBranch(reply) => reply.deliver(self),
                 AsyncMessage::GitBlameReady { session, path, lines } => {
                     if !self.git.valid(&session) {
                         continue;

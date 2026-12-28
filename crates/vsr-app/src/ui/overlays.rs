@@ -61,6 +61,7 @@ pub fn show(state: &mut VsrAppState, ctx: &Context) {
             | Overlay::RemoteSsh
             | Overlay::Tasks
             | Overlay::MergeEditor
+            | Overlay::CreateBranch
     ) && ctx.input(|i| i.key_pressed(Key::Escape))
     {
         cancel_theme_preview(state);
@@ -83,6 +84,7 @@ pub fn show(state: &mut VsrAppState, ctx: &Context) {
         Overlay::Notebook => crate::notebook::show(state, ctx),
         Overlay::RemoteSsh => crate::remote::show(state, ctx),
         Overlay::MergeEditor => crate::merge::show(state, ctx),
+        Overlay::CreateBranch => crate::git_roots::branch::show(state, ctx),
         Overlay::LocalHistory => crate::history::show(state, ctx),
         Overlay::Tasks => {
             crate::tasks::show(state, ctx);

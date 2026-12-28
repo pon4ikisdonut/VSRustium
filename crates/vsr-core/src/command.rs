@@ -338,6 +338,7 @@ pub fn builtin_commands() -> Vec<CommandDescriptor> {
         cmd!("git.stash", "Stash Changes…", Some("Git"), None),
         cmd!("git.stashApply", "Apply Stash…", Some("Git"), None),
         cmd!("git.checkout", "Checkout to...", Some("Git"), None),
+        cmd!("git.branch", "Create New Branch…", Some("Git"), None),
         // Application
         cmd!("workbench.action.quit", "Quit", Some("File"), Some("Ctrl+Q")),
     ]

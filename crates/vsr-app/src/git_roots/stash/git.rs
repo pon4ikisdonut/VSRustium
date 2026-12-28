@@ -18,13 +18,27 @@ pub(crate) struct Entry {
 
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) struct Inventory {
+    worktree: Worktree,
+    pub entries: Vec<Entry>,
+    pub truncated: bool,
+}
+
+impl std::ops::Deref for Inventory {
+    type Target = Worktree;
+
+    fn deref(&self) -> &Worktree {
+        &self.worktree
+    }
+}
+
+/// Shared identity for actions reviewed against a specific local HEAD.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct Worktree {
     pub root: PathBuf,
     pub head: String,
     pub common: PathBuf,
     git_dir: PathBuf,
     identities: [Identity; 3],
-    pub entries: Vec<Entry>,
-    pub truncated: bool,
 }
 
 // A different checkout can be placed at the same name with the same HEAD.
@@ -233,6 +247,22 @@ fn parse_entries(bytes: &[u8]) -> Result<(Vec<Entry>, bool)> {
 
 impl Inventory {
     pub(super) async fn read(root: &Path) -> Result<Self> {
+        let worktree = Worktree::read(root).await?;
+        let max = format!("--max-count={}", MAX_STASHES + 1);
+        let data =
+            read(root, &["stash", "list", "-z", &max, "--format=%H%x00%gs", "--no-color"]).await?;
+        let (entries, truncated) = parse_entries(&data)?;
+        Ok(Self { worktree, entries, truncated })
+    }
+
+    pub(super) fn check_location(&self) -> Result<()> {
+        self.worktree.check_location()?;
+        check_marker(&self.common, "refs/stash.lock")
+    }
+}
+
+impl Worktree {
+    pub(crate) async fn read(root: &Path) -> Result<Self> {
         let repo = identity(root)?;
         let marker = root.join(".git").symlink_metadata().context("Missing Git worktree marker")?;
         ensure!(marker.is_dir() || marker.is_file(), "Unsupported Git worktree marker.");
@@ -248,7 +278,7 @@ impl Inventory {
             ],
         )
         .await
-        .context("Stashes require an existing local Git commit")?;
+        .context("An existing local Git commit is required")?;
         let mut fields = std::str::from_utf8(&bytes)?.lines();
         let mut path = || -> Result<PathBuf> {
             let path = Path::new(fields.next().context("Missing Git path")?);
@@ -261,19 +291,7 @@ impl Inventory {
         let head = fields.next().context("Missing HEAD")?;
         ensure!(oid(head) && fields.next().is_none(), "Unexpected Git repository identity.");
         let identities = [repo, identity(&git_dir)?, identity(&common)?];
-        let max = format!("--max-count={}", MAX_STASHES + 1);
-        let data =
-            read(root, &["stash", "list", "-z", &max, "--format=%H%x00%gs", "--no-color"]).await?;
-        let (entries, truncated) = parse_entries(&data)?;
-        Ok(Self {
-            root: root.to_owned(),
-            head: head.to_owned(),
-            git_dir,
-            common,
-            identities,
-            entries,
-            truncated,
-        })
+        Ok(Self { root: root.to_owned(), head: head.to_owned(), git_dir, common, identities })
     }
 
     pub(super) fn check_identity(&self) -> Result<()> {
@@ -282,7 +300,7 @@ impl Inventory {
         Ok(())
     }
 
-    pub(super) fn check_location(&self) -> Result<()> {
+    pub(crate) fn check_location(&self) -> Result<()> {
         self.check_identity()?;
         for marker in [
             "MERGE_HEAD",
@@ -293,10 +311,11 @@ impl Inventory {
             "sequencer",
             "index.lock",
             "HEAD.lock",
+            "BISECT_START",
         ] {
             check_marker(&self.git_dir, marker)?;
         }
-        check_marker(&self.common, "refs/stash.lock")?;
+        check_marker(&self.common, "packed-refs.lock")?;
         Ok(())
     }
 }
@@ -305,7 +324,7 @@ fn check_marker(directory: &Path, marker: &str) -> Result<()> {
     match directory.join(marker).symlink_metadata() {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
         Err(error) => Err(error.into()),
-        Ok(_) => bail!("Finish the active Git operation before using Stash ({marker})."),
+        Ok(_) => bail!("Finish the active Git operation first ({marker})."),
     }
 }
 

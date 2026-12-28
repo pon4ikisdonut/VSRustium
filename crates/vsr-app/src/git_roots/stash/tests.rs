@@ -60,7 +60,7 @@ pub(crate) fn wait(state: &mut VsrAppState) {
     }
 }
 
-fn setup(base: &Path) -> Result<(VsrAppState, Context, PathBuf, PathBuf)> {
+pub(crate) fn setup(base: &Path) -> Result<(VsrAppState, Context, PathBuf, PathBuf)> {
     let a = repository(base, "frontend")?;
     let b = repository(base, "api work")?;
     let paths = vsr_core::AppPaths::from_root_dirs(

@@ -41,6 +41,7 @@ enum Action {
     Activate { package: String, command: String },
     Folder(PathBuf),
     Checkout,
+    CreateBranch,
     Theme(Option<ExtensionTheme>),
     File(PathBuf, Option<Position>),
     Tab(u64),
@@ -67,6 +68,7 @@ impl Item {
             Action::Activate { package, command } => {
                 crate::host::activate_command(state, &package, &command)
             }
+            Action::CreateBranch => execute_command(state, ctx, "git.branch"),
             Action::Checkout => {
                 if state.git.current.snapshot.status.branch.as_deref() != Some(&self.label) {
                     crate::actions::spawn_git_op(
@@ -172,6 +174,13 @@ fn results<'a>(state: &VsrAppState, query: &'a str) -> Results<'a> {
         } else {
             "No matching local branches.".into()
         };
+        let label = "Create New Branch…";
+        if state.git.current.root.is_some() && matches(label, out.filter).is_some() {
+            let mut item = Item::new(label.into(), Action::CreateBranch);
+            item.icon = Some('\u{ea60}');
+            item.detail = state.git.current.label.clone();
+            out.items.push(item);
+        }
         for branch in &state.git.current.snapshot.branches {
             if branch.is_remote || matches(&branch.name, out.filter).is_none() {
                 continue;
@@ -436,7 +445,7 @@ pub(super) fn show(state: &mut VsrAppState, ctx: &Context) {
                     } else if recent {
                         "Open Recent Folder"
                     } else if is_branch {
-                        "Select a local branch to check out"
+                        "Create or switch to a local branch"
                     } else {
                         "Search files by name (use : for line, @ for symbols, > for commands)"
                     };

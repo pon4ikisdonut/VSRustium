@@ -460,6 +460,7 @@ pub fn execute_command(state: &mut VsrAppState, ctx: &Context, command_id: &str)
         "editor.action.triggerSignatureHelp" => {
             state.request_signature_help();
         }
+        "git.branch" => crate::git_roots::branch::open(state),
         "git.checkout" => {
             state.spawn_git_status();
             open_overlay(state, Overlay::BranchPicker);
