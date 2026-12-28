@@ -1,6 +1,8 @@
-//! Parse only standard, column-zero Git markers. Store line offsets rather
+//! Parse one consistent width of column-zero Git markers. Store line offsets rather
 //! than copies of each side. Offsets refer to the original UTF-8 bytes.
 use std::{collections::HashMap, ops::Range};
+
+const DEFAULT_WIDTH: usize = 7;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Side {
@@ -46,7 +48,7 @@ impl Hunk {
                 None => return "",
             },
         };
-        source.line(line)[7..].trim()
+        source.line(line)[source.marker_size..].trim()
     }
 }
 
@@ -124,6 +126,7 @@ pub(super) struct Source {
     pub rows: Lines,
     pub hunks: Vec<Hunk>,
     pub problem: Option<usize>,
+    pub marker_size: usize,
 }
 
 enum Marker {
@@ -134,7 +137,20 @@ enum Marker {
     Unknown,
 }
 
-fn marker(line: &str) -> Option<Marker> {
+// A worktree may have changed attributes since the merge. Use the actual
+// opening marker, then require exactly that width throughout the file.
+fn detect_width(text: &str) -> usize {
+    let text = text.strip_prefix('\u{feff}').unwrap_or(text);
+    for line in text.lines().filter(|line| line.starts_with("<<<")) {
+        let size = line.bytes().take_while(|&b| b == b'<').count();
+        if (3..=128).contains(&size) && line[size..].starts_with(' ') {
+            return size;
+        }
+    }
+    DEFAULT_WIDTH
+}
+
+fn marker(line: &str, width: usize) -> Option<Marker> {
     let trimmed = line.trim_start_matches(|c: char| c.is_whitespace() || c == '\u{feff}');
     let first = *trimmed.as_bytes().first()?;
     if !matches!(first, b'<' | b'|' | b'=' | b'>') {
@@ -142,10 +158,24 @@ fn marker(line: &str) -> Option<Marker> {
     }
     let size = trimmed.bytes().take_while(|&b| b == first).count();
     let rest = &trimmed[size..];
-    if size < 4 || (size < 7 && !rest.is_empty() && !rest.starts_with(char::is_whitespace)) {
+    if size < 3
+        || (size < DEFAULT_WIDTH && !rest.is_empty() && !rest.starts_with(char::is_whitespace))
+    {
         return None;
     }
-    if line != trimmed || size != 7 || !(rest.trim().is_empty() || rest.starts_with(' ')) {
+    // Nonstandard marker widths let a file contain ordinary lines of equals
+    // signs. Never split a side at a shorter or longer run.
+    if first == b'='
+        && size != width
+        && rest.trim().is_empty()
+        && (width != DEFAULT_WIDTH || size == 3)
+    {
+        return None;
+    }
+    if line != trimmed || size != width || !(rest.trim().is_empty() || rest.starts_with(' ')) {
+        return Some(Marker::Unknown);
+    }
+    if width != DEFAULT_WIDTH && matches!(first, b'<' | b'>') && rest.trim().is_empty() {
         return Some(Marker::Unknown);
     }
     Some(match first {
@@ -157,21 +187,26 @@ fn marker(line: &str) -> Option<Marker> {
     })
 }
 
-pub(super) fn has_marker(text: &str) -> bool {
-    text.split(['\n', '\r']).any(|line| marker(line).is_some())
-}
-
 impl Source {
     pub fn new(text: String) -> Self {
+        let marker_size = detect_width(&text);
+        Self::with_marker_size(text, marker_size)
+    }
+
+    pub fn with_marker_size(text: String, marker_size: usize) -> Self {
         let bom = if text.starts_with('\u{feff}') { '\u{feff}'.len_utf8() } else { 0 };
         let rows = Lines::index(&text, bom);
-        let mut source = Self { text, rows, hunks: Vec::new(), problem: None };
+        let mut source = Self { text, rows, hunks: Vec::new(), problem: None, marker_size };
         if let Err(line) = source.scan() {
             // Never offer a partial merge for a malformed file.
             source.problem = Some(line + 1);
             source.hunks.clear();
         }
         source
+    }
+
+    pub fn has_marker(&self, text: &str) -> bool {
+        text.split(['\n', '\r']).any(|line| marker(line, self.marker_size).is_some())
     }
 
     pub fn line(&self, i: usize) -> &str {
@@ -198,11 +233,10 @@ impl Source {
         }
         let start = self.text.len();
         let mut line = self.rows.document_lines;
+        let label = format!("{} index {oid}\n", "|".repeat(self.marker_size));
         for (hunk, value) in self.hunks.iter_mut().zip(values) {
             hunk.base = Some(line);
-            self.text.push_str("||||||| index ");
-            self.text.push_str(oid);
-            self.text.push('\n');
+            self.text.push_str(&label);
             self.text.push_str(value);
             line += 1 + value.lines().count();
             hunk.base_end = line;
@@ -226,16 +260,16 @@ impl Source {
         let mut divider = None;
         for line in 0..self.rows.len() {
             let row = self.line(line);
-            if row.contains('\r') && has_marker(row) {
+            if row.contains('\r') && self.has_marker(row) {
                 return Err(line);
             }
-            match marker(row) {
+            match marker(row, self.marker_size) {
                 None => {}
                 // A Setext heading can have a line of equals signs. A
-                // standard seven-character divider remains ambiguous.
+                // divider matching this file's markers remains ambiguous.
                 Some(Marker::Unknown)
                     if head.is_none()
-                        && row.trim().len() != 7
+                        && row.trim().len() != self.marker_size
                         && row.trim().bytes().all(|c| c == b'=') => {}
                 Some(Marker::Head) if head.is_none() => head = Some(line),
                 Some(Marker::Base) if head.is_some() && base.is_none() && divider.is_none() => {

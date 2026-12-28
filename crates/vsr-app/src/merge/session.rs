@@ -1,6 +1,6 @@
 use super::{
     compare::{Comparison, Pair},
-    source::{has_marker, Hunk, Lines, Side, Source},
+    source::{Hunk, Lines, Side, Source},
 };
 use crate::state::VsrAppState;
 use std::{collections::BTreeMap, path::PathBuf};
@@ -90,7 +90,7 @@ impl Draft {
     pub fn edited(&mut self, source: &Source, hunk: Hunk) {
         let (a, b) = self.pick.parts(source, hunk);
         self.manual = self.result.strip_prefix(a) != Some(b);
-        self.invalid = self.result.contains('\0') || has_marker(&self.result);
+        self.invalid = self.result.contains('\0') || source.has_marker(&self.result);
         self.large = Self::preview(&self.result);
     }
 
@@ -276,7 +276,7 @@ impl Session {
             return false;
         }
         let draft = self.drafts.get_mut(&self.index).unwrap();
-        if draft.invalid || has_marker(&draft.result) {
+        if draft.invalid || draft.result.contains('\0') || self.source.has_marker(&draft.result) {
             return false;
         }
         let original = self.source.slice(hunk.head..hunk.tail + 1);
@@ -333,7 +333,9 @@ impl Session {
 
     fn rebuild(&mut self, doc: &EditorDocument, initial: Pick) {
         self.target = Target::capture(self.target.tab, doc);
-        self.source = Source::new(doc.buffer.text());
+        // Keep the width even after removing the last hunk: a literal
+        // seven-character underline can still be part of the resolution.
+        self.source = Source::with_marker_size(doc.buffer.text(), self.source.marker_size);
         if !self.lookup.reattach(&mut self.source) {
             self.stale = true;
             return;

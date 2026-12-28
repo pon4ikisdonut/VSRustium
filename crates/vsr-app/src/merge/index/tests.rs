@@ -65,6 +65,13 @@ fn reject_ambiguous_or_partially_edited_regeneration() -> Result<()> {
     }
     let empty = read::extract(a, &b.replace("以前\n", ""), &oid)?;
     assert_eq!(empty.values, [""]);
+    let wider = b
+        .replace("<<<<<<<", "<<<<<<<<")
+        .replace("|||||||", "||||||||")
+        .replace("=======", "========")
+        .replace(">>>>>>>", ">>>>>>>>");
+    assert_eq!(Source::new(wider.clone()).hunks.len(), 1);
+    assert!(read::extract(a, &wider, &oid).is_err());
     Ok(())
 }
 
@@ -80,14 +87,29 @@ fn wait_for_lookup(session: &mut Session, state: &VsrAppState) {
 
 #[test]
 fn real_index_in_secondary_root_preserves_drafts_and_undo_without_staging() -> Result<()> {
+    resolve_real_index(7)
+}
+
+#[test]
+fn real_index_respects_custom_conflict_marker_size_and_literal_dividers() -> Result<()> {
+    resolve_real_index(12)
+}
+
+fn resolve_real_index(width: usize) -> Result<()> {
     let temp = tempfile::tempdir()?;
     let dir = temp.path();
     let first = repository(dir, "left")?;
     let second = repository(dir, "right")?;
     let name = "δ [1] file.txt";
     let path = second.join(name);
+    if width != 7 {
+        fs::write(second.join(".gitattributes"), format!("*.txt conflict-marker-size={width}\n"))?;
+        git(&second, &["add", "--", ".gitattributes"]);
+    }
+    let base_underline = if width == 7 { "" } else { "=======\n" };
     let write = |v: &str| -> Result<()> {
-        fs::write(&path,format!("\u{feff}title\n{v} one\nunchanged 1\nunchanged 2\nunchanged 3\nunchanged 4\nunchanged 5\n{v} two\nsuffix\n"))?;
+        let underline = if v == "original" { base_underline } else { "" };
+        fs::write(&path,format!("\u{feff}title\n{v} one\n{underline}unchanged 1\nunchanged 2\nunchanged 3\nunchanged 4\nunchanged 5\n{v} two\nsuffix\n"))?;
         git(&second, &["--literal-pathspecs", "add", "--", name]);
         git(&second, &["commit", "-m", v]);
         Ok(())
@@ -123,6 +145,7 @@ fn real_index_in_secondary_root_preserves_drafts_and_undo_without_staging() -> R
     let before = index();
     assert_eq!(before.lines().count(), 3);
     let original = fs::read_to_string(&path)?.replace('\n', "\r\n");
+    assert_eq!(original.lines().nth(1), Some(format!("{} HEAD", "<".repeat(width)).as_str()));
     fs::write(&path, &original)?;
     let paths =
         vsr_core::AppPaths::from_root_dirs(dir.join("config"), dir.join("data"), dir.join("cache"));
@@ -138,6 +161,7 @@ fn real_index_in_secondary_root_preserves_drafts_and_undo_without_staging() -> R
     let ctx = Context::default();
     let mut s = Session::new(&state).unwrap();
     assert_eq!(s.source.hunks.len(), 2);
+    assert_eq!(s.source.marker_size, width);
     assert!(s.can_fetch_base(&state));
     s.fetch_base(&state, &ctx);
     assert!(!s.can_fetch_base(&state));
@@ -146,11 +170,13 @@ fn real_index_in_secondary_root_preserves_drafts_and_undo_without_staging() -> R
     s.navigate(0);
     wait_for_lookup(&mut s, &state);
     assert!(s.lookup.label().is_some());
+    assert!(s.source.hunks[0].label(&s.source, Side::Base).starts_with("index "));
     assert_eq!(s.drafts[&1].pick, Pick::Incoming);
     assert_eq!(state.git.current.root.as_ref(), Some(&first));
     assert_eq!(s.source.original(), original.strip_prefix('\u{feff}').unwrap());
     s.choose(Pick::Base);
-    assert_eq!(s.drafts[&0].result, "original one\r\n");
+    let first_base = format!("original one\r\n{}", base_underline.replace('\n', "\r\n"));
+    assert_eq!(s.drafts[&0].result, first_base);
     assert!(s.apply(&mut state));
     assert_eq!(s.drafts[&0].pick, Pick::Incoming);
     s.choose(Pick::Base);
@@ -161,7 +187,7 @@ fn real_index_in_secondary_root_preserves_drafts_and_undo_without_staging() -> R
     assert_eq!(s.drafts[&0].pick, Pick::Base);
     assert!(s.undo(&mut state));
     assert_eq!(s.source.original(), original.strip_prefix('\u{feff}').unwrap());
-    assert_eq!(s.drafts[&0].result, "original one\r\n");
+    assert_eq!(s.drafts[&0].result, first_base);
     assert_eq!(s.drafts[&1].result, "original two\r\n");
     assert_eq!(fs::read_to_string(&path)?, original);
     assert_eq!(index(), before);
@@ -170,7 +196,7 @@ fn real_index_in_secondary_root_preserves_drafts_and_undo_without_staging() -> R
     assert!(s.apply(&mut state));
     assert!(s.finish(&mut state));
     let saved = fs::read_to_string(&path)?;
-    assert!(saved.starts_with("\u{feff}title\r\noriginal one\r\n"));
+    assert!(saved.starts_with(&format!("\u{feff}title\r\n{first_base}unchanged 1\r\n")));
     assert!(saved.ends_with("incoming two\r\nsuffix\r\n"));
     assert!(!saved.contains("<<<<<<<"));
     assert_eq!(index(), before);

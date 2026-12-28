@@ -69,6 +69,89 @@ fn resolves_one_hunk_with_unicode_and_undo() {
 }
 
 #[test]
+fn custom_diff3_preserves_literal_dividers_unicode_crlf_and_undo() {
+    let original = "\u{feff}標題\r\n=======\r\n<<<<< текущая\r\n猫\r\n=======\r\n||||| 一\r\nbase\r\n=====\r\n🚀\r\n=========\r\n>>>>> theirs\r\nend";
+    let mut f = Project::new(original);
+    let mut session = Session::new(&f.state).unwrap();
+    let source = &session.source;
+    assert_eq!(source.marker_size, 5);
+    let hunk = source.hunks[0];
+    assert_eq!(hunk.label(source, Side::Current), "текущая");
+    assert_eq!(hunk.label(source, Side::Base), "一");
+    assert_eq!(hunk.label(source, Side::Incoming), "theirs");
+    for (pick, expected) in [
+        (Pick::Current, "猫\r\n=======\r\n"),
+        (Pick::Base, "base\r\n"),
+        (Pick::Incoming, "🚀\r\n=========\r\n"),
+    ] {
+        session.choose(pick);
+        assert!(session.apply(&mut f.state));
+        assert_eq!(f.text(), format!("\u{feff}標題\r\n=======\r\n{expected}end"));
+        assert!(session.source.problem.is_none());
+        assert!(session.undo(&mut f.state));
+        assert_eq!(f.text(), original);
+    }
+    for unsafe_text in ["<<<<< HEAD", "===== ", ">>>>> right", "bad\r  ||||| base", "<<<<<<< HEAD"]
+    {
+        edit(&mut session, unsafe_text);
+        assert!(session.drafts[&0].invalid);
+        assert!(!session.apply(&mut f.state));
+        assert_eq!(f.text(), original);
+    }
+}
+
+#[test]
+fn custom_conflicts_require_consistent_bounded_widths_and_labels() {
+    let block =
+        |n| format!("{} HEAD\na\n{}\nb\n{} topic\n", "<".repeat(n), "=".repeat(n), ">".repeat(n));
+    for n in [3, 4, 6, 8, 12, 128] {
+        let source = Source::new(block(n));
+        assert_eq!(source.marker_size, n);
+        assert_eq!(source.hunks.len(), 1);
+        assert_eq!(source.hunks[0].label(&source, Side::Incoming), "topic");
+    }
+    for ordinary in
+        ["Title\n============", "a << b\nx >>> 2", "<<<\n=======\n>>>", "<<<word\n===x\n>>>"]
+    {
+        assert!(Source::new(ordinary.into()).hunks.is_empty());
+    }
+    let valid = block(9);
+    for bad in [
+        block(129),
+        block(7),
+        block(3),
+        valid.replace(" HEAD", ""),
+        valid.replace(" topic", ""),
+        valid.replace("=========", "======="),
+        valid.replace(">>>>>>>>>", ">>>>>>>>"),
+        valid.replace("=========", "||||||| base\n========="),
+        valid.replace("=========", "=========\n========="),
+        valid.replace("=========", " ========="),
+        valid.replace("=========", "========= label"),
+        valid.replace(">>>>>>>>> topic", ""),
+        valid.replace("a\n", "<<<<<<<<< nested\n"),
+    ] {
+        let source = Source::new(format!("{valid}{bad}"));
+        assert!(source.problem.is_some() && source.hunks.is_empty(), "{bad:?}");
+    }
+}
+
+#[test]
+fn broken_custom_markers_cannot_be_applied_or_saved() {
+    let original = "<<<<<<<<< HEAD\none\n=======\ntwo\n>>>>>>>>> topic\n";
+    let mut f = Project::new(original);
+    let path = f._temp.path().join("broken.txt");
+    std::fs::write(&path, original).unwrap();
+    f.state.active_doc_mut().unwrap().path = Some(path.clone());
+    let mut session = Session::new(&f.state).unwrap();
+    assert!(session.source.problem.is_some());
+    assert!(!session.apply(&mut f.state));
+    assert!(!session.finish(&mut f.state));
+    assert_eq!(f.text(), original);
+    assert_eq!(std::fs::read_to_string(path).unwrap(), original);
+}
+
+#[test]
 fn handles_deletions_and_rejects_broken_markers() {
     let text = "<<<<<<<\r\n=======\r\nnew\r\n>>>>>>>\r\n";
     let mut f = Project::new(text);

@@ -83,6 +83,7 @@ impl Session {
         }
         let doc = state.active_doc().unwrap();
         let buffer = doc.buffer.clone();
+        let marker_size = self.source.marker_size;
         let bom = doc.encoding == vsr_editor::EncodingInfo::Utf8Bom;
         let path = doc.path.clone().unwrap();
         let root = state.git.for_path(&path).unwrap().0.clone();
@@ -98,7 +99,7 @@ impl Session {
                 if bom {
                     text.insert(0, '\u{feff}');
                 }
-                read::load(&root, &path, &text).await
+                read::load(&root, &path, &text, marker_size).await
             };
             let result = tokio::select! {
                 _ = sender.closed() => return,

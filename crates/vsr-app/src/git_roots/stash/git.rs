@@ -180,13 +180,16 @@ pub(crate) async fn read(root: &Path, args: &[&str]) -> Result<Vec<u8>> {
 pub(crate) async fn merge_view(
     root: &Path,
     [current, base, incoming]: [&str; 3],
+    marker_size: usize,
 ) -> Result<Vec<u8>> {
+    let marker_option = format!("--marker-size={marker_size}");
     let output = command(
         root,
         &[
             "merge-file",
             "--stdout",
             "--zdiff3",
+            &marker_option,
             "-L",
             "Current",
             "-L",

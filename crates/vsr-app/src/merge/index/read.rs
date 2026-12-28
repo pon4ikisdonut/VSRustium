@@ -104,6 +104,7 @@ pub(super) fn extract(text: &str, merged: &str, oid: &str) -> Result<Snapshot> {
     ensure!(
         doc.problem.is_none()
             && comparison.problem.is_none()
+            && doc.marker_size == comparison.marker_size
             && !doc.hunks.is_empty()
             && doc.hunks.len() <= MAX_CONFLICTS
             && doc.hunks.len() == comparison.hunks.len()
@@ -137,7 +138,12 @@ pub(super) fn extract(text: &str, merged: &str, oid: &str) -> Result<Snapshot> {
     Ok(Snapshot { oid: oid.to_owned(), values })
 }
 
-pub(super) async fn load(root: &Path, path: &Path, text: &str) -> Result<Snapshot> {
+pub(super) async fn load(
+    root: &Path,
+    path: &Path,
+    text: &str,
+    marker_size: usize,
+) -> Result<Snapshot> {
     let name = relative(root, path)?;
     let args = ["ls-files", "--unmerged", "-z", "--", name.as_str()];
     let original = git::read(root, &args).await?;
@@ -167,7 +173,8 @@ pub(super) async fn load(root: &Path, path: &Path, text: &str) -> Result<Snapsho
     let names =
         files.each_ref().map(|p| p.to_str().context("Expected a UTF-8 temporary directory."));
     let [current_path, base_path, incoming_path] = names;
-    let merged = git::merge_view(root, [current_path?, base_path?, incoming_path?]).await?;
+    let merged =
+        git::merge_view(root, [current_path?, base_path?, incoming_path?], marker_size).await?;
     dir.close()?;
     let result = extract(text, std::str::from_utf8(&merged)?, &base)?;
     ensure!(
