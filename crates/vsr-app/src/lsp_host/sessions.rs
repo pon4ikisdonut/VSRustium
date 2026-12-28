@@ -272,7 +272,7 @@ fn await_highlights(
         .lsp_host
         .document_client(doc.path.as_deref().unwrap(), doc.language)
         .expect("initialized language server");
-    assert!(client.semantic_legend().is_some(), "server did not advertise full semantic tokens");
+    assert!(client.semantic_legend().is_some(), "server did not advertise semantic tokens");
     loop {
         state.drain_async_messages();
         let result = state.lsp_host.semantic_tokens(&doc, palette, &ctx);
@@ -289,11 +289,7 @@ fn await_highlights(
     }
 }
 
-#[test]
-fn semantic_full_observes_notifications_refresh_theme_and_workspace_lifetime() {
-    use crate::theme::ThemePalette;
-    use egui::Color32;
-    use serde_json::json;
+fn attach_semantic_server(state: &mut VsrAppState, root: &Path, mode: &str) -> Arc<LspClient> {
     const SERVER: &str = r#"
 import json, sys
 
@@ -312,6 +308,7 @@ def send(**params):
     sys.stdout.buffer.write(b'Content-Length: %d\r\n\r\n' % len(body) + body)
     sys.stdout.buffer.flush()
 
+mode = sys.argv[1]
 count = 0
 while True:
     msg = read()
@@ -320,9 +317,12 @@ while True:
         caps = msg['params']['capabilities']
         assert caps['general']['positionEncodings'] == ['utf-16']
         assert caps['textDocument']['semanticTokens']['requests']['full'] == dict(delta=True)
+        assert caps['textDocument']['semanticTokens']['requests']['range'] is True
         assert caps['workspace']['semanticTokens']['refreshSupport']
         legend = dict(tokenTypes=['type','variable'], tokenModifiers=['unsafe','readonly'])
-        provider = dict(full=dict(delta=True), legend=legend)
+        provider = dict(legend=legend)
+        if mode != 'range': provider['full'] = dict(delta=True)
+        if mode != 'full': provider['range'] = {}
         send(id=msg['id'], result=dict(capabilities=dict(semanticTokensProvider=provider, textDocumentSync=1)))
     elif method == 'textDocument/didOpen':
         doc = msg['params']['textDocument']
@@ -331,13 +331,31 @@ while True:
     elif method == 'textDocument/didChange':
         text = msg['params']['contentChanges'][0]['text']
         assert text.startswith('a\r\n\U0001F600e\u0301foo')
+    elif method == 'textDocument/semanticTokens/range':
+        assert mode == 'range'
+        lines = text.split('\r\n')
+        end = dict(line=len(lines)-1, character=len(lines[-1].encode('utf-16-le'))//2)
+        expected = dict(start=dict(line=0, character=0), end=end)
+        assert msg['params'] == dict(textDocument=dict(uri=uri), range=expected)
+        count += 1
+        if count == 1:
+            assert text == 'hello'
+            delayed = msg['id']
+        else:
+            assert text != 'hello'
+            send(id=msg['id'], result=dict(data=[1,4,3,1,2], resultId='range-only'))
+    elif method == 'test/release':
+        send(id=delayed, result=dict(data=[0,0,1,1,2]))
+        send(id=msg['id'], result=count)
     elif method == 'textDocument/semanticTokens/full':
+        assert mode != 'range'
         assert msg['params'] == dict(textDocument=dict(uri=uri))
         count += 1
         assert count in (1, 2, 5, 7, 9, 11)
         data = [0,0,5,1,2] if text == 'hello' else [1,4,3,1,2]
         send(id=msg['id'], result=dict(data=data, resultId=str(count)))
     elif method == 'textDocument/semanticTokens/full/delta':
+        assert mode != 'range'
         assert msg['params'] == dict(textDocument=dict(uri=uri), previousResultId=str(count))
         count += 1
         if count == 3:
@@ -366,18 +384,19 @@ while True:
     elif method == 'exit':
         break
 "#;
-    let (_temp, mut state, a, b) = workspace();
-    let path = a.join("test.txt");
-    state.open_file(&path).unwrap();
-    let lang = LanguageId::PlainText;
-    let session = launch(&mut state, lang);
+    state.open_file(&root.join("test.txt")).unwrap();
+    let session = launch(state, LanguageId::PlainText);
     let runtime = Arc::clone(&state.runtime);
     let client = {
         let _guard = runtime.enter();
         let python = if cfg!(windows) { "python" } else { "python3" };
         Arc::new(
-            LspClient::spawn(python, &["-I", "-S", "-u", "-c", SERVER], path_to_file_uri(&a))
-                .unwrap(),
+            LspClient::spawn(
+                python,
+                &["-I", "-S", "-u", "-c", SERVER, mode],
+                path_to_file_uri(root),
+            )
+            .unwrap(),
         )
     };
     runtime.block_on(client.initialize()).unwrap();
@@ -387,7 +406,7 @@ while True:
     assert!(doc.undo());
     assert!(doc.has_journal());
     send(
-        &state,
+        state,
         AsyncMessage::LspClientReady {
             session,
             server_name: "semantic".into(),
@@ -398,6 +417,28 @@ while True:
     let reopened = state.active_doc().unwrap();
     assert!(!reopened.has_journal());
     assert!(reopened.has_pending_syntax_edits());
+    client
+}
+
+#[test]
+fn semantic_full_observes_notifications_refresh_theme_and_workspace_lifetime() {
+    exercise_semantic_full("full");
+}
+
+#[test]
+fn semantic_full_and_delta_take_precedence_over_range() {
+    exercise_semantic_full("both");
+}
+
+fn exercise_semantic_full(mode: &str) {
+    use crate::theme::ThemePalette;
+    use egui::Color32;
+    use serde_json::json;
+    let (_temp, mut state, a, b) = workspace();
+    let path = a.join("test.txt");
+    let lang = LanguageId::PlainText;
+    let client = attach_semantic_server(&mut state, &a, mode);
+    let runtime = Arc::clone(&state.runtime);
     let probe = |method| {
         runtime.block_on(client.request(method, json!({}), Duration::from_secs(3))).unwrap()
     };
@@ -451,6 +492,66 @@ while True:
         assert_eq!(probe("test/count"), json!(expected));
     }
     let doc = state.active_doc().unwrap().clone();
+    state.rename_workspace_folder(&b, "Server").unwrap();
+    assert_eq!(state.lsp_host.semantic_tokens(&doc, &palette, &ctx).request_id, 0);
+    wait_for(&mut state, |_| client.status() == vsr_lsp::LspStatus::Stopped);
+}
+
+#[test]
+fn semantic_range_only_tracks_utf16_eof_refresh_and_late_replies() {
+    use egui::Color32;
+    use serde_json::json;
+    let (_temp, mut state, a, b) = workspace();
+    let path = a.join("test.txt");
+    let client = attach_semantic_server(&mut state, &a, "range");
+    let runtime = Arc::clone(&state.runtime);
+    let probe = |method| {
+        runtime.block_on(client.request(method, json!({}), Duration::from_secs(3))).unwrap()
+    };
+    assert!(runtime.block_on(client.semantic_tokens_full(&path_to_file_uri(&path))).is_err());
+    let mut theme = vsr_config::ColorTheme::dark_modern();
+    theme.raw_semantic_token_colors.insert("variable.readonly:plaintext".into(), json!("#FF0000"));
+    let palette = crate::theme::ThemePalette::from_theme(&theme);
+    let ctx = egui::Context::default();
+    let original = state.active_doc().unwrap().clone();
+    // Hold the first reply until a newer version is already being painted.
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        assert_eq!(state.lsp_host.semantic_tokens(&original, &palette, &ctx).request_id, 0);
+        if probe("test/count") == json!(1) {
+            break;
+        }
+        assert!(Instant::now() < deadline);
+        std::thread::sleep(Duration::from_millis(15));
+    }
+
+    let edit = |state: &mut VsrAppState, text: &str| {
+        let doc = state.active_doc_mut().unwrap();
+        doc.set_line_ending(vsr_core::LineEnding::Crlf);
+        doc.replace_all_text(text);
+        let doc = doc.clone();
+        state.lsp_host.did_change(&path, doc.language, doc.version as i32, doc.buffer.text());
+        assert_eq!(state.lsp_host.semantic_tokens(&doc, &palette, &ctx).request_id, 0);
+        doc
+    };
+    let doc = edit(&mut state, "a\r\n😀e\u{301}foo");
+    let current = await_highlights(&mut state, &palette);
+    assert_eq!(current.cursor(0).at(0), None);
+    assert_eq!(current.cursor(0).at(10), Some(&Some(Color32::RED)));
+    assert_eq!(current.cursor(0).at(13), None);
+    assert_eq!(probe("test/release"), json!(2));
+    for _ in 0..10 {
+        let cached = state.lsp_host.semantic_tokens(&doc, &palette, &ctx);
+        assert_eq!(cached.request_id, current.request_id);
+        assert_eq!(cached.cursor(0).at(0), None);
+    }
+    assert_eq!(probe("test/refresh"), json!(2));
+    let refreshed = await_highlights(&mut state, &palette);
+    assert_ne!(refreshed.request_id, current.request_id);
+    assert_eq!(probe("test/count"), json!(3));
+    let doc = edit(&mut state, "a\r\n😀e\u{301}foo\r\n");
+    assert_eq!(await_highlights(&mut state, &palette).cursor(0).at(12), Some(&Some(Color32::RED)));
+    assert_eq!(probe("test/count"), json!(4));
     state.rename_workspace_folder(&b, "Server").unwrap();
     assert_eq!(state.lsp_host.semantic_tokens(&doc, &palette, &ctx).request_id, 0);
     wait_for(&mut state, |_| client.status() == vsr_lsp::LspStatus::Stopped);

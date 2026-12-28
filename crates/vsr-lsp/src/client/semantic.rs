@@ -1,6 +1,6 @@
-//! Full and incremental semantic tokens. The legend and result IDs belong to one session.
+//! Full, incremental and range semantic tokens. The legend and result IDs belong to one session.
 
-use super::{json, watch, Arc, Duration, LspClient, LspError, Value};
+use super::{json, watch, Arc, Duration, LspClient, LspError, LspRange, Value};
 
 const MAX_TOKENS: usize = 65_536;
 const MAX_WORDS: usize = MAX_TOKENS * 5;
@@ -9,7 +9,7 @@ const MAX_ID_BYTES: usize = 4096;
 pub(super) fn capabilities() -> Value {
     json!({
         "dynamicRegistration": false,
-        "requests": { "range": false, "full": { "delta": true } },
+        "requests": { "range": true, "full": { "delta": true } },
         "tokenTypes": [
             "namespace", "type", "class", "enum", "interface", "struct", "typeParameter",
             "parameter", "variable", "property", "enumMember", "event", "function", "method",
@@ -44,6 +44,8 @@ pub struct Token {
 pub struct Legend {
     types: Vec<String>,
     modifiers: Vec<String>,
+    full: bool,
+    range: bool,
     delta: Option<Arc<()>>,
 }
 
@@ -63,6 +65,14 @@ pub struct TokenSet {
 
 fn number(value: &Value) -> Option<u32> {
     u32::try_from(value.as_u64()?).ok()
+}
+
+fn valid_range(range: LspRange) -> bool {
+    let LspRange { start, end } = range;
+    (start.line, start.character) < (end.line, end.character)
+        && [start.line, start.character, end.line, end.character]
+            .into_iter()
+            .all(|n| n <= i32::MAX as u32)
 }
 
 /// The server may return edits in any order. All offsets are into the same
@@ -114,10 +124,10 @@ impl Legend {
     pub(super) fn from_initialize_result(result: &Value) -> Option<Self> {
         let caps = &result["capabilities"];
         let provider = &caps["semanticTokensProvider"];
-        let full = &provider["full"];
-        if !(full == true || full.is_object())
-            || caps.get("positionEncoding").is_some_and(|v| v != "utf-16")
-        {
+        let supported = |v: &Value| v == true || v.is_object();
+        let full = supported(&provider["full"]);
+        let range = supported(&provider["range"]);
+        if !(full || range) || caps.get("positionEncoding").is_some_and(|v| v != "utf-16") {
             return None;
         }
         let names = |key: &str| {
@@ -135,8 +145,14 @@ impl Legend {
         };
         let types = names("tokenTypes")?;
         let modifiers = names("tokenModifiers")?;
-        let delta = (full["delta"] == true).then(|| Arc::new(()));
-        (!types.is_empty()).then_some(Self { types, modifiers, delta })
+        let delta = (provider["full"]["delta"] == true).then(|| Arc::new(()));
+        (!types.is_empty()).then_some(Self { types, modifiers, full, range, delta })
+    }
+
+    /// Prefer a complete result (and subsequent deltas) when both methods exist.
+    #[must_use]
+    pub fn supports_full(&self) -> bool {
+        self.full
     }
 
     /// Look up a style once per distinct (kind, modifiers) pair in the document.
@@ -155,8 +171,40 @@ impl Legend {
     }
 
     fn response(&self, uri: &str, previous: Option<&Baseline>, result: &Value) -> Option<TokenSet> {
+        let (tokens, words) = self.stream(previous, result)?;
+        let baseline = self.delta.as_ref().and_then(|session| {
+            let id = result.get("resultId")?.as_str()?;
+            (!id.is_empty() && id.len() <= MAX_ID_BYTES).then(|| Baseline {
+                session: Arc::clone(session),
+                uri: uri.to_owned(),
+                result_id: id.to_owned(),
+                words,
+            })
+        });
+        Some(TokenSet { tokens, baseline })
+    }
+
+    fn range_response(&self, range: LspRange, result: &Value) -> Option<TokenSet> {
+        // The first relative token is measured from the document origin.
+        // Range results (even with a resultId) are never valid delta bases.
+        let (tokens, _) = self.stream(None, result)?;
+        if tokens.iter().any(|t| {
+            t.end > i32::MAX as u32
+                || (t.line, t.start) < (range.start.line, range.start.character)
+                || (t.line, t.end) > (range.end.line, range.end.character)
+        }) {
+            return None;
+        }
+        Some(TokenSet { tokens, baseline: None })
+    }
+
+    fn stream(
+        &self,
+        previous: Option<&Baseline>,
+        result: &Value,
+    ) -> Option<(Vec<Token>, Vec<u32>)> {
         if result.is_null() {
-            return Some(TokenSet { tokens: Vec::new(), baseline: None });
+            return Some((Vec::new(), Vec::new()));
         }
         let words = match (result.get("data"), result.get("edits")) {
             (Some(data), None) => {
@@ -169,17 +217,7 @@ impl Legend {
             (None, Some(edits)) => apply_edits(&previous?.words, edits.as_array()?)?,
             _ => return None,
         };
-        let tokens = self.decode(&words)?;
-        let baseline = self.delta.as_ref().and_then(|session| {
-            let id = result.get("resultId")?.as_str()?;
-            (!id.is_empty() && id.len() <= MAX_ID_BYTES).then(|| Baseline {
-                session: Arc::clone(session),
-                uri: uri.to_owned(),
-                result_id: id.to_owned(),
-                words,
-            })
-        });
-        Some(TokenSet { tokens, baseline })
+        Some((self.decode(&words)?, words))
     }
 
     fn decode(&self, data: &[u32]) -> Option<Vec<Token>> {
@@ -234,6 +272,32 @@ impl LspClient {
         Ok(self.semantic_tokens(uri, None).await?.tokens)
     }
 
+    /// Endpoints and returned tokens use absolute document UTF-16 coordinates.
+    /// The caller checks individual line lengths against the same buffer revision.
+    pub async fn semantic_tokens_range(
+        &self,
+        uri: &str,
+        range: LspRange,
+    ) -> Result<TokenSet, LspError> {
+        let legend = self
+            .semantic_legend()
+            .filter(|legend| legend.range)
+            .ok_or_else(|| LspError::Protocol("UTF-16 semantic token ranges unavailable".into()))?;
+        if !valid_range(range) {
+            return Err(LspError::Protocol("Invalid semantic token range".into()));
+        }
+        let result = self
+            .request(
+                "textDocument/semanticTokens/range",
+                json!({"textDocument":{"uri":uri}, "range":range}),
+                Duration::from_secs(5),
+            )
+            .await?;
+        legend.range_response(range, &result).ok_or_else(|| {
+            LspError::Protocol("Invalid or oversized semantic token range data".into())
+        })
+    }
+
     /// Ask for a delta only against a validated result for this URI and server.
     /// A delta request can also return a new full result or no tokens.
     pub async fn semantic_tokens(
@@ -243,6 +307,7 @@ impl LspClient {
     ) -> Result<TokenSet, LspError> {
         let legend = self
             .semantic_legend()
+            .filter(|legend| legend.full)
             .ok_or_else(|| LspError::Protocol("Full UTF-16 semantic tokens unavailable".into()))?;
         let previous = previous.filter(|base| {
             base.uri == uri && legend.delta.as_ref().is_some_and(|s| Arc::ptr_eq(s, &base.session))
@@ -273,13 +338,17 @@ mod tests {
     }
 
     #[test]
-    fn negotiate_only_full_utf16_with_a_valid_legend() {
+    fn negotiate_semantic_utf16_with_a_valid_legend() {
         let mut caps = capabilities_with_legend();
         assert_eq!(capabilities()["requests"]["full"]["delta"], true);
-        assert!(Legend::from_initialize_result(&caps).unwrap().delta.is_some());
+        assert_eq!(capabilities()["requests"]["range"], true);
+        let both = Legend::from_initialize_result(&caps).unwrap();
+        assert!(both.supports_full() && both.delta.is_some() && both.range);
+        caps["capabilities"]["semanticTokensProvider"]["range"] = json!(false);
         for full in [json!(true), json!({}), json!({"delta":false}), json!({"delta":1})] {
             caps["capabilities"]["semanticTokensProvider"]["full"] = full;
             let legend = Legend::from_initialize_result(&caps).unwrap();
+            assert!(legend.supports_full() && !legend.range);
             let set =
                 legend.response("file:///a", None, &json!({"data":[], "resultId":"x"})).unwrap();
             assert!(set.baseline.is_none());
@@ -288,13 +357,49 @@ mod tests {
             caps["capabilities"]["semanticTokensProvider"]["full"] = full;
             assert!(Legend::from_initialize_result(&caps).is_none());
         }
-        caps["capabilities"]["semanticTokensProvider"]["full"] = json!(true);
+        caps["capabilities"]["semanticTokensProvider"].as_object_mut().unwrap().remove("full");
+        for range in [json!(false), json!(1), json!(null), json!("yes")] {
+            caps["capabilities"]["semanticTokensProvider"]["range"] = range;
+            assert!(Legend::from_initialize_result(&caps).is_none());
+        }
+        for range in [json!(true), json!({})] {
+            caps["capabilities"]["semanticTokensProvider"]["range"] = range;
+            let legend = Legend::from_initialize_result(&caps).unwrap();
+            assert!(!legend.supports_full() && legend.range && legend.delta.is_none());
+        }
         caps["capabilities"]["positionEncoding"] = json!("utf-8");
         assert!(Legend::from_initialize_result(&caps).is_none());
         caps["capabilities"]["positionEncoding"] = json!("utf-16");
         assert!(Legend::from_initialize_result(&caps).is_some());
         caps["capabilities"]["semanticTokensProvider"]["legend"]["tokenTypes"] = json!(["type", 2]);
         assert!(Legend::from_initialize_result(&caps).is_none());
+    }
+
+    #[test]
+    fn semantic_range_is_absolute_bounded_and_never_a_delta_base() {
+        use crate::LspPosition;
+        let pos = |line, character| LspPosition { line, character };
+        let range = LspRange { start: pos(2, 4), end: pos(3, 5) };
+        assert!(valid_range(range));
+        assert!(!valid_range(LspRange::default()));
+        assert!(!valid_range(LspRange { start: range.end, end: range.start }));
+        assert!(!valid_range(LspRange { end: pos(3, u32::MAX), ..range }));
+        let legend = Legend::from_initialize_result(&capabilities_with_legend()).unwrap();
+        let response = json!({"data":[2,4,1,1,0,1,3,2,0,0],"resultId":"ignored"});
+        let set = legend.range_response(range, &response).unwrap();
+        assert!(set.baseline.is_none());
+        assert_eq!(set.tokens[0].line, 2);
+        assert_eq!(set.tokens[1].end, 5);
+        assert!(legend.range_response(range, &Value::Null).unwrap().tokens.is_empty());
+        for invalid in [
+            json!({"edits":[]}),
+            json!({"data":[0,0,1,1,0]}),
+            json!({"data":[2,3,2,1,0]}),
+            json!({"data":[2,4,1,1,0,1,3,3,0,0]}),
+            json!({"data":[4,0,1,1,0]}),
+        ] {
+            assert!(legend.range_response(range, &invalid).is_none());
+        }
     }
 
     #[test]

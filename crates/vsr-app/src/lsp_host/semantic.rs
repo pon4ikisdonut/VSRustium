@@ -11,7 +11,7 @@ use tokio::sync::{oneshot, Semaphore};
 use vsr_core::{DocumentId, LanguageId};
 use vsr_editor::{EditorDocument, TextBuffer};
 use vsr_lsp::client::semantic::{Baseline, Legend, Token};
-use vsr_lsp::{path_to_file_uri, LspStatus, TextDocumentSyncKind};
+use vsr_lsp::{path_to_file_uri, LspPosition, LspRange, LspStatus, TextDocumentSyncKind};
 
 use super::{LspHost, LspSession};
 use crate::theme::ThemePalette;
@@ -238,6 +238,21 @@ fn eligible(doc: &EditorDocument, palette: &ThemePalette) -> bool {
         && (1..=MAX_DOCUMENT_BYTES).contains(&doc.buffer.len_bytes())
 }
 
+// Split panes, pinned headers and the minimap share the same document cache.
+// Query its bounded extent once per revision, independently of scrolling.
+// The final rope line excludes previous line endings and is empty after an EOL.
+fn document_range(buffer: &TextBuffer) -> Option<LspRange> {
+    if !(1..=MAX_DOCUMENT_BYTES).contains(&buffer.len_bytes()) {
+        return None;
+    }
+    let last = buffer.len_lines().checked_sub(1)?;
+    let end = LspPosition {
+        line: u32::try_from(last).ok()?,
+        character: u32::try_from(buffer.line_slice(last)?.len_utf16_cu()).ok()?,
+    };
+    Some(LspRange { start: LspPosition::default(), end })
+}
+
 impl LspHost {
     /// Called after draining this frame's edit journal and queuing didChange.
     /// Never wait for the wire or hold a mutable document across a request.
@@ -305,7 +320,11 @@ impl LspHost {
                 if stale() {
                     return None;
                 }
-                let result = client.semantic_tokens(&uri, previous.as_ref()).await;
+                let result = if client.semantic_legend()?.supports_full() {
+                    client.semantic_tokens(&uri, previous.as_ref()).await
+                } else {
+                    client.semantic_tokens_range(&uri, document_range(&buffer)?).await
+                };
                 if stale() {
                     return None;
                 }
@@ -347,6 +366,27 @@ mod tests {
 
     fn span(line: u32, start: u32, end: u32) -> Token {
         Token { line, start, end, kind: 0, modifiers: 0 }
+    }
+
+    #[test]
+    fn semantic_document_range_ends_at_the_exact_utf16_eof() {
+        for (text, line, character) in [
+            ("😀a\u{301}", 0, 4),
+            ("a\r\n😀e\u{301}foo", 1, 7),
+            ("a\r\n😀\r\n", 2, 0),
+            ("\r\n\n\r😀", 3, 2),
+            ("\r", 1, 0),
+            ("\n\n", 2, 0),
+        ] {
+            let range = document_range(&TextBuffer::from_text(text)).unwrap();
+            assert_eq!(range.start, LspPosition::default());
+            assert_eq!(range.end, LspPosition { line, character }, "{text:?}");
+        }
+        assert!(document_range(&TextBuffer::new()).is_none());
+        let boundary = "😀".repeat(MAX_DOCUMENT_BYTES / 4);
+        let range = document_range(&TextBuffer::from_text(&boundary)).unwrap();
+        assert_eq!(range.end.character as usize, MAX_DOCUMENT_BYTES / 2);
+        assert!(document_range(&TextBuffer::from_text(&(boundary + "x"))).is_none());
     }
 
     #[test]
