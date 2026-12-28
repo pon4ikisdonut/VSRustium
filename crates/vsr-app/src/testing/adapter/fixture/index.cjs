@@ -9,7 +9,26 @@ exports.activate = ({subscriptions}) => {
   subscriptions.push(controller);
   const uri = v.Uri.joinPath(v.workspace.workspaceFolders[0].uri, 'задачи maths.txt');
   const rows = () => fs.readFileSync(uri.fsPath, 'utf8').trimEnd().split(/\r?\n/);
-  let refreshes = 0, mode;
+  let refreshes = 0, mode, observed;
+  async function pause(token) {
+    const receiver = {}, disposables = [];
+    let removed = false;
+    token.onCancellationRequested(() => { removed = true; }).dispose();
+    await new Promise(resolve => {
+      token.onCancellationRequested(function () {
+        assert.equal(this, receiver);
+        assert.equal(token.isCancellationRequested, true);
+        assert.equal(v.workspace.workspaceFolders[0].uri.fsPath, require('node:path').dirname(uri.fsPath));
+        resolve();
+      }, receiver, disposables);
+    });
+    assert.equal(disposables.length, 1);
+    disposables[0].dispose();
+    await new Promise(resolve => token.onCancellationRequested(resolve));
+    assert.equal(removed, false);
+    observed = mode;
+    mode = undefined;
+  }
   function test(id, title, line) {
     const item = controller.createTestItem(id, title, uri);
     item.range = new v.Range(line, 0, line, 1);
@@ -19,6 +38,7 @@ exports.activate = ({subscriptions}) => {
   controller.refreshHandler = async token => {
     assert.equal(v.window.activeTextEditor, undefined);
     assert.equal(token.isCancellationRequested, false);
+    if (mode === 'cancelRefresh') return pause(token);
     assert.equal(rows().length, 5);
     const first = controller.createTestItem('a/b', 'Arithmetic', uri);
     first.children.replace([
@@ -47,6 +67,17 @@ exports.activate = ({subscriptions}) => {
     const run = controller.createTestRun(request);
     const text = rows(), visited = new Set();
     try {
+      assert.equal(run.token, token);
+      if (mode === 'cancelRun') {
+        run.appendOutput('discard me');
+        await pause(token);
+        run.failed(request.include[0], new v.TestMessage('discard me'));
+        return;
+      }
+      if (observed) {
+        run.appendOutput('Observed ' + observed + '\r\n');
+        observed = undefined;
+      }
       for (const item of request.include) {
         assert.equal(item.parent.children.get(item.id), item);
         run.enqueued(item);
@@ -81,8 +112,12 @@ exports.activate = ({subscriptions}) => {
   }
   controller.createRunProfile('Check', v.TestRunProfileKind.Run, runProfile, true);
   const profile = controller.createRunProfile('Lines', v.TestRunProfileKind.Coverage, runProfile, true);
-  profile.loadDetailedCoverage = async (_run, file) => details.get(file);
-  for (const action of ['throw', 'hang', 'dispose', 'change']) {
+  profile.loadDetailedCoverage = async (run, file, token) => {
+    assert.equal(run.token, token);
+    if (mode === 'cancelDetails') await pause(token);
+    return details.get(file);
+  };
+  for (const action of ['throw', 'hang', 'dispose', 'change', 'cancelRefresh', 'cancelRun', 'cancelDetails']) {
     subscriptions.push(v.commands.registerCommand('fixture.' + action, () => {
       if (action === 'dispose') controller.dispose();
       else if (action === 'change') controller.items.replace([]);

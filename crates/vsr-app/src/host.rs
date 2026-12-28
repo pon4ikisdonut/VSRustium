@@ -487,7 +487,7 @@ impl Host {
 
     fn send(&mut self, request: Value, pending: Pending) -> Result<()> {
         let process = self.process.as_ref().ok_or_else(|| anyhow::anyhow!("Extension stopped"))?;
-        process.input.try_send(request).map_err(|_| anyhow::anyhow!("Host unavailable"))?;
+        process.send(request)?;
         self.trees.cancel_review();
         self.pending = Some(pending);
         Ok(())
@@ -766,7 +766,7 @@ exports.activate=context=>{
         )?;
         let process = Process::spawn()?;
         let exchange = |request| -> Result<Reply> {
-            process.input.try_send(request)?;
+            process.send(request)?;
             let reply = process.output.recv_timeout(std::time::Duration::from_secs(8))??;
             ensure!(reply.error.is_none(), "{:?}", reply.error);
             Ok(reply)

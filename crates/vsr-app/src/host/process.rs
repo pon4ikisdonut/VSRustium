@@ -26,9 +26,15 @@ const BRIDGE: &str = concat!(
     include_str!("../extension_host.cjs")
 );
 
+#[derive(Debug)]
+enum Outbound {
+    Request(Value),
+    CancelTest,
+}
+
 pub(super) struct Process {
     pub child: Child,
-    pub input: SyncSender<Value>,
+    input: SyncSender<Outbound>,
     pub output: Receiver<Result<Reply>>,
     changes: Changes,
 }
@@ -74,7 +80,8 @@ impl Process {
             .spawn()?;
         let writer = BufWriter::new(child.stdin.take().unwrap());
         let reader = BufReader::new(child.stdout.take().unwrap());
-        let (input, requests) = mpsc::sync_channel(1);
+        // One request at a time, plus its optional cancellation record.
+        let (input, requests) = mpsc::sync_channel(2);
         let (results, output) = mpsc::sync_channel(1);
         let changes = Changes::default();
         let updates = changes.clone();
@@ -96,18 +103,42 @@ impl Process {
         Ok(Self { child, input, output, changes })
     }
 
+    pub(super) fn send(&self, request: Value) -> Result<()> {
+        self.input
+            .try_send(Outbound::Request(request))
+            .map_err(|_| anyhow::anyhow!("Host unavailable"))
+    }
+
+    pub(super) fn cancel_test(&self) -> Result<()> {
+        self.input.try_send(Outbound::CancelTest).map_err(|_| anyhow::anyhow!("Host unavailable"))
+    }
+
     pub fn take_changes(&self) -> Option<Catalog> {
         self.changes.lock().unwrap_or_else(|e| e.into_inner()).take()
     }
 }
 
-fn write_requests(mut writer: impl Write, requests: Receiver<Value>) -> Result<()> {
+fn write_requests(mut writer: impl Write, requests: Receiver<Outbound>) -> Result<()> {
     // The only executable record is compiled into this binary. All later
     // records are ordinary JSON values, including paths and editor text.
     serde_json::to_writer(&mut writer, BRIDGE)?;
     writer.write_all(b"\n")?;
-    for (seq, request) in (1_u64..).zip(requests) {
-        serde_json::to_writer(&mut writer, &(seq, request))?;
+    let mut seq = 0_u64;
+    let mut test = false;
+    for message in requests {
+        match message {
+            Outbound::Request(request) => {
+                seq += 1;
+                test = request.get("test").is_some();
+                serde_json::to_writer(&mut writer, &(seq, request))?;
+            }
+            Outbound::CancelTest => {
+                // Out-of-band [0, test_sequence] never consumes a reply number.
+                ensure!(test, "No test request to cancel");
+                test = false;
+                serde_json::to_writer(&mut writer, &(0, seq))?;
+            }
+        }
         writer.write_all(b"\n")?;
         writer.flush()?;
     }
@@ -180,6 +211,37 @@ mod tests {
     }
 
     #[test]
+    fn cancellation_targets_only_the_last_test_without_renumbering_replies() -> Result<()> {
+        use serde_json::json;
+        let (tx, rx) = mpsc::channel();
+        let test = json!({"test":{"action":"discover"}});
+        let next = json!({"command":"fixture.next"});
+        tx.send(Outbound::Request(test.clone()))?;
+        tx.send(Outbound::CancelTest)?;
+        tx.send(Outbound::Request(next.clone()))?;
+        drop(tx);
+        let mut bytes = Vec::new();
+        write_requests(&mut bytes, rx)?;
+        let records = std::str::from_utf8(&bytes)?
+            .lines()
+            .skip(1)
+            .map(serde_json::from_str::<Value>)
+            .collect::<Result<Vec<_>, _>>()?;
+        assert_eq!(records, [json!([1, test]), json!([0, 1]), json!([2, next])]);
+        for previous in [None, Some(next), Some(test)] {
+            let (tx, rx) = mpsc::channel();
+            if let Some(record) = previous {
+                tx.send(Outbound::Request(record))?;
+            }
+            tx.send(Outbound::CancelTest)?;
+            tx.send(Outbound::CancelTest)?;
+            drop(tx);
+            assert!(write_requests(std::io::sink(), rx).is_err());
+        }
+        Ok(())
+    }
+
+    #[test]
     fn windows_argv_contains_only_a_small_bootstrap_and_first_input_keeps_its_frame() -> Result<()>
     {
         let escaped = LOADER.encode_utf16().count() + LOADER.matches(['\n', '\\', '"']).count();
@@ -188,7 +250,7 @@ mod tests {
         let request =
             serde_json::json!({"command":"русский 🚀", "doc":{"text":"a\nb\r\n\u{2028}\u{2029}c"}});
         let (tx, rx) = mpsc::channel();
-        tx.send(request.clone())?;
+        tx.send(Outbound::Request(request.clone()))?;
         drop(tx);
         let mut bytes = Vec::new();
         write_requests(&mut bytes, rx)?;

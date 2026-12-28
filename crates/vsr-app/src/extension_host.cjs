@@ -225,7 +225,7 @@ function observe(doc, call) {
     changed.fire({document:call.editor.document, contentChanges});
   }
 }
-async function handle(request) {
+async function handle(request, token) {
   const roots = request.folders?.length ? request.folders :
     request.root ? [[request.root, path.basename(request.root)]] : undefined;
   const call = {
@@ -236,7 +236,7 @@ async function handle(request) {
   if (request.test) {
     if (!extension || request.doc || request.command) throw Error('Unexpected test request');
     // A test action neither shares editor contents nor fires editor events.
-    const tests = await calls.run({...call, canEdit:false}, () => testing.execute(request.test));
+    const tests = await calls.run({...call, canEdit:false}, () => testing.execute(request.test, token));
     return {tests, messages:call.messages};
   }
   if (request.tree) {
@@ -260,19 +260,38 @@ async function handle(request) {
   } finally { call.canEdit = false; }
   return {messages:call.messages, edited:call.edited};
 }
+async function respond(seq, request, token) {
+  let reply;
+  try { reply = await handle(request, token); }
+  catch (error) { reply = {error:display(error)}; }
+  try { reply.controllers = testing.list(); }
+  catch (error) { reply = {error:display(error)}; }
+  reply.seq = seq;
+  reply.views = trees.catalog();
+  reply.commands = [...commands.keys()].map(id => [id, display(titles?.get(id) || id)]);
+  send(JSON.stringify(reply) + '\n');
+}
 return (async () => {
+  let pending;
   for await (const line of requests) {
     const [seq, request] = JSON.parse(line);
-    let reply;
-    try { reply = await handle(request); }
-    catch (error) { reply = {error:display(error)}; }
-    try { reply.controllers = testing.list(); }
-    catch (error) { reply = {error:display(error)}; }
-    reply.seq = seq;
-    reply.views = trees.catalog();
-    reply.commands = [...commands.keys()].map(id => [id, display(titles?.get(id) || id)]);
-    send(JSON.stringify(reply) + '\n');
+    // Only a cancellation record can bypass the serial request queue.
+    // A reply may already be in the pipe. Never affect the next test.
+    if (seq === 0) {
+      if (pending?.seq === request) pending.cancel();
+      continue;
+    }
+    if (pending) {
+      await pending.done;
+      pending = undefined;
+    }
+    if (request.test) {
+      const source = testCancellation();
+      pending = {seq, cancel:source.cancel,
+        done:respond(seq, request, source.token).finally(source.close)};
+    } else await respond(seq, request);
   }
+  await pending?.done;
   await extension?.deactivate?.();
   for (const item of subscriptions.reverse()) item.dispose?.();
 })();

@@ -99,7 +99,7 @@ pub(super) fn settings(ui: &mut Ui, state: &mut VsrAppState, model: &mut Explore
         &mut model.trusted,
         "I trust this folder and adapter. Discovery and tests can run project code.",
     );
-    ui.weak("Cancelling stops the extension host.");
+    ui.weak("Cancel stops the shared host if the adapter takes over two seconds to return.");
 }
 
 pub(super) fn can_discover(model: &Explorer, state: &VsrAppState) -> bool {
@@ -132,11 +132,13 @@ pub(crate) struct Job {
     started: Instant,
     result: oneshot::Sender<Report>,
     cancel: oneshot::Receiver<()>,
+    pub(crate) cancel_sent: Option<Instant>,
 }
 
 impl Job {
     pub(crate) fn cancelled(&mut self) -> bool {
-        self.result.is_closed()
+        self.cancel_sent.is_some()
+            || self.result.is_closed()
             || !matches!(self.cancel.try_recv(), Err(oneshot::error::TryRecvError::Empty))
     }
 
@@ -224,7 +226,8 @@ fn submit(model: &Explorer, state: &mut VsrAppState, action: Action) -> Result<P
     }
     let (cancel, signal) = oneshot::channel();
     let (tx, result) = oneshot::channel();
-    let job = Job { review, started: Instant::now(), result: tx, cancel: signal };
+    let job =
+        Job { review, started: Instant::now(), result: tx, cancel: signal, cancel_sent: None };
     adapters::submit(state, controller, input, job)?;
     Ok(Pending { action, changed: false, result, cancel: Some(cancel) })
 }
@@ -243,6 +246,11 @@ pub(super) fn start(model: &mut Explorer, state: &mut VsrAppState, action: Actio
             },
         ),
         Ok(pending) => {
+            // Refresh can replace test items even if cancelled. Only a
+            // complete discovery reply establishes a new runnable index.
+            if matches!(pending.action, Action::Discover) {
+                model.adapter.index = None;
+            }
             model.coverage.clear_generated();
             model.status = match pending.action {
                 Action::Discover => "Discovering…",

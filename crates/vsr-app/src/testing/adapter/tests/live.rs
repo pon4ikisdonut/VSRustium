@@ -176,6 +176,48 @@ fn extension_tests_refresh_exact_ids_run_groups_failures_and_show_line_coverage(
 }
 
 #[test]
+fn extension_cooperative_cancel_keeps_host_and_drops_incomplete_results() -> Result<()> {
+    if std::env::var("VSRUSTIUM_TEST_NODE").as_deref() != Ok("1") {
+        return Ok(());
+    }
+    for (mode, action) in [
+        ("cancelRun", "Run All"),
+        ("cancelRefresh", "Discover"),
+        ("cancelDetails", "Run with Coverage"),
+    ] {
+        let mut live = Fixture::new()?;
+        let original = adapters::available(&live.state)[0].clone();
+        live.click("Pass 1");
+        live.command(&format!("fixture.{mode}"));
+        live.click(action);
+        assert!(adapters::busy(&live.state));
+        live.click("Cancel");
+        live.wait();
+        assert!(adapters::current(&live.state, &original), "{mode}");
+        {
+            let model = live.stored.lock().unwrap();
+            assert!(model.trusted);
+            assert_eq!(model.status, "Cancelled", "{mode}");
+            assert!(model.output.is_empty() && model.history.is_empty());
+            assert!(!model.coverage.measured_file(Path::new(FILE)));
+            assert_eq!(can_run(&model, &live.state), mode != "cancelRefresh");
+        }
+        assert!(!live.state.workspace_diagnostics.contains_key(&live.root.join(FILE)));
+        if mode == "cancelRefresh" {
+            live.click("Discover");
+            live.wait();
+        }
+        live.click("Run All");
+        live.wait();
+        let model = live.stored.lock().unwrap();
+        assert!(model.output.contains(&format!("Observed {mode}")), "{mode}: {}", model.output);
+        assert_eq!(model.history.len(), 1);
+        assert_eq!(model.status, "Failed");
+    }
+    Ok(())
+}
+
+#[test]
 fn extension_test_cancellation_replacement_errors_and_disable_revoke_authority() -> Result<()> {
     if std::env::var("VSRUSTIUM_TEST_NODE").as_deref() != Ok("1") {
         return Ok(());
@@ -213,7 +255,7 @@ fn extension_test_cancellation_replacement_errors_and_disable_revoke_authority()
     live.command("fixture.hang");
     live.click("Run All");
     assert!(adapters::busy(&live.state));
-    live.click("Cancel & Stop Host");
+    live.click("Cancel");
     live.wait();
     assert!(adapters::available(&live.state).is_empty());
     assert!(!live.stored.lock().unwrap().trusted);

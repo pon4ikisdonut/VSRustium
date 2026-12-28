@@ -1,13 +1,42 @@
 // One host owns the controllers. Listing registrations must never call a
 // refresh, resolve or run handler. Discovery is a separate, trusted action.
+function testCancellation() {
+  let requested = false, closed = false;
+  const event = channel();
+  const token = Object.freeze({
+    get isCancellationRequested() { return requested; },
+    onCancellationRequested(listener, receiver, disposables) {
+      // The control record arrives outside the adapter's async call context.
+      const context = calls.getStore();
+      const invoke = () => calls.run(context, () => listener.call(receiver));
+      if (!requested && !closed) return event.subscribe(invoke, undefined, disposables);
+      if (requested) {
+        const late = channel();
+        const handle = late.subscribe(invoke, undefined, disposables);
+        queueMicrotask(() => { late.fire(); late.clear(); });
+        return handle;
+      }
+      const handle = new Disposable(() => {});
+      disposables?.push(handle);
+      return handle;
+    }
+  });
+  return {
+    token,
+    cancel() {
+      if (closed || requested) return;
+      requested = true;
+      event.fire();
+      event.clear();
+    },
+    close() { closed = true; event.clear(); }
+  };
+}
+
 function installTesting(api) {
   const controllers = new Map(), owner = new WeakMap();
   let sequence = 0;
   const Kind = {Run:1, Debug:2, Coverage:3};
-  const token = Object.freeze({
-    isCancellationRequested:false,
-    onCancellationRequested:() => new Disposable(() => {})
-  });
   function text(value) {
     if (typeof value !== 'string' || !value.trim() || display(value) !== value ||
         /[\u0000-\u001f\u007f-\u009f]/u.test(value) || Buffer.byteLength(value) > 512)
@@ -110,10 +139,11 @@ function installTesting(api) {
     function describe(profile) {
       return profile && {serial:profile.serial, label:text(profile.label)};
     }
-    async function discover() {
+    async function discover(token) {
       catalog = undefined;
       if (ctrl.refreshHandler) await ctrl.refreshHandler(token);
       else await ctrl.resolveHandler?.(undefined, token);
+      if (token.isCancellationRequested) throw Error('Discovery cancelled');
       let budget = 2 * 1024 * 1024;
       const entries = new Map(), visited = new Set();
       async function visit(item, ids, labels, uri) {
@@ -122,6 +152,7 @@ function installTesting(api) {
         visited.add(item);
         if (item.canResolveChildren && !item.children.size && ctrl.resolveHandler)
           await ctrl.resolveHandler(item, token);
+        if (token.isCancellationRequested) throw Error('Discovery cancelled');
         if (item.error) throw Error(display(item.error.value ?? item.error));
         // An empty lazy suite is not an executable leaf after resolution.
         if (item.canResolveChildren && !item.children.size) return;
@@ -143,9 +174,9 @@ function installTesting(api) {
       catalog = {generation:++sequence, entries};
       return {generation:catalog.generation, items:[...entries.values()].map(v => v.entry)};
     }
-    async function execute(input) {
+    async function execute(input, token) {
       verifyTestSources(input);
-      if (input.action === 'discover') return discover();
+      if (input.action === 'discover') return discover(token);
       if (input.action !== 'run' && input.action !== 'coverage') throw Error('Unknown test operation');
       const current = catalog;
       if (!current || current.generation !== input.generation) throw Error('Tests changed. Discover again.');
@@ -186,10 +217,10 @@ function installTesting(api) {
   installCoverage(api);
   return {
     list:() => [...controllers.values()].map(c => c.info()),
-    execute(input) {
+    execute(input, token) {
       const controller = controllers.get(input.id);
       if (!controller || controller.serial !== input.serial) throw Error('Test controller changed');
-      return controller.execute(input);
+      return controller.execute(input, token);
     }
   };
 }

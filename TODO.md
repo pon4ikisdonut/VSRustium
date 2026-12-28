@@ -70,7 +70,8 @@ The goal is a fast native Rust editor for everyday use with familiar VS Code wor
 | Testing | [x] Measure selected node:test cases in one local file | Include nested JS and TS groups, source checks, failed assertions and cancellation. |
 | Testing | [x] Local extension test adapters | Run an extension-provided test, preserve its ID through a refresh and display its file and line coverage. |
 | Testing | [x] Browse recent runs in memory | Filter failures, check counts on large runs and revisit a source line in the active folder. Clear records on reopen. |
-| Testing | [ ] Advanced adapter lifecycle | Support streaming results, tagged profiles and cooperative cancellation in more than one folder. |
+| Testing | [x] Cancel an adapter action in a local folder | Keep a responsive host, discard pending output and stop a hung handler. Verify the next run and recheck consent after replacement. |
+| Testing | [ ] Advanced adapter lifecycle | Support streaming results, tagged profiles and more than one folder. |
 | Extensions | [x] On dev, disable, enable, uninstall and update managed extensions with rollback | Keep external installations read-only and preserve the enabled state. Continue testing locked files and concurrent windows. |
 | Extensions | [x] Recommendations, dependency checks and editor snapshot events | Distinguish required packages from packs and reject missing or disabled requirements. Dispose commands on shutdown. |
 | Extensions | [x] Workspace-specific enablement | Verify two folders, profile-wide restrictions, the active host and its required packages. |

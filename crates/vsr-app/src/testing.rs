@@ -687,9 +687,16 @@ fn actions(ui: &mut Ui, state: &mut VsrAppState, model: &mut Explorer) {
         {
             action = Some(Action::Selected(model.tree.failed.clone()));
         }
-        let cancel = if extension { "Cancel & Stop Host" } else { "Cancel" };
-        if model.pending.is_some() && ui.button(cancel).clicked() {
-            model.stop();
+        if let Some(pending) = &model.pending {
+            let mut cancel = ui.add_enabled(pending.cancel.is_some(), Button::new("Cancel"));
+            if extension {
+                cancel = cancel.on_hover_text(
+                    "Ask the adapter to cancel. If it does not return within two seconds, the shared extension host stops.",
+                );
+            }
+            if cancel.clicked() {
+                model.stop();
+            }
         }
         if !model.status.is_empty() {
             ui.strong(model.status);

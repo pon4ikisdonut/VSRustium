@@ -98,15 +98,28 @@ pub(crate) fn submit(
 
 pub(super) fn cancel_if_requested(state: &mut VsrAppState) {
     let Some(job) = state.host.pending.as_mut().and_then(|p| p.test.as_mut()) else { return };
-    if job.cancelled() {
-        // Arbitrary synchronous JS cannot reliably be interrupted in-process.
-        state.host = Host::default();
-        state.toast(NotificationLevel::Info, "Tests cancelled. Extension host stopped.");
+    if !job.cancelled() {
+        return;
     }
+    if let Some(sent) = job.cancel_sent {
+        if sent.elapsed() < std::time::Duration::from_secs(2) {
+            return;
+        }
+    } else if state.host.process.as_ref().is_some_and(|p| p.cancel_test().is_ok()) {
+        job.cancel_sent = Some(Instant::now());
+        return;
+    }
+    // A blocked event loop or an uncooperative handler cannot be interrupted in JS.
+    state.host = Host::default();
+    state.toast(NotificationLevel::Info, "Tests cancelled. Unresponsive extension host stopped.");
 }
 
-pub(super) fn finish(state: &mut VsrAppState, ctx: &egui::Context, job: Job, reply: Reply) {
+pub(super) fn finish(state: &mut VsrAppState, ctx: &egui::Context, mut job: Job, reply: Reply) {
     state.host.commands = reply.commands;
+    // Keep the live registrations, but never publish stale output after Cancel.
+    if job.cancelled() {
+        return;
+    }
     for message in reply.messages.into_iter().take(8) {
         state.toast(NotificationLevel::Info, message);
     }

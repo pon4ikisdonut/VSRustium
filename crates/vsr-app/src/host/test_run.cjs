@@ -28,6 +28,7 @@ async function readCoverage(files, profile, run, token) {
   const records = [];
   let remaining = 65536;
   for (const file of files) {
+    if (token.isCancellationRequested) throw Error('Coverage cancelled');
     if (file.uri?.scheme !== 'file' || !path.isAbsolute(file.uri.fsPath))
       throw Error('Expected a local coverage file');
     const details = profile.loadDetailedCoverage
@@ -140,6 +141,7 @@ async function runTests(controller, profile, catalog, input, source, token) {
   context.testTask = task;
   try {
     await profile.runHandler(request, token);
+    if (token.isCancellationRequested) throw Error('Test run cancelled');
     if (!task.run || !ended) throw Error('The profile must finish its test run before returning');
     const response = {generation:catalog.generation, items:[...selected.values()], output:display(output)};
     if (input.action === 'coverage') {

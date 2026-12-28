@@ -89,7 +89,7 @@ fn command_scoped_events_lines_workspace_and_disposal() -> Result<()> {
     let exchange = |mut request: Value, doc: &Value| -> Result<Reply> {
         request["folders"] = json!([[root, "outer"], [inner, "deep"]]);
         request["doc"] = doc.clone();
-        process.input.try_send(request)?;
+        process.send(request)?;
         process.output.recv_timeout(Duration::from_secs(8))?
     };
     let file = inner.join("app.js");
