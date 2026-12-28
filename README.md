@@ -313,6 +313,8 @@ sudo apt-get update && sudo apt-get install -y --no-install-recommends \
 
 ## Performance
 
+On `dev`, periodic Hot Exit writes run in the background. The workbench keeps one recovery writer per window. Switching workspaces, disabling recovery or closing the app waits for any unfinished checkpoint. In a paired WSL2 run of the [input benchmark](scripts/measure-input.sh), 17 of 480 keystrokes took over 50 ms with foreground recovery. None crossed that threshold with the background writer. Median delay stayed near 9.5 ms. These figures include the X11 display and exclude physical monitor latency.
+
 In paired local Windows GNU release builds, median warm opening of an 8 MiB UTF-8 file with a BOM and CRLF fell from 37.43 ms to 23.07 ms. Inserting one character into a 32,768-character Unicode line took 4.2 µs in the editor model, down from 157.4 µs. Search and Quick Open were slightly slower in the second run. See [measurement conditions and scripts](docs/PERFORMANCE.md) for startup, memory, idle CPU and the limits of these measurements.
 
 ## Build & Run

@@ -730,7 +730,7 @@ pub struct VsrAppState {
     pub active_panel_tab: PanelTab,
     pub full_screen: bool,
     pub hot_exit_enabled: bool,
-    pub(crate) session_lock: Option<vsr_workspace::FileLockGuard>,
+    pub(crate) session_lock: Option<crate::session::Owner>,
     /// True only after the user explicitly chooses to discard changes on exit.
     pub should_quit: bool,
 

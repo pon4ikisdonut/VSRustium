@@ -1,5 +1,8 @@
 //! Per-workspace hot exit. Clean files always come from disk. Only unsaved
 //! documents need a text backup, kept in the user's private data directory.
+mod checkpoint;
+pub(crate) use checkpoint::{start as start_checkpoint, Owner, Progress};
+
 use std::fs;
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::path::PathBuf;
@@ -13,18 +16,18 @@ use vsr_workspace::{atomic_write, FileLockGuard, FileSnapshot, WorkspaceError};
 use crate::state::{TabContent, VsrAppState};
 
 #[derive(Serialize, Deserialize)]
-struct Session {
+struct Session<T = String> {
     workspace: Option<PathBuf>,
     active: Option<u64>,
     secondary: Option<u64>,
     // Older checkpoints always put the active tab on the left.
     #[serde(default)]
     right_pane_active: bool,
-    tabs: Vec<(u64, Tab)>,
+    tabs: Vec<(u64, Tab<T>)>,
 }
 
 #[derive(Serialize, Deserialize)]
-enum Tab {
+enum Tab<T = String> {
     Welcome,
     Settings,
     Editor {
@@ -33,14 +36,14 @@ enum Tab {
         language: LanguageId,
         cursors: Vec<Cursor>,
         scroll: ScrollState,
-        backup: Option<Backup>,
+        backup: Option<Backup<T>>,
     },
 }
 
 #[derive(Serialize, Deserialize)]
-struct Backup {
+struct Backup<T = String> {
     baseline: Option<FileSnapshot>,
-    text: String,
+    text: T,
     encoding: EncodingInfo,
     ending: LineEnding,
 }
@@ -58,7 +61,7 @@ fn session_path(state: &VsrAppState) -> PathBuf {
 
 // Keep a stable lock file separate from the atomically replaced JSON checkpoint.
 // Never unlink the lock on drop: another process may already hold its inode.
-fn acquire(state: &VsrAppState) -> Result<FileLockGuard> {
+fn acquire(state: &VsrAppState) -> Result<Owner> {
     let path = session_path(state);
     let mut builder = fs::DirBuilder::new();
     #[cfg(unix)]
@@ -69,7 +72,7 @@ fn acquire(state: &VsrAppState) -> Result<FileLockGuard> {
     builder.recursive(true).create(path.parent().expect("session directory"))?;
 
     match FileLockGuard::try_lock_exclusive(&path.with_extension("owner")) {
-        Ok(lock) => Ok(lock),
+        Ok(lock) => Ok(Owner::new(lock)),
         Err(WorkspaceError::FileLocked(_)) => {
             anyhow::bail!("Another window owns recovery for this workspace")
         }
@@ -107,6 +110,15 @@ impl Preference {
             connect(state, |state| protect_other_drafts(state, paused));
         } else {
             state.hot_exit_enabled = false;
+            // Capture the revision only after any earlier writes have finished.
+            if let Some(owner) = &state.session_lock {
+                if let Err(err) = owner.finish() {
+                    state.toast(
+                        NotificationLevel::Warning,
+                        format!("Last recovery write failed. {err}"),
+                    );
+                }
+            }
             self.paused = state
                 .session_lock
                 .as_ref()
@@ -206,17 +218,45 @@ pub fn discard(state: &VsrAppState) -> Result<()> {
     persist(state, false)
 }
 
-fn persist(state: &VsrAppState, keep_edits: bool) -> Result<()> {
-    // The quit command may fire in the same frame as a folder switch, before
-    // the desktop update loop has had a chance to acquire the new workspace.
+fn current_owner(state: &VsrAppState) -> Result<(&Owner, PathBuf)> {
+    // A quit command can arrive between a folder switch and acquiring the new lock.
     let path = session_path(state);
-    ensure!(
-        state
-            .session_lock
-            .as_ref()
-            .is_some_and(|lock| lock.lock_path() == path.with_extension("owner")),
-        "No recovery lock for this workspace"
-    );
+    let owner = state
+        .session_lock
+        .as_ref()
+        .filter(|owner| owner.lock.lock_path() == path.with_extension("owner"))
+        .ok_or_else(|| anyhow::anyhow!("No recovery lock for this workspace"))?;
+    Ok((owner, path))
+}
+
+fn persist(state: &VsrAppState, keep_edits: bool) -> Result<()> {
+    let (owner, path) = current_owner(state)?;
+    // Supersede even a failed periodic write with the exact final state.
+    if let Err(err) = owner.finish() {
+        tracing::warn!("Retrying failed recovery checkpoint on close: {err}");
+    }
+    capture(state, keep_edits).write(&path)
+}
+
+// The JSON shape is unchanged. A captured rope shares its immutable chunks
+// with the editor until either version is modified. Stream them into JSON.
+struct Captured(vsr_editor::TextBuffer);
+
+impl Serialize for Captured {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.collect_str(self.0.rope())
+    }
+}
+
+impl Session<Captured> {
+    fn write(&self, path: &std::path::Path) -> Result<()> {
+        let bytes = serde_json::to_vec(self)?;
+        atomic_write(path, &bytes)?;
+        Ok(())
+    }
+}
+
+fn capture(state: &VsrAppState, keep_edits: bool) -> Session<Captured> {
     let mut tabs = Vec::new();
     for tab in &state.tabs {
         let saved = match &tab.content {
@@ -239,7 +279,7 @@ fn persist(state: &VsrAppState, keep_edits: bool) -> Result<()> {
                             .as_ref()
                             .and_then(|p| state.file_snapshots.get(p))
                             .copied(),
-                        text: doc.buffer.text(),
+                        text: Captured(doc.buffer.clone()),
                         encoding: doc.encoding,
                         ending: doc.line_ending(),
                     }),
@@ -248,15 +288,13 @@ fn persist(state: &VsrAppState, keep_edits: bool) -> Result<()> {
         };
         tabs.push((tab.id, saved));
     }
-    let bytes = serde_json::to_vec(&Session {
+    Session {
         workspace: state.workspace_id().cloned(),
         active: state.active_tab,
         secondary: state.secondary_tab.filter(|_| state.split_editor),
         right_pane_active: state.split_editor && state.right_pane_active,
         tabs,
-    })?;
-    atomic_write(&path, &bytes)?;
-    Ok(())
+    }
 }
 
 /// Reopen persisted tabs, preserving focus on a file explicitly opened at startup.

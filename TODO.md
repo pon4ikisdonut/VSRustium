@@ -100,7 +100,8 @@ The goal is a fast native Rust editor for everyday use with familiar VS Code wor
 - [ ] **Notebooks and remote** — rich output, kernel selection, interruption, SSH reconnect, port forwarding and WSL.
 - [ ] **Workbench** — Markdown fidelity, CSS Emmet and Tab expansion, icon themes, keyboard-only navigation, accessibility and localization.
 - [x] **Performance** — reproducible [startup, memory and editor measurements](docs/PERFORMANCE.md) with a controlled executable page cache on Linux.
-- [ ] **Performance** — instrument first paint and input-to-frame latency. Repeat on native Linux storage and with large real repositories.
+- [x] **Input latency** — measure the first settled text and the delay to an updated line in Xvfb. Test 4 KiB and 8 MiB files with and without recovery. Move periodic recovery writes off the UI thread.
+- [ ] **Performance** — repeat on native Linux storage and with large real repositories. Check Windows input latency, breakpoint metadata and exit stalls.
 - [x] **Distribution** — build on Debian 12 and check clean native package and AppImage launches on Debian, Ubuntu, Arch and Artix.
 - [ ] **Distribution** — test upgrades and rollback on existing installations. Keep macOS source instructions current.
 

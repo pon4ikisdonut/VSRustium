@@ -38,6 +38,51 @@ The Windows release measurements above include a short wake-up for the desktop u
 
 Before the change the empty window used about 359 ms of CPU time in the fifth sample and 31 ms in the sixth. All other samples were below the counter’s resolution. After the change all 14 samples for the empty window were below that resolution. The project window had a single 16 ms sample in each run. The repaint trace no longer contained the update timer. These are individual diagnostic runs. Use the release measurements above for startup and memory comparisons.
 
+### Packaged desktops
+
+Compared the public 0.2.1 MSVC executable with the [first post-release development build](https://github.com/pon4ikisdonut/VSRustium/actions/runs/52190996215) at `ee00fd4`. Both report version 0.2.1. Each of six passes opened an empty window and then the 1,024-file test project. The order was dev, stable, stable, dev, dev, stable. Each row reports medians across three processes. The script polls for a window every 10 ms, waits five seconds and samples for another five seconds. Memory is the mean working set over that sample. CPU is a percentage of one logical core.
+
+| Windows x64 | Window | Window detected | Working set | Idle CPU |
+| --- | --- | ---: | ---: | ---: |
+| 0.2.1 | Empty | 252.47 ms | 76.36 MiB | 6.078% |
+| ee00fd4 | Empty | 296.00 ms | 76.15 MiB | 0.000% |
+| 0.2.1 | Project | 312.11 ms | 79.20 MiB | 0.000% |
+| ee00fd4 | Project | 314.09 ms | 79.81 MiB | 0.000% |
+
+The empty development window appeared 43.53 ms later in this comparison. The project medians were within 2 ms. A zero means the counter did not register activity during that sample. The empty window results are consistent with the update timer change above. Three launches cannot isolate the cause of the startup difference.
+
+The Linux artifact at `ee00fd4` ran under WSL2 with Xvfb at 1360×840, three launches per condition and a five-second settling and sample period each. The empty window took 626.88 ms with cold executable pages and 359.87 ms warm. Project medians were 762.10 and 502.00 ms. Median RSS ranged from 153.30 to 155.72 MiB, and median CPU usage from below counter resolution to 0.199% of a core. Background work and the different display size limit comparisons with earlier Linux runs.
+
+### Text on screen
+
+[The input benchmark](../scripts/measure-input.sh) starts an isolated Xvfb display at 1600×1000 with software OpenGL. Each launch opens one plain text fixture with 128-byte lines. It records the first observation of the settled text rectangle on the top line, then calibrates two distinct images by typing a letter at the start of the document and pressing Backspace. The timing starts just before injecting the key into X11. It ends when the whole rectangle matches the expected image, polling at roughly 1 ms intervals. The script saves and verifies the entire file after each run. Timings include X11 and sampling overhead. A physical keyboard, monitor scanout and other parts of the window are outside this measurement.
+
+Three processes per case produced 60 insertions and 60 deletions, separated by 50 ms pauses. Each process used a new profile with Auto Save and the update check disabled. The first column of times is the median from process launch to observed text. Each editing column gives median, 95th percentile and maximum in milliseconds. The maximum includes stalls that can be missed by the 95th percentile.
+
+| Linux x86_64 | File | Recovery | First text | Insert | Backspace |
+| --- | --- | --- | ---: | ---: | ---: |
+| 0.2.1 | 4 KiB | On | 271.41 | 9.02 / 9.34 / 155.90 | 9.04 / 9.38 / 201.79 |
+| 0.2.1 | 8 MiB | On | 289.12 | 9.06 / 13.89 / 365.49 | 8.97 / 9.57 / 1480.38 |
+| ee00fd4 | 4 KiB | On | 276.16 | 9.12 / 9.50 / 195.77 | 9.06 / 9.64 / 221.61 |
+| ee00fd4 | 8 MiB | On | 287.28 | 9.25 / 10.34 / 487.39 | 9.23 / 10.84 / 567.49 |
+| ee00fd4 | 4 KiB | Off | 283.25 | 9.03 / 9.74 / 10.40 | 9.03 / 9.52 / 10.50 |
+| ee00fd4 | 8 MiB | Off | 299.12 | 9.15 / 9.57 / 19.20 | 9.22 / 9.52 / 23.08 |
+
+The recovery-off comparison isolated the periodic checkpoint. It disabled recovery only in disposable profiles. The measurements include the WSL2 virtual disk hosted on an external drive. Outliers on another machine can differ substantially.
+
+### Background recovery
+
+Two local Linux release builds differed only by the checkpoint change and the measurement script. The baseline was [1f17268](https://github.com/pon4ikisdonut/VSRustium/commit/1f17268a15bf2d31c372c895a089f774cd97b8a8). SHA-256 prefixes were `35714813f91e3a7b` for the baseline and `32dc359d6693eb8c` for the revised executable. Both used Hot Exit. Four passes ran in the order revised, baseline, baseline, revised. Each row combines six independent launches and 120 samples per key. Timing columns follow the convention above.
+
+| Recovery writer | File | First text | Insert | Backspace | Events over 50 ms |
+| --- | --- | ---: | ---: | ---: | ---: |
+| Foreground | 4 KiB | 333.06 | 9.41 / 11.05 / 232.46 | 9.33 / 15.04 / 234.08 | 7 of 240 |
+| Background | 4 KiB | 289.03 | 9.42 / 15.12 / 26.22 | 9.44 / 13.98 / 23.51 | 0 of 240 |
+| Foreground | 8 MiB | 313.89 | 9.46 / 14.81 / 1238.83 | 9.37 / 13.45 / 1763.27 | 10 of 240 |
+| Background | 8 MiB | 318.54 | 9.53 / 11.43 / 18.38 | 9.52 / 10.39 / 17.02 | 0 of 240 |
+
+Typical latency remained around 9.5 ms. The 4 KiB insertion p95 rose about 4 ms. The largest improvement was in occasional long waits at the recovery interval. The revised build had no samples above 50 ms in these runs. This fixture has no breakpoints and does not measure closing a window, which can still wait for the writer. Repeat on native filesystems and Windows before generalizing.
+
 ## Editor operations
 
 The [benchmark](../crates/vsr-app/examples/workbench_bench.rs) runs on a warm filesystem cache and discards one initial iteration. It records the median and nearest-rank 95th percentile. The Windows measurements bracket [the file loading and position changes](https://github.com/pon4ikisdonut/VSRustium/commit/9b4268e). The [initial harness](https://github.com/pon4ikisdonut/VSRustium/commit/ab43232) and the optimized run used the same inputs.
@@ -93,6 +138,13 @@ Linux requires Python 3, Xvfb, xauth, xdotool and an executable, file-backed tem
 ```sh
 xvfb-run -a -s "-screen 0 1600x1000x24 -nolisten tcp" env LIBGL_ALWAYS_SOFTWARE=1 \
   python3 scripts/measure-linux.py target/release/vsr-app --runs 3 --settle 5 --sample 8
+```
+
+The input benchmark sets up its own Xvfb server and requires libX11 and libXtst. Run it from the repository on a quiet machine. It creates the file, profile and settings in a temporary directory. The second command is an optional comparison that disables Hot Exit in the temporary profile.
+
+```sh
+bash scripts/measure-input.sh target/release/vsr-app --runs 3 --pairs 20
+bash scripts/measure-input.sh target/release/vsr-app --runs 3 --pairs 20 --no-recovery
 ```
 
 On Windows use PowerShell 7.3 or later. The optional `-Executable` parameter selects a different extracted build.

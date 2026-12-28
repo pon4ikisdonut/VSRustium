@@ -80,27 +80,41 @@ impl VsrApp {
         if !self.state.hot_exit_enabled || self.state.should_quit {
             return;
         }
+        if let Err(err) = self.update_checkpoint(ctx) {
+            self.state.hot_exit_enabled = false;
+            self.state
+                .toast(vsr_core::NotificationLevel::Error, format!("Hot exit disabled: {err}"));
+        }
+    }
+
+    fn update_checkpoint(&mut self, ctx: &Context) -> anyhow::Result<()> {
+        use crate::session::Progress;
+        let interval = Duration::from_secs(2);
+        if let Some(owner) = &self.state.session_lock {
+            match owner.poll()? {
+                Progress::Idle => {}
+                Progress::Saved(key) => self.saved_session = key,
+                Progress::Writing => {
+                    // A completed writer repaints immediately. Recover even if
+                    // the worker stopped before it could send the notification.
+                    ctx.request_repaint_after(interval);
+                    return Ok(());
+                }
+            }
+        }
         let key = crate::session::fingerprint(&self.state);
         if key == self.saved_session {
-            return;
+            return Ok(());
         }
-        let interval = Duration::from_secs(2);
         if let Some(wait) = interval.checked_sub(self.last_checkpoint.elapsed()) {
             ctx.request_repaint_after(wait);
-            return;
+            return Ok(());
         }
+        crate::session::start_checkpoint(&self.state, ctx, key)?;
         self.last_checkpoint = Instant::now();
-        match crate::session::save(&self.state) {
-            Ok(()) => {
-                self.saved_session = key;
-                self.state.checkpoint_breakpoints(true);
-            }
-            Err(err) => {
-                self.state.hot_exit_enabled = false;
-                self.state
-                    .toast(vsr_core::NotificationLevel::Error, format!("Hot exit disabled: {err}"));
-            }
-        }
+        self.state.checkpoint_breakpoints(true);
+        ctx.request_repaint_after(interval);
+        Ok(())
     }
 
     /// Creates a new `VsrApp`, installing system fonts, theme visuals, and repaint hook.
@@ -683,8 +697,13 @@ impl eframe::App for VsrApp {
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
         self.updates = crate::updates::Controller::default();
         let mut keep_drafts = false;
-        if self.state.hot_exit_enabled && self.session_root.as_ref() == self.state.workspace_id() {
-            let result = if self.state.should_quit && self.state.has_dirty_tabs() {
+        // A periodic error disables automatic recovery but leaves our lock in
+        // place. Honor an explicit discard even when the last checkpoint failed.
+        let discard = self.state.should_quit && self.state.has_dirty_tabs();
+        if (self.state.hot_exit_enabled || (discard && self.state.session_lock.is_some()))
+            && self.session_root.as_ref() == self.state.workspace_id()
+        {
+            let result = if discard {
                 crate::session::discard(&self.state)
             } else {
                 crate::session::save(&self.state)
@@ -862,6 +881,35 @@ mod tests {
         reopened.active_tab = reopened.secondary_tab;
         assert_eq!(reopened.active_doc().unwrap().buffer.text(), "draft disk");
         assert_eq!(fs::read_to_string(file)?, "disk");
+        Ok(())
+    }
+
+    #[test]
+    fn hot_exit_discard_after_a_failed_write_does_not_reopen_a_previous_draft() -> anyhow::Result<()>
+    {
+        let dir = tempfile::tempdir()?;
+        let paths = vsr_core::AppPaths::from_root_dirs(
+            dir.path().join("config"),
+            dir.path().join("data"),
+            dir.path().join("cache"),
+        );
+        let state = VsrAppState::new_with_paths(None, crate::LogBuffer::default(), paths.clone())?;
+        let ctx = Context::default();
+        let mut app =
+            VsrApp::new_desktop(&eframe::CreationContext::_new_kittest(ctx.clone()), state);
+        app.state.new_untitled_tab();
+        app.state.active_doc_mut().unwrap().insert_text("older");
+        crate::session::save(&app.state)?;
+        app.state.active_doc_mut().unwrap().insert_text(" changed");
+        // Keep the same recovery lock as after a periodic checkpoint error.
+        app.state.hot_exit_enabled = false;
+        app.state.should_quit = true;
+        eframe::App::on_exit(&mut app, None);
+        drop(app);
+        let mut reopened = VsrAppState::new_with_paths(None, crate::LogBuffer::default(), paths)?;
+        crate::session::begin(&mut reopened);
+        assert!(reopened.hot_exit_enabled);
+        assert!(!reopened.has_dirty_tabs());
         Ok(())
     }
 

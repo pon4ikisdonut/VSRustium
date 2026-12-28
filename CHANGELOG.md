@@ -47,6 +47,7 @@ The [20-workflow estimate](docs/PARITY.md) remains **67.5%**. The updates below 
 - Apply the profile’s save rules to files outside the active workspace after a root change, including delayed saves and Save As.
 - Keep dirty editors, Undo history, breakpoints and saved baselines attached to their paths after an Explorer file or directory rename.
 - Offer to save, discard or keep workspace folders, names and hidden JSON settings drafts when quitting or opening another local project. Recheck editor recovery after the settings change.
+- Move periodic Hot Exit writes off the UI thread. Retain the recovery lock through each write and commit the latest edits or the explicit discard on exit. Measure first text and input latency under an isolated X11 display.
 - Avoid starting an automatic check or waking the window five seconds after launch when the loaded update mode is manual or disabled.
 
 ## [0.2.1](https://github.com/pon4ikisdonut/VSRustium/compare/v0.1.6...v0.2.1) — 2026-12-27
