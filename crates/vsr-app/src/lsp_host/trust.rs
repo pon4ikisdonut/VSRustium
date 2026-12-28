@@ -1,6 +1,8 @@
 //! Session-only permission for local language servers. Never read this decision
 //! from workspace settings or recovery data. Docker has its own confirmation.
-use super::{default_server_for_language, LspHost, LspServerState, VsrAppState};
+use super::{
+    default_server_for_language, lifecycle, LspHost, LspServerState, LspSession, VsrAppState,
+};
 use crate::state::Overlay;
 use vsr_core::NotificationLevel;
 
@@ -21,8 +23,7 @@ pub(crate) fn needs_review(state: &VsrAppState) -> bool {
     let Some(doc) = state.active_doc() else { return false };
     doc.path.as_deref().is_some_and(|path| host.in_workspace(path))
         && default_server_for_language(doc.language).is_some()
-        && host.root_path.as_deref().and_then(|root| host.container_language(root))
-            != Some(doc.language)
+        && host.active_container_language() != Some(doc.language)
 }
 
 pub(crate) fn review(state: &mut VsrAppState) {
@@ -34,7 +35,7 @@ pub(crate) fn review(state: &mut VsrAppState) {
     crate::actions::open_overlay(state, Overlay::LanguageTrust { generation });
 }
 
-fn current(state: &VsrAppState, generation: u64) -> bool {
+pub(super) fn current(state: &VsrAppState, generation: u64) -> bool {
     let host = &state.lsp_host;
     !state.folders.is_empty()
         && host.review_generation == generation
@@ -63,11 +64,7 @@ fn decide(state: &mut VsrAppState, generation: u64, enable: bool) -> Result<(), 
         }
     } else {
         state.lsp_host.local_trusted = false;
-        let container = state
-            .lsp_host
-            .root_path
-            .as_deref()
-            .and_then(|root| state.lsp_host.container_language(root));
+        let container = state.lsp_host.active_container_language();
         let languages: std::collections::HashSet<_> = state
             .lsp_host
             .sessions
@@ -87,55 +84,98 @@ fn decide(state: &mut VsrAppState, generation: u64, enable: bool) -> Result<(), 
     Ok(())
 }
 
+enum Action {
+    Close,
+    ToggleTrust,
+    StopIdle(LspSession),
+}
+
+fn details(state: &VsrAppState, ui: &mut egui::Ui) -> Option<Action> {
+    let mut action = None;
+    if state.lsp_host.local_trusted {
+        action = lifecycle::show(state, ui).map(Action::StopIdle);
+        ui.separator();
+    }
+    ui.label(
+        "Language servers may read unsaved text and execute project scripts, build steps or \
+         plugins on this computer.",
+    );
+    ui.add_space(6.);
+    ui.strong("This applies to all listed folders in this window.");
+    for (index, (root, _)) in state.folders.iter().enumerate() {
+        let path = format!("#{} {root:?}", index + 1);
+        ui.add(egui::Label::new(egui::RichText::new(path).monospace()).wrap());
+    }
+    ui.add_space(6.);
+    ui.label(
+        "Changing folders or restarting clears this choice. \
+         Container servers require separate approval.",
+    );
+    ui.label("Built-in servers can start automatically when installed on PATH.");
+    for spec in vsr_lsp::DEFAULT_SERVERS {
+        ui.label(format!("{} — {}", spec.language.display_name(), spec.command));
+    }
+    action
+}
+
 pub(crate) fn show(state: &mut VsrAppState, ctx: &egui::Context, generation: u64) {
     let enabled = state.lsp_host.local_trusted;
     let valid = current(state, generation);
-    let response = egui::Modal::new(egui::Id::new(("local-language-trust", generation))).show(ctx, |ui| {
+    let id = egui::Id::new(("local-language-trust", generation));
+    let response = egui::Modal::new(id).show(ctx, |ui| {
         ui.set_width((ctx.screen_rect().width() - 64.).clamp(170., 480.));
         ui.heading("Local language servers");
         if !valid {
             ui.label("The workspace changed. Close this review and open it again.");
-            return ui.button("Close").clicked().then_some(false);
+            return ui.button("Close").clicked().then_some(Action::Close);
         }
-        ui.label("Language servers may read unsaved text and execute project scripts, build steps or plugins on this computer.");
-        ui.add_space(6.);
-        ui.strong("This applies to all listed folders in this window.");
-        egui::ScrollArea::vertical().max_height((ctx.screen_rect().height() * 0.4).max(64.)).show(ui, |ui| {
-            for (root, _) in &state.folders {
-                ui.add(egui::Label::new(egui::RichText::new(format!("{root:?}")).monospace()).wrap());
-            }
-            ui.add_space(6.);
-            ui.label("Built-in servers can start automatically when installed on PATH.");
-            for spec in vsr_lsp::DEFAULT_SERVERS {
-                ui.label(format!("{} — {}",spec.language.display_name(),spec.command));
-            }
-        });
+        let mut action = egui::ScrollArea::vertical()
+            .id_salt(("trust-details", enabled))
+            .max_height((ctx.screen_rect().height() - 138.).clamp(60., 390.))
+            .min_scrolled_height(40.)
+            .auto_shrink([false, true])
+            .show(ui, |ui| details(state, ui))
+            .inner;
         ui.separator();
-        ui.label("Changing folders or restarting clears this choice. Container servers require separate approval.");
-        let mut action = None;
         ui.horizontal_wrapped(|ui| {
-            if ui.button(if enabled { "Cancel" } else { "Keep Off" }).clicked() {
-                action = Some(false);
+            if ui.button(if enabled { "Close" } else { "Keep Off" }).clicked() {
+                action = Some(Action::Close);
             }
-            if ui.button(if enabled { "Stop Local Servers" } else { "Trust and Enable" }).clicked() {
-                action = Some(true);
+            let toggle = if enabled { "Stop Local Servers" } else { "Trust and Enable" };
+            if ui.button(toggle).clicked() {
+                action = Some(Action::ToggleTrust);
             }
         });
         action
     });
-    if response.should_close() || response.inner == Some(false) {
+    if response.should_close() {
         state.overlay = Overlay::None;
-    } else if response.inner == Some(true) {
-        state.overlay = Overlay::None;
-        if let Err(message) = decide(state, generation, !enabled) {
-            state.toast(NotificationLevel::Warning, message);
-        } else {
-            let text = if enabled {
-                "Local language servers stopped."
+        return;
+    }
+    match response.inner {
+        None => {}
+        Some(Action::Close) => state.overlay = Overlay::None,
+        Some(Action::StopIdle(session)) => {
+            if !lifecycle::stop_idle(state, generation, &session) {
+                state.toast(
+                    NotificationLevel::Warning,
+                    "The server is no longer idle or has changed.",
+                );
+            }
+            ctx.request_repaint();
+        }
+        Some(Action::ToggleTrust) => {
+            state.overlay = Overlay::None;
+            if let Err(message) = decide(state, generation, !enabled) {
+                state.toast(NotificationLevel::Warning, message);
             } else {
-                "Local language servers enabled for this workspace."
-            };
-            state.toast(NotificationLevel::Info, text);
+                let text = if enabled {
+                    "Local language servers stopped."
+                } else {
+                    "Local language servers enabled for this workspace."
+                };
+                state.toast(NotificationLevel::Info, text);
+            }
         }
     }
 }

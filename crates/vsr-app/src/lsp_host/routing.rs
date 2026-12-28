@@ -17,7 +17,8 @@ const MAX_PROCESSES_PER_LANGUAGE: usize = 8;
 pub(super) struct Routes {
     slots: HashMap<PathBuf, usize>,
     split: HashSet<LanguageId>,
-    secondary: HashMap<ServerKey, LspServerState>,
+    // Per-folder server states, including a refused primary restart at capacity.
+    folder_states: HashMap<ServerKey, LspServerState>,
 }
 
 impl Routes {
@@ -35,19 +36,23 @@ impl Routes {
 
     pub(super) fn clear_sessions(&mut self) {
         self.split.clear();
-        self.secondary.clear();
+        self.folder_states.clear();
     }
 
     pub(super) fn forget_language(&mut self, lang: LanguageId) {
         self.split.remove(&lang);
-        self.secondary.retain(|k, _| k.0 != lang);
+        self.folder_states.retain(|k, _| k.0 != lang);
     }
 
-    fn key(&self, path: &Path, lang: LanguageId) -> Option<ServerKey> {
+    pub(super) fn key(&self, path: &Path, lang: LanguageId) -> Option<ServerKey> {
         if !self.split.contains(&lang) {
             return Some((lang, 0));
         }
         path.ancestors().find_map(|dir| self.slots.get(dir).map(|&slot| (lang, slot)))
+    }
+
+    pub(super) fn shared(&self, lang: LanguageId) -> bool {
+        self.slots.len() > 1 && !self.split.contains(&lang)
     }
 }
 
@@ -91,24 +96,34 @@ impl LspHost {
         Some((vsr_lsp::path_to_file_uri(self.root_path.as_deref()?), self.folders.clone()))
     }
 
+    pub(super) fn active_container_language(&self) -> Option<LanguageId> {
+        self.root_path.as_deref().and_then(|root| self.container_language(root))
+    }
+
+    pub(super) fn local_slot_available(&mut self, key: ServerKey) -> bool {
+        if self.active_container_language() == Some(key.0) {
+            return false;
+        }
+        // A stopped primary frees a slot too. Apply the same cap on its next
+        // launch, without ever routing an excess document to a different root.
+        if self.sessions.keys().filter(|k| k.0 == key.0).count() >= MAX_PROCESSES_PER_LANGUAGE {
+            self.routes.folder_states.insert(
+                key,
+                LspServerState::Failed {
+                    error: format!("At most {MAX_PROCESSES_PER_LANGUAGE} language servers of this type can run in one workspace."),
+                },
+            );
+            return false;
+        }
+        self.routes.folder_states.remove(&key);
+        true
+    }
+
     pub(super) fn ensure_secondary(&mut self, path: &Path, lang: LanguageId) {
         let Some(key) = self.routes.key(path, lang) else { return };
-        if key.1 == 0 || self.sessions.contains_key(&key) {
-            return;
+        if key.1 != 0 {
+            self.launch_at(key, None);
         }
-        if self.root_path.as_deref().and_then(|root| self.container_language(root)) == Some(lang) {
-            return;
-        }
-        // Never send excess files to the wrong root to stay within the cap.
-        if self.sessions.keys().filter(|k| k.0 == lang && k.1 != 0).count()
-            >= MAX_PROCESSES_PER_LANGUAGE - 1
-        {
-            self.routes.secondary.insert(key,LspServerState::Failed{
-                error: format!("At most {MAX_PROCESSES_PER_LANGUAGE} language servers of this type can run in one workspace.")
-            });
-            return;
-        }
-        self.launch_at(key, None);
     }
 
     pub(crate) fn ensure_for(&mut self, path: &Path, lang: LanguageId) {
@@ -150,12 +165,17 @@ impl LspHost {
 }
 
 impl VsrAppState {
+    pub(super) fn server_state(&self, key: ServerKey) -> Option<&LspServerState> {
+        match self.lsp_host.routes.folder_states.get(&key) {
+            None if key.1 == 0 => self.lsp_states.get(&key.0),
+            state => state,
+        }
+    }
+
     pub(crate) fn server_for_document(&self, doc: &EditorDocument) -> Option<&LspServerState> {
         if let Some(path) = &doc.path {
             let key = self.lsp_host.routes.key(path, doc.language)?;
-            if key.1 != 0 {
-                return self.lsp_host.routes.secondary.get(&key);
-            }
+            return self.server_state(key);
         }
         self.lsp_states.get(&doc.language)
     }
@@ -164,18 +184,24 @@ impl VsrAppState {
         if session.slot == 0 {
             self.lsp_states.insert(session.language, state);
         } else {
-            self.lsp_host.routes.secondary.insert(session.key(), state);
+            self.lsp_host.routes.folder_states.insert(session.key(), state);
         }
     }
 
     pub(crate) fn lsp_session_failed(&mut self, session: &LspSession) {
-        let key = session.key();
-        self.lsp_host.semantic.remove_session(session);
-        self.lsp_host.sessions.remove(&key);
         self.pending_lsp_requests.retain(|_, request| {
             !self.lsp_host.tracks(&request.path, session.language)
                 || !self.lsp_host.owns(session, &request.path)
         });
+        self.detach_lsp_session(session);
+    }
+
+    /// Retire the token before scheduling shutdown. Preserve negotiated folder
+    /// routing so reopening a file never sends it to a surviving sibling.
+    pub(super) fn detach_lsp_session(&mut self, session: &LspSession) {
+        let key = session.key();
+        self.lsp_host.sessions.remove(&key);
+        self.lsp_host.semantic.remove_session(session);
         if let Some(client) = self.lsp_host.clients.remove(&key) {
             self.lsp_host.stop_client(client);
         }

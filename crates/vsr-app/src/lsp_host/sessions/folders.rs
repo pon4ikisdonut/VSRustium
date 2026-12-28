@@ -3,6 +3,8 @@
 use super::*;
 use serde_json::json;
 
+mod idle;
+
 const RECORDER: &str = r#"
 import sys, json
 def read():
@@ -36,7 +38,11 @@ while True:
     elif m == 'exit': break
 "#;
 
-fn recorder(state: &mut VsrAppState, slot: usize, mode: &str) -> (LspSession, Arc<LspClient>) {
+pub(in crate::lsp_host) fn recorder(
+    state: &mut VsrAppState,
+    slot: usize,
+    mode: &str,
+) -> (LspSession, Arc<LspClient>) {
     let lang = LanguageId::PlainText;
     let key = (lang, slot);
     let (root, folders) = state.lsp_host.launch_folders(key).unwrap();
@@ -60,13 +66,19 @@ fn recorder(state: &mut VsrAppState, slot: usize, mode: &str) -> (LspSession, Ar
     (session, client)
 }
 
-fn dump(state: &VsrAppState, client: &LspClient) -> serde_json::Value {
+// Direct requests in tests must observe the same didOpen/didChange ordering
+// as LspHost::after_notifications, even when a sibling is already ready.
+fn flush_documents(state: &VsrAppState) {
     let (tx, rx) = tokio::sync::oneshot::channel();
     assert!(state.lsp_host.document_tx.send(DocumentNotification::Flush(tx)).is_ok());
     state.runtime.block_on(async {
         tokio::time::timeout(Duration::from_secs(5), rx).await.unwrap().unwrap();
-        client.request("test/dump", json!({}), Duration::from_secs(5)).await.unwrap()
-    })
+    });
+}
+
+fn dump(state: &VsrAppState, client: &LspClient) -> serde_json::Value {
+    flush_documents(state);
+    state.runtime.block_on(client.request("test/dump", json!({}), Duration::from_secs(5))).unwrap()
 }
 
 #[test]
@@ -178,11 +190,14 @@ fn excess_folders_never_fall_back_to_the_primary_server() {
     let (_temp, mut state, a, b) = workspace();
     let mut folders = vec![(a.clone(), "primary".to_owned())];
     for i in 1..=7 {
+        fs::create_dir(a.join(i.to_string())).unwrap();
         folders.push((a.join(i.to_string()), i.to_string()));
     }
     folders.push((b.clone(), "ninth".to_owned()));
     let lang = LanguageId::PlainText;
-    state.lsp_host.set_folders(&folders);
+    state.folders = folders;
+    state.reset_lsp_folders();
+    trust::approve(&mut state);
     let (_, left) = recorder(&mut state, 0, "single");
     for slot in 1..=7 {
         state.lsp_host.sessions.insert((lang, slot), Arc::new(()));
@@ -198,6 +213,19 @@ fn excess_folders_never_fall_back_to_the_primary_server() {
     let root = state.lsp_host.session(lang).unwrap();
     assert!(!state.lsp_host.owns(&root, &a.join("1").join("nested.txt")));
     assert!(!state.lsp_host.owns(&root, &b.parent().unwrap().join("outside.txt")));
+    let generation = state.lsp_host.review_generation;
+    assert!(lifecycle::stop_idle(&mut state, generation, &root));
+    state.lsp_host.ensure_for(&path, lang);
+    assert!(state.server_for_document(state.active_doc().unwrap()).is_none());
+    let (_, ninth) = recorder(&mut state, 8, "single");
+    assert_eq!(dump(&state, &ninth)[1], json!([["didOpen", path_to_file_uri(&path), "hello"]]));
+    state.open_file(&a.join("test.txt")).unwrap();
+    assert!(matches!(
+        state.server_for_document(state.active_doc().unwrap()),
+        Some(LspServerState::Failed { error }) if error.contains("8 language servers")
+    ));
+    assert_eq!(state.lsp_host.sessions.len(), 8);
+    assert!(state.lsp_host.session(lang).is_none());
 }
 
 #[test]
@@ -217,7 +245,7 @@ fn live_single_root_clangd_keeps_its_own_header_and_unsaved_buffer_after_restart
     }
     let saved = fs::read(&second).unwrap();
     let lang = LanguageId::Cpp;
-    state.open_file(&first).unwrap();
+    let first_id = state.open_file(&first).unwrap();
     state.open_file(&second).unwrap();
     let doc = state.active_doc_mut().unwrap();
     doc.select_all();
@@ -239,6 +267,7 @@ fn live_single_root_clangd_keeps_its_own_header_and_unsaved_buffer_after_restart
     let right = state.lsp_host.document_client(&second, lang).unwrap();
     assert!(!left.supports_workspace_folders(), "This test needs a single-root clangd");
     assert!(!Arc::ptr_eq(&left, &right));
+    flush_documents(&state);
     for (path, client, line, root) in [(&first, &left, 1, &a), (&second, &right, 2, &b)] {
         let locations = state
             .runtime
@@ -255,6 +284,28 @@ fn live_single_root_clangd_keeps_its_own_header_and_unsaved_buffer_after_restart
     wait_for(&mut state, ready);
     assert!(!Arc::ptr_eq(&right, &state.lsp_host.document_client(&second, lang).unwrap()));
     assert!(Arc::ptr_eq(&left, &state.lsp_host.document_client(&first, lang).unwrap()));
+    let generation = state.lsp_host.review_generation;
+    let primary = state.lsp_host.session(lang).unwrap();
+    let secondary = state.lsp_host.session_at((lang, 1)).unwrap();
+    let survivor = state.lsp_host.document_client(&second, lang).unwrap();
+    state.close_tab(first_id);
+    assert!(!lifecycle::stop_idle(&mut state, generation, &secondary));
+    assert!(lifecycle::stop_idle(&mut state, generation, &primary));
+    wait_for(&mut state, |_| left.status() == vsr_lsp::LspStatus::Stopped);
+    assert!(state.lsp_host.session(lang).is_none());
+    assert!(state.active_doc().unwrap().buffer.text().contains("ONLY_IN_BETA"));
+    state.open_file(&first).unwrap();
+    wait_for(&mut state, ready);
+    let restarted = state.lsp_host.document_client(&first, lang).unwrap();
+    assert!(!Arc::ptr_eq(&left, &restarted));
+    assert!(Arc::ptr_eq(&survivor, &state.lsp_host.document_client(&second, lang).unwrap()));
+    flush_documents(&state);
+    let locations = state
+        .runtime
+        .block_on(restarted.goto_definition(&path_to_file_uri(&first), Position::new(1, 20)))
+        .unwrap();
+    assert_eq!(locations.len(), 1);
+    assert_eq!(file_uri_to_path(&locations[0].uri), Some(a.join("source.hpp")));
     assert_eq!(fs::read(&second).unwrap(), saved);
     state.lsp_host.shutdown_all();
 }

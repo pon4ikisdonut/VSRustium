@@ -17,6 +17,7 @@ use vsr_lsp::{
 use crate::state::{AsyncMessage, TabContent, VsrAppState};
 
 mod container;
+mod lifecycle;
 mod routing;
 pub(crate) mod trust;
 use routing::{Routes, ServerKey};
@@ -246,9 +247,6 @@ impl LspHost {
 
     /// Ensures a language server is spawned for `lang` if available on `PATH`.
     pub fn ensure_started(&mut self, lang: LanguageId) {
-        if self.root_path.as_deref().and_then(|root| self.container_language(root)) == Some(lang) {
-            return;
-        }
         self.launch(lang, None);
     }
 
@@ -264,7 +262,9 @@ impl LspHost {
         let (lang, slot) = key;
         // Both the primary server and every negotiated fallback pass here.
         // Docker uses a separate review of its exact target and command.
-        if (container.is_none() && !self.local_trusted) || self.sessions.contains_key(&key) {
+        if self.sessions.contains_key(&key)
+            || (container.is_none() && (!self.local_trusted || !self.local_slot_available(key)))
+        {
             return;
         }
         let Some(spec) = default_server_for_language(lang) else {

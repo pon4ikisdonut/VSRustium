@@ -1,6 +1,6 @@
 //! Exercise races through the application's real UI queue using temporary workspaces.
 use super::*;
-mod folders;
+pub(super) mod folders;
 use crate::LogBuffer;
 use std::fs;
 use std::time::{Duration, Instant};

@@ -6,6 +6,7 @@ The [workflow score](docs/PARITY.md) remains **67.5%**. The fixes improve existi
 
 ### Workbench
 
+- Inspect local language servers in Manage Language Server Trust. Stop a server without open documents to free its slot while keeping the other servers and the current trust decision.
 - Activate an installed CommonJS extension for the active file’s language from the Extensions panel after reviewing the package and editor. Opening a document alone never starts the extension.
 - Display bounded, static PNG output in notebooks. Interrupt a running cell and keep the Python kernel when it acknowledges cancellation.
 - Load missing Base sections for ordinary Git text conflicts. Compare the regenerated conflict with the document before offering Base choices.

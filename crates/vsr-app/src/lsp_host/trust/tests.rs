@@ -1,5 +1,5 @@
 use super::*;
-use crate::lsp_host::sessions::workspace;
+use crate::lsp_host::sessions::{folders::recorder, workspace};
 use std::{fs, sync::Arc};
 use vsr_core::LanguageId;
 
@@ -72,17 +72,18 @@ fn stopping_local_servers_invalidates_late_replies_and_keeps_container_preferenc
     assert!(decide(&mut state, generation, true).is_err());
 }
 
-fn click(ctx: &egui::Context, state: &mut VsrAppState, label: &str) {
-    use egui::{vec2, Event, Pos2, RawInput, Rect};
+fn click(
+    ctx: &egui::Context,
+    state: &mut VsrAppState,
+    label: &str,
+    size: egui::Vec2,
+) -> Vec<String> {
+    use egui::{Event, Pos2, RawInput, Rect};
+    let screen = Rect::from_min_size(Pos2::ZERO, size);
     let mut frame = |events| {
-        ctx.run(
-            RawInput {
-                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(860., 680.))),
-                events,
-                ..Default::default()
-            },
-            |ctx| crate::ui::overlays::show(state, ctx),
-        )
+        ctx.run(RawInput { screen_rect: Some(screen), events, ..Default::default() }, |ctx| {
+            crate::ui::overlays::show(state, ctx)
+        })
     };
     frame(vec![]);
     let output = frame(vec![]);
@@ -95,7 +96,7 @@ fn click(ctx: &egui::Context, state: &mut VsrAppState, label: &str) {
                 return None;
             }
             let pos = t.visual_bounding_rect().center();
-            assert!(s.clip_rect.contains(pos));
+            assert!(s.clip_rect.contains(pos) && screen.contains(pos));
             Some(pos)
         })
         .unwrap_or_else(|| panic!("Missing review action {label}"));
@@ -110,6 +111,16 @@ fn click(ctx: &egui::Context, state: &mut VsrAppState, label: &str) {
             },
         ]);
     }
+    output
+        .shapes
+        .iter()
+        .filter_map(|s| {
+            let egui::Shape::Text(t) = &s.shape else { return None };
+            s.clip_rect
+                .contains(t.visual_bounding_rect().center())
+                .then(|| t.galley.text().to_owned())
+        })
+        .collect()
 }
 
 #[test]
@@ -121,8 +132,53 @@ fn review_requires_an_explicit_click_and_can_be_revoked() {
     {
         crate::actions::execute_command(&mut state, &ctx, "workbench.action.languageServerTrust");
         assert!(matches!(state.overlay, Overlay::LanguageTrust { .. }));
-        click(&ctx, &mut state, action);
+        click(&ctx, &mut state, action, egui::vec2(860., 680.));
         assert_eq!(state.lsp_host.local_trusted, enabled);
         assert_eq!(state.overlay, Overlay::None);
     }
+}
+
+#[test]
+fn narrow_review_stops_one_idle_server_without_revoking_trust() {
+    let (_temp, mut state, a, _) = workspace();
+    let tab = state.open_file(&a.join("test.txt")).unwrap();
+    state.toggle_split();
+    approve(&mut state);
+    let (active, _) = recorder(&mut state, 0, "single");
+    let (idle, _) = recorder(&mut state, 1, "single");
+    let ctx = egui::Context::default();
+    let size = egui::vec2(320., 300.);
+    review(&mut state);
+    let labels = click(&ctx, &mut state, "Stop Idle", size);
+    assert!(labels.iter().any(|label| label.starts_with("#1 · recorder")));
+    assert!(labels.iter().any(|label| label.starts_with("#2 · recorder")));
+    assert!(labels.iter().any(|label| label == "Active · 1 open file"));
+    assert!(labels.iter().any(|label| label == "Idle · 0 open files"));
+    assert_eq!(labels.iter().filter(|label| *label == "Stop Idle").count(), 1);
+    assert!(matches!(state.overlay, Overlay::LanguageTrust { .. }));
+    assert!(state.lsp_host.local_trusted);
+    assert!(idle.token.upgrade().is_none());
+    assert!(active.token.upgrade().is_some());
+    assert_eq!(state.split_tabs(), Some([tab, tab]));
+    click(&ctx, &mut state, "Stop Local Servers", size);
+    assert!(active.token.upgrade().is_none());
+    assert!(!state.lsp_host.local_trusted);
+    assert_eq!(state.overlay, Overlay::None);
+}
+
+#[test]
+fn shared_review_counts_both_folders_and_has_no_idle_button() {
+    let (_temp, mut state, a, b) = workspace();
+    state.open_file(&a.join("test.txt")).unwrap();
+    state.open_file(&b.join("test.txt")).unwrap();
+    approve(&mut state);
+    let (shared, _) = recorder(&mut state, 0, "multi");
+    let ctx = egui::Context::default();
+    review(&mut state);
+    let labels = click(&ctx, &mut state, "Close", egui::vec2(640., 420.));
+    assert!(labels.iter().any(|label| label.contains("All 2 folders")));
+    assert!(labels.iter().any(|label| label == "Active · 2 open files"));
+    assert!(!labels.iter().any(|label| label == "Stop Idle"));
+    assert!(shared.token.upgrade().is_some());
+    assert!(state.lsp_host.local_trusted);
 }

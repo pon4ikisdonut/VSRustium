@@ -27,6 +27,8 @@ On [500fcf9](https://github.com/pon4ikisdonut/VSRustium/actions/runs/52254396600
 
 **Language activation** — `host/on_language.rs` offers enabled, unambiguous managed packages that declare an exact `onLanguage:<id>` event. A saved multi-root workspace uses the innermost matching folder. Reject plaintext, external and remote files, buffers above 2 MiB and stale selections. `host/selection.rs` shares eligibility with command activation. Review and post-approval workers check the package, file and dependencies under shared locks. The request uses `activateOnly` and has no edit target. Run `VSRUSTIUM_TEST_NODE=1 cargo test --locked -p vsr-app host::on_language` for a real host.
 
+**Local server management** — `lsp_host/lifecycle.rs` counts open paths across tracked documents and every editor tab. Stop Idle applies only to a ready local session with zero matching paths. Recheck the trust generation, route and launch token before stopping. Reject late messages and preserve diagnostics from other sources. Test `VSRUSTIUM_TEST_SINGLE_ROOT_CLANGD=1` with a clangd version that advertises single-folder support. Verify that the idle process exits and its neighbor still sees the unsaved buffer.
+
 ## Issue fixes on dev
 
 [Changes after the 0.2.2 packaging update](https://github.com/pon4ikisdonut/VSRustium/compare/2fe4658...570e927e0ed4f55cdcbb33dcea802a4e029bd082) address the 18 reported issues #35 and #37–53. The public 0.2.2 packages predate these fixes. A reference here records the implementation and does not change the issue status.
