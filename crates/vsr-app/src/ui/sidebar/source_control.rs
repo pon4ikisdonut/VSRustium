@@ -1,3 +1,5 @@
+mod stash;
+
 use std::path::Path;
 
 use egui::{Align2, FontId, Key, Modifiers, TextEdit, UiBuilder};
@@ -74,6 +76,11 @@ pub(super) fn show_source_control(state: &mut VsrAppState, ui: &mut Ui) {
         return;
     };
 
+    if stash::show(ui, state) {
+        view.confirm = None;
+        ui.data_mut(|d| d.insert_temp(id, view));
+        return;
+    }
     let (header, toggle) = section_header(ui, &p, "CHANGES", !view.collapsed, 76.0, false);
     if toggle {
         view.collapsed = !view.collapsed;
@@ -200,8 +207,8 @@ fn repository_menu(ui: &mut Ui, state: &mut VsrAppState) {
         ('\u{ec1d}', "Fetch", "git.fetch"),
         ('\u{eb40}', "Pull", "git.pull"),
         ('\u{eb41}', "Push", "git.push"),
-        ('\u{ec26}', "Stash", "git.stash"),
-        ('\u{ec28}', "Pop Stash", "git.stashPop"),
+        ('\u{ec26}', "Stash Changes…", "git.stash"),
+        ('\u{ec28}', "Apply Stash…", "git.stashApply"),
         ('\u{ea60}', "Stage All Changes", "git.stageAll"),
         ('\u{eb3b}', "Unstage All Changes", "git.unstageAll"),
         ('\u{eb37}', "Refresh", "git.refresh"),

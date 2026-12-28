@@ -1,0 +1,284 @@
+//! Stash operations use a pinned worktree, bounded binary records and no shell.
+//! Never select an entry by a moving reflog number when applying it.
+use anyhow::{bail, ensure, Context as _, Result};
+use std::path::{Path, PathBuf};
+use std::process::{ExitStatus, Stdio};
+use std::time::Duration;
+use tokio::io::{AsyncRead, AsyncReadExt};
+use tokio::process::Command;
+
+const LIMIT: usize = 4 * 1024 * 1024;
+pub(crate) const MAX_STASHES: usize = 100;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Entry {
+    pub oid: String,
+    pub subject: String,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct Inventory {
+    pub root: PathBuf,
+    pub head: String,
+    pub common: PathBuf,
+    git_dir: PathBuf,
+    identities: [Identity; 3],
+    pub entries: Vec<Entry>,
+    pub truncated: bool,
+}
+
+// A different checkout can be placed at the same name with the same HEAD.
+#[derive(Debug, PartialEq, Eq)]
+struct Identity(u64, u64);
+
+fn identity(path: &Path) -> Result<Identity> {
+    let meta = path.symlink_metadata()?;
+    ensure!(meta.is_dir() && path.canonicalize()? == path, "Repository location changed.");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        Ok(Identity(meta.dev(), meta.ino()))
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        ensure!(meta.file_attributes() & 0x400 == 0, "Unexpected repository link.");
+        Ok(Identity(0, meta.creation_time()))
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let time = meta.created()?.duration_since(std::time::UNIX_EPOCH)?;
+        Ok(Identity(time.as_secs(), u64::from(time.subsec_nanos())))
+    }
+}
+
+pub(crate) fn visible(s: &str, max: usize) -> String {
+    let mut chars = s.chars();
+    let mut text: String = chars.by_ref().take(max).map(|ch| {
+        if ch.is_control() || matches!(ch, '\u{061c}' | '\u{200e}'..='\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2066}'..='\u{2069}') {
+            '�'
+        } else {
+            ch
+        }
+    }).collect();
+    if chars.next().is_some() {
+        text.push('…');
+    }
+    text
+}
+
+pub(super) fn oid(value: &str) -> bool {
+    matches!(value.len(), 40 | 64) && value.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+struct Output {
+    status: ExitStatus,
+    bytes: Vec<u8>,
+    truncated: bool,
+    stderr: String,
+}
+
+async fn drain(mut pipe: impl AsyncRead + Unpin, cap: usize) -> std::io::Result<(Vec<u8>, bool)> {
+    let mut buf = [0; 8192];
+    let mut bytes = Vec::new();
+    let mut cut = false;
+    loop {
+        let n = pipe.read(&mut buf).await?;
+        if n == 0 {
+            return Ok((bytes, cut));
+        }
+        let keep = n.min(cap - bytes.len());
+        bytes.extend_from_slice(&buf[..keep]);
+        cut |= keep < n;
+    }
+}
+
+async fn command(root: &Path, args: &[&str], read_only: bool) -> Result<Output> {
+    let mut cmd = Command::new("git");
+    // A terminal can launch this app with an inherited index, namespace or
+    // worktree. Do not let those override the repository selected in the UI.
+    for name in [
+        "GIT_DIR",
+        "GIT_COMMON_DIR",
+        "GIT_WORK_TREE",
+        "GIT_INDEX_FILE",
+        "GIT_NAMESPACE",
+        "GIT_OBJECT_DIRECTORY",
+        "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+        "GIT_PREFIX",
+        "GIT_SHALLOW_FILE",
+        "GIT_CONFIG_PARAMETERS",
+        "GIT_CONFIG_COUNT",
+        "GIT_GLOB_PATHSPECS",
+        "GIT_NOGLOB_PATHSPECS",
+        "GIT_ICASE_PATHSPECS",
+    ] {
+        cmd.env_remove(name);
+    }
+    cmd.current_dir(root)
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .env("GIT_OPTIONAL_LOCKS", "0")
+        .env("GIT_NO_LAZY_FETCH", "1")
+        .env("GIT_NO_REPLACE_OBJECTS", "1")
+        .env("GIT_LITERAL_PATHSPECS", "1")
+        .env("LC_ALL", "C")
+        .args([
+            "--no-pager",
+            "-c",
+            "core.fsmonitor=false",
+            "-c",
+            "color.ui=false",
+            "-c",
+            "log.showSignature=false",
+        ])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(read_only);
+    if args.first() != Some(&"rev-parse") {
+        // A vanished .git must not silently redirect the operation to a parent.
+        cmd.args(["--git-dir=.git", "--work-tree=."]);
+    }
+    if args.starts_with(&["stash", "apply"]) {
+        // Git's merge strategy can otherwise redirect edits to unreviewed
+        // locations when another branch has moved a directory or file.
+        cmd.args(["-c", "merge.renames=false", "-c", "merge.directoryRenames=false"]);
+    }
+    #[cfg(windows)]
+    cmd.creation_flags(0x0800_0000);
+    let mut child = cmd.args(args).spawn().context("Cannot start Git")?;
+    let stdout = child.stdout.take().context("Missing Git output")?;
+    let stderr = child.stderr.take().context("Missing Git errors")?;
+    let (status, (bytes, truncated), (errors, _)) = tokio::try_join!(
+        child.wait(),
+        drain(stdout, if read_only { LIMIT } else { 8192 }),
+        drain(stderr, 8192)
+    )?;
+    Ok(Output {
+        status,
+        bytes,
+        truncated,
+        stderr: String::from_utf8_lossy(&errors).trim().to_owned(),
+    })
+}
+
+pub(super) async fn read(root: &Path, args: &[&str]) -> Result<Vec<u8>> {
+    let output = tokio::time::timeout(Duration::from_secs(30), command(root, args, true))
+        .await
+        .context("Git inspection timed out")??;
+    if !output.status.success() {
+        bail!("Git inspection failed. {}", visible(&output.stderr, 512));
+    }
+    ensure!(!output.truncated, "Git inspection exceeded 4 MiB. Review a smaller change set.");
+    Ok(output.bytes)
+}
+
+fn parse_entries(bytes: &[u8]) -> Result<(Vec<Entry>, bool)> {
+    if bytes.is_empty() {
+        return Ok((Vec::new(), false));
+    }
+    let mut values = bytes.strip_suffix(&[0]).context("Incomplete stash list")?.split(|&b| b == 0);
+    let mut entries = Vec::new();
+    while let Some(raw) = values.next() {
+        let id = std::str::from_utf8(raw)?;
+        ensure!(oid(id), "Invalid stash object ID.");
+        let subject = values.next().context("Incomplete stash subject")?;
+        entries.push(Entry {
+            oid: id.into(),
+            subject: visible(&String::from_utf8_lossy(subject), 1024),
+        });
+    }
+    let truncated = entries.len() > MAX_STASHES;
+    entries.truncate(MAX_STASHES);
+    Ok((entries, truncated))
+}
+
+impl Inventory {
+    pub(super) async fn read(root: &Path) -> Result<Self> {
+        let repo = identity(root)?;
+        let marker = root.join(".git").symlink_metadata().context("Missing Git worktree marker")?;
+        ensure!(marker.is_dir() || marker.is_file(), "Unsupported Git worktree marker.");
+        let bytes = read(
+            root,
+            &[
+                "rev-parse",
+                "--path-format=absolute",
+                "--show-toplevel",
+                "--git-dir",
+                "--git-common-dir",
+                "HEAD",
+            ],
+        )
+        .await
+        .context("Stashes require an existing local Git commit")?;
+        let mut fields = std::str::from_utf8(&bytes)?.lines();
+        let mut path = || -> Result<PathBuf> {
+            let path = Path::new(fields.next().context("Missing Git path")?);
+            ensure!(path.is_absolute(), "Expected an absolute Git path.");
+            Ok(path.canonicalize()?)
+        };
+        ensure!(path()? == root, "Repository root changed. Refresh Source Control.");
+        let git_dir = path()?;
+        let common = path()?;
+        let head = fields.next().context("Missing HEAD")?;
+        ensure!(oid(head) && fields.next().is_none(), "Unexpected Git repository identity.");
+        let identities = [repo, identity(&git_dir)?, identity(&common)?];
+        let max = format!("--max-count={}", MAX_STASHES + 1);
+        let data =
+            read(root, &["stash", "list", "-z", &max, "--format=%H%x00%gs", "--no-color"]).await?;
+        let (entries, truncated) = parse_entries(&data)?;
+        Ok(Self {
+            root: root.to_owned(),
+            head: head.to_owned(),
+            git_dir,
+            common,
+            identities,
+            entries,
+            truncated,
+        })
+    }
+
+    pub(super) fn check_identity(&self) -> Result<()> {
+        let current = [identity(&self.root)?, identity(&self.git_dir)?, identity(&self.common)?];
+        ensure!(current == self.identities, "Repository was replaced. Review again.");
+        Ok(())
+    }
+
+    pub(super) fn check_location(&self) -> Result<()> {
+        self.check_identity()?;
+        for marker in [
+            "MERGE_HEAD",
+            "CHERRY_PICK_HEAD",
+            "REVERT_HEAD",
+            "rebase-apply",
+            "rebase-merge",
+            "sequencer",
+            "index.lock",
+            "HEAD.lock",
+        ] {
+            check_marker(&self.git_dir, marker)?;
+        }
+        check_marker(&self.common, "refs/stash.lock")?;
+        Ok(())
+    }
+}
+
+fn check_marker(directory: &Path, marker: &str) -> Result<()> {
+    match directory.join(marker).symlink_metadata() {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error.into()),
+        Ok(_) => bail!("Finish the active Git operation before using Stash ({marker})."),
+    }
+}
+
+pub(super) async fn write(root: &Path, args: &[&str]) -> Result<()> {
+    // Do not kill Git partway through a worktree update. No deletion or
+    // cleanup command follows a failure, including an apply conflict.
+    let output = command(root, args, false).await?;
+    if !output.status.success() {
+        let stdout = String::from_utf8_lossy(&output.bytes);
+        let details = format!("{} {}", output.stderr, stdout.trim());
+        bail!("Git returned {}. {}", output.status, visible(details.trim(), 768));
+    }
+    Ok(())
+}

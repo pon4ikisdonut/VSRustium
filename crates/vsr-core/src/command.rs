@@ -329,8 +329,8 @@ pub fn builtin_commands() -> Vec<CommandDescriptor> {
         cmd!("git.fetch", "Fetch", Some("Git"), None),
         cmd!("git.pull", "Pull", Some("Git"), None),
         cmd!("git.push", "Push", Some("Git"), None),
-        cmd!("git.stash", "Stash", Some("Git"), None),
-        cmd!("git.stashPop", "Pop Stash", Some("Git"), None),
+        cmd!("git.stash", "Stash Changes…", Some("Git"), None),
+        cmd!("git.stashApply", "Apply Stash…", Some("Git"), None),
         cmd!("git.checkout", "Checkout to...", Some("Git"), None),
         // Application
         cmd!("workbench.action.quit", "Quit", Some("File"), Some("Ctrl+Q")),
@@ -340,5 +340,10 @@ pub fn builtin_commands() -> Vec<CommandDescriptor> {
 /// Finds a built-in command descriptor by its exact command ID.
 #[must_use]
 pub fn find_command(id: &str) -> Option<CommandDescriptor> {
+    // Old shortcuts open the same non-destructive picker. Keep the legacy ID
+    // out of the palette so it never advertises an action that deletes a stash.
+    if id == "git.stashPop" {
+        return Some(cmd!("git.stashPop", "Apply Stash… (Keep Entry)", Some("Git"), None));
+    }
     builtin_commands().into_iter().find(|c| c.id.as_str() == id)
 }

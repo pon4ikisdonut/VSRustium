@@ -459,6 +459,9 @@ pub fn execute_command(state: &mut VsrAppState, ctx: &Context, command_id: &str)
         }
         "git.refresh" => {
             state.spawn_git_discover();
+            if state.git.current.stash.open {
+                crate::git_roots::stash::refresh(state, ctx);
+            }
         }
         "git.stageAll" => {
             spawn_git_op(state, GitOp::StageAll);
@@ -480,8 +483,9 @@ pub fn execute_command(state: &mut VsrAppState, ctx: &Context, command_id: &str)
         "git.fetch" => spawn_git_op(state, GitOp::Fetch),
         "git.pull" => spawn_git_op(state, GitOp::Pull),
         "git.push" => spawn_git_op(state, GitOp::Push),
-        "git.stash" => spawn_git_op(state, GitOp::StashPush(None)),
-        "git.stashPop" => spawn_git_op(state, GitOp::StashPop),
+        "git.stash" | "git.stashApply" | "git.stashPop" => {
+            crate::git_roots::stash::open(state, ctx, command_id);
+        }
         "workbench.action.quit" => {
             if !crate::multi::guard::intercept_quit(state, ctx, false) {
                 // A last edit can arrive before the native Close. Only an
@@ -530,8 +534,6 @@ pub enum GitOp {
     Fetch,
     Pull,
     Push,
-    StashPush(Option<String>),
-    StashPop,
 }
 
 /// Executes a Git mutation on the Tokio runtime and notifies the UI thread on completion.
@@ -547,7 +549,22 @@ pub fn spawn_git_op(state: &VsrAppState, op: GitOp) {
     let session = state.git.session();
     let tx = state.async_tx.clone();
     let repaint = state.repaint_cb.clone();
+    let Ok(write) = state.git.current.mutation.clone().try_lock_owned() else {
+        let _ = tx.send(AsyncMessage::GitActionDone {
+            session,
+            root: repo,
+            ok: false,
+            submitted: None,
+            message: "Wait for the current Git operation to finish.".into(),
+        });
+        state.request_repaint();
+        return;
+    };
     state.runtime.spawn(async move {
+        let _write = write;
+        if session.strong_count() == 0 {
+            return;
+        }
         let (ok, message) = match op {
             GitOp::Stage(rel) => match vsr_git::stage(&repo, &rel).await {
                 Ok(()) => (true, format!("Staged {rel}")),
@@ -598,14 +615,6 @@ pub fn spawn_git_op(state: &VsrAppState, op: GitOp) {
             GitOp::Push => match vsr_git::push(&repo).await {
                 Ok(_) => (true, "Pushed to remote".to_owned()),
                 Err(e) => (false, format!("Push failed: {e}")),
-            },
-            GitOp::StashPush(msg) => match vsr_git::stash_push(&repo, msg.as_deref()).await {
-                Ok(_) => (true, "Stashed changes".to_owned()),
-                Err(e) => (false, format!("Stash failed: {e}")),
-            },
-            GitOp::StashPop => match vsr_git::stash_pop(&repo).await {
-                Ok(_) => (true, "Popped stash".to_owned()),
-                Err(e) => (false, format!("Stash pop failed: {e}")),
             },
         };
         let _ =

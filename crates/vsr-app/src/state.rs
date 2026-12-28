@@ -316,6 +316,7 @@ pub enum AsyncMessage {
         root: PathBuf,
         result: Result<Box<crate::git_roots::Snapshot>, String>,
     },
+    GitStash(Box<crate::git_roots::stash::Reply>),
     GitBlameReady {
         session: Weak<()>,
         path: PathBuf,
@@ -1648,8 +1649,10 @@ impl VsrAppState {
         // path) never matches the tab.
         let canonical = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
         let path = canonical.as_path();
-        // Find the tab for this path
-        let Some(tab_idx) = self.tabs.iter().position(|t| t.file_path() == Some(path)) else {
+        // An older Git diff tab can have the same path as the live editor.
+        let Some(tab_idx) = self.tabs.iter().position(|tab| {
+            matches!(&tab.content, TabContent::Editor(doc) if doc.path.as_deref() == Some(path))
+        }) else {
             return false;
         };
         // Never reload dirty buffers
@@ -2971,6 +2974,7 @@ impl VsrAppState {
                 AsyncMessage::GitStatusReady { session, root, result } => {
                     self.git_status_ready(session, root, result)
                 }
+                AsyncMessage::GitStash(reply) => reply.deliver(self),
                 AsyncMessage::GitBlameReady { session, path, lines } => {
                     if !self.git.valid(&session) {
                         continue;

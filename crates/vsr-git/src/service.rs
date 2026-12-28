@@ -45,6 +45,9 @@ impl GitService {
         let mut cmd = Command::new(&self.git_bin);
         cmd.current_dir(cwd)
             .env("GIT_TERMINAL_PROMPT", "0")
+            // Background status and diff must not compete with a user operation
+            // just to refresh the cached index. Git still takes required locks.
+            .env("GIT_OPTIONAL_LOCKS", "0")
             .env("GIT_LITERAL_PATHSPECS", "1")
             .env("LC_ALL", "C")
             .args(args)

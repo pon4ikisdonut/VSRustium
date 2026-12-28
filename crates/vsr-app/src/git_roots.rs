@@ -8,6 +8,8 @@ use std::sync::{Arc, Weak};
 use tokio::sync::Semaphore;
 use vsr_git::{BranchInfo, GitFileState, GitStatus};
 
+pub mod stash;
+
 #[cfg(test)]
 mod tests;
 
@@ -49,6 +51,8 @@ pub struct Repository {
     pub amend: bool,
     pub busy: bool,
     pub error: Option<String>,
+    pub(crate) stash: stash::Panel,
+    pub(crate) mutation: Arc<tokio::sync::Mutex<()>>,
     order: usize,
     refresh_pending: bool,
 }
@@ -131,6 +135,7 @@ impl WorkspaceGit {
         let Some(other) = self.others.iter_mut().find(|r| r.root.as_deref() == Some(root)) else {
             return false;
         };
+        self.current.stash.leave();
         std::mem::swap(&mut self.current, other);
         true
     }
@@ -201,6 +206,9 @@ impl WorkspaceGit {
         for repo in std::iter::once(&mut self.current).chain(&mut self.others) {
             repo.busy = false;
             repo.refresh_pending = false;
+            let message = std::mem::take(&mut repo.stash.message);
+            repo.stash = stash::Panel::default();
+            repo.stash.message = message;
         }
     }
 }

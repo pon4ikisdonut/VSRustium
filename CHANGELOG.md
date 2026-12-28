@@ -24,6 +24,7 @@ The [20-workflow estimate](docs/PARITY.md) remains **67.5%**. The updates below 
 - Share folder-specific file exclusions across Explorer, Quick Open, search and replace. Skip excluded directories and discard old previews after a filter change.
 - Support `files.exclude` sibling conditions in user, workspace and folder JSONC. Recheck the previewed rules when applying replacements and report files hidden by new siblings.
 - Show session-local Watch expressions, values, types and errors in the selected debug frame. Ignore stale responses after a step, stop, edit or removal.
+- Review stashes in the selected repository. Save with optional untracked files, restore an earlier stash with its index and keep the entry available after a conflict.
 - Align conflict lines with context and diff3 base comparisons. Keep one editable draft per conflict, protect against stale documents and confirm before discarding drafts.
 - Ignore test results delivered after Cancel. Remember runtime duplicates in unchanged Node test files and stop Unix test descendants holding the launcher’s pipes open.
 - Apply the profile’s save rules to files outside the active workspace after a root change, including delayed saves and Save As.
