@@ -1,5 +1,6 @@
 //! Integrated bottom panel: live PTY Terminal, Problems, Output, and Debug Console.
 
+mod profiles;
 mod terminal;
 mod views;
 
@@ -160,9 +161,9 @@ fn toolbar(state: &mut VsrAppState, ui: &mut Ui, rect: Rect, options: &mut Panel
                     command = state.terminal_manager.active_id().map(terminal::Command::Split);
                 }
             }
-            if !narrow {
-                let list = action(ui, p, &mut right, y, '\u{eab4}', "Select Terminal");
-                menu(ui, &list, |ui| command = terminal::list(state, ui));
+            if rect.width() >= 190.0 {
+                let list = action(ui, p, &mut right, y, '\u{eab4}', "New Terminal With Profile…");
+                profiles::menu(state, ui, &list, &mut command);
             }
             if action(ui, p, &mut right, y, '\u{ea60}', "New Terminal (Ctrl+Shift+`)").clicked() {
                 command = Some(terminal::Command::New);
@@ -480,6 +481,48 @@ mod tests {
         click(&ctx, &mut state, label(&expanded, "\u{eab4}"));
         let restored = frame(&ctx, &mut state, 900.0, Vec::new());
         assert!(label(&restored, "OUTPUT").y > 480.0);
+    }
+
+    #[test]
+    fn terminal_profile_menu_waits_for_a_choice_and_keeps_the_default() {
+        let ctx = egui::Context::default();
+        crate::fonts::install_fonts(&ctx, None);
+        ctx.style_mut(|style| style.animation_time = 0.);
+        let dir = tempfile::tempdir().unwrap();
+        let paths = vsr_core::AppPaths::from_root_dirs(
+            dir.path().join("c"),
+            dir.path().join("d"),
+            dir.path().join("u"),
+        );
+        let mut state =
+            VsrAppState::new_with_paths(None, crate::LogBuffer::default(), paths).unwrap();
+        state.panel_visible = true;
+        state.active_panel_tab = PanelTab::Terminal;
+        state.settings.terminal_integrated_shell = Some("user-default".to_owned());
+        #[cfg(unix)]
+        let (name, path) = ("sh", std::path::PathBuf::from("/bin/sh"));
+        #[cfg(windows)]
+        let (name, path) = (
+            "Command Prompt",
+            std::path::PathBuf::from(std::env::var_os("SystemRoot").unwrap())
+                .join(r"System32\cmd.exe"),
+        );
+        let output = frame(&ctx, &mut state, 900., vec![]);
+        let arrow = label(&output, "\u{eab4}");
+        click(&ctx, &mut state, arrow);
+        frame(&ctx, &mut state, 900., vec![]);
+        let output = frame(&ctx, &mut state, 900., vec![]);
+        assert!(state.terminal_manager.is_empty());
+        let choice = label(&output, name);
+        frame(&ctx, &mut state, 900., vec![Event::PointerMoved(choice)]);
+        click(&ctx, &mut state, choice);
+        assert_eq!(state.terminal_manager.len(), 1);
+        assert_eq!(
+            state.terminal_manager.active().unwrap().session.shell(),
+            path.to_str().unwrap()
+        );
+        assert_eq!(state.settings.terminal_integrated_shell.as_deref(), Some("user-default"));
+        state.terminal_manager.close_all();
     }
 
     #[cfg(unix)]

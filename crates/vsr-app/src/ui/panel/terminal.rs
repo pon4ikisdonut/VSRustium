@@ -11,6 +11,7 @@ use crate::ui::icons;
 
 pub(super) enum Command {
     New,
+    Profile(super::profiles::Profile),
     Kill(TerminalId),
     Split(TerminalId),
     Switch(TerminalId),
@@ -79,6 +80,7 @@ pub(super) fn menu(state: &VsrAppState, ui: &mut Ui) -> Option<Command> {
 
 pub(super) fn execute(state: &mut VsrAppState, options: &mut PanelOptions, command: Command) {
     match command {
+        Command::Profile(profile) => return super::profiles::launch(state, profile),
         Command::New => state.spawn_terminal_tab(),
         Command::Switch(id) => {
             state.terminal_manager.switch(id);
@@ -418,6 +420,7 @@ fn grid(state: &mut VsrAppState, ui: &Ui, grid_rect: Rect, id: TerminalId) {
         // Forward keyboard events to live PTY when focused
         if active
             && state.terminal_focused
+            && !ui.memory(|m| m.any_popup_open())
             && !crate::app::editing_text_field(ui.ctx())
             && matches!(state.overlay, crate::state::Overlay::None)
         {

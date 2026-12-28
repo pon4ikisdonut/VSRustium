@@ -342,6 +342,9 @@ impl TerminalSession {
             .openpty(PtySize { rows, cols, pixel_width: 0, pixel_height: 0 })
             .map_err(|e| TerminalError::PtyOpen(e.to_string()))?;
 
+        #[cfg(windows)]
+        let mut cmd = CommandBuilder::new(conpty::program(&shell).as_ref());
+        #[cfg(not(windows))]
         let mut cmd = CommandBuilder::new(&shell);
         // On Windows portable-pty refreshes PATH from the registry. That loses
         // toolchains added by the developer shell that launched this window.
@@ -354,6 +357,8 @@ impl TerminalSession {
             cmd.arg(arg);
         }
         if let Some(cwd) = &opts.cwd {
+            #[cfg(windows)]
+            let cwd = conpty::working_directory(&shell, cwd)?;
             cmd.cwd(cwd);
         }
         cmd.env("TERM", "xterm-256color");
