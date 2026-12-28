@@ -1,3 +1,5 @@
+mod stash;
+
 use std::path::Path;
 
 use egui::{Align2, FontId, Key, Modifiers, TextEdit, UiBuilder};
@@ -21,11 +23,11 @@ struct SourceView {
 
 pub(super) fn show_source_control(state: &mut VsrAppState, ui: &mut Ui) {
     let p = state.palette.clone();
-    let id = ui.id().with(("scm", &state.git_repo_root));
+    let id = ui.id().with(("scm", &state.git.current.root));
     let mut view = ui.data_mut(|d| d.remove_temp::<SourceView>(id)).unwrap_or_default();
     ui.spacing_mut().item_spacing.y = 0.0;
     header_bar(ui, &p, "SOURCE CONTROL", |ui| {
-        if state.git_repo_root.is_some() {
+        if state.git.current.root.is_some() {
             let more = explorer_button(ui, &p, '\u{ea7c}', "Views and More Actions…");
             controls::popup(ui, &more, |ui| {
                 if ui.selectable_label(!view.collapsed, "Changes").clicked() {
@@ -44,15 +46,21 @@ pub(super) fn show_source_control(state: &mut VsrAppState, ui: &mut Ui) {
                 }
             });
         } else if explorer_button(ui, &p, '\u{eb37}', "Refresh").clicked() {
-            if let Some(root) = &state.workspace_root {
-                state.spawn_git_discover(root);
-            }
+            state.spawn_git_discover();
         }
     });
-    let Some(repo) = state.git_repo_root.clone() else {
+    if state.git.multiple() && select_repository(ui, state) {
+        view.confirm = None;
+        ui.data_mut(|d| d.insert_temp(id, view));
+        ui.ctx().request_repaint();
+        return;
+    }
+    let Some(repo) = state.git.current.root.clone() else {
         egui::Frame::new().inner_margin(egui::Margin::symmetric(20, 6)).show(ui, |ui| {
-            let message = if state.workspace_root.is_some() {
-                "The folder currently open doesn't have a Git repository."
+            let message = if state.git.discovering {
+                "Looking for Git repositories…"
+            } else if state.workspace_root.is_some() {
+                "No Git repositories found in the open folders."
             } else {
                 "Open a folder containing a Git repository to use source control."
             };
@@ -68,6 +76,11 @@ pub(super) fn show_source_control(state: &mut VsrAppState, ui: &mut Ui) {
         return;
     };
 
+    if stash::show(ui, state) {
+        view.confirm = None;
+        ui.data_mut(|d| d.insert_temp(id, view));
+        return;
+    }
     let (header, toggle) = section_header(ui, &p, "CHANGES", !view.collapsed, 76.0, false);
     if toggle {
         view.collapsed = !view.collapsed;
@@ -76,7 +89,7 @@ pub(super) fn show_source_control(state: &mut VsrAppState, ui: &mut Ui) {
     let more = explorer_button(&mut toolbar, &p, '\u{ea7c}', "Repository Actions…");
     controls::popup(&toolbar, &more, |ui| repository_menu(ui, state));
     if explorer_button(&mut toolbar, &p, '\u{eb37}', "Refresh").clicked() {
-        state.spawn_git_status();
+        state.spawn_git_discover();
     }
     let mut commit = explorer_button(&mut toolbar, &p, '\u{eab2}', "Commit").clicked();
 
@@ -86,8 +99,8 @@ pub(super) fn show_source_control(state: &mut VsrAppState, ui: &mut Ui) {
         egui::Frame::new().inner_margin(egui::Margin::symmetric(12, 4)).show(ui, |ui| {
             commit |= commit_editor(ui, state, message_id);
             ui.add_space(6.0);
-            commit |= commit_button(ui, &p, &mut state.git_amend);
-            if let Some(err) = &state.git_error {
+            commit |= commit_button(ui, &p, &mut state.git.current.amend);
+            if let Some(err) = &state.git.current.error {
                 ui.add_space(5.0);
                 ui.colored_label(p.error_fg, err);
             }
@@ -95,7 +108,7 @@ pub(super) fn show_source_control(state: &mut VsrAppState, ui: &mut Ui) {
         let mut pending = None;
         let mut open = None;
         ScrollArea::vertical().id_salt("changes").auto_shrink([false, false]).show(ui, |ui| {
-            let status = &state.git_status;
+            let status = &state.git.current.snapshot.status;
             for (name, hidden, items, other) in [
                 ("Merge Changes", &mut view.hide_conflicts, &status.conflicted[..], &[][..]),
                 ("Staged Changes", &mut view.hide_staged, &status.staged[..], &[][..]),
@@ -117,7 +130,11 @@ pub(super) fn show_source_control(state: &mut VsrAppState, ui: &mut Ui) {
             }
             if status.is_clean() {
                 egui::Frame::new().inner_margin(egui::Margin::symmetric(20, 8)).show(ui, |ui| {
-                    let msg = if state.git_busy { "Refreshing…" } else { "Working tree clean." };
+                    let msg = if state.git.current.busy {
+                        "Refreshing…"
+                    } else {
+                        "Working tree clean."
+                    };
                     ui.label(RichText::new(msg).size(12.0).color(p.muted_fg));
                 });
             }
@@ -136,17 +153,17 @@ pub(super) fn show_source_control(state: &mut VsrAppState, ui: &mut Ui) {
                 if state.open_file(&repo.join(path)).is_some()
                     && matches!(staged, OpenChange::Merge)
                 {
-                    crate::actions::open_overlay(state, crate::state::Overlay::MergeEditor);
+                    crate::merge::open_from_source_control(state);
                 }
             }
         }
     }
 
     if commit {
-        if state.git_amend {
-            let msg = state.git_commit_message.trim();
+        if state.git.current.amend {
+            let msg = state.git.current.commit_message.trim();
             view.confirm = Some(GitOp::Amend((!msg.is_empty()).then(|| msg.to_owned())));
-        } else if state.git_commit_message.trim().is_empty() {
+        } else if state.git.current.commit_message.trim().is_empty() {
             view.collapsed = false;
             ui.memory_mut(|m| m.request_focus(message_id));
             controls::take_keyboard(state);
@@ -169,9 +186,6 @@ pub(super) fn show_source_control(state: &mut VsrAppState, ui: &mut Ui) {
         };
         if let Some(confirmed) = controls::confirmation(ui, &p, action, &message) {
             if confirmed {
-                if matches!(op, GitOp::Amend(_)) {
-                    state.git_commit_message.clear();
-                }
                 spawn_git_op(state, op.clone());
             }
             view.confirm = None;
@@ -193,8 +207,8 @@ fn repository_menu(ui: &mut Ui, state: &mut VsrAppState) {
         ('\u{ec1d}', "Fetch", "git.fetch"),
         ('\u{eb40}', "Pull", "git.pull"),
         ('\u{eb41}', "Push", "git.push"),
-        ('\u{ec26}', "Stash", "git.stash"),
-        ('\u{ec28}', "Pop Stash", "git.stashPop"),
+        ('\u{ec26}', "Stash Changes…", "git.stash"),
+        ('\u{ec28}', "Apply Stash…", "git.stashApply"),
         ('\u{ea60}', "Stage All Changes", "git.stageAll"),
         ('\u{eb3b}', "Unstage All Changes", "git.unstageAll"),
         ('\u{eb37}', "Refresh", "git.refresh"),
@@ -234,9 +248,38 @@ fn repository_menu(ui: &mut Ui, state: &mut VsrAppState) {
     }
 }
 
+fn select_repository(ui: &mut Ui, state: &mut VsrAppState) -> bool {
+    let mut choice = None;
+    egui::Frame::new().inner_margin(egui::Margin::symmetric(10, 5)).show(ui, |ui| {
+        let git = &state.git;
+        egui::ComboBox::from_id_salt("scm-repository")
+            .selected_text(format!("{}  ({})", git.current.label, git.current.changes()))
+            .width(ui.available_width())
+            .truncate()
+            .show_ui(ui, |ui| {
+                for repo in git.ordered() {
+                    let Some(root) = &repo.root else { continue };
+                    let branch = repo.snapshot.status.branch.as_deref().unwrap_or("HEAD");
+                    let label = format!("{} · {}  ({})", repo.label, branch, repo.changes());
+                    if ui
+                        .selectable_label(repo.root == git.current.root, label)
+                        .on_hover_text(root.display().to_string())
+                        .clicked()
+                    {
+                        choice = Some(root.clone());
+                        ui.close_menu();
+                    }
+                }
+            })
+            .response
+            .on_hover_text("Select the repository for source control actions");
+    });
+    choice.is_some_and(|path| state.git.select(&path))
+}
+
 fn repository(ui: &mut Ui, state: &VsrAppState, root: &Path) {
     let p = &state.palette;
-    let status = &state.git_status;
+    let status = &state.git.current.snapshot.status;
     let (_, mut row) = ui.allocate_space(vec2(ui.available_width(), 24.0));
     row = row.shrink2(vec2(12.0, 0.0));
     let mut branch = row;
@@ -288,7 +331,7 @@ fn repository(ui: &mut Ui, state: &VsrAppState, root: &Path) {
     controls::popup(ui, &response, |ui| {
         ui.label(RichText::new("Checkout Branch").color(p.muted_fg));
         ScrollArea::vertical().max_height(280.0).show(ui, |ui| {
-            for b in state.git_branches.iter().filter(|b| !b.is_remote) {
+            for b in state.git.current.snapshot.branches.iter().filter(|b| !b.is_remote) {
                 if ui.selectable_label(b.is_current, &b.name).clicked() && !b.is_current {
                     spawn_git_op(state, GitOp::Checkout(b.name.clone()));
                 }
@@ -300,7 +343,7 @@ fn repository(ui: &mut Ui, state: &VsrAppState, root: &Path) {
 fn commit_editor(ui: &mut Ui, state: &mut VsrAppState, id: egui::Id) -> bool {
     let commit = ui.memory(|m| m.has_focus(id))
         && ui.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::Enter));
-    let hint = if state.git_amend {
+    let hint = if state.git.current.amend {
         "Amend message (optional)"
     } else if ui.available_width() < 200.0 {
         "Message"
@@ -316,7 +359,7 @@ fn commit_editor(ui: &mut Ui, state: &mut VsrAppState, id: egui::Id) -> bool {
             .max_height(110.0)
             .show(ui, |ui| {
                 ui.add(
-                    TextEdit::multiline(&mut state.git_commit_message)
+                    TextEdit::multiline(&mut state.git.current.commit_message)
                         .id(id)
                         .font(FontId::proportional(13.0))
                         .text_color(p.input_fg)

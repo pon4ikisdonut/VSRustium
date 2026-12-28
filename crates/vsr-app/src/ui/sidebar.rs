@@ -67,6 +67,7 @@ const INDENT: f32 = 8.0;
 #[derive(Clone, Default)]
 struct ExplorerView {
     collapsed: bool,
+    sticky: Option<bool>,
     hide_outline: bool,
     hide_timeline: bool,
     outline: bool,
@@ -154,6 +155,10 @@ fn show_explorer(state: &mut VsrAppState, ui: &mut Ui) {
                 if ui.selectable_label(!view.hide_timeline, "Timeline").clicked() {
                     view.hide_timeline = !view.hide_timeline;
                 }
+                let pinned = view.sticky.unwrap_or_else(|| sticky_enabled(&state.settings));
+                if ui.selectable_label(pinned, "Sticky Scroll").clicked() {
+                    view.sticky = Some(!pinned);
+                }
                 ui.separator();
                 if ui.button("Open Folder…").clicked() {
                     execute_command(state, ui.ctx(), "workbench.action.files.openFolder");
@@ -163,7 +168,7 @@ fn show_explorer(state: &mut VsrAppState, ui: &mut Ui) {
     });
 
     let root = state.workspace_root.clone();
-    let title = if let Some(file) = &state.workspace_file {
+    let mut title = if let Some(file) = &state.workspace_file {
         file.file_stem().unwrap_or_default().to_string_lossy().to_uppercase()
     } else if state.folders.len() > 1 {
         "UNTITLED (WORKSPACE)".into()
@@ -172,6 +177,9 @@ fn show_explorer(state: &mut VsrAppState, ui: &mut Ui) {
             .map(|dir| dir.file_name().unwrap_or(dir.as_os_str()).to_string_lossy().to_uppercase())
             .unwrap_or_else(|| "NO FOLDER OPENED".into())
     };
+    if state.workspace_folders_changed() {
+        title.push_str(" •");
+    }
     let active = state.active_tab_ref().and_then(|tab| tab.file_path());
     let changed = active != view.last_file.as_deref();
     if changed {
@@ -319,28 +327,49 @@ fn collect_expanded(node: &vsr_workspace::FileNode, paths: &mut Vec<PathBuf>) {
     }
 }
 
+fn sticky_enabled(settings: &vsr_config::Settings) -> bool {
+    settings
+        .extra
+        .get("workbench.tree.enableStickyScroll")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(true)
+}
+
 /// Keep contiguous siblings together, so even a directory with 100,000 files
 /// needs just one slice. Only expanded folders split a run of sibling rows.
 #[derive(Default)]
 struct TreeRows<'a> {
     slices: Vec<(usize, usize, &'a [vsr_workspace::FileNode])>,
+    // One parent index per slice, regardless of the number of files in that slice.
+    parents: Vec<Option<usize>>,
     len: usize,
 }
 
 impl<'a> TreeRows<'a> {
     fn append(&mut self, children: &'a [vsr_workspace::FileNode], depth: usize) {
+        self.append_in(children, depth, None);
+    }
+
+    fn append_in(
+        &mut self,
+        children: &'a [vsr_workspace::FileNode],
+        depth: usize,
+        parent: Option<usize>,
+    ) {
         let mut start = 0;
         for (index, dir) in children.iter().take_while(|node| node.is_dir).enumerate() {
             if dir.expanded && !dir.children.is_empty() {
                 let siblings = &children[start..=index];
                 self.slices.push((self.len, depth, siblings));
+                self.parents.push(parent);
                 self.len += siblings.len();
-                self.append(&dir.children, depth + 1);
+                self.append_in(&dir.children, depth + 1, Some(self.len - 1));
                 start = index + 1;
             }
         }
         if start < children.len() {
             self.slices.push((self.len, depth, &children[start..]));
+            self.parents.push(parent);
             self.len += children.len() - start;
         }
     }
@@ -349,6 +378,22 @@ impl<'a> TreeRows<'a> {
         let i = self.slices.partition_point(|(start, _, _)| *start <= index);
         let (start, depth, nodes) = self.slices[i - 1];
         (depth, &nodes[index - start])
+    }
+
+    /// Walk from the first visible entry to its ancestors without scanning its siblings.
+    fn pinned(&self, mut first: usize, limit: usize) -> Vec<usize> {
+        let mut result = Vec::new();
+        if first >= self.len {
+            return result;
+        }
+        while result.len() < limit {
+            let slice = self.slices.partition_point(|(start, _, _)| *start <= first) - 1;
+            let Some(parent) = self.parents[slice] else { break };
+            result.push(parent);
+            first = parent;
+        }
+        result.reverse();
+        result
     }
 }
 
@@ -399,6 +444,11 @@ fn explorer_tree(
 
     let mut rows = TreeRows::default();
     rows.append(&tree.root().children, 0);
+    let pin_limit = if view.sticky.unwrap_or_else(|| sticky_enabled(&state.settings)) {
+        ((ui.available_height() / (4.0 * ROW)) as usize).min(5)
+    } else {
+        0
+    };
     let mut scroll = ScrollArea::vertical().id_salt(root).auto_shrink([false, false]);
     if let Some(path) = active.filter(|path| reveal && path.starts_with(root)) {
         let index = rows.slices.iter().find_map(|(start, _, nodes)| {
@@ -409,8 +459,9 @@ fn explorer_tree(
             let height = ui.available_height();
             let id = ui.make_persistent_id(egui::Id::new(root));
             let offset = egui::scroll_area::State::load(ui.ctx(), id).unwrap_or_default().offset.y;
-            if y < offset || y + ROW > offset + height {
-                scroll = scroll.vertical_scroll_offset((y - height * 0.5).max(0.0));
+            if y < offset + pin_limit as f32 * ROW || y + ROW > offset + height {
+                scroll = scroll
+                    .vertical_scroll_offset((y - (height * 0.5 / ROW).floor() * ROW).max(0.0));
             }
         }
     }
@@ -420,13 +471,36 @@ fn explorer_tree(
     let p = &state.palette;
     let guides = ui.rect_contains_pointer(ui.available_rect_before_wrap());
     let ctx = ui.ctx().clone();
-    scroll.show_rows(ui, ROW, rows.len, |ui, range| {
-        for idx in range {
+    let mut reveal_parent = None;
+    let output = scroll.show_rows(ui, ROW, rows.len, |ui, range| {
+        let clip = ui.clip_rect();
+        let hidden = ((clip.top() - ui.cursor().top()).max(0.0) / ROW).floor() as usize;
+        let pinned = rows.pinned(range.start + hidden, pin_limit);
+        let end = clip.top() + pinned.len() as f32 * ROW;
+        let body = Rect::from_min_max(pos2(clip.left(), end), clip.max);
+        let header = pinned.iter().copied().enumerate().map(|(order, idx)| (idx, Some(order)));
+        for (idx, slot) in range.map(|idx| (idx, None)).chain(header) {
             let (depth, row) = rows.row(idx);
-            let (_, rect) = ui.allocate_space(vec2(ui.available_width(), ROW));
-            let resp = ui.interact(rect, ui.id().with(&row.path), Sense::click());
+            let (rect, hit) = if let Some(order) = slot {
+                let top = clip.top() + order as f32 * ROW;
+                let rect = Rect::from_min_size(
+                    pos2(ui.max_rect().left(), top),
+                    vec2(ui.available_width(), ROW),
+                );
+                (rect, rect.intersect(clip))
+            } else {
+                let (_, rect) = ui.allocate_space(vec2(ui.available_width(), ROW));
+                (rect, rect.intersect(body))
+            };
+            if !hit.is_positive() {
+                continue;
+            }
+            let resp = ui.interact(hit, ui.id().with(&row.path), Sense::click());
             let selected = view.selected_dir.as_deref().or(active) == Some(row.path.as_path());
-            let painter = ui.painter();
+            let painter = &ui.painter_at(hit);
+            if slot.is_some() {
+                painter.rect_filled(rect, 0, p.side_bar_bg);
+            }
             if selected {
                 let color =
                     if state.editor_focused { p.list_hover_bg } else { p.list_active_selection_bg };
@@ -462,24 +536,8 @@ fn explorer_tree(
                 x + 28.0
             };
 
-            let git = if row.is_dir {
-                None
-            } else {
-                row.path.strip_prefix(state.git_repo_root.as_deref().unwrap_or(root)).ok().and_then(
-                    |path| {
-                        let key = path.to_string_lossy();
-                        #[cfg(windows)]
-                        let key = key.replace('\\', "/");
-                        state.git_status_map.get(&*key).copied()
-                    },
-                )
-            };
-            let badge = if row.is_dir {
-                state.git_dir_badges.get(&row.path).map(String::as_str)
-            } else {
-                git.map(|status| status.short_label())
-            }
-            .map(|label| decoration_color(p, label));
+            let git = state.git.badge(&row.path, row.is_dir);
+            let badge = git.map(|label| decoration_color(p, label));
             let text_color = if selected && !state.editor_focused {
                 p.list_active_selection_fg
             } else {
@@ -497,11 +555,11 @@ fn explorer_tree(
                 );
             }
             let center = pos2(rect.right() - 15.0, cy);
-            if let Some(status) = git {
+            if let Some(status) = git.filter(|_| !row.is_dir) {
                 painter.text(
                     center,
                     egui::Align2::CENTER_CENTER,
-                    status.short_label(),
+                    status,
                     egui::FontId::proportional(12.0),
                     badge.unwrap_or(p.side_bar_fg),
                 );
@@ -509,8 +567,17 @@ fn explorer_tree(
                 painter.circle_filled(center, 3.5, color);
             }
             if resp.clicked() {
-                if row.is_dir {
+                if slot.is_some() && resp.interact_pointer_pos().is_some_and(|pos| pos.x > x + 9.0)
+                {
+                    reveal_parent = Some(idx);
+                    view.selected_dir = Some(row.path.clone());
+                    state.editor_focused = false;
+                    state.terminal_focused = false;
+                } else if row.is_dir {
                     toggle_dir = Some(row.path.clone());
+                    if slot.is_some() {
+                        reveal_parent = Some(idx);
+                    }
                 } else {
                     open_file = Some(row.path.clone());
                     view.selected_dir = None;
@@ -535,6 +602,11 @@ fn explorer_tree(
                     ui.separator();
                 }
                 if multi && depth == 0 {
+                    if ui.button("Rename Workspace Folder…").clicked() {
+                        next_overlay =
+                            Some(Overlay::RenameWorkspaceFolder { path: row.path.clone() });
+                        ui.close_menu();
+                    }
                     if state.folders.len() > 1
                         && ui.button("Remove Folder from Workspace").clicked()
                     {
@@ -574,11 +646,25 @@ fn explorer_tree(
                 }
             });
 
-            resp.on_hover_ui(|ui| {
-                ui.label(row.path.to_string_lossy());
-            });
+            if slot.is_some() {
+                // The full path tooltip can cover a pinned row at the top of a narrow pane.
+                resp.on_hover_cursor(egui::CursorIcon::PointingHand);
+            } else {
+                resp.on_hover_ui(|ui| {
+                    ui.label(row.path.to_string_lossy());
+                });
+            }
+        }
+        if !pinned.is_empty() {
+            ui.painter().hline(clip.x_range(), end - 0.5, Stroke::new(1.0_f32, p.side_bar_border));
         }
     });
+    if let Some(index) = reveal_parent {
+        let mut current = output.state;
+        current.offset.y = index.saturating_sub(pin_limit) as f32 * ROW;
+        current.store(ui.ctx(), output.id);
+        ui.ctx().request_repaint();
+    }
     if let Some(dir) = toggle_dir {
         match tree.toggle_expand(&dir) {
             Ok(_) => {
@@ -697,7 +783,7 @@ fn show_outline(state: &mut VsrAppState, ui: &mut Ui) {
     let Some(path) = doc.path.as_ref() else {
         return panel_message(ui, "Save this file to see its symbols.");
     };
-    let Some(client) = state.lsp_host.client(doc.language) else {
+    let Some(client) = state.lsp_host.document_client(path, doc.language) else {
         return panel_message(ui, "No symbol provider is available for this file.");
     };
     let key = egui::Id::new((doc.id, doc.version, path, std::sync::Arc::as_ptr(&client)));
@@ -746,10 +832,10 @@ fn show_timeline(state: &VsrAppState, ui: &mut Ui) {
     let Some(path) = state.active_tab_ref().and_then(|tab| tab.file_path()) else {
         return panel_message(ui, "Open a file to see its history.");
     };
-    let Some(root) = state.git_repo_root.as_ref().filter(|dir| path.starts_with(dir)) else {
-        return panel_message(ui, "This file is outside the current Git repository.");
+    let Some((root, repository)) = state.git.for_path(path) else {
+        return panel_message(ui, "This file is outside the workspace repositories.");
     };
-    let key = egui::Id::new((path, &state.git_status.head_oid));
+    let key = egui::Id::new((path, &repository.snapshot.status.head_oid));
     let data = panel_data(state, ui, key, || {
         let relative = path.strip_prefix(root).unwrap_or(path).to_owned();
         let repo = root.clone();
@@ -818,6 +904,86 @@ mod explorer_tests {
         let mut expanded = vec![];
         collect_expanded(tree.root(), &mut expanded);
         assert!(expanded.contains(&root.join("one/sub")));
+    }
+
+    #[test]
+    fn sticky_folders_follow_the_visible_file_across_sibling_projects() -> anyhow::Result<()> {
+        let temp = tempfile::tempdir()?;
+        let root = temp.path().canonicalize()?;
+        let a = root.join("a");
+        let b = root.join("b");
+        std::fs::create_dir_all(a.join("src/util"))?;
+        std::fs::create_dir_all(&b)?;
+        for i in 0..80 {
+            std::fs::write(a.join(format!("src/util/test_{i:03}")), "")?;
+        }
+        std::fs::write(b.join("first.txt"), "")?;
+        let mut tree =
+            FileTree::from_folders(&[(a.clone(), "App".into()), (b.clone(), "Lib".into())], &[])?;
+        for dir in [&a, &a.join("src"), &a.join("src/util"), &b] {
+            tree.expand(dir)?;
+        }
+        let mut rows = TreeRows::default();
+        rows.append(&tree.root().children, 0);
+        assert_eq!(rows.len, 85);
+        assert_eq!(rows.parents.len(), rows.slices.len());
+        assert_eq!(rows.pinned(65, 5), vec![0, 1, 2]);
+        assert_eq!(rows.pinned(65, 2), vec![1, 2]);
+        assert!(rows.pinned(65, 0).is_empty());
+        assert!(rows.pinned(83, 5).is_empty());
+        assert_eq!(rows.pinned(84, 5), vec![83]);
+        assert!(rows.pinned(85, 5).is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn clicking_a_pinned_folder_does_not_open_the_file_beneath_it() -> anyhow::Result<()> {
+        let temp = tempfile::tempdir()?;
+        let root = temp.path().canonicalize()?;
+        let dir = root.join("src");
+        std::fs::create_dir(&dir)?;
+        for i in 0..80 {
+            std::fs::write(dir.join(format!("test_{i:03}.txt")), "")?;
+        }
+        let paths = vsr_core::AppPaths::from_root_dirs(
+            root.join(".config"),
+            root.join(".data"),
+            root.join(".cache"),
+        );
+        let mut app = VsrAppState::new_with_paths(None, crate::LogBuffer::default(), paths)?;
+        app.workspace_root = Some(root.clone());
+        app.file_tree = Some(FileTree::new(&root, &[])?);
+        let mut view =
+            ExplorerView { last_file: Some(dir.join("test_060.txt")), ..Default::default() };
+        let ctx = egui::Context::default();
+        crate::fonts::install_fonts(&ctx, None);
+        let mut frame = |events| {
+            let input = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(260., 320.))),
+                events,
+                ..Default::default()
+            };
+            let _ = ctx.run(input, |ctx| {
+                egui::CentralPanel::default().frame(egui::Frame::NONE).show(ctx, |ui| {
+                    ui.spacing_mut().item_spacing.y = 0.0;
+                    explorer_tree(&mut app, ui, &root, &mut view, true);
+                });
+            });
+        };
+        let pos = pos2(65., 10.);
+        frame(vec![]);
+        frame(vec![egui::Event::PointerMoved(pos)]);
+        for pressed in [true, false] {
+            frame(vec![egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: egui::Modifiers::NONE,
+            }]);
+        }
+        assert_eq!(view.selected_dir, Some(dir));
+        assert!(app.tabs.is_empty());
+        Ok(())
     }
 
     #[test]

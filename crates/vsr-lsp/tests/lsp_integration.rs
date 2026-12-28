@@ -52,10 +52,18 @@ while True:
     method = msg.get('method')
     msg_id = msg.get('id')
     if method == 'initialize':
+        assert msg['params']['capabilities']['workspace']['workspaceFolders'] is True
+        folders = msg['params'].get('workspaceFolders')
         send_msg({'jsonrpc': '2.0', 'id': msg_id, 'result': {'capabilities': {
+            'workspace': {'workspaceFolders': {'supported': {'multi':True, 'single':False, 'broken':'true'}.get(mode)}},
             'hoverProvider': True, 'textDocumentSync': 2,
             'signatureHelpProvider': {'triggerCharacters': ['(', 'λ', 'xy', None], 'retriggerCharacters': [',']}
         }}})
+    elif method == 'test/folders':
+        send_msg({'jsonrpc':'2.0','id':'read-folders','method':'workspace/workspaceFolders'})
+        reply = read_msg()
+        assert reply == {'jsonrpc':'2.0','id':'read-folders','result':folders}
+        send_msg({'jsonrpc':'2.0','id':msg_id,'result':reply['result']})
     elif method == 'test/reverseRequests':
         # The server's request ID may overlap a client request still in flight.
         send_msg({'jsonrpc': '2.0', 'id': msg_id, 'method': 'workspace/configuration',
@@ -167,6 +175,35 @@ while True:
     if cmd == 'disconnect':
         break
 "#;
+
+#[tokio::test]
+async fn folder_capabilities_and_reverse_request_follow_each_initialize() {
+    let roots = [("file:///a%20b".into(), "Файлы".into()), ("file:///z".into(), "Other".into())];
+    for (mode, count) in [("multi", 2), ("single", 1), ("broken", 2), ("none", 0)] {
+        let client =
+            LspClient::spawn(PYTHON, &["-I", "-S", "-u", "-c", MOCK_LSP_PY, mode], "file:///a%20b")
+                .expect("spawn");
+        assert!(!client.supports_workspace_folders());
+        client.initialize_with_folders(&roots[..count]).await.expect("initialize");
+        assert_eq!(client.supports_workspace_folders(), mode == "multi");
+        let reply = client
+            .request("test/folders", serde_json::Value::Null, Duration::from_secs(3))
+            .await
+            .expect("folders");
+        let expected = if count == 0 {
+            serde_json::Value::Null
+        } else {
+            serde_json::Value::Array(
+                roots[..count]
+                    .iter()
+                    .map(|(uri, name)| serde_json::json!({"uri":uri,"name":name}))
+                    .collect(),
+            )
+        };
+        assert_eq!(reply, expected);
+        client.shutdown().await.expect("shutdown");
+    }
+}
 
 #[tokio::test]
 async fn lsp_replies_to_server_requests_while_waiting_for_a_response() {

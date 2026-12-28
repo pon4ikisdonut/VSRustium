@@ -108,6 +108,8 @@ pub struct SnippetTabstop {
     pub index: usize,
     /// Occurrence order in the snippet body, including coincident empty stops.
     pub source_order: usize,
+    /// Exclusive source-order bound of this stop and its nested stops.
+    pub source_order_end: usize,
     pub start_byte: usize,
     pub end_byte: usize,
     pub start_char: usize,
@@ -128,9 +130,37 @@ pub struct ExpandedSnippet {
 /// and returns the rendered text along with ordered tabstop byte/char ranges.
 #[must_use]
 pub fn expand_snippet(body: &str, ctx: &SnippetContext) -> ExpandedSnippet {
-    let mut out = String::with_capacity(body.len());
-    let mut fields = Vec::new();
     let mut defaults = BTreeMap::new();
+    let mut template = Template::default();
+    parse_template(body, ctx, &mut template, &mut defaults, 0);
+    let mut rendered = RenderedSnippet::default();
+    render_template(&template, &defaults, &mut rendered, &mut Vec::new());
+    let RenderedSnippet { text, mut tabstops, .. } = rendered;
+    tabstops.sort_by_key(|ts| if ts.index == 0 { (1, 0) } else { (0, ts.index) });
+    ExpandedSnippet { text, tabstops }
+}
+
+const MAX_NESTING: usize = 32;
+const MAX_TABSTOPS: usize = 4096;
+
+#[derive(Default)]
+struct Template {
+    text: String,
+    fields: Vec<(usize, usize)>,
+}
+
+fn parse_template(
+    body: &str,
+    ctx: &SnippetContext,
+    template: &mut Template,
+    defaults: &mut BTreeMap<usize, Template>,
+    depth: usize,
+) {
+    if depth >= MAX_NESTING {
+        template.text.push_str(body);
+        return;
+    }
+
     let mut chars = body.chars().peekable();
 
     while let Some(ch) = chars.next() {
@@ -138,16 +168,16 @@ pub fn expand_snippet(body: &str, ctx: &SnippetContext) -> ExpandedSnippet {
             if let Some(&next) = chars.peek() {
                 if matches!(next, '$' | '}' | '\\') {
                     let _ = chars.next();
-                    out.push(next);
+                    template.text.push(next);
                     continue;
                 }
             }
-            out.push('\\');
+            template.text.push('\\');
             continue;
         }
 
         if ch != '$' {
-            out.push(ch);
+            template.text.push(ch);
             continue;
         }
 
@@ -155,10 +185,10 @@ pub fn expand_snippet(body: &str, ctx: &SnippetContext) -> ExpandedSnippet {
             Some('{') => {
                 let _ = chars.next();
                 let Some(inner) = read_braced(&mut chars) else {
-                    out.push_str("${");
+                    template.text.push_str("${");
                     continue;
                 };
-                expand_braced(&inner, ctx, &mut out, &mut fields, &mut defaults);
+                expand_braced(&inner, ctx, template, defaults, depth + 1);
             }
             Some(d) if d.is_ascii_digit() => {
                 let mut num = String::new();
@@ -171,7 +201,7 @@ pub fn expand_snippet(body: &str, ctx: &SnippetContext) -> ExpandedSnippet {
                     }
                 }
                 if let Ok(index) = num.parse::<usize>() {
-                    fields.push((index, out.len()));
+                    template.fields.push((index, template.text.len()));
                 }
             }
             Some(c) if c.is_ascii_alphabetic() || c == '_' => {
@@ -185,48 +215,76 @@ pub fn expand_snippet(body: &str, ctx: &SnippetContext) -> ExpandedSnippet {
                     }
                 }
                 if let Some(val) = ctx.resolve_var(&name) {
-                    out.push_str(&val);
+                    template.text.push_str(&val);
                 } else {
-                    out.push('$');
-                    out.push_str(&name);
+                    template.text.push('$');
+                    template.text.push_str(&name);
                 }
             }
             _ => {
-                out.push('$');
+                template.text.push('$');
             }
         }
     }
+}
 
-    // Resolve references after parsing so that a default can also follow its
-    // first reference, as in `$1 ${1:name}`. Preserve source order for ranges
-    // sharing an offset, including adjacent empty placeholders.
-    let mut text = String::with_capacity(out.len());
-    let mut tabstops = Vec::with_capacity(fields.len());
-    let mut previous_byte = 0;
-    let mut char_offset = 0;
-    for (index, byte) in fields {
-        let literal = &out[previous_byte..byte];
-        text.push_str(literal);
-        char_offset += literal.chars().count();
-        let start_byte = text.len();
-        let start_char = char_offset;
-        let default_text = defaults.get(&index).cloned().unwrap_or_default();
-        text.push_str(&default_text);
-        char_offset += default_text.chars().count();
-        tabstops.push(SnippetTabstop {
-            index,
-            source_order: tabstops.len(),
-            start_byte,
-            end_byte: text.len(),
-            start_char,
-            end_char: char_offset,
-            default_text,
-        });
-        previous_byte = byte;
+#[derive(Default)]
+struct RenderedSnippet {
+    text: String,
+    tabstops: Vec<SnippetTabstop>,
+    char_offset: usize,
+}
+
+impl RenderedSnippet {
+    fn push(&mut self, text: &str) {
+        self.text.push_str(text);
+        self.char_offset += text.chars().count();
     }
-    text.push_str(&out[previous_byte..]);
-    tabstops.sort_by_key(|ts| if ts.index == 0 { (1, 0) } else { (0, ts.index) });
-    ExpandedSnippet { text, tabstops }
+}
+
+/// Resolve all defaults before rendering, including defaults after their first
+/// reference. Parent stops are recorded before their contained stops.
+fn render_template(
+    template: &Template,
+    defaults: &BTreeMap<usize, Template>,
+    out: &mut RenderedSnippet,
+    ancestors: &mut Vec<usize>,
+) {
+    let mut previous_byte = 0;
+    for &(index, byte) in &template.fields {
+        out.push(&template.text[previous_byte..byte]);
+        previous_byte = byte;
+        if ancestors.contains(&index) || out.tabstops.len() >= MAX_TABSTOPS {
+            continue;
+        }
+        let source_order = out.tabstops.len();
+        let start_byte = out.text.len();
+        let start_char = out.char_offset;
+        out.tabstops.push(SnippetTabstop {
+            index,
+            source_order,
+            source_order_end: source_order + 1,
+            start_byte,
+            end_byte: start_byte,
+            start_char,
+            end_char: start_char,
+            default_text: String::new(),
+        });
+        if let Some(default) = defaults.get(&index) {
+            if ancestors.len() < MAX_NESTING {
+                ancestors.push(index);
+                render_template(default, defaults, out, ancestors);
+                ancestors.pop();
+            }
+        }
+        let source_order_end = out.tabstops.len();
+        let stop = &mut out.tabstops[source_order];
+        stop.source_order_end = source_order_end;
+        stop.end_byte = out.text.len();
+        stop.end_char = out.char_offset;
+        stop.default_text = out.text[start_byte..stop.end_byte].to_owned();
+    }
+    out.push(&template.text[previous_byte..]);
 }
 
 fn read_braced(chars: &mut std::iter::Peekable<std::str::Chars<'_>>) -> Option<String> {
@@ -259,9 +317,9 @@ fn read_braced(chars: &mut std::iter::Peekable<std::str::Chars<'_>>) -> Option<S
 fn expand_braced(
     inner: &str,
     ctx: &SnippetContext,
-    out: &mut String,
-    fields: &mut Vec<(usize, usize)>,
-    defaults: &mut BTreeMap<usize, String>,
+    template: &mut Template,
+    defaults: &mut BTreeMap<usize, Template>,
+    depth: usize,
 ) {
     let (head, fallback) = match inner.split_once(':') {
         Some((h, f)) => (h, Some(f)),
@@ -270,22 +328,27 @@ fn expand_braced(
 
     if let Ok(index) = head.parse::<usize>() {
         if let Some(value) = fallback {
-            defaults.entry(index).or_insert_with(|| expand_snippet(value, ctx).text);
+            if let std::collections::btree_map::Entry::Vacant(entry) = defaults.entry(index) {
+                // Reserve the first explicit default before parsing its children.
+                entry.insert(Template::default());
+                let mut default = Template::default();
+                parse_template(value, ctx, &mut default, defaults, depth);
+                defaults.insert(index, default);
+            }
         }
-        fields.push((index, out.len()));
+        template.fields.push((index, template.text.len()));
         return;
     }
 
-    if let Some(val) = ctx.resolve_var(head) {
-        let text =
-            if val.is_empty() { fallback.map(str::to_owned).unwrap_or_default() } else { val };
-        out.push_str(&text);
-    } else if let Some(f) = fallback {
-        let text = expand_snippet(f, ctx).text;
-        out.push_str(&text);
-    } else {
-        let literal = format!("${{{inner}}}");
-        out.push_str(&literal);
+    match (ctx.resolve_var(head), fallback) {
+        (Some(value), _) if !value.is_empty() => template.text.push_str(&value),
+        (_, Some(fallback)) => parse_template(fallback, ctx, template, defaults, depth),
+        (Some(_), None) => {}
+        (None, None) => {
+            template.text.push_str("${");
+            template.text.push_str(inner);
+            template.text.push('}');
+        }
     }
 }
 
@@ -302,14 +365,17 @@ pub fn load_snippets_dir(dir: &Path) -> Result<BTreeMap<String, Snippet>> {
     }
 
     let entries = std::fs::read_dir(dir).map_err(|e| VsrError::io_path(dir, e))?;
-    for entry in entries {
-        let entry = entry.map_err(|e| VsrError::io_path(dir, e))?;
-        let path = entry.path();
+    let mut paths = entries
+        .map(|entry| entry.map(|entry| entry.path()))
+        .collect::<std::io::Result<Vec<_>>>()
+        .map_err(|e| VsrError::io_path(dir, e))?;
+    paths.sort_unstable();
+    for path in paths {
         let is_snippet_file = path
             .extension()
             .and_then(|e| e.to_str())
             .is_some_and(|ext| matches!(ext, "json" | "code-snippets"));
-        if !is_snippet_file {
+        if !is_snippet_file || !path.is_file() {
             continue;
         }
         let raw = std::fs::read_to_string(&path).map_err(|e| VsrError::io_path(&path, e))?;
@@ -323,6 +389,49 @@ pub fn load_snippets_dir(dir: &Path) -> Result<BTreeMap<String, Snippet>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn nested_default_and_empty_variable_fallback_keep_tabstops() {
+        let ctx = SnippetContext::from_file(None, 3, "");
+        let expanded =
+            expand_snippet("é${1:a${2:🦀}} $2 ${TM_FILENAME:${3:$TM_LINE_NUMBER}}", &ctx);
+        assert_eq!(expanded.text, "éa🦀 🦀 3");
+        let stops: Vec<_> = expanded
+            .tabstops
+            .iter()
+            .map(|stop| {
+                (
+                    stop.index,
+                    stop.start_char,
+                    stop.end_char,
+                    &expanded.text[stop.start_byte..stop.end_byte],
+                )
+            })
+            .collect();
+        assert_eq!(stops, [(1, 1, 3, "a🦀"), (2, 2, 3, "🦀"), (2, 4, 5, "🦀"), (3, 6, 7, "3")]);
+    }
+
+    #[test]
+    fn recursive_default_does_not_reenter_itself() {
+        let expanded = expand_snippet("${1:a${2:b$1}}", &SnippetContext::default());
+        assert_eq!(expanded.text, "ab");
+        assert_eq!(expanded.tabstops.len(), 2);
+    }
+
+    #[test]
+    fn snippet_files_load_in_order_and_ignore_directories() {
+        let folder = tempfile::tempdir().expect("valid snippet fixture");
+        let dir = folder.path();
+        std::fs::write(dir.join("z.code-snippets"), r#"{"same":{"prefix":"x","body":"last"}}"#)
+            .expect("valid snippet fixture");
+        std::fs::create_dir(dir.join("m.json")).expect("valid snippet fixture");
+        std::fs::write(dir.join("a.json"), r#"{"same":{"prefix":"x","body":"first"}}"#)
+            .expect("valid snippet fixture");
+        assert_eq!(
+            load_snippets_dir(dir).expect("valid snippet fixture")["same"].body.as_text(),
+            "last"
+        );
+    }
 
     #[test]
     fn repeated_indices_use_first_explicit_default_and_report_exact_offsets() {

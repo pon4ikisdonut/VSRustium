@@ -20,15 +20,16 @@ pub use error::{Result, WorkspaceError};
 pub use glob::GlobFilter;
 pub use lock::{
     atomic_write, coordination_lock_path, create_dir, create_file, delete_entry, read_file_locked,
-    read_modify_write_locked, rename_entry, DeleteConfirmation, FileLockGuard,
+    read_modify_write_locked, rename_entry, DeleteConfirmation, EditorWrite, FileLockGuard,
 };
 pub use recent::{RecentEntry, RecentWorkspaces, DEFAULT_MAX_RECENT_WORKSPACES};
 pub use search::{
     apply_workspace_replacements, apply_workspace_replacements_checked, fuzzy_filter_files,
-    index_workspace_files, search_workspace, search_workspace_replace_preview,
-    CheckedReplaceApplySummary, FuzzyFileMatch, ReplaceApplySummary, ReplaceFileOutcome,
-    ReplaceFileResult, ReplacePreview, SearchOptions, SearchResult, SearchSummary,
-    DEFAULT_MAX_FILE_SIZE_BYTES, DEFAULT_MAX_SEARCH_RESULTS,
+    index_workspace_files, index_workspace_files_filtered, preview_replacements, search_workspace,
+    search_workspace_replace_preview, CheckedReplaceApplySummary, FuzzyFileMatch,
+    ReplaceApplySummary, ReplaceFileOutcome, ReplaceFileResult, ReplacePlan, ReplacePreview,
+    SearchOptions, SearchResult, SearchSummary, DEFAULT_MAX_FILE_SIZE_BYTES,
+    DEFAULT_MAX_SEARCH_RESULTS,
 };
 pub use snapshot::{check_external_modification, ExternalChangeStatus, FileSnapshot};
 pub use tree::{compare_nodes, propagate_git_status_dirs, FileNode, FileTree, VisibleTreeRow};

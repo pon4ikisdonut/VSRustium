@@ -22,7 +22,7 @@ pub use cursor::{
     auto_close_pair, comment_prefix_for_language, is_word_char, next_word_boundary,
     normalize_cursors, prev_word_boundary, word_range_at, CaseTransform, Cursor,
 };
-pub use document::{EditorDocument, EncodingInfo, GitDiffMarker, ScrollState};
+pub use document::{CursorBoundary, EditorDocument, EncodingInfo, GitDiffMarker, ScrollState};
 pub use error::{EditorError, Result};
 pub use find::{FindEngine, FindMatch, FindOptions};
 pub use folding::{compute_folding_ranges, FoldKind, FoldRange};

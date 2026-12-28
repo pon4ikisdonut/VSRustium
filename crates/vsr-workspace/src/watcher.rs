@@ -53,14 +53,23 @@ impl WorkspaceWatcher {
         })
         .map_err(WorkspaceError::Watcher)?;
 
+        let mut event_roots = Vec::new();
         for root in roots {
-            watcher.watch(root, RecursiveMode::Recursive).map_err(WorkspaceError::Watcher)?;
+            let root = std::path::absolute(root).map_err(WorkspaceError::Io)?;
+            watcher.watch(&root, RecursiveMode::Recursive).map_err(WorkspaceError::Watcher)?;
+            // Backends such as macOS FSEvents can report the resolved root.
+            if let Ok(canonical) = root.canonicalize() {
+                if canonical != root {
+                    event_roots.push(canonical);
+                }
+            }
+            event_roots.push(root);
         }
 
         std::thread::Builder::new()
             .name("vsr-fs-watcher".to_owned())
             .spawn(move || {
-                debounce_loop(raw_rx, out_tx, shutdown_worker, debounce);
+                debounce_loop(raw_rx, out_tx, shutdown_worker, debounce, &event_roots);
             })
             .map_err(WorkspaceError::Io)?;
 
@@ -126,6 +135,7 @@ fn map_event_kind(kind: EventKind) -> WatchEventKind {
 
 /// Returns `true` for high-churn internal directories (`.git/objects`, `.git/index.lock`,
 /// `target/`, `node_modules/`) that should be filtered out of debounced watcher notifications.
+/// Pass a path relative to its watched root.
 pub fn should_ignore_watch_path(path: &Path) -> bool {
     let mut prev_was_git = false;
     for comp in path.components() {
@@ -153,6 +163,7 @@ fn debounce_loop(
     out_tx: mpsc::Sender<Vec<WatchEvent>>,
     shutdown: Arc<AtomicBool>,
     debounce: Duration,
+    roots: &[PathBuf],
 ) {
     let mut pending: HashMap<PathBuf, WatchEventKind> = HashMap::new();
     let mut deadline: Option<Instant> = None;
@@ -176,7 +187,11 @@ fn debounce_loop(
                 let kind = map_event_kind(event.kind);
                 let mut inserted_any = false;
                 for path in event.paths {
-                    if should_ignore_watch_path(&path) {
+                    let relative = roots
+                        .iter()
+                        .filter_map(|root| path.strip_prefix(root).ok())
+                        .min_by_key(|relative| relative.as_os_str().len());
+                    if relative.is_some_and(should_ignore_watch_path) {
                         continue;
                     }
                     inserted_any = true;

@@ -1,6 +1,16 @@
-//! Interactive OpenSSH sessions. Authentication stays inside the terminal.
+//! Interactive OpenSSH terminals and temporary, Linux-only SSHFS workspaces.
+mod mount;
+#[cfg(test)]
+mod session_tests;
+mod workspace;
+
 use egui::{Context, Key};
+use mount::Mount;
+use std::path::Path;
+use std::sync::mpsc::{self, Receiver, TryRecvError};
+use vsr_core::NotificationLevel;
 use vsr_terminal::TerminalSpawnOptions;
+use workspace::Workspace;
 
 use crate::state::{Overlay, VsrAppState};
 
@@ -54,6 +64,9 @@ pub(crate) fn show(state: &mut VsrAppState, ctx: &Context) {
             ui.strong("Open Remote Folder (SSHFS)");
             if let Some(mount)=&state.remote.mounted {
                 ui.label(mount.local.display().to_string());
+                if mount.previous.is_empty() && state.workspace_root.as_ref() == Some(&mount.local) {
+                    ui.label("Open a local folder before disconnecting.");
+                }
                 detach=ui.button("Disconnect and close remote tabs").clicked();
             } else if state.remote.pending.is_some() {
                 ui.label("Mounting via SSHFS…");
@@ -61,10 +74,11 @@ pub(crate) fn show(state: &mut VsrAppState, ctx: &Context) {
                 ui.label("Only open trusted projects. Tools run locally and saves update remote files. Requires SSHFS, a known host and key authentication.");
                 ui.add(egui::TextEdit::singleline(&mut state.remote.path).hint_text("/home/user/project").desired_width(f32::INFINITY));
                 let spec=source(&state.overlay_query,&state.remote.path);
-                if state.has_dirty_tabs() {
-                    ui.label("Save edits before switching workspace.");
+                let ready = Workspace::can_leave(state);
+                if let Err(reason) = ready {
+                    ui.label(reason);
                 }
-                if ui.add_enabled(spec.is_some() && !state.has_dirty_tabs(),egui::Button::new("Mount and open folder")).clicked() {
+                if ui.add_enabled(spec.is_some() && ready.is_ok(),egui::Button::new("Mount and open folder")).clicked() {
                     requested=spec;
                 }
             }
@@ -82,13 +96,10 @@ pub(crate) fn show(state: &mut VsrAppState, ctx: &Context) {
     let mounting = requested.is_some();
     if !close && !cancel {
         if let Some(spec) = requested {
-            let (tx, rx) = mpsc::channel();
-            let previous = state.workspace_root.clone();
-            let hot = state.hot_exit_enabled;
-            state.remote.pending = Some(rx);
-            state.runtime.spawn_blocking(move || {
-                let _ = tx.send(Mount::connect(spec, previous, hot));
-            });
+            if let Err(error) = begin(state, spec) {
+                state.toast(NotificationLevel::Error, error);
+                return;
+            }
             ctx.request_repaint();
         }
     }
@@ -104,22 +115,11 @@ pub(crate) fn show(state: &mut VsrAppState, ctx: &Context) {
     }
 }
 
-use std::path::PathBuf;
-use std::process::Command;
-use std::sync::mpsc::{self, Receiver, TryRecvError};
-use vsr_core::NotificationLevel;
-
 #[derive(Default)]
 pub(crate) struct Session {
     path: String,
     pending: Option<Receiver<Result<Mount, String>>>,
     mounted: Option<Mount>,
-}
-struct Mount {
-    local: PathBuf,
-    previous: Option<PathBuf>,
-    hot_exit: bool,
-    attached: bool,
 }
 
 fn source(dest: &str, path: &str) -> Option<String> {
@@ -139,57 +139,56 @@ impl Session {
     pub(crate) fn is_mounted(&self) -> bool {
         self.mounted.is_some()
     }
-}
-impl Mount {
-    fn connect(source: String, previous: Option<PathBuf>, hot_exit: bool) -> Result<Self, String> {
-        let local = std::env::temp_dir().canonicalize().map_err(|e| e.to_string())?.join(format!(
-            "vsrustium-sshfs-{}-{}",
-            std::process::id(),
-            chrono::Utc::now().timestamp_micros()
-        ));
-        let mut builder = std::fs::DirBuilder::new();
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::DirBuilderExt;
-            builder.mode(0o700);
-        }
-        builder.create(&local).map_err(|e| e.to_string())?;
-        let mut mount = Self { local, previous, hot_exit, attached: false };
-        let output=Command::new("sshfs").args(["-o","BatchMode=yes,StrictHostKeyChecking=yes,ConnectTimeout=12,transform_symlinks,noexec,nosuid,nodev"]).arg(source).arg(&mount.local).output().map_err(|e|format!("Cannot run sshfs: {e}"))?;
-        if !output.status.success() {
-            return Err(format!("SSHFS mount failed: {}", String::from_utf8_lossy(&output.stderr)));
-        }
-        mount.attached = true;
-        Ok(mount)
+
+    pub(crate) fn contains_path(&self, path: &Path) -> bool {
+        self.mounted.as_ref().is_some_and(|mount| path.starts_with(&mount.local))
     }
-    fn unmount(&mut self) -> Result<(), String> {
-        if self.attached {
-            let output = Command::new("fusermount3")
-                .args(["-u", "--"])
-                .arg(&self.local)
-                .output()
-                .map_err(|e| format!("Cannot run fusermount3: {e}"))?;
-            if !output.status.success() {
-                return Err(format!(
-                    "Unmount failed at {}: {}",
-                    self.local.display(),
-                    String::from_utf8_lossy(&output.stderr)
-                ));
+
+    pub(crate) fn check_write(&self, path: &Path) -> Result<(), String> {
+        if let Some(mount) = &self.mounted {
+            if path.starts_with(&mount.local) {
+                mount.ensure_attached()?;
             }
-            self.attached = false;
         }
         Ok(())
     }
 }
-impl Drop for Mount {
-    fn drop(&mut self) {
-        if let Err(e) = self.unmount() {
-            tracing::warn!("{e}");
-        } else {
-            // Never recurse into a mount point.
-            let _ = std::fs::remove_dir(&self.local);
-        }
+
+fn begin(state: &mut VsrAppState, spec: String) -> Result<(), String> {
+    if state.remote.pending.is_some() || state.remote.is_mounted() {
+        return Err("Disconnect the current SSHFS session first.".into());
     }
+    let previous = Workspace::capture(state)?;
+    let (tx, rx) = mpsc::channel();
+    state.remote.pending = Some(rx);
+    state.runtime.spawn_blocking(move || {
+        let _ = tx.send(Mount::connect(spec, previous));
+    });
+    Ok(())
+}
+
+fn attach(state: &mut VsrAppState, mount: Mount) -> Result<(), String> {
+    if state.remote.is_mounted() || Workspace::capture(state)? != mount.previous {
+        return Err("Workspace changed while connecting. Open the remote folder again.".into());
+    }
+    mount.previous.validate()?;
+    mount.ensure_attached()?;
+    // Finish the local checkpoint before giving up ownership. Otherwise a
+    // recent save could revive an older dirty draft on the return trip.
+    if state.hot_exit_enabled {
+        crate::session::save(state).map_err(|e| format!("Cannot save the local session: {e}"))?;
+    }
+    let local = mount.local.clone();
+    state.remote.mounted = Some(mount);
+    state.open_folder(&local);
+    if state.workspace_root.as_ref() != Some(&local) {
+        state.remote.mounted = None;
+        return Err("Could not open the SSHFS folder.".into());
+    }
+    state.hot_exit_enabled = false;
+    state.session_lock = None;
+    state.toast(NotificationLevel::Info, "SSHFS connected. Hot exit disabled until disconnect.");
+    Ok(())
 }
 
 pub(crate) fn poll(state: &mut VsrAppState, ctx: &Context) {
@@ -205,39 +204,30 @@ pub(crate) fn poll(state: &mut VsrAppState, ctx: &Context) {
         Err(TryRecvError::Disconnected) => Err("SSHFS worker exited".into()),
     };
     state.remote.pending = None;
-    match result {
-        Ok(mount) if state.workspace_root == mount.previous && !state.has_dirty_tabs() => {
-            state.open_folder(&mount.local);
-            if state.workspace_root.as_ref() == Some(&mount.local) {
-                state.hot_exit_enabled = false;
-                state.remote.mounted = Some(mount);
-                state.toast(
-                    NotificationLevel::Info,
-                    "SSHFS connected. Hot exit disabled until disconnect.",
-                );
-            }
-        }
-        Ok(_) => state.toast(
-            NotificationLevel::Error,
-            "Workspace changed while connecting. Retry after saving edits.",
-        ),
-        Err(err) => state.toast(NotificationLevel::Error, err),
+    if let Err(err) = result.and_then(|mount| attach(state, mount)) {
+        state.toast(NotificationLevel::Error, err);
     }
 }
+
 fn disconnect(state: &mut VsrAppState) -> Result<(), String> {
     let Some(mount) = &state.remote.mounted else { return Ok(()) };
     let local = mount.local.clone();
     if state.has_dirty_tabs() {
         return Err("Save your edits before disconnecting.".into());
     }
-    if state.workspace_root.as_ref().is_some_and(|p| p.starts_with(&local)) {
-        let Some(previous) = mount.previous.clone().filter(|p| p.is_dir()) else {
-            return Err("Open a local folder before disconnecting.".into());
-        };
-        state.open_folder(&previous);
-        if state.workspace_root.as_ref() != Some(&previous) {
-            return Err("Could not reopen the local folder.".into());
-        }
+    // A user can open another local project while the mount is live. Keep
+    // that project, but do not leave an active root under a detached mount.
+    if state.workspace_root.as_ref() == Some(&local)
+        && state.workspace_file.is_none()
+        && state.folders.len() == 1
+    {
+        Workspace::can_leave(state)?;
+        let previous = mount.previous.clone();
+        previous.restore(state)?;
+    } else if state.folders.iter().any(|(p, _)| p.starts_with(&local))
+        || state.workspace_id().is_some_and(|p| p.starts_with(&local))
+    {
+        return Err("Save the workspace and open a local folder before disconnecting.".into());
     }
     let ids: Vec<_> = state
         .tabs
@@ -250,9 +240,10 @@ fn disconnect(state: &mut VsrAppState) -> Result<(), String> {
     }
     if let Some(mount) = &mut state.remote.mounted {
         mount.unmount()?;
-        state.hot_exit_enabled = mount.hot_exit;
     }
     state.remote.mounted = None;
+    // The desktop loop reacquires the local recovery lock before enabling
+    // Hot Exit. Never reuse a stale preference or claim another window's lock.
     Ok(())
 }
 
@@ -275,7 +266,7 @@ mod tests {
         let local = root.path().join("mount");
         std::fs::create_dir(&local).unwrap();
         std::fs::write(local.join("keep"), "contents").unwrap();
-        drop(Mount { local: local.clone(), hot_exit: true, previous: None, attached: false });
+        drop(Mount::fixture(local.clone(), Workspace::default(), None));
         assert!(local.join("keep").is_file());
     }
 

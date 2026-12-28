@@ -5,6 +5,7 @@
 //! both strict error reporting and Unicode maximal-subpart `U+FFFD` replacement.
 
 use crate::error::{EditorError, Result};
+use std::borrow::Cow;
 
 /// UTF-8 Byte Order Mark bytes (`U+FEFF`).
 pub const UTF8_BOM: [u8; 3] = [0xEF, 0xBB, 0xBF];
@@ -321,13 +322,26 @@ pub fn decode_utf8_strict(bytes: &[u8], bom_policy: BomPolicy) -> Result<(String
 
 /// Decodes a complete byte slice lossily as UTF-8, returning text, BOM flag, and malformed count.
 pub fn decode_utf8_lossy(bytes: &[u8], bom_policy: BomPolicy) -> (String, bool, usize) {
+    let (text, bom, malformed) = decode_utf8_text(bytes, bom_policy);
+    (text.into_owned(), bom, malformed)
+}
+
+/// Complete, valid input can be fed straight into the rope. Keep the
+/// incremental decoder's maximal-subpart recovery for malformed files.
+pub(crate) fn decode_utf8_text(bytes: &[u8], bom_policy: BomPolicy) -> (Cow<'_, str>, bool, usize) {
+    if let Ok(text) = std::str::from_utf8(bytes) {
+        let bom = has_utf8_bom(bytes);
+        let text =
+            if bom && bom_policy == BomPolicy::Strip { &text[UTF8_BOM.len()..] } else { text };
+        return (Cow::Borrowed(text), bom, 0);
+    }
     let mut decoder = IncrementalUtf8Decoder::lossy(bom_policy);
-    let mut out = String::with_capacity(bytes.len());
+    let mut out = String::new();
     let mut bom = false;
     let mut malformed = 0;
 
     if let Ok(chunk) = decoder.decode_chunk(bytes) {
-        out.push_str(&chunk.text);
+        out = chunk.text;
         bom = chunk.bom_detected;
         malformed = chunk.malformed_count;
     }
@@ -336,5 +350,5 @@ pub fn decode_utf8_lossy(bytes: &[u8], bom_policy: BomPolicy) -> (String, bool, 
         bom |= finish.bom_detected;
         malformed = finish.total_malformed;
     }
-    (out, bom, malformed)
+    (Cow::Owned(out), bom, malformed)
 }

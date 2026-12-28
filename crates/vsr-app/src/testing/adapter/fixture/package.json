@@ -1,0 +1,7 @@
+{
+  "name": "math",
+  "publisher": "fixture",
+  "version": "1.0.0",
+  "main": "./index.cjs",
+  "engines": { "vscode": "^1.93.0" }
+}

@@ -1,6 +1,6 @@
 # VSRustium development backlog
 
-Updated 2026-12-27 against main at `425a6e5`. Read [HANDOFF.md](HANDOFF.md) for the architecture, current behavior and verification commands. [CHANGELOG.md](CHANGELOG.md) records shipped and completed work. This file tracks work still to do. All update controls and settings below are **proposals**.
+Updated 2026-12-27 for `dev`. Read [HANDOFF.md](HANDOFF.md) for the architecture and verification commands. [CHANGELOG.md](CHANGELOG.md) records completed work. [PARITY.md](docs/PARITY.md) explains which workflows remain partial.
 
 The goal is a fast native Rust editor for everyday use with familiar VS Code workflows. Keep AI features out of the product. Priorities reflect the next development pass. Check off work only when the user path works, tests cover failures and the limitations are documented.
 
@@ -10,21 +10,21 @@ The goal is a fast native Rust editor for everyday use with familiar VS Code wor
 
 ### U1 — Detect updates and show the offer
 
-- [ ] Add a testable update model in `crates/vsr-app/src/updates.rs` with a transport abstraction, mock clock, persisted per-user state and typed events. Keep network and filesystem work off the UI thread. Poll completion in `app.rs` and request repaints only as needed.
-- [ ] Read the installed version from Cargo package metadata. Compare with SemVer, including the 0.1.9 to 0.1.10 boundary. Strip one optional tag prefix `v`. Reject malformed versions, drafts, prereleases, equal versions and downgrades.
-- [ ] Check the project's GitHub Releases endpoint over HTTPS. Only published stable releases qualify. Never use branch heads, Actions artifacts or workspace-provided URLs. Handle a published release whose Windows assets are still uploading. Retry later without permanently skipping that release.
-- [ ] Add a user-only `update.mode` setting with `default` (automatic check), `manual` and `none`. Propose a 24-hour interval, a short delay after first paint, a shared per-user check lock, ETag caching, timeouts, rate-limit backoff and an offline path. Respect disabled checks. No traffic during tests, smoke checks or version queries.
-- [ ] Register **Help → Check for Updates…** and the same Command Palette action. Manual checks report up-to-date, skipped, unavailable, disabled and offline states. Avoid recurring background error popups. Never send open file names, workspace paths or document contents.
-- [ ] Show the offer in a nonblocking notification. Allow viewing release notes as untrusted text, postponing and skipping just that version. A manual check can show a skipped version. Deduplicate offers across windows.
+- [x] Add a testable update model in `crates/vsr-app/src/updates.rs` with a transport abstraction, mock clock, persisted per-user state and typed events. Keep network and filesystem work off the UI thread. Poll completion in `app.rs` and request repaints only as needed.
+- [x] Read the installed version from Cargo package metadata. Compare with SemVer, including the 0.1.9 to 0.1.10 boundary. Strip one optional tag prefix `v`. Reject malformed versions, drafts, prereleases, equal versions and downgrades.
+- [x] Check the project's GitHub Releases endpoint over HTTPS. Only published stable releases qualify. Never use branch heads, Actions artifacts or workspace-provided URLs. Handle a published release whose Windows assets are still uploading. Retry later without permanently skipping that release.
+- [x] Add a user-only `update.mode` setting with `default` (automatic check), `manual` and `none`. Use a 24-hour interval, a short delay after first paint, a shared per-user check lock, ETag caching, timeouts, rate-limit backoff and an offline path. Respect disabled checks. No traffic during tests, smoke checks or version queries.
+- [x] Register **Help → Check for Updates…** and the same Command Palette action. Manual checks report up-to-date, skipped, unavailable, disabled and offline states. Avoid recurring background error popups. Never send open file names, workspace paths or document contents.
+- [x] Show the offer in a nonblocking notification. Allow viewing release notes as untrusted text, postponing and skipping just that version. A manual check can show a skipped version. Deduplicate offers across windows.
 
-**First mergeable change.** Ship the check, settings, notification, release page link and mock tests together. Until U2–U4 are complete, label the action **View Release**. Keep the installation task open until it works end to end.
+**Implemented on dev.** The check, settings, notification, release page link and fixture tests are in place. The action is **View Release**. Installation remains open pending U2–U5.
 
 ### U2 — Publish trustworthy releases
 
-- [ ] Use a single version and source commit for all platforms. Fix the separate Linux bot bump described in [HANDOFF.md](HANDOFF.md) before relying on CI-generated version numbers.
-- [ ] Generate a signed manifest after all assets are present. Bind version, platform, architecture, installation type, file name, exact byte length, SHA-256 and runtime requirements to each entry. Publish the detached signature and manifest last. Record the release commit.
-- [ ] Use a maintained signature verification library and a pinned project public key. Keep signing keys outside the repository and client. Document key rotation, revocation and release recovery. Limit publishing credentials to the protected release job.
-- [ ] Reject missing or invalid signatures, unexpected assets, wrong architecture, unsupported runtime requirements and older versions. Current v0.1.6 checksum files alone do not authenticate the publisher. Offer a manual release link for legacy releases.
+- [x] On dev, use a single version and source commit for all platforms. Verify both jobs on a marked build before publication.
+- [x] Audit a complete release directory before distribution. [Offline tooling](docs/update-signing.md) checks eight files, validates package contents, creates a canonical manifest and supports detached Ed25519 signatures. The Rust verifier checks signed fixtures and rejects missing, altered or unexpected files.
+- [ ] Enroll the maintainer's public key through a reviewed change. Rehearse recovery and rotation before using the offline signer for public releases. Publish the manifest and detached signature only after validating the exact final files. Keep private keys out of CI, the repository and the client.
+- [ ] Match the authenticated installation channel, architecture and system requirements to the running client. Until then, keep the release link and manual checksums. The empty pin must continue to reject installation.
 
 ### U3 — Download, verify and stage
 
@@ -44,36 +44,65 @@ The goal is a fast native Rust editor for everyday use with familiar VS Code wor
 
 ### U5 — Acceptance tests before enabling automatic installation
 
+- [x] Test manual 0.1.6 → 0.2.1 upgrades, rollbacks and repeat upgrades on Ubuntu 26.04, Arch and Artix, and version switching between separate Windows ZIP directories. Check settings, package ownership on Linux and recovery of a draft on Ubuntu.
+
 - [ ] Mock no update, newer release, skip, snooze, two windows, disabled checks, timeout, 304, 403/429, malformed metadata, missing assets and a newer release appearing during download.
 - [ ] Test invalid signatures, hash mismatch, unexpected archive content, unsupported OS/CPU/glibc, insufficient disk space, cancellation, stale locks, interrupted replacement and rollback. Ensure failed verification executes nothing.
 - [ ] Exercise an upgrade between two signed fixture versions in disposable environments on Windows, Linux standalone, Debian/Ubuntu and Arch/Artix. Confirm the new version, existing settings, themes, extensions, unsaved text, workspace restoration and package ownership.
 - [ ] Document supported installation paths, request frequency, opt-out, signature verification, recovery and remaining manual steps in README, HANDOFF and CHANGELOG. Report platform results individually.
 
-## P1 — Finish the four recently added workflows
+## P1 — Workspace, testing, extension and container workflows
 
 | Area | Next deliverable | Acceptance check |
 | --- | --- | --- |
-| Multi-root | [ ] Per-root Git discovery, source control selector and settings | Two repositories with different remotes and formatting rules. Stage in the second without modifying the first. |
-| Multi-root | [ ] Folder-specific launch/task variables, project switching and workspace edits | Reopen a named workspace, select a launch target, rename a root label and retain unrelated JSONC settings. |
-| Testing | [ ] Track Cargo package, binary and test identity, add hierarchy and source navigation | Two binaries with the same test name can run independently. |
-| Testing | [ ] Pytest, failed-test rerun and per-test diagnostics, followed by coverage and adapter APIs | Run parameterized tests, cancel a long run, rerun failures and navigate to the correct line. |
-| Extensions | [ ] Disable, enable, uninstall and update installed extensions with rollback | A failed upgrade leaves the previous version usable. External extension directories remain untouched. |
-| Extensions | [ ] Activation events, multiple hosts or extensions, dependency handling and API coverage | Run a documented fixture set with independent activation, command disposal, crash recovery and explicit trust. |
-| Containers | [ ] End-to-end Docker validation, rebuild, stop and reconnect | In a disposable project verify shell, tests, lifecycle output, failure recovery and file persistence. |
-| Containers | [ ] Remote process transport for LSP, tasks, Git, debug and extension execution | A tool installed only inside the container works there. Host fallback always requires an explicit choice. |
+| Multi-root | [x] Per-root Git discovery, source control selector and settings | Two repositories with different remotes and formatting rules. Stage in the second without modifying the first. |
+| Multi-root | [x] Folder-qualified tasks and launch configurations, workspace edits and LSP reconnection | Save, rename and reopen named roots. Preserve unrelated JSONC settings and check stale launch previews. |
+| Multi-root | [x] Keep surviving folder objects and refuse stale workspace saves | Edit a folder label, remove a sibling and save elsewhere. Check comments, extra fields and both open and external edits. |
+| Multi-root | [x] Folder-specific file exclusions | Check directory pruning, explicit false values, Quick Open, replacement previews and filter changes. |
+| Multi-root | [x] Conditional sibling exclusions | Match the same folder entry in Explorer, Quick Open, search and preview. Refuse newly hidden targets when applying a preview. |
+| Multi-root | [x] Route single-folder language servers | Resolve different local headers of the same name in separate roots and restart one server with an unsaved buffer. |
+| Multi-root | [ ] Expand workspace schema and server lifecycle | Support additional workspace fields and release idle folder processes on demand. |
+| Testing | [x] On dev, track Cargo packages, binary and test identity, hierarchy and source navigation | Two binaries with the same test name can run independently. |
+| Testing | [x] On dev, pytest, failed-test rerun and per-test diagnostics | Run parameterized tests, cancel a long run, rerun failures and navigate to the correct line. |
+| Testing | [x] Static node:test discovery and refresh, Python test debugging and LCOV import | Discover nested JS/TS tests without execution. Stop at a real Python breakpoint and navigate to an uncovered line. |
+| Testing | [x] Measure local Python coverage | Check a selected test, a filtered failing group, source changes and missing packages. |
+| Testing | [x] Measure selected node:test cases in one local file | Include nested JS and TS groups, source checks, failed assertions and cancellation. |
+| Testing | [x] Local extension test adapters | Run an extension-provided test, preserve its ID through a refresh and display its file and line coverage. |
+| Testing | [ ] Advanced adapter lifecycle | Support streaming results, tagged profiles and cooperative cancellation in more than one folder. |
+| Extensions | [x] On dev, disable, enable, uninstall and update managed extensions with rollback | Keep external installations read-only and preserve the enabled state. Continue testing locked files and concurrent windows. |
+| Extensions | [x] Recommendations, dependency checks and editor snapshot events | Distinguish required packages from packs and reject missing or disabled requirements. Dispose commands on shutdown. |
+| Extensions | [x] Workspace-specific enablement | Verify two folders, profile-wide restrictions, the active host and its required packages. |
+| Extensions | [x] Explicit command activation for managed CommonJS packages | Review the exact command source, cancel host replacement and check command disposal. |
+| Extensions | [ ] More activation events, multiple hosts and more APIs | Run a documented fixture set with independent activation, crash recovery and explicit trust. |
+| Containers | [x] Verified Docker lifecycle and container tasks | Exercise shell, task, test selection, stop, start, reconnect and rebuild with a disposable project. |
+| Containers | [x] Run a language server in a pinned Linux Dev Container | Confirm the command and verify an unsaved edit, URI mapping, diagnostics, invalidation and explicit host fallback. |
+| Containers | [ ] More LSP layouts, Git, debug and extension transport | A tool installed only inside the container works there. Host fallback always requires an explicit choice. |
 
 ## P2 — Daily use and remaining parity
 
-- [ ] **Recovery and trust** — centralize per-folder trust, handle external edits and concurrent windows, test failed saves and remote disconnections. Preserve recovery data across upgrades.
-- [ ] **Editor** — arbitrary editor groups, drag and drop, sticky scroll, large-file responsiveness, Unicode and IME behavior. Compare screenshots and keyboard navigation at multiple scales.
-- [ ] **Language tools** — audit semantic tokens, code actions, rename, inlay hints, references and multi-server routing against real language servers.
-- [ ] **Git and merges** — independent repositories, branch and stash workflows, robust three-way conflict handling, keyboard navigation and explicit staging.
-- [ ] **Debug and tasks** — attach, watches, conditional breakpoints, task dependencies, problem matchers and pre-launch tasks. Cover Windows quoting and cancellation.
-- [ ] **Settings** — graphical shortcut editor, isolated profiles, explicit opt-in Settings Sync with conflict handling and exclusion of secrets.
-- [ ] **Notebooks and remote** — rich output, kernel selection, interruption, SSH reconnect, verified SSHFS cleanup, port forwarding and WSL.
+- [x] **Recovery** — guard writes against competing editors, save conflicts and a lost SSHFS mount. Retain drafts when disabling Hot Exit.
+- [ ] **Trust** — centralize per-folder trust and verify recovery across upgrades, crashes and network outages.
+- [x] **Editor** — add Sticky Scroll for the editor and Explorer and reduce the cost of Unicode input and file loading.
+- [ ] **Editor** — arbitrary groups, drag and drop, large-file responsiveness, Unicode and IME behavior. Compare screenshots and keyboard navigation at multiple scales.
+- [x] **Language tools** — full semantic foreground tokens with stale response guards, refresh, Unicode and a live rust-analyzer regression.
+- [ ] **Language tools** — extend real-server checks beyond rust-analyzer to actions, rename, hints and references. Add delta and range token support.
+- [x] **Merges** — aligned Current, Incoming and diff3 Base comparisons, per-conflict drafts, keyboard navigation and safe save.
+- [x] **Git stashes** — review and save literal paths with optional untracked files, apply by object ID with the index, handle conflicts and retain the entry.
+- [ ] **Git and merges** — expand branch workflows, reconstruct missing base text from the Git index, handle non-text conflicts and improve explicit staging across repositories.
+- [x] **Tasks** — same-source sequential dependencies with reviewed host and container commands, cancellation and rerun.
+- [x] **Saved breakpoints** — restore local markers by profile and workspace, verify closed files and require fresh approval for expressions. Check recovery, Undo and live removal with debugpy.
+- [x] **Debug** — conditional breakpoints, hit counts, logpoints and live removal. Test with debugpy.
+- [x] **Debug** — session Watch panel, selected frames, stepping, explicit refresh, inline errors and stale response handling.
+- [ ] **Debug and tasks** — attach, parallel tasks, problem matchers and pre-launch tasks. Cover Windows quoting and cancellation.
+- [x] **Settings** — isolated local profiles and manual file sync with a strict settings allowlist and conflict detection.
+- [x] **Settings** — graphical shortcut editing, recording, conflicts, live menu hints and JSONC editing.
+- [ ] **Settings** — profile management and optional account sync with reviewed conflict resolution.
+- [ ] **Notebooks and remote** — rich output, kernel selection, interruption, SSH reconnect, port forwarding and WSL.
 - [ ] **Workbench** — Markdown fidelity, CSS Emmet and Tab expansion, icon themes, keyboard-only navigation, accessibility and localization.
-- [ ] **Performance** — record reproducible cold start, idle CPU/RSS, typing latency, project indexing and search benchmarks. Include hardware, build profile and fixture size.
-- [ ] **Distribution** — test older glibc baselines, package dependencies and clean installs. Keep macOS source instructions current.
+- [x] **Performance** — reproducible [startup, memory and editor measurements](docs/PERFORMANCE.md) with a controlled executable page cache on Linux.
+- [ ] **Performance** — instrument first paint and input-to-frame latency. Repeat on native Linux storage and with large real repositories.
+- [x] **Distribution** — build on Debian 12 and check clean native package and AppImage launches on Debian, Ubuntu, Arch and Artix.
+- [ ] **Distribution** — test upgrades and rollback on existing installations. Keep macOS source instructions current.
 
 ## Before closing a task
 

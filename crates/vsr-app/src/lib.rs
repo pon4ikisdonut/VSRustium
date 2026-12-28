@@ -6,10 +6,13 @@ mod containers;
 mod custom_themes;
 pub mod dap_host;
 mod emmet;
+mod folder_settings;
 pub mod fonts;
+pub mod git_roots;
 mod history;
 mod host;
 mod install;
+mod jsonc;
 mod keybindings;
 mod launch;
 pub mod log_buffer;
@@ -19,18 +22,22 @@ mod merge;
 mod multi;
 mod notebook;
 mod preview;
+mod profiles;
 mod remote;
 mod session;
 pub mod snippets;
 pub mod state;
+mod system_curl;
 mod tasks;
 mod testing;
 pub mod theme;
 pub mod ui;
+mod updates;
 
 pub use app::VsrApp;
 pub use log_buffer::{LogBuffer, LogEntry, LogLevel, OutputLogLayer};
 pub use state::VsrAppState;
+pub use updates::manifest::verify_update;
 
 /// Executes the headless smoke test verifying all wired subsystems without a display server.
 pub fn run_smoke_test() -> anyhow::Result<String> {

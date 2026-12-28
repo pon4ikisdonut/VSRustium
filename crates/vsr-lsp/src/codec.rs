@@ -64,6 +64,12 @@ impl LspFrameReader {
             match self.state {
                 ReadState::Header => {
                     if let Some(header_end) = find_header_end(&self.pending) {
+                        if header_end > self.max_header_bytes {
+                            return Err(LspError::InvalidHeader(format!(
+                                "header exceeded {} bytes",
+                                self.max_header_bytes
+                            )));
+                        }
                         let header_bytes = &self.pending[..header_end];
                         let content_length = parse_content_length(header_bytes)?;
                         if content_length > self.max_frame_bytes {
@@ -76,9 +82,11 @@ impl LspFrameReader {
                         self.state = ReadState::Body { content_length };
                         continue;
                     }
-                    if self.pending.len() > self.max_header_bytes {
+                    // The separator can straddle reads even for a header exactly at the limit.
+                    if self.pending.len() >= self.max_header_bytes.saturating_add(4) {
                         return Err(LspError::InvalidHeader(format!(
-                            "header exceeded {MAX_HEADER_BYTES} bytes without terminator"
+                            "header exceeded {} bytes without terminator",
+                            self.max_header_bytes
                         )));
                     }
                 }
@@ -252,6 +260,23 @@ mod tests {
     use super::*;
     use std::future::ready;
     use tokio::io::{duplex, AsyncWriteExt};
+
+    #[tokio::test]
+    async fn header_at_limit_allows_a_split_separator() {
+        let (mut tx, mut rx) = duplex(64);
+        let mut reader =
+            LspFrameReader { max_header_bytes: b"Content-Length: 2".len(), ..Default::default() };
+
+        tx.write_all(b"Content-Length: 2\r\n").await.expect("header");
+        tokio::select! {
+            biased;
+            res = reader.read_frame(&mut rx) => panic!("incomplete separator: {res:?}"),
+            _ = ready(()) => {}
+        }
+        tx.write_all(b"\r\n{}").await.expect("separator and body");
+
+        assert_eq!(reader.read_frame(&mut rx).await.expect("read"), Some(b"{}".to_vec()));
+    }
 
     #[tokio::test(flavor = "current_thread")]
     async fn resumes_partial_header_and_body_after_cancellation() {

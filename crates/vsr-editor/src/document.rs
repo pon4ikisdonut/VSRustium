@@ -1,6 +1,10 @@
 //! High-level editor document tying together buffer, undo history, cursors,
 //! diagnostics, git diff markers, folding, breakpoints, and scroll state.
 
+pub(crate) mod breakpoints;
+use breakpoints::RowChange;
+pub use breakpoints::{Breakpoint, Breakpoints};
+
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 use std::time::Instant;
@@ -9,7 +13,7 @@ use serde::{Deserialize, Serialize};
 use vsr_core::{Diagnostic, DocumentId, LanguageId, LineEnding, Position, Range, Selection};
 
 use crate::brackets::{find_matching_bracket, BracketMatch};
-use crate::buffer::{normalize_line_endings, TextBuffer};
+use crate::buffer::{append_normalized, normalize_line_endings, TextBuffer};
 use crate::cursor::{
     auto_close_pair, build_dedent_ops, build_delete_lines_ops, build_duplicate_lines_down_ops,
     build_indent_ops, build_join_lines_ops, build_move_lines_down_ops, build_move_lines_up_ops,
@@ -22,7 +26,16 @@ use crate::error::Result;
 use crate::find::{FindEngine, FindMatch, FindOptions};
 use crate::folding::{compute_folding_ranges, FoldRange};
 use crate::history::{EditGroup, EditOp, JournalEntry, PendingSyntaxEdit, UndoHistory};
-use crate::utf8_decoder::{decode_utf8_lossy, BomPolicy, UTF8_BOM};
+use crate::utf8_decoder::{decode_utf8_text, BomPolicy, UTF8_BOM};
+
+/// Logical destinations for Home and End, with or without the document modifier.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CursorBoundary {
+    LineStart,
+    LineEnd,
+    DocumentStart,
+    DocumentEnd,
+}
 
 /// Line-level Git gutter marker.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -91,8 +104,8 @@ pub struct EditorDocument {
     pub git_markers: BTreeMap<usize, GitDiffMarker>,
     /// Set of folded header line indices (0-based).
     pub folded_lines: BTreeSet<usize>,
-    /// Set of debugger breakpoint line indices (0-based).
-    pub breakpoints: BTreeSet<usize>,
+    /// Debugger breakpoints indexed by zero-based source line.
+    pub breakpoints: Breakpoints,
     /// Monotonically incremented on every content change (for LSP `didChange` & syntax cache).
     pub version: u64,
     /// Detected/configured encoding metadata.
@@ -129,7 +142,7 @@ impl EditorDocument {
             diagnostics: Vec::new(),
             git_markers: BTreeMap::new(),
             folded_lines: BTreeSet::new(),
-            breakpoints: BTreeSet::new(),
+            breakpoints: Breakpoints::default(),
             version: 1,
             encoding: EncodingInfo::Utf8,
             saved_encoding: EncodingInfo::Utf8,
@@ -167,7 +180,7 @@ impl EditorDocument {
             diagnostics: Vec::new(),
             git_markers: BTreeMap::new(),
             folded_lines: BTreeSet::new(),
-            breakpoints: BTreeSet::new(),
+            breakpoints: Breakpoints::default(),
             version: 1,
             encoding: EncodingInfo::Utf8,
             saved_encoding: EncodingInfo::Utf8,
@@ -180,13 +193,13 @@ impl EditorDocument {
         }
     }
 
-    /// Creates a document from raw file bytes using [`IncrementalUtf8Decoder`].
+    /// Creates a document directly from valid UTF-8 or recovers malformed input.
     ///
     /// Detects BOM metadata and replaces any malformed byte sequences with
     /// `U+FFFD` without panicking or corrupting valid neighbors.
     pub fn from_bytes(id: DocumentId, path: Option<PathBuf>, bytes: &[u8]) -> Self {
         let language = path.as_deref().map(LanguageId::from_path).unwrap_or(LanguageId::PlainText);
-        let (text, has_bom, malformed_count) = decode_utf8_lossy(bytes, BomPolicy::Strip);
+        let (text, has_bom, malformed_count) = decode_utf8_text(bytes, BomPolicy::Strip);
         let mut doc = Self::from_text(id, path, language, &text);
         doc.encoding = if has_bom { EncodingInfo::Utf8Bom } else { EncodingInfo::Utf8 };
         doc.saved_encoding = doc.encoding;
@@ -196,14 +209,18 @@ impl EditorDocument {
 
     /// Serializes the document back to bytes preserving BOM and line endings.
     pub fn to_save_bytes(&self) -> Vec<u8> {
-        let text = self.buffer.text();
-        let normalized = normalize_line_endings(&text, self.buffer.line_ending());
-        let mut out = Vec::with_capacity(normalized.len() + UTF8_BOM.len());
+        self.serialize_buffer(&self.buffer)
+    }
+
+    fn serialize_buffer(&self, buffer: &TextBuffer) -> Vec<u8> {
+        let mut out = String::with_capacity(buffer.len_bytes() + UTF8_BOM.len());
         if self.encoding == EncodingInfo::Utf8Bom {
-            out.extend_from_slice(&UTF8_BOM);
+            out.push('\u{feff}');
         }
-        out.extend_from_slice(normalized.as_bytes());
-        out
+        for chunk in buffer.rope().chunks() {
+            append_normalized(&mut out, chunk, buffer.line_ending());
+        }
+        out.into_bytes()
     }
 
     /// Display filename for tabs and status bars.
@@ -380,17 +397,32 @@ impl EditorDocument {
 
     /// Applies an already-built reverse-ordered batch of [`EditOp`]s as one transaction.
     pub fn apply_ops(&mut self, ops: Vec<EditOp>, new_cursors: Vec<Cursor>, group: EditGroup) {
+        self.apply_with_rows(ops, new_cursors, group, None);
+    }
+
+    fn apply_with_rows(
+        &mut self,
+        ops: Vec<EditOp>,
+        new_cursors: Vec<Cursor>,
+        group: EditGroup,
+        rows: Option<Vec<RowChange>>,
+    ) {
         if ops.is_empty() || ops.iter().all(EditOp::is_noop) {
             self.cursors = new_cursors;
             normalize_cursors(&mut self.cursors, &self.buffer);
             return;
         }
         let before = self.cursors.clone();
+        let offset = self.pending_syntax_edits.len();
         self.apply_recorded_ops(&ops);
         let mut after = new_cursors;
         normalize_cursors(&mut after, &self.buffer);
         self.cursors = after.clone();
         self.history.push(ops, before, after, group, Instant::now());
+        let changes = rows.unwrap_or_else(|| {
+            self.pending_syntax_edits[offset..].iter().filter_map(RowChange::edit).collect()
+        });
+        self.history.record_rows(&mut self.breakpoints, changes);
         self.version += 1;
     }
 
@@ -414,7 +446,11 @@ impl EditorDocument {
         if ops.is_empty() || !self.history.append_linked_edits(ops) {
             return false;
         }
+        let offset = self.pending_syntax_edits.len();
         self.apply_recorded_ops(ops);
+        let changes =
+            self.pending_syntax_edits[offset..].iter().filter_map(RowChange::edit).collect();
+        self.history.record_rows(&mut self.breakpoints, changes);
         self.version += 1;
         true
     }
@@ -715,7 +751,7 @@ impl EditorDocument {
     /// Moves selected lines up by one line.
     pub fn move_lines_up(&mut self) -> bool {
         if let Some((ops, new_cursors)) = build_move_lines_up_ops(&self.buffer, &self.cursors) {
-            self.apply_ops(ops, new_cursors, EditGroup::Command);
+            self.apply_move(ops, new_cursors, true);
             true
         } else {
             false
@@ -725,11 +761,23 @@ impl EditorDocument {
     /// Moves selected lines down by one line.
     pub fn move_lines_down(&mut self) -> bool {
         if let Some((ops, new_cursors)) = build_move_lines_down_ops(&self.buffer, &self.cursors) {
-            self.apply_ops(ops, new_cursors, EditGroup::Command);
+            self.apply_move(ops, new_cursors, false);
             true
         } else {
             false
         }
+    }
+
+    fn apply_move(&mut self, ops: Vec<EditOp>, cursors: Vec<Cursor>, up: bool) {
+        let changes = ops
+            .iter()
+            .map(|op| {
+                let first = self.buffer.char_to_line(op.start_char);
+                let last = self.buffer.char_to_line(op.start_char + op.old_text.chars().count());
+                RowChange::Rotate { first, last, up }
+            })
+            .collect();
+        self.apply_with_rows(ops, cursors, EditGroup::Command, Some(changes));
     }
 
     /// Duplicates selected lines immediately below.
@@ -744,7 +792,12 @@ impl EditorDocument {
     pub fn delete_lines(&mut self) {
         let (ops, new_cursors) = build_delete_lines_ops(&self.buffer, &self.cursors);
         if !ops.is_empty() {
-            self.apply_ops(ops, new_cursors, EditGroup::Command);
+            let changes = selected_line_ranges(&self.buffer, &self.cursors)
+                .into_iter()
+                .rev()
+                .map(|(first, last)| RowChange::delete(first, last))
+                .collect();
+            self.apply_with_rows(ops, new_cursors, EditGroup::Command, Some(changes));
         }
     }
 
@@ -860,6 +913,28 @@ impl EditorDocument {
         true
     }
 
+    /// Serialize a prospective save without changing the live document on failure.
+    /// Copy only the rope when an edit is needed, keeping undo history, cursors
+    /// and the LSP journal untouched until the writer confirms the replacement.
+    pub fn write_with_save_rules<T, E>(
+        &mut self,
+        trim_trailing: bool,
+        insert_final_newline: bool,
+        write: impl FnOnce(&[u8]) -> std::result::Result<T, E>,
+    ) -> std::result::Result<T, E> {
+        let Some((ops, cursors)) = self.save_whitespace_edit(trim_trailing, insert_final_newline)
+        else {
+            return write(&self.to_save_bytes());
+        };
+        let mut buffer = self.buffer.clone();
+        for op in &ops {
+            op.apply(&mut buffer);
+        }
+        let result = write(&self.serialize_buffer(&buffer))?;
+        self.apply_ops(ops, cursors, EditGroup::Command);
+        Ok(result)
+    }
+
     /// Applies VS Code save whitespace rules (`files.trimTrailingWhitespace` and
     /// `files.insertFinalNewline`) as a single undoable edit. Returns `true` if modified.
     pub fn apply_save_whitespace_rules(
@@ -867,8 +942,21 @@ impl EditorDocument {
         trim_trailing: bool,
         insert_final_newline: bool,
     ) -> bool {
-        if !trim_trailing && !insert_final_newline {
+        let Some((ops, cursors)) = self.save_whitespace_edit(trim_trailing, insert_final_newline)
+        else {
             return false;
+        };
+        self.apply_ops(ops, cursors, EditGroup::Command);
+        true
+    }
+
+    fn save_whitespace_edit(
+        &self,
+        trim_trailing: bool,
+        insert_final_newline: bool,
+    ) -> Option<(Vec<EditOp>, Vec<Cursor>)> {
+        if !trim_trailing && !insert_final_newline {
+            return None;
         }
         let ending = self.buffer.line_ending().as_str();
         let mut ops = Vec::new();
@@ -914,7 +1002,7 @@ impl EditorDocument {
         }
 
         if ops.is_empty() {
-            return false;
+            return None;
         }
 
         removed_before_line.reverse();
@@ -942,8 +1030,7 @@ impl EditorDocument {
             })
             .collect();
 
-        self.apply_ops(ops, new_cursors, EditGroup::Command);
-        true
+        Some((ops, new_cursors))
     }
 
     /// Moves cursors left by one char (or one word if `word` is true).
@@ -997,6 +1084,41 @@ impl EditorDocument {
         self.history.break_coalesce();
     }
 
+    /// Move each caret to a logical boundary. Home alternates between the
+    /// indentation and column zero. The newline belongs to neither endpoint.
+    pub fn move_to_boundary(&mut self, boundary: CursorBoundary, extend: bool) {
+        let buffer = &self.buffer;
+        for cursor in &mut self.cursors {
+            let target = match boundary {
+                CursorBoundary::DocumentStart => 0,
+                CursorBoundary::DocumentEnd => buffer.len_chars(),
+                CursorBoundary::LineEnd => {
+                    let line = buffer.char_to_line(cursor.head);
+                    buffer.line_to_char(line) + buffer.line_len_chars(line)
+                }
+                CursorBoundary::LineStart => {
+                    let line = buffer.char_to_line(cursor.head);
+                    let start = buffer.line_to_char(line);
+                    let indent = buffer.line_slice(line).map_or(0, |slice| {
+                        slice.chars().take_while(|ch| matches!(ch, ' ' | '\t')).count()
+                    });
+                    if cursor.head == start + indent || indent == buffer.line_len_chars(line) {
+                        start
+                    } else {
+                        start + indent
+                    }
+                }
+            };
+            if !extend {
+                cursor.anchor = target;
+            }
+            cursor.head = target;
+            cursor.preferred_col = None;
+        }
+        normalize_cursors(&mut self.cursors, buffer);
+        self.history.break_coalesce();
+    }
+
     /// Moves cursors vertically by `line_delta` lines while preserving preferred column.
     pub fn move_vertical(&mut self, line_delta: isize, extend: bool) {
         let last_line = self.buffer.len_lines().saturating_sub(1);
@@ -1020,6 +1142,8 @@ impl EditorDocument {
     /// Undoes the last transaction. Returns `true` if state changed.
     pub fn undo(&mut self) -> bool {
         if let Some((restore, edits, journal)) = self.history.undo_with_edits(&mut self.buffer) {
+            self.history.replay_rows(&mut self.breakpoints, true);
+            self.breakpoints.truncate(self.buffer.len_lines());
             self.pending_syntax_edits.extend(edits);
             self.journal.extend(journal);
             self.cursors = restore;
@@ -1034,6 +1158,8 @@ impl EditorDocument {
     /// Redoes the last undone transaction. Returns `true` if state changed.
     pub fn redo(&mut self) -> bool {
         if let Some((restore, edits, journal)) = self.history.redo_with_edits(&mut self.buffer) {
+            self.history.replay_rows(&mut self.breakpoints, false);
+            self.breakpoints.truncate(self.buffer.len_lines());
             self.pending_syntax_edits.extend(edits);
             self.journal.extend(journal);
             self.cursors = restore;
@@ -1118,6 +1244,12 @@ impl EditorDocument {
         if !self.breakpoints.remove(&line) {
             self.breakpoints.insert(line);
         }
+    }
+
+    /// Remove even markers temporarily hidden by a deleted line.
+    pub fn clear_breakpoints(&mut self) {
+        self.breakpoints.clear();
+        self.history.clear_hidden_breakpoints();
     }
 
     /// Replaces the document's active diagnostics list.

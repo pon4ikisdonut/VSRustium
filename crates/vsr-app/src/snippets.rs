@@ -15,6 +15,7 @@ use vsr_editor::{normalize_line_endings, Cursor, EditGroup, EditOp, EditorDocume
 pub struct SnippetTabstop {
     pub index: usize,
     pub source_order: usize,
+    pub source_order_end: usize,
     pub start_char: usize,
     pub end_char: usize,
 }
@@ -170,6 +171,7 @@ pub fn expand_snippet_for_document(
         .map(|stop| SnippetTabstop {
             index: stop.index,
             source_order: stop.source_order,
+            source_order_end: stop.source_order_end,
             start_char: stop.start_char,
             end_char: stop.end_char,
         })
@@ -229,6 +231,7 @@ pub fn apply_expansion(
         tabstops.push(SnippetTabstop {
             index: 0,
             source_order: tabstops.len(),
+            source_order_end: tabstops.len() + 1,
             start_char: insertion_end,
             end_char: insertion_end,
         });
@@ -325,19 +328,45 @@ impl SnippetSession {
             return false;
         }
 
-        // Source order distinguishes coincident empty fields and handles
-        // out-of-order indices, including a final cursor before a mirror.
-        let orders: Vec<_> = group.iter().map(|stop| stop.source_order).collect();
-        for stop in &mut self.tabstops {
-            let preceding = orders.partition_point(|order| *order < stop.source_order);
-            let shift = preceding as isize * delta;
-            stop.start_char = stop.start_char.saturating_add_signed(shift);
-            stop.end_char = stop.end_char.saturating_add_signed(if stop.index == index {
-                shift + delta
-            } else {
-                shift
-            });
-        }
+        let active_order = active.source_order;
+        let affected = group.to_vec();
+        self.tabstops.retain_mut(|stop| {
+            let mut start_shift = 0;
+            let mut end_shift = 0;
+            for edited in &affected {
+                if stop.source_order == edited.source_order
+                    || (stop.source_order < edited.source_order
+                        && edited.source_order < stop.source_order_end)
+                {
+                    // Replacing text inside this stop only changes its end.
+                    end_shift += delta;
+                } else if edited.source_order < stop.source_order
+                    && stop.source_order < edited.source_order_end
+                {
+                    let edit_start = edited.start_char + relative;
+                    let edit_end = edit_start + removed;
+                    if edit_end <= stop.start_char {
+                        start_shift += delta;
+                        end_shift += delta;
+                    } else if edit_start < stop.end_char {
+                        // The parent edit replaced some or all of this child.
+                        return false;
+                    }
+                } else if edited.source_order < stop.source_order {
+                    // Source order disambiguates unrelated coincident empty stops.
+                    start_shift += delta;
+                    end_shift += delta;
+                }
+            }
+            stop.start_char = stop.start_char.saturating_add_signed(start_shift);
+            stop.end_char = stop.end_char.saturating_add_signed(end_shift);
+            true
+        });
+        self.current = self
+            .tabstops
+            .iter()
+            .position(|stop| stop.source_order == active_order)
+            .expect("the active stop survives its own edit");
         self.revision = doc.history.current_revision();
         self.version = doc.version;
         self.expected_cursors = doc.cursors.clone();
@@ -414,6 +443,33 @@ mod tests {
                 scope: scope.map(str::to_owned),
             },
         )
+    }
+
+    #[test]
+    fn editing_nested_stops_updates_mirrors_and_parent_ranges() {
+        let registry = BTreeMap::from([snippet("pair", "pair", "${1:a${2:🦀}}/$1/$0", None)]);
+        let matched = find_snippet_match(&registry, "pair", 4, LanguageId::PlainText)
+            .expect("valid nested snippet fixture");
+        let mut doc = EditorDocument::from_text(DocumentId(2), None, LanguageId::PlainText, "pair");
+        let mut session = apply_expansion(&mut doc, 7, &matched, 0, &SnippetContext::default())
+            .expect("valid nested snippet fixture");
+        assert_eq!(cycle_snippet_tabstop(&mut session, &mut doc, false), SnippetCycleResult::Moved);
+        let before = doc.cursors.clone();
+        doc.insert_text("xy");
+        assert!(session.on_edit(&mut doc, &before));
+        assert_eq!(doc.buffer.text(), "axy/axy/");
+        assert_eq!(cycle_snippet_tabstop(&mut session, &mut doc, true), SnippetCycleResult::Moved);
+        assert_eq!(doc.primary_cursor().range(), (0, 3));
+        let before = doc.cursors.clone();
+        doc.insert_text("z");
+        assert!(session.on_edit(&mut doc, &before));
+        assert_eq!(doc.buffer.text(), "z/z/");
+        assert!(session.tabstops.iter().all(|stop| stop.index != 2));
+        assert_eq!(
+            cycle_snippet_tabstop(&mut session, &mut doc, false),
+            SnippetCycleResult::Finished
+        );
+        assert_eq!(doc.primary_cursor().head, 4);
     }
 
     #[test]

@@ -1,0 +1,342 @@
+//! Source control selection is explicit. Explorer, history and gutter decorations
+//! always use the repository that owns the file, including inactive repositories.
+
+use crate::state::{AsyncMessage, VsrAppState};
+use std::collections::{BTreeMap, HashMap};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Weak};
+use tokio::sync::Semaphore;
+use vsr_git::{BranchInfo, GitFileState, GitStatus};
+
+pub mod stash;
+
+#[cfg(test)]
+mod tests;
+
+#[derive(Default)]
+pub struct Snapshot {
+    pub status: GitStatus,
+    pub branches: Vec<BranchInfo>,
+    files: HashMap<String, GitFileState>,
+    directories: BTreeMap<PathBuf, String>,
+}
+
+impl Snapshot {
+    async fn read(root: &Path) -> Result<Self, String> {
+        let status = vsr_git::status(root).await.map_err(|e| e.to_string())?;
+        let branches = vsr_git::branches(root).await.unwrap_or_default();
+        let files = status
+            .untracked
+            .iter()
+            .chain(&status.staged)
+            .chain(&status.unstaged)
+            .chain(&status.conflicted)
+            .map(|item| (item.path.clone(), item.state))
+            .collect::<HashMap<_, _>>();
+        let pairs = files
+            .iter()
+            .map(|(path, state)| (path.clone(), state.short_label().to_owned()))
+            .collect::<Vec<_>>();
+        let directories = vsr_workspace::propagate_git_status_dirs(root, &pairs);
+        Ok(Self { status, branches, files, directories })
+    }
+}
+
+#[derive(Default)]
+pub struct Repository {
+    pub root: Option<PathBuf>,
+    pub label: String,
+    pub snapshot: Snapshot,
+    pub commit_message: String,
+    pub amend: bool,
+    pub busy: bool,
+    pub error: Option<String>,
+    pub(crate) stash: stash::Panel,
+    pub(crate) mutation: Arc<tokio::sync::Mutex<()>>,
+    order: usize,
+    refresh_pending: bool,
+}
+
+impl Repository {
+    pub fn changes(&self) -> usize {
+        self.snapshot.status.total_changes()
+    }
+
+    fn badge(&self, path: &Path, is_dir: bool) -> Option<&str> {
+        if is_dir {
+            return self.snapshot.directories.get(path).map(String::as_str);
+        }
+        let key = path.strip_prefix(self.root.as_ref()?).ok()?.to_string_lossy();
+        #[cfg(windows)]
+        let key = key.replace('\\', "/");
+        self.snapshot.files.get(&*key).map(|state| state.short_label())
+    }
+}
+
+pub struct WorkspaceGit {
+    pub current: Repository,
+    others: Vec<Repository>,
+    pub discovering: bool,
+    session: Arc<()>,
+    limit: Arc<Semaphore>,
+}
+
+impl Default for WorkspaceGit {
+    fn default() -> Self {
+        Self {
+            current: Repository::default(),
+            others: Vec::new(),
+            discovering: false,
+            session: Arc::new(()),
+            limit: Arc::new(Semaphore::new(4)),
+        }
+    }
+}
+
+impl WorkspaceGit {
+    pub(crate) fn session(&self) -> Weak<()> {
+        Arc::downgrade(&self.session)
+    }
+
+    pub(crate) fn valid(&self, session: &Weak<()>) -> bool {
+        session.ptr_eq(&self.session())
+    }
+
+    fn all(&self) -> impl Iterator<Item = &Repository> {
+        std::iter::once(&self.current).chain(&self.others).filter(|r| r.root.is_some())
+    }
+
+    pub fn multiple(&self) -> bool {
+        !self.others.is_empty()
+    }
+
+    pub fn ordered(&self) -> Vec<&Repository> {
+        let mut rows: Vec<_> = self.all().collect();
+        rows.sort_unstable_by_key(|r| r.order);
+        rows
+    }
+
+    pub fn changes(&self) -> usize {
+        self.all().map(Repository::changes).sum()
+    }
+
+    pub fn for_path(&self, path: &Path) -> Option<(&PathBuf, &Repository)> {
+        self.all()
+            .filter_map(|r| Some((r.root.as_ref()?, r)))
+            .filter(|(root, _)| path.starts_with(root))
+            .max_by_key(|(root, _)| root.as_os_str().len())
+    }
+
+    pub fn badge(&self, path: &Path, is_dir: bool) -> Option<&str> {
+        self.for_path(path)?.1.badge(path, is_dir)
+    }
+
+    pub fn select(&mut self, root: &Path) -> bool {
+        let Some(other) = self.others.iter_mut().find(|r| r.root.as_deref() == Some(root)) else {
+            return false;
+        };
+        self.current.stash.leave();
+        std::mem::swap(&mut self.current, other);
+        true
+    }
+
+    /// A completed commit must not clear the draft being typed in the meantime.
+    pub(crate) fn commit_completed(&mut self, root: &Path, submitted: &str) {
+        if let Some(repo) = std::iter::once(&mut self.current)
+            .chain(&mut self.others)
+            .find(|r| r.root.as_deref() == Some(root) && r.commit_message.trim() == submitted)
+        {
+            repo.commit_message.clear();
+            repo.amend = false;
+        }
+    }
+
+    /// Use current workspace labels even if discovery started before a rename.
+    /// A shared repository keeps its own label.
+    pub(crate) fn update_labels(&mut self, folders: &[(PathBuf, String)]) {
+        for repo in std::iter::once(&mut self.current).chain(&mut self.others) {
+            let Some(root) = repo.root.as_ref() else { continue };
+            let mut found = folders.iter().filter(|(path, _)| path.starts_with(root));
+            if let (Some((_, label)), None) = (found.next(), found.next()) {
+                repo.label.clone_from(label);
+            }
+        }
+    }
+
+    fn reconcile(&mut self, roots: Vec<(PathBuf, String)>) {
+        let previous = self.current.root.clone();
+        let mut old = std::mem::take(&mut self.others);
+        old.push(std::mem::take(&mut self.current));
+        for (order, (root, label)) in roots.into_iter().enumerate() {
+            let mut repo = old
+                .iter()
+                .position(|r| r.root.as_ref() == Some(&root))
+                .map(|i| old.swap_remove(i))
+                .unwrap_or_default();
+            repo.order = order;
+            repo.label = label;
+            repo.root = Some(root);
+            if order == 0 {
+                self.current = repo;
+            } else {
+                self.others.push(repo);
+            }
+        }
+        if let Some(path) = previous {
+            self.select(&path);
+        }
+    }
+
+    fn begin_workspace(&mut self, roots: &[PathBuf]) {
+        self.session = Arc::new(());
+        self.discovering = false;
+        // Keep drafts while adding or removing folders, but never let operations
+        // target a repository from a workspace that is no longer open.
+        let retained = self
+            .all()
+            .filter_map(|repo| {
+                let path = repo.root.as_ref()?;
+                roots
+                    .iter()
+                    .any(|folder| folder.starts_with(path))
+                    .then(|| (path.clone(), repo.label.clone()))
+            })
+            .collect();
+        self.reconcile(retained);
+        for repo in std::iter::once(&mut self.current).chain(&mut self.others) {
+            repo.busy = false;
+            repo.refresh_pending = false;
+            let message = std::mem::take(&mut repo.stash.message);
+            repo.stash = stash::Panel::default();
+            repo.stash.message = message;
+        }
+    }
+}
+
+impl VsrAppState {
+    pub(crate) fn reset_git_workspace(&mut self) {
+        self.git.begin_workspace(&self.roots());
+        self.git_blame_cache.clear();
+        self.spawn_git_discover();
+    }
+
+    /// Probe each workspace folder, deduplicating siblings in one worktree.
+    pub fn spawn_git_discover(&mut self) {
+        if self.git.discovering {
+            return;
+        }
+        self.git.discovering = true;
+        let folders = if self.folders.is_empty() {
+            self.roots().into_iter().map(|path| (path, String::new())).collect()
+        } else {
+            self.folders.clone()
+        };
+        let session = self.git.session();
+        let tx = self.async_tx.clone();
+        let repaint = self.repaint_cb.clone();
+        self.runtime.spawn(async move {
+            let mut roots = Vec::<(PathBuf, String)>::new();
+            for (folder, name) in folders {
+                if session.strong_count() == 0 {
+                    return;
+                }
+                let Some(repo) = vsr_git::discover_repo(&folder).await else { continue };
+                let Ok(repo) = tokio::fs::canonicalize(repo).await else { continue };
+                if !folder.starts_with(&repo) {
+                    continue;
+                }
+                let basename =
+                    || repo.file_name().unwrap_or(repo.as_os_str()).to_string_lossy().into_owned();
+                if let Some((_, label)) = roots.iter_mut().find(|(path, _)| *path == repo) {
+                    *label = basename();
+                } else {
+                    let label = if name.is_empty() { basename() } else { name };
+                    roots.push((repo, label));
+                }
+            }
+            let _ = tx.send(AsyncMessage::GitDiscovered { session, roots });
+            if let Some(cb) = repaint {
+                cb();
+            }
+        });
+    }
+
+    pub(crate) fn git_discovered(&mut self, session: Weak<()>, roots: Vec<(PathBuf, String)>) {
+        if !self.git.valid(&session) {
+            return;
+        }
+        self.git.discovering = false;
+        self.git.reconcile(roots);
+        self.git.update_labels(&self.folders);
+        self.spawn_git_status();
+        for path in self.tabs.iter().filter_map(|tab| tab.file_path()) {
+            self.spawn_git_gutter(path);
+        }
+    }
+
+    /// Coalesce bursts from file watchers. A late reply cannot overwrite
+    /// another repository, even when the user has selected it in the meantime.
+    pub fn spawn_git_status(&mut self) {
+        self.refresh_git(None);
+    }
+
+    pub(crate) fn refresh_git(&mut self, only: Option<&Path>) {
+        let workspace = &mut self.git;
+        let session = workspace.session();
+        for repo in std::iter::once(&mut workspace.current).chain(&mut workspace.others) {
+            let Some(root) = repo.root.as_ref() else { continue };
+            if only.is_some_and(|path| path != root) {
+                continue;
+            }
+            if repo.busy {
+                repo.refresh_pending = true;
+                continue;
+            }
+            repo.busy = true;
+            let root = root.clone();
+            let limit = workspace.limit.clone();
+            let session = session.clone();
+            let tx = self.async_tx.clone();
+            let repaint = self.repaint_cb.clone();
+            self.runtime.spawn(async move {
+                let Ok(_permit) = limit.acquire().await else { return };
+                if session.strong_count() == 0 {
+                    return;
+                }
+                let result = Snapshot::read(&root).await.map(Box::new);
+                let _ = tx.send(AsyncMessage::GitStatusReady { session, root, result });
+                if let Some(cb) = repaint {
+                    cb();
+                }
+            });
+        }
+    }
+
+    pub(crate) fn git_status_ready(
+        &mut self,
+        session: Weak<()>,
+        root: PathBuf,
+        result: Result<Box<Snapshot>, String>,
+    ) {
+        if !self.git.valid(&session) {
+            return;
+        }
+        let Some(repo) = std::iter::once(&mut self.git.current)
+            .chain(&mut self.git.others)
+            .find(|r| r.root.as_ref() == Some(&root))
+        else {
+            return;
+        };
+        repo.busy = false;
+        match result {
+            Ok(snapshot) => {
+                repo.snapshot = *snapshot;
+                repo.error = None;
+            }
+            Err(error) => repo.error = Some(error),
+        }
+        if std::mem::take(&mut repo.refresh_pending) {
+            self.refresh_git(Some(&root));
+        }
+    }
+}

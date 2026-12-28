@@ -38,6 +38,7 @@ pub struct VisibleTreeRow {
 pub struct FileTree {
     root: FileNode,
     exclude: GlobFilter,
+    folder_excludes: BTreeMap<PathBuf, GlobFilter>,
     show_hidden: bool,
 }
 
@@ -80,7 +81,7 @@ impl FileTree {
         root.children = children;
         root.children_loaded = true;
 
-        Ok(Self { root, exclude, show_hidden })
+        Ok(Self { root, exclude, folder_excludes: BTreeMap::new(), show_hidden })
     }
 
     /// Render each named folder as a sibling under an invisible root.
@@ -91,7 +92,17 @@ impl FileTree {
             node.name = name.clone();
             children.push(node);
         }
-        let root = FileNode {
+        let root = Self::workspace_node(children);
+        Ok(Self {
+            root,
+            exclude: GlobFilter::from_patterns(patterns, false)?,
+            folder_excludes: BTreeMap::new(),
+            show_hidden: true,
+        })
+    }
+
+    fn workspace_node(children: Vec<FileNode>) -> FileNode {
+        FileNode {
             path: PathBuf::new(),
             name: "Workspace".into(),
             is_dir: true,
@@ -99,8 +110,27 @@ impl FileTree {
             children_loaded: true,
             expanded: true,
             children,
+        }
+    }
+
+    /// Expose the original root as a named workspace row without losing loaded children.
+    pub fn promote_to_workspace(&mut self) {
+        if !self.root.path.as_os_str().is_empty() {
+            let previous = std::mem::replace(&mut self.root, Self::workspace_node(Vec::new()));
+            self.root.children.push(previous);
+        }
+    }
+
+    /// Change only a workspace label. Never rename a directory on disk.
+    pub fn label_folder(&mut self, path: &Path, label: &str) -> bool {
+        if !self.root.path.as_os_str().is_empty() {
+            return false;
+        }
+        let Some(node) = self.root.children.iter_mut().find(|node| node.path == path) else {
+            return false;
         };
-        Ok(Self { root, exclude: GlobFilter::from_patterns(patterns, false)?, show_hidden: true })
+        node.name = label.to_owned();
+        true
     }
 
     fn folder_for(&self, path: &Path) -> PathBuf {
@@ -127,7 +157,7 @@ impl FileTree {
     /// Returns `Ok(true)` if the node was found and expanded, `Ok(false)` otherwise.
     pub fn expand(&mut self, path: &Path) -> Result<bool> {
         let root_path = self.folder_for(path);
-        let exclude = self.exclude.clone();
+        let exclude = self.folder_excludes.get(&root_path).unwrap_or(&self.exclude);
         let show_hidden = self.show_hidden;
 
         let Some(node) = find_node_mut(&mut self.root, path) else {
@@ -137,7 +167,7 @@ impl FileTree {
             return Ok(false);
         }
         if !node.children_loaded {
-            node.children = read_sorted_children(&root_path, &node.path, &exclude, show_hidden)?;
+            node.children = read_sorted_children(&root_path, &node.path, exclude, show_hidden)?;
             node.children_loaded = true;
         }
         node.expanded = true;
@@ -185,7 +215,7 @@ impl FileTree {
                 if let Err(e) = refresh_node_recursive(
                     child,
                     &child.path.clone(),
-                    &self.exclude,
+                    self.folder_excludes.get(&child.path).unwrap_or(&self.exclude),
                     self.show_hidden,
                     &expanded_paths,
                 ) {
@@ -195,7 +225,7 @@ impl FileTree {
             return error.map_or(Ok(()), Err);
         }
         let root_path = self.folder_for(path);
-        let exclude = self.exclude.clone();
+        let exclude = self.folder_excludes.get(&root_path).unwrap_or(&self.exclude);
         let show_hidden = self.show_hidden;
 
         let Some(node) = find_node_mut(&mut self.root, path) else {
@@ -204,15 +234,48 @@ impl FileTree {
         if !node.is_dir {
             return Err(WorkspaceError::NotADirectory(path.to_path_buf()));
         }
-        refresh_node_recursive(node, &root_path, &exclude, show_hidden, &expanded_paths)?;
+        refresh_node_recursive(node, &root_path, exclude, show_hidden, &expanded_paths)?;
         Ok(())
     }
 
     /// Replace the active exclude patterns and refresh the tree while preserving expansion state.
     pub fn set_exclude_patterns(&mut self, patterns: &[String]) -> Result<()> {
-        self.exclude = GlobFilter::from_patterns(patterns, false)?;
+        self.set_exclude_filter(GlobFilter::from_patterns(patterns, false)?)
+    }
+
+    /// Install a complete workspace filter before reapplying per-folder settings.
+    pub fn set_exclude_filter(&mut self, filter: GlobFilter) -> Result<()> {
+        self.exclude = filter;
+        self.folder_excludes.clear();
         let root_path = self.root.path.clone();
         self.refresh_dir(&root_path)
+    }
+
+    /// Install complete per-folder overrides. Folders with no entry inherit the workspace filter.
+    /// Refresh only changed branches. Settings retain the same identity across label changes.
+    pub fn set_folder_excludes(&mut self, filters: BTreeMap<PathBuf, GlobFilter>) -> Result<()> {
+        if self.folder_excludes.is_empty() && filters.is_empty() {
+            return Ok(());
+        }
+        let before = std::mem::replace(&mut self.folder_excludes, filters);
+        let expanded = self.collect_expanded_paths();
+        let mut error = None;
+        for child in &mut self.root.children {
+            let old = before.get(&child.path).unwrap_or(&self.exclude);
+            let new = self.folder_excludes.get(&child.path).unwrap_or(&self.exclude);
+            if !old.same_rules(new) {
+                if let Err(e) = refresh_node_recursive(
+                    child,
+                    &child.path.clone(),
+                    new,
+                    self.show_hidden,
+                    &expanded,
+                ) {
+                    error = Some(e);
+                }
+            }
+        }
+        error.map_or(Ok(()), Err)
     }
 
     /// Toggle hidden-file visibility and refresh the tree.
@@ -283,10 +346,14 @@ fn read_sorted_children(
         .map_err(|source| WorkspaceError::IoPath { path: dir.to_path_buf(), source })?;
 
     let mut nodes = Vec::new();
+    let mut names = (!exclude.sibling_patterns().is_empty()).then(HashSet::new);
     for entry in entries.flatten() {
         let path = entry.path();
         let file_name = entry.file_name();
         let name = file_name.to_string_lossy().into_owned();
+        if let Some(all) = &mut names {
+            all.insert(file_name);
+        }
         let is_hidden = name.starts_with('.');
 
         if is_hidden && !show_hidden {
@@ -322,6 +389,14 @@ fn read_sorted_children(
         });
     }
 
+    // A hidden sibling still exists. Use the original listing so rendering
+    // never performs one metadata lookup per matching row.
+    if let Some(all) = names {
+        nodes.retain(|node| {
+            let path = node.path.strip_prefix(root_path).unwrap_or(&node.path);
+            !exclude.sibling_matches(path, |name| all.contains(name))
+        });
+    }
     nodes.sort_by(compare_nodes);
     Ok(nodes)
 }

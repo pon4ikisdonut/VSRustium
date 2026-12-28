@@ -23,6 +23,10 @@ use crate::types::{
     TextDocumentSyncKind,
 };
 
+pub mod semantic;
+pub mod workspace;
+use workspace::WorkspaceMap;
+
 const DEFAULT_REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
 const DEFAULT_SHUTDOWN_GRACE: Duration = Duration::from_secs(2);
 const DEFAULT_KILL_WAIT: Duration = Duration::from_secs(2);
@@ -73,10 +77,16 @@ fn decode_status(raw: u8) -> LspStatus {
 pub struct LspClient {
     server_cmd: String,
     root_uri: String,
+    workspace: Option<Arc<WorkspaceMap>>,
+    // Capture the exact wire values after any container URI mapping.
+    folder_list: Arc<OnceLock<Value>>,
+    folder_support: OnceLock<bool>,
     next_id: AtomicI64,
     status: Arc<AtomicU8>,
     sync_kind: AtomicU8,
     signature_triggers: OnceLock<SignatureTriggers>,
+    semantic_legend: OnceLock<semantic::Legend>,
+    semantic_refresh: watch::Receiver<u64>,
     writer_tx: Mutex<Option<mpsc::Sender<WriterCmd>>>,
     pending: PendingMap,
     diagnostics_rx: watch::Receiver<DiagnosticsMap>,
@@ -117,11 +127,36 @@ impl LspClient {
         root_uri: impl Into<String>,
     ) -> Result<Self, LspError> {
         let server_cmd = server_cmd.into();
-        let root_uri = root_uri.into();
-
         let mut command = Command::new(&server_cmd);
+        command.args(args);
+        Self::spawn_command(server_cmd, command, root_uri.into(), None)
+    }
+
+    /// Attach the same framed stdio client to an explicitly approved transport.
+    /// Never resolve the server name or its arguments on the local PATH here.
+    pub fn spawn_mapped(
+        server_name: String,
+        command: Command,
+        workspace: WorkspaceMap,
+    ) -> Result<Self, LspError> {
+        let root_uri = path_to_file_uri(workspace.local_root());
+        Self::spawn_command(server_name, command, root_uri, Some(Arc::new(workspace)))
+    }
+
+    /// Cheap lexical preflight before a document is flattened. The protocol
+    /// boundary also checks the canonical path on the background worker.
+    #[must_use]
+    pub fn accepts_document(&self, path: &Path) -> bool {
+        self.workspace.as_ref().is_none_or(|workspace| workspace.contains(path))
+    }
+
+    fn spawn_command(
+        server_cmd: String,
+        mut command: Command,
+        root_uri: String,
+        workspace: Option<Arc<WorkspaceMap>>,
+    ) -> Result<Self, LspError> {
         command
-            .args(args)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -144,14 +179,32 @@ impl LspClient {
         let status = Arc::new(AtomicU8::new(STATUS_STARTING));
         let pending: PendingMap = Arc::new(Mutex::new(HashMap::new()));
         let (diagnostics_tx, diagnostics_rx) = watch::channel(DiagnosticsMap::new());
+        let (refresh_tx, semantic_refresh) = watch::channel(0);
         let (writer_tx, mut writer_rx) = mpsc::channel::<WriterCmd>(WRITER_QUEUE_DEPTH);
+
+        let (replies, mut reply_rx) = mpsc::channel::<Vec<u8>>(WRITER_QUEUE_DEPTH);
 
         let writer_span = tracing::debug_span!("lsp_writer", server = %server_cmd);
         let writer_task = tokio::spawn(
             async move {
                 let mut stdin_opt = Some(stdin);
                 let mut frame_writer = LspFrameWriter::new();
-                while let Some(cmd) = writer_rx.recv().await {
+                let mut replies_open = true;
+                loop {
+                    let cmd = tokio::select! {
+                        biased;
+                        reply = reply_rx.recv(), if replies_open => {
+                            let Some(payload) = reply else {
+                                replies_open = false;
+                                continue;
+                            };
+                            WriterCmd::Frame(payload)
+                        }
+                        cmd = writer_rx.recv() => {
+                            let Some(cmd) = cmd else { break };
+                            cmd
+                        }
+                    };
                     match cmd {
                         WriterCmd::Frame(payload) => {
                             let Some(pipe) = stdin_opt.as_mut() else {
@@ -177,9 +230,11 @@ impl LspClient {
             .instrument(writer_span),
         );
 
-        let replies = writer_tx.downgrade();
         let reader_pending = Arc::clone(&pending);
         let reader_status = Arc::clone(&status);
+        let reader_workspace = workspace.clone();
+        let folder_list = Arc::new(OnceLock::new());
+        let reader_folders = Arc::clone(&folder_list);
         let reader_span = tracing::debug_span!("lsp_reader", server = %server_cmd);
         let reader_task = tokio::spawn(
             async move {
@@ -188,13 +243,20 @@ impl LspClient {
                 loop {
                     match frame_reader.read_frame(&mut stdout).await {
                         Ok(Some(payload)) => {
-                            handle_incoming_message(
+                            if let Err(err) = handle_incoming_message(
                                 &payload,
                                 &reader_pending,
                                 &diagnostics_tx,
+                                &refresh_tx,
                                 &replies,
+                                reader_workspace.as_deref(),
+                                reader_folders.get(),
                             )
-                            .await;
+                            .await
+                            {
+                                tracing::debug!(error = %err, "LSP reply queue stopped");
+                                break;
+                            }
                         }
                         Ok(None) => {
                             tracing::debug!("LSP stdout closed cleanly");
@@ -234,10 +296,15 @@ impl LspClient {
         Ok(Self {
             server_cmd,
             root_uri,
+            workspace,
+            folder_list,
+            folder_support: OnceLock::new(),
             next_id: AtomicI64::new(1),
             status,
             sync_kind: AtomicU8::new(TextDocumentSyncKind::Full as u8),
             signature_triggers: OnceLock::new(),
+            semantic_legend: OnceLock::new(),
+            semantic_refresh,
             writer_tx: Mutex::new(Some(writer_tx)),
             pending,
             diagnostics_rx,
@@ -268,6 +335,12 @@ impl LspClient {
     #[must_use]
     pub fn status(&self) -> LspStatus {
         decode_status(self.status.load(Ordering::Acquire))
+    }
+
+    /// True only when the initialized server explicitly supports multiple roots.
+    #[must_use]
+    pub fn supports_workspace_folders(&self) -> bool {
+        self.folder_support.get() == Some(&true)
     }
 
     /// Returns the document sync kind advertised by the server during `initialize`.
@@ -315,8 +388,14 @@ impl LspClient {
             "processId": std::process::id(),
             "rootUri": self.root_uri,
             "capabilities": {
-                "workspace": { "configuration": true },
+                "general": { "positionEncodings": ["utf-16"] },
+                "workspace": {
+                    "configuration": true,
+                    "workspaceFolders": true,
+                    "semanticTokens": { "refreshSupport": true }
+                },
                 "textDocument": {
+                    "semanticTokens": semantic::capabilities(),
                     "synchronization": {
                         "didSave": true,
                         "dynamicRegistration": false
@@ -337,7 +416,15 @@ impl LspClient {
             self.request("initialize", params, DEFAULT_REQUEST_TIMEOUT).instrument(span).await;
         match result {
             Ok(caps) => {
+                let supported = caps
+                    .pointer("/capabilities/workspace/workspaceFolders/supported")
+                    .and_then(Value::as_bool)
+                    == Some(true);
+                let _ = self.folder_support.set(supported);
                 let detected = TextDocumentSyncKind::from_initialize_result(&caps);
+                if let Some(legend) = semantic::Legend::from_initialize_result(&caps) {
+                    let _ = self.semantic_legend.set(legend);
+                }
                 let _ =
                     self.signature_triggers.set(SignatureTriggers::from_initialize_result(&caps));
                 self.sync_kind.store(detected as u8, Ordering::Release);
@@ -659,9 +746,17 @@ impl LspClient {
     pub async fn request(
         &self,
         method: &str,
-        params: Value,
+        mut params: Value,
         timeout: Duration,
     ) -> Result<Value, LspError> {
+        if let Some(workspace) = &self.workspace {
+            workspace.outgoing(method, &mut params)?;
+        }
+        if method == "initialize" {
+            let _ = self
+                .folder_list
+                .set(params.get("workspaceFolders").cloned().unwrap_or(Value::Null));
+        }
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         let span = tracing::debug_span!("lsp_request", server = %self.server_cmd, method, id);
 
@@ -679,26 +774,34 @@ impl LspClient {
                 "params": params
             }))?;
 
-            if let Err(err) = self.send_raw_frame(payload).await {
-                self.pending.lock().await.remove(&id);
-                return Err(err);
-            }
-
-            match tokio::time::timeout(timeout, rx).await {
-                Ok(Ok(result)) => result,
-                Ok(Err(_)) => Err(LspError::Closed),
+            let exchange = async {
+                self.send_raw_frame(payload).await?;
+                rx.await.map_err(|_| LspError::Closed)?
+            };
+            let result = match tokio::time::timeout(timeout, exchange).await {
+                Ok(result) => result,
                 Err(_) => {
-                    self.pending.lock().await.remove(&id);
                     Err(LspError::Timeout(u64::try_from(timeout.as_millis()).unwrap_or(u64::MAX)))
                 }
+            };
+            if result.is_err() {
+                self.pending.lock().await.remove(&id);
             }
+            result
         };
 
-        fut.instrument(span).await
+        let mut result = fut.instrument(span).await?;
+        if let Some(workspace) = &self.workspace {
+            workspace.response(method, &mut result)?;
+        }
+        Ok(result)
     }
 
     /// Sends a JSON-RPC 2.0 notification (no response expected).
-    pub async fn notify(&self, method: &str, params: Value) -> Result<(), LspError> {
+    pub async fn notify(&self, method: &str, mut params: Value) -> Result<(), LspError> {
+        if let Some(workspace) = &self.workspace {
+            workspace.outgoing(method, &mut params)?;
+        }
         let payload = serde_json::to_vec(&json!({
             "jsonrpc": "2.0",
             "method": method,
@@ -726,7 +829,7 @@ impl LspClient {
 
             // Best-effort protocol shutdown/exit before closing the write pipe.
             let _ = self.request("shutdown", Value::Null, graceful_timeout).await;
-            let _ = self.notify("exit", Value::Null).await;
+            let _ = tokio::time::timeout(graceful_timeout, self.notify("exit", Value::Null)).await;
 
             // Explicitly close the taken ChildStdin so EOF-driven servers exit promptly.
             self.close_stdin().await;
@@ -767,10 +870,12 @@ impl LspClient {
         };
         if let Some(tx) = sender {
             let (ack_tx, ack_rx) = oneshot::channel();
-            if tx.send(WriterCmd::CloseStdin(ack_tx)).await.is_ok() {
-                let _ = tokio::time::timeout(Duration::from_secs(1), ack_rx).await;
-            }
-            drop(tx);
+            let _ = tokio::time::timeout(Duration::from_secs(1), async {
+                if tx.send(WriterCmd::CloseStdin(ack_tx)).await.is_ok() {
+                    let _ = ack_rx.await;
+                }
+            })
+            .await;
         }
     }
 
@@ -878,13 +983,16 @@ async fn handle_incoming_message(
     payload: &[u8],
     pending: &PendingMap,
     diagnostics_tx: &watch::Sender<DiagnosticsMap>,
-    replies: &mpsc::WeakSender<WriterCmd>,
-) {
-    let msg: Value = match serde_json::from_slice(payload) {
+    refresh_tx: &watch::Sender<u64>,
+    replies: &mpsc::Sender<Vec<u8>>,
+    workspace: Option<&WorkspaceMap>,
+    folders: Option<&Value>,
+) -> Result<(), LspError> {
+    let mut msg: Value = match serde_json::from_slice(payload) {
         Ok(val) => val,
         Err(err) => {
             tracing::warn!(error = %err, "Failed to parse incoming LSP JSON message");
-            return;
+            return Ok(());
         }
     };
 
@@ -902,18 +1010,25 @@ async fn handle_incoming_message(
                         .to_string();
                     let _ = tx.send(Err(LspError::Rpc { code, message }));
                 } else {
-                    let result = msg.get("result").cloned().unwrap_or(Value::Null);
+                    let result = msg.get_mut("result").map(Value::take).unwrap_or(Value::Null);
                     let _ = tx.send(Ok(result));
                 }
             }
         }
-        return;
+        return Ok(());
     }
 
     // Server requests use an independent ID space. A server may wait for
     // this reply before it can finish handling one of our pending requests.
     if let Some(id) = msg.get("id") {
         let response = match msg["method"].as_str() {
+            Some("workspace/semanticTokens/refresh") => {
+                refresh_tx.send_modify(|revision| *revision = revision.wrapping_add(1));
+                json!({"jsonrpc":"2.0", "id":id, "result":null})
+            }
+            Some("workspace/workspaceFolders") => {
+                json!({"jsonrpc":"2.0", "id":id, "result":folders})
+            }
             Some("workspace/configuration") => match msg["params"]["items"].as_array() {
                 // No per-section settings yet. Null asks the server to use its defaults.
                 Some(items) => {
@@ -927,10 +1042,15 @@ async fn handle_incoming_message(
                 json!({"jsonrpc":"2.0", "id":id, "error":{"code":-32601, "message":"Method not found"}})
             }
         };
-        if let (Some(writer), Ok(payload)) = (replies.upgrade(), serde_json::to_vec(&response)) {
-            let _ = writer.send(WriterCmd::Frame(payload)).await;
-        }
-        return;
+        // Never wait for the write pipe on the reader task. If even the
+        // dedicated reply queue fills, fail the session instead of wedging it.
+        replies.try_send(serde_json::to_vec(&response)?).map_err(|err| match err {
+            mpsc::error::TrySendError::Full(_) => {
+                LspError::Protocol("LSP reply queue is full".into())
+            }
+            mpsc::error::TrySendError::Closed(_) => LspError::Closed,
+        })?;
+        return Ok(());
     }
 
     if let Some("textDocument/publishDiagnostics") = msg.get("method").and_then(Value::as_str) {
@@ -939,8 +1059,14 @@ async fn handle_incoming_message(
                 Ok(params) => {
                     let converted: Vec<Diagnostic> =
                         params.diagnostics.iter().map(lsp_diagnostic_to_core).collect();
+                    let uri = if let Some(workspace) = workspace {
+                        let Ok(uri) = workspace.incoming_uri(&params.uri) else { return Ok(()) };
+                        uri
+                    } else {
+                        params.uri
+                    };
                     diagnostics_tx.send_modify(|map| {
-                        map.insert(params.uri, converted);
+                        map.insert(uri, converted);
                     });
                 }
                 Err(err) => {
@@ -949,6 +1075,7 @@ async fn handle_incoming_message(
             }
         }
     }
+    Ok(())
 }
 
 async fn fail_all_pending(pending: &PendingMap) {

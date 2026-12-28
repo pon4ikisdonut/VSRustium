@@ -30,26 +30,31 @@ pub struct KeyChord {
 impl KeyChord {
     /// Parses a single chord such as `"ctrl+shift+p"`, `"alt+up"`, or `"ctrl+`"`.
     pub fn parse(input: &str) -> Result<Self> {
+        let invalid = || VsrError::Config(format!("invalid key chord: '{input}'"));
         let mut modifiers = Modifiers::default();
-        let mut key: Option<String> = None;
+        let input = input.trim();
+        if input == "+" {
+            return Ok(Self { modifiers, key: "+".to_owned() });
+        }
+        let (parts, mut key) = match input.strip_suffix("++") {
+            Some(prefix) => (prefix, Some("+".to_owned())),
+            None => (input, None),
+        };
 
-        for raw_part in input.split('+') {
+        for raw_part in parts.split('+') {
             let part = raw_part.trim().to_ascii_lowercase();
-            if part.is_empty() {
-                // Handle literal `+` key like `ctrl++`.
-                key = Some("+".to_owned());
-                continue;
-            }
             match part.as_str() {
                 "ctrl" | "control" => modifiers.ctrl = true,
                 "shift" => modifiers.shift = true,
                 "alt" | "option" => modifiers.alt = true,
                 "meta" | "cmd" | "win" | "super" => modifiers.meta = true,
-                other => key = Some(normalize_key(other)),
+                "" => return Err(invalid()),
+                other if key.is_none() => key = Some(normalize_key(other)),
+                _ => return Err(invalid()),
             }
         }
 
-        let key = key.ok_or_else(|| VsrError::Config(format!("invalid key chord: '{input}'")))?;
+        let key = key.ok_or_else(invalid)?;
         Ok(Self { modifiers, key })
     }
 
@@ -120,9 +125,12 @@ pub struct CompiledKeybinding {
 }
 
 /// Matches incoming keyboard chords against VS Code-style keybindings.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct KeybindingMatcher {
     rules: Vec<CompiledKeybinding>,
+    // Workbench fallbacks are evaluated only when the matcher has neither a
+    // rule nor a prefix. Keep unconditional removals for that final step.
+    removed: std::collections::HashSet<(KeyChord, String)>,
 }
 
 impl KeybindingMatcher {
@@ -130,7 +138,7 @@ impl KeybindingMatcher {
     /// and skipping unparseable entries.
     #[must_use]
     pub fn from_bindings(bindings: Vec<Keybinding>) -> Self {
-        let mut matcher = Self { rules: Vec::new() };
+        let mut matcher = Self::default();
         for binding in bindings {
             matcher.apply_binding(binding);
         }
@@ -142,6 +150,9 @@ impl KeybindingMatcher {
             return;
         };
         if let Some(target_cmd) = binding.command.as_str().strip_prefix('-') {
+            if binding.when.is_none() && chords.len() == 1 {
+                self.removed.insert((chords[0].clone(), target_cmd.to_owned()));
+            }
             self.rules.retain(|rule| {
                 let same_cmd = rule.command.as_str() == target_cmd;
                 let same_chords = rule.chords == chords;
@@ -181,6 +192,16 @@ impl KeybindingMatcher {
             ("ctrl+o", "workbench.action.files.openFile", None),
             ("ctrl+k ctrl+o", "workbench.action.files.openFolder", Some("!terminalFocus")),
             ("ctrl+k s", "workbench.action.files.saveAll", Some("!terminalFocus")),
+            (
+                "ctrl+1",
+                "workbench.action.focusFirstEditorGroup",
+                Some("!terminalFocus && !overlayVisible"),
+            ),
+            (
+                "ctrl+2",
+                "workbench.action.focusSecondEditorGroup",
+                Some("!terminalFocus && !overlayVisible"),
+            ),
             ("ctrl+k ctrl+w", "workbench.action.closeAllEditors", Some("!terminalFocus")),
             ("ctrl+k u", "workbench.action.closeSavedEditors", Some("!terminalFocus")),
             ("ctrl+n", "workbench.action.files.newUntitledFile", None),
@@ -354,6 +375,13 @@ impl KeybindingMatcher {
             }
             rule.when.as_deref().is_none_or(|expr| eval_when(expr, ctx))
         })
+    }
+
+    /// Whether an unconditional negative command also suppresses a built-in
+    /// fallback for this exact chord. Later positive rules still take priority.
+    #[must_use]
+    pub fn fallback_removed(&self, chord: &KeyChord, command: &str) -> bool {
+        !self.removed.is_empty() && self.removed.contains(&(chord.clone(), command.to_owned()))
     }
 
     /// Returns all currently compiled rules (useful for Keyboard Shortcuts UI).

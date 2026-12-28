@@ -1,0 +1,287 @@
+mod measured;
+
+use super::*;
+use crate::testing::Explorer;
+use std::{fs, time::Duration};
+
+fn fixture() -> Result<(tempfile::TempDir, PathBuf)> {
+    let dir = tempfile::tempdir()?;
+    let root = dir.path().join("sample project");
+    fs::create_dir_all(root.join("coverage"))?;
+    for name in ["a.txt", "b file.txt", "empty.txt"] {
+        fs::write(root.join(name), "first\nsecond\nthird\nfourth\n")?;
+    }
+    Ok((dir, root.canonicalize()?))
+}
+
+fn app(root: &Path) -> Result<VsrAppState> {
+    let profile = root.parent().unwrap().join("profile");
+    let paths = vsr_core::AppPaths::from_root_dirs(
+        profile.join("config"),
+        profile.join("data"),
+        profile.join("cache"),
+    );
+    let mut state = VsrAppState::new_with_paths(None, crate::LogBuffer::default(), paths)?;
+    state.workspace_root = Some(root.to_owned());
+    Ok(state)
+}
+
+#[test]
+fn distinct_lines_merge_across_suites_and_files_sort_by_misses() -> Result<()> {
+    let (_dir, root) = fixture()?;
+    let source = root.join("a.txt");
+    let absolute = crate::tasks::variables::command_path(&source).unwrap();
+    let report = root.join(DEFAULT_REPORT);
+    let data = format!(
+        "\u{feff}TN:first
+SF:{absolute}
+DA:1,0,c0ffee
+DA:2,3
+LF:2
+LH:1
+end_of_record
+TN:second
+SF:./a.txt
+DA:1,7
+DA:1,0
+end_of_record
+SF:b file.txt
+DA:4,0
+DA:1,0
+DA:2,1
+BRDA:1,0,1,-
+end_of_record
+SF:empty.txt
+end_of_record
+"
+    );
+    fs::write(&report, data.replace('\n', "\r\n"))?;
+    let result = read(&root, &report, || false)?;
+    assert_eq!(result.name, Path::new(DEFAULT_REPORT));
+    assert_eq!((result.total, result.missed), (5, 2));
+    assert_eq!((result.complete, result.unmeasured), (1, 1));
+    assert_eq!(result.files.len(), 2);
+    assert_eq!(result.files[0].relative, Path::new("a.txt"));
+    assert_eq!(result.files[0].total, 2);
+    assert!(result.files[0].missed.is_empty());
+    assert_eq!(result.files[1].missed, [1, 4]);
+    assert_eq!(result.by_missed, [1, 0]);
+    assert_eq!(percent(3, 1), "66.6%");
+    assert_eq!(percent(100_000, 1), "99.9%");
+    assert!(read(&root, &report, || true).is_err());
+    Ok(())
+}
+
+#[test]
+fn rejects_incomplete_unmeasured_malformed_and_oversize_input() -> Result<()> {
+    let (_dir, root) = fixture()?;
+    let report = root.join(DEFAULT_REPORT);
+    for text in [
+        "",
+        "TN:only",
+        "DA:1,1\nend_of_record",
+        "SF:a.txt\nend_of_record",
+        "SF:a.txt\nLF:9\nLH:9\nend_of_record",
+        "SF:a.txt\nDA:1,1",
+        "SF:a.txt\nDA:1,1\nSF:b file.txt\nend_of_record",
+        "SF:missing.txt\nDA:1,1\nend_of_record",
+        "SF:.\nDA:1,1\nend_of_record",
+        "SF:a.txt\nDA:1,1\nLF:1\nLF:1\nend_of_record",
+        "SF:a.txt\nDA:1,0\nLH:1\nend_of_record",
+        "SF:a.txt\nDA:1,1\nLF:3\nend_of_record",
+    ] {
+        assert!(parse(&root, report.clone(), text, || false).is_err(), "{text:?}");
+    }
+    for value in [
+        "0,2",
+        "1",
+        "1,-1",
+        "-1,1",
+        "1,2,3,4",
+        "a,1",
+        "1,0.4",
+        "4294967296,1",
+        "1,18446744073709551616",
+        "1,1,",
+        "1,+2",
+    ] {
+        let text = format!("SF:a.txt\nDA:{value}\nend_of_record");
+        assert!(parse(&root, report.clone(), &text, || false).is_err(), "{value}");
+    }
+    fs::write(&report, [0xff])?;
+    assert!(read(&root, &report, || false).is_err());
+    File::create(&report)?.set_len(MAX_BYTES + 1)?;
+    assert!(read(&root, &report, || false).is_err());
+    assert!(local_file(&root, Path::new(&"x".repeat(MAX_PATH + 1))).is_err());
+    Ok(())
+}
+
+#[test]
+fn report_and_all_sources_must_be_local_regular_files() -> Result<()> {
+    let (dir, root) = fixture()?;
+    let outside = dir.path().join("outside.txt");
+    let report = root.join(DEFAULT_REPORT);
+    let valid = "SF:a.txt\nDA:1,1\nend_of_record\n";
+    fs::write(&outside, valid)?;
+    assert!(read(&root, &outside, || false).is_err());
+    for path in ["../outside.txt", outside.to_str().unwrap(), "coverage/../a.txt"] {
+        fs::write(&report, format!("{valid}SF:{path}\nDA:2,1\nend_of_record"))?;
+        assert!(read(&root, &report, || false).is_err(), "{path}");
+    }
+    #[cfg(windows)]
+    {
+        assert!(local_file(&root, Path::new("a.txt:hidden")).is_err());
+        let result = std::os::windows::fs::symlink_dir(dir.path(), root.join("linked"));
+        if result.as_ref().is_err_and(|e| {
+            e.raw_os_error() == Some(1314) || e.kind() == std::io::ErrorKind::PermissionDenied
+        }) {
+            return Ok(()); // Creating symbolic links can require Developer Mode.
+        }
+        result?;
+    }
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(dir.path(), root.join("linked"))?;
+    assert!(read(&root, Path::new("linked/outside.txt"), || false).is_err());
+    fs::write(&report, "SF:linked/outside.txt\nDA:1,1\nend_of_record")?;
+    assert!(read(&root, &report, || false).is_err());
+    Ok(())
+}
+
+#[test]
+fn switching_folders_drops_pending_import_and_status() -> Result<()> {
+    let (_dir, root) = fixture()?;
+    let mut app = app(&root)?;
+    let mut model = Explorer::new(root.clone());
+    let ctx = Context::default();
+    fs::write(root.join(DEFAULT_REPORT), "SF:a.txt\nDA:1,1\nend_of_record")?;
+    model.coverage.import(&app, &ctx, &root, DEFAULT_REPORT.into());
+    assert!(model.coverage.pending.is_some());
+    app.workspace_root = Some(root.join("coverage"));
+    model.poll(&mut app);
+    assert!(model.coverage.pending.is_none() && model.coverage.report.is_none());
+    model.coverage.import(&app, &ctx, &root, DEFAULT_REPORT.into());
+    assert!(model.coverage.pending.is_none(), "cannot start a stale import");
+    model.coverage.error = Some("from previous folder".into());
+    app.workspace_root = None;
+    model.poll(&mut app);
+    assert!(model.coverage.error.is_none());
+    Ok(())
+}
+
+#[test]
+fn real_python_lcov_when_requested() -> Result<()> {
+    let Some(python) = std::env::var_os("VSRUSTIUM_TEST_COVERAGE_PYTHON") else { return Ok(()) };
+    let (_dir, root) = fixture()?;
+    fs::create_dir(root.join("src"))?;
+    fs::write(
+        root.join("src/sample.py"),
+        "def choose(v):\n    if v:\n        return 'yes'\n    return 'no'\n\nchoose(True)\n",
+    )?;
+    fs::write(root.join("src/empty.py"), "# no executable lines\n")?;
+    // coverage.py compares the current directory with source paths and can
+    // report zero hits for a Windows device-prefixed working directory.
+    let cwd = PathBuf::from(crate::tasks::variables::command_path(&root).unwrap().as_ref());
+    for args in
+        [&["run", "--branch", "--source=src", "src/sample.py"][..], &["lcov", "-o", DEFAULT_REPORT]]
+    {
+        let output = std::process::Command::new(&python)
+            .current_dir(&cwd)
+            .args(["-I", "-m", "coverage"])
+            .args(args)
+            .env("COVERAGE_FILE", cwd.join(".coverage"))
+            .output()?;
+        assert!(output.status.success(), "{output:?}");
+    }
+    let report = read(&root, Path::new(DEFAULT_REPORT), || false)?;
+    assert_eq!(report.files.len(), 1);
+    assert_eq!(report.files[0].relative, Path::new("src/sample.py"));
+    assert_eq!(report.files[0].missed, [4]);
+    assert_eq!((report.total, report.missed), (5, 1));
+    Ok(())
+}
+
+#[test]
+fn narrow_sidebar_opens_specific_missed_line_without_trusting_or_running_code() -> Result<()> {
+    use egui::{Event, Modifiers, PointerButton, Pos2, RawInput, Rect};
+    use std::sync::{Arc, Mutex};
+    let (_dir, root) = fixture()?;
+    fs::write(
+        root.join(DEFAULT_REPORT),
+        "SF:a.txt\nDA:1,0\nDA:2,2\nDA:4,0\nend_of_record\nSF:b file.txt\nDA:1,1\nend_of_record\n",
+    )?;
+    let mut app = app(&root)?;
+    let ctx = Context::default();
+    crate::fonts::install_fonts(&ctx, None);
+    ctx.style_mut(|style| style.animation_time = 0.0);
+    let stored = Arc::new(Mutex::new(Explorer::new(root.clone())));
+    ctx.data_mut(|d| d.insert_temp(egui::Id::new("test-explorer"), stored.clone()));
+    let frame = |app: &mut VsrAppState, events| {
+        let input = RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, egui::vec2(768., 880.))),
+            events,
+            ..RawInput::default()
+        };
+        ctx.run(input, |ctx| {
+            egui::SidePanel::left("narrow")
+                .frame(egui::Frame::NONE)
+                .exact_width(210.)
+                .show(ctx, |ui| crate::testing::sidebar(app, ui));
+        })
+    };
+    let click = |app: &mut VsrAppState, label: &str| {
+        frame(app, Vec::new());
+        let output = frame(app, Vec::new());
+        let pos = output
+            .shapes
+            .iter()
+            .find_map(|shape| match &shape.shape {
+                egui::Shape::Text(t) if t.galley.text() == label => {
+                    let center = t.visual_bounding_rect().center();
+                    assert!(
+                        shape.clip_rect.contains(center) && center.x < 210.,
+                        "Clipped control {label}"
+                    );
+                    Some(center)
+                }
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("Missing coverage control {label}"));
+        for pressed in [true, false] {
+            frame(
+                app,
+                vec![
+                    Event::PointerMoved(pos),
+                    Event::PointerButton {
+                        pos,
+                        button: PointerButton::Primary,
+                        pressed,
+                        modifiers: Modifiers::NONE,
+                    },
+                ],
+            );
+        }
+    };
+    click(&mut app, "Code Coverage");
+    assert!(stored.lock().unwrap().coverage.pending.is_none());
+    click(&mut app, "Load LCOV");
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    while stored.lock().unwrap().coverage.pending.is_some() {
+        assert!(std::time::Instant::now() < deadline);
+        crate::testing::poll(&mut app, &ctx);
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    {
+        let model = stored.lock().unwrap();
+        assert!(model.coverage.report.is_some(), "{:?}", model.coverage.error);
+        assert!(!model.trusted && model.pending.is_none() && model.history.is_empty());
+    }
+    click(&mut app, "Path");
+    assert!(stored.lock().unwrap().coverage.by_path);
+    click(&mut app, "Line 4");
+    let doc = app.active_doc().unwrap();
+    assert_eq!(doc.path.as_ref(), Some(&root.join("a.txt")));
+    assert_eq!(doc.cursor_position().line, 3);
+    click(&mut app, "Clear");
+    assert!(stored.lock().unwrap().coverage.report.is_none());
+    Ok(())
+}

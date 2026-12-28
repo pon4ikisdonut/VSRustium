@@ -1,0 +1,270 @@
+//! Exercise real CommonJS activation and Test Explorer's 232-point sidebar.
+//! All workspaces, packages and profile files live under the temporary root.
+use super::*;
+use crate::testing::{
+    coverage, poll,
+    tests::{click, frame},
+};
+use std::{
+    sync::Mutex,
+    time::{Duration, Instant},
+};
+
+const FILE: &str = "задачи maths.txt";
+const TRUST: &str = "I trust this folder and adapter. Discovery and tests can run project code.";
+
+struct Fixture {
+    state: VsrAppState,
+    ctx: Context,
+    stored: Arc<Mutex<Explorer>>,
+    root: PathBuf,
+    package: PathBuf,
+    _dir: tempfile::TempDir,
+}
+
+impl Fixture {
+    fn new() -> Result<Self> {
+        let dir = tempfile::tempdir()?;
+        let base = dir.path().canonicalize()?;
+        let root = base.join("проект tests");
+        fs::create_dir(&root)?;
+        fs::write(root.join(FILE), include_str!("../fixture/задачи maths.txt"))?;
+        let mut state = VsrAppState::new_with_paths(
+            None,
+            crate::LogBuffer::default(),
+            vsr_core::AppPaths::from_root_dirs(
+                base.join("config"),
+                base.join("data"),
+                base.join("cache"),
+            ),
+        )?;
+        state.workspace_root = Some(root.clone());
+        state.folders = vec![(root.clone(), "Exercises".into())];
+        state.active_view = crate::state::ActivityView::Testing;
+        state.new_untitled_tab();
+        state.active_doc_mut().unwrap().insert_text("private");
+        let source = base.join("extension");
+        fs::create_dir(&source)?;
+        fs::write(source.join("package.json"), include_str!("../fixture/package.json"))?;
+        fs::write(source.join("index.cjs"), include_str!("../fixture/index.cjs"))?;
+        let package = crate::install::install_folder(&source, &state.paths.data_dir, None, None)?
+            .package
+            .unwrap()
+            .path;
+        state.refresh_extensions();
+        let ctx = Context::default();
+        crate::fonts::install_fonts(&ctx, None);
+        ctx.style_mut(|style| style.animation_time = 0.);
+        let stored = Arc::new(Mutex::new(Explorer {
+            provider: Provider::Extension,
+            ..Explorer::new(root.clone())
+        }));
+        ctx.data_mut(|d| d.insert_temp(egui::Id::new("test-explorer"), stored.clone()));
+        let mut result = Self { state, ctx, stored, root, package, _dir: dir };
+        frame(&result.ctx, &mut result.state, Vec::new());
+        assert!(adapters::available(&result.state).is_empty());
+        assert!(!adapters::busy(&result.state));
+        // Simulate only the user's approval. All package and workspace checks run.
+        adapters::approve_fixture(&mut result.state, &result.package)?;
+        result.wait();
+        assert_eq!(adapters::available(&result.state).len(), 1);
+        assert_eq!(result.state.host.owner.as_deref(), Some("fixture.math"));
+        result.click("Choose a controller");
+        result.click("Fixture · fixture.math");
+        result.click("Discover");
+        assert!(!adapters::busy(&result.state));
+        assert!(result.stored.lock().unwrap().tests.is_empty());
+        result.click(TRUST);
+        assert!(!adapters::busy(&result.state));
+        result.click("Discover");
+        result.wait();
+        {
+            let model = result.stored.lock().unwrap();
+            assert_eq!(model.tests.len(), 5, "{}", model.output);
+            assert!(model.history.is_empty());
+        }
+        Ok(result)
+    }
+
+    fn wait(&mut self) {
+        let started = Instant::now();
+        while adapters::busy(&self.state) || self.stored.lock().unwrap().pending.is_some() {
+            assert!(started.elapsed() < Duration::from_secs(10));
+            crate::host::poll(&mut self.state, &self.ctx);
+            poll(&mut self.state, &self.ctx);
+            std::thread::sleep(Duration::from_millis(4));
+        }
+    }
+
+    fn click(&mut self, label: &str) {
+        click(&self.ctx, &mut self.state, label);
+    }
+
+    fn command(&mut self, id: &str) {
+        crate::host::execute(&mut self.state, id);
+        self.wait();
+    }
+}
+
+#[test]
+fn extension_tests_refresh_exact_ids_run_groups_failures_and_show_line_coverage() -> Result<()> {
+    if std::env::var("VSRUSTIUM_TEST_NODE").as_deref() != Ok("1") {
+        return Ok(());
+    }
+    let mut live = Fixture::new()?;
+    let source = live.root.join(FILE);
+    live.click("Arithmetic (3)");
+    live.click("Run Group");
+    live.wait();
+    {
+        let model = live.stored.lock().unwrap();
+        assert_eq!(model.status, "Failed", "{}", model.output);
+        assert_eq!(model.tree.failed.len(), 1);
+        assert_eq!(model.output.lines().collect::<Vec<_>>(), ["a/b → x", "a/b → y", "a/b → z"]);
+        assert_eq!(model.tests.values().filter(|case| case.status == Status::Ready).count(), 2);
+        assert_eq!(live.state.workspace_diagnostics[&source][0].range.start.line, 2);
+        assert!(live.state.workspace_diagnostics[&source][0].message.contains("Expected: 3"));
+    }
+    live.click("Rerun Failed");
+    live.wait();
+    assert_eq!(live.stored.lock().unwrap().output.trim(), "a/b → y");
+    live.click("Pass 1");
+    let id = live.stored.lock().unwrap().tree.selected_test().unwrap().clone();
+    let plan = coverage::Selection::capture(&live.stored.lock().unwrap(), &live.state)
+        .map_err(anyhow::Error::msg)?;
+    live.click("Discover");
+    live.wait();
+    {
+        let model = live.stored.lock().unwrap();
+        assert!(!plan.current(&model, &live.state));
+        assert_eq!(model.tree.selected_test(), Some(&id));
+        assert_eq!(model.tests[&id].label(&id), "Pass 2");
+        assert_eq!(model.tests[&id].source.as_ref().unwrap().line, 2);
+        assert!(!live.state.workspace_diagnostics.contains_key(&source));
+    }
+    live.click("Run Selected");
+    live.wait();
+    assert_eq!(live.stored.lock().unwrap().output.trim(), "a/b → x");
+    live.click("Run with Coverage");
+    live.wait();
+    {
+        let model = live.stored.lock().unwrap();
+        assert_eq!(model.tests[&id].status, Status::Passed);
+        assert_eq!(model.history.len(), 4);
+        assert!(model.coverage.measured_file(Path::new(FILE)), "{}", model.output);
+    }
+    frame(&live.ctx, &mut live.state, vec![]);
+    let output = frame(&live.ctx, &mut live.state, vec![]);
+    let labels = output
+        .shapes
+        .iter()
+        .filter_map(|s| match &s.shape {
+            egui::Shape::Text(t) => Some(t.galley.text()),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    assert!(labels.iter().any(|text| text.contains("1/3 lines")), "{labels:?}");
+    assert!(labels.contains(&"Line 5"), "{labels:?}");
+    assert_eq!(live.state.active_doc().unwrap().buffer.text(), "private");
+    live.click("Line 5");
+    assert_eq!(live.state.active_doc().unwrap().path.as_ref(), Some(&source));
+    live.state.test_watch.changed(&[source]);
+    let model = live.stored.lock().unwrap();
+    assert!(!can_run(&model, &live.state));
+    assert!(!model.coverage.measured_file(Path::new(FILE)));
+    Ok(())
+}
+
+#[test]
+fn extension_test_cancellation_replacement_errors_and_disable_revoke_authority() -> Result<()> {
+    if std::env::var("VSRUSTIUM_TEST_NODE").as_deref() != Ok("1") {
+        return Ok(());
+    }
+    let mut live = Fixture::new()?;
+    live.click("Pass 1");
+    {
+        let mut model = live.stored.lock().unwrap();
+        let selection =
+            coverage::Selection::capture(&model, &live.state).map_err(anyhow::Error::msg)?;
+        model.in_container = true;
+        assert!(!selection.current(&model, &live.state));
+        assert!(submit(&model, &mut live.state, Action::All).is_err());
+        model.in_container = false;
+        assert!(submit(&model, &mut live.state, Action::Selected(Vec::new())).is_err());
+        assert!(submit(
+            &model,
+            &mut live.state,
+            Action::Selected(vec![TestId { target: Target::Python, name: "x".into() }])
+        )
+        .is_err());
+        assert!(!adapters::busy(&live.state));
+    }
+    live.command("fixture.change");
+    live.click("Run Selected");
+    live.wait();
+    assert!(live.stored.lock().unwrap().output.contains("Discover again"));
+    live.click("Discover");
+    live.wait();
+    live.command("fixture.throw");
+    live.click("Run All");
+    live.wait();
+    assert!(live.stored.lock().unwrap().output.contains("Fixture profile error"));
+    let original = adapters::available(&live.state)[0].clone();
+    live.command("fixture.hang");
+    live.click("Run All");
+    assert!(adapters::busy(&live.state));
+    live.click("Cancel & Stop Host");
+    live.wait();
+    assert!(adapters::available(&live.state).is_empty());
+    assert!(!live.stored.lock().unwrap().trusted);
+    adapters::approve_fixture(&mut live.state, &live.package)?;
+    live.wait();
+    assert!(!adapters::current(&live.state, &original));
+    live.click("Choose a controller");
+    live.click("Fixture · fixture.math");
+    live.click(TRUST);
+    live.click("Discover");
+    live.wait();
+    live.click("Run All");
+    live.wait();
+    assert!(live.state.workspace_diagnostics.contains_key(&live.root.join(FILE)));
+    crate::host::before_disable(&mut live.state, "fixture.math");
+    poll(&mut live.state, &live.ctx);
+    assert!(adapters::available(&live.state).is_empty());
+    assert!(live.state.workspace_diagnostics.is_empty());
+    let model = live.stored.lock().unwrap();
+    assert!(!model.trusted && model.tests.is_empty() && model.history.is_empty());
+    Ok(())
+}
+
+#[test]
+fn extension_source_edit_without_watcher_and_root_switch_guard_pending_results() -> Result<()> {
+    if std::env::var("VSRUSTIUM_TEST_NODE").as_deref() != Ok("1") {
+        return Ok(());
+    }
+    let mut live = Fixture::new()?;
+    let file = live.root.join(FILE);
+    let saved = fs::read_to_string(&file)?;
+    fs::write(&file, saved.replace("2 + 3 = 5", "2 + 3 = 8"))?;
+    live.click("Pass 1");
+    live.click("Run Selected");
+    live.wait();
+    {
+        let model = live.stored.lock().unwrap();
+        assert!(model.output.contains("Test source changed"), "{}", model.output);
+        assert!(model.history.is_empty() && model.tree.failed.is_empty());
+    }
+    fs::write(&file, saved)?;
+    live.click("Run All");
+    assert!(adapters::busy(&live.state));
+    let next = live.root.join("other");
+    fs::create_dir(&next)?;
+    live.state.workspace_root = Some(next.clone());
+    live.state.folders = vec![(next, "Other".into())];
+    live.wait();
+    let model = live.stored.lock().unwrap();
+    assert!(!model.trusted && model.pending.is_none() && model.tests.is_empty());
+    assert!(model.history.is_empty() && live.state.workspace_diagnostics.is_empty());
+    assert!(adapters::available(&live.state).is_empty());
+    Ok(())
+}

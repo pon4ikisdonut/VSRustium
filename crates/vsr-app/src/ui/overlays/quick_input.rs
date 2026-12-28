@@ -2,8 +2,8 @@
 use std::path::{Path, PathBuf};
 
 use egui::{
-    pos2, vec2, Align, Align2, Color32, Context, FontId, Id, Key, Modifiers, Rect, ScrollArea,
-    Sense, Stroke, StrokeKind, Ui,
+    pos2, vec2, Align, Color32, Context, FontId, Id, Key, Modifiers, Rect, ScrollArea, Sense,
+    Stroke, StrokeKind, Ui,
 };
 use vsr_core::{builtin_commands, NotificationLevel, Position};
 
@@ -28,6 +28,7 @@ fn resolve_theme(label: &str, path: Option<&Path>) -> anyhow::Result<vsr_config:
 
 enum Action {
     Command(String),
+    Activate { package: String, command: String },
     Folder(PathBuf),
     Checkout,
     Theme(Option<PathBuf>),
@@ -39,7 +40,7 @@ enum Action {
 struct Item {
     label: String,
     detail: String,
-    keys: Option<&'static str>,
+    keys: Option<String>,
     icon: Option<char>,
     action: Action,
 }
@@ -51,24 +52,20 @@ impl Item {
 
     fn run(self, state: &mut VsrAppState, ctx: &Context) {
         match self.action {
-            Action::Folder(path) => state.open_folder(&path),
+            Action::Folder(path) => crate::multi::guard::open(state, ctx, path),
             Action::Command(id) => execute_command(state, ctx, &id),
+            Action::Activate { package, command } => {
+                crate::host::activate_command(state, &package, &command)
+            }
             Action::Checkout => {
-                if state.git_status.branch.as_deref() != Some(&self.label) {
+                if state.git.current.snapshot.status.branch.as_deref() != Some(&self.label) {
                     crate::actions::spawn_git_op(
                         state,
                         crate::actions::GitOp::Checkout(self.label),
                     );
                 }
             }
-            Action::Tab(id) => {
-                if state.active_tab != Some(id) {
-                    state.invalidate_snippet_session();
-                }
-                state.active_tab = Some(id);
-                state.terminal_focused = false;
-                state.editor_focused = state.active_doc().is_some();
-            }
+            Action::Tab(id) => state.select_tab(id),
             Action::File(path, Some(pos)) => {
                 state.open_file_at(&path, pos.line + 1, pos.character + 1)
             }
@@ -160,12 +157,12 @@ fn results<'a>(state: &VsrAppState, query: &'a str) -> Results<'a> {
             out.items.push(item);
         }
     } else if state.overlay == Overlay::BranchPicker {
-        out.empty = if state.git_repo_root.is_none() {
+        out.empty = if state.git.current.root.is_none() {
             "Open a Git repository to switch branches.".into()
         } else {
             "No matching local branches.".into()
         };
-        for branch in &state.git_branches {
+        for branch in &state.git.current.snapshot.branches {
             if branch.is_remote || matches(&branch.name, out.filter).is_none() {
                 continue;
             }
@@ -207,11 +204,27 @@ fn results<'a>(state: &VsrAppState, query: &'a str) -> Results<'a> {
         let needle = out.filter.to_lowercase();
         let mut ranked = Vec::new();
         for (id, title) in &state.host.commands {
-            let label = format!("Extension: {title}");
+            let label = match &state.host.owner {
+                Some(owner) => format!("Extension {owner}: {title}"),
+                None => format!("Extension: {title}"),
+            };
             if matches(&label, out.filter).is_some() || id.to_lowercase().contains(&needle) {
                 let mut item = Item::new(label, Action::Command(format!("vsrustium.host:{id}")));
                 item.detail = id.clone();
                 ranked.push((1, item));
+            }
+        }
+        for offer in crate::host::offers(state) {
+            let package = &offer.extension.id;
+            let label = format!("Activate {package}: {}…", offer.title);
+            if matches(&label, out.filter).is_some() || offer.id.to_lowercase().contains(&needle) {
+                let mut item = Item::new(
+                    label,
+                    Action::Activate { package: package.clone(), command: offer.id.to_owned() },
+                );
+                item.detail = offer.id.to_owned();
+                // A declaration must never displace a matching built-in or live command.
+                ranked.push((4, item));
             }
         }
         for cmd in builtin_commands() {
@@ -229,7 +242,11 @@ fn results<'a>(state: &VsrAppState, query: &'a str) -> Results<'a> {
                 continue;
             };
             let mut item = Item::new(label, Action::Command(cmd.id.to_string()));
-            item.keys = cmd.keybinding_hint;
+            item.keys = crate::keybindings::hint(
+                &state.keybindings,
+                cmd.id.as_str(),
+                cmd.keybinding_hint.unwrap_or_default(),
+            );
             ranked.push((score, item));
         }
         ranked.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.label.cmp(&b.1.label)));
@@ -674,33 +691,10 @@ fn paint_item(
     } else if matches!(item.action, Action::Theme(_)) {
         left += 21.;
     }
-    if let Some(keys) = item.keys.filter(|_| rect.width() > 300.) {
-        for chord in keys.split_whitespace().rev() {
-            for (n, key) in chord.split('+').rev().enumerate() {
-                if n > 0 {
-                    painter.text(
-                        pos2(right - 4., y),
-                        Align2::CENTER_CENTER,
-                        "+",
-                        FontId::proportional(11.),
-                        fg,
-                    );
-                    right -= 8.;
-                }
-                let galley = painter.layout_no_wrap(key.to_owned(), FontId::proportional(11.), fg);
-                let width = (galley.size().x + 7.).max(17.);
-                right -= width;
-                let cap = Rect::from_min_size(pos2(right, y - 8.), vec2(width, 16.));
-                painter.rect(
-                    cap,
-                    3,
-                    Color32::from_gray(128).gamma_multiply(0.18),
-                    Stroke::new(1_f32, Color32::from_gray(128).gamma_multiply(0.48)),
-                    StrokeKind::Inside,
-                );
-                painter.galley(cap.center() - galley.size() * 0.5, galley, fg);
-            }
-            right -= 6.;
+    if let Some(keys) = item.keys.as_deref().filter(|_| rect.width() > 300.) {
+        let area = Rect::from_min_max(pos2(left + 100., y - 9.), pos2(right, y + 9.));
+        if let Some(width) = crate::keybindings::paint_caps(&painter, area, keys, true, fg) {
+            right -= width + 6.;
         }
     }
     if right <= left {
@@ -742,6 +736,46 @@ fn paint_item(
 mod tests {
     use super::*;
     use egui::{Event, RawInput};
+
+    #[test]
+    fn deferred_commands_keep_their_source_without_claiming_builtins() -> anyhow::Result<()> {
+        let temp = tempfile::tempdir()?;
+        let paths = vsr_core::AppPaths::from_root_dirs(
+            temp.path().join("config"),
+            temp.path().join("data"),
+            temp.path().join("cache"),
+        );
+        let mut state = VsrAppState::new_with_paths(None, crate::LogBuffer::default(), paths)?;
+        let id = "workbench.action.files.newUntitledFile";
+        for name in ["one", "two"] {
+            let manifest = vsr_lsp::ExtensionManifest::parse_str(
+                &serde_json::json!({
+                    "publisher":"demo","name":name,"version":"1.0.0","main":"index.js",
+                    "contributes":{"commands":[{"command":id,"title":"Create document"}]}
+                })
+                .to_string(),
+            )?;
+            let package = manifest.id();
+            let ext = vsr_lsp::InstalledExtension {
+                id: package.clone(),
+                manifest,
+                enabled: true,
+                source: vsr_lsp::ExtensionSource::VsRustium,
+                path: state.paths.data_dir.join("extensions").join(&package),
+            };
+            state.extensions.update_local(&package, Some(ext));
+        }
+        let query = format!(">{id}");
+        let items = results(&state, &query).items;
+        assert!(matches!(&items[0].action, Action::Command(builtin) if builtin == id));
+        for name in ["demo.one", "demo.two"] {
+            let matches = results(&state, &format!(">{name}")).items;
+            assert!(matches.iter().any(|item| item.label.contains(name) && item.detail == id &&
+                matches!(&item.action, Action::Activate { package, command } if package == name && command == id)));
+        }
+        assert!(state.host.commands.is_empty());
+        Ok(())
+    }
 
     #[test]
     fn file_locations_allow_drive_letters_and_unicode() {
@@ -816,7 +850,7 @@ mod tests {
         execute_command(&mut state, &Context::default(), "git.checkout");
         assert_eq!(state.overlay, Overlay::BranchPicker);
         for (name, remote) in [("main", false), ("@docs", false), ("origin/main", true)] {
-            state.git_branches.push(vsr_git::BranchInfo {
+            state.git.current.snapshot.branches.push(vsr_git::BranchInfo {
                 name: name.into(),
                 is_current: name == "main",
                 is_remote: remote,

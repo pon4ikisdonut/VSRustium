@@ -250,18 +250,17 @@ fn lex_yaml(text: &str, start: usize, end: usize) -> Vec<HighlightSpan> {
                     }
                     _ => HighlightKind::String,
                 };
-                let val_end = if let Some(hash) = val.find(" #") {
+                let comment = val.find(" #");
+                let val_end = comment.map_or(offset + trimmed_len, |hash| val_abs + hash);
+                push_span(&mut spans, val_abs, val_end, kind);
+                if let Some(hash) = comment {
                     push_span(
                         &mut spans,
                         val_abs + hash + 1,
                         offset + trimmed_len,
                         HighlightKind::Comment,
                     );
-                    val_abs + hash
-                } else {
-                    offset + trimmed_len
-                };
-                push_span(&mut spans, val_abs, val_end, kind);
+                }
             }
         } else if let Some(after_dash) = body.strip_prefix("- ") {
             push_span(&mut spans, offset + leading, offset + leading + 1, HighlightKind::Operator);
@@ -622,5 +621,19 @@ fn classify_ident(
 fn push_span(spans: &mut Vec<HighlightSpan>, start: usize, end: usize, kind: HighlightKind) {
     if start < end {
         spans.push(HighlightSpan::new(start, end, kind));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn yaml_value_precedes_its_inline_comment() {
+        let text = "key: value # comment";
+        let spans = lex_highlight_range(LanguageId::Yaml, text, 0, text.len());
+        assert!(spans.windows(2).all(|pair| pair[0].byte_end <= pair[1].byte_start));
+        assert_eq!(&text[spans[2].byte_start..spans[2].byte_end], "value");
+        assert_eq!(&text[spans[3].byte_start..spans[3].byte_end], "# comment");
     }
 }

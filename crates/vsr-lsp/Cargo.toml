@@ -17,7 +17,7 @@ serde_json = { workspace = true }
 thiserror = { workspace = true }
 tracing = { workspace = true }
 dirs = { workspace = true }
-tokio = { version = "1", features = ["rt", "sync", "time", "io-util", "process"] }
+tokio = { version = "1", features = ["rt", "macros", "sync", "time", "io-util", "process"] }
 
 [dev-dependencies]
 tempfile = { workspace = true }

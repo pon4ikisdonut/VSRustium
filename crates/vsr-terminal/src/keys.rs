@@ -130,11 +130,18 @@ pub fn wrap_paste(text: &str, bracketed: bool) -> Vec<u8> {
     if !bracketed {
         return text.as_bytes().to_vec();
     }
-    let sanitized = text.replace("\x1b[201~", "");
-    let mut out = Vec::with_capacity(sanitized.len() + 12);
-    out.extend_from_slice(b"\x1b[200~");
-    out.extend_from_slice(sanitized.as_bytes());
-    out.extend_from_slice(b"\x1b[201~");
+    const START: &[u8] = b"\x1b[200~";
+    const END: &[u8] = b"\x1b[201~";
+    let mut out = Vec::with_capacity(text.len() + START.len() + END.len());
+    out.extend_from_slice(START);
+    for &byte in text.as_bytes() {
+        out.push(byte);
+        // Check each appended byte so removing a marker cannot create a new one.
+        if byte == b'~' && out[START.len()..].ends_with(END) {
+            out.truncate(out.len() - END.len());
+        }
+    }
+    out.extend_from_slice(END);
     out
 }
 

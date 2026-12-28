@@ -121,6 +121,23 @@ fn partial_update_rejects_bad_types_and_out_of_range_values() {
 }
 
 #[test]
+fn sticky_scroll_defaults_on_and_can_be_disabled_independently() {
+    assert!(Settings::default().editor_sticky_scroll_enabled);
+    let mut settings = Settings::from_jsonc("{}").expect("load legacy settings");
+    assert!(settings.editor_sticky_scroll_enabled);
+    let patch = SettingsPatch::from_jsonc(r#"{ "editor.stickyScroll.enabled": false }"#)
+        .expect("parse sticky scroll override");
+    settings.apply_patch(patch).expect("apply override");
+    settings.apply_patch(SettingsPatch::default()).expect("apply empty patch");
+    let saved = settings.to_json_pretty().expect("serialize settings");
+    let reloaded = Settings::from_jsonc(&saved).expect("load settings");
+    assert!(!reloaded.editor_sticky_scroll_enabled);
+    assert!(reloaded.editor_minimap_enabled);
+    assert!(!reloaded.extra.contains_key("editor.stickyScroll.enabled"));
+    assert!(SettingsPatch::from_jsonc(r#"{ "editor.stickyScroll.enabled": "off" }"#).is_err());
+}
+
+#[test]
 fn minimap_settings_defaults_patch_validation_and_roundtrip() {
     let defaults = Settings::default();
     assert_eq!(defaults.editor_minimap_max_column, 120);
@@ -457,7 +474,13 @@ fn keybindings_parse_match_and_override() {
         Some(&CommandId::from_static("workbench.action.openSettings"))
     );
 
-    assert!(KeyChord::parse("ctrl+").is_err() || KeyChord::parse("ctrl++").is_ok());
+    for bad in ["", "ctrl+", "ctrl+ ", "ctrl+++a", "++", "ctrl+a+b", "a++"] {
+        assert!(KeyChord::parse(bad).is_err(), "{bad:?}");
+    }
+    assert_eq!(KeyChord::parse("+").unwrap().key, "+");
+    let plus = KeyChord::parse("ctrl++").unwrap();
+    assert_eq!(plus.key, "+");
+    assert!(plus.modifiers.ctrl);
 }
 
 #[test]
@@ -1114,4 +1137,46 @@ fn workbench_color_overrides_use_active_theme_and_ignore_invalid_values() {
     assert_eq!(theme.colors.editor_bg, "#123456");
     assert_eq!(theme.raw_color("editor.background"), Some("#123456"));
     assert_eq!(theme.raw_color("editor.foreground"), Some("#eeeeee"));
+}
+
+#[test]
+fn conditional_file_exclusions_round_trip_without_enabling_their_globs() {
+    let settings = Settings::from_jsonc(
+        r#"{
+        "files.exclude": {
+           "generated": true,
+           "**/*.map": false,
+           "**/*.js": {"when":"$(basename).ts"},
+        }
+    }"#,
+    )
+    .expect("sibling rule");
+    assert_eq!(settings.active_exclude_globs(), vec!["generated"]);
+    assert_eq!(settings.sibling_exclude_globs(), vec![("**/*.js".into(), "$(basename).ts".into())]);
+    let value = serde_json::to_value(&settings).expect("settings serialize");
+    assert_eq!(
+        value["files.exclude"],
+        json!({
+            "generated":true, "**/*.map":false, "**/*.js":{"when":"$(basename).ts"}
+        })
+    );
+    for invalid in [json!({"when":true}), json!({}), json!({"when":"x", "other":1}), json!("yes")] {
+        let input = json!({"files.exclude":{"*.js":invalid}}).to_string();
+        assert!(Settings::from_jsonc(&input).is_err(), "{input}");
+    }
+}
+
+#[test]
+fn jsonc_rejects_unterminated_block_comments() {
+    for raw in [
+        r#"{"a": 1, /*/ "b": 2}"#,
+        r#"{"a": 1} /*/"#,
+        "/*/",
+        "{} /*",
+        "/*
+",
+    ] {
+        assert!(vsr_config::parse_jsonc_value(raw).is_err(), "{raw:?}");
+    }
+    assert!(vsr_config::parse_jsonc_value(r#"{"a":"/*/"} /**/"#).is_ok());
 }

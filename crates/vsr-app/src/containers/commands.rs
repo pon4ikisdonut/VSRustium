@@ -1,0 +1,165 @@
+//! Build literal argv for the Docker and Dev Container CLIs. No shell is involved.
+use super::{Action, Route};
+use std::ffi::OsStr;
+use std::path::{Path, PathBuf};
+use tokio::process::Command;
+use vsr_terminal::TerminalSpawnOptions;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct Cli {
+    pub program: PathBuf,
+    // npm on Windows installs a .cmd wrapper. Pass its script to Node directly
+    // so the user's path and test names never pass through cmd.exe.
+    pub script: Option<PathBuf>,
+}
+
+fn search_paths() -> impl Iterator<Item = PathBuf> {
+    let path = std::env::var_os("PATH").unwrap_or_default();
+    std::env::split_paths(&path).filter(|p| p.is_absolute()).collect::<Vec<_>>().into_iter()
+}
+
+fn binary(name: &str) -> Option<PathBuf> {
+    let name = format!("{name}{}", std::env::consts::EXE_SUFFIX);
+    search_paths().map(|dir| dir.join(&name)).find(|path| path.is_file())
+}
+
+pub(super) fn docker() -> Option<PathBuf> {
+    binary("docker")
+}
+
+impl Cli {
+    pub fn discover() -> Option<Self> {
+        #[cfg(not(windows))]
+        {
+            binary("devcontainer").map(|program| Self { program, script: None })
+        }
+        #[cfg(windows)]
+        {
+            for dir in search_paths() {
+                let program = dir.join("devcontainer.exe");
+                if program.is_file() {
+                    return Some(Self { program, script: None });
+                }
+                if !dir.join("devcontainer.cmd").is_file() {
+                    continue;
+                }
+                let modules = if dir.file_name() == Some(OsStr::new(".bin")) {
+                    dir.parent()?.to_owned()
+                } else {
+                    dir.join("node_modules")
+                };
+                let script = modules.join("@devcontainers/cli/devcontainer.js");
+                if script.is_file() {
+                    return Some(Self { program: binary("node")?, script: Some(script) });
+                }
+            }
+            None
+        }
+    }
+}
+
+// Docker labels and Node's path.resolve use regular drive / UNC spellings.
+pub(super) fn native(path: &Path) -> PathBuf {
+    #[cfg(windows)]
+    if let Some(raw) = path.to_str() {
+        if let Some(share) = raw.strip_prefix(r"\\?\UNC\") {
+            return PathBuf::from(format!(r"\\{share}"));
+        }
+        if let Some(drive) = raw.strip_prefix(r"\\?\") {
+            if drive.as_bytes().get(1) == Some(&b':') {
+                return PathBuf::from(drive);
+            }
+        }
+    }
+    path.to_owned()
+}
+
+fn text(path: &OsStr) -> Result<&str, String> {
+    path.to_str().ok_or_else(|| "Dev Containers requires UTF-8 paths".to_owned())
+}
+
+fn args(root: &Path, id: Option<&str>, action: Action) -> Vec<std::ffi::OsString> {
+    let verb = match action {
+        Action::Up | Action::Rebuild => "up",
+        Action::Lifecycle => "run-user-commands",
+        _ => "exec",
+    };
+    let mut args = vec![verb.into(), "--workspace-folder".into(), native(root).into_os_string()];
+    if action == Action::Rebuild {
+        args.push("--remove-existing-container".into());
+    } else if let Some(id) = id {
+        args.extend(["--container-id".into(), id.into()]);
+    }
+    args
+}
+
+pub(super) fn command(root: &Path, route: Option<&Route>, program: &str) -> Command {
+    // An unpinned test still requires an explicit Test Explorer trust decision.
+    // If the CLI is unavailable, spawning it will fail. Never run program locally.
+    let cli = match route {
+        Some(route) => Some(route.cli.clone()),
+        None => Cli::discover(),
+    };
+    let mut cmd = Command::new(
+        cli.as_ref().map_or_else(|| OsStr::new("devcontainer"), |c| c.program.as_os_str()),
+    );
+    if let Some(script) = cli.and_then(|c| c.script) {
+        cmd.arg(script);
+    }
+    if let Some(route) = route {
+        cmd.args(args(&route.root, Some(&route.id), Action::Shell));
+        cmd.arg("--docker-path").arg(&route.docker);
+    } else {
+        cmd.args(args(root, None, Action::Shell));
+    }
+    cmd.arg(program);
+    cmd
+}
+
+pub(super) fn terminal(
+    action: Action,
+    root: &Path,
+    docker: &Path,
+    cli: Option<&Cli>,
+    id: Option<&str>,
+) -> Result<TerminalSpawnOptions, String> {
+    let mut opts = invocation(action, root, docker, cli, id)?;
+    if action == Action::Shell {
+        opts.args.push("/bin/sh".into());
+    }
+    Ok(opts)
+}
+
+pub(super) fn invocation(
+    action: Action,
+    root: &Path,
+    docker: &Path,
+    cli: Option<&Cli>,
+    id: Option<&str>,
+) -> Result<TerminalSpawnOptions, String> {
+    let opts = TerminalSpawnOptions::default().with_cwd(root);
+    let id = match action {
+        Action::Up => None,
+        _ => Some(id.filter(|v| valid_id(v)).ok_or("Select a container and refresh its status")?),
+    };
+    if matches!(action, Action::Stop | Action::Start) {
+        let verb = if action == Action::Stop { "stop" } else { "start" };
+        return Ok(opts
+            .with_shell(text(docker.as_os_str())?)
+            .with_args([verb, id.ok_or("Missing ID")?]));
+    }
+    let cli = cli.ok_or("Dev Container CLI not found. Install @devcontainers/cli on PATH.")?;
+    let mut argv = Vec::new();
+    if let Some(script) = &cli.script {
+        argv.push(text(script.as_os_str())?.to_owned());
+    }
+    for arg in args(root, id, action) {
+        argv.push(text(&arg)?.to_owned());
+    }
+    argv.extend(["--docker-path".to_string(), text(docker.as_os_str())?.to_owned()]);
+    Ok(opts.with_shell(text(cli.program.as_os_str())?).with_args(argv))
+}
+
+pub(super) fn valid_id(value: &str) -> bool {
+    value.len() == 64 && value.bytes().all(|c| c.is_ascii_hexdigit())
+}

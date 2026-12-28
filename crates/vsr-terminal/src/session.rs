@@ -1,6 +1,8 @@
 use std::fmt;
 use std::io::{Read, Write};
-use std::path::{Path, PathBuf};
+#[cfg(unix)]
+use std::path::Path;
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
@@ -12,6 +14,9 @@ use tokio::sync::Notify;
 
 use crate::color::TerminalColor;
 use crate::error::TerminalError;
+
+#[cfg(windows)]
+mod conpty;
 
 const DEFAULT_ROWS: u16 = 24;
 const DEFAULT_COLS: u16 = 80;
@@ -295,6 +300,9 @@ pub fn default_shell() -> String {
 
 struct PtyHandles {
     master: Option<Box<dyn MasterPty + Send>>,
+    #[cfg(windows)]
+    writer: Option<conpty::Writer>,
+    #[cfg(not(windows))]
     writer: Option<Box<dyn Write + Send>>,
     child: Option<Box<dyn Child + Send + Sync>>,
     reader_thread: Option<JoinHandle<()>>,
@@ -306,6 +314,7 @@ pub struct TerminalSession {
     parser: Arc<Mutex<vt100::Parser>>,
     handles: Mutex<PtyHandles>,
     size: Mutex<(u16, u16)>,
+    resize_lock: Mutex<()>,
     alive: Arc<AtomicBool>,
     stop_reader: Arc<AtomicBool>,
     exit_status: Arc<Mutex<Option<TerminalExitStatus>>>,
@@ -339,16 +348,13 @@ impl TerminalSession {
             cmd.env(key, val);
         }
 
-        let child = pair
-            .slave
-            .spawn_command(cmd)
-            .map_err(|e| TerminalError::Spawn { shell: shell.clone(), reason: e.to_string() })?;
-        // Explicitly drop the slave side in the parent so EOF/EIO is delivered promptly on exit.
-        drop(pair.slave);
-
         let mut reader =
             pair.master.try_clone_reader().map_err(|e| TerminalError::PtyIo(e.to_string()))?;
         let writer = pair.master.take_writer().map_err(|e| TerminalError::PtyIo(e.to_string()))?;
+        #[cfg(windows)]
+        let writer = Arc::new(Mutex::new(writer));
+        #[cfg(windows)]
+        let mut initial_cursor = conpty::initial_cursor(&writer);
 
         let parser = Arc::new(Mutex::new(vt100::Parser::new(rows, cols, scrollback)));
         let alive = Arc::new(AtomicBool::new(true));
@@ -362,15 +368,23 @@ impl TerminalSession {
         let reader_notify = Arc::clone(&notify);
         let reader_cb = opts.on_output;
 
-        let reader_thread = std::thread::Builder::new()
-            .name("vsr-pty-reader".to_string())
-            .spawn(move || {
+        let mut child = pair
+            .slave
+            .spawn_command(cmd)
+            .map_err(|e| TerminalError::Spawn { shell: shell.clone(), reason: e.to_string() })?;
+        // Explicitly drop the slave side in the parent so EOF/EIO is delivered promptly on exit.
+        drop(pair.slave);
+
+        let reader_thread =
+            match std::thread::Builder::new().name("vsr-pty-reader".to_string()).spawn(move || {
                 let mut buf = [0u8; READER_BUF_SIZE];
                 while !reader_stop.load(Ordering::Acquire) {
                     match reader.read(&mut buf) {
                         Ok(0) => break,
                         Ok(_) if reader_stop.load(Ordering::Acquire) => break,
                         Ok(n) => {
+                            #[cfg(windows)]
+                            initial_cursor(&buf[..n]);
                             {
                                 let mut guard = lock_unpoisoned(&reader_parser);
                                 guard.process(&buf[..n]);
@@ -395,8 +409,14 @@ impl TerminalSession {
                         cb();
                     }
                 }
-            })
-            .map_err(|e| TerminalError::PtyIo(e.to_string()))?;
+            }) {
+                Ok(thread) => thread,
+                Err(err) => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err(TerminalError::PtyIo(err.to_string()));
+                }
+            };
 
         tracing::debug!(shell = %shell, rows, cols, "Spawned terminal session");
 
@@ -410,6 +430,7 @@ impl TerminalSession {
                 reader_thread: Some(reader_thread),
             }),
             size: Mutex::new((rows, cols)),
+            resize_lock: Mutex::new(()),
             alive,
             stop_reader,
             exit_status,
@@ -461,6 +482,8 @@ impl TerminalSession {
         let Some(writer) = handles.writer.as_mut() else {
             return Err(TerminalError::Closed);
         };
+        #[cfg(windows)]
+        let mut writer = lock_unpoisoned(writer);
         writer.write_all(bytes).map_err(TerminalError::Write)?;
         writer.flush().map_err(TerminalError::Write)?;
         Ok(())
@@ -473,6 +496,8 @@ impl TerminalSession {
 
     /// Resizes both the underlying PTY and the `vt100` parser viewport.
     pub fn resize(&self, rows: u16, cols: u16) -> Result<(), TerminalError> {
+        // Keep the PTY and parser updates ordered without nesting the two locks.
+        let _resize = lock_unpoisoned(&self.resize_lock);
         let rows = rows.max(1);
         let cols = cols.max(1);
 

@@ -10,10 +10,12 @@ use crate::state::{ActivityView, AsyncMessage, Overlay, PanelTab, VsrAppState};
 /// Executes a VS Code-style command ID against [`VsrAppState`].
 pub fn execute_command(state: &mut VsrAppState, ctx: &Context, command_id: &str) {
     match command_id {
+        "update.checkForUpdate" => crate::updates::request(ctx),
         "markdown.showPreview" => open_overlay(state, Overlay::MarkdownPreview),
         "extensions.marketplace" => open_overlay(state, Overlay::Marketplace),
         "workbench.view.testing" => open_overlay(state, Overlay::Testing),
         "remote.containers" => open_overlay(state, Overlay::Containers),
+        "workbench.profiles.actions.manageProfiles" => open_overlay(state, Overlay::Profiles),
         "extensions.runLocal" => crate::host::pick(state),
         "extensions.stopLocal" => {
             state.host = Default::default();
@@ -22,7 +24,7 @@ pub fn execute_command(state: &mut VsrAppState, ctx: &Context, command_id: &str)
         id if id.starts_with("vsrustium.host:") => {
             crate::host::execute(state, &id["vsrustium.host:".len()..])
         }
-        "workbench.extensions.installFromFolder" => crate::install::pick(state),
+        "workbench.extensions.installFromFolder" => crate::install::pick(state, ctx),
         "jupyter.openNotebook" => open_overlay(state, Overlay::Notebook),
         "remote.ssh.terminal" | "remote.ssh.folder" => open_overlay(state, Overlay::RemoteSsh),
         "git.openMergeEditor" => open_overlay(state, Overlay::MergeEditor),
@@ -30,8 +32,15 @@ pub fn execute_command(state: &mut VsrAppState, ctx: &Context, command_id: &str)
         "workbench.action.localHistory.restoreViaPicker" => {
             open_overlay(state, Overlay::LocalHistory)
         }
-        "workbench.action.tasks.runTask" | "workbench.action.tasks.build" => {
-            crate::tasks::open(state, ctx, command_id == "workbench.action.tasks.build");
+        "workbench.action.tasks.terminate" => crate::tasks::terminate(state),
+        "workbench.action.tasks.runTask"
+        | "workbench.action.tasks.build"
+        | "workbench.action.tasks.reRunTask" => {
+            if command_id == "workbench.action.tasks.reRunTask" {
+                crate::tasks::rerun(state, ctx);
+            } else {
+                crate::tasks::open(state, ctx, command_id == "workbench.action.tasks.build");
+            }
             if crate::tasks::is_open(ctx) {
                 state.overlay = Overlay::Tasks;
             }
@@ -47,7 +56,7 @@ pub fn execute_command(state: &mut VsrAppState, ctx: &Context, command_id: &str)
         }
         "workbench.action.files.openFolder" => {
             if let Some(dir) = rfd::FileDialog::new().pick_folder() {
-                state.open_folder(&dir);
+                crate::multi::guard::open(state, ctx, dir);
             }
         }
         "workbench.action.files.save" => {
@@ -81,15 +90,7 @@ pub fn execute_command(state: &mut VsrAppState, ctx: &Context, command_id: &str)
             }
         }
         "workbench.action.files.saveAll" => {
-            let ids: Vec<u64> = state
-                .tabs
-                .iter()
-                .filter(|t| t.is_dirty() && t.file_path().is_some())
-                .map(|t| t.id)
-                .collect();
-            for id in ids {
-                state.save_tab(id);
-            }
+            crate::ui::overlays::save_all(state);
         }
         "workbench.action.closeActiveEditor" => {
             if let Some(id) = state.active_tab {
@@ -114,7 +115,8 @@ pub fn execute_command(state: &mut VsrAppState, ctx: &Context, command_id: &str)
         }
         "workbench.action.openWorkspace"
         | "workbench.action.addRootFolder"
-        | "workbench.action.saveWorkspaceAs" => crate::multi::command(state, command_id),
+        | "workbench.action.saveWorkspace"
+        | "workbench.action.saveWorkspaceAs" => crate::multi::command(state, ctx, command_id),
         "workbench.action.openRecent" => open_overlay(state, Overlay::RecentFolders),
         "workbench.action.reopenClosedEditor" => state.reopen_closed_file(),
         "workbench.action.quickOpen" => {
@@ -157,10 +159,16 @@ pub fn execute_command(state: &mut VsrAppState, ctx: &Context, command_id: &str)
             state.full_screen = !state.full_screen;
             ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(state.full_screen));
         }
-        "workbench.action.splitEditor" => {
-            state.split_editor = !state.split_editor;
-            if state.split_editor && state.secondary_tab.is_none() {
-                state.secondary_tab = state.active_tab;
+        "workbench.action.splitEditor" => state.toggle_split(),
+        "workbench.action.focusFirstEditorGroup" | "workbench.action.focusSecondEditorGroup" => {
+            ctx.memory_mut(|memory| memory.stop_text_input());
+            state.focus_group(command_id == "workbench.action.focusSecondEditorGroup");
+        }
+        "workbench.action.joinAllGroups" => {
+            if state.split_editor {
+                ctx.memory_mut(|memory| memory.stop_text_input());
+                state.join_editors();
+                state.focus_group(false);
             }
         }
         "workbench.action.zoomIn" => {
@@ -237,7 +245,8 @@ pub fn execute_command(state: &mut VsrAppState, ctx: &Context, command_id: &str)
             state.settings_json_requested = command_id == "workbench.action.openSettingsJson";
             state.open_settings_tab();
         }
-        "workbench.action.openGlobalKeybindings" => crate::keybindings::open(state),
+        "workbench.action.openGlobalKeybindings" => state.open_shortcuts_tab(),
+        "workbench.action.openGlobalKeybindingsFile" => crate::keybindings::open(state),
         "workbench.action.importColorTheme" => {
             if let Some(label) = crate::custom_themes::pick(state) {
                 match crate::ui::settings_view::save_theme(state, ctx, &label) {
@@ -313,7 +322,7 @@ pub fn execute_command(state: &mut VsrAppState, ctx: &Context, command_id: &str)
                     {
                         let lang = doc.language;
                         let p = path.clone();
-                        state.lsp_host.ensure_started(lang);
+                        state.lsp_host.ensure_for(&p, lang);
                         state.lsp_host.request_completion(&p, lang, pos);
                     }
                 }
@@ -322,11 +331,13 @@ pub fn execute_command(state: &mut VsrAppState, ctx: &Context, command_id: &str)
         "editor.action.formatDocument" => {
             let lsp_dispatched = if let Some(doc) = state.active_doc() {
                 if let Some(path) = &doc.path {
-                    if state.lsp_host.client(doc.language).is_some() {
+                    if state.lsp_host.document_client(path, doc.language).is_some() {
                         let p = path.clone();
                         state.lsp_host.request_formatting(
                             &p,
                             doc.language,
+                            doc.id,
+                            doc.version,
                             doc.tab_size as u32,
                             doc.insert_spaces,
                         );
@@ -402,7 +413,7 @@ pub fn execute_command(state: &mut VsrAppState, ctx: &Context, command_id: &str)
         "editor.action.revealDefinition" => {
             if let Some(doc) = state.active_doc() {
                 if let Some(path) = &doc.path {
-                    if state.lsp_host.client(doc.language).is_some() {
+                    if state.lsp_host.document_client(path, doc.language).is_some() {
                         if let Some(pos) =
                             crate::lsp_host::position_to_lsp(&doc.buffer, doc.cursor_position())
                         {
@@ -447,7 +458,10 @@ pub fn execute_command(state: &mut VsrAppState, ctx: &Context, command_id: &str)
             open_overlay(state, Overlay::BranchPicker);
         }
         "git.refresh" => {
-            state.spawn_git_status();
+            state.spawn_git_discover();
+            if state.git.current.stash.open {
+                crate::git_roots::stash::refresh(state, ctx);
+            }
         }
         "git.stageAll" => {
             spawn_git_op(state, GitOp::StageAll);
@@ -456,30 +470,26 @@ pub fn execute_command(state: &mut VsrAppState, ctx: &Context, command_id: &str)
             spawn_git_op(state, GitOp::UnstageAll);
         }
         "git.commit" => {
-            let msg = state.git_commit_message.trim().to_owned();
-            if state.git_amend {
+            let msg = state.git.current.commit_message.trim().to_owned();
+            if state.git.current.amend {
                 let opt = if msg.is_empty() { None } else { Some(msg) };
-                state.git_commit_message.clear();
                 spawn_git_op(state, GitOp::Amend(opt));
             } else if msg.is_empty() {
                 state.toast(NotificationLevel::Warning, "Enter a commit message first");
             } else {
-                state.git_commit_message.clear();
                 spawn_git_op(state, GitOp::Commit(msg));
             }
         }
         "git.fetch" => spawn_git_op(state, GitOp::Fetch),
         "git.pull" => spawn_git_op(state, GitOp::Pull),
         "git.push" => spawn_git_op(state, GitOp::Push),
-        "git.stash" => spawn_git_op(state, GitOp::StashPush(None)),
-        "git.stashPop" => spawn_git_op(state, GitOp::StashPop),
+        "git.stash" | "git.stashApply" | "git.stashPop" => {
+            crate::git_roots::stash::open(state, ctx, command_id);
+        }
         "workbench.action.quit" => {
-            if state.has_dirty_tabs()
-                && (!state.hot_exit_enabled || crate::session::save(state).is_err())
-            {
-                state.overlay = Overlay::ConfirmQuit;
-            } else {
-                state.should_quit = !state.has_dirty_tabs();
+            if !crate::multi::guard::intercept_quit(state, ctx, false) {
+                // A last edit can arrive before the native Close. Only an
+                // explicit "Don't Save" may bypass that final dirty check.
                 ctx.send_viewport_cmd(egui::ViewportCommand::Close);
             }
         }
@@ -524,18 +534,37 @@ pub enum GitOp {
     Fetch,
     Pull,
     Push,
-    StashPush(Option<String>),
-    StashPop,
 }
 
 /// Executes a Git mutation on the Tokio runtime and notifies the UI thread on completion.
 pub fn spawn_git_op(state: &VsrAppState, op: GitOp) {
-    let Some(repo) = state.git_repo_root.clone() else {
+    let Some(repo) = state.git.current.root.clone() else {
         return;
     };
+    let submitted = match &op {
+        GitOp::Commit(message) | GitOp::Amend(Some(message)) => Some(message.clone()),
+        GitOp::Amend(None) => Some(String::new()),
+        _ => None,
+    };
+    let session = state.git.session();
     let tx = state.async_tx.clone();
     let repaint = state.repaint_cb.clone();
+    let Ok(write) = state.git.current.mutation.clone().try_lock_owned() else {
+        let _ = tx.send(AsyncMessage::GitActionDone {
+            session,
+            root: repo,
+            ok: false,
+            submitted: None,
+            message: "Wait for the current Git operation to finish.".into(),
+        });
+        state.request_repaint();
+        return;
+    };
     state.runtime.spawn(async move {
+        let _write = write;
+        if session.strong_count() == 0 {
+            return;
+        }
         let (ok, message) = match op {
             GitOp::Stage(rel) => match vsr_git::stage(&repo, &rel).await {
                 Ok(()) => (true, format!("Staged {rel}")),
@@ -587,16 +616,9 @@ pub fn spawn_git_op(state: &VsrAppState, op: GitOp) {
                 Ok(_) => (true, "Pushed to remote".to_owned()),
                 Err(e) => (false, format!("Push failed: {e}")),
             },
-            GitOp::StashPush(msg) => match vsr_git::stash_push(&repo, msg.as_deref()).await {
-                Ok(_) => (true, "Stashed changes".to_owned()),
-                Err(e) => (false, format!("Stash failed: {e}")),
-            },
-            GitOp::StashPop => match vsr_git::stash_pop(&repo).await {
-                Ok(_) => (true, "Popped stash".to_owned()),
-                Err(e) => (false, format!("Stash pop failed: {e}")),
-            },
         };
-        let _ = tx.send(AsyncMessage::GitActionDone { ok, message });
+        let _ =
+            tx.send(AsyncMessage::GitActionDone { session, root: repo, ok, message, submitted });
         if let Some(cb) = &repaint {
             cb();
         }
@@ -605,15 +627,16 @@ pub fn spawn_git_op(state: &VsrAppState, op: GitOp) {
 
 /// Fetches a file diff asynchronously and opens it in a Diff preview tab.
 pub fn spawn_git_diff(state: &VsrAppState, rel_path: String, staged: bool) {
-    let Some(repo) = state.git_repo_root.clone() else {
+    let Some(repo) = state.git.current.root.clone() else {
         return;
     };
     let path: PathBuf = repo.join(&rel_path);
+    let session = state.git.session();
     let tx = state.async_tx.clone();
     let repaint = state.repaint_cb.clone();
     state.runtime.spawn(async move {
         let result = vsr_git::file_diff(&repo, &rel_path, staged).await.map_err(|e| e.to_string());
-        let _ = tx.send(AsyncMessage::GitDiffReady { path, rel_path, staged, result });
+        let _ = tx.send(AsyncMessage::GitDiffReady { session, path, rel_path, staged, result });
         if let Some(cb) = &repaint {
             cb();
         }

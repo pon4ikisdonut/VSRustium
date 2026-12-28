@@ -1,5 +1,5 @@
 //! Capture a real workbench frame without taking a screenshot of the user's desktop.
-//! Run with: cargo run -p vsr-app --example workbench_snapshot -- output.png [view] [width] [height]
+//! Usage: cargo run -p vsr-app --example workbench_snapshot -- output.png [view] [width] [height] [zoom] [workspace]
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
@@ -59,17 +59,62 @@ fn main() -> anyhow::Result<()> {
     let view = args.next().unwrap_or_else(|| "editor".to_owned());
     let width: f32 = args.next().and_then(|v| v.parse().ok()).unwrap_or(1360.);
     let height: f32 = args.next().and_then(|v| v.parse().ok()).unwrap_or(840.);
-    let root = std::env::current_dir()?;
-    let mut state = VsrAppState::new(Some(root.clone()), LogBuffer::default())?;
+    let zoom = args.next().map(|v| v.parse::<f32>()).transpose()?.unwrap_or(1.0);
+    anyhow::ensure!((0.5..=3.0).contains(&zoom), "Zoom must be between 0.5 and 3");
+    let workspace = args.next().map(PathBuf::from).unwrap_or(std::env::current_dir()?);
+    let temp = tempfile::tempdir()?;
+    let paths = vsr_core::AppPaths::from_root_dirs(
+        temp.path().join("config"),
+        temp.path().join("data"),
+        temp.path().join("cache"),
+    );
+    let mut state = VsrAppState::new_with_paths(Some(workspace), LogBuffer::default(), paths)?;
+    let root =
+        state.workspace_root.clone().ok_or_else(|| anyhow::anyhow!("Missing workspace root"))?;
     if view != "welcome" {
-        state.open_file(&root.join("Cargo.toml"));
-        state.open_file(&root.join("crates/vsr-app/src/main.rs"));
+        for name in ["Cargo.toml", "src/main.rs", "crates/vsr-app/src/main.rs"] {
+            let file = root.join(name);
+            if file.is_file() {
+                state.open_file(&file);
+            }
+        }
     }
     match view.as_str() {
         "search" => state.active_view = ActivityView::Search,
         "scm" => state.active_view = ActivityView::SourceControl,
         "debug" => state.active_view = ActivityView::Debug,
         "extensions" => state.active_view = ActivityView::Extensions,
+        "testing" => state.active_view = ActivityView::Testing,
+        "shortcuts" => vsr_app::actions::execute_command(
+            &mut state,
+            &egui::Context::default(),
+            "workbench.action.openGlobalKeybindings",
+        ),
+        "profiles" => vsr_app::actions::open_overlay(&mut state, vsr_app::state::Overlay::Profiles),
+        "split" => {
+            // Give both source files room on a laptop-sized display.
+            state.sidebar_visible = false;
+            state.settings.editor_word_wrap = vsr_config::WordWrap::On;
+            state.settings.editor_minimap_enabled = false;
+            let main = root.join("crates/vsr-app/src/main.rs");
+            let groups = root.join("crates/vsr-app/src/state/split.rs");
+            anyhow::ensure!(
+                main.is_file() && groups.is_file(),
+                "Run the split view from the VSRustium checkout"
+            );
+            state.open_file_at(&main, 43, 21);
+            vsr_app::actions::execute_command(
+                &mut state,
+                &egui::Context::default(),
+                "workbench.action.focusSecondEditorGroup",
+            );
+            state.open_file_at(&groups, 25, 9);
+        }
+        "sticky" => {
+            let main = root.join("crates/vsr-app/src/main.rs");
+            anyhow::ensure!(main.is_file(), "Run the sticky view from the VSRustium checkout");
+            state.open_file_at(&main, 43, 21);
+        }
         "panel" => state.panel_visible = true,
         "find" => {
             state.find_bar.open = true;
@@ -93,6 +138,7 @@ fn main() -> anyhow::Result<()> {
         "VSRustium Preview",
         options,
         Box::new(move |cc| {
+            cc.egui_ctx.set_zoom_factor(zoom);
             Ok(Box::new(Snapshot {
                 app: VsrApp::new(cc, state),
                 path,

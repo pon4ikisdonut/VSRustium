@@ -1,159 +1,245 @@
-//! Opt-in local test discovery and execution. Both discovery providers execute project code.
-use crate::state::{Overlay, VsrAppState};
-use std::collections::BTreeMap;
-use std::path::{Path, PathBuf};
-use std::process::Stdio;
-use std::sync::{Arc, Mutex};
-use tokio::io::{AsyncRead, AsyncReadExt};
-use tokio::process::Command;
-use tokio::sync::oneshot;
+//! Test Explorer. Executing project code requires trust in the active folder.
+pub(crate) mod adapter;
+mod auto;
+mod cargo;
+mod coverage;
+mod debug;
+mod runner;
+#[cfg(test)]
+mod tests;
+mod tree;
 
-const PYTHON: &str = r#"
-import sys,unittest
-def cases(suite):
-    for case in suite:
-        if isinstance(case,unittest.TestSuite):
-            yield from cases(case)
-        else:
-            yield case
-loader=unittest.TestLoader()
-suite=loader.discover('.')
-if loader.errors:
-    sys.exit('\n'.join(loader.errors))
-if sys.argv[1]=='list':
-    for case in cases(suite):
-        print('VSR:list:'+case.id())
-    sys.exit()
-if sys.argv[1]=='one':
-    suite=unittest.TestSuite(case for case in cases(suite) if case.id()==sys.argv[2])
-    if not suite.countTestCases():
-        sys.exit('Test not found. Discover again.')
-class Results(unittest.TextTestResult):
-    def stopTest(self,test):
-        super().stopTest(test)
-        status='failed' if any(t is test for t,_ in self.errors+self.failures) or test in self.unexpectedSuccesses else 'skipped' if any(t is test for t,_ in self.skipped+self.expectedFailures) else 'passed'
-        print('\nVSR:'+status+':'+test.id(),flush=True)
-result=unittest.TextTestRunner(verbosity=2,resultclass=Results).run(suite)
-sys.exit(not result.wasSuccessful())
-"#;
+use crate::state::{Overlay, TabContent, VsrAppState};
+use crate::ui::icons;
+pub(crate) use auto::Watch;
+use egui::{Button, Context, ScrollArea, Ui};
+use runner::{Report, Runner};
+use serde::Deserialize;
+use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use tokio::sync::oneshot;
+use tree::Tree;
+use vsr_core::{Diagnostic, DiagnosticSeverity, NotificationLevel, Position, Range};
+
+const TEST_SOURCE: &str = "VSRustium Test Explorer";
+type Cases = BTreeMap<TestId, Case>;
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+enum Target {
+    Cargo(Arc<cargo::CargoTarget>),
+    Python,
+    Node { file: Arc<str>, suite: Arc<[String]> },
+    Extension { controller: Arc<str>, parents: Arc<[String]> },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+struct TestId {
+    target: Target,
+    name: Arc<str>,
+}
 
 #[derive(Clone, Copy, PartialEq, Default)]
 enum Provider {
     #[default]
     Rust,
     Python,
+    Pytest,
+    Node,
+    Extension,
+}
+
+impl Provider {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Rust => "Rust · Cargo",
+            Self::Python => "Python · unittest",
+            Self::Pytest => "Python · pytest",
+            Self::Node => "JS / TS · node:test",
+            Self::Extension => "Extension adapter",
+        }
+    }
+
+    fn uses_python(self) -> bool {
+        matches!(self, Self::Python | Self::Pytest)
+    }
 }
 
 #[derive(Clone)]
 enum Action {
     Discover,
     All,
-    One(String),
+    Selected(Vec<TestId>),
+    Coverage(Arc<coverage::Selection>),
 }
 
-impl Provider {
-    fn command(self, action: &Action) -> Command {
-        match self {
-            Self::Rust => {
-                let mut cmd = Command::new("cargo");
-                cmd.args(["test", "--workspace", "--color", "never", "--"]);
-                match action {
-                    Action::Discover => cmd.arg("--list"),
-                    Action::All => cmd.arg("--show-output"),
-                    Action::One(name) => cmd.args(["--exact", "--", name]),
-                };
-                cmd
+#[derive(Debug, Clone, Copy, Default, PartialEq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+enum Status {
+    #[default]
+    Ready,
+    Passed,
+    Failed,
+    Skipped,
+    #[serde(skip)]
+    Missing,
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
+struct Source {
+    path: PathBuf,
+    line: usize,
+}
+
+impl Source {
+    fn validate(&mut self, root: &Path, cache: &mut HashMap<PathBuf, Option<PathBuf>>) -> bool {
+        if self.line == 0 || self.line > i32::MAX as usize {
+            return false;
+        }
+        let path = cache.entry(self.path.clone()).or_insert_with(|| {
+            let path = root.join(&self.path);
+            if !path.starts_with(root)
+                || path.components().any(|c| c == std::path::Component::ParentDir)
+            {
+                return None;
             }
-            Self::Python => {
-                let mut cmd = Command::new(if cfg!(windows) { "python" } else { "python3" });
-                cmd.args(["-u", "-c", PYTHON]);
-                match action {
-                    Action::Discover => cmd.arg("list"),
-                    Action::All => cmd.arg("all"),
-                    Action::One(name) => cmd.args(["one", name]),
-                };
-                cmd
+            let path = path.canonicalize().ok()?;
+            (path.starts_with(root) && path.is_file()).then_some(path)
+        });
+        let Some(path) = path else { return false };
+        self.path.clone_from(path);
+        true
+    }
+
+    fn open(&self, state: &mut VsrAppState) {
+        if self.path.canonicalize().as_ref().ok() == Some(&self.path) && self.path.is_file() {
+            state.open_file_at(&self.path, self.line, 1);
+        } else {
+            state.toast(NotificationLevel::Warning, "Test source changed. Discover again.");
+        }
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct Failure {
+    message: String,
+    source: Option<Source>,
+}
+
+#[derive(Default, Debug, Deserialize)]
+struct Case {
+    status: Status,
+    source: Option<Source>,
+    failure: Option<Failure>,
+    // Only the local reader may associate results with scanned source bytes.
+    #[serde(skip)]
+    node_revision: Option<Arc<[u8; 32]>>,
+    // At least two runtime results share this exact file, suite and name.
+    #[serde(skip)]
+    node_duplicate: bool,
+    // Stable extension IDs are independent of these display labels.
+    #[serde(skip)]
+    adapter_labels: Option<Arc<[String]>>,
+}
+
+impl Case {
+    fn label<'a>(&'a self, id: &'a TestId) -> &'a str {
+        self.adapter_labels
+            .as_ref()
+            .and_then(|names| names.last())
+            .map_or(id.name.as_ref(), String::as_str)
+    }
+
+    fn group_label<'a>(&'a self, depth: usize, fallback: &'a str) -> &'a str {
+        self.adapter_labels
+            .as_ref()
+            .and_then(|names| names.get(depth))
+            .map_or(fallback, String::as_str)
+    }
+
+    fn validate_sources(&mut self, root: &Path, cache: &mut HashMap<PathBuf, Option<PathBuf>>) {
+        if self.source.as_mut().is_some_and(|s| !s.validate(root, cache)) {
+            self.source = None;
+        }
+        if let Some(error) = &mut self.failure {
+            if error.source.as_mut().is_some_and(|s| !s.validate(root, cache)) {
+                error.source = None;
             }
         }
     }
 
-    fn result(self, line: &str, discover: bool) -> Option<(&str, &'static str)> {
-        let (name, status) = match self {
-            Self::Rust if discover => (line.strip_suffix(": test")?, "ready"),
-            Self::Rust => line.strip_prefix("test ")?.rsplit_once(" ... ")?,
-            Self::Python => {
-                let (status, name) = line.strip_prefix("VSR:")?.split_once(':')?;
-                if discover != (status == "list") {
-                    return None;
-                }
-                (name, status)
+    fn failed_at(&self) -> Option<&Source> {
+        if self.status != Status::Failed {
+            return None;
+        }
+        self.failure.as_ref().and_then(|f| f.source.as_ref()).or(self.source.as_ref())
+    }
+}
+
+/// Incoming language-server batches replace only language-server diagnostics.
+pub(crate) fn merge_diagnostics(
+    previous: Option<&Vec<Diagnostic>>,
+    mut incoming: Vec<Diagnostic>,
+) -> Vec<Diagnostic> {
+    incoming.extend(
+        previous
+            .into_iter()
+            .flatten()
+            .filter(|d| d.source.as_deref() == Some(TEST_SOURCE))
+            .cloned(),
+    );
+    incoming
+}
+
+fn publish_diagnostics(state: &mut VsrAppState, tests: &Cases) {
+    let mut failures = HashMap::<_, Vec<Diagnostic>>::new();
+    for (id, case) in tests {
+        let Some(source) = case.failed_at() else { continue };
+        let row = source.line - 1;
+        let message = case.failure.as_ref().map_or("Test failed", |f| &f.message);
+        let prefix = match &id.target {
+            Target::Cargo(t) => format!("{} · ", t.label()),
+            Target::Node { suite, .. } if !suite.is_empty() => format!("{} · ", suite.join(" › ")),
+            Target::Extension { controller, .. } => {
+                format!("{} · ", case.group_label(0, controller))
             }
+            _ => String::new(),
         };
-        let status = match status {
-            "list" | "ready" => "Ready",
-            "ok" | "passed" => "Passed",
-            "FAILED" | "failed" => "Failed",
-            "skipped" | "ignored" => "Skipped",
-            _ if status.starts_with("ignored, ") => "Skipped",
-            _ => return None,
-        };
-        (!name.is_empty()).then_some((name, status))
+        let diagnostic = Diagnostic::new(
+            Range::new(Position::new(row, 0), Position::new(row, 1)),
+            DiagnosticSeverity::Error,
+            format!("{prefix}{}: {message}", case.label(id)),
+        )
+        .with_source(TEST_SOURCE);
+        failures.entry(source.path.clone()).or_default().push(diagnostic);
+    }
+    for tab in &mut state.tabs {
+        let TabContent::Editor(doc) = &mut tab.content else { continue };
+        let Some(path) = &doc.path else { continue };
+        if failures.contains_key(path)
+            || doc.diagnostics.iter().any(|d| d.source.as_deref() == Some(TEST_SOURCE))
+        {
+            let mut next = doc.diagnostics.clone();
+            next.retain(|d| d.source.as_deref() != Some(TEST_SOURCE));
+            next.extend(failures.get(path).into_iter().flatten().cloned());
+            doc.set_diagnostics(next);
+        }
+    }
+    state.workspace_diagnostics.retain(|_, diagnostics| {
+        let empty = diagnostics.is_empty();
+        diagnostics.retain(|d| d.source.as_deref() != Some(TEST_SOURCE));
+        empty || !diagnostics.is_empty()
+    });
+    for (path, diagnostics) in failures {
+        state.workspace_diagnostics.entry(path).or_default().extend(diagnostics);
     }
 }
 
-const CAP: usize = 512 * 1024;
-async fn drain(mut stream: impl AsyncRead + Unpin) -> std::io::Result<String> {
-    let mut buf = [0; 8192];
-    let mut bytes = Vec::new();
-    let mut truncated = false;
-    loop {
-        let n = stream.read(&mut buf).await?;
-        if n == 0 {
-            break;
-        }
-        let keep = n.min(CAP - bytes.len());
-        bytes.extend_from_slice(&buf[..keep]);
-        truncated |= keep < n;
-    }
-    let mut result = String::from_utf8_lossy(&bytes).into_owned();
-    if truncated {
-        result.push_str("\nOutput truncated. Some test results may be missing.");
-    }
-    Ok(result)
-}
-
-async fn execute(
-    mut cmd: Command,
-    root: &Path,
-    mut cancel: oneshot::Receiver<()>,
-) -> std::io::Result<(&'static str, String)> {
-    cmd.current_dir(root)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .kill_on_drop(true);
-    #[cfg(unix)]
-    cmd.process_group(0);
-    let mut child = cmd.spawn()?;
-    let stdout = child.stdout.take().unwrap();
-    let stderr = child.stderr.take().unwrap();
-    let wait = async {
-        let (exit, out, err) = tokio::try_join!(child.wait(), drain(stdout), drain(stderr))?;
-        Ok((if exit.success() { "Finished" } else { "Failed" }, format!("{out}\n{err}")))
-    };
-    tokio::select! {
-        result=wait=>result,
-        _=&mut cancel=>{
-            if let Some(pid)=child.id(){
-                #[cfg(unix)]
-                let _=Command::new("/bin/kill").args(["-KILL","--",&format!("-{pid}")]).status().await;
-                #[cfg(windows)]
-                let _=Command::new("taskkill").args(["/T","/F","/PID",&pid.to_string()]).status().await;
-            }
-            let _=child.kill().await;
-            Ok(("Cancelled",String::new()))
-        }
-    }
+struct Pending {
+    action: Action,
+    changed: bool,
+    result: oneshot::Receiver<Report>,
+    cancel: Option<oneshot::Sender<()>>,
 }
 
 #[derive(Default)]
@@ -162,126 +248,291 @@ struct Explorer {
     provider: Provider,
     trusted: bool,
     in_container: bool,
-    filter: String,
-    tests: BTreeMap<String, &'static str>,
-    selected: Option<String>,
+    route: Option<crate::containers::Route>,
+    python: String,
+    tests: Cases,
+    tree: Tree,
     last: Option<Action>,
     status: &'static str,
     output: String,
-    cancel: Option<oneshot::Sender<()>>,
-    result: Option<oneshot::Receiver<(&'static str, String)>>,
+    lines: Vec<std::ops::Range<usize>>,
+    history: VecDeque<String>,
+    pending: Option<Pending>,
+    auto: auto::Auto,
+    debug_review: Option<debug::Review>,
+    coverage: coverage::Panel,
+    adapter: adapter::Binding,
 }
 
 impl Explorer {
-    fn start(&mut self, app: &VsrAppState, ctx: &egui::Context, action: Action) {
-        if !self.trusted || self.result.is_some() || app.active_root() != Some(&self.root) {
-            return;
-        }
-        let cmd = self.provider.command(&action);
-        let cmd = if self.in_container {
-            let mut inside = Command::new("devcontainer");
-            inside.arg("exec").arg("--workspace-folder").arg(&self.root);
-            let cli = cmd.as_std();
-            inside
-                .arg(if matches!(self.provider, Provider::Python) { "python3" } else { "cargo" })
-                .args(cli.get_args());
-            inside
-        } else {
-            cmd
-        };
-        match &action {
-            Action::Discover => {
-                self.selected = None;
-                self.tests.clear();
-            }
-            Action::All => self.tests.values_mut().for_each(|s| *s = "Ready"),
-            Action::One(name) => {
-                self.tests.insert(name.clone(), "Ready");
-            }
-        }
-        let (cancel, rx) = oneshot::channel();
-        let (tx, result) = oneshot::channel();
-        self.cancel = Some(cancel);
-        self.result = Some(result);
-        self.status =
-            if matches!(action, Action::Discover) { "Discovering…" } else { "Running…" };
-        self.last = Some(action);
-        self.output.clear();
-        let root = self.root.clone();
-        let ctx = ctx.clone();
-        app.runtime.spawn(async move {
-            let report = execute(cmd, &root, rx)
-                .await
-                .unwrap_or_else(|e| ("Could not run tests", e.to_string()));
-            let _ = tx.send(report);
-            ctx.request_repaint();
-        });
-    }
-
-    fn poll(&mut self) {
-        let Some(result) = &mut self.result else {
-            return;
-        };
-        let (status, output) = match result.try_recv() {
-            Ok(reply) => reply,
-            Err(oneshot::error::TryRecvError::Empty) => return,
-            Err(_) => ("Worker stopped", String::new()),
-        };
-        self.result = None;
-        self.cancel = None;
-        self.status = status;
-        self.output = output;
-        let discover = matches!(self.last, Some(Action::Discover));
-        for line in self.output.lines() {
-            if let Some((name, result)) = self.provider.result(line, discover) {
-                let row = self.tests.entry(name.to_owned()).or_insert(result);
-                if *row != "Failed" {
-                    *row = result;
-                }
-            }
-        }
-        if let Some(Action::One(name)) = &self.last {
-            if self.tests.get(name) == Some(&"Ready") {
-                self.tests.insert(name.clone(), "No result");
-            }
+    fn new(root: PathBuf) -> Self {
+        Self {
+            root,
+            python: if cfg!(windows) { "python" } else { "python3" }.into(),
+            ..Self::default()
         }
     }
 
     fn stop(&mut self) {
-        if let Some(cancel) = self.cancel.take() {
+        self.auto.pause();
+        self.debug_review = None;
+        if let Some(cancel) = self.pending.as_mut().and_then(|p| p.cancel.take()) {
+            self.status = "Cancelling…";
             let _ = cancel.send(());
         }
     }
+
+    fn route<'a>(&self, state: &'a VsrAppState) -> Option<&'a crate::containers::Route> {
+        state.container_shell.as_ref().filter(|r| self.in_container && r.root == self.root)
+    }
+
+    fn reset_if_changed(&mut self, state: &mut VsrAppState) {
+        if state.active_root().map_or(!self.root.as_os_str().is_empty(), |root| *root != self.root)
+        {
+            self.stop();
+            let mut next = Self::new(state.active_root().cloned().unwrap_or_default());
+            next.auto.enabled = self.auto.enabled;
+            if self.provider == Provider::Node {
+                next.provider = Provider::Node;
+                next.in_container = self.in_container;
+                next.route = next.route(state).cloned();
+            } else if self.provider == Provider::Extension {
+                next.provider = Provider::Extension;
+            }
+            *self = next;
+            publish_diagnostics(state, &self.tests);
+        } else if self.adapter.revoked(state) {
+            self.stop();
+            *self = Self {
+                provider: Provider::Extension,
+                status: "Extension stopped or changed. Choose an adapter again.",
+                ..Self::new(self.root.clone())
+            };
+            publish_diagnostics(state, &self.tests);
+        } else if self.route.as_ref() != self.route(state) {
+            self.stop();
+            self.coverage.clear_generated();
+            *self = Self {
+                root: self.root.clone(),
+                provider: self.provider,
+                in_container: self.in_container,
+                route: self.route(state).cloned(),
+                python: std::mem::take(&mut self.python),
+                auto: auto::Auto::new(self.auto.enabled),
+                coverage: std::mem::take(&mut self.coverage),
+                ..Self::default()
+            };
+            publish_diagnostics(state, &self.tests);
+        }
+    }
+
+    fn can_start(&self) -> bool {
+        self.trusted
+            && self.pending.is_none()
+            && (!self.provider.uses_python() || self.in_container || !self.python.trim().is_empty())
+    }
+
+    fn start(&mut self, app: &VsrAppState, ctx: &Context, action: Action) {
+        if self.provider == Provider::Extension {
+            return;
+        }
+        // Keep the untrusted path separate from every executable runner.
+        if self.provider == Provider::Node && matches!(action, Action::Discover) {
+            self.discover_local(app, ctx);
+            return;
+        }
+        if !self.can_start()
+            || app.active_root() != Some(&self.root)
+            || self.route.as_ref() != self.route(app)
+        {
+            return;
+        }
+        if let (Provider::Node, Action::Selected(ids)) = (self.provider, &action) {
+            if let Err(message) = runner::node::validate_known(ids, &self.tests) {
+                self.status = message;
+                return;
+            }
+        }
+        if let Action::Coverage(selection) = &action {
+            if !selection.current(self, app) {
+                self.status = "Coverage selection changed. Select the tests again.";
+                return;
+            }
+            self.coverage = coverage::Panel::default();
+        } else {
+            self.coverage.clear_generated();
+        }
+        self.auto.pause();
+        self.debug_review = None;
+        let runner = Runner {
+            root: self.root.clone(),
+            provider: self.provider,
+            in_container: self.in_container,
+            route: self.route.clone(),
+            python: self.python.clone(),
+        };
+        let (cancel, rx) = oneshot::channel();
+        let (tx, result) = oneshot::channel();
+        self.status = match action {
+            Action::Discover => "Discovering…",
+            Action::Coverage(_) => "Running with coverage…",
+            _ => "Running…",
+        };
+        self.pending =
+            Some(Pending { action: action.clone(), changed: false, result, cancel: Some(cancel) });
+        self.output.clear();
+        self.lines.clear();
+        let ctx = ctx.clone();
+        app.runtime.spawn(async move {
+            let _ = tx.send(runner.run(action, rx).await);
+            ctx.request_repaint();
+        });
+    }
+
+    fn poll(&mut self, state: &mut VsrAppState) {
+        self.reset_if_changed(state);
+        debug::discard_stale(self, state);
+        self.coverage.poll();
+        let Some(mut pending) = self.pending.take() else { return };
+        match pending.result.try_recv() {
+            Ok(report) => {
+                if pending.changed && matches!(pending.action, Action::Discover) {
+                    self.status = "Files changed during discovery";
+                    return;
+                }
+                // A reply can already be queued when Cancel reaches the UI.
+                // Never publish its history, diagnostics or last selection.
+                if pending.cancel.is_none() {
+                    self.status =
+                        if pending.changed && matches!(pending.action, Action::Coverage(_)) {
+                            "Coverage target changed. Discover again."
+                        } else {
+                            "Cancelled"
+                        };
+                    return;
+                }
+                if self.provider == Provider::Extension && pending.changed {
+                    self.status = "Adapter sources changed. Discover again.";
+                    return;
+                }
+                if let Action::Coverage(selection) = &pending.action {
+                    if pending.changed || !selection.current(self, state) {
+                        self.status = "Coverage target changed. Discover again.";
+                        return;
+                    }
+                }
+                if !pending.changed
+                    && matches!(pending.action, Action::Discover | Action::All)
+                    && !matches!(report.status, "Cancelled" | "Could not run tests")
+                {
+                    self.auto.fresh();
+                }
+                self.receive(pending.action, report);
+                publish_diagnostics(state, &self.tests);
+            }
+            Err(oneshot::error::TryRecvError::Empty) => self.pending = Some(pending),
+            Err(_) if pending.cancel.is_none() => self.status = "Cancelled",
+            Err(_) => self.status = "Worker stopped",
+        }
+    }
+
+    fn receive(&mut self, action: Action, mut report: Report) {
+        if matches!(action, Action::Coverage(_)) && report.status != "Cancelled" {
+            self.coverage.generated(report.coverage.take(), &report.output);
+        }
+        self.status = report.status;
+        self.output = report.output;
+        self.lines.clear();
+        let mut start = 0;
+        for line in self.output.split_inclusive('\n').take(50_000) {
+            let end = start + line.trim_end_matches(['\r', '\n']).len();
+            self.lines.push(start..end);
+            start += line.len();
+        }
+        if self.status == "Cancelled" || self.status == "Could not run tests" {
+            return;
+        }
+        if !matches!(action, Action::Discover) {
+            let count = |status| report.tests.values().filter(|case| case.status == status).count();
+            self.history.push_front(format!(
+                "{} · {} passed, {} failed, {} skipped · {}",
+                chrono::Local::now().format("%H:%M:%S"),
+                count(Status::Passed),
+                count(Status::Failed),
+                count(Status::Skipped),
+                self.status
+            ));
+            self.history.truncate(8);
+        }
+        if self.provider == Provider::Extension && matches!(action, Action::Discover) {
+            self.adapter.index = report.adapter_index;
+            if matches!(&self.last, Some(Action::Selected(ids)) if ids.iter().any(|id| !report.tests.contains_key(id)))
+            {
+                self.last = None;
+            }
+        }
+        let selected = match action {
+            Action::Selected(ids) => Some(ids),
+            Action::Coverage(selection) => Some(selection.ids.clone()),
+            Action::All => {
+                self.last = Some(Action::All);
+                None
+            }
+            Action::Discover => None,
+        };
+        if let Some(ids) = selected {
+            for id in &ids {
+                let mut case = report
+                    .tests
+                    .remove(id)
+                    .unwrap_or_else(|| Case { status: Status::Missing, ..Case::default() });
+                if case.source.is_none() {
+                    case.source = self.tests.get(id).and_then(|old| old.source.clone());
+                }
+                self.tests.insert(id.clone(), case);
+            }
+            // Rerun repeats the IDs. Only the explicit coverage action measures them.
+            self.last = Some(Action::Selected(ids));
+        } else {
+            self.tests = report.tests;
+        }
+        self.tree.rebuild(self.provider, &self.tests);
+    }
 }
 
-pub(crate) fn sidebar(state: &mut VsrAppState, ui: &mut egui::Ui) {
+/// Continue polling while the user is in the editor. Switching folders revokes trust
+/// and drops the old receiver before any stale result can publish diagnostics.
+pub(crate) fn poll(state: &mut VsrAppState, ctx: &Context) {
+    let id = egui::Id::new("test-explorer");
+    if let Some(stored) = ctx.data(|d| d.get_temp::<Arc<Mutex<Explorer>>>(id)) {
+        let mut model = stored.lock().unwrap_or_else(|e| e.into_inner());
+        if !auto::visible(state) {
+            model.auto.pause();
+        }
+        model.poll(state);
+    }
+}
+
+pub(crate) fn sidebar(state: &mut VsrAppState, ui: &mut Ui) {
     let ctx = ui.ctx().clone();
     render(state, &ctx, Some(ui));
 }
 
-pub(crate) fn show(state: &mut VsrAppState, ctx: &egui::Context) {
+pub(crate) fn show(state: &mut VsrAppState, ctx: &Context) {
     render(state, ctx, None);
 }
-fn render(state: &mut VsrAppState, ctx: &egui::Context, panel: Option<&mut egui::Ui>) {
+
+fn render(state: &mut VsrAppState, ctx: &Context, panel: Option<&mut Ui>) {
     let id = egui::Id::new("test-explorer");
     let stored = ctx.data_mut(|d| d.get_temp_mut_or_default::<Arc<Mutex<Explorer>>>(id).clone());
+    state.test_watch.observe(&stored);
     let mut model = stored.lock().unwrap_or_else(|e| e.into_inner());
-    if state.active_root() != Some(&model.root) {
-        model.stop();
-        *model = Explorer {
-            root: state.active_root().cloned().unwrap_or_default(),
-            ..Explorer::default()
-        };
-    }
-    model.poll();
+    model.poll(state);
     if let Some(ui) = panel {
-        let close = egui::ScrollArea::vertical()
+        let close = ScrollArea::vertical()
             .id_salt("testing-side")
             .show(ui, |ui| {
-                egui::Frame::new()
-                    .inner_margin(8.)
-                    .show(ui, |ui| draw(ui, state, ctx, &mut model))
-                    .inner
+                egui::Frame::new().inner_margin(8.).show(ui, |ui| draw(ui, state, &mut model)).inner
             })
             .inner;
         if close {
@@ -292,8 +543,11 @@ fn render(state: &mut VsrAppState, ctx: &egui::Context, panel: Option<&mut egui:
         return;
     }
     let dialog = egui::Modal::new(id).show(ctx, |ui| {
-        ui.set_width((ctx.screen_rect().width() - 70.).clamp(240., 960.));
-        draw(ui, state, ctx, &mut model)
+        ui.set_width((ctx.screen_rect().width() - 70.).clamp(240., 900.));
+        ScrollArea::vertical()
+            .max_height((ctx.screen_rect().height() - 64.).max(180.))
+            .show(ui, |ui| draw(ui, state, &mut model))
+            .inner
     });
     if dialog.inner || dialog.should_close() {
         model.stop();
@@ -302,187 +556,253 @@ fn render(state: &mut VsrAppState, ctx: &egui::Context, panel: Option<&mut egui:
     }
 }
 
-fn draw(ui: &mut egui::Ui, state: &VsrAppState, ctx: &egui::Context, model: &mut Explorer) -> bool {
+fn settings(ui: &mut Ui, state: &mut VsrAppState, model: &mut Explorer) {
+    let label = state
+        .folders
+        .iter()
+        .find(|(path, _)| path == &model.root)
+        .map(|(_, name)| name.as_str())
+        .or_else(|| model.root.file_name()?.to_str())
+        .unwrap_or("Workspace");
+    let path = crate::tasks::variables::command_path(&model.root)
+        .unwrap_or_else(|_| model.root.to_string_lossy());
+    ui.add(egui::Label::new(egui::RichText::new(label).strong()).truncate())
+        .on_hover_text(path.as_ref());
+    ui.add_enabled_ui(model.pending.is_none(), |ui| {
+        let mut provider = model.provider;
+        egui::ComboBox::from_id_salt("test-profile")
+            .selected_text(provider.label())
+            .width(ui.available_width().min(300.))
+            .show_ui(ui, |ui| {
+                for item in [Provider::Rust, Provider::Python, Provider::Pytest, Provider::Node, Provider::Extension] {
+                    ui.selectable_value(&mut provider, item, item.label());
+                }
+            });
+        let mut changed = provider != model.provider;
+        if provider == Provider::Extension {
+            model.in_container = false;
+        } else {
+            changed |= ui.checkbox(&mut model.in_container, "Run in Dev Container").changed();
+        }
+        if provider.uses_python() && !model.in_container {
+            changed |= ui
+                .add(
+                    egui::TextEdit::singleline(&mut model.python)
+                        .hint_text("Python executable")
+                        .desired_width(ui.available_width().min(480.)),
+                )
+                .on_hover_text("Python executable or virtual environment interpreter")
+                .changed();
+        }
+        if changed {
+            model.coverage.clear_generated();
+            *model = Explorer {
+                root: model.root.clone(),
+                provider,
+                in_container: model.in_container,
+                route: model.route(state).cloned(),
+                python: std::mem::take(&mut model.python),
+                auto: auto::Auto::new(model.auto.enabled),
+                coverage: std::mem::take(&mut model.coverage),
+                ..Explorer::default()
+            };
+            publish_diagnostics(state, &model.tests);
+        }
+        if provider == Provider::Extension {
+            adapter::settings(ui, state, model);
+            return;
+        }
+        if let Some(route) = &model.route {
+            ui.label(format!("Container {:.12}", route.id)).on_hover_text(&route.id);
+        } else if model.in_container {
+            ui.label("Use the existing Dev Container for this folder.");
+        }
+        if provider == Provider::Node {
+            ui.weak("Discover reads saved files locally. Running tests requires Node.js 22.18+. Run All includes generated tests.")
+                .on_hover_text("Use the built-in node:test module. TypeScript needs erasable types and type stripping enabled.");
+            ui.checkbox(&mut model.trusted, "I trust this folder. Running tests executes project code.");
+        } else {
+            ui.checkbox(
+                &mut model.trusted,
+                "I trust this folder. Discovery and tests run project code.",
+            );
+        }
+    });
+}
+
+fn actions(ui: &mut Ui, state: &mut VsrAppState, model: &mut Explorer) {
+    let extension = model.provider == Provider::Extension;
+    let enabled = model.can_start() && (!extension || adapter::can_run(model, state));
+    let mut action = None;
+    ui.horizontal_wrapped(|ui| {
+        let discover = if model.provider == Provider::Node {
+            model.can_discover_local(state)
+        } else if extension {
+            adapter::can_discover(model, state)
+        } else {
+            enabled
+        };
+        if ui.add_enabled(discover, Button::new("Discover")).clicked() {
+            action = Some(Action::Discover);
+        }
+        if ui.add_enabled(enabled, Button::new("Run All")).clicked() {
+            action = Some(Action::All);
+        }
+        let group = model.tree.has_selection() && model.tree.selected_test().is_none();
+        let label = if group { "Run Group" } else { "Run Selected" };
+        if ui
+            .add_enabled(enabled && model.tree.has_selection(), Button::new(label))
+            .on_hover_text("Run the selected test or the matching tests in the selected group")
+            .clicked()
+        {
+            action = Some(Action::Selected(model.tree.selected_ids()));
+        }
+        let eligibility = coverage::eligible(model, state);
+        if ui
+            .add_enabled(eligibility.is_ok(), Button::new("Run with Coverage"))
+            .on_disabled_hover_text(eligibility.err().unwrap_or_default())
+            .on_hover_text(if extension {
+                "Run the selected test or filtered group with the extension’s coverage profile."
+            } else if model.provider == Provider::Node {
+                "Run the selected saved tests once with Node.js line coverage. Node may exclude the test file itself."
+            } else {
+                "Run the selected local Python test or filtered group with coverage.py"
+            })
+            .clicked()
+        {
+            match coverage::Selection::capture(model, state) {
+                Ok(selection) => action = Some(Action::Coverage(Arc::new(selection))),
+                Err(error) => model.status = error,
+            }
+        }
+        if ui.add_enabled(enabled && model.last.is_some(), Button::new("Rerun")).clicked() {
+            action = model.last.clone();
+        }
+        if ui
+            .add_enabled(enabled && !model.tree.failed.is_empty(), Button::new("Rerun Failed"))
+            .on_hover_text("Rerun every failed test, including filtered tests")
+            .clicked()
+        {
+            action = Some(Action::Selected(model.tree.failed.clone()));
+        }
+        let cancel = if extension { "Cancel & Stop Host" } else { "Cancel" };
+        if model.pending.is_some() && ui.button(cancel).clicked() {
+            model.stop();
+        }
+        if !model.status.is_empty() {
+            ui.strong(model.status);
+        }
+    });
+    if let Some(action) = action {
+        if extension {
+            adapter::start(model, state, action);
+        } else {
+            model.start(state, ui.ctx(), action);
+        }
+    }
+}
+
+fn draw(ui: &mut Ui, state: &mut VsrAppState, model: &mut Explorer) -> bool {
     let close = ui
         .horizontal(|ui| {
-            ui.heading("Test Explorer");
-            ui.button("Close").clicked()
+            ui.label(
+                egui::RichText::new("TEST EXPLORER").size(11.).color(state.palette.side_bar_fg),
+            );
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                ui.add(
+                    Button::new(egui::RichText::new('\u{ea76}').font(icons::codicon_font(16.)))
+                        .frame(false),
+                )
+                .on_hover_text("Close Test Explorer")
+                .clicked()
+            })
+            .inner
         })
         .inner;
     if state.active_root().is_none() {
         ui.label("Open a workspace folder first.");
         return close;
     }
-    let busy = model.result.is_some();
-    let mut provider = model.provider;
-    ui.label(model.root.display().to_string());
-    ui.add_enabled_ui(!busy, |ui| {
-        ui.horizontal_wrapped(|ui| {
-            ui.selectable_value(&mut provider, Provider::Rust, "Rust · Cargo");
-            ui.selectable_value(&mut provider, Provider::Python, "Python · unittest");
-        });
-        if provider != model.provider {
-            *model = Explorer { root: model.root.clone(), provider, ..Explorer::default() };
-        }
-        if ui.checkbox(&mut model.in_container, "Run in Dev Container").changed() {
-            model.trusted = false;
-            model.selected = None;
-            model.tests.clear();
-            model.output.clear();
-            model.last = None;
-        }
-        ui.checkbox(
-            &mut model.trusted,
-            "I trust this folder. Discovery and tests run project code.",
-        );
-    });
-    let mut action = None;
-    ui.horizontal_wrapped(|ui| {
-        let enabled = model.trusted && !busy;
-        if ui.add_enabled(enabled, egui::Button::new("Discover")).clicked() {
-            action = Some(Action::Discover);
-        }
-        if ui.add_enabled(enabled, egui::Button::new("Run All")).clicked() {
-            action = Some(Action::All);
-        }
-        if ui
-            .add_enabled(enabled && model.selected.is_some(), egui::Button::new("Run Selected"))
-            .clicked()
-        {
-            action = model.selected.clone().map(Action::One);
-        }
-        if ui.add_enabled(enabled && model.last.is_some(), egui::Button::new("Rerun")).clicked() {
-            action = model.last.clone();
-        }
-        if ui.add_enabled(busy, egui::Button::new("Cancel")).clicked() {
-            model.stop();
-        }
-        ui.strong(model.status);
-    });
-    if let Some(action) = action {
-        model.start(state, ctx, action);
+    settings(ui, state, model);
+    actions(ui, state, model);
+    if !close {
+        model.auto_discovery(state, ui);
     }
-    ui.add(egui::TextEdit::singleline(&mut model.filter).hint_text("Filter tests"));
-    let filter = model.filter.to_lowercase();
-    let tests: Vec<_> = model
-        .tests
-        .iter()
-        .filter(|(name, _)| filter.is_empty() || name.to_lowercase().contains(&filter))
-        .collect();
-    let mut selected = None;
-    let height = ((ctx.screen_rect().height() - 300.) * 0.5).max(64.);
-    ui.label(format!("{} of {} tests", tests.len(), model.tests.len()));
-    egui::ScrollArea::vertical().id_salt("tests").max_height(height).show_rows(
-        ui,
-        ui.text_style_height(&egui::TextStyle::Body),
-        tests.len(),
-        |ui, range| {
-            for &(name, status) in &tests[range] {
-                if ui
-                    .add(
-                        egui::Button::new(format!("{status}   {name}"))
-                            .selected(model.selected.as_ref() == Some(name))
-                            .truncate(),
-                    )
-                    .on_hover_text(name)
-                    .clicked()
-                {
-                    selected = Some(name.clone());
+    let measuring = matches!(model.pending.as_ref().map(|p| &p.action), Some(Action::Coverage(_)));
+    let coverage_source = model.coverage.show(ui, state, &model.root, measuring);
+    if ui
+        .add_enabled(
+            !measuring,
+            egui::TextEdit::singleline(&mut model.tree.filter)
+                .hint_text("Filter tests")
+                .desired_width(ui.available_width()),
+        )
+        .changed()
+    {
+        model.tree.rebuild(model.provider, &model.tests);
+    }
+    let height = ((ui.ctx().screen_rect().height() - 330.) * 0.5).clamp(72., 480.);
+    ui.weak(format!(
+        "{} of {} tests · {} failed",
+        model.tree.matched,
+        model.tests.len(),
+        model.tree.failed.len()
+    ));
+    let mut open = ui
+        .add_enabled_ui(!measuring, |ui| model.tree.show(ui, &state.palette, &model.tests, height))
+        .inner
+        .or(coverage_source);
+    debug::show(ui, state, model);
+    if let Some(id) = model.tree.selected_test() {
+        let case = &model.tests[id];
+        ui.add(egui::Label::new(case.label(id)).truncate()).on_hover_text(id.name.as_ref());
+        if let Some(source) = &case.source {
+            if ui.link(format!("Go to Test · line {}", source.line)).clicked() {
+                open = Some(source.clone());
+            }
+        }
+        if let Some(error) = &case.failure {
+            ui.colored_label(state.palette.error_fg, &error.message);
+            if let Some(source) = &error.source {
+                if ui.link(format!("Go to Failure · line {}", source.line)).clicked() {
+                    open = Some(source.clone());
                 }
+            }
+        }
+    }
+    if let Some(source) = open {
+        source.open(state);
+        if state.overlay == Overlay::Testing {
+            state.overlay = Overlay::None;
+        }
+    }
+    ui.separator();
+    if !model.history.is_empty() {
+        ui.collapsing("Recent Test Runs", |ui| {
+            for summary in &model.history {
+                ui.label(summary);
+            }
+        });
+    }
+    ui.horizontal(|ui| {
+        ui.strong("Output");
+        if !model.output.is_empty() && ui.small_button("Copy").clicked() {
+            ui.ctx().copy_text(model.output.clone());
+        }
+    });
+    ScrollArea::both().id_salt("test-output").max_height(height).show_rows(
+        ui,
+        ui.text_style_height(&egui::TextStyle::Monospace),
+        model.lines.len(),
+        |ui, range| {
+            for line in &model.lines[range] {
+                let text = &model.output[line.clone()];
+                let end = vsr_syntax::floor_char_boundary(text, text.len().min(8192));
+                let label =
+                    if text.len() > end { format!("{}…", &text[..end]) } else { text.to_owned() };
+                ui.add(egui::Label::new(egui::RichText::new(label).monospace()).extend());
             }
         },
     );
-    if selected.is_some() {
-        model.selected = selected;
-    }
-    ui.separator();
-    ui.strong("Output");
-    egui::ScrollArea::both().id_salt("test-output").max_height(height).show(ui, |ui| {
-        ui.monospace(&model.output);
-    });
     close
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    #[test]
-    fn parses_test_names_and_statuses() {
-        assert_eq!(Provider::Rust.result("a::test: test", true), Some(("a::test", "Ready")));
-        assert_eq!(
-            Provider::Rust.result("test lib::case ... FAILED", false),
-            Some(("lib::case", "Failed"))
-        );
-        assert_eq!(
-            Provider::Python.result("VSR:passed:test.A.b", false),
-            Some(("test.A.b", "Passed"))
-        );
-        assert_eq!(Provider::Python.result("VSR:list:test.A.b", false), None);
-    }
-    #[tokio::test]
-    async fn python_discovery_and_selection() {
-        let dir = tempfile::tempdir().unwrap();
-        std::fs::write(dir.path().join("test_pair.py"),"import unittest\nclass Pair(unittest.TestCase):\n def test_ok(self): pass\n def test_bad(self): self.fail()\n").unwrap();
-        for (action, expected, marker) in [
-            (Action::Discover, "Finished", "VSR:list:test_pair.Pair.test_bad"),
-            (
-                Action::One("test_pair.Pair.test_ok".into()),
-                "Finished",
-                "VSR:passed:test_pair.Pair.test_ok",
-            ),
-            (Action::All, "Failed", "VSR:failed:test_pair.Pair.test_bad"),
-        ] {
-            let (_send, rx) = oneshot::channel();
-            let result = execute(Provider::Python.command(&action), dir.path(), rx).await;
-            if result.as_ref().is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound) {
-                return;
-            }
-            let (status, output) = result.unwrap();
-            assert_eq!(status, expected, "{output}");
-            assert!(output.contains(marker), "{output}");
-        }
-    }
-
-    #[cfg(unix)]
-    #[tokio::test]
-    async fn cancellation_returns_before_natural_exit() {
-        let (tx, rx) = oneshot::channel();
-        let mut command = Command::new("sleep");
-        command.arg("60");
-        tx.send(()).unwrap();
-        let result = tokio::time::timeout(
-            std::time::Duration::from_secs(5),
-            execute(command, Path::new("."), rx),
-        )
-        .await
-        .unwrap()
-        .unwrap();
-        assert_eq!(result.0, "Cancelled");
-    }
-    #[tokio::test]
-    async fn cargo_discovers_and_runs_exact_test() {
-        let dir = tempfile::tempdir().unwrap();
-        std::fs::create_dir(dir.path().join("src")).unwrap();
-        std::fs::write(
-            dir.path().join("Cargo.toml"),
-            "[package]\nname='test_fixture'\nversion='0.1.0'\nedition='2021'\n[workspace]\n",
-        )
-        .unwrap();
-        std::fs::write(
-            dir.path().join("src/lib.rs"),
-            "#[test] fn alpha(){} #[test] fn alpha_bad(){panic!()}",
-        )
-        .unwrap();
-        for (action, marker) in [
-            (Action::Discover, "alpha_bad: test"),
-            (Action::One("alpha".into()), "test alpha ... ok"),
-        ] {
-            let (_tx, rx) = oneshot::channel();
-            let mut cmd = Provider::Rust.command(&action);
-            cmd.env("CARGO_TARGET_DIR", dir.path().join("target")).env("CARGO_NET_OFFLINE", "true");
-            let (status, out) = execute(cmd, dir.path(), rx).await.unwrap();
-            assert_eq!(status, "Finished", "{out}");
-            assert!(out.contains(marker), "{out}");
-        }
-    }
 }

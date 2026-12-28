@@ -1,0 +1,521 @@
+//! Background execution. All provider and target names are separate argv entries.
+mod measured;
+pub(super) mod node;
+
+use super::{cargo, Action, Case, Cases, Provider, Status, Target, TestId};
+use serde::Deserialize;
+use std::collections::BTreeMap;
+use std::io;
+use std::path::{Path, PathBuf};
+use std::process::Stdio;
+use std::sync::Arc;
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
+use tokio::process::Command;
+use tokio::sync::oneshot;
+
+const PYTHON: &str = include_str!("python.py");
+type CargoBatch = Option<Arc<cargo::CargoTarget>>;
+const CAP: usize = 512 * 1024;
+const MAX_CASES: usize = 25_000;
+const RESULT_BUDGET: usize = 4 * 1024 * 1024;
+const METADATA_CAP: usize = 8 * 1024 * 1024;
+const ARGV_BUDGET: usize = 8 * 1024;
+const TRUNCATED: &str = "\nOutput truncated. Some test results may be missing.\n";
+
+pub(super) struct Runner {
+    pub root: PathBuf,
+    pub provider: Provider,
+    pub in_container: bool,
+    pub route: Option<crate::containers::Route>,
+    pub python: String,
+}
+
+#[derive(Default)]
+pub(super) struct Report {
+    pub status: &'static str,
+    pub output: String,
+    pub tests: Cases,
+    pub incomplete: bool,
+    pub coverage: Option<Result<super::coverage::Report, String>>,
+    pub adapter_index: Option<Arc<super::adapter::Index>>,
+}
+
+impl Report {
+    fn append(&mut self, text: &str) {
+        let space = (2 * CAP).saturating_sub(self.output.len());
+        self.incomplete |= space < text.len();
+        self.output.push_str(&text[..vsr_syntax::floor_char_boundary(text, space.min(text.len()))]);
+    }
+
+    fn python_output(&mut self, stdout: &str, discover: bool) {
+        #[derive(Deserialize)]
+        struct Event {
+            name: String,
+            #[serde(flatten)]
+            case: Case,
+        }
+
+        for line in stdout.lines() {
+            if let Some(record) = line
+                .strip_prefix("VSR:")
+                .and_then(|line| serde_json::from_str::<Event>(line).ok())
+                .filter(|e| !e.name.is_empty() && (e.case.status == Status::Ready) == discover)
+            {
+                let id = TestId { target: Target::Python, name: record.name.into() };
+                self.tests.insert(id, record.case);
+            } else if !line.is_empty() {
+                self.append(line);
+                self.append("\n");
+            }
+        }
+    }
+}
+
+impl Runner {
+    fn command(&self, program: &str) -> Command {
+        let mut cmd = if self.in_container {
+            crate::containers::exec(&self.root, self.route.as_ref(), program)
+        } else {
+            Command::new(program)
+        };
+        #[cfg(test)]
+        if self.provider == Provider::Rust && !self.in_container {
+            cmd.env("CARGO_TARGET_DIR", self.root.join("target")).env("CARGO_NET_OFFLINE", "true");
+        }
+        cmd.stdin(Stdio::null());
+        cmd
+    }
+
+    fn test_command(&self, target: &CargoBatch, discover: bool, names: &[&str]) -> Command {
+        if let Some(target) = target {
+            let mut cmd = self.command("cargo");
+            target.configure(&mut cmd);
+            if discover {
+                cmd.arg("--list");
+            } else if names.is_empty() {
+                cmd.arg("--show-output");
+            } else {
+                if !target.is_doc() {
+                    cmd.arg("--exact");
+                }
+                cmd.arg("--").args(names);
+            }
+            return cmd;
+        }
+        let mut cmd = self.command(if self.in_container { "python3" } else { self.python.trim() });
+        let provider = if self.provider == Provider::Pytest { "pytest" } else { "unittest" };
+        cmd.args([
+            "-u",
+            "-X",
+            "utf8",
+            "-c",
+            PYTHON,
+            provider,
+            if discover { "list" } else { "run" },
+        ]);
+        cmd.args(names);
+        cmd
+    }
+
+    pub async fn run(self, action: Action, mut cancel: oneshot::Receiver<()>) -> Report {
+        let mut report = Report { status: "Finished", ..Report::default() };
+        match self.run_inner(&action, &mut cancel, &mut report).await {
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => {
+                report.tests.clear();
+                report.coverage = None;
+                report.status = "Cancelled";
+            }
+            Err(e) => {
+                report.tests.clear();
+                report.coverage = None;
+                report.status = "Could not run tests";
+                report.output.push_str(&format!("\n{e}\n"));
+            }
+            Ok(()) => {}
+        }
+        if report.incomplete {
+            report.output.push_str(TRUNCATED);
+            if report.status == "Finished" {
+                report.status = "Output truncated";
+            }
+        }
+        if let Action::Selected(selected) = &action {
+            if report.status == "Finished"
+                && selected.iter().any(|id| !report.tests.contains_key(id))
+            {
+                report.status = "No result";
+                report
+                    .output
+                    .push_str("\nSome selected tests did not report a result. Discover again.\n");
+            }
+        }
+        report
+    }
+
+    async fn run_inner(
+        &self,
+        action: &Action,
+        cancel: &mut oneshot::Receiver<()>,
+        report: &mut Report,
+    ) -> io::Result<()> {
+        if self.provider == Provider::Extension {
+            return Err(io::Error::other("Extension tests require their approved extension host."));
+        }
+        let canonical = self.root.canonicalize()?;
+        if let Action::Coverage(selection) = action {
+            measured::run(self, selection, cancel, report).await?;
+        } else if self.provider == Provider::Node {
+            node::run(self, &canonical, action, cancel, report).await?;
+        } else {
+            self.run_batches(action, cancel, report).await?;
+        }
+        let mut tests = std::mem::take(&mut report.tests);
+        let indexed = tokio::task::spawn_blocking(move || {
+            cargo::locate(&canonical, &mut tests);
+            let mut cache = std::collections::HashMap::new();
+            for case in tests.values_mut() {
+                case.validate_sources(&canonical, &mut cache);
+            }
+            tests
+        });
+        report.tests = tokio::select! {
+            biased;
+            _ = cancel => return Err(cancelled()),
+            results = indexed => results?,
+        };
+        Ok(())
+    }
+
+    async fn run_batches(
+        &self,
+        action: &Action,
+        cancel: &mut oneshot::Receiver<()>,
+        report: &mut Report,
+    ) -> io::Result<()> {
+        let mut batches: BTreeMap<CargoBatch, Vec<&str>> = BTreeMap::new();
+        let discover = matches!(action, Action::Discover);
+        if let Action::Selected(selected) = action {
+            if selected.is_empty() {
+                return Err(io::Error::other("Select a test first."));
+            }
+            for test in selected {
+                let target = match (&test.target, self.provider) {
+                    (Target::Cargo(target), Provider::Rust) => Some(target.clone()),
+                    (Target::Python, Provider::Python | Provider::Pytest) => None,
+                    _ => return Err(io::Error::other("Test provider changed. Discover again.")),
+                };
+                batches.entry(target).or_default().push(&test.name);
+            }
+        } else if self.provider == Provider::Rust {
+            let mut cmd = self.command("cargo");
+            cmd.args(["metadata", "--format-version", "1", "--no-deps", "--color", "never"]);
+            let meta = execute(cmd, &self.root, cancel, METADATA_CAP).await?;
+            report.append(&meta.stderr);
+            if !meta.success || meta.truncated {
+                return Err(io::Error::other(
+                    "Cargo metadata failed or exceeded its output limit.",
+                ));
+            }
+            for target in cargo::targets(&meta.stdout, &self.root, self.in_container)? {
+                batches.insert(Some(target.into()), Vec::new());
+            }
+        } else {
+            batches.insert(None, Vec::new());
+        }
+
+        let mut remaining_bytes = RESULT_BUDGET;
+        for (target, names) in batches {
+            if let Some(cargo) = &target {
+                report.append(&format!("\n── {} ──\n", cargo.label()));
+            }
+            let mut remaining = names.as_slice();
+            loop {
+                // Leave room for quoting, interpreter, driver, folder and target on Windows.
+                let mut size = 0;
+                let count = remaining
+                    .iter()
+                    .take_while(|name| {
+                        size += name.len() + 3;
+                        size <= ARGV_BUDGET
+                    })
+                    .count();
+                if count == 0 && !remaining.is_empty() {
+                    return Err(io::Error::other("Test name exceeds the command-line limit."));
+                }
+                let (chunk, rest) = remaining.split_at(count);
+                remaining = rest;
+                let mut filters = Vec::new();
+                if target.as_ref().is_some_and(|t| t.is_doc()) && !chunk.is_empty() {
+                    // rustdoc splits test arguments at spaces. Verify unambiguous filters against
+                    // a fresh listing before running anything instead of broadening the selection.
+                    let list = self.test_command(&target, true, &[]);
+                    let listing = execute(list, &self.root, cancel, CAP).await?;
+                    if !listing.success || listing.truncated {
+                        report.append(&listing.stderr);
+                        return Err(io::Error::other("Cannot verify doctest selection."));
+                    }
+                    filters = cargo::doc_filters(&listing.stdout, chunk)?;
+                }
+                let cmd = self.test_command(
+                    &target,
+                    discover,
+                    if filters.is_empty() { chunk } else { &filters },
+                );
+                let result = execute(cmd, &self.root, cancel, CAP).await?;
+                if !result.success {
+                    if target.as_ref().is_some_and(|t| t.optional)
+                        && result.stderr.lines().any(|s| {
+                            s.starts_with("error: target ") && s.contains(" requires the features:")
+                        })
+                    {
+                        report.append("Skipped target requiring disabled features.\n");
+                        break;
+                    }
+                    report.status = "Failed";
+                }
+                report.incomplete |= result.truncated;
+                let stdout = if result.stdout.len() <= remaining_bytes {
+                    remaining_bytes -= result.stdout.len();
+                    &result.stdout[..]
+                } else {
+                    let end = vsr_syntax::floor_char_boundary(&result.stdout, remaining_bytes);
+                    remaining_bytes = 0;
+                    report.incomplete = true;
+                    result.stdout[..end].rsplit_once('\n').map_or("", |(s, _)| s)
+                };
+                if let Some(cargo) = &target {
+                    report.append(&result.stdout);
+                    cargo::parse(cargo, stdout, discover, &mut report.tests);
+                } else {
+                    report.python_output(stdout, discover);
+                }
+                if report.tests.len() > MAX_CASES {
+                    report.incomplete = true;
+                    remaining_bytes = 0;
+                    while report.tests.len() > MAX_CASES {
+                        report.tests.pop_last();
+                    }
+                }
+                report.append(&result.stderr);
+                if remaining.is_empty() {
+                    break;
+                }
+            }
+        }
+
+        Ok(())
+    }
+}
+
+struct ProcessOutput {
+    success: bool,
+    stdout: String,
+    stderr: String,
+    truncated: bool,
+}
+
+async fn drain(mut stream: impl AsyncRead + Unpin, limit: usize) -> io::Result<(String, bool)> {
+    let mut buf = [0; 8192];
+    let mut bytes = Vec::new();
+    let mut truncated = false;
+    loop {
+        let n = stream.read(&mut buf).await?;
+        if n == 0 {
+            break;
+        }
+        let keep = n.min(limit - bytes.len());
+        bytes.extend_from_slice(&buf[..keep]);
+        truncated |= keep < n;
+    }
+    if truncated {
+        // An incomplete protocol line is never a valid result.
+        bytes.truncate(bytes.iter().rposition(|b| *b == b'\n').map_or(0, |i| i + 1));
+    }
+    Ok((String::from_utf8_lossy(&bytes).into_owned(), truncated))
+}
+
+fn cancelled() -> io::Error {
+    io::Error::new(io::ErrorKind::Interrupted, "Cancelled")
+}
+
+async fn execute(
+    cmd: Command,
+    root: &Path,
+    cancel: &mut oneshot::Receiver<()>,
+    stdout_limit: usize,
+) -> io::Result<ProcessOutput> {
+    execute_with_input(cmd, root, cancel, stdout_limit, None).await
+}
+
+async fn execute_with_input(
+    cmd: Command,
+    root: &Path,
+    cancel: &mut oneshot::Receiver<()>,
+    stdout_limit: usize,
+    input: Option<&[u8]>,
+) -> io::Result<ProcessOutput> {
+    execute_process(cmd, root, cancel, Capture::Pipe(stdout_limit), input).await
+}
+
+enum Capture<'a> {
+    Pipe(usize),
+    Report(&'a std::fs::File, std::time::Duration),
+}
+
+async fn execute_process(
+    mut cmd: Command,
+    root: &Path,
+    cancel: &mut oneshot::Receiver<()>,
+    capture: Capture<'_>,
+    input: Option<&[u8]>,
+) -> io::Result<ProcessOutput> {
+    if !matches!(cancel.try_recv(), Err(oneshot::error::TryRecvError::Empty)) {
+        return Err(cancelled());
+    }
+    let output = match capture {
+        Capture::Pipe(_) => Stdio::piped(),
+        Capture::Report(file, _) => Stdio::from(file.try_clone()?),
+    };
+    cmd.current_dir(root).stdout(output).stderr(Stdio::piped()).kill_on_drop(true);
+    if input.is_some() {
+        cmd.stdin(Stdio::piped());
+    }
+    #[cfg(unix)]
+    cmd.process_group(0);
+    #[cfg(windows)]
+    cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+    let mut child = cmd.spawn()?;
+    let stdout = child.stdout.take();
+    let stderr = child.stderr.take().ok_or_else(|| io::Error::other("Missing test stderr"))?;
+    let stdin = child.stdin.take();
+    let wait = async {
+        let send = async move {
+            if let (Some(mut stream), Some(input)) = (stdin, input) {
+                if let Err(e) = stream.write_all(input).await {
+                    // The CLI may reject the command before reading its input.
+                    if e.kind() != io::ErrorKind::BrokenPipe {
+                        return Err(e);
+                    }
+                }
+            }
+            Ok(())
+        };
+        let read_output = async {
+            match (stdout, &capture) {
+                (Some(pipe), Capture::Pipe(limit)) => drain(pipe, *limit).await,
+                (None, Capture::Report(..)) => Ok((String::new(), false)),
+                _ => Err(io::Error::other("Missing test stdout")),
+            }
+        };
+        // On Unix keep the group leader unreaped while a descendant still
+        // holds a pipe. Cancel can then address the original process group
+        // even when the test launcher has already exited.
+        #[cfg(unix)]
+        let (exit, (stdout, out_cut), (stderr, err_cut), ()) = {
+            let (out, err, ()) = tokio::try_join!(read_output, drain(stderr, CAP), send)?;
+            (child.wait().await?, out, err, ())
+        };
+        #[cfg(not(unix))]
+        let (exit, (stdout, out_cut), (stderr, err_cut), ()) =
+            tokio::try_join!(child.wait(), read_output, drain(stderr, CAP), send)?;
+        Ok(ProcessOutput { success: exit.success(), stdout, stderr, truncated: out_cut || err_cut })
+    };
+    let stop = async {
+        match capture {
+            Capture::Pipe(_) => {
+                let _ = cancel.await;
+            }
+            Capture::Report(_, timeout) => {
+                if tokio::time::timeout(timeout, cancel).await.is_err() {
+                    return io::Error::new(io::ErrorKind::TimedOut, "Coverage run timed out.");
+                }
+            }
+        }
+        cancelled()
+    };
+    tokio::select! {
+        biased;
+        reason = stop => {
+            if let Some(pid) = child.id() {
+                #[cfg(unix)]
+                let _ = Command::new("/bin/kill")
+                    .args(["-KILL", "--", &format!("-{pid}")]).status().await;
+                #[cfg(windows)]
+                let _ = Command::new("taskkill").creation_flags(0x0800_0000)
+                    .args(["/T", "/F", "/PID", &pid.to_string()]).output().await;
+            }
+            let _ = child.kill().await;
+            Err(reason)
+        }
+        result = wait => result,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn capped_output_does_not_invent_complete_records() {
+        let (output, truncated) = drain(&b"first\nsecond\nlast"[..], 9).await.unwrap();
+        assert!(truncated);
+        assert_eq!(output, "first\n");
+        let mut report = Report::default();
+        report.append(&"x".repeat(2 * CAP - 1));
+        report.append("📝");
+        assert!(report.incomplete);
+        assert_eq!(report.output.len(), 2 * CAP - 1);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn cancel_reaches_a_pipe_holder_after_the_test_launcher_exits() {
+        use std::time::Duration;
+        let dir = tempfile::tempdir().unwrap();
+        let mut cmd = Command::new("/bin/sh");
+        cmd.args(["-c", "(sleep 1.5; echo orphan > orphan) >&2 & echo $$ > leader; exit 0"]);
+        let (tx, mut rx) = oneshot::channel();
+        let stop = async {
+            let exited = || {
+                std::fs::read_to_string(dir.path().join("leader"))
+                    .ok()
+                    .and_then(|s| s.trim().parse::<u32>().ok())
+                    .is_some_and(|pid| {
+                        let path = format!("/proc/{pid}/stat");
+                        std::fs::read_to_string(path).map_or(true, |s| s.contains(") Z "))
+                    })
+            };
+            while !exited() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            tx.send(()).unwrap();
+        };
+        let wait = execute(cmd, dir.path(), &mut rx, 1024);
+        let result =
+            tokio::time::timeout(Duration::from_secs(5), async { tokio::join!(wait, stop) })
+                .await
+                .unwrap()
+                .0;
+        assert!(matches!(result, Err(e) if e.kind() == io::ErrorKind::Interrupted));
+        tokio::time::sleep(Duration::from_millis(1650)).await;
+        assert!(!dir.path().join("orphan").exists());
+    }
+
+    #[test]
+    fn container_commands_preserve_arguments_and_use_python3() {
+        let runner = Runner {
+            root: PathBuf::from("a folder"),
+            in_container: true,
+            route: None,
+            provider: Provider::Pytest,
+            python: "local-only-python".into(),
+        };
+        let cmd = runner.test_command(&None, false, &["file.py::test[spaces ; []]"]);
+        let argv = cmd.as_std().get_args().collect::<Vec<_>>();
+        // A Windows npm installation can use node.exe followed by the CLI script.
+        let exec = argv.iter().position(|v| *v == "exec").expect("container exec");
+        assert!(exec <= 1);
+        assert_eq!(&argv[exec..exec + 4], ["exec", "--workspace-folder", "a folder", "python3"]);
+        assert_eq!(argv.last().unwrap().to_string_lossy(), "file.py::test[spaces ; []]");
+    }
+}

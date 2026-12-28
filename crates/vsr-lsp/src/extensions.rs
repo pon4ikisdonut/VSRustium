@@ -1,10 +1,13 @@
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::error::ExtensionError;
+
+/// Private VSRustium marker. A disabled package remains discoverable for management.
+pub const DISABLED_MARKER: &str = ".vsrustium-disabled";
 
 /// Origin of a discovered extension manifest.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -148,6 +151,8 @@ pub struct InstalledExtension {
     pub manifest: ExtensionManifest,
     pub path: PathBuf,
     pub source: ExtensionSource,
+    /// Profile-wide package marker. Use ExtensionRegistry::is_enabled for this window.
+    pub enabled: bool,
 }
 
 /// Read-only registry scanning VSRustium's extensions directory and optionally inspecting
@@ -155,13 +160,15 @@ pub struct InstalledExtension {
 #[derive(Debug, Clone, Default)]
 pub struct ExtensionRegistry {
     extensions: Vec<InstalledExtension>,
+    // Paths distinguish the selected local installation from a second copy with the same ID.
+    workspace_disabled: BTreeSet<PathBuf>,
 }
 
 impl ExtensionRegistry {
     /// Creates an empty extension registry.
     #[must_use]
     pub const fn new() -> Self {
-        Self { extensions: Vec::new() }
+        Self { extensions: Vec::new(), workspace_disabled: BTreeSet::new() }
     }
 
     /// Scans `dir` for immediate child directories containing a valid `package.json`.
@@ -180,11 +187,19 @@ impl ExtensionRegistry {
         let mut added = 0;
         for entry in entries.flatten() {
             let ext_dir = entry.path();
-            if !ext_dir.is_dir() {
+            if !ext_dir.is_dir()
+                || (source == ExtensionSource::VsRustium
+                    && !entry.file_type().is_ok_and(|kind| kind.is_dir()))
+            {
                 continue;
             }
             let manifest_path = ext_dir.join("package.json");
-            if !manifest_path.is_file() {
+            if !manifest_path.is_file()
+                || (source == ExtensionSource::VsRustium
+                    && !manifest_path
+                        .symlink_metadata()
+                        .is_ok_and(|m| m.is_file() && m.len() <= 1024 * 1024))
+            {
                 continue;
             }
             match ExtensionManifest::from_file(&manifest_path) {
@@ -196,6 +211,9 @@ impl ExtensionRegistry {
                     self.extensions.push(InstalledExtension {
                         id,
                         manifest,
+                        enabled: source == ExtensionSource::VsCodeReadOnly
+                            || matches!(ext_dir.join(DISABLED_MARKER).symlink_metadata(),
+                                Err(e) if e.kind() == std::io::ErrorKind::NotFound),
                         path: ext_dir,
                         source,
                     });
@@ -231,6 +249,41 @@ impl ExtensionRegistry {
         &self.extensions
     }
 
+    /// Replace the current workspace's local exclusions without mutating package metadata.
+    pub fn set_workspace_disabled(&mut self, paths: BTreeSet<PathBuf>) {
+        self.workspace_disabled = paths;
+    }
+
+    #[must_use]
+    pub fn workspace_disabled(&self, ext: &InstalledExtension) -> bool {
+        ext.source == ExtensionSource::VsRustium && self.workspace_disabled.contains(&ext.path)
+    }
+
+    /// Contributions and activation require both the profile and the workspace to allow them.
+    #[must_use]
+    pub fn is_enabled(&self, ext: &InstalledExtension) -> bool {
+        ext.enabled && !self.workspace_disabled(ext)
+    }
+
+    /// Apply one completed local operation without rescanning the filesystem on the UI thread.
+    /// A read-only VS Code entry with the same identifier belongs to a different registry.
+    pub fn update_local(&mut self, id: &str, replacement: Option<InstalledExtension>) {
+        self.extensions.retain(|ext| {
+            ext.source != ExtensionSource::VsRustium || !ext.id.eq_ignore_ascii_case(id)
+        });
+        if let Some(ext) = replacement {
+            self.extensions.push(ext);
+            self.extensions.sort_by(|a, b| a.id.cmp(&b.id));
+        }
+    }
+
+    /// Look up the VSRustium copy only, even when inspecting another editor's extensions.
+    pub fn local(&self, id: &str) -> Option<&InstalledExtension> {
+        self.extensions
+            .iter()
+            .find(|e| e.source == ExtensionSource::VsRustium && e.id.eq_ignore_ascii_case(id))
+    }
+
     /// Filters discovered extensions by case-insensitive substring match against ID, title, or
     /// description.
     #[must_use]
@@ -239,12 +292,28 @@ impl ExtensionRegistry {
         if q.is_empty() {
             return self.extensions.iter().collect();
         }
+        if let Some(id) = q.strip_prefix("@id:") {
+            return self
+                .extensions
+                .iter()
+                .filter(|e| e.id.eq_ignore_ascii_case(id.trim()))
+                .collect();
+        }
+        let (prefix, text) = q.split_once(' ').unwrap_or((&q, ""));
+        let (enabled, query) = match prefix {
+            "@enabled" => (Some(true), text.trim()),
+            "@disabled" => (Some(false), text.trim()),
+            "@installed" => (None, text.trim()),
+            _ => (None, q.as_str()),
+        };
         self.extensions
             .iter()
+            .filter(|ext| enabled.is_none_or(|value| self.is_enabled(ext) == value))
             .filter(|ext| {
-                ext.id.to_ascii_lowercase().contains(&q)
-                    || ext.manifest.title().to_ascii_lowercase().contains(&q)
-                    || ext.manifest.description.to_ascii_lowercase().contains(&q)
+                query.is_empty()
+                    || ext.id.to_ascii_lowercase().contains(query)
+                    || ext.manifest.title().to_ascii_lowercase().contains(query)
+                    || ext.manifest.description.to_ascii_lowercase().contains(query)
             })
             .collect()
     }
@@ -260,6 +329,7 @@ impl ExtensionRegistry {
     pub fn all_themes(&self) -> Vec<(&InstalledExtension, &ContributedTheme)> {
         self.extensions
             .iter()
+            .filter(|e| self.is_enabled(e))
             .flat_map(|ext| ext.manifest.contributes.themes.iter().map(move |t| (ext, t)))
             .collect()
     }
@@ -269,6 +339,7 @@ impl ExtensionRegistry {
     pub fn all_languages(&self) -> Vec<(&InstalledExtension, &ContributedLanguage)> {
         self.extensions
             .iter()
+            .filter(|e| self.is_enabled(e))
             .flat_map(|ext| ext.manifest.contributes.languages.iter().map(move |l| (ext, l)))
             .collect()
     }
@@ -278,6 +349,7 @@ impl ExtensionRegistry {
     pub fn all_commands(&self) -> Vec<(&InstalledExtension, &ContributedCommand)> {
         self.extensions
             .iter()
+            .filter(|e| self.is_enabled(e))
             .flat_map(|ext| ext.manifest.contributes.commands.iter().map(move |c| (ext, c)))
             .collect()
     }
@@ -287,6 +359,7 @@ impl ExtensionRegistry {
     pub fn all_keybindings(&self) -> Vec<(&InstalledExtension, &ContributedKeybinding)> {
         self.extensions
             .iter()
+            .filter(|e| self.is_enabled(e))
             .flat_map(|ext| ext.manifest.contributes.keybindings.iter().map(move |k| (ext, k)))
             .collect()
     }
@@ -350,6 +423,58 @@ mod tests {
     fn rejects_manifest_without_name() {
         let err = ExtensionManifest::parse_str(r#"{ "name": "  " }"#).expect_err("missing name");
         assert!(matches!(err, ExtensionError::MissingField("name")));
+    }
+
+    #[test]
+    fn disabled_local_packages_stay_manageable_without_contributing_resources() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("acme.sample-theme");
+        std::fs::create_dir(&dir).unwrap();
+        std::fs::write(dir.join("package.json"), SAMPLE_MANIFEST).unwrap();
+        std::fs::File::create_new(dir.join(DISABLED_MARKER)).unwrap();
+        let mut registry = ExtensionRegistry::new();
+        registry.scan_dir(tmp.path(), ExtensionSource::VsRustium).unwrap();
+        assert_eq!(registry.search("@disabled acme").len(), 1);
+        assert_eq!(registry.search("@installed").len(), 1);
+        assert_eq!(registry.search("@id:ACME.SAMPLE-THEME").len(), 1);
+        assert!(registry.search("@enabled").is_empty());
+        assert!(registry.all_themes().is_empty());
+        assert!(registry.all_commands().is_empty());
+        assert!(registry.all_keybindings().is_empty());
+        assert!(registry.all_languages().is_empty());
+
+        let id = "acme.sample-theme";
+        let mut enabled = registry.local(id).unwrap().clone();
+        enabled.enabled = true;
+        registry.update_local(id, Some(enabled));
+        assert_eq!(registry.all_themes().len(), 1);
+        registry.scan_dir(tmp.path(), ExtensionSource::VsCodeReadOnly).unwrap();
+        registry.update_local(id, None);
+        assert!(registry.local(id).is_none());
+        assert_eq!(registry.get(id).unwrap().source, ExtensionSource::VsCodeReadOnly);
+        assert!(dir.join(DISABLED_MARKER).is_file());
+    }
+
+    #[test]
+    fn workspace_filters_only_the_local_copy_with_the_selected_path() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("acme.sample-theme");
+        std::fs::create_dir(&dir).unwrap();
+        std::fs::write(dir.join("package.json"), SAMPLE_MANIFEST).unwrap();
+        let mut registry = ExtensionRegistry::new();
+        registry.scan_dir(tmp.path(), ExtensionSource::VsRustium).unwrap();
+        registry.scan_dir(tmp.path(), ExtensionSource::VsCodeReadOnly).unwrap();
+        registry.set_workspace_disabled(BTreeSet::from([dir]));
+        let local = registry.local("acme.sample-theme").unwrap();
+        assert!(local.enabled && !registry.is_enabled(local));
+        assert_eq!(registry.search("@disabled"), [local]);
+        let visible = registry.search("@enabled");
+        assert_eq!(visible.len(), 1);
+        assert_eq!(visible[0].source, ExtensionSource::VsCodeReadOnly);
+        assert_eq!(registry.all_themes()[0].0, visible[0]);
+        assert_eq!(registry.all_commands().len(), 1);
+        registry.set_workspace_disabled(BTreeSet::new());
+        assert_eq!(registry.search("@enabled").len(), 2);
     }
 
     #[test]

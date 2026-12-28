@@ -296,8 +296,30 @@ pub struct TokenColorRule {
 ///
 /// See [`SemanticTokenSelector::parse`]. This is a documented subset, not an
 /// exhaustive list of every modifier a language server may emit.
-pub const KNOWN_TOKEN_MODIFIERS: &[&str] =
-    &["declaration", "definition", "readonly", "static", "abstract", "deprecated", "documentation"];
+pub const KNOWN_TOKEN_MODIFIERS: &[&str] = &[
+    "declaration",
+    "definition",
+    "readonly",
+    "static",
+    "abstract",
+    "deprecated",
+    "documentation",
+    "async",
+    "modification",
+    "defaultLibrary",
+    "mutable",
+    "unsafe",
+    "controlFlow",
+    "constant",
+    "consuming",
+    "injected",
+    "intraDocLink",
+    "library",
+    "public",
+    "reference",
+    "trait",
+    "associated",
+];
 
 /// Parsed value of a `semanticTokenColors` entry.
 ///
@@ -321,17 +343,18 @@ pub enum SemanticTokenColor {
     Clear,
 }
 
-/// Parsed VS Code semantic token selector (`[language.]tokenType[.modifier...]`).
+/// Parsed semantic token selector (`tokenType[.modifier...][:language]`).
 ///
 /// Supported deterministic subset (not full VS Code parity):
 /// - `tokenType` — e.g. `variable`, `function`
 /// - `tokenType.modifier` — e.g. `variable.readonly`
 /// - `tokenType.!modifier` — excluded modifier, e.g. `variable.!readonly`
+/// - `tokenType.modifier:languageId` — e.g. `variable.mutable:rust`, `*.readonly:rust`
 /// - `languageId.tokenType...` — e.g. `java.variable`, `rust.macro`
 /// - `*.tokenType...` — explicit language wildcard, e.g. `*.declaration`
 /// - `*` — matches every token (language and token type wildcard)
 ///
-/// Note: after an explicit `*` language wildcard, the next segment is always
+/// In the legacy dotted form, after an explicit `*` language wildcard, the next segment is
 /// the token type (so `*.declaration` selects token type `declaration` in any
 /// language); modifier-only selectors without a token type are unsupported.
 ///
@@ -363,6 +386,12 @@ impl SemanticTokenSelector {
     #[must_use]
     pub fn parse(selector: &str) -> Option<Self> {
         let selector = selector.trim();
+        let (selector, suffix) = match selector.split_once(':') {
+            Some((_, "")) => return None,
+            Some((_, lang)) if lang.contains(':') => return None,
+            Some((head, lang)) => (head, Some(lang)),
+            None => (selector, None),
+        };
         if selector.is_empty() {
             return None;
         }
@@ -373,7 +402,11 @@ impl SemanticTokenSelector {
 
         let mut language = None;
         let mut rest: &[&str] = &segments;
-        if segments[0] == "*" {
+        if let Some(lang) = suffix {
+            // A language suffix makes the leading token type unambiguous, including
+            // wildcard types and server-specific modifiers outside our known list.
+            language = (lang != "*").then(|| lang.to_owned());
+        } else if segments[0] == "*" {
             // Explicit language wildcard; consume it. A bare `*` matches all.
             rest = &segments[1..];
             if rest.is_empty() {
@@ -503,7 +536,9 @@ pub fn resolve_semantic_token_color(
     best.map(|(_, color)| color)
 }
 
-fn parse_semantic_token_color_value(value: &Value) -> Option<SemanticTokenColor> {
+/// Parse a raw rule once when compiling a palette for the editor.
+#[must_use]
+pub fn parse_semantic_token_color_value(value: &Value) -> Option<SemanticTokenColor> {
     match value {
         Value::String(color) => Some(SemanticTokenColor::Foreground(color.clone())),
         Value::Null => Some(SemanticTokenColor::Clear),
@@ -540,16 +575,35 @@ pub struct ColorTheme {
     /// still beats a child theme's less specific rule.
     #[serde(default)]
     pub raw_semantic_token_colors: BTreeMap<String, Value>,
+    /// Optional theme preference used by editor.semanticHighlighting.enabled.
+    #[serde(default)]
+    pub semantic_highlighting: Option<bool>,
 }
 
 impl ColorTheme {
     /// Apply global workbench colors, then the active theme's named overrides.
     pub fn customize(&mut self, settings: &serde_json::Map<String, Value>) {
+        let selector = format!("[{}]", self.name);
+        if let Some(colors) =
+            settings.get("editor.semanticTokenColorCustomizations").and_then(Value::as_object)
+        {
+            for layer in [Some(colors), colors.get(&selector).and_then(Value::as_object)]
+                .into_iter()
+                .flatten()
+            {
+                if let Some(enabled) = layer.get("enabled").and_then(Value::as_bool) {
+                    self.semantic_highlighting = Some(enabled);
+                }
+                if let Some(rules) = layer.get("rules").and_then(Value::as_object) {
+                    self.raw_semantic_token_colors
+                        .extend(rules.iter().map(|(k, v)| (k.clone(), v.clone())));
+                }
+            }
+        }
         let Some(colors) = settings.get("workbench.colorCustomizations").and_then(Value::as_object)
         else {
             return;
         };
-        let selector = format!("[{}]", self.name);
         for entries in
             [Some(colors), colors.get(&selector).and_then(Value::as_object)].into_iter().flatten()
         {
@@ -665,6 +719,7 @@ impl ColorTheme {
             colors,
             raw_token_rules: Vec::new(),
             raw_semantic_token_colors: BTreeMap::new(),
+            semantic_highlighting: None,
         }
     }
 
@@ -770,6 +825,7 @@ impl ColorTheme {
             colors,
             raw_token_rules: Vec::new(),
             raw_semantic_token_colors: BTreeMap::new(),
+            semantic_highlighting: None,
         }
     }
 
@@ -903,6 +959,7 @@ impl ColorTheme {
             colors,
             raw_token_rules: Vec::new(),
             raw_semantic_token_colors: BTreeMap::new(),
+            semantic_highlighting: None,
         }
     }
 
@@ -1036,6 +1093,7 @@ impl ColorTheme {
             colors,
             raw_token_rules: Vec::new(),
             raw_semantic_token_colors: BTreeMap::new(),
+            semantic_highlighting: None,
         }
     }
 
@@ -1196,6 +1254,8 @@ struct RawVsCodeTheme {
     token_colors: Vec<RawTokenColor>,
     #[serde(rename = "semanticTokenColors", default)]
     semantic_token_colors: Option<BTreeMap<String, Value>>,
+    #[serde(rename = "semanticHighlighting", default)]
+    semantic_highlighting: Option<Value>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -1336,6 +1396,7 @@ fn apply_raw_theme(theme: &mut ColorTheme, raw: RawVsCodeTheme) {
         colors,
         token_colors,
         semantic_token_colors,
+        semantic_highlighting,
     } = raw;
     if theme_type.is_some() {
         theme.kind = theme_kind_from_type(theme_type.as_deref());
@@ -1355,6 +1416,9 @@ fn apply_raw_theme(theme: &mut ColorTheme, raw: RawVsCodeTheme) {
         apply_vscode_color(&mut theme.colors, key, value);
     }
 
+    if let Some(enabled) = semantic_highlighting.as_ref().and_then(Value::as_bool) {
+        theme.semantic_highlighting = Some(enabled);
+    }
     if let Some(semantic_token_colors) = semantic_token_colors {
         for (selector, value) in semantic_token_colors {
             theme.raw_semantic_token_colors.insert(selector, value);

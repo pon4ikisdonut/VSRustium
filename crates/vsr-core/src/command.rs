@@ -83,6 +83,7 @@ pub fn builtin_commands() -> Vec<CommandDescriptor> {
         // File operations
         cmd!("workbench.action.openWorkspace", "Open Workspace from File...", Some("File"), None),
         cmd!("workbench.action.addRootFolder", "Add Folder to Workspace...", Some("File"), None),
+        cmd!("workbench.action.saveWorkspace", "Save Workspace", Some("File"), None),
         cmd!("workbench.action.saveWorkspaceAs", "Save Workspace As...", Some("File"), None),
         cmd!(
             "workbench.action.files.newUntitledFile",
@@ -122,6 +123,7 @@ pub fn builtin_commands() -> Vec<CommandDescriptor> {
             Some("Ctrl+Shift+P")
         ),
         cmd!("workbench.action.showWelcomePage", "Welcome", Some("Help"), None),
+        cmd!("update.checkForUpdate", "Check for Updates...", Some("Help"), None),
         cmd!("workbench.action.openRecent", "Open Recent...", Some("File"), Some("Ctrl+R")),
         cmd!(
             "workbench.action.reopenClosedEditor",
@@ -164,6 +166,19 @@ pub fn builtin_commands() -> Vec<CommandDescriptor> {
         ),
         cmd!("workbench.action.toggleFullScreen", "Toggle Full Screen", Some("View"), Some("F11")),
         cmd!("workbench.action.splitEditor", "Split Editor Right", Some("View"), Some("Ctrl+\\")),
+        cmd!(
+            "workbench.action.focusFirstEditorGroup",
+            "Focus First Editor Group",
+            Some("View"),
+            Some("Ctrl+1")
+        ),
+        cmd!(
+            "workbench.action.focusSecondEditorGroup",
+            "Focus Second Editor Group",
+            Some("View"),
+            Some("Ctrl+2")
+        ),
+        cmd!("workbench.action.joinAllGroups", "Join All Editor Groups", Some("View"), None),
         cmd!("workbench.action.zoomIn", "Zoom In", Some("View"), Some("Ctrl+=")),
         cmd!("workbench.action.zoomOut", "Zoom Out", Some("View"), Some("Ctrl+-")),
         cmd!("workbench.action.zoomReset", "Reset Zoom", Some("View"), Some("Ctrl+0")),
@@ -181,6 +196,12 @@ pub fn builtin_commands() -> Vec<CommandDescriptor> {
         ),
         // Preferences & Themes
         cmd!(
+            "workbench.profiles.actions.manageProfiles",
+            "Profiles: Manage Profiles...",
+            Some("Preferences"),
+            None
+        ),
+        cmd!(
             "workbench.action.openSettings",
             "Open Settings (UI)",
             Some("Preferences"),
@@ -197,6 +218,12 @@ pub fn builtin_commands() -> Vec<CommandDescriptor> {
             "Open Keyboard Shortcuts",
             Some("Preferences"),
             Some("Ctrl+K Ctrl+S")
+        ),
+        cmd!(
+            "workbench.action.openGlobalKeybindingsFile",
+            "Open Keyboard Shortcuts (JSON)",
+            Some("Preferences"),
+            None
         ),
         cmd!(
             "workbench.action.selectTheme",
@@ -255,6 +282,8 @@ pub fn builtin_commands() -> Vec<CommandDescriptor> {
         cmd!("editor.action.revealDefinition", "Go to Definition", Some("Go"), Some("F12")),
         cmd!("workbench.action.tasks.runTask", "Run Task...", Some("Tasks"), None),
         cmd!("workbench.action.tasks.build", "Run Build Task", Some("Tasks"), Some("Ctrl+Shift+B")),
+        cmd!("workbench.action.tasks.reRunTask", "Rerun Last Task...", Some("Tasks"), None),
+        cmd!("workbench.action.tasks.terminate", "Terminate Task", Some("Tasks"), None),
         cmd!(
             "workbench.action.localHistory.restoreViaPicker",
             "Find Entry to Restore...",
@@ -300,8 +329,8 @@ pub fn builtin_commands() -> Vec<CommandDescriptor> {
         cmd!("git.fetch", "Fetch", Some("Git"), None),
         cmd!("git.pull", "Pull", Some("Git"), None),
         cmd!("git.push", "Push", Some("Git"), None),
-        cmd!("git.stash", "Stash", Some("Git"), None),
-        cmd!("git.stashPop", "Pop Stash", Some("Git"), None),
+        cmd!("git.stash", "Stash Changes…", Some("Git"), None),
+        cmd!("git.stashApply", "Apply Stash…", Some("Git"), None),
         cmd!("git.checkout", "Checkout to...", Some("Git"), None),
         // Application
         cmd!("workbench.action.quit", "Quit", Some("File"), Some("Ctrl+Q")),
@@ -311,5 +340,10 @@ pub fn builtin_commands() -> Vec<CommandDescriptor> {
 /// Finds a built-in command descriptor by its exact command ID.
 #[must_use]
 pub fn find_command(id: &str) -> Option<CommandDescriptor> {
+    // Old shortcuts open the same non-destructive picker. Keep the legacy ID
+    // out of the palette so it never advertises an action that deletes a stash.
+    if id == "git.stashPop" {
+        return Some(cmd!("git.stashPop", "Apply Stash… (Keep Entry)", Some("Git"), None));
+    }
     builtin_commands().into_iter().find(|c| c.id.as_str() == id)
 }

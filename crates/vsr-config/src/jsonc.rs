@@ -5,6 +5,10 @@ use vsr_core::{Result, VsrError};
 /// before `}` or `]` while preserving UTF-8 string literals verbatim.
 #[must_use]
 pub fn strip_jsonc(input: &str) -> String {
+    strip_comments(input, false).expect("permissive stripping cannot fail")
+}
+
+fn strip_comments(input: &str, reject_unclosed_comments: bool) -> Result<String> {
     let input = input.strip_prefix('\u{feff}').unwrap_or(input);
     let mut out = String::with_capacity(input.len());
     let mut chars = input.chars().peekable();
@@ -45,14 +49,19 @@ pub fn strip_jsonc(input: &str) -> String {
                 if next_ch == '*' {
                     let _ = chars.next();
                     let mut prev = '\0';
+                    let mut closed = false;
                     for c in chars.by_ref() {
                         if c == '\n' {
                             out.push('\n');
                         }
                         if prev == '*' && c == '/' {
+                            closed = true;
                             break;
                         }
                         prev = c;
+                    }
+                    if !closed && reject_unclosed_comments {
+                        return Err(VsrError::Json("unterminated block comment".into()));
                     }
                     continue;
                 }
@@ -62,7 +71,7 @@ pub fn strip_jsonc(input: &str) -> String {
         out.push(ch);
     }
 
-    strip_trailing_commas(&out)
+    Ok(strip_trailing_commas(&out))
 }
 
 fn strip_trailing_commas(input: &str) -> String {
@@ -115,7 +124,7 @@ fn strip_trailing_commas(input: &str) -> String {
 
 /// Parses a JSONC string into a `serde_json::Value`.
 pub fn parse_jsonc_value(input: &str) -> Result<serde_json::Value> {
-    let stripped = strip_jsonc(input);
+    let stripped = strip_comments(input, true)?;
     if stripped.trim().is_empty() {
         return Ok(serde_json::Value::Object(serde_json::Map::new()));
     }

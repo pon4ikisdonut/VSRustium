@@ -274,10 +274,7 @@ pub(super) fn problems(state: &mut VsrAppState, ui: &mut Ui, options: &mut Probl
         if let Some(path) = path {
             state.open_file_at(&path, pos.line + 1, pos.character + 1);
         } else if let Some(tab) = tab {
-            if state.active_tab != Some(tab) {
-                state.invalidate_snippet_session();
-            }
-            state.active_tab = Some(tab);
+            state.select_tab(tab);
             if let Some(doc) = state.active_doc_mut() {
                 let offset = doc.buffer.pos_to_char(pos);
                 doc.cursors = vec![vsr_editor::Cursor::collapsed(offset)];

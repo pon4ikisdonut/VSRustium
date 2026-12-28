@@ -1,0 +1,252 @@
+//! An explicit provider, independent from every local or container runner.
+//! No watch event, activation event or paint can ask it to discover or run.
+mod report;
+mod sources;
+#[cfg(test)]
+mod tests;
+
+use super::{
+    publish_diagnostics, Action, Explorer, Pending, Provider, Report, Target, VsrAppState,
+};
+use crate::host::adapters::{self, Controller};
+use anyhow::{ensure, Context as _, Result};
+use egui::{Context, Ui};
+pub(crate) use report::Response;
+use report::Review;
+use serde_json::json;
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use tokio::sync::oneshot;
+
+#[derive(Default)]
+pub(super) struct Binding {
+    controller: Option<Arc<Controller>>,
+    pub index: Option<Arc<Index>>,
+}
+
+// Recreated on every discovery, even for a refresh with identical IDs.
+// Pinned coverage requests must refer to this exact snapshot.
+pub(super) struct Index {
+    generation: u32,
+    sources: BTreeMap<PathBuf, String>,
+}
+
+impl Binding {
+    pub fn revoked(&self, state: &VsrAppState) -> bool {
+        self.controller.as_ref().is_some_and(|c| !adapters::current(state, c))
+    }
+
+    pub fn tracks(&self, relative: &Path) -> bool {
+        self.index.as_ref().is_some_and(|index| index.sources.contains_key(relative))
+    }
+}
+
+pub(super) fn settings(ui: &mut Ui, state: &mut VsrAppState, model: &mut Explorer) {
+    if state.remote.is_mounted() || state.folders.len() != 1 {
+        ui.weak("Extension tests require a single local workspace folder.");
+        return;
+    }
+    let controllers = adapters::available(state);
+    if controllers.is_empty() {
+        ui.weak("Load a trusted CommonJS extension that registers test controllers.");
+        if ui.add_enabled(!adapters::busy(state), egui::Button::new("Load Extension…")).clicked()
+        {
+            crate::host::pick(state);
+        }
+        return;
+    }
+    let mut selected = model.adapter.controller.clone();
+    egui::ComboBox::from_id_salt("test-controller")
+        .selected_text(selected.as_ref().map_or("Choose a controller", |c| c.label.as_str()))
+        .width(ui.available_width().min(300.))
+        .show_ui(ui, |ui| {
+            for c in controllers {
+                if ui
+                    .selectable_label(
+                        selected.as_ref().is_some_and(|a| Arc::ptr_eq(a, c)),
+                        format!("{} · {}", c.label, c.id),
+                    )
+                    .clicked()
+                {
+                    selected = Some(c.clone());
+                }
+            }
+        });
+    let Some(controller) = selected else { return };
+    if !model.adapter.controller.as_ref().is_some_and(|c| Arc::ptr_eq(c, &controller)) {
+        *model = Explorer {
+            provider: Provider::Extension,
+            adapter: Binding { controller: Some(controller.clone()), ..Binding::default() },
+            auto: super::auto::Auto::new(model.auto.enabled),
+            ..Explorer::new(model.root.clone())
+        };
+        publish_diagnostics(state, &model.tests);
+    }
+    let owner = state.host.owner.as_deref().unwrap_or("Local extension");
+    ui.weak(format!("{owner} · {}", controller.id));
+    if let Some(run) = &controller.run {
+        ui.label(format!("Run · {}", run.label));
+    } else {
+        ui.weak("No untagged Run profile.");
+    }
+    if let Some(coverage) = &controller.coverage {
+        ui.label(format!("Coverage · {}", coverage.label));
+    }
+    ui.checkbox(
+        &mut model.trusted,
+        "I trust this folder and adapter. Discovery and tests can run project code.",
+    );
+    ui.weak("Cancelling stops the extension host.");
+}
+
+pub(super) fn can_discover(model: &Explorer, state: &VsrAppState) -> bool {
+    model.provider == Provider::Extension
+        && !model.in_container
+        && model.route.is_none()
+        && model.can_start()
+        && state.active_root() == Some(&model.root)
+        && model.adapter.controller.as_ref().is_some_and(|c| adapters::current(state, c))
+        && !adapters::busy(state)
+}
+
+fn ready(model: &Explorer, state: &VsrAppState) -> bool {
+    can_discover(model, state)
+        && !model.tests.is_empty()
+        && !model.auto.stale()
+        && model.adapter.index.is_some()
+}
+
+pub(super) fn can_run(model: &Explorer, state: &VsrAppState) -> bool {
+    ready(model, state) && model.adapter.controller.as_ref().is_some_and(|c| c.run.is_some())
+}
+
+pub(super) fn can_measure(model: &Explorer, state: &VsrAppState) -> bool {
+    ready(model, state) && model.adapter.controller.as_ref().is_some_and(|c| c.coverage.is_some())
+}
+
+pub(crate) struct Job {
+    review: Review,
+    result: oneshot::Sender<Report>,
+    cancel: oneshot::Receiver<()>,
+}
+
+impl Job {
+    pub(crate) fn cancelled(&mut self) -> bool {
+        self.result.is_closed()
+            || !matches!(self.cancel.try_recv(), Err(oneshot::error::TryRecvError::Empty))
+    }
+
+    pub(crate) fn finish(
+        mut self,
+        state: &VsrAppState,
+        ctx: &Context,
+        response: Result<Response, String>,
+    ) {
+        if self.cancelled() || !adapters::current(state, &self.review.controller) {
+            return;
+        }
+        // Canonicalization, source reads and line aggregation belong off the
+        // UI thread. The receiving Explorer still checks cancellation and identity.
+        let ctx = ctx.clone();
+        state.runtime.spawn_blocking(move || {
+            let parsed = response
+                .map_err(anyhow::Error::msg)
+                .and_then(|reply| self.review.validate(reply, || self.result.is_closed()));
+            let report = parsed.unwrap_or_else(|error| Report {
+                status: "Could not run tests",
+                output: format!("Adapter error: {error:#}").chars().take(8192).collect(),
+                ..Report::default()
+            });
+            if self.result.send(report).is_ok() {
+                ctx.request_repaint();
+            }
+        });
+    }
+}
+
+fn submit(model: &Explorer, state: &mut VsrAppState, action: Action) -> Result<Pending> {
+    ensure!(can_discover(model, state), "Choose and trust an available test controller first.");
+    let controller = model.adapter.controller.as_ref().context("Missing test controller")?;
+    let mut review = Review {
+        controller: controller.clone(),
+        root: model.root.clone(),
+        expected: BTreeMap::new(),
+        sources: BTreeMap::new(),
+        generation: None,
+        coverage: false,
+    };
+    let mut input = json!({"action":"discover"});
+    if !matches!(action, Action::Discover) {
+        let ids = match &action {
+            Action::All => model.tests.keys().cloned().collect(),
+            Action::Selected(ids) => ids.clone(),
+            Action::Coverage(selection) => {
+                ensure!(selection.current(model, state), "Coverage target changed.");
+                review.coverage = true;
+                selection.ids.clone()
+            }
+            Action::Discover => unreachable!(),
+        };
+        ensure!(!ids.is_empty() && ids.len() <= 2048, "Select 1–2048 tests.");
+        ensure!(ready(model, state), "Tests changed. Discover again.");
+        let profile = if review.coverage { &controller.coverage } else { &controller.run };
+        let profile = profile.as_ref().context("This adapter has no matching test profile.")?;
+        let index = model.adapter.index.as_ref().context("Discover tests first.")?;
+        review.generation = Some(index.generation);
+        let mut include = Vec::with_capacity(ids.len());
+        for id in &ids {
+            let Target::Extension { controller: owner, parents } = &id.target else {
+                anyhow::bail!("Expected an extension test");
+            };
+            let case = model.tests.get(id).context("Test disappeared. Discover again.")?;
+            if let Some(source) = &case.source {
+                let relative = source.path.strip_prefix(&model.root)?;
+                let digest = index.sources.get(relative).context("Unknown adapter source.")?;
+                review.sources.insert(relative.to_owned(), digest.clone());
+            }
+            ensure!(
+                owner.as_ref() == controller.id
+                    && review.expected.insert(id.clone(), case.source.clone()).is_none(),
+                "Unexpected or duplicate test ID"
+            );
+            let mut path = parents.to_vec();
+            path.push(id.name.to_string());
+            include.push(path);
+        }
+        input = json!({"action":if review.coverage {"coverage"} else {"run"},
+            "generation":review.generation, "profile":profile.serial, "include":include,
+            "sources":review.sources});
+    }
+    let (cancel, signal) = oneshot::channel();
+    let (tx, result) = oneshot::channel();
+    adapters::submit(state, controller, input, Job { review, result: tx, cancel: signal })?;
+    Ok(Pending { action, changed: false, result, cancel: Some(cancel) })
+}
+
+pub(super) fn start(model: &mut Explorer, state: &mut VsrAppState, action: Action) {
+    if model.pending.is_some() {
+        return;
+    }
+    match submit(model, state, action) {
+        Err(error) => model.receive(
+            Action::Discover,
+            Report {
+                status: "Could not run tests",
+                output: format!("{error:#}"),
+                ..Report::default()
+            },
+        ),
+        Ok(pending) => {
+            model.coverage.clear_generated();
+            model.status = match pending.action {
+                Action::Discover => "Discovering…",
+                Action::Coverage(_) => "Running with coverage…",
+                _ => "Running…",
+            };
+            model.output.clear();
+            model.lines.clear();
+            model.pending = Some(pending);
+        }
+    }
+}

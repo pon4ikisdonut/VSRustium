@@ -11,6 +11,66 @@ use vsr_editor::{
 };
 
 #[test]
+fn line_boundaries_preserve_carets_indentation_and_crlf() {
+    use vsr_editor::CursorBoundary::*;
+    let mut doc = EditorDocument::from_text(
+        DocumentId::new(1),
+        None,
+        LanguageId::PlainText,
+        "\t  雪🌍\r\n  ab\r\n \t\r\n",
+    );
+    let second = doc.buffer.line_to_char(1);
+    let blank = doc.buffer.line_to_char(2);
+    doc.cursors =
+        vec![Cursor::collapsed(4), Cursor::collapsed(second + 3), Cursor::collapsed(blank + 1)];
+    doc.move_to_boundary(LineStart, false);
+    assert_eq!(
+        doc.cursors,
+        [Cursor::collapsed(3), Cursor::collapsed(second + 2), Cursor::collapsed(blank)]
+    );
+    doc.move_to_boundary(LineStart, true);
+    assert_eq!(
+        doc.cursors,
+        [Cursor::selection(3, 0), Cursor::selection(second + 2, second), Cursor::collapsed(blank)]
+    );
+    doc.move_to_boundary(LineEnd, true);
+    assert_eq!(
+        doc.cursors,
+        [
+            Cursor::selection(3, 5),
+            Cursor::selection(second + 2, second + 4),
+            Cursor::selection(blank, blank + 2)
+        ]
+    );
+    assert_eq!(doc.cursors[0].selected_text(&doc.buffer), "雪🌍");
+    doc.move_to_boundary(DocumentEnd, false);
+    assert_eq!(doc.cursors, [Cursor::collapsed(doc.buffer.len_chars())]);
+    assert_eq!(doc.cursor_position(), Position::new(3, 0));
+    doc.move_to_boundary(DocumentStart, true);
+    assert_eq!(doc.cursors, [Cursor::selection(doc.buffer.len_chars(), 0)]);
+    assert!(!doc.is_dirty());
+}
+
+#[test]
+fn document_boundaries_break_undo_groups_and_clear_preferred_column() {
+    use vsr_editor::CursorBoundary::*;
+    let mut doc = EditorDocument::from_text(DocumentId::new(1), None, LanguageId::PlainText, "");
+    doc.move_to_boundary(DocumentEnd, true);
+    assert_eq!(doc.cursors, [Cursor::collapsed(0)]);
+    doc.insert_text("a");
+    doc.move_to_boundary(DocumentEnd, false);
+    doc.insert_text("b");
+    assert!(doc.undo());
+    assert_eq!(doc.buffer.text(), "a");
+    doc.move_vertical(-1, false);
+    assert!(doc.primary_cursor().preferred_col.is_some());
+    doc.move_to_boundary(DocumentStart, false);
+    assert_eq!(doc.primary_cursor(), Cursor::collapsed(0));
+    assert!(doc.undo());
+    assert_eq!(doc.buffer.text(), "");
+}
+
+#[test]
 fn utf8_decoder_preserves_multibyte_across_every_chunk_size() {
     let sample = "Hello 🌍 café Привет 日本語 🚀\nLine 2: αβγδ";
     let bytes = sample.as_bytes();
@@ -102,6 +162,114 @@ fn utf8_decoder_handles_partial_bom_file_at_eof() {
     assert!(!bom);
     assert_eq!(malformed, 1);
     assert_eq!(text, "\u{FFFD}");
+}
+
+#[test]
+fn utf16_columns_across_rope_chunks_clamp_at_crlf_and_round_up_surrogates() {
+    let line = "🌍e\u{301}Ж雪".repeat(512);
+    let buffer = TextBuffer::from_text(&format!("前🌍\r\n{line}\r\n\r\n"));
+    let mut units = 0;
+    for (column, ch) in line.chars().enumerate() {
+        assert_eq!(buffer.char_col_to_utf16_col(1, column), units);
+        assert_eq!(buffer.utf16_col_to_char_col(1, units), column);
+        if ch.len_utf16() == 2 {
+            assert_eq!(buffer.utf16_col_to_char_col(1, units + 1), column + 1);
+        }
+        units += ch.len_utf16();
+    }
+    let chars = line.chars().count();
+    for extra in [0, 1, 2, usize::MAX] {
+        assert_eq!(buffer.char_col_to_utf16_col(1, chars.saturating_add(extra)), units);
+        assert_eq!(buffer.utf16_col_to_char_col(1, units.saturating_add(extra)), chars);
+    }
+    for empty in [2, 3, 4, usize::MAX] {
+        assert_eq!(buffer.char_col_to_utf16_col(empty, usize::MAX), 0);
+        assert_eq!(buffer.utf16_col_to_char_col(empty, usize::MAX), 0);
+    }
+}
+
+#[test]
+fn long_unicode_edit_tracks_bytes_utf16_and_reversed_selection_after_undo() {
+    let prefix = "e\u{301}🌍Ж".repeat(4096);
+    let start = prefix.chars().count();
+    let units = prefix.encode_utf16().count();
+    let first = "前🌍\r\n";
+    let text = format!("\u{feff}{first}{prefix}🌍e\u{301}end\r\n");
+    let mut doc = EditorDocument::from_bytes(DocumentId::new(6), None, text.as_bytes());
+    doc.set_selection(Position::new(1, start + 3), Position::new(1, start));
+    let selection = doc.primary_cursor();
+
+    doc.insert_text("雪");
+    assert_eq!(doc.cursor_position(), Position::new(1, start + 1));
+    let journal = doc.take_journal();
+    assert_eq!(journal.len(), 1);
+    assert_eq!(journal[0].start_pos_utf16, Position::new(1, units));
+    assert_eq!(journal[0].end_pos_utf16, Position::new(1, units + 4));
+    assert_eq!(journal[0].old_text, "🌍e\u{301}");
+    let syntax = doc.take_pending_syntax_edits();
+    assert_eq!(syntax.len(), 1);
+    assert_eq!(syntax[0].start_byte, first.len() + prefix.len());
+    assert_eq!(syntax[0].start_pos, Position::new(1, prefix.len()));
+    assert_eq!(syntax[0].old_end_pos, Position::new(1, prefix.len() + "🌍e\u{301}".len()));
+    assert_eq!(syntax[0].new_end_pos, Position::new(1, prefix.len() + "雪".len()));
+
+    assert!(doc.undo());
+    assert_eq!(doc.primary_cursor(), selection);
+    assert_eq!(doc.to_save_bytes(), text.as_bytes());
+    assert!(!doc.is_dirty());
+    let undo = doc.take_journal();
+    assert_eq!(undo[0].end_pos_utf16, Position::new(1, units + 1));
+    assert!(doc.redo());
+    assert_eq!(doc.cursor_position(), Position::new(1, start + 1));
+    assert_eq!(doc.to_save_bytes(), text.replace("🌍e\u{301}end", "雪end").as_bytes());
+    doc.take_journal();
+    doc.insert_text("🚀");
+    let insertion = doc.take_journal();
+    assert_eq!(insertion[0].start_pos_utf16, Position::new(1, units + 1));
+    assert_eq!(insertion[0].end_pos_utf16, insertion[0].start_pos_utf16);
+}
+
+#[test]
+fn mixed_line_endings_serialize_across_chunks_without_losing_bom_or_text() {
+    for (trailer, expected) in
+        [("\r\n\r\n\r\n", LineEnding::Crlf), ("\n\n\n", LineEnding::Lf), ("", LineEnding::Lf)]
+    {
+        let prefix = "я🌍".repeat(171);
+        let body = format!("{prefix}\r\n雪\r\r\nx\ny\nz\r").repeat(45) + trailer;
+        let input = format!("\u{feff}\u{feff}{body}");
+        let doc = EditorDocument::from_bytes(DocumentId::new(1), None, input.as_bytes());
+        assert_eq!(doc.buffer.text(), format!("\u{feff}{body}"));
+        assert_eq!(doc.line_ending(), expected);
+        assert!(doc.buffer.rope().chunks().count() > 1);
+        let reference = input.replace("\r\n", "\n").replace('\r', "\n");
+        let normalized =
+            if expected == LineEnding::Crlf { reference.replace('\n', "\r\n") } else { reference };
+        assert_eq!(doc.to_save_bytes(), normalized.as_bytes());
+    }
+}
+
+#[test]
+fn complete_document_preserves_valid_replacement_characters_and_counts_malformed_bytes() {
+    for input in [
+        &b""[..],
+        &UTF8_BOM,
+        b"\xef\xbb",
+        b"\xef\xbb\xbf\xff\xef\xbf\xbd\xf0\x9f",
+        "before\u{feff}after\u{fffd}".as_bytes(),
+    ] {
+        let mut decoder = IncrementalUtf8Decoder::lossy(BomPolicy::Strip);
+        let mut text = String::new();
+        for part in input.chunks(2) {
+            text.push_str(&decoder.decode_chunk(part).expect("lossy chunk").text);
+        }
+        let eof = decoder.finish().expect("lossy EOF");
+        text.push_str(&eof.text);
+        let doc = EditorDocument::from_bytes(DocumentId::new(1), None, input);
+        assert_eq!(doc.buffer.text(), text);
+        assert_eq!(doc.malformed_utf8_count, eof.total_malformed);
+        assert_eq!(doc.to_save_bytes().starts_with(&UTF8_BOM), eof.bom_detected);
+        assert_eq!(doc.to_save_bytes(), String::from_utf8_lossy(input).as_bytes());
+    }
 }
 
 #[test]
@@ -622,4 +790,51 @@ fn forward_delete_at_both_halves_of_crlf_preserves_next_line() {
     assert_eq!(doc.cursors, [Cursor::collapsed(1)]);
     assert!(doc.undo());
     assert_eq!(doc.buffer.text(), "я\r\n🔑!");
+}
+
+#[test]
+fn duplicate_full_lines_moves_both_selection_endpoints() {
+    let mut doc = EditorDocument::from_text(
+        DocumentId::new(1),
+        None,
+        LanguageId::PlainText,
+        "aaa\r\nbbb\r\nccc",
+    );
+    doc.cursors = vec![Cursor::selection(5, 0), Cursor::collapsed(13)];
+    doc.duplicate_lines_down();
+    assert_eq!(doc.buffer.text(), "aaa\r\naaa\r\nbbb\r\nccc\r\nccc");
+    assert_eq!(doc.cursors, [Cursor::selection(10, 5), Cursor::collapsed(23)]);
+}
+
+#[test]
+fn joining_and_changing_case_preserve_unedited_cursors() {
+    use vsr_editor::CaseTransform;
+    let mut doc = EditorDocument::from_text(
+        DocumentId::new(1),
+        None,
+        LanguageId::PlainText,
+        "ß + ABC\n  b\nlast",
+    );
+    doc.cursors = vec![Cursor::selection(0, 1), Cursor::selection(4, 7), Cursor::collapsed(14)];
+    doc.transform_case(CaseTransform::Upper);
+    assert_eq!(doc.buffer.text(), "SS + ABC\n  b\nLAST");
+    assert_eq!(
+        doc.cursors,
+        [Cursor::selection(0, 2), Cursor::selection(5, 8), Cursor::collapsed(17)]
+    );
+
+    doc.cursors = vec![Cursor::collapsed(0), Cursor::collapsed(15)];
+    doc.join_lines();
+    assert_eq!(doc.buffer.text(), "SS + ABC b\nLAST");
+    assert_eq!(doc.cursors, [Cursor::collapsed(8), Cursor::collapsed(13)]);
+}
+
+#[test]
+fn line_comment_respects_unicode_whitespace_without_deleting_any_of_it() {
+    let mut doc =
+        EditorDocument::from_text(DocumentId::new(1), None, LanguageId::Rust, "\u{a0}// foo");
+    assert!(doc.toggle_line_comment());
+    assert_eq!(doc.buffer.text(), "// \u{a0}// foo");
+    assert!(doc.toggle_line_comment());
+    assert_eq!(doc.buffer.text(), "\u{a0}// foo");
 }

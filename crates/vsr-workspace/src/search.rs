@@ -1,18 +1,85 @@
 use crate::error::{Result, WorkspaceError};
 use crate::glob::GlobFilter;
-use crate::lock::{coordination_lock_path, read_modify_write_if_some_locked, FileLockGuard};
-use crate::snapshot::{check_external_modification, ExternalChangeStatus, FileSnapshot};
+use crate::lock::{
+    atomic_write_while_locked, coordination_lock_path, read_modify_write_if_some_locked,
+    FileLockGuard,
+};
+use crate::snapshot::FileSnapshot;
 use ignore::WalkBuilder;
 use rayon::prelude::*;
-use regex::{NoExpand, Regex, RegexBuilder};
+use regex::{Regex, RegexBuilder};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
-use std::fs::{File, OpenOptions};
-use std::io::{Read, Write};
+use std::fs::File;
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
-use uuid::Uuid;
+
+#[derive(Default)]
+struct SiblingCache {
+    names: BTreeMap<usize, (PathBuf, std::collections::HashSet<std::ffi::OsString>)>,
+}
+
+impl SiblingCache {
+    fn contains(
+        &mut self,
+        depth: usize,
+        path: &Path,
+        candidate: &std::ffi::OsStr,
+        cancel: Option<&AtomicBool>,
+    ) -> Result<bool> {
+        let Some(parent) = path.parent() else { return Ok(false) };
+        let (dir, entries) = self.names.entry(depth).or_default();
+        if dir != parent || dir.as_os_str().is_empty() {
+            // Compare literal names, including hidden and ignored siblings.
+            // Do not open an entry, resolve a link or interpret a template as a path.
+            let mut names = std::collections::HashSet::new();
+            for item in std::fs::read_dir(parent)? {
+                if cancel.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
+                    return Err(WorkspaceError::Task("Cancelled sibling check".into()));
+                }
+                names.insert(item?.file_name());
+            }
+            *dir = parent.to_owned();
+            *entries = names;
+        }
+        Ok(entries.contains(candidate))
+    }
+
+    /// The source bytes may be unchanged even though a new sibling now
+    /// excludes the file or one of its parents. Never add new targets.
+    fn check_target(
+        &mut self,
+        root: &Path,
+        path: &Path,
+        filter: &GlobFilter,
+        cancel: Option<&AtomicBool>,
+    ) -> Result<()> {
+        for ancestor in path.ancestors().take_while(|p| *p != root) {
+            let Ok(rel) = ancestor.strip_prefix(root) else { continue };
+            let mut failure = None;
+            let hidden = filter.sibling_matches(rel, |name| {
+                match self.contains(rel.components().count(), ancestor, name, cancel) {
+                    Ok(found) => found,
+                    Err(error) => {
+                        failure = Some(error);
+                        true
+                    }
+                }
+            });
+            if let Some(error) = failure {
+                return Err(error);
+            }
+            if hidden {
+                return Err(WorkspaceError::Task(
+                    "Excluded by a new sibling since preview. Run Preview again.".into(),
+                ));
+            }
+        }
+        Ok(())
+    }
+}
 
 /// Default hard cap on returned search matches.
 pub const DEFAULT_MAX_SEARCH_RESULTS: usize = 5_000;
@@ -32,6 +99,12 @@ pub struct SearchOptions {
     pub is_regex: bool,
     pub include_globs: Vec<String>,
     pub exclude_globs: Vec<String>,
+    /// Complete exclusion patterns for canonical project roots with resource overrides.
+    /// Other roots use exclude_globs. Per-query exclusions belong in both lists.
+    pub folder_exclude_globs: BTreeMap<PathBuf, Vec<String>>,
+    /// Workspace sibling conditions, and complete per-root replacements (possibly empty).
+    pub sibling_exclude_globs: Vec<(String, String)>,
+    pub folder_sibling_exclude_globs: BTreeMap<PathBuf, Vec<(String, String)>>,
     pub max_results: usize,
     pub max_file_size_bytes: u64,
     pub respect_gitignore: bool,
@@ -47,6 +120,9 @@ impl Default for SearchOptions {
             is_regex: false,
             include_globs: Vec::new(),
             exclude_globs: Vec::new(),
+            folder_exclude_globs: BTreeMap::new(),
+            sibling_exclude_globs: Vec::new(),
+            folder_sibling_exclude_globs: BTreeMap::new(),
             max_results: DEFAULT_MAX_SEARCH_RESULTS,
             max_file_size_bytes: DEFAULT_MAX_FILE_SIZE_BYTES,
             respect_gitignore: true,
@@ -56,6 +132,13 @@ impl Default for SearchOptions {
 }
 
 impl SearchOptions {
+    fn exclude_for(&self, root: &Path) -> Result<GlobFilter> {
+        let rules = self.folder_exclude_globs.get(root).unwrap_or(&self.exclude_globs);
+        let siblings =
+            self.folder_sibling_exclude_globs.get(root).unwrap_or(&self.sibling_exclude_globs);
+        GlobFilter::from_patterns(rules, false)?.with_siblings(siblings, false)
+    }
+
     /// Convenience constructor for a literal search query.
     pub fn literal(query: impl Into<String>) -> Self {
         Self { query: query.into(), ..Self::default() }
@@ -194,12 +277,30 @@ fn collect_candidate_files(
         .parents(respect_gitignore)
         .filter_entry({
             let root = root.to_path_buf();
+            let exclude = exclude.clone();
+            // Only conditional hits need a directory listing. Cache the last
+            // directory per depth so a descent doesn't re-read all parent names.
+            let siblings = std::sync::Mutex::new(SiblingCache::default());
+            let cancelled = cancel.cloned();
             move |entry| {
-                if entry.file_type().is_some_and(|ft| ft.is_dir()) {
-                    !should_skip_dir(entry.path(), &root)
-                } else {
-                    true
+                let path = entry.path();
+                if path == root
+                    || cancelled.as_ref().is_some_and(|flag| flag.load(Ordering::Relaxed))
+                {
+                    return true;
                 }
+                if entry.file_type().is_some_and(|ft| ft.is_dir()) && should_skip_dir(path, &root) {
+                    return false;
+                }
+                let rel = path.strip_prefix(&root).unwrap_or(path);
+                !exclude.is_excluded(rel)
+                    && !exclude.sibling_matches(rel, |name| {
+                        siblings
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                            .contains(entry.depth(), path, name, cancelled.as_deref())
+                            .unwrap_or(true)
+                    })
             }
         });
 
@@ -220,9 +321,6 @@ fn collect_candidate_files(
         let path = dent.path();
         let rel = path.strip_prefix(root).unwrap_or(path);
 
-        if !exclude.is_empty() && exclude.is_excluded(rel) {
-            continue;
-        }
         if !include.is_empty() && !include.is_match(rel) {
             continue;
         }
@@ -274,7 +372,7 @@ pub fn search_workspace(root: &Path, options: &SearchOptions) -> Result<SearchSu
 
     let regex = compile_search_regex(options)?;
     let include = GlobFilter::from_patterns(&options.include_globs, false)?;
-    let exclude = GlobFilter::from_patterns(&options.exclude_globs, false)?;
+    let exclude = options.exclude_for(root)?;
 
     let (files, walk_cancelled) = collect_candidate_files(
         root,
@@ -327,7 +425,7 @@ pub fn search_workspace(root: &Path, options: &SearchOptions) -> Result<SearchSu
             files_searched.fetch_add(1, Ordering::Relaxed);
 
             let mut matches_in_file = Vec::new();
-            for (line_idx, raw_line) in text.lines().enumerate() {
+            for (line_idx, raw_line) in without_bom(text).lines().enumerate() {
                 if cancel_flag.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
                     cancelled.store(true, Ordering::Relaxed);
                     break;
@@ -397,13 +495,23 @@ pub fn index_workspace_files(
     max_files: usize,
     cancel: Option<&Arc<AtomicBool>>,
 ) -> Result<Vec<PathBuf>> {
+    let exclude = GlobFilter::from_patterns(exclude_globs, false)?;
+    index_workspace_files_filtered(root, &exclude, max_files, cancel)
+}
+
+/// Quick Open uses the same conditional exclusions as a workspace search.
+pub fn index_workspace_files_filtered(
+    root: &Path,
+    exclude: &GlobFilter,
+    max_files: usize,
+    cancel: Option<&Arc<AtomicBool>>,
+) -> Result<Vec<PathBuf>> {
     if !root.is_dir() {
         return Err(WorkspaceError::NotADirectory(root.to_path_buf()));
     }
     let include = GlobFilter::empty();
-    let exclude = GlobFilter::from_patterns(exclude_globs, false)?;
     let (mut files, _cancelled) =
-        collect_candidate_files(root, &include, &exclude, true, None, Some(max_files), cancel);
+        collect_candidate_files(root, &include, exclude, true, None, Some(max_files), cancel);
     files.sort_by(|a, b| {
         let ra = a.strip_prefix(root).unwrap_or(a);
         let rb = b.strip_prefix(root).unwrap_or(b);
@@ -450,7 +558,7 @@ fn fuzzy_score(candidate: &str, query_lower: &str) -> Option<i64> {
     let file_name_start = cand_lower.rfind('/').map_or(0, |i| i + 1);
     let mut score = 0i64;
     let mut search_from = 0usize;
-    let mut prev_match_idx: Option<usize> = None;
+    let mut prev_match_end = None;
 
     for qch in query_lower.chars() {
         let slice = &cand_lower[search_from..];
@@ -469,12 +577,12 @@ fn fuzzy_score(candidate: &str, query_lower: &str) -> Option<i64> {
                 score += 12;
             }
         }
-        if prev_match_idx.is_some_and(|p| abs_idx == p + 1) {
+        if prev_match_end == Some(abs_idx) {
             score += 14;
         }
 
-        prev_match_idx = Some(abs_idx);
         search_from = abs_idx + qch.len_utf8();
+        prev_match_end = Some(search_from);
     }
 
     // Prefer shorter relative paths slightly on ties.
@@ -482,87 +590,237 @@ fn fuzzy_score(candidate: &str, query_lower: &str) -> Option<i64> {
     Some(score)
 }
 
-/// Preview workspace-wide search-and-replace line diffs without touching any files on disk.
-///
-/// When `options.is_regex` is `true`, `replacement` supports standard Rust regex capture groups
-/// (e.g. `${1}`). When `false`, `replacement` is treated strictly as literal text (`$...` is
-/// never expanded).
+/// A complete preview built from the same reads as its conflict baselines.
+/// A cancelled or oversized preview never yields an actionable partial plan.
+#[derive(Debug, Clone, Default)]
+pub struct ReplacePlan {
+    pub changes: Vec<ReplacePreview>,
+    pub snapshots: BTreeMap<PathBuf, FileSnapshot>,
+    /// Exact conditional rules that were in effect when this plan was created.
+    pub sibling_filters: BTreeMap<PathBuf, GlobFilter>,
+}
+
+// Bound the retained before/after text independently of the number of matching
+// rows. A zero-width expression may insert text at every character.
+const MAX_PREVIEW_BYTES: usize = 32 * 1024 * 1024;
+
+fn oversized() -> WorkspaceError {
+    WorkspaceError::Task(
+        "Replacement preview exceeds 32 MiB. Narrow the search or use a shorter replacement."
+            .into(),
+    )
+}
+
+fn without_bom(text: &str) -> &str {
+    text.strip_prefix('\u{feff}').unwrap_or(text)
+}
+
+fn line_change(
+    line: &str,
+    regex: &Regex,
+    replacement: &str,
+    expand: bool,
+) -> Result<Option<(String, usize)>> {
+    let mut result = String::new();
+    let mut from = 0;
+    let mut count = 0;
+    let references = if expand { replacement.matches('$').count() } else { 0 };
+    for captures in regex.captures_iter(line) {
+        let found = captures.get(0).expect("a match always has group zero");
+        result.push_str(&line[from..found.start()]);
+        // Each capture is at most the complete match. Check before expanding
+        // a replacement which repeats a large capture many times.
+        let bound = replacement.len().saturating_add(references.saturating_mul(found.len()));
+        if result.len().saturating_add(bound) > MAX_PREVIEW_BYTES {
+            return Err(oversized());
+        }
+        if references == 0 {
+            result.push_str(replacement);
+        } else {
+            captures.expand(replacement, &mut result);
+        }
+        count += 1;
+        from = found.end();
+    }
+    if count == 0 {
+        return Ok(None);
+    }
+    result.push_str(&line[from..]);
+    if result.len() > MAX_PREVIEW_BYTES {
+        return Err(oversized());
+    }
+    Ok(Some((result, count)))
+}
+
+/// Assemble only reviewed line bodies. Preserve the BOM, mixed line endings
+/// and a missing final newline byte for byte. Like `str::lines`, do not create
+/// a phantom empty row after a terminal newline.
+fn rewrite_lines(
+    text: &str,
+    mut change: impl FnMut(usize, &str) -> Result<Option<(String, usize)>>,
+) -> Result<Option<(Vec<u8>, usize)>> {
+    let body = without_bom(text);
+    let mut at = text.len() - body.len();
+    let mut copied = 0;
+    let mut output = Vec::new();
+    let mut applied = 0;
+    let bytes = text.as_bytes();
+    for (index, part) in body.split_inclusive('\n').enumerate() {
+        let line = part.strip_suffix("\r\n").or_else(|| part.strip_suffix('\n')).unwrap_or(part);
+        if let Some((new_line, count)) = change(index + 1, line)? {
+            output.extend_from_slice(&bytes[copied..at]);
+            output.extend_from_slice(new_line.as_bytes());
+            if output.len() > MAX_PREVIEW_BYTES {
+                return Err(oversized());
+            }
+            copied = at + line.len();
+            applied += count;
+        }
+        at += part.len();
+    }
+    if applied == 0 {
+        return Ok(None);
+    }
+    output.extend_from_slice(&bytes[copied..]);
+    Ok(Some((output, applied)))
+}
+
+/// Preview workspace-wide search-and-replace line diffs without writing.
+/// Regex replacements support capture groups. Literal replacements keep `$` verbatim.
 pub fn search_workspace_replace_preview(
     root: &Path,
     options: &SearchOptions,
     replacement: &str,
 ) -> Result<Vec<ReplacePreview>> {
-    if !root.is_dir() {
-        return Err(WorkspaceError::NotADirectory(root.to_path_buf()));
-    }
-    if options.query.is_empty() || options.max_results == 0 {
-        return Ok(Vec::new());
-    }
+    Ok(preview_replacements(&[root.to_owned()], options, replacement)?.changes)
+}
 
+/// Use one line and memory budget for all folders. Refuse a partial preview
+/// rather than offering to replace unseen matches in a partially scanned file.
+pub fn preview_replacements(
+    roots: &[PathBuf],
+    options: &SearchOptions,
+    replacement: &str,
+) -> Result<ReplacePlan> {
+    let mut plan = ReplacePlan::default();
+    if options.query.is_empty() || options.max_results == 0 {
+        return Ok(plan);
+    }
     let regex = compile_search_regex(options)?;
     let include = GlobFilter::from_patterns(&options.include_globs, false)?;
-    let exclude = GlobFilter::from_patterns(&options.exclude_globs, false)?;
+    let cancelled = || options.cancel.as_deref().is_some_and(|flag| flag.load(Ordering::Relaxed));
+    let mut remaining = MAX_PREVIEW_BYTES;
 
-    let (files, cancelled) = collect_candidate_files(
-        root,
-        &include,
-        &exclude,
-        options.respect_gitignore,
-        Some(options.max_file_size_bytes),
-        None,
-        options.cancel.as_ref(),
-    );
-    if cancelled {
-        return Ok(Vec::new());
-    }
-
-    let mut previews = Vec::new();
-    let cancel = options.cancel.as_deref();
-
-    for path in files {
-        if cancel.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
-            break;
+    for root in roots {
+        if !root.is_dir() {
+            return Err(WorkspaceError::NotADirectory(root.clone()));
         }
-        let Ok(bytes) = std::fs::read(&path) else {
-            continue;
-        };
-        if is_probably_binary(&bytes) {
-            continue;
+        let exclude = options.exclude_for(root)?;
+        let (files, stopped) = collect_candidate_files(
+            root,
+            &include,
+            &exclude,
+            options.respect_gitignore,
+            Some(options.max_file_size_bytes),
+            None,
+            options.cancel.as_ref(),
+        );
+        if stopped {
+            return Ok(ReplacePlan::default());
         }
-        let Ok(text) = std::str::from_utf8(&bytes) else {
-            continue;
-        };
-
-        for (line_idx, raw_line) in text.lines().enumerate() {
-            let count = regex.find_iter(raw_line).count();
-            if count == 0 {
+        if !exclude.sibling_patterns().is_empty() && !files.is_empty() {
+            plan.sibling_filters.insert(root.clone(), exclude);
+        }
+        for path in files {
+            if cancelled() {
+                return Ok(ReplacePlan::default());
+            }
+            if plan.snapshots.contains_key(&path) {
                 continue;
             }
-            let new_line = if options.is_regex {
-                regex.replace_all(raw_line, replacement).into_owned()
-            } else {
-                regex.replace_all(raw_line, NoExpand(replacement)).into_owned()
-            };
-            previews.push(ReplacePreview {
-                path: path.clone(),
-                line: line_idx + 1,
-                old_line: raw_line.to_owned(),
-                new_line,
-                replacement_count: count,
-            });
-            if previews.len() >= options.max_results {
-                return Ok(previews);
+            let Ok((bytes, snapshot)) = FileSnapshot::read(&path) else { continue };
+            if snapshot.size > options.max_file_size_bytes || is_probably_binary(&bytes) {
+                continue;
+            }
+            let Ok(text) = std::str::from_utf8(&bytes) else { continue };
+            let first = plan.changes.len();
+            for (index, line) in without_bom(text).lines().enumerate() {
+                if cancelled() {
+                    return Ok(ReplacePlan::default());
+                }
+                let Some((new_line, replacement_count)) =
+                    line_change(line, &regex, replacement, options.is_regex)?
+                else {
+                    continue;
+                };
+                if plan.changes.len() >= options.max_results {
+                    return Err(WorkspaceError::Task(format!(
+                        "More than {} matching lines. Narrow the search before replacing.",
+                        options.max_results
+                    )));
+                }
+                remaining =
+                    remaining.checked_sub(line.len() + new_line.len()).ok_or_else(oversized)?;
+                plan.changes.push(ReplacePreview {
+                    path: path.clone(),
+                    line: index + 1,
+                    old_line: line.to_owned(),
+                    new_line,
+                    replacement_count,
+                });
+            }
+            if plan.changes.len() != first {
+                plan.snapshots.insert(path, snapshot);
             }
         }
     }
+    Ok(plan)
+}
 
-    Ok(previews)
+impl ReplacePlan {
+    /// Consume exactly the reviewed edits. No query or replacement text is
+    /// taken from a mutable UI field and no new file is discovered at apply time.
+    pub fn apply(self, cancel: Option<&AtomicBool>) -> Result<CheckedReplaceApplySummary> {
+        let mut by_file: BTreeMap<PathBuf, Vec<ReplacePreview>> = BTreeMap::new();
+        for row in self.changes {
+            by_file.entry(row.path.clone()).or_default().push(row);
+        }
+        if !by_file.keys().eq(self.snapshots.keys()) {
+            return Err(WorkspaceError::Task("Incomplete preview. Run Preview again.".into()));
+        }
+        let mut siblings = SiblingCache::default();
+        Ok(apply_checked(&self.snapshots, cancel, |path, text| {
+            if !self.sibling_filters.is_empty() {
+                if let Some((root, filter)) =
+                    path.ancestors().find_map(|p| self.sibling_filters.get_key_value(p))
+                {
+                    siblings.check_target(root, path, filter, cancel)?;
+                }
+            }
+            let mut rows = by_file.remove(path).unwrap_or_default().into_iter().peekable();
+            let mismatch = || WorkspaceError::Task("Preview changed. Run Preview again.".into());
+            let update = rewrite_lines(text, |number, line| {
+                if rows.peek().is_none_or(|row| row.line != number) {
+                    return Ok(None);
+                }
+                let row = rows.next().ok_or_else(mismatch)?;
+                if row.old_line != line || row.replacement_count == 0 {
+                    return Err(mismatch());
+                }
+                Ok(Some((row.new_line, row.replacement_count)))
+            })?;
+            if rows.next().is_some() {
+                return Err(mismatch());
+            }
+            Ok(update)
+        }))
+    }
 }
 
 /// Apply workspace-wide replacements across matching files using locked atomic writes.
 ///
-/// Each modified file is updated via [`read_modify_write_locked`], keeping the coordination
-/// [`crate::FileLockGuard`] alive for the entire read -> replace -> atomic temp-rename cycle.
+/// Keeps the coordination lock for the entire read, line replacement and
+/// atomic rename cycle. Interactive callers should use [`ReplacePlan::apply`].
 pub fn apply_workspace_replacements(
     root: &Path,
     options: &SearchOptions,
@@ -577,7 +835,7 @@ pub fn apply_workspace_replacements(
 
     let regex = compile_search_regex(options)?;
     let include = GlobFilter::from_patterns(&options.include_globs, false)?;
-    let exclude = GlobFilter::from_patterns(&options.exclude_globs, false)?;
+    let exclude = options.exclude_for(root)?;
 
     let (files, cancelled) = collect_candidate_files(
         root,
@@ -611,17 +869,13 @@ pub fn apply_workspace_replacements(
                 skipped = true;
                 return Ok(None);
             };
-            let matches = regex.find_iter(text).count();
-            if matches == 0 {
-                return Ok(None);
-            }
-            count_in_file = matches;
-            let updated = if options.is_regex {
-                regex.replace_all(text, replacement).into_owned()
-            } else {
-                regex.replace_all(text, NoExpand(replacement)).into_owned()
-            };
-            Ok(Some(updated.into_bytes()))
+            let change = rewrite_lines(text, |_, line| {
+                line_change(line, &regex, replacement, options.is_regex)
+            })?;
+            Ok(change.map(|(bytes, count)| {
+                count_in_file = count;
+                bytes
+            }))
         })?;
 
         if skipped {
@@ -644,7 +898,7 @@ pub fn apply_workspace_replacements(
 /// one externally deleted after preview, the per-file coordination lock is held across the whole
 /// check -> read -> replace -> atomic rename cycle:
 ///
-/// - [`ExternalChangeStatus::Modified`] / [`ExternalChangeStatus::Deleted`] relative to the
+/// - [`crate::ExternalChangeStatus::Modified`] / [`crate::ExternalChangeStatus::Deleted`] relative to the
 ///   expected snapshot yield [`ReplaceFileOutcome::Modified`] / [`ReplaceFileOutcome::Deleted`]
 ///   and no write is performed.
 /// - A file that disappears before it is read yields [`ReplaceFileOutcome::Deleted`]; it is
@@ -678,19 +932,28 @@ pub fn apply_workspace_replacements_checked(
     // Preserve setup validation for glob options, but do not use them to add targets: the
     // preview snapshot map is the sole authority for checked replacements.
     let _include = GlobFilter::from_patterns(&options.include_globs, false)?;
-    let _exclude = GlobFilter::from_patterns(&options.exclude_globs, false)?;
+    let _exclude = options.exclude_for(root)?;
 
-    if cancel.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
-        summary.cancelled = true;
-        return Ok(summary);
-    }
+    Ok(apply_checked(expected, cancel, |_, text| {
+        rewrite_lines(text, |_, line| line_change(line, &regex, replacement, options.is_regex))
+    }))
+}
+
+type TextUpdate = Option<(Vec<u8>, usize)>;
+
+fn apply_checked(
+    expected: &BTreeMap<PathBuf, FileSnapshot>,
+    cancel: Option<&AtomicBool>,
+    mut edit: impl FnMut(&Path, &str) -> Result<TextUpdate>,
+) -> CheckedReplaceApplySummary {
+    let mut summary = CheckedReplaceApplySummary::default();
 
     for (path, snapshot) in expected {
         if cancel.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
             summary.cancelled = true;
             break;
         }
-        let outcome = match apply_checked_to_file(path, options, &regex, replacement, snapshot) {
+        let outcome = match apply_checked_to_file(path, snapshot, |text| edit(path, text)) {
             Ok(outcome) => outcome,
             Err(err) => ReplaceFileOutcome::Error(err.to_string()),
         };
@@ -709,39 +972,27 @@ pub fn apply_workspace_replacements_checked(
     if cancel.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
         summary.cancelled = true;
     }
-    Ok(summary)
+    summary
 }
 
 /// Checked single-file replacement cycle. The coordination lock is held for the entire
 /// snapshot check, read, and atomic write so no cooperating writer can slip in between.
 fn apply_checked_to_file(
     path: &Path,
-    options: &SearchOptions,
-    regex: &Regex,
-    replacement: &str,
     expected: &FileSnapshot,
+    edit: impl FnOnce(&str) -> Result<TextUpdate>,
 ) -> Result<ReplaceFileOutcome> {
     let lock_path = coordination_lock_path(path);
     let _guard = FileLockGuard::lock_exclusive(&lock_path)?;
 
-    match check_external_modification(path, expected)? {
-        ExternalChangeStatus::Unchanged => {}
-        ExternalChangeStatus::Modified(fresh) => {
-            return Ok(ReplaceFileOutcome::Modified(fresh));
-        }
-        ExternalChangeStatus::Deleted => return Ok(ReplaceFileOutcome::Deleted),
-    }
-
-    let bytes = match std::fs::read(path) {
-        Ok(bytes) => bytes,
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-            // Never recreate a deleted file, even for empty-matching regexes.
-            return Ok(ReplaceFileOutcome::Deleted);
-        }
-        Err(source) => {
-            return Err(WorkspaceError::IoPath { path: path.to_path_buf(), source });
-        }
+    let (bytes, current) = match FileSnapshot::read(path) {
+        Ok(value) => value,
+        Err(WorkspaceError::NotFound(_)) => return Ok(ReplaceFileOutcome::Deleted),
+        Err(error) => return Err(error),
     };
+    if !current.same_contents(expected) {
+        return Ok(ReplaceFileOutcome::Modified(current));
+    }
 
     if is_probably_binary(&bytes) {
         return Ok(ReplaceFileOutcome::Skipped);
@@ -749,65 +1000,9 @@ fn apply_checked_to_file(
     let Ok(text) = std::str::from_utf8(&bytes) else {
         return Ok(ReplaceFileOutcome::Skipped);
     };
-    let matches = regex.find_iter(text).count();
-    if matches == 0 {
+    let Some((updated, replacements)) = edit(text)? else {
         return Ok(ReplaceFileOutcome::NoMatches);
-    }
-    let updated = if options.is_regex {
-        regex.replace_all(text, replacement).into_owned()
-    } else {
-        regex.replace_all(text, NoExpand(replacement)).into_owned()
     };
-    atomic_write_while_locked(path, updated.as_bytes())?;
-    Ok(ReplaceFileOutcome::Applied { replacements: matches })
-}
-
-/// Atomically replace `path` with `content` while the caller already holds the coordination
-/// lock.
-///
-/// Mirrors the private write cycle in [`crate::lock`]; re-acquiring the lock here (e.g. via
-/// [`crate::atomic_write`]) could self-deadlock on platforms with per-handle lock semantics.
-fn atomic_write_while_locked(path: &Path, content: &[u8]) -> Result<()> {
-    let parent =
-        path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or_else(|| Path::new("."));
-
-    std::fs::create_dir_all(parent)
-        .map_err(|source| WorkspaceError::IoPath { path: parent.to_path_buf(), source })?;
-
-    let existing_perms = std::fs::metadata(path).ok().map(|m| m.permissions());
-    let file_name = path.file_name().and_then(|n| n.to_str()).unwrap_or("file");
-    let tmp_path = parent.join(format!(".{file_name}.{}.vsrtmp", Uuid::new_v4()));
-
-    let write_res = (|| -> Result<()> {
-        let mut tmp = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&tmp_path)
-            .map_err(|source| WorkspaceError::IoPath { path: tmp_path.clone(), source })?;
-
-        tmp.write_all(content)
-            .map_err(|source| WorkspaceError::IoPath { path: tmp_path.clone(), source })?;
-        tmp.sync_all()
-            .map_err(|source| WorkspaceError::IoPath { path: tmp_path.clone(), source })?;
-
-        if let Some(perms) = existing_perms {
-            let _ = tmp.set_permissions(perms);
-        }
-        drop(tmp);
-
-        std::fs::rename(&tmp_path, path)
-            .map_err(|source| WorkspaceError::IoPath { path: path.to_path_buf(), source })?;
-
-        // Best-effort directory fsync for durability on POSIX filesystems.
-        if let Ok(dir) = File::open(parent) {
-            let _ = dir.sync_all();
-        }
-        Ok(())
-    })();
-
-    if write_res.is_err() {
-        let _ = std::fs::remove_file(&tmp_path);
-    }
-
-    write_res
+    atomic_write_while_locked(path, &updated)?;
+    Ok(ReplaceFileOutcome::Applied { replacements })
 }

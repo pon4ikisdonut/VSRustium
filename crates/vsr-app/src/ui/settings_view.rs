@@ -1,10 +1,14 @@
 //! Interactive settings editor. Edits are saved to the selected scope only.
 mod catalog;
 mod document;
+pub(crate) mod drafts;
+mod sync;
 
+use crate::folder_settings::Scope;
 use egui::{vec2, Align, Align2, FontId, Layout, Rect, RichText, ScrollArea, Sense, Stroke, Ui};
 use serde_json::Value;
-use std::path::Path;
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
 use vsr_config::builtin_themes;
 
 use crate::{state::VsrAppState, theme::ThemePalette, ui::icons::codicon};
@@ -14,11 +18,73 @@ use document::Document;
 #[derive(Clone, Default)]
 struct Page {
     doc: Document,
-    other_draft: Option<Document>,
+    drafts: HashMap<PathBuf, Document>,
     tab: Option<u64>,
     query: String,
     group: usize,
     top: bool,
+    sync: Option<sync::Panel>,
+}
+
+/// A saved workspace owns its "settings" member. In an unsaved multi-folder
+/// window the user may edit individual folders but there is no shared file yet.
+struct Scopes<'a> {
+    user: PathBuf,
+    workspace: Option<PathBuf>,
+    saved: bool,
+    folders: &'a [(PathBuf, String)],
+}
+
+impl<'a> Scopes<'a> {
+    fn for_state(state: &'a VsrAppState) -> Self {
+        let saved = state.workspace_file.is_some();
+        let scoped = saved || state.folders.len() > 1;
+        Self {
+            user: state.paths.settings_path(),
+            workspace: if scoped {
+                state.workspace_file.clone()
+            } else {
+                state.workspace_root.as_ref().map(|root| root.join(".vscode/settings.json"))
+            },
+            saved,
+            folders: if scoped { &state.folders } else { &[] },
+        }
+    }
+
+    fn id(&self) -> egui::Id {
+        // Keep drafts across changes to the folder list, Save Workspace As and tab switches.
+        egui::Id::new(("settings", &self.user))
+    }
+
+    fn kind(&self, path: &Path) -> Scope {
+        if path == self.user {
+            Scope::User
+        } else if self.workspace.as_deref() == Some(path) {
+            if self.saved {
+                Scope::SavedWorkspace
+            } else {
+                Scope::Workspace
+            }
+        } else {
+            Scope::Folder
+        }
+    }
+
+    fn open(&self, path: &Path) -> Document {
+        Document::open(path.to_owned(), &self.user, self.kind(path), self.workspace.as_deref())
+    }
+
+    fn allows(&self, path: &Path) -> bool {
+        self.kind(path) != Scope::Folder || self.folder_label(path).is_some()
+    }
+
+    fn folder_label(&self, path: &Path) -> Option<&str> {
+        if !path.ends_with(".vscode/settings.json") {
+            return None;
+        }
+        let root = path.parent()?.parent()?;
+        self.folders.iter().find(|(p, _)| p == root).map(|(_, label)| label.as_str())
+    }
 }
 
 /// The global keybinding handler consumes Ctrl+S before the editor is drawn.
@@ -27,23 +93,34 @@ pub fn request_save(ctx: &egui::Context) {
 }
 
 pub fn show(state: &mut VsrAppState, ui: &mut Ui) {
-    let user = state.paths.settings_path();
-    let workspace = state.workspace_root.as_ref().map(|root| root.join(".vscode/settings.json"));
-    let id = egui::Id::new(("settings", &user, &workspace));
+    let open_user_json = std::mem::take(&mut state.settings_json_requested);
+    let scopes = Scopes::for_state(state);
+    let id = scopes.id();
     let mut page = ui.data_mut(|d| d.remove_temp::<Page>(id)).unwrap_or_default();
     let tab = state
         .tabs
         .iter()
         .find(|t| matches!(t.content, crate::state::TabContent::Settings))
         .map(|t| t.id);
-    if page.doc.path.as_os_str().is_empty()
-        || (page.tab != tab && !page.doc.dirty() && page.other_draft.is_none())
+    if !scopes.allows(&page.doc.path) {
+        page.switch_scope(&scopes.user, &scopes);
+    } else if page.doc.scope != scopes.kind(&page.doc.path)
+        || (page.doc.scope == Scope::Folder && page.doc.parent_workspace != scopes.workspace)
+        || (page.tab != tab && !page.doc.dirty() && page.drafts.is_empty())
     {
-        page.doc = Document::open(user.clone(), &user);
+        let path = if page.tab != tab && !page.doc.dirty() {
+            scopes.user.clone()
+        } else {
+            page.doc.path.clone()
+        };
+        page.load_scope(&path, &scopes);
+    }
+    if page.tab != tab || open_user_json {
+        page.sync = None;
     }
     page.tab = tab;
-    if std::mem::take(&mut state.settings_json_requested) {
-        page.switch_scope(&user, &user);
+    if open_user_json {
+        page.switch_scope(&scopes.user, &scopes);
         page.doc.raw = true;
     }
     let save =
@@ -70,32 +147,57 @@ pub fn show(state: &mut VsrAppState, ui: &mut Ui) {
     pane.visuals_mut().widgets.inactive.bg_stroke = Stroke::new(1.0_f32, p.input_border);
     let ui = &mut pane;
 
+    if let Some(mut panel) = page.sync.take() {
+        match panel.show(ui, state, &mut page.doc) {
+            sync::Outcome::Stay => page.sync = Some(panel),
+            sync::Outcome::Close => {}
+            sync::Outcome::Applied { imported, message } => {
+                if imported {
+                    state.reload_workspace_settings();
+                    crate::theme::apply_egui_visuals(ui.ctx(), &state.palette);
+                }
+                state.toast(vsr_core::NotificationLevel::Info, message);
+                ui.ctx().request_repaint();
+            }
+        }
+        ui.data_mut(|d| d.insert_temp(id, page));
+        return;
+    }
+
     if !page.doc.raw {
         page.search(ui, p);
     }
-    page.toolbar(ui, p, &user, workspace.as_deref());
+    page.toolbar(ui, p, &scopes);
     if let Some(err) = page.doc.error.clone() {
         ui.horizontal_wrapped(|ui| {
             ui.colored_label(p.error_fg, err);
             if ui.button("Reload").on_hover_text("Discard local changes and reload").clicked() {
-                page.doc = Document::open(page.doc.path.clone(), &user);
+                page.doc = scopes.open(&page.doc.path);
             }
         });
     }
     let next = if page.doc.raw {
-        page.raw_editor(ui, p, state.vscode_settings_detected.as_deref(), save)
+        let import =
+            state.vscode_settings_detected.as_deref().filter(|_| page.doc.scope == Scope::User);
+        page.raw_editor(ui, p, import, save)
     } else {
         page.list(ui, p, &state.extensions).map(|(key, value)| page.doc.edit(key, value))
     };
     if let Some(result) = next {
-        match result.and_then(|text| page.doc.save(&user, workspace.as_deref(), text)) {
-            Ok(settings) => {
-                let settings = state.workspace_settings().unwrap_or(settings);
-                let theme = settings.workbench_color_theme.clone();
-                state.settings = settings;
-                state.set_theme(&theme);
-                crate::theme::apply_egui_visuals(ui.ctx(), &state.palette);
-                state.apply_settings_to_open_docs();
+        let old_mode = page.doc.overrides.get("update.mode").cloned();
+        match result.and_then(|text| page.doc.save(&scopes.user, text)) {
+            Ok(()) => {
+                if page.doc.scope == Scope::User
+                    && page.doc.overrides.get("update.mode") != old_mode.as_ref()
+                {
+                    crate::updates::settings_changed(ui.ctx());
+                }
+                if page.doc.scope == Scope::Folder {
+                    state.reload_changed_settings(std::slice::from_ref(&page.doc.path));
+                } else {
+                    state.reload_workspace_settings();
+                    crate::theme::apply_egui_visuals(ui.ctx(), &state.palette);
+                }
                 page.doc.raw = false;
             }
             Err(err) => page.doc.error = Some(err.to_string()),
@@ -127,17 +229,30 @@ fn group_title(group: usize, searching: bool) -> &'static str {
 }
 
 impl Page {
-    fn switch_scope(&mut self, path: &Path, user: &Path) {
-        if self.doc.path == path {
-            return;
+    fn switch_scope(&mut self, path: &Path, scopes: &Scopes<'_>) {
+        if self.doc.path != path && scopes.allows(path) {
+            self.load_scope(path, scopes);
         }
-        let other =
-            self.other_draft.take().unwrap_or_else(|| Document::open(path.to_owned(), user));
-        let old = std::mem::replace(&mut self.doc, other);
-        if old.dirty() {
-            self.other_draft = Some(old);
+    }
+
+    fn load_scope(&mut self, path: &Path, scopes: &Scopes<'_>) {
+        self.sync = None;
+        if self.doc.dirty() {
+            self.drafts.insert(self.doc.path.clone(), std::mem::take(&mut self.doc));
         }
+        self.doc = self.drafts.remove(path).unwrap_or_else(|| scopes.open(path));
+        self.doc.scope = scopes.kind(path);
+        self.doc.parent_workspace =
+            scopes.workspace.clone().filter(|_| self.doc.scope == Scope::Folder);
         self.top = true;
+    }
+
+    fn label(&self, title: &str, path: &Path) -> String {
+        if (self.doc.path == path && self.doc.dirty()) || self.drafts.contains_key(path) {
+            format!("{title} •")
+        } else {
+            title.to_owned()
+        }
     }
 
     fn search(&mut self, ui: &mut Ui, p: &ThemePalette) {
@@ -177,6 +292,7 @@ impl Page {
                         let query = self.query.trim().to_lowercase();
                         let n = SETTINGS
                             .iter()
+                            .filter(|s| self.doc.scope.supports(s.key))
                             .filter(|s| s.matches(&query, self.group, &self.doc.overrides))
                             .count();
                         ui.add_sized(
@@ -213,7 +329,7 @@ impl Page {
         ui.add_space(5.0);
     }
 
-    fn toolbar(&mut self, ui: &mut Ui, p: &ThemePalette, user: &Path, workspace: Option<&Path>) {
+    fn toolbar(&mut self, ui: &mut Ui, p: &ThemePalette, scopes: &Scopes<'_>) {
         let line = ui.available_rect_before_wrap();
         ui.painter().hline(line.x_range(), line.top() + 34.0, Stroke::new(1.0_f32, p.border));
         ui.horizontal(|ui| {
@@ -225,36 +341,102 @@ impl Page {
                     self.doc.raw = false;
                 }
             }
-            for (name, path) in [("User", Some(user)), ("Workspace", workspace)] {
-                let Some(path) = path else {
-                    continue;
+            let compact = ui.available_width() < 370.;
+            let global =
+                [("User", Some(scopes.user.as_path())), ("Workspace", scopes.workspace.as_deref())];
+            if !compact {
+                for (name, path) in global {
+                    let Some(path) = path else { continue };
+                    let selected = self.doc.path == path;
+                    let label = RichText::new(self.label(name, path))
+                        .size(14.0)
+                        .color(if selected { p.foreground } else { p.muted_fg });
+                    let r = ui
+                        .add(egui::Label::new(label).sense(Sense::click()))
+                        .on_hover_text(path.display().to_string());
+                    if selected || r.hovered() {
+                        ui.painter().hline(
+                            r.rect.x_range(),
+                            line.top() + 34.0,
+                            Stroke::new(1.0_f32, p.foreground),
+                        );
+                    }
+                    if r.clicked() {
+                        self.switch_scope(path, scopes);
+                    }
+                    ui.add_space(11.0);
+                }
+            }
+            if compact || !scopes.folders.is_empty() {
+                let name = match self.doc.scope {
+                    Scope::Folder => scopes.folder_label(&self.doc.path).unwrap_or("Folder"),
+                    Scope::User if compact => "User",
+                    _ if compact => "Workspace",
+                    _ => "Folder",
                 };
-                let selected = self.doc.path == path;
-                let dirty = if selected { self.doc.dirty() } else { self.other_draft.is_some() };
-                let name = if dirty { format!("{name} •") } else { name.to_owned() };
-                let label = RichText::new(name).size(14.0).color(if selected {
-                    p.foreground
+                let title = if !compact && self.doc.scope != Scope::Folder {
+                    name.to_owned()
                 } else {
-                    p.muted_fg
-                });
-                let r = ui
-                    .add(egui::Label::new(label).sense(Sense::click()))
-                    .on_hover_text(path.display().to_string());
-                if selected || r.hovered() {
-                    ui.painter().hline(
-                        r.rect.x_range(),
-                        line.top() + 34.0,
-                        Stroke::new(1.0_f32, p.foreground),
-                    );
-                }
-                if r.clicked() {
-                    self.switch_scope(path, user);
-                }
-                ui.add_space(11.0);
+                    self.label(name, &self.doc.path)
+                };
+                let tools = if self.doc.scope == Scope::User && !self.doc.raw { 100. } else { 34. };
+                egui::ComboBox::from_id_salt("scope")
+                    .selected_text(title)
+                    .width((ui.available_width() - tools).clamp(54., 260.))
+                    .truncate()
+                    .show_ui(ui, |ui| {
+                        if compact {
+                            for (name, path) in global {
+                                let Some(path) = path else { continue };
+                                if ui
+                                    .selectable_label(self.doc.path == path, self.label(name, path))
+                                    .clicked()
+                                {
+                                    self.switch_scope(path, scopes);
+                                }
+                            }
+                        }
+                        if !scopes.folders.is_empty() {
+                            if compact {
+                                ui.separator();
+                            }
+                            ui.weak("Folder settings");
+                            for (root, label) in scopes.folders {
+                                let path = root.join(".vscode/settings.json");
+                                if ui
+                                    .add(egui::SelectableLabel::new(
+                                        self.doc.path == path,
+                                        self.label(label, &path),
+                                    ))
+                                    .on_hover_text(path.display().to_string())
+                                    .clicked()
+                                {
+                                    self.switch_scope(&path, scopes);
+                                }
+                            }
+                            if scopes.workspace.is_none() {
+                                ui.weak("Save the workspace to add shared settings.");
+                            }
+                        }
+                    });
             }
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 if !self.doc.raw && icon(ui, p, '\u{eae9}', "Open Settings (JSON)", false) {
                     self.doc.raw = true;
+                }
+                if self.doc.scope == Scope::User
+                    && !self.doc.raw
+                    && ui
+                        .add_enabled(
+                            !self.doc.dirty() && self.doc.error.is_none(),
+                            egui::Button::new("Sync…"),
+                        )
+                        .on_hover_text(
+                            "Settings Sync — compare editor preferences with your own file",
+                        )
+                        .clicked()
+                {
+                    self.sync = Some(sync::Panel::default());
                 }
             });
         });
@@ -293,8 +475,15 @@ impl Page {
         });
         ui.add_space(8.);
         ui.add(
-            egui::Label::new(RichText::new(self.doc.path.display().to_string()).color(p.muted_fg))
-                .truncate(),
+            egui::Label::new(
+                RichText::new(if self.doc.scope == Scope::SavedWorkspace {
+                    format!("settings object · {}", self.doc.path.display())
+                } else {
+                    self.doc.path.display().to_string()
+                })
+                .color(p.muted_fg),
+            )
+            .truncate(),
         );
         ui.add_space(6.);
         ScrollArea::vertical().id_salt("json").auto_shrink([false, false]).show(ui, |ui| {
@@ -385,6 +574,9 @@ impl Page {
             ui.add_space(7.);
             let mut empty = true;
             for setting in SETTINGS {
+                if !self.doc.scope.supports(setting.key) {
+                    continue;
+                }
                 if !setting.matches(&query, self.group, &self.doc.overrides) {
                     continue;
                 }
@@ -518,6 +710,8 @@ fn control(
         Kind::Theme | Kind::Choice(_) => {
             let selected = value.as_str().unwrap_or(if s.key == "window.restoreWindows" {
                 "none"
+            } else if s.key == "update.mode" {
+                "default"
             } else if s.key == "files.hotExit" {
                 "onExit"
             } else {
@@ -556,72 +750,44 @@ fn control(
     change
 }
 
-pub(crate) fn edit_folders(source: &str, folders: Value) -> anyhow::Result<String> {
-    let doc = Document {
-        source: source.into(),
-        overrides: vsr_config::parse_jsonc_value(source)?,
-        ..Default::default()
-    };
-    doc.edit("folders", Some(folders))
-}
-
 /// Only modify an existing workspace override when it takes precedence over user settings.
 pub(crate) fn save_theme(
     state: &VsrAppState,
     ctx: &egui::Context,
     name: &str,
 ) -> anyhow::Result<()> {
-    let user = state.paths.settings_path();
-    let workspace = state.workspace_root.as_ref().map(|root| root.join(".vscode/settings.json"));
+    let scopes = Scopes::for_state(state);
     let key = "workbench.colorTheme";
-    let mut doc = Document::open(user.clone(), &user);
-    if let Some(path) = workspace.as_ref().filter(|p| p.is_file()) {
-        let local = Document::open(path.clone(), &user);
+    let mut doc = scopes.open(&scopes.user);
+    if let Some(path) = scopes.workspace.as_ref().filter(|p| p.is_file()) {
+        let local = scopes.open(path);
+        anyhow::ensure!(local.error.is_none(), "Resolve errors in {} first", path.display());
         if local.overrides.get(key).is_some() {
             doc = local;
         }
     }
     anyhow::ensure!(doc.error.is_none(), "Resolve errors in {} first", doc.path.display());
-    let id = egui::Id::new(("settings", &user, &workspace));
+    let id = scopes.id();
     let page = ctx.data(|d| d.get_temp::<Page>(id));
     if let Some(page) = &page {
         anyhow::ensure!(
-            !page.doc.dirty() && page.other_draft.is_none(),
+            !(page.doc.path == doc.path && page.doc.dirty())
+                && !page.drafts.contains_key(&doc.path),
             "Save your settings draft first"
         );
     }
     let text = doc.edit(key, Some(Value::String(name.into())))?;
-    doc.save(&user, workspace.as_deref(), text)?;
+    doc.save(&scopes.user, text)?;
     if let Some(mut page) = page {
-        let raw = page.doc.raw;
-        page.doc = Document::open(page.doc.path, &user);
-        page.doc.raw = raw;
-        ctx.data_mut(|d| d.insert_temp(id, page));
+        if !page.doc.dirty() && scopes.allows(&page.doc.path) {
+            let raw = page.doc.raw;
+            page.doc = scopes.open(&page.doc.path);
+            page.doc.raw = raw;
+            ctx.data_mut(|d| d.insert_temp(id, page));
+        }
     }
     Ok(())
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    #[test]
-    fn settings_unsaved_json_survives_scope_switches() -> anyhow::Result<()> {
-        let dir = tempfile::tempdir()?;
-        let user = dir.path().join("settings.json");
-        let project = dir.path().join(".vscode/settings.json");
-        let mut page = Page::default();
-        page.switch_scope(&user, &user);
-        page.doc.raw = true;
-        page.doc.draft = "{ // unfinished".into();
-        page.switch_scope(&project, &user);
-        page.doc.raw = true;
-        page.doc.draft = "{ // other".into();
-        page.switch_scope(&user, &user);
-        assert!(page.doc.raw);
-        assert_eq!(page.doc.draft, "{ // unfinished");
-        page.switch_scope(&project, &user);
-        assert_eq!(page.doc.draft, "{ // other");
-        assert!(!project.exists() && !user.exists());
-        Ok(())
-    }
-}
+mod tests;

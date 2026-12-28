@@ -3,19 +3,37 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock, Weak};
 
 use tokio::runtime::Runtime;
 use tokio::sync::mpsc;
 use vsr_core::{Diagnostic, LanguageId, LspServerState, Position, Range, TextEdit};
-use vsr_editor::TextBuffer;
+use vsr_editor::{EditorDocument, TextBuffer};
 use vsr_lsp::client::normalize_extended_windows_path;
 use vsr_lsp::{
     default_server_for_language, extract_hover_text, find_in_path, path_to_file_uri, LspClient,
-    LspCompletionItem, LspDocumentSymbol, LspLocation, LspTextEdit, TextDocumentSyncKind,
+    LspDocumentSymbol, LspLocation, LspTextEdit, TextDocumentSyncKind,
 };
 
-use crate::state::AsyncMessage;
+use crate::state::{AsyncMessage, TabContent, VsrAppState};
+
+mod container;
+mod routing;
+use routing::{Routes, ServerKey};
+pub(crate) mod semantic;
+#[cfg(test)]
+mod sessions;
+
+type Repaint = Arc<dyn Fn() + Send + Sync>;
+
+/// A single server launch, including initialization. Only the host owns its
+/// lifetime. Responses queued before a folder change cannot revive that server.
+#[derive(Clone)]
+pub struct LspSession {
+    pub(crate) language: LanguageId,
+    slot: usize,
+    token: Weak<()>,
+}
 
 enum DocumentNotification {
     Open {
@@ -54,12 +72,19 @@ enum DocumentNotification {
 /// Tracks spawned language server clients per language and dispatches async LSP requests.
 pub struct LspHost {
     runtime: Arc<Runtime>,
-    clients: HashMap<LanguageId, Arc<LspClient>>,
-    starting: HashMap<LanguageId, bool>,
+    clients: HashMap<ServerKey, Arc<LspClient>>,
+    sessions: HashMap<ServerKey, Arc<()>>,
+    routes: Routes,
+    documents: HashMap<PathBuf, LanguageId>,
+    // A failed or detached container session must not start a local process.
+    // Keep this preference in this window, scoped to one canonical root.
+    container_languages: HashMap<PathBuf, LanguageId>,
+    semantic: semantic::Cache,
+    diagnostic_owners: HashMap<PathBuf, ServerKey>,
     root_path: Option<PathBuf>,
     folders: Vec<(String, String)>,
     tx: mpsc::UnboundedSender<AsyncMessage>,
-    repaint_cb: Option<Arc<dyn Fn() + Send + Sync>>,
+    repaint_cb: Arc<OnceLock<Repaint>>,
     next_request_id: AtomicU64,
     // Keep didOpen, edits, saves and close in wire order, even during rapid typing.
     document_tx: mpsc::UnboundedSender<DocumentNotification>,
@@ -96,11 +121,16 @@ impl LspHost {
         Self {
             runtime,
             clients: HashMap::new(),
-            starting: HashMap::new(),
+            sessions: HashMap::new(),
+            routes: Routes::default(),
+            documents: HashMap::new(),
+            container_languages: HashMap::new(),
+            semantic: semantic::Cache::default(),
+            diagnostic_owners: HashMap::new(),
             root_path: None,
             folders: Vec::new(),
             tx,
-            repaint_cb: None,
+            repaint_cb: Arc::default(),
             next_request_id: AtomicU64::new(1),
             document_tx,
         }
@@ -108,130 +138,246 @@ impl LspHost {
 
     /// Updates the repaint callback invoked when LSP responses or diagnostics arrive.
     pub fn set_repaint_callback(&mut self, cb: Arc<dyn Fn() + Send + Sync>) {
-        self.repaint_cb = Some(cb);
+        // A file opened from the command line can launch a server before
+        // eframe has installed the first callback.
+        if self.repaint_cb.set(Arc::clone(&cb)).is_err() {
+            self.repaint_cb = Arc::new(OnceLock::from(cb));
+        }
     }
 
     /// Sets the active workspace root directory and clears stale clients if changed.
     pub fn set_workspace_root(&mut self, root: PathBuf) {
-        if self.root_path.as_deref() != Some(root.as_path()) {
+        if self.root_path.as_ref() != Some(&root) {
             self.shutdown_all();
+            self.folders.clear();
+            self.routes = Routes::default();
             self.root_path = Some(root);
         }
     }
 
-    pub(crate) fn set_folders(&mut self, folders: &[(PathBuf, String)]) {
+    fn set_folders(&mut self, folders: &[(PathBuf, String)]) -> bool {
         let next: Vec<_> =
             folders.iter().map(|(path, name)| (path_to_file_uri(path), name.clone())).collect();
-        if self.folders != next {
-            self.shutdown_all();
-            self.folders = next;
+        let root = folders.first().map(|(path, _)| path);
+        if self.folders == next && self.root_path.as_ref() == root {
+            return false;
         }
+        self.shutdown_all();
+        self.root_path = root.cloned();
+        self.folders = next;
+        self.routes = Routes::new(folders);
+        true
     }
 
-    /// Registers an initialized client handed back from background spawn.
-    pub fn register_client(&mut self, lang: LanguageId, client: Arc<LspClient>) {
-        self.starting.remove(&lang);
-        self.clients.insert(lang, client);
+    #[cfg(test)]
+    fn session(&self, language: LanguageId) -> Option<LspSession> {
+        self.session_at((language, 0))
     }
 
-    /// Marks a server spawn attempt as failed.
-    pub fn mark_failed(&mut self, lang: LanguageId) {
-        self.starting.remove(&lang);
+    /// Check on the UI thread: the workspace can switch after a send succeeds.
+    /// Advanced pickers use monotonic request IDs, cleared on a workspace switch.
+    pub(crate) fn accepts(&self, msg: &AsyncMessage) -> bool {
+        let session = match msg {
+            AsyncMessage::LspStateChanged { session, .. }
+            | AsyncMessage::LspClientReady { session, .. }
+            | AsyncMessage::LspDiagnosticsBatch { session, .. }
+            | AsyncMessage::LspHoverReady { session, .. }
+            | AsyncMessage::LspCompletionReady { session, .. }
+            | AsyncMessage::LspGotoDefReady { session, .. }
+            | AsyncMessage::LspFormattingReady { session, .. } => session,
+            _ => return true,
+        };
+        match msg {
+            AsyncMessage::LspHoverReady { path, .. }
+            | AsyncMessage::LspCompletionReady { path, .. }
+            | AsyncMessage::LspFormattingReady { path, .. }
+                if !self.tracks(path, session.language) || !self.owns(session, path) =>
+            {
+                return false
+            }
+            _ => {}
+        }
+        if self
+            .sessions
+            .get(&session.key())
+            .is_some_and(|active| session.token.ptr_eq(&Arc::downgrade(active)))
+        {
+            return true;
+        }
+        if let AsyncMessage::LspClientReady { client, .. } = msg {
+            self.stop_client(Arc::clone(client));
+        }
+        false
+    }
+
+    fn stop_client(&self, client: Arc<LspClient>) {
+        self.runtime.spawn(async move {
+            let _ = client.shutdown().await;
+        });
     }
 
     /// Returns whether an active client exists for `lang`.
     pub fn client(&self, lang: LanguageId) -> Option<Arc<LspClient>> {
-        self.clients.get(&lang).cloned()
+        self.clients.get(&(lang, 0)).cloned()
+    }
+
+    pub(crate) fn tracks(&self, path: &Path, lang: LanguageId) -> bool {
+        self.documents.get(path) == Some(&lang)
+    }
+
+    pub(crate) fn document_client(&self, path: &Path, lang: LanguageId) -> Option<Arc<LspClient>> {
+        if !self.tracks(path, lang) {
+            return None;
+        }
+        self.client_for(path, lang).filter(|client| client.accepts_document(path))
     }
 
     /// Ensures a language server is spawned for `lang` if available on `PATH`.
-    /// Sends `AsyncMessage::LspStateChanged` and `AsyncMessage::LspClientReady` when initialized.
     pub fn ensure_started(&mut self, lang: LanguageId) {
-        if self.clients.contains_key(&lang) || self.starting.contains_key(&lang) {
+        if self.root_path.as_deref().and_then(|root| self.container_language(root)) == Some(lang) {
+            return;
+        }
+        self.launch(lang, None);
+    }
+
+    fn launch(&mut self, lang: LanguageId, container: Option<crate::containers::language::Launch>) {
+        self.launch_at((lang, 0), container);
+    }
+
+    fn launch_at(
+        &mut self,
+        key: ServerKey,
+        container: Option<crate::containers::language::Launch>,
+    ) {
+        let (lang, slot) = key;
+        if self.sessions.contains_key(&key) {
             return;
         }
         let Some(spec) = default_server_for_language(lang) else {
             return;
         };
-        if find_in_path(spec.command).is_none() {
+        if container.is_none() && find_in_path(spec.command).is_none() {
             return;
         }
-        let Some(root) = self.root_path.clone() else {
-            return;
-        };
-
-        self.starting.insert(lang, true);
-        let root_uri = path_to_file_uri(&root);
-        let folders = self.folders.clone();
+        let Some((root_uri, folders)) = self.launch_folders(key) else { return };
+        let token = Arc::downgrade(self.sessions.entry(key).or_default());
+        let session = LspSession { language: lang, slot, token };
         let tx = self.tx.clone();
-        let repaint = self.repaint_cb.clone();
-        let server_name = spec.display_name.to_owned();
+        let repaint = Arc::clone(&self.repaint_cb);
+        let server_name =
+            container.as_ref().map_or_else(|| spec.display_name.to_owned(), |plan| plan.label());
 
         let _ = tx.send(AsyncMessage::LspStateChanged {
-            language: lang,
+            session: session.clone(),
             state: LspServerState::Starting,
         });
-
         self.runtime.spawn(async move {
-            match LspClient::spawn_for_language(lang, &root_uri) {
-                Ok(client) => {
-                    let client = Arc::new(client);
-                    match client.initialize_with_folders(&folders).await {
-                        Ok(_) => {
-                            let mut diag_rx = client.diagnostics_receiver();
-                            let diag_tx = tx.clone();
-                            let diag_repaint = repaint.clone();
-                            tokio::spawn(async move {
-                                while diag_rx.changed().await.is_ok() {
-                                    let snapshot = diag_rx.borrow().clone();
-                                    let mut updates: Vec<(PathBuf, Vec<Diagnostic>)> = Vec::new();
-                                    for (uri, diags) in snapshot {
-                                        if let Some(path) = file_uri_to_path(&uri) {
-                                            updates.push((path, diags));
-                                        }
-                                    }
-                                    if !updates.is_empty() {
-                                        let _ = diag_tx
-                                            .send(AsyncMessage::LspDiagnosticsBatch(updates));
-                                        if let Some(cb) = &diag_repaint {
-                                            cb();
-                                        }
-                                    }
-                                }
-                            });
-
-                            let _ = tx.send(AsyncMessage::LspClientReady {
-                                language: lang,
-                                server_name,
-                                client,
-                            });
-                        }
-                        Err(err) => {
-                            let _ = tx.send(AsyncMessage::LspStateChanged {
-                                language: lang,
-                                state: LspServerState::Failed { error: err.to_string() },
-                            });
-                        }
+            let send = |message| {
+                if tx.send(message).is_ok() {
+                    if let Some(cb) = repaint.get() {
+                        cb();
                     }
                 }
-                Err(err) => {
-                    let _ = tx.send(AsyncMessage::LspStateChanged {
-                        language: lang,
-                        state: LspServerState::Failed { error: err.to_string() },
-                    });
+            };
+            let failed = |error| {
+                send(AsyncMessage::LspStateChanged {
+                    session: session.clone(),
+                    state: LspServerState::Failed { error },
+                });
+            };
+            if session.token.strong_count() == 0 {
+                return;
+            }
+            let launched = if let Some(plan) = &container {
+                plan.spawn(&session.token).await
+            } else {
+                LspClient::spawn_for_language(lang, &root_uri).map_err(|e| e.to_string())
+            };
+            let client = match launched {
+                Ok(client) => Arc::new(client),
+                Err(err) => return failed(err),
+            };
+            if let Err(err) = client.initialize_with_folders(&folders).await {
+                return failed(if container.is_some() {
+                    format!("Could not initialize {server_name}. Check that {} is installed in the container and supports stdio. {err}", spec.command)
+                } else {
+                    err.to_string()
+                });
+            }
+            if session.token.strong_count() == 0 {
+                let _ = client.shutdown().await;
+                return;
+            }
+            let mut diagnostics = client.diagnostics_receiver();
+            let mut refresh = client.semantic_refresh_receiver();
+            send(AsyncMessage::LspClientReady { session: session.clone(), server_name, client });
+            loop {
+                tokio::select! {
+                    changed = diagnostics.changed() => {
+                        if changed.is_err() { break; }
+                    }
+                    changed = refresh.changed() => {
+                        if changed.is_err() { break; }
+                        if session.token.strong_count() == 0 { return; }
+                        if let Some(cb) = repaint.get() { cb(); }
+                        continue;
+                    }
+                }
+                if session.token.strong_count() == 0 {
+                    return;
+                }
+                let snapshot = diagnostics.borrow_and_update().clone();
+                let updates: Vec<_> = snapshot
+                    .into_iter()
+                    .filter_map(|(uri, diags)| {
+                        let path = file_uri_to_path(&uri)?;
+                        #[cfg(windows)]
+                        let path = path.canonicalize().unwrap_or(path);
+                        Some((path, diags))
+                    })
+                    .collect();
+                if !updates.is_empty() {
+                    send(AsyncMessage::LspDiagnosticsBatch { session: session.clone(), updates });
                 }
             }
-            if let Some(cb) = &repaint {
-                cb();
+            // Only the stdout reader owns the diagnostics sender. EOF on a
+            // live session means the server stopped; allow a fresh launch.
+            if session.token.strong_count() > 0 {
+                failed("Language server disconnected".to_owned());
             }
         });
     }
 
     /// Sends `textDocument/didOpen` asynchronously if a server is running for `lang`.
-    pub fn did_open(&self, path: &Path, lang: LanguageId, version: i32, text: String) {
-        let Some(client) = self.client(lang) else {
+    pub fn did_open(&mut self, path: &Path, lang: LanguageId, version: i32, text: String) {
+        self.did_open_lazy(path, lang, version, || text);
+    }
+
+    /// A full didOpen already includes edits made before the server was ready,
+    /// Save As, or a language switch. Never replay them as incremental changes.
+    pub(crate) fn open_document(&mut self, doc: &mut EditorDocument) {
+        let Some(path) = doc.path.clone() else { return };
+        let version = i32::try_from(doc.version).unwrap_or(i32::MAX);
+        self.did_open_lazy(&path, doc.language, version, || {
+            doc.take_journal();
+            doc.buffer.text()
+        });
+    }
+
+    pub(crate) fn did_open_lazy(
+        &mut self,
+        path: &Path,
+        lang: LanguageId,
+        version: i32,
+        content: impl FnOnce() -> String,
+    ) {
+        self.semantic.remove_path(path);
+        self.documents.insert(path.to_owned(), lang);
+        self.ensure_secondary(path, lang);
+        let Some(client) = self.document_client(path, lang) else {
             return;
         };
+        let text = content();
         let uri = path_to_file_uri(path);
         let _ =
             self.document_tx.send(DocumentNotification::Open { client, uri, lang, version, text });
@@ -243,7 +389,7 @@ impl LspHost {
     /// delivered before an older one. Incremental sync is intentionally not used
     /// without an exact edit journal.
     pub fn did_change(&self, path: &Path, lang: LanguageId, version: i32, text: String) {
-        let Some(client) = self.client(lang) else {
+        let Some(client) = self.document_client(path, lang) else {
             return;
         };
         let notification =
@@ -277,7 +423,7 @@ impl LspHost {
         changes: Vec<LspTextEdit>,
         full_text: impl FnOnce() -> String,
     ) {
-        let Some(client) = self.client(lang) else {
+        let Some(client) = self.document_client(path, lang) else {
             return;
         };
         let uri = path_to_file_uri(path);
@@ -291,7 +437,7 @@ impl LspHost {
 
     /// Sends `textDocument/didSave` asynchronously if a server is running.
     pub fn did_save(&self, path: &Path, lang: LanguageId) {
-        let Some(client) = self.client(lang) else {
+        let Some(client) = self.document_client(path, lang) else {
             return;
         };
         let uri = path_to_file_uri(path);
@@ -299,77 +445,98 @@ impl LspHost {
     }
 
     /// Sends `textDocument/didClose` asynchronously if a server is running.
-    pub fn did_close(&self, path: &Path, lang: LanguageId) {
-        let Some(client) = self.client(lang) else {
+    pub fn did_close(&mut self, path: &Path, lang: LanguageId) {
+        if !self.tracks(path, lang) {
+            return;
+        }
+        self.documents.remove(path);
+        self.semantic.remove_path(path);
+        let Some(client) =
+            self.client_for(path, lang).filter(|client| client.accepts_document(path))
+        else {
             return;
         };
         let uri = path_to_file_uri(path);
         let _ = self.document_tx.send(DocumentNotification::Close { client, uri });
     }
 
-    /// Requests hover text at `pos` for `path`.
-    pub fn request_hover(&self, path: &Path, lang: LanguageId, pos: Position) {
-        let Some(client) = self.client(lang) else {
-            return;
-        };
-        let uri = path_to_file_uri(path);
-        let path_owned = path.to_path_buf();
+    // Queue this barrier before spawning so a request observes the didOpen or
+    // latest didChange sent earlier in the same UI frame.
+    fn after_notifications(
+        &self,
+        request: impl std::future::Future<Output = Option<AsyncMessage>> + Send + 'static,
+    ) {
+        let (ready, synced) = tokio::sync::oneshot::channel();
+        let _ = self.document_tx.send(DocumentNotification::Flush(ready));
         let tx = self.tx.clone();
-        let repaint = self.repaint_cb.clone();
+        let repaint = Arc::clone(&self.repaint_cb);
         self.runtime.spawn(async move {
-            if let Ok(Some(hover)) = client.hover(&uri, pos).await {
-                let text = extract_hover_text(&hover);
-                if !text.trim().is_empty() {
-                    let _ = tx.send(AsyncMessage::LspHoverReady { path: path_owned, pos, text });
-                    if let Some(cb) = &repaint {
+            // The notification worker only stops at runtime shutdown.
+            if synced.await.is_err() {
+                return;
+            }
+            if let Some(message) = request.await {
+                if tx.send(message).is_ok() {
+                    if let Some(cb) = repaint.get() {
                         cb();
                     }
                 }
             }
+        });
+    }
+
+    /// Requests hover text at `pos` for `path`.
+    pub fn request_hover(&self, path: &Path, lang: LanguageId, pos: Position) {
+        let (Some(client), Some(session)) =
+            (self.document_client(path, lang), self.document_session(path, lang))
+        else {
+            return;
+        };
+        let uri = path_to_file_uri(path);
+        let path_owned = path.to_path_buf();
+        self.after_notifications(async move {
+            let hover = client.hover(&uri, pos).await.ok()??;
+            let text = extract_hover_text(&hover);
+            (!text.trim().is_empty()).then_some(AsyncMessage::LspHoverReady {
+                session,
+                path: path_owned,
+                pos,
+                text,
+            })
         });
     }
 
     /// Requests completions at `pos` for `path`.
     pub fn request_completion(&self, path: &Path, lang: LanguageId, pos: Position) {
-        let Some(client) = self.client(lang) else {
+        let (Some(client), Some(session)) =
+            (self.document_client(path, lang), self.document_session(path, lang))
+        else {
             return;
         };
         let uri = path_to_file_uri(path);
         let path_owned = path.to_path_buf();
-        let tx = self.tx.clone();
-        let repaint = self.repaint_cb.clone();
-        self.runtime.spawn(async move {
-            if let Ok(items) = client.completion(&uri, pos).await {
-                if !items.is_empty() {
-                    let limited: Vec<LspCompletionItem> = items.into_iter().take(40).collect();
-                    let _ = tx.send(AsyncMessage::LspCompletionReady {
-                        path: path_owned,
-                        items: limited,
-                    });
-                    if let Some(cb) = &repaint {
-                        cb();
-                    }
-                }
-            }
+        self.after_notifications(async move {
+            let mut items = client.completion(&uri, pos).await.ok()?;
+            items.truncate(40);
+            (!items.is_empty()).then_some(AsyncMessage::LspCompletionReady {
+                session,
+                path: path_owned,
+                items,
+            })
         });
     }
 
     /// Requests go-to-definition at `pos` for `path`.
     pub fn request_goto_definition(&self, path: &Path, lang: LanguageId, pos: Position) {
-        let Some(client) = self.client(lang) else {
+        let (Some(client), Some(session)) =
+            (self.document_client(path, lang), self.document_session(path, lang))
+        else {
             return;
         };
         let uri = path_to_file_uri(path);
-        let tx = self.tx.clone();
-        let repaint = self.repaint_cb.clone();
-        self.runtime.spawn(async move {
-            if let Ok(locations) = client.goto_definition(&uri, pos).await {
-                let first: Option<LspLocation> = locations.into_iter().next();
-                let _ = tx.send(AsyncMessage::LspGotoDefReady(first));
-                if let Some(cb) = &repaint {
-                    cb();
-                }
-            }
+        self.after_notifications(async move {
+            let location = client.goto_definition(&uri, pos).await.ok()?.into_iter().next();
+            Some(AsyncMessage::LspGotoDefReady { session, location })
         });
     }
 
@@ -378,23 +545,27 @@ impl LspHost {
         &self,
         path: &Path,
         lang: LanguageId,
+        document_id: vsr_core::DocumentId,
+        document_version: u64,
         tab_size: u32,
         insert_spaces: bool,
     ) {
-        let Some(client) = self.client(lang) else {
+        let (Some(client), Some(session)) =
+            (self.document_client(path, lang), self.document_session(path, lang))
+        else {
             return;
         };
         let uri = path_to_file_uri(path);
         let path_owned = path.to_path_buf();
-        let tx = self.tx.clone();
-        let repaint = self.repaint_cb.clone();
-        self.runtime.spawn(async move {
-            if let Ok(edits) = client.formatting(&uri, tab_size, insert_spaces).await {
-                let _ = tx.send(AsyncMessage::LspFormattingReady { path: path_owned, edits });
-                if let Some(cb) = &repaint {
-                    cb();
-                }
-            }
+        self.after_notifications(async move {
+            let edits = client.formatting(&uri, tab_size, insert_spaces).await.ok()?;
+            Some(AsyncMessage::LspFormattingReady {
+                session,
+                document_id,
+                document_version,
+                path: path_owned,
+                edits,
+            })
         });
     }
 
@@ -412,7 +583,7 @@ impl LspHost {
         document_version: u64,
     ) -> u64 {
         let request_id = self.allocate_request_id();
-        let Some(client) = self.client(lang) else {
+        let Some(client) = self.document_client(path, lang) else {
             let _ = self.tx.send(AsyncMessage::LspSignatureHelpReady {
                 request_id,
                 path: path.to_path_buf(),
@@ -423,24 +594,14 @@ impl LspHost {
         };
         let uri = path_to_file_uri(path);
         let path_owned = path.to_path_buf();
-        let tx = self.tx.clone();
-        let repaint = self.repaint_cb.clone();
-        let (ready, synced) = tokio::sync::oneshot::channel();
-        let _ = self.document_tx.send(DocumentNotification::Flush(ready));
-        self.runtime.spawn(async move {
-            let result = match synced.await {
-                Ok(()) => client.signature_help(&uri, pos).await.map_err(|err| err.to_string()),
-                Err(_) => Err("Document synchronization stopped".to_owned()),
-            };
-            let _ = tx.send(AsyncMessage::LspSignatureHelpReady {
+        self.after_notifications(async move {
+            let result = client.signature_help(&uri, pos).await.map_err(|err| err.to_string());
+            Some(AsyncMessage::LspSignatureHelpReady {
                 request_id,
                 path: path_owned,
                 document_version,
                 result,
-            });
-            if let Some(cb) = &repaint {
-                cb();
-            }
+            })
         });
         request_id
     }
@@ -456,7 +617,7 @@ impl LspHost {
         document_version: u64,
     ) -> u64 {
         let request_id = self.allocate_request_id();
-        let Some(client) = self.client(lang) else {
+        let Some(client) = self.document_client(path, lang) else {
             let _ = self.tx.send(AsyncMessage::LspReferencesReady {
                 request_id,
                 path: path.to_path_buf(),
@@ -467,22 +628,17 @@ impl LspHost {
         };
         let uri = path_to_file_uri(path);
         let path_owned = path.to_path_buf();
-        let tx = self.tx.clone();
-        let repaint = self.repaint_cb.clone();
-        self.runtime.spawn(async move {
+        self.after_notifications(async move {
             let result = client
                 .references(&uri, pos, include_declaration)
                 .await
                 .map_err(|err| err.to_string());
-            let _ = tx.send(AsyncMessage::LspReferencesReady {
+            Some(AsyncMessage::LspReferencesReady {
                 request_id,
                 path: path_owned,
                 document_version,
                 result,
-            });
-            if let Some(cb) = &repaint {
-                cb();
-            }
+            })
         });
         request_id
     }
@@ -498,7 +654,7 @@ impl LspHost {
         document_version: u64,
     ) -> u64 {
         let request_id = self.allocate_request_id();
-        let Some(client) = self.client(lang) else {
+        let Some(client) = self.document_client(path, lang) else {
             let _ = self.tx.send(AsyncMessage::LspRenameReady {
                 request_id,
                 path: path.to_path_buf(),
@@ -510,20 +666,15 @@ impl LspHost {
         };
         let uri = path_to_file_uri(path);
         let path_owned = path.to_path_buf();
-        let tx = self.tx.clone();
-        let repaint = self.repaint_cb.clone();
-        self.runtime.spawn(async move {
+        self.after_notifications(async move {
             let result = client.rename(&uri, pos, &new_name).await.map_err(|err| err.to_string());
-            let _ = tx.send(AsyncMessage::LspRenameReady {
+            Some(AsyncMessage::LspRenameReady {
                 request_id,
                 path: path_owned,
                 document_version,
                 new_name,
                 result,
-            });
-            if let Some(cb) = &repaint {
-                cb();
-            }
+            })
         });
         request_id
     }
@@ -539,7 +690,7 @@ impl LspHost {
         document_version: u64,
     ) -> u64 {
         let request_id = self.allocate_request_id();
-        let Some(client) = self.client(lang) else {
+        let Some(client) = self.document_client(path, lang) else {
             let _ = self.tx.send(AsyncMessage::LspCodeActionReady {
                 request_id,
                 path: path.to_path_buf(),
@@ -550,20 +701,15 @@ impl LspHost {
         };
         let uri = path_to_file_uri(path);
         let path_owned = path.to_path_buf();
-        let tx = self.tx.clone();
-        let repaint = self.repaint_cb.clone();
-        self.runtime.spawn(async move {
+        self.after_notifications(async move {
             let result =
                 client.code_action(&uri, range, &diagnostics).await.map_err(|err| err.to_string());
-            let _ = tx.send(AsyncMessage::LspCodeActionReady {
+            Some(AsyncMessage::LspCodeActionReady {
                 request_id,
                 path: path_owned,
                 document_version,
                 result,
-            });
-            if let Some(cb) = &repaint {
-                cb();
-            }
+            })
         });
         request_id
     }
@@ -576,7 +722,7 @@ impl LspHost {
         document_version: u64,
     ) -> u64 {
         let request_id = self.allocate_request_id();
-        let Some(client) = self.client(lang) else {
+        let Some(client) = self.document_client(path, lang) else {
             let _ = self.tx.send(AsyncMessage::LspDocumentSymbolReady {
                 request_id,
                 path: path.to_path_buf(),
@@ -587,31 +733,108 @@ impl LspHost {
         };
         let uri = path_to_file_uri(path);
         let path_owned = path.to_path_buf();
-        let tx = self.tx.clone();
-        let repaint = self.repaint_cb.clone();
-        self.runtime.spawn(async move {
+        self.after_notifications(async move {
             let result = client.document_symbol(&uri).await.map_err(|err| err.to_string());
-            let _ = tx.send(AsyncMessage::LspDocumentSymbolReady {
+            Some(AsyncMessage::LspDocumentSymbolReady {
                 request_id,
                 path: path_owned,
                 document_version,
                 result,
-            });
-            if let Some(cb) = &repaint {
-                cb();
-            }
+            })
         });
         request_id
     }
 
     /// Gracefully shuts down all active language servers on exit or workspace switch.
     pub fn shutdown_all(&mut self) {
-        let drained: Vec<_> = self.clients.drain().collect();
-        self.starting.clear();
-        for (_, client) in drained {
-            self.runtime.spawn(async move {
-                let _ = client.shutdown().await;
-            });
+        self.sessions.clear();
+        self.routes.clear_sessions();
+        self.documents.clear();
+        self.semantic = semantic::Cache::default();
+        self.diagnostic_owners.clear();
+        for (_, client) in std::mem::take(&mut self.clients) {
+            self.stop_client(client);
+        }
+    }
+}
+
+impl VsrAppState {
+    fn clear_lsp_interactions(&mut self) {
+        self.pending_lsp_requests.clear();
+        self.signature_help = None;
+        self.rename_picker = None;
+        self.references_picker = None;
+        self.code_action_picker = None;
+        self.document_symbol_picker = None;
+        self.hover_popup = None;
+        self.completion_popup = Default::default();
+    }
+
+    pub(crate) fn reset_lsp_folders(&mut self) {
+        if !self.lsp_host.set_folders(&self.folders) {
+            return;
+        }
+        self.clear_lsp_interactions();
+        for state in self.lsp_states.values_mut() {
+            if !matches!(state, LspServerState::Unavailable { .. }) {
+                *state = LspServerState::Stopped;
+            }
+        }
+        self.clear_server_diagnostics(None);
+        // Tabs remain open across a folder switch. Only replay documents
+        // belonging to the new workspace, including its secondary roots.
+        for tab in &self.tabs {
+            let TabContent::Editor(doc) = &tab.content else { continue };
+            let Some(path) = &doc.path else { continue };
+            if self.folders.iter().any(|(root, _)| path.starts_with(root)) {
+                self.lsp_host.documents.insert(path.clone(), doc.language);
+                self.lsp_host.ensure_started(doc.language);
+            }
+        }
+    }
+
+    pub(crate) fn lsp_server_failed(&mut self, lang: LanguageId) {
+        self.lsp_host.semantic.remove_language(lang);
+        self.lsp_host.sessions.retain(|(language, _), _| *language != lang);
+        self.pending_lsp_requests.retain(|_, request| !self.lsp_host.tracks(&request.path, lang));
+        self.lsp_host.routes.forget_language(lang);
+        let keys: Vec<_> =
+            self.lsp_host.clients.keys().copied().filter(|key| key.0 == lang).collect();
+        for key in keys {
+            if let Some(client) = self.lsp_host.clients.remove(&key) {
+                self.lsp_host.stop_client(client);
+            }
+        }
+        self.clear_server_diagnostics(Some((lang, None)));
+    }
+
+    fn clear_server_diagnostics(&mut self, scope: Option<(LanguageId, Option<usize>)>) {
+        let affected = |path: &Path| {
+            scope.is_none_or(|(lang, slot)| {
+                self.lsp_host.diagnostic_owners.get(path).is_some_and(|owner| {
+                    owner.0 == lang && slot.is_none_or(|index| index == owner.1)
+                })
+            })
+        };
+        self.workspace_diagnostics.retain(|path, diagnostics| {
+            if affected(path) {
+                *diagnostics = crate::testing::merge_diagnostics(Some(diagnostics), vec![]);
+            }
+            !diagnostics.is_empty()
+        });
+        for tab in &mut self.tabs {
+            let TabContent::Editor(doc) = &mut tab.content else { continue };
+            let Some(path) = &doc.path else { continue };
+            if affected(path) {
+                doc.set_diagnostics(
+                    self.workspace_diagnostics.get(path).cloned().unwrap_or_default(),
+                );
+            }
+        }
+        if let Some((lang, slot)) = scope {
+            self.lsp_host
+                .diagnostic_owners
+                .retain(|_, owner| owner.0 != lang || slot.is_some_and(|index| index != owner.1));
         }
     }
 }
@@ -825,6 +1048,18 @@ fn should_use_incremental_sync(sync_kind: TextDocumentSyncKind, changes: &[LspTe
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn opening_and_reloading_without_a_server_never_materializes_full_text() {
+        let runtime =
+            Arc::new(tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap());
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let mut host = LspHost::new(runtime, tx);
+        let path = Path::new("large.txt");
+        let unused = || panic!("unexpected full document copy");
+        host.did_open_lazy(path, LanguageId::PlainText, 1, unused);
+        host.did_change_lazy(path, LanguageId::PlainText, 2, vec![], unused);
+    }
 
     #[test]
     fn converts_file_uri_round_trip() {

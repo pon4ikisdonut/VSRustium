@@ -31,6 +31,7 @@ pub(super) fn show_find_bar(
     bounds: Rect,
     primary: bool,
 ) -> Option<Results> {
+    let font_size = state.tab_options(tab_idx).editor_font_size;
     let TabContent::Editor(doc) = &mut state.tabs.get_mut(tab_idx)?.content else {
         return None;
     };
@@ -111,7 +112,7 @@ pub(super) fn show_find_bar(
     }
     if fresh || action.is_some() {
         bar.current_match = navigate(bar.current_match, matches.len(), action);
-        select(doc, &matches[bar.current_match], bounds.height(), state.settings.editor_font_size);
+        select(doc, &matches[bar.current_match], bounds.height(), font_size);
         ui.ctx().request_repaint();
     }
     results

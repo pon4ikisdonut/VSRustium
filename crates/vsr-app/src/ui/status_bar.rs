@@ -46,25 +46,25 @@ fn picker(ui: &Ui, response: Response, title: &str, contents: impl FnOnce(&mut U
 }
 
 fn change_language(state: &mut VsrAppState, language: LanguageId) {
-    let Some(doc) = state.active_doc_mut() else { return };
+    let Some(active) = state.active_tab else { return };
+    let Some(tab) = state.tabs.iter_mut().find(|tab| tab.id == active) else { return };
+    let crate::state::TabContent::Editor(doc) = &mut tab.content else { return };
     if doc.language == language {
         return;
     }
     let old = doc.language;
     doc.language = language;
     doc.diagnostics.clear();
-    let id = doc.id;
-    let file = doc.path.clone().map(|p| (p, doc.version, doc.buffer.text()));
-    state.highlighter.remove_document(id);
+    if let Some(path) = &doc.path {
+        state.lsp_host.did_close(path, old);
+        state.lsp_host.ensure_for(path, language);
+        state.lsp_host.open_document(doc);
+    }
+    state.highlighter.remove_document(doc.id);
     state.invalidate_snippet_session();
     state.signature_help = None;
     state.completion_popup = Default::default();
     state.hover_popup = None;
-    if let Some((path, version, text)) = file {
-        state.lsp_host.did_close(&path, old);
-        state.lsp_host.ensure_started(language);
-        state.lsp_host.did_open(&path, language, version as i32, text);
-    }
 }
 
 fn editor_items(ui: &mut Ui, state: &mut VsrAppState, fg: Color32) {
@@ -171,7 +171,7 @@ pub fn show(state: &mut VsrAppState, ui: &mut Ui) {
             }
         }
         if let Some(folder) = open {
-            state.open_folder(&folder);
+            crate::multi::guard::open(state, ui.ctx(), folder);
         }
     });
     let mut left = ui.new_child(
@@ -181,17 +181,17 @@ pub fn show(state: &mut VsrAppState, ui: &mut Ui) {
             .layout(egui::Layout::left_to_right(egui::Align::Center)),
     );
     left.spacing_mut().item_spacing.x = 0.;
-    if let Some(branch) = &state.git_status.branch {
+    if let Some(branch) = &state.git.current.snapshot.status.branch {
         let mut label: String = branch.chars().take(24).collect();
         if label.len() < branch.len() {
             label.push('…');
         }
-        if !state.git_status.is_clean() {
+        if !state.git.current.snapshot.status.is_clean() {
             label.push('*');
         }
         let response = item(&mut left, Some('\u{ea68}'), &label, fg);
         picker(&left, response, "Switch Branch", |ui| {
-            for b in state.git_branches.iter().filter(|b| !b.is_remote) {
+            for b in state.git.current.snapshot.branches.iter().filter(|b| !b.is_remote) {
                 if ui.selectable_label(b.is_current, &b.name).clicked() && !b.is_current {
                     spawn_git_op(state, GitOp::Checkout(b.name.clone()));
                 }
@@ -200,7 +200,7 @@ pub fn show(state: &mut VsrAppState, ui: &mut Ui) {
                 execute_command(state, ui.ctx(), "workbench.view.scm");
             }
         });
-        let git = &state.git_status;
+        let git = &state.git.current.snapshot.status;
         let counts = if git.ahead + git.behind > 0 {
             format!("{}↓ {}↑", git.behind, git.ahead)
         } else {
@@ -221,7 +221,7 @@ pub fn show(state: &mut VsrAppState, ui: &mut Ui) {
     if err.clicked() || warn.clicked() {
         execute_command(state, ui.ctx(), "workbench.actions.view.problems");
     }
-    if let Some(server) = state.active_doc().and_then(|d| state.lsp_states.get(&d.language)) {
+    if let Some(server) = state.active_doc().and_then(|d| state.server_for_document(d)) {
         let tooltip = match server {
             LspServerState::Running { server_name } => Some(server_name.as_str()),
             LspServerState::Starting => Some("Starting language server…"),

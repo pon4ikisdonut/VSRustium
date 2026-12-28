@@ -43,10 +43,48 @@ impl GitService {
         allow_exit_codes: &[i32],
     ) -> Result<std::process::Output> {
         let mut cmd = Command::new(&self.git_bin);
+        // Strip inherited GIT_* overrides so ambient environment variables cannot
+        // redirect repository discovery, config, diff drivers, or SSH commands.
+        for name in [
+            "GIT_DIR",
+            "GIT_COMMON_DIR",
+            "GIT_WORK_TREE",
+            "GIT_INDEX_FILE",
+            "GIT_NAMESPACE",
+            "GIT_OBJECT_DIRECTORY",
+            "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+            "GIT_PREFIX",
+            "GIT_SHALLOW_FILE",
+            "GIT_CONFIG_PARAMETERS",
+            "GIT_CONFIG_COUNT",
+            "GIT_GLOB_PATHSPECS",
+            "GIT_NOGLOB_PATHSPECS",
+            "GIT_ICASE_PATHSPECS",
+            "GIT_EXTERNAL_DIFF",
+            "GIT_SSH_COMMAND",
+            "GIT_ASKPASS",
+            "GIT_PAGER",
+        ] {
+            cmd.env_remove(name);
+        }
         cmd.current_dir(cwd)
             .env("GIT_TERMINAL_PROMPT", "0")
+            // Background status and diff must not compete with a user operation
+            // just to refresh the cached index. Git still takes required locks.
+            .env("GIT_OPTIONAL_LOCKS", "0")
+            .env("GIT_NO_LAZY_FETCH", "1")
+            .env("GIT_NO_REPLACE_OBJECTS", "1")
             .env("GIT_LITERAL_PATHSPECS", "1")
             .env("LC_ALL", "C")
+            .args([
+                OsStr::new("--no-pager"),
+                OsStr::new("-c"),
+                OsStr::new("core.fsmonitor=false"),
+                OsStr::new("-c"),
+                OsStr::new("core.pager=cat"),
+                OsStr::new("-c"),
+                OsStr::new("color.ui=false"),
+            ])
             .args(args)
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::piped())
@@ -136,6 +174,7 @@ impl GitService {
             OsStr::new("diff"),
             OsStr::new("--no-color"),
             OsStr::new("--no-ext-diff"),
+            OsStr::new("--no-textconv"),
         ];
         if staged {
             args.push(OsStr::new("--cached"));
@@ -164,6 +203,7 @@ impl GitService {
             OsStr::new("diff"),
             OsStr::new("--no-color"),
             OsStr::new("--no-ext-diff"),
+            OsStr::new("--no-textconv"),
             OsStr::new("-U0"),
             OsStr::new("HEAD"),
             OsStr::new("--"),
@@ -179,6 +219,7 @@ impl GitService {
                     OsStr::new("diff"),
                     OsStr::new("--no-color"),
                     OsStr::new("--no-ext-diff"),
+                    OsStr::new("--no-textconv"),
                     OsStr::new("-U0"),
                     OsStr::new("--"),
                     rel_path.as_os_str(),
@@ -265,7 +306,9 @@ impl GitService {
             {
                 let st = self.status(repo_root).await?;
                 let rel_str = rel_path.to_string_lossy();
-                let is_untracked = st.untracked.iter().any(|c| c.path == rel_str.as_ref());
+                #[cfg(windows)]
+                let rel_str = rel_str.replace('\\', "/");
+                let is_untracked = st.untracked.iter().any(|c| c.path == rel_str);
                 if is_untracked {
                     let full = repo_root.join(rel_path);
                     if full.is_file() {
@@ -492,6 +535,8 @@ impl GitService {
             OsStr::new("core.quotepath=false"),
             OsStr::new("blame"),
             OsStr::new("--porcelain"),
+            OsStr::new("--no-ext-diff"),
+            OsStr::new("--no-textconv"),
             OsStr::new("--"),
             rel_path.as_os_str(),
         ];
@@ -533,6 +578,8 @@ fn is_unborn_head_error(stderr: &str) -> bool {
         || lower.contains("invalid reference: head")
         || lower.contains("invalid reference: 'head'")
         || lower.contains("ambiguous argument 'head'")
+        || lower.contains("no such ref: head")
+        || lower.contains("no such ref: 'head'")
         || lower.contains("unknown revision")
 }
 

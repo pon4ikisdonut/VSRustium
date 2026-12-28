@@ -17,6 +17,9 @@ struct Session {
     workspace: Option<PathBuf>,
     active: Option<u64>,
     secondary: Option<u64>,
+    // Older checkpoints always put the active tab on the left.
+    #[serde(default)]
+    right_pane_active: bool,
     tabs: Vec<(u64, Tab)>,
 }
 
@@ -74,18 +77,85 @@ fn acquire(state: &VsrAppState) -> Result<FileLockGuard> {
     }
 }
 
+fn requested(state: &VsrAppState) -> bool {
+    !state.remote.is_mounted()
+        && state.settings.extra.get("files.hotExit").and_then(|v| v.as_str()) != Some("off")
+}
+
+/// Track the preference separately from lock ownership. A failed lock or checkpoint
+/// must not trigger another attempt (and a warning) on every frame.
+pub(crate) struct Preference {
+    enabled: bool,
+    paused: Option<FileSnapshot>,
+}
+
+impl Preference {
+    pub(crate) fn new(state: &VsrAppState) -> Self {
+        Self { enabled: requested(state), paused: None }
+    }
+
+    pub(crate) fn sync(&mut self, state: &mut VsrAppState) -> bool {
+        let enabled = requested(state);
+        if self.enabled == enabled {
+            return false;
+        }
+        self.enabled = enabled;
+        if enabled {
+            // A live window already has its own tabs, selections and undo history.
+            // Reacquire ownership without replaying a stale checkpoint over them.
+            let paused = self.paused.take();
+            connect(state, |state| protect_other_drafts(state, paused));
+        } else {
+            state.hot_exit_enabled = false;
+            self.paused = state
+                .session_lock
+                .as_ref()
+                .and_then(|_| FileSnapshot::capture(&session_path(state)).ok());
+            state.session_lock = None;
+        }
+        true
+    }
+}
+
+// Another window may have owned recovery while this one was disabled. Leave
+// its drafts intact if they have not been restored in this window.
+fn protect_other_drafts(state: &mut VsrAppState, paused: Option<FileSnapshot>) -> Result<()> {
+    let path = session_path(state);
+    if !path.try_exists()? {
+        return Ok(());
+    }
+    let (bytes, snapshot) = FileSnapshot::read(&path)?;
+    if Some(snapshot) == paused {
+        return Ok(());
+    }
+    let previous: Session = serde_json::from_slice(&bytes)?;
+    ensure!(previous.workspace.as_ref() == state.workspace_id(), "Session workspace mismatch");
+    if previous.tabs.iter().any(|(_, tab)| matches!(tab, Tab::Editor { backup: Some(_), .. })) {
+        let stamp = chrono::Utc::now().timestamp_micros();
+        let copy = path.with_extension(format!("{stamp}.previous"));
+        fs::hard_link(&path, &copy)?;
+        state.toast(
+            NotificationLevel::Warning,
+            format!("Earlier unsaved drafts were preserved separately in {}", copy.display()),
+        );
+    }
+    Ok(())
+}
+
 /// A switch releases the old workspace before checking the destination. If ownership
 /// fails, this window must prompt for dirty tabs and leave the other backup untouched.
 pub(crate) fn begin(state: &mut VsrAppState) {
+    connect(state, |state| restore(state).map(|_| ()));
+}
+
+fn connect(state: &mut VsrAppState, on_lock: impl FnOnce(&mut VsrAppState) -> Result<()>) {
     state.hot_exit_enabled = false;
     state.session_lock = None;
-    if state.settings.extra.get("files.hotExit").and_then(|v| v.as_str()) == Some("off")
-        || state.remote.is_mounted()
-    {
+    if !requested(state) {
         return;
     }
     match acquire(state).and_then(|lock| {
-        restore(state)?;
+        on_lock(state)?;
         Ok(lock)
     }) {
         Ok(lock) => {
@@ -106,6 +176,7 @@ pub(crate) fn fingerprint(state: &VsrAppState) -> u64 {
     state.active_tab.hash(&mut hash);
     state.secondary_tab.hash(&mut hash);
     state.split_editor.hash(&mut hash);
+    state.right_pane_active.hash(&mut hash);
     for tab in &state.tabs {
         tab.id.hash(&mut hash);
         if let TabContent::Editor(doc) = &tab.content {
@@ -125,6 +196,8 @@ pub(crate) fn fingerprint(state: &VsrAppState) -> u64 {
 
 /// Atomically checkpoint open tabs and unsaved buffers for the current workspace.
 pub fn save(state: &VsrAppState) -> Result<()> {
+    // A quit command can run in the frame that changed the setting.
+    ensure!(requested(state), "Hot exit is disabled");
     persist(state, true)
 }
 
@@ -149,7 +222,7 @@ fn persist(state: &VsrAppState, keep_edits: bool) -> Result<()> {
         let saved = match &tab.content {
             TabContent::Welcome => Tab::Welcome,
             TabContent::Settings => Tab::Settings,
-            TabContent::Diff { .. } => continue,
+            TabContent::Diff { .. } | TabContent::Shortcuts => continue,
             TabContent::Editor(doc) => {
                 if !keep_edits && doc.path.is_none() {
                     continue;
@@ -179,6 +252,7 @@ fn persist(state: &VsrAppState, keep_edits: bool) -> Result<()> {
         workspace: state.workspace_id().cloned(),
         active: state.active_tab,
         secondary: state.secondary_tab.filter(|_| state.split_editor),
+        right_pane_active: state.split_editor && state.right_pane_active,
         tabs,
     })?;
     atomic_write(&path, &bytes)?;
@@ -250,8 +324,16 @@ pub fn restore(state: &mut VsrAppState) -> Result<usize> {
                 doc.language = language;
                 doc.scroll = scroll;
                 if let Some(b) = backup {
+                    let saved_points = std::mem::take(&mut doc.breakpoints);
+                    let version = doc.version;
                     let group = EditGroup::LineEnding { from: doc.line_ending(), to: b.ending };
                     doc.apply_ops(vec![EditOp::new(0, doc.buffer.text(), b.text)], cursors, group);
+                    let disk = if version != doc.version {
+                        Some(saved_points)
+                    } else {
+                        doc.breakpoints = saved_points;
+                        None
+                    };
                     doc.buffer.set_line_ending(b.ending);
                     doc.encoding = b.encoding;
                     doc.take_journal();
@@ -259,6 +341,9 @@ pub fn restore(state: &mut VsrAppState) -> Result<usize> {
                         let version = doc.version as i32;
                         let text = doc.buffer.text();
                         state.lsp_host.did_change(&path, language, version, text);
+                        if let Some(points) = disk {
+                            state.recover_breakpoints(points);
+                        }
                     }
                 } else {
                     doc.cursors = cursors;
@@ -274,9 +359,15 @@ pub fn restore(state: &mut VsrAppState) -> Result<usize> {
             secondary = state.active_tab;
         }
     }
-    state.active_tab = explicit.or(active).or(state.active_tab);
-    state.secondary_tab = secondary.filter(|id| Some(*id) != state.active_tab);
+    // Restore the two physical positions before following a startup file.
+    // A shared ID represents a mirror. A missing tab must not create one.
+    state.active_tab = active.or(state.active_tab);
+    state.secondary_tab = secondary.filter(|_| active.is_some());
     state.split_editor = state.secondary_tab.is_some();
+    state.right_pane_active = state.split_editor && session.right_pane_active;
+    if let Some(id) = explicit {
+        state.select_tab(id);
+    }
     state.editor_focused = state.active_doc().is_some();
     Ok(restored)
 }
@@ -287,9 +378,12 @@ mod tests {
     use std::path::Path;
 
     fn window(dir: &Path) -> Result<VsrAppState> {
-        let mut state = VsrAppState::new(None, crate::LogBuffer::default())?;
-        state.paths.data_dir = dir.join("data");
-        state.settings.extra.remove("files.hotExit");
+        let paths = vsr_core::AppPaths::from_root_dirs(
+            dir.join("config"),
+            dir.join("data"),
+            dir.join("cache"),
+        );
+        let mut state = VsrAppState::new_with_paths(None, crate::LogBuffer::default(), paths)?;
         state.workspace_root = Some(dir.to_owned());
         Ok(state)
     }
@@ -332,6 +426,74 @@ mod tests {
         assert!(doc.undo());
         assert_eq!(doc.buffer.text(), "disk");
         assert_eq!(fs::read_to_string(path)?, "disk");
+        Ok(())
+    }
+
+    #[test]
+    fn restores_split_side_and_reads_legacy_checkpoints_with_explicit_file() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let left = dir.path().join("left.txt");
+        let right = dir.path().join("right.txt");
+        fs::write(&left, "left")?;
+        fs::write(&right, "right")?;
+        let mut state = window(dir.path())?;
+        state.open_file(&right).unwrap();
+        state.toggle_split();
+        state.open_file(&left).unwrap();
+        state.focus_other_pane();
+        let path = session_path(&state);
+        state.session_lock = Some(acquire(&state)?);
+        save(&state)?;
+        let mut reopened = window(dir.path())?;
+        assert_eq!(restore(&mut reopened)?, 2);
+        assert!(reopened.right_pane_active);
+        assert_eq!(reopened.active_doc().unwrap().buffer.text(), "right");
+        assert_eq!(reopened.split_tabs(), Some([reopened.tabs[1].id, reopened.tabs[0].id]));
+
+        let mut legacy: serde_json::Value = serde_json::from_slice(&fs::read(&path)?)?;
+        legacy.as_object_mut().unwrap().remove("right_pane_active");
+        fs::write(&path, serde_json::to_vec(&legacy)?)?;
+        let mut old = window(dir.path())?;
+        assert_eq!(restore(&mut old)?, 2);
+        assert!(!old.right_pane_active);
+        assert_eq!(old.split_tabs(), Some([old.tabs[0].id, old.tabs[1].id]));
+        let mut explicit = window(dir.path())?;
+        let chosen = explicit.open_file(&left).unwrap();
+        restore(&mut explicit)?;
+        assert_eq!(explicit.active_tab, Some(chosen));
+        assert!(explicit.right_pane_active);
+        assert_eq!(explicit.split_tabs(), Some([explicit.tabs[1].id, chosen]));
+        assert_eq!(explicit.tabs.len(), 2);
+
+        fs::remove_file(&right)?;
+        let mut missing = window(dir.path())?;
+        assert_eq!(restore(&mut missing)?, 1);
+        assert!(!missing.split_editor && !missing.right_pane_active);
+        assert_eq!(missing.active_doc().unwrap().buffer.text(), "left");
+        Ok(())
+    }
+
+    #[test]
+    fn mirrored_draft_checkpoints_focus_without_duplicating_documents() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let mut state = window(dir.path())?;
+        state.new_untitled_tab();
+        state.active_doc_mut().unwrap().insert_text("one draft");
+        state.toggle_split();
+        let before = fingerprint(&state);
+        state.focus_other_pane();
+        assert_ne!(before, fingerprint(&state));
+        state.session_lock = Some(acquire(&state)?);
+        save(&state)?;
+        let mut reopened = window(dir.path())?;
+        assert_eq!(restore(&mut reopened)?, 1);
+        assert!(reopened.right_pane_active);
+        let id = reopened.active_tab.unwrap();
+        assert_eq!(reopened.split_tabs(), Some([id, id]));
+        assert_eq!(reopened.active_doc().unwrap().buffer.text(), "one draft");
+        reopened.request_close_tab(id);
+        assert!(!reopened.split_editor && !reopened.right_pane_active);
+        assert!(reopened.has_dirty_tabs());
         Ok(())
     }
 
@@ -423,6 +585,49 @@ mod tests {
         begin(&mut second);
         assert!(second.hot_exit_enabled);
         assert_eq!(second.active_doc().unwrap().buffer.text(), "first draft");
+        Ok(())
+    }
+
+    #[test]
+    fn enabling_hot_exit_respects_another_owner_and_preserves_its_drafts() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let mut owner = window(dir.path())?;
+        begin(&mut owner);
+        owner.new_untitled_tab();
+        owner.active_doc_mut().unwrap().insert_text("previous owner");
+        save(&owner)?;
+        let path = session_path(&owner);
+        let original = fs::read(&path)?;
+
+        let mut live = window(dir.path())?;
+        live.settings.extra.insert("files.hotExit".into(), "off".into());
+        begin(&mut live);
+        let mut preference = Preference::new(&live);
+        live.new_untitled_tab();
+        live.active_doc_mut().unwrap().insert_text("current window");
+        live.settings.extra.remove("files.hotExit");
+        assert!(preference.sync(&mut live));
+        assert!(!live.hot_exit_enabled && live.session_lock.is_none());
+        assert!(save(&live).is_err());
+        assert_eq!(fs::read(&path)?, original);
+        drop(owner);
+        assert!(!preference.sync(&mut live), "a lock failure must not retry on each frame");
+        assert!(!live.hot_exit_enabled);
+
+        live.settings.extra.insert("files.hotExit".into(), "off".into());
+        assert!(preference.sync(&mut live));
+        live.settings.extra.remove("files.hotExit");
+        assert!(preference.sync(&mut live));
+        assert!(live.hot_exit_enabled);
+        assert_eq!(live.tabs.len(), 1);
+        assert_eq!(live.active_doc().unwrap().buffer.text(), "current window");
+        save(&live)?;
+        assert!(fs::read_to_string(&path)?.contains("current window"));
+        assert!(fs::read_dir(path.parent().unwrap())?.flatten().any(|entry| {
+            let copy = entry.path();
+            copy.extension().is_some_and(|ext| ext == "previous")
+                && fs::read(copy).is_ok_and(|bytes| bytes == original)
+        }));
         Ok(())
     }
 

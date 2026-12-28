@@ -1,0 +1,104 @@
+# Workbench performance
+
+Measurements from one Ryzen 7 7800X3D system with 16 logical CPUs, 63.1 GiB of usable RAM and Rust 1.101.0. Builds used Cargo's release profile. Windows used x86_64 GNU on build 26300 for the local builds and the official x64 MSVC binary for the release launch tests. Linux used Debian 12 under WSL2, kernel 6.18.58.1, Xvfb at 1600×1000 and software OpenGL. No language server or extension was required by the text fixture.
+
+## [0.2.1 release](https://github.com/pon4ikisdonut/VSRustium/releases/tag/v0.2.1)
+
+Measured the shipped [Windows ZIP executable and Linux standalone file](https://github.com/pon4ikisdonut/VSRustium/actions/runs/52180616590) from commit `e1f8f74`. Each row summarizes three processes. Window time ends at the first visible OS handle or X11 window. Indexing and painting may still be in progress. The project scenario uses 1,024 text files totaling 4 MiB.
+
+| Platform | Window | Executable cache | Median | Observed range | Memory | Idle CPU |
+| --- | --- | --- | ---: | ---: | ---: | ---: |
+| Windows MSVC | Empty | Uncontrolled | 245.79 ms | 243.50–245.85 ms | 76.3 MiB | 6.44% |
+| Windows MSVC | Project | Uncontrolled | 260.09 ms | 248.41–287.00 ms | 79.3 MiB | 0.31% |
+| Linux X11 | Empty | Cold | 312.84 ms | 300.40–906.13 ms | 113.0 MiB | 0.00% |
+| Linux X11 | Empty | Warm | 149.28 ms | 130.39–232.17 ms | 113.2 MiB | 0.00% |
+| Linux X11 | Project | Cold | 606.28 ms | 492.92–1136.08 ms | 116.4 MiB | 0.12% |
+| Linux X11 | Project | Warm | 363.22 ms | 362.20–464.56 ms | 116.9 MiB | 0.00% |
+
+Both tools wait five seconds after detecting a window. Windows samples the process working set for five seconds. Linux samples RSS for eight seconds using an ext4 filesystem in WSL2 on an external hard disk. Only the executable pages are controlled on Linux. The file and library caches on the host may stay warm. Idle CPU is relative to one logical core. The Windows and Linux display stacks and memory counters differ.
+
+### Local builds from the release source
+
+The Rust benchmark measures editor and workspace operations independently of the window. Each cell reports median and p95. Both builds used the release profile and a warm filesystem cache.
+
+| Operation | Samples | Windows GNU | Debian WSL2 |
+| --- | ---: | ---: | ---: |
+| Open 8 MiB plus a BOM | 21 | 18.921 / 22.366 ms | 25.022 / 25.957 ms |
+| Insert in a long Unicode line | 501 | 2.500 / 3.400 µs | 3.758 / 4.047 µs |
+| Insert in a short Unicode line | 501 | 1.100 / 2.000 µs | 2.645 / 2.955 µs |
+| Index 1,024 files | 21 | 19.029 / 21.930 ms | 4.288 / 5.277 ms |
+| Filter Quick Open | 21 | 498.000 / 662.500 µs | 294.531 / 320.496 µs |
+| Search 4 MiB | 21 | 29.026 / 31.195 ms | 6.624 / 7.651 ms |
+
+These are standalone observations. Use the paired Windows measurements below to assess the specific file loading and position conversion changes.
+
+## Development branch since 0.2.1
+
+The Windows release measurements above include a short wake-up for the desktop update timer even with `update.mode` set to `none`. To isolate it, two instrumented Windows GNU debug builds used the same source snapshot with only the update controller and its tests changed. The single-file project ran first, then an empty window. Each window used a separate profile with Hot Exit and update checks off. CPU time came from the process counter once a second for 14 seconds, starting 400 ms after window detection.
+
+Before the change the empty window used about 359 ms of CPU time in the fifth sample and 31 ms in the sixth. All other samples were below the counter’s resolution. After the change all 14 samples for the empty window were below that resolution. The project window had a single 16 ms sample in each run. The repaint trace no longer contained the update timer. These are individual diagnostic runs. Use the release measurements above for startup and memory comparisons.
+
+## Editor operations
+
+The [benchmark](../crates/vsr-app/examples/workbench_bench.rs) runs on a warm filesystem cache and discards one initial iteration. It records the median and nearest-rank 95th percentile. The Windows measurements bracket [the file loading and position changes](https://github.com/pon4ikisdonut/VSRustium/commit/9b4268e). The [initial harness](https://github.com/pon4ikisdonut/VSRustium/commit/ab43232) and the optimized run used the same inputs.
+
+| Operation | Samples | Before median | Before p95 | After median | After p95 |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Open 8 MiB plus a UTF-8 BOM, 65,536 CRLF lines | 21 | 37.434 ms | 41.005 ms | 23.068 ms | 23.658 ms |
+| Insert one character midway along a 32,768-scalar Unicode line | 501 | 157.4 µs | 202.4 µs | 4.2 µs | 5.9 µs |
+| Insert one character into a 64-scalar Unicode line | 501 | 2.7 µs | 3.7 µs | 1.1 µs | 2.4 µs |
+| Index 1,024 files | 21 | 21.965 ms | 24.890 ms | 21.546 ms | 22.367 ms |
+| Filter Quick Open on the existing index | 21 | 562.8 µs | 594.8 µs | 599.0 µs | 614.1 µs |
+| Literal search across 4 MiB | 21 | 31.457 ms | 34.389 ms | 33.884 ms | 36.471 ms |
+
+Opening checks a lossless round trip. Typing measures `EditorDocument::insert_text` and checks the cursor, journal and syntax edits. These timings exclude rendering, keyboard input and display latency. The workspace consists of 64 folders with 16 files of 4 KiB each, plus three ignored files. Search must find 256 occurrences on 128 lines. The second run was slower for Quick Open and search. Repeat on larger repositories before drawing conclusions about either measurement.
+
+## Desktop launches
+
+Each run opens a new process and a fresh profile with update checks and Hot Exit disabled. “Project” opens the same 1,024 text files as a workspace, without opening each file as a tab. The result covers the editor process alone. Memory and CPU are medians of three run averages. CPU is expressed as a percentage of one logical CPU. A reported zero can mean less than one measurable clock tick.
+
+### Linux development baseline
+
+[Development build](https://github.com/pon4ikisdonut/VSRustium/commit/99a13de), 33,375,624 bytes. Each run waits five seconds after window detection and then samples for eight seconds. The launch detector asks X11 for a visible window belonging to the child PID, with a 10 ms delay between polls.
+
+| Window | Executable pages cached | Median | Observed range | RSS | CPU |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Empty | 0 of 8,149 | 215.94 ms | 212.40–264.09 ms | 112.9 MiB | 0.00% |
+| Empty | 8,149 of 8,149 | 213.65 ms | 213.39–215.87 ms | 113.0 MiB | 0.00% |
+| Project | 0 of 8,149 | 215.22 ms | 199.84–347.36 ms | 116.7 MiB | 0.00% |
+| Project | 8,149 of 8,149 | 211.89 ms | 174.09–221.07 ms | 116.7 MiB | 0.12% |
+
+The cold case evicts pages only from a temporary copy of the executable. `mincore` verifies the 4 KiB pages immediately before launch. Libraries, fonts, project files, device and host caches may remain warm. This is a limited cold-start test. The median differences are below the polling delay. A mapped window may still be waiting for its first paint or project index.
+
+### Windows development baseline
+
+The early GNU build measured with [the Windows script](../scripts/measure-windows.ps1) was 24,275,456 bytes. It predates the startup timer change. Main window handles were polled at 10 ms intervals with no cache control, followed by five seconds to settle and five seconds of sampling. The first empty window took 697.74 ms. The Windows handle and X11 measurements use different display stacks and different detection methods.
+
+| Window | Median | Observed range | Working set | CPU |
+| --- | ---: | ---: | ---: | ---: |
+| Empty | 279.47 ms | 266.36–697.74 ms | 76.3 MiB | 6.74% |
+| Project | 287.65 ms | 253.77–316.67 ms | 79.4 MiB | 0.92% |
+
+## Repeat the measurements
+
+Build the target first. Use an isolated profile for tests, leave the launch windows untouched and keep other CPU and disk activity low. Keep the raw JSON with the commit, hardware, toolchain and display configuration.
+
+```sh
+cargo build --release --locked -p vsr-app
+cargo run --release --locked -p vsr-app --example workbench_bench
+```
+
+Linux requires Python 3, Xvfb, xauth, xdotool and an executable, file-backed temporary directory. Set `TMPDIR` to a private directory on ext4 if the default temporary filesystem cannot evict pages.
+
+```sh
+xvfb-run -a -s "-screen 0 1600x1000x24 -nolisten tcp" env LIBGL_ALWAYS_SOFTWARE=1 \
+  python3 scripts/measure-linux.py target/release/vsr-app --runs 3 --settle 5 --sample 8
+```
+
+On Windows use PowerShell 7.3 or later. The optional `-Executable` parameter selects a different extracted build.
+
+```powershell
+./scripts/measure-windows.ps1 -Runs 3 -SettleSeconds 5 -SampleSeconds 5
+```
+
+With `CARGO_TARGET_DIR` set, supply the actual release binary path. Each launch script reports the measured binary size and SHA-256. Neither script closes unrelated applications.

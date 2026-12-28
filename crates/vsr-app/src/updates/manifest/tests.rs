@@ -1,0 +1,108 @@
+use super::*;
+
+#[test]
+fn key_must_be_independent_and_well_formed() {
+    let empty = tempfile::tempdir().unwrap();
+    assert!(verify(empty.path(), "\n", "0.1.6").unwrap_err().to_string().contains("no enrolled"));
+    for invalid in ["x".to_string(), "F".repeat(64), "0".repeat(64), " ".repeat(64)] {
+        assert!(release_key(&invalid).is_err());
+    }
+    if !PIN.trim().is_empty() {
+        release_key(PIN).expect("The release pin in this commit must be a valid public key");
+    }
+}
+
+fn canonical(value: &Manifest) -> Vec<u8> {
+    let mut bytes = serde_json::to_vec(value).unwrap();
+    bytes.push(b'\n');
+    bytes
+}
+
+#[test]
+fn schema_requires_exact_targets_and_a_new_stable_version() -> Result<()> {
+    let mut bytes = serde_json::to_vec(&serde_json::json!({
+        "assets": [
+            {"arch":"x86_64","kind":"portable-zip","name":"vsrustium-0.2.0-windows-x86_64.zip","platform":"windows","runtime":"windows-10","sha256":"1".repeat(64),"size":123},
+            {"arch":"x86_64","kind":"standalone","name":"vsr-app","platform":"linux","runtime":"glibc-2.36","sha256":"2".repeat(64),"size":999},
+            {"arch":"x86_64","kind":"deb","name":"vsrustium_0.2.0_amd64.deb","platform":"linux","runtime":"glibc-2.36","sha256":"3".repeat(64),"size":12},
+            {"arch":"x86_64","kind":"arch","name":"vsrustium-0.2.0-1-x86_64.pkg.tar.zst","platform":"linux","runtime":"glibc-2.36","sha256":"4".repeat(64),"size":100},
+            {"arch":"x86_64","kind":"appimage","name":"vsrustium-0.2.0-x86_64.AppImage","platform":"linux","runtime":"glibc-2.36","sha256":"5".repeat(64),"size":200}
+        ],
+        "checksums_sha256":"a".repeat(64),"commit":"b".repeat(40),"schema":1,"version":"0.2.0"
+    }))?;
+    bytes.push(b'\n');
+    let installed = "0.1.6";
+    let expected = parse(&bytes, installed)?;
+    assert_eq!(canonical(&expected), bytes);
+    assert!(parse(&bytes, "0.2.0").is_err());
+    assert!(parse(&bytes, "0.3.0").is_err());
+    assert!(parse(&bytes[..bytes.len() - 1], installed).is_err());
+    let invalid: &[fn(&mut Manifest)] = &[
+        |m| m.schema = 2,
+        |m| m.version = "0.2.0-alpha".into(),
+        |m| m.version = "0.2.0+build".into(),
+        |m| m.commit = "0".repeat(40),
+        |m| m.assets.swap(1, 2),
+        |m| m.assets[1].runtime = "glibc-2.40".into(),
+        |m| m.assets[2].name = "../escape".into(),
+        |m| m.assets[0].arch = "aarch64".into(),
+        |m| m.assets[3].size = MAX_ASSET + 1,
+        |m| m.assets[4].name = "unrecognized.AppImage".into(),
+        |m| m.assets[1].size = 0,
+        |m| m.assets[0].sha256 = "A".repeat(64),
+    ];
+    for mutate in invalid {
+        let mut m = parse(&bytes, installed)?;
+        mutate(&mut m);
+        assert!(parse(&canonical(&m), installed).is_err());
+    }
+    Ok(())
+}
+
+// CI prepares a fresh, inert fixture with OpenSSL. A test key is never compiled
+// into a production binary or read by the public command.
+#[test]
+fn openssl_interoperability_and_tampered_files_when_requested() -> Result<()> {
+    let Some(fixture) = std::env::var_os("VSRUSTIUM_TEST_MANIFEST_FIXTURE") else { return Ok(()) };
+    let fixture = Path::new(&fixture);
+    let pin = fs::read_to_string(fixture.join("release-key.hex"))?;
+    let source = fixture.join("stage");
+    let installed = "0.1.6";
+    let (version, commit) = verify(&source, &pin, installed)?;
+    assert_eq!(version, "0.2.0");
+    assert_eq!(commit, "0123456789abcdef0123456789abcdef01234567");
+    assert!(verify(&source, &pin, &version).is_err());
+    assert!(verify_update(&source).is_err());
+    let scratch = tempfile::tempdir()?;
+    let dir = scratch.path();
+    for item in fs::read_dir(&source)? {
+        let item = item?;
+        fs::copy(item.path(), dir.join(item.file_name()))?;
+    }
+    verify(dir, &pin, installed)?;
+    for item in fs::read_dir(dir)? {
+        let path = item?.path();
+        let mut bytes = fs::read(&path)?;
+        bytes[0] ^= 1;
+        fs::write(&path, &bytes)?;
+        assert!(verify(dir, &pin, installed).is_err(), "{}", path.display());
+        bytes[0] ^= 1;
+        fs::write(&path, &bytes)?;
+    }
+    fs::write(dir.join("extra.txt"), b"extra")?;
+    assert!(verify(dir, &pin, installed).is_err());
+    fs::remove_file(dir.join("extra.txt"))?;
+    let linux = dir.join("vsr-app");
+    fs::remove_file(&linux)?;
+    assert!(verify(dir, &pin, installed).is_err());
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(source.join("vsr-app").canonicalize()?, &linux)?;
+        assert!(verify(dir, &pin, installed).is_err());
+        fs::remove_file(&linux)?;
+    }
+    fs::copy(source.join("vsr-app"), &linux)?;
+    fs::write(dir.join(MANIFEST), vec![0; 16385])?;
+    assert!(verify(dir, &pin, installed).is_err());
+    Ok(())
+}

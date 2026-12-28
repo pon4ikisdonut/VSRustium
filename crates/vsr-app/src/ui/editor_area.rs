@@ -13,6 +13,9 @@ use crate::state::{EditorTab, TabContent, VsrAppState};
 use crate::theme::ThemePalette;
 use crate::ui::{code_editor, icons, settings_view};
 
+#[cfg(test)]
+mod split_tests;
+
 /// Minimum width of an editor tab in logical pixels (fit/shrink floor).
 pub const MIN_TAB_WIDTH: f32 = 80.0;
 /// Maximum width of an editor tab in logical pixels.
@@ -82,25 +85,34 @@ pub fn show(state: &mut VsrAppState, ui: &mut Ui) {
         return;
     }
 
-    if state.split_editor && area.width() >= 320.0 {
+    if let Some([left_id, right_id]) = state.split_tabs().filter(|_| area.width() >= 320.0) {
         let middle = area.center().x.floor();
         let mut left = area;
         left.max.x = middle;
         let mut right = area;
         right.min.x = middle + 1.0;
-        let secondary = state
-            .secondary_tab
-            .or_else(|| state.tabs.iter().find(|t| Some(t.id) != state.active_tab).map(|t| t.id))
-            .or(state.active_tab);
-        for (rect, id, primary) in [(left, state.active_tab, true), (right, secondary, false)] {
+        // Resolve focus before either editor consumes input. Switch only on press,
+        // so a selection dragged across the divider stays with its source.
+        let other = if state.right_pane_active { left } else { right };
+        if ui.input(|i| i.pointer.primary_pressed())
+            && ui.rect_contains_pointer(other)
+            && matches!(state.overlay, crate::state::Overlay::None)
+            && !state.lsp_picker_open()
+            && !ui.memory(|m| m.any_popup_open())
+        {
+            ui.memory_mut(|m| m.stop_text_input());
+            state.focus_other_pane();
+        }
+        let right_focused = state.right_pane_active;
+        for (rect, id, on_right) in [(left, left_id, false), (right, right_id, true)] {
             let mut child = ui.new_child(
                 egui::UiBuilder::new()
-                    .id_salt(("editor_pane", primary))
+                    .id_salt(("editor_pane", on_right))
                     .max_rect(rect)
                     .layout(Layout::top_down(Align::LEFT)),
             );
             child.shrink_clip_rect(rect);
-            show_active_content(state, &mut child, id, primary);
+            show_active_content(state, &mut child, Some(id), right_focused == on_right);
         }
         let separator = Rect::from_min_max(left.right_top(), right.left_bottom());
         ui.painter().rect_filled(separator, 0, state.palette.border);
@@ -252,6 +264,7 @@ fn show_tab_bar(state: &mut VsrAppState, ui: &mut Ui) {
         let icon = pos2(rect.left() + 18.0, y);
         match tab.content {
             TabContent::Welcome => icons::codicon(&painter, icon, '\u{ec29}', 16.0, p.info_fg),
+            TabContent::Shortcuts => icons::codicon(&painter, icon, '\u{ea65}', 16.0, fg),
             TabContent::Settings => icons::codicon(&painter, icon, '\u{eb51}', 16.0, fg),
             _ => icons::file_icon(
                 &painter,
@@ -352,12 +365,8 @@ fn show_tab_bar(state: &mut VsrAppState, ui: &mut Ui) {
 
     match action {
         Some(TabAction::Select(id)) => {
-            if state.active_tab != Some(id) {
-                state.invalidate_snippet_session();
-            }
-            state.active_tab = Some(id);
-            state.editor_focused = state.active_doc().is_some();
-            state.terminal_focused = false;
+            ui.memory_mut(|m| m.stop_text_input());
+            state.select_tab(id);
         }
         Some(TabAction::Close(id)) => state.request_close_tab(id),
         Some(TabAction::CloseOthers(id)) => state.close_other_tabs(id),
@@ -540,6 +549,7 @@ fn show_active_content(
             KindTag::Diff(diff.clone(), rel_path.clone(), *staged)
         }
         TabContent::Settings => KindTag::Settings,
+        TabContent::Shortcuts => return crate::keybindings::show(state, ui, tab_id, is_primary),
         TabContent::Welcome => return show_welcome(state, ui),
     };
 
@@ -840,7 +850,7 @@ fn welcome_actions(ui: &mut Ui, state: &mut VsrAppState) {
         execute_command(state, ui.ctx(), cmd);
     }
     if let Some(path) = folder {
-        state.open_folder(&path);
+        crate::multi::guard::open(state, ui.ctx(), path);
     }
 }
 

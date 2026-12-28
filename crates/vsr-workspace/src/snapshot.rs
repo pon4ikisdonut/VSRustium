@@ -32,9 +32,53 @@ pub enum ExternalChangeStatus {
 }
 
 impl FileSnapshot {
+    /// Compare two baselines taken from the bytes read on the same handles
+    /// as their metadata. A timestamp-only touch of a hashed file is harmless.
+    pub(crate) fn same_contents(&self, other: &Self) -> bool {
+        self.size == other.size
+            && if self.size <= MAX_HASH_BYTES {
+                self.fnv1a_hash == other.fnv1a_hash
+            } else {
+                self.mtime_unix_nanos == other.mtime_unix_nanos
+            }
+    }
+
+    /// Use the same handle and bytes for the editor and its conflict baseline.
+    /// A replacement between reading the document and recording the snapshot
+    /// must not cause the newer contents to be considered already loaded.
+    pub fn read(path: &Path) -> Result<(Vec<u8>, Self)> {
+        use std::io::Read;
+        let mut file = fs::File::open(path).map_err(|e| map_io_err(path, e))?;
+        let meta = file.metadata().map_err(|e| map_io_err(path, e))?;
+        let mtime_unix_nanos = meta
+            .modified()
+            .ok()
+            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+            .map_or(0, |d| d.as_nanos());
+        let mut bytes = Vec::with_capacity(meta.len().min(MAX_HASH_BYTES) as usize);
+        file.read_to_end(&mut bytes).map_err(|e| map_io_err(path, e))?;
+        let snapshot = Self::baseline(&bytes, mtime_unix_nanos);
+        Ok((bytes, snapshot))
+    }
+
     /// Compute a snapshot from already-loaded bytes and an explicit timestamp.
     pub fn from_bytes(bytes: &[u8], mtime_unix_nanos: u128) -> Self {
         Self { mtime_unix_nanos, size: bytes.len() as u64, fnv1a_hash: fnv1a_64_bytes(bytes) }
+    }
+
+    pub(crate) fn written(path: &Path, bytes: &[u8]) -> Self {
+        let mtime_unix_nanos = fs::metadata(path)
+            .and_then(|meta| meta.modified())
+            .ok()
+            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+            .map_or(0, |d| d.as_nanos());
+        Self::baseline(bytes, mtime_unix_nanos)
+    }
+
+    fn baseline(bytes: &[u8], mtime_unix_nanos: u128) -> Self {
+        let size = bytes.len() as u64;
+        let fnv1a_hash = if size <= MAX_HASH_BYTES { fnv1a_64_bytes(bytes) } else { 0 };
+        Self { mtime_unix_nanos, size, fnv1a_hash }
     }
 
     /// Capture the current snapshot of `path` on disk.

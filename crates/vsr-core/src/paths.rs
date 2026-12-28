@@ -1,3 +1,5 @@
+mod profiles;
+
 use crate::error::{Result, VsrError};
 use std::path::{Path, PathBuf};
 
@@ -15,6 +17,11 @@ impl AppPaths {
     /// Discovers platform-appropriate directories using XDG / OS conventions.
     #[must_use]
     pub fn discover() -> Self {
+        if let Some(root) = std::env::var_os("VSRUSTIUM_USER_DATA_DIR") {
+            if let Some(paths) = Self::isolated(Path::new(&root)) {
+                return paths;
+            }
+        }
         let config_dir =
             dirs::config_dir().unwrap_or_else(|| PathBuf::from(".config")).join(APP_DIR_NAME);
         let data_dir = dirs::data_local_dir()
@@ -23,6 +30,13 @@ impl AppPaths {
         let cache_dir =
             dirs::cache_dir().unwrap_or_else(|| PathBuf::from(".cache")).join(APP_DIR_NAME);
         Self { config_dir, data_dir, cache_dir }
+    }
+
+    /// Keep a test or portable profile independent of the current workspace.
+    fn isolated(root: &Path) -> Option<Self> {
+        root.is_absolute().then(|| {
+            Self::from_root_dirs(root.join("config"), root.join("data"), root.join("cache"))
+        })
     }
 
     /// Creates an `AppPaths` instance anchored at explicit directories (useful in tests).
@@ -96,5 +110,21 @@ impl AppPaths {
     #[must_use]
     pub fn is_existing_file(path: &Path) -> bool {
         path.is_file()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn isolated_profile_must_be_absolute_and_contains_all_app_writes() {
+        assert!(AppPaths::isolated(Path::new(".")).is_none());
+        assert!(AppPaths::isolated(Path::new("workspace/config")).is_none());
+        let root = std::env::temp_dir().join("vsrustium profile 中文");
+        let paths = AppPaths::isolated(&root).expect("absolute test profile");
+        assert_eq!(paths.settings_path(), root.join("config/User/settings.json"));
+        assert_eq!(paths.extensions_dir(), root.join("data/extensions"));
+        assert_eq!(paths.cache_dir, root.join("cache"));
     }
 }

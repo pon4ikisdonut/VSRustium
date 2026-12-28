@@ -84,12 +84,20 @@ pub enum TelemetryLevel {
     Off,
 }
 
+/// One value in a VS Code `files.exclude` object. The glob is the map key.
+#[derive(Debug, Clone, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(untagged, deny_unknown_fields)]
+pub enum FileExclusion {
+    Enabled(bool),
+    Sibling { when: String },
+}
+
 /// Default `files.exclude` map matching VS Code conventions.
 #[must_use]
-pub fn default_files_exclude() -> BTreeMap<String, bool> {
+pub fn default_files_exclude() -> BTreeMap<String, FileExclusion> {
     let mut map = BTreeMap::new();
     for pattern in ["**/.git", "**/.svn", "**/.hg", "**/CVS", "**/.DS_Store", "**/Thumbs.db"] {
-        map.insert(pattern.to_owned(), true);
+        map.insert(pattern.to_owned(), FileExclusion::Enabled(true));
     }
     map
 }
@@ -126,6 +134,9 @@ pub struct Settings {
     #[serde(rename = "editor.minimap.enabled", default = "default_true")]
     pub editor_minimap_enabled: bool,
 
+    #[serde(rename = "editor.stickyScroll.enabled", default = "default_true")]
+    pub editor_sticky_scroll_enabled: bool,
+
     #[serde(rename = "editor.minimap.maxColumn", default = "default_editor_minimap_max_column")]
     pub editor_minimap_max_column: usize,
 
@@ -160,7 +171,7 @@ pub struct Settings {
     pub files_default_language: Option<String>,
 
     #[serde(rename = "files.exclude", default = "default_files_exclude")]
-    pub files_exclude: BTreeMap<String, bool>,
+    pub files_exclude: BTreeMap<String, FileExclusion>,
 
     #[serde(rename = "terminal.integrated.fontSize", default = "default_terminal_font_size")]
     pub terminal_integrated_font_size: f32,
@@ -223,6 +234,7 @@ impl Default for Settings {
             editor_word_wrap: WordWrap::default(),
             editor_line_numbers: LineNumbers::default(),
             editor_minimap_enabled: true,
+            editor_sticky_scroll_enabled: true,
             editor_minimap_max_column: default_editor_minimap_max_column(),
             editor_minimap_scale: default_editor_minimap_scale(),
             editor_render_whitespace: RenderWhitespace::default(),
@@ -291,6 +303,13 @@ pub struct SettingsPatch {
     #[serde(rename = "editor.minimap.enabled", default, skip_serializing_if = "Option::is_none")]
     pub editor_minimap_enabled: Option<bool>,
 
+    #[serde(
+        rename = "editor.stickyScroll.enabled",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub editor_sticky_scroll_enabled: Option<bool>,
+
     #[serde(rename = "editor.minimap.maxColumn", default, skip_serializing_if = "Option::is_none")]
     pub editor_minimap_max_column: Option<usize>,
 
@@ -342,7 +361,7 @@ pub struct SettingsPatch {
     pub files_default_language: Option<Option<String>>,
 
     #[serde(rename = "files.exclude", default, skip_serializing_if = "Option::is_none")]
-    pub files_exclude: Option<BTreeMap<String, bool>>,
+    pub files_exclude: Option<BTreeMap<String, FileExclusion>>,
 
     #[serde(
         rename = "terminal.integrated.fontSize",
@@ -467,6 +486,9 @@ impl Settings {
         if let Some(v) = patch.editor_minimap_enabled {
             self.editor_minimap_enabled = v;
         }
+        if let Some(v) = patch.editor_sticky_scroll_enabled {
+            self.editor_sticky_scroll_enabled = v;
+        }
         if let Some(v) = patch.editor_minimap_max_column {
             self.editor_minimap_max_column = v;
         }
@@ -545,13 +567,25 @@ impl Settings {
         std::fs::write(path, format!("{content}\n")).map_err(|e| VsrError::io_path(path, e))
     }
 
-    /// Returns the list of enabled `files.exclude` glob patterns.
+    /// Returns the unconditional `files.exclude` patterns.
     #[must_use]
     pub fn active_exclude_globs(&self) -> Vec<String> {
         self.files_exclude
             .iter()
-            .filter(|(_, enabled)| **enabled)
+            .filter(|(_, enabled)| matches!(enabled, FileExclusion::Enabled(true)))
             .map(|(glob, _)| glob.clone())
+            .collect()
+    }
+
+    /// Conditional rules are resolved separately, once the containing folder is known.
+    #[must_use]
+    pub fn sibling_exclude_globs(&self) -> Vec<(String, String)> {
+        self.files_exclude
+            .iter()
+            .filter_map(|(glob, value)| match value {
+                FileExclusion::Sibling { when } => Some((glob.clone(), when.clone())),
+                FileExclusion::Enabled(_) => None,
+            })
             .collect()
     }
 

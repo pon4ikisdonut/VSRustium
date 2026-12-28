@@ -1,6 +1,6 @@
 use std::collections::BTreeMap;
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::thread;
@@ -268,10 +268,13 @@ fn recent_workspaces_persist_pin_prune_and_recover() {
 #[tokio::test]
 async fn workspace_watcher_emits_debounced_events() {
     let dir = TempDir::new().expect("tempdir");
+    let root = dir.path().join("target").join("project");
+    fs::create_dir_all(root.join("node_modules")).unwrap();
     let mut watcher =
-        WorkspaceWatcher::start(dir.path(), Duration::from_millis(80)).expect("start watcher");
+        WorkspaceWatcher::start(&root, Duration::from_millis(80)).expect("start watcher");
 
-    let target = dir.path().join("watched.txt");
+    let target = root.join("watched.txt");
+    fs::write(root.join("node_modules").join("ignored.txt"), "dependency").unwrap();
     fs::write(&target, "hello watcher").expect("write watched");
 
     let batch = tokio::time::timeout(Duration::from_secs(3), watcher.recv())
@@ -283,6 +286,9 @@ async fn workspace_watcher_emits_debounced_events() {
         ev.path.file_name() == target.file_name()
             && matches!(ev.kind, WatchEventKind::Created | WatchEventKind::Modified)
     }));
+    assert!(batch
+        .iter()
+        .all(|ev| ev.path.file_name() != Some(std::ffi::OsStr::new("ignored.txt"))));
 }
 
 #[test]
@@ -310,6 +316,9 @@ fn file_snapshot_detects_external_changes_and_deletions() {
     fs::write(&file, "abcd").expect("write");
 
     let snap = FileSnapshot::capture(&file).expect("capture");
+    let (loaded, baseline) = FileSnapshot::read(&file).expect("load once");
+    assert_eq!(loaded, b"abcd");
+    assert_eq!(baseline, snap);
     assert_eq!(
         check_external_modification(&file, &snap).expect("check"),
         ExternalChangeStatus::Unchanged
@@ -324,6 +333,11 @@ fn file_snapshot_detects_external_changes_and_deletions() {
 
     // Same-length modification is detected immediately via hash
     fs::write(&file, "wxyz").expect("rewrite diff");
+    assert_eq!(baseline, FileSnapshot::from_bytes(&loaded, baseline.mtime_unix_nanos));
+    assert!(matches!(
+        check_external_modification(&file, &baseline).unwrap(),
+        ExternalChangeStatus::Modified(_)
+    ));
     let status = check_external_modification(&file, &snap).expect("check diff");
     assert!(matches!(status, ExternalChangeStatus::Modified(_)));
 
@@ -337,13 +351,179 @@ fn file_snapshot_detects_external_changes_and_deletions() {
 
 #[test]
 fn watcher_ignores_git_objects_target_and_node_modules() {
-    assert!(should_ignore_watch_path(Path::new("/repo/.git/objects/ab/1234")));
-    assert!(should_ignore_watch_path(Path::new("/repo/.git/index.lock")));
-    assert!(should_ignore_watch_path(Path::new("/repo/target/debug/app")));
-    assert!(should_ignore_watch_path(Path::new("/repo/node_modules/pkg/index.js")));
-    assert!(!should_ignore_watch_path(Path::new("/repo/src/main.rs")));
-    assert!(!should_ignore_watch_path(Path::new("/repo/.git/HEAD")));
-    assert!(!should_ignore_watch_path(Path::new("/repo/src/target.rs")));
+    assert!(should_ignore_watch_path(Path::new(".git/objects/ab/1234")));
+    assert!(should_ignore_watch_path(Path::new(".git/index.lock")));
+    assert!(should_ignore_watch_path(Path::new("target/debug/app")));
+    assert!(should_ignore_watch_path(Path::new("node_modules/pkg/index.js")));
+    assert!(!should_ignore_watch_path(Path::new("src/main.rs")));
+    assert!(!should_ignore_watch_path(Path::new(".git/HEAD")));
+    assert!(!should_ignore_watch_path(Path::new("src/target.rs")));
+}
+
+#[test]
+fn fuzzy_ranking_rewards_adjacent_multibyte_characters() {
+    let files = [PathBuf::from("яxзык"), PathBuf::from("языxк")];
+    let matches = fuzzy_filter_files(&files, Path::new(""), "яз", 2);
+    assert_eq!(matches.len(), 2);
+    assert_eq!(matches[0].path, files[1]);
+    assert_eq!(matches[0].score, matches[1].score + 14);
+}
+
+#[cfg(unix)]
+#[test]
+fn dangling_symlinks_count_as_existing_entries() {
+    use std::os::unix::fs::symlink;
+
+    let dir = TempDir::new().unwrap();
+    let from = dir.path().join("from");
+    let to = dir.path().join("to");
+    symlink("first-missing", &from).unwrap();
+    symlink("second-missing", &to).unwrap();
+    assert!(matches!(create_dir(&to), Err(WorkspaceError::AlreadyExists(path)) if path == to));
+    assert!(matches!(
+        rename_entry(&from, &to, false),
+        Err(WorkspaceError::AlreadyExists(path)) if path == to
+    ));
+    assert_eq!(fs::read_link(&to).unwrap(), Path::new("second-missing"));
+    assert!(rename_entry(&from, &to, true).is_ok());
+    assert_eq!(fs::read_link(&to).unwrap(), Path::new("first-missing"));
+}
+
+#[cfg(unix)]
+#[test]
+fn coordination_lock_directory_and_file_are_private() {
+    use std::os::unix::fs::MetadataExt;
+
+    if let Some(target) = std::env::var_os("VSR_WORKSPACE_CHECK_LOCK_TARGET") {
+        let lock = coordination_lock_path(Path::new(&target));
+        assert!(matches!(
+            FileLockGuard::try_lock_exclusive(&lock),
+            Err(WorkspaceError::FileLocked(_))
+        ));
+        return;
+    }
+
+    let dir = TempDir::new().unwrap();
+    let target = dir.path().join("file");
+    let lock = coordination_lock_path(&target);
+    let _guard = FileLockGuard::lock_exclusive(&lock).unwrap();
+    let lock_dir = fs::symlink_metadata(lock.parent().unwrap()).unwrap();
+    let lock_file = fs::symlink_metadata(&lock).unwrap();
+    assert!(lock_dir.is_dir());
+    assert!(lock_file.is_file());
+    assert_eq!(lock_dir.uid(), lock_file.uid());
+    assert_eq!(lock_dir.mode() & 0o077, 0);
+    assert_eq!(lock_file.mode() & 0o077, 0);
+    let status = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", "coordination_lock_directory_and_file_are_private"])
+        .env("VSR_WORKSPACE_CHECK_LOCK_TARGET", &target)
+        .env("XDG_CACHE_HOME", dir.path().join("other-cache"))
+        .status()
+        .unwrap();
+    assert!(status.success());
+}
+
+#[test]
+fn replace_plan_preserves_bom_line_endings_captures_and_zero_width_matches() {
+    let dir = TempDir::new().unwrap();
+    let file = dir.path().join("example.txt");
+    let roots = [dir.path().to_owned()];
+    for (query, replacement, expected, count) in [
+        (r"^(foo)$", "${1}☀", "\u{feff}foo☀\r\nfoo☀\n\r\n雪", 2),
+        (r"^", "+", "\u{feff}+foo\r\n+foo\n+\r\n+雪", 4),
+        (r"$", "!", "\u{feff}foo!\r\nfoo!\n!\r\n雪!", 4),
+        (r"^(?P<first>f)oo", "$$${first}", "\u{feff}$f\r\n$f\n\r\n雪", 2),
+    ] {
+        fs::write(&file, "\u{feff}foo\r\nfoo\n\r\n雪").unwrap();
+        let options = SearchOptions { is_regex: true, ..SearchOptions::literal(query) };
+        let search = search_workspace(dir.path(), &options).unwrap();
+        let plan = vsr_workspace::preview_replacements(&roots, &options, replacement).unwrap();
+        assert_eq!(plan.snapshots.len(), 1);
+        assert_eq!(plan.changes.len(), count);
+        assert_eq!(search.results.len(), count);
+        for (hit, change) in search.results.iter().zip(&plan.changes) {
+            assert_eq!((hit.line, &hit.line_text), (change.line, &change.old_line));
+        }
+        assert_eq!(plan.apply(None).unwrap().replacements_applied, count);
+        assert_eq!(fs::read_to_string(&file).unwrap(), expected);
+    }
+}
+
+#[test]
+fn replace_plan_has_one_budget_and_one_baseline_per_file_across_roots() {
+    let dir = TempDir::new().unwrap();
+    let roots = [dir.path().join("one"), dir.path().join("two")];
+    for root in &roots {
+        fs::create_dir(root).unwrap();
+        fs::write(root.join("same.txt"), "abc abc\nabc\n").unwrap();
+    }
+    let (one, two) = (roots[0].join("same.txt"), roots[1].join("same.txt"));
+    let mut options = SearchOptions { max_results: 3, ..SearchOptions::literal("abc") };
+    let err = vsr_workspace::preview_replacements(&roots, &options, "$1").unwrap_err();
+    assert!(err.to_string().contains("More than 3 matching lines"));
+    options.max_results = 4;
+    let plan = vsr_workspace::preview_replacements(&roots, &options, "$1").unwrap();
+    assert_eq!(plan.snapshots.len(), 2);
+    assert_eq!(plan.changes.len(), 4);
+    let first = plan.snapshots[&one];
+    assert_eq!(first, FileSnapshot::from_bytes(b"abc abc\nabc\n", first.mtime_unix_nanos));
+    fs::write(&one, "new abc\nabc\n").unwrap();
+    let added = roots[0].join("after.txt");
+    fs::write(&added, "abc").unwrap();
+    let summary = plan.apply(None).unwrap();
+    assert_eq!(summary.files_modified, 1);
+    assert_eq!(summary.replacements_applied, 3);
+    assert!(matches!(summary.results[0].outcome, ReplaceFileOutcome::Modified(_)));
+    assert_eq!(fs::read_to_string(&one).unwrap(), "new abc\nabc\n");
+    assert_eq!(fs::read_to_string(&two).unwrap(), "$1 $1\n$1\n");
+    assert_eq!(fs::read_to_string(&added).unwrap(), "abc");
+}
+
+#[test]
+fn only_the_reviewed_lines_can_be_written_and_a_bad_preview_fails_closed() {
+    let dir = TempDir::new().unwrap();
+    let path = dir.path().join("list.txt");
+    let roots = [dir.path().to_owned()];
+    let options = SearchOptions::literal("abc");
+    fs::write(&path, "abc\r\nabc\r\n").unwrap();
+    let mut plan = vsr_workspace::preview_replacements(&roots, &options, "X").unwrap();
+    let cancel = AtomicBool::new(true);
+    assert!(plan.clone().apply(Some(&cancel)).unwrap().cancelled);
+    let mut mismatch = plan.clone();
+    mismatch.changes[1].old_line = "invalid".into();
+    assert!(matches!(
+        mismatch.apply(None).unwrap().results[0].outcome,
+        ReplaceFileOutcome::Error(_)
+    ));
+    assert_eq!(fs::read_to_string(&path).unwrap(), "abc\r\nabc\r\n");
+    plan.changes.remove(0);
+    assert_eq!(plan.apply(None).unwrap().replacements_applied, 1);
+    assert_eq!(fs::read_to_string(&path).unwrap(), "abc\r\nX\r\n");
+}
+
+#[test]
+fn replacement_never_consumes_unpreviewed_line_breaks() {
+    let dir = TempDir::new().unwrap();
+    let path = dir.path().join("пример.txt");
+    let input = "foo bar\r\nfoo\r\nbar\r\n";
+    let options = SearchOptions { is_regex: true, ..SearchOptions::literal(r"foo\s+bar") };
+    for checked in [true, false] {
+        fs::write(&path, input).unwrap();
+        let previews = search_workspace_replace_preview(dir.path(), &options, "X").unwrap();
+        assert_eq!(previews.len(), 1);
+        assert_eq!(previews[0].replacement_count, 1);
+        assert_eq!(previews[0].new_line, "X");
+        let count = if checked {
+            let snapshots = BTreeMap::from([(path.clone(), FileSnapshot::capture(&path).unwrap())]);
+            apply_workspace_replacements_checked(dir.path(), &options, "X", &snapshots)
+                .unwrap()
+                .replacements_applied
+        } else {
+            apply_workspace_replacements(dir.path(), &options, "X").unwrap().replacements_applied
+        };
+        assert_eq!(fs::read_to_string(&path).unwrap(), "X\r\nfoo\r\nbar\r\n");
+        assert_eq!(count, 1);
+    }
 }
 
 #[test]
@@ -609,4 +789,120 @@ fn sibling_roots_expand_and_refresh_independently() {
     std::fs::write(b.join("src/data"), "hello").unwrap();
     tree.refresh_dir(&a).unwrap();
     assert!(tree.find_node(&b.join("src/data")).is_some());
+}
+
+#[test]
+fn conditional_exclusions_only_use_sibling_names_and_prune_matching_directories(
+) -> vsr_workspace::Result<()> {
+    let temp = TempDir::new()?;
+    let root = temp.path().canonicalize()?;
+    for dir in ["code", "other", "code/out", "other/out"] {
+        fs::create_dir_all(root.join(dir))?;
+    }
+    for file in [
+        "code/猫.main.js",
+        "code/猫.main.ts",
+        "code/.enabled",
+        "code/plain.js",
+        "code/out/hidden.js",
+        "other/out/visible.js",
+        "other/猫.main.js",
+        "other/test.js",
+        "other/test.ts",
+    ] {
+        fs::write(root.join(file), "target_value")?;
+    }
+    let options = SearchOptions {
+        sibling_exclude_globs: vec![
+            ("code/*.js".into(), "$(basename).ts".into()),
+            ("**/out".into(), ".enabled".into()),
+        ],
+        exclude_globs: vec!["*.ts".into(), ".enabled".into()],
+        ..SearchOptions::literal("target_value")
+    };
+    let filter = GlobFilter::from_patterns(&options.exclude_globs, false)?
+        .with_siblings(&options.sibling_exclude_globs, false)?;
+    let mut tree = FileTree::with_filter(&root, filter.clone(), false)?;
+    tree.expand(&root.join("code"))?;
+    tree.expand(&root.join("other"))?;
+    tree.expand(&root.join("other/out"))?;
+    let paths = vsr_workspace::index_workspace_files_filtered(&root, &filter, 100, None)?;
+    let search = search_workspace(&root, &options)?;
+    assert_eq!(paths.len(), 4);
+    assert_eq!(search.results.len(), 4);
+    for file in ["code/plain.js", "other/out/visible.js", "other/猫.main.js", "other/test.js"] {
+        let path = root.join(file);
+        assert!(paths.contains(&path), "{path:?}");
+        assert!(search.results.iter().any(|hit| hit.path == path));
+        assert!(tree.find_node(&path).is_some());
+    }
+    for file in ["code/猫.main.js", "code/out", "code/out/hidden.js"] {
+        assert!(tree.find_node(&root.join(file)).is_none());
+    }
+    fs::remove_file(root.join("code/猫.main.ts"))?;
+    tree.refresh_dir(&root.join("code"))?;
+    assert!(tree.find_node(&root.join("code/猫.main.js")).is_some());
+    assert_eq!(search_workspace(&root, &options)?.results.len(), 5);
+    Ok(())
+}
+
+#[test]
+fn sibling_rules_cannot_select_paths_or_mask_unrelated_file_names() {
+    for invalid in [
+        "",
+        ".",
+        "..",
+        "../$(basename).ts",
+        r".\other",
+        "C:other",
+        "abc\0x",
+        "$(basename)$(basename)",
+    ] {
+        assert!(matches!(
+            GlobFilter::empty().with_siblings(&[("*.js".into(), invalid.into())], false),
+            Err(WorkspaceError::InvalidSibling(_))
+        ));
+    }
+    assert!(GlobFilter::empty().with_siblings(&[("[".into(), "literal".into())], false).is_err());
+}
+
+#[test]
+fn replace_rechecks_new_siblings_on_files_and_parent_directories() -> vsr_workspace::Result<()> {
+    let temp = TempDir::new()?;
+    let root = temp.path().canonicalize()?;
+    fs::create_dir(root.join("generated"))?;
+    for path in ["first.js", "second.js", "generated/third.js", "fourth.js"] {
+        fs::write(root.join(path), "edit_this\r\n")?;
+    }
+    fs::write(root.join("fourth.ts"), "initial")?;
+    let options = SearchOptions {
+        sibling_exclude_globs: vec![
+            ("*.js".into(), "$(basename).ts".into()),
+            ("generated".into(), ".built".into()),
+        ],
+        ..SearchOptions::literal("edit_this")
+    };
+    let plan = vsr_workspace::preview_replacements(std::slice::from_ref(&root), &options, "done")?;
+    assert_eq!(plan.changes.len(), 3);
+    fs::write(root.join("first.ts"), "new")?;
+    fs::write(root.join(".built"), "new")?;
+    fs::remove_file(root.join("fourth.ts"))?;
+    let result = plan.apply(None)?;
+    assert_eq!(result.files_modified, 1);
+    assert_eq!(result.results.len(), 3);
+    assert_eq!(
+        result
+            .results
+            .iter()
+            .filter(
+                |r| matches!(&r.outcome, ReplaceFileOutcome::Error(s) if s.contains("new sibling"))
+            )
+            .count(),
+        2
+    );
+    assert_eq!(fs::read(root.join("second.js"))?, b"done\r\n");
+    for file in ["first.js", "generated/third.js", "fourth.js"] {
+        assert_eq!(fs::read(root.join(file))?, b"edit_this\r\n");
+    }
+    Ok(())
 }

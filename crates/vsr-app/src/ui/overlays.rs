@@ -20,6 +20,10 @@ pub fn show(state: &mut VsrAppState, ctx: &Context) {
     if state.overlay != Overlay::ThemePicker {
         cancel_theme_preview(state);
     }
+    if state.overlay == Overlay::ConfirmWorkspace {
+        crate::multi::guard::show(state, ctx);
+        return;
+    }
     // LSP pickers take priority over the generic overlay system
     if state.references_picker.is_some() {
         show_references_picker(state, ctx);
@@ -46,11 +50,13 @@ pub fn show(state: &mut VsrAppState, ctx: &Context) {
     if !matches!(
         overlay,
         Overlay::Containers
+            | Overlay::Profiles
             | Overlay::Testing
             | Overlay::Marketplace
             | Overlay::Notebook
             | Overlay::RemoteSsh
             | Overlay::Tasks
+            | Overlay::MergeEditor
     ) && ctx.input(|i| i.key_pressed(Key::Escape))
     {
         cancel_theme_preview(state);
@@ -60,11 +66,12 @@ pub fn show(state: &mut VsrAppState, ctx: &Context) {
     }
 
     match overlay {
-        Overlay::None => {}
+        Overlay::None | Overlay::ConfirmWorkspace => {}
         Overlay::MarkdownPreview => crate::preview::show(state, ctx),
         Overlay::Marketplace => crate::marketplace::show(state, ctx),
         Overlay::Testing => crate::testing::show(state, ctx),
         Overlay::Containers => crate::containers::show(state, ctx),
+        Overlay::Profiles => crate::profiles::show(state, ctx),
         Overlay::Notebook => crate::notebook::show(state, ctx),
         Overlay::RemoteSsh => crate::remote::show(state, ctx),
         Overlay::MergeEditor => crate::merge::show(state, ctx),
@@ -85,7 +92,8 @@ pub fn show(state: &mut VsrAppState, ctx: &Context) {
         Overlay::CreateEntry { parent_dir, is_dir } => {
             show_create_entry(state, ctx, &parent_dir, is_dir);
         }
-        Overlay::RenameEntry { path } => show_rename_entry(state, ctx, &path),
+        Overlay::RenameEntry { path } => show_rename_entry(state, ctx, &path, false),
+        Overlay::RenameWorkspaceFolder { path } => show_rename_entry(state, ctx, &path, true),
         Overlay::ConfirmDelete { path, is_dir } => {
             show_confirm_delete(state, ctx, &path, is_dir);
         }
@@ -223,19 +231,33 @@ fn show_create_entry(
     }
 }
 
-fn show_rename_entry(state: &mut VsrAppState, ctx: &Context, path: &std::path::Path) {
+fn show_rename_entry(
+    state: &mut VsrAppState,
+    ctx: &Context,
+    path: &std::path::Path,
+    workspace_label: bool,
+) {
     let p = state.palette.clone();
     let mut rename = false;
     let mut cancel = false;
 
     if state.overlay_focus_requested && state.overlay_query.is_empty() {
-        if let Some(name) = path.file_name() {
+        if workspace_label {
+            if let Some((_, name)) = state.folders.iter().find(|(folder, _)| folder == path) {
+                state.overlay_query.clone_from(name);
+            }
+        } else if let Some(name) = path.file_name() {
             state.overlay_query = name.to_string_lossy().into_owned();
         }
     }
 
     palette_window(ctx, &p, "rename_entry", 380.0, |ui| {
-        ui.label(RichText::new("Rename").size(12.5).strong());
+        let title = if workspace_label { "Rename Workspace Folder" } else { "Rename" };
+        ui.label(RichText::new(title).size(12.5).strong());
+        if workspace_label {
+            ui.weak("Only the label changes. Use Save Workspace to keep it.");
+            ui.weak("Update named folder references in tasks and launch configurations manually.");
+        }
         let resp = ui
             .add(egui::TextEdit::singleline(&mut state.overlay_query).desired_width(f32::INFINITY));
         if state.overlay_focus_requested {
@@ -261,27 +283,17 @@ fn show_rename_entry(state: &mut VsrAppState, ctx: &Context, path: &std::path::P
         return;
     }
     if rename {
-        let new_name = state.overlay_query.trim().to_owned();
+        let new_name = std::mem::take(&mut state.overlay_query);
         state.overlay = Overlay::None;
-        if new_name.is_empty() {
+        if workspace_label {
+            if let Err(err) = state.rename_workspace_folder(path, &new_name) {
+                state.toast(NotificationLevel::Error, err.to_string());
+            }
             return;
         }
-        if let Some(parent) = path.parent() {
-            let dest = parent.join(new_name);
-            match vsr_workspace::rename_entry(path, &dest, false) {
-                Ok(()) => {
-                    if let (Some(root), Some(tree)) =
-                        (state.workspace_root.clone(), &mut state.file_tree)
-                    {
-                        let _ = tree.refresh_dir(&root);
-                        state.spawn_file_index(&root);
-                    }
-                    state.toast(NotificationLevel::Info, "Renamed");
-                }
-                Err(err) => {
-                    state.toast(NotificationLevel::Error, format!("Rename failed: {err}"));
-                }
-            }
+        match state.rename_explorer_entry(path, &new_name) {
+            Ok(()) => state.toast(NotificationLevel::Info, "Renamed"),
+            Err(err) => state.toast(NotificationLevel::Error, format!("Rename failed: {err}")),
         }
     }
 }
@@ -422,6 +434,10 @@ fn save_before_close(
     let Some(dest) = choose(&tab.title()) else {
         return false;
     };
+    if dest.file_name().is_none() {
+        state.toast(NotificationLevel::Error, "Choose a file name to save this document.");
+        return false;
+    }
     // A second Save As must not overwrite an earlier tab in this batch.
     let canonical = dest.canonicalize().ok();
     if state.tabs.iter().filter_map(|tab| tab.file_path()).any(|path| {
@@ -439,7 +455,13 @@ fn save_before_close(
     state.save_tab_as(id, dest)
 }
 
-fn save_all_before_quit(
+/// Save All has the same destination and conflict rules whether the window
+/// stays open or closes. Cancellation stops the batch. Unsaved tabs stay dirty.
+pub(crate) fn save_all(state: &mut VsrAppState) -> bool {
+    save_all_with(state, choose_destination)
+}
+
+fn save_all_with(
     state: &mut VsrAppState,
     mut choose: impl FnMut(&str) -> Option<std::path::PathBuf>,
 ) -> bool {
@@ -482,15 +504,15 @@ fn show_confirm_quit(state: &mut VsrAppState, ctx: &Context) {
     match decision {
         Decision::SaveAll => {
             state.overlay = Overlay::None;
-            if save_all_before_quit(state, choose_destination) {
-                state.should_quit = true;
+            if save_all(state) && !crate::multi::guard::intercept_quit(state, ctx, false) {
                 ctx.send_viewport_cmd(egui::ViewportCommand::Close);
             }
         }
         Decision::DontSave => {
             state.overlay = Overlay::None;
-            state.should_quit = true;
-            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            if !crate::multi::guard::intercept_quit(state, ctx, true) {
+                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            }
         }
         Decision::Cancel => {
             state.overlay = Overlay::None;
@@ -954,6 +976,49 @@ mod tests {
     use vsr_lsp::LspDocumentSymbol;
 
     #[test]
+    fn save_all_handles_mixed_documents_without_closing_or_losing_focus() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let paths = vsr_core::AppPaths::from_root_dirs(
+            root.join("config"),
+            root.join("data"),
+            root.join("cache"),
+        );
+        let mut state =
+            VsrAppState::new_with_paths(None, crate::LogBuffer::default(), paths).unwrap();
+        let first = root.join("named.txt");
+        let second = root.join("новый файл.txt");
+        std::fs::write(&first, "").unwrap();
+        state.open_file(&first).unwrap();
+        state.active_doc_mut().unwrap().insert_text("saved once");
+        let untitled = state.new_untitled_tab();
+        state.active_doc_mut().unwrap().insert_text("черновик");
+        let mut prompts = Vec::new();
+        assert!(!save_all_with(&mut state, |name| {
+            prompts.push(name.to_string());
+            Some(std::path::PathBuf::new())
+        }));
+        assert_eq!(prompts.len(), 1);
+        assert_eq!(std::fs::read_to_string(&first).unwrap(), "saved once");
+        assert_eq!(state.active_tab, Some(untitled));
+        assert!(state.active_doc().unwrap().path.is_none() && state.has_dirty_tabs());
+        assert!(save_all_with(&mut state, |_| Some(second.clone())));
+        assert!(save_all_with(&mut state, |_| panic!("a clean tab has no prompt")));
+        assert_eq!(std::fs::read_to_string(&second).unwrap(), "черновик");
+        assert_eq!(state.active_tab, Some(untitled));
+        assert!(!state.should_quit && !state.has_dirty_tabs());
+        state.active_doc_mut().unwrap().insert_text(" 2");
+        crate::actions::execute_command(
+            &mut state,
+            &egui::Context::default(),
+            "workbench.action.files.saveAll",
+        );
+        assert_eq!(std::fs::read_to_string(&second).unwrap(), "черновик 2");
+        assert_eq!(state.tabs.len(), 2);
+        assert!(!state.should_quit && !state.has_dirty_tabs());
+    }
+
+    #[test]
     fn quit_save_all_preserves_untitled_tabs_on_cancel_error_and_collision() {
         let dir = tempfile::tempdir().unwrap();
         let mut state = VsrAppState::new(None, crate::LogBuffer::default()).unwrap();
@@ -965,13 +1030,13 @@ mod tests {
         let first = dir.path().join("first.txt");
         let second = dir.path().join("second.txt");
         let mut picks = [Some(first.clone()), None].into_iter();
-        assert!(!save_all_before_quit(&mut state, |_| picks.next().unwrap()));
+        assert!(!save_all_with(&mut state, |_| picks.next().unwrap()));
         assert!(picks.next().is_none());
-        assert!(!save_all_before_quit(&mut state, |_| Some(first.clone())));
-        assert!(!save_all_before_quit(&mut state, |_| Some(dir.path().to_owned())));
+        assert!(!save_all_with(&mut state, |_| Some(first.clone())));
+        assert!(!save_all_with(&mut state, |_| Some(dir.path().to_owned())));
         assert!(state.has_dirty_tabs());
         assert_eq!(state.tabs.len(), 2);
-        assert!(save_all_before_quit(&mut state, |_| Some(second.clone())));
+        assert!(save_all_with(&mut state, |_| Some(second.clone())));
         assert_eq!(std::fs::read_to_string(first).unwrap(), "first");
         assert_eq!(std::fs::read_to_string(second).unwrap(), "second");
         assert!(!state.has_dirty_tabs());

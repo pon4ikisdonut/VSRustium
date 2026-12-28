@@ -71,10 +71,7 @@ impl History {
             if let Some(current) = self.current.replace(id) {
                 to.push_back(current);
             }
-            state.invalidate_snippet_session();
-            state.active_tab = Some(id);
-            state.editor_focused = state.active_doc().is_some();
-            state.terminal_focused = false;
+            state.select_tab(id);
         }
     }
 }
@@ -111,6 +108,7 @@ const MENUS: &[(&str, Key, &[Item])] = &[
             Command("Open Folder...", "workbench.action.files.openFolder", "Ctrl+K Ctrl+O"),
             Command("Open Workspace from File...", "workbench.action.openWorkspace", ""),
             Command("Add Folder to Workspace...", "workbench.action.addRootFolder", ""),
+            Command("Save Workspace", "workbench.action.saveWorkspace", ""),
             Command("Save Workspace As...", "workbench.action.saveWorkspaceAs", ""),
             Command("Open Recent...", "workbench.action.openRecent", "Ctrl+R"),
             Command("Reopen Closed Editor", "workbench.action.reopenClosedEditor", "Ctrl+Shift+T"),
@@ -125,6 +123,7 @@ const MENUS: &[(&str, Key, &[Item])] = &[
                 "Preferences",
                 &[
                     Command("Settings", "workbench.action.openSettings", "Ctrl+,"),
+                    Command("Profiles...", "workbench.profiles.actions.manageProfiles", ""),
                     Command(
                         "Keyboard Shortcuts",
                         "workbench.action.openGlobalKeybindings",
@@ -179,7 +178,23 @@ const MENUS: &[(&str, Key, &[Item])] = &[
             Command("Command Palette...", "workbench.action.showCommands", "Ctrl+Shift+P"),
             Separator,
             Submenu("Appearance", APPEARANCE),
-            Submenu("Editor Layout", &[Command("Split Right", SPLIT, "Ctrl+\\")]),
+            Submenu(
+                "Editor Layout",
+                &[
+                    Command("Split Right", SPLIT, "Ctrl+\\"),
+                    Command(
+                        "Focus First Editor Group",
+                        "workbench.action.focusFirstEditorGroup",
+                        "Ctrl+1",
+                    ),
+                    Command(
+                        "Focus Second Editor Group",
+                        "workbench.action.focusSecondEditorGroup",
+                        "Ctrl+2",
+                    ),
+                    Command("Join All Editor Groups", "workbench.action.joinAllGroups", ""),
+                ],
+            ),
             Separator,
             Command("Explorer", "workbench.view.explorer", "Ctrl+Shift+E"),
             Command("Search", "workbench.view.search", "Ctrl+Shift+F"),
@@ -235,6 +250,8 @@ const MENUS: &[(&str, Key, &[Item])] = &[
             Command("Dev Containers...", "remote.containers", ""),
             Command("Run Task...", "workbench.action.tasks.runTask", ""),
             Command("Run Build Task", "workbench.action.tasks.build", "Ctrl+Shift+B"),
+            Command("Rerun Last Task...", "workbench.action.tasks.reRunTask", ""),
+            Command("Terminate Task", "workbench.action.tasks.terminate", ""),
             Command("Toggle Terminal", "workbench.action.terminal.toggleTerminal", "Ctrl+`"),
         ],
     ),
@@ -245,6 +262,7 @@ const MENUS: &[(&str, Key, &[Item])] = &[
             Command("Welcome", "workbench.action.showWelcomePage", ""),
             Command("Show All Commands", "workbench.action.showCommands", "F1"),
             Separator,
+            Command("Check for Updates...", "update.checkForUpdate", ""),
             Command("About", "workbench.action.showAboutDialog", ""),
         ],
     ),
@@ -657,7 +675,10 @@ fn show_items(
                     | "actions.find" => state.active_doc().is_some(),
                     "workbench.action.closeActiveEditor"
                     | "workbench.action.closeAllEditors"
+                    | "workbench.action.focusFirstEditorGroup"
+                    | "workbench.action.focusSecondEditorGroup"
                     | SPLIT => !state.tabs.is_empty(),
+                    "workbench.action.joinAllGroups" => state.split_editor,
                     "workbench.action.files.saveAll" => state.has_dirty_tabs(),
                     _ => true,
                 };
@@ -674,6 +695,13 @@ fn show_items(
                 };
                 (name, Action::Command(id), shortcut, enabled, checked)
             }
+        };
+        let binding;
+        let shortcut = if let Action::Command(id) = action {
+            binding = crate::keybindings::hint(&state.keybindings, id, shortcut);
+            binding.as_deref().unwrap_or_default()
+        } else {
+            shortcut
         };
         let row = Button::new(RichText::new(name).size(MENU_FONT))
             .wrap_mode(egui::TextWrapMode::Extend)

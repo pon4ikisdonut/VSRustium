@@ -75,19 +75,86 @@ impl Drop for FileLockGuard {
 }
 
 fn open_lock_file(lock_path: &Path) -> Result<File> {
-    if let Some(parent) = lock_path.parent() {
-        if !parent.as_os_str().is_empty() {
-            fs::create_dir_all(parent)
-                .map_err(|source| WorkspaceError::IoPath { path: parent.to_path_buf(), source })?;
-        }
-    }
-    OpenOptions::new()
-        .read(true)
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .open(lock_path)
+    open_lock(lock_path)
         .map_err(|source| WorkspaceError::IoPath { path: lock_path.to_path_buf(), source })
+}
+
+#[cfg(unix)]
+fn open_lock(lock_path: &Path) -> io::Result<File> {
+    use rustix::fs::{self as sys, Mode, OFlags};
+    use std::os::unix::fs::{DirBuilderExt, MetadataExt};
+
+    let flags =
+        OFlags::RDWR | OFlags::CREATE | OFlags::CLOEXEC | OFlags::NOFOLLOW | OFlags::NONBLOCK;
+    let private = lock_path.parent().filter(|parent| *parent == coordination_dir());
+    let file = if let Some(dir) = private {
+        if let Some(parent) = dir.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        match fs::DirBuilder::new().mode(0o700).create(dir) {
+            Ok(()) => {}
+            Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {}
+            Err(err) => return Err(err),
+        }
+        let handle = sys::open(
+            dir,
+            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            Mode::empty(),
+        )?;
+        let metadata = sys::fstat(&handle)?;
+        if metadata.st_uid != rustix::process::geteuid().as_raw() || metadata.st_mode & 0o077 != 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "Lock directory is not private",
+            ));
+        }
+        let name = lock_path.file_name().ok_or(io::ErrorKind::InvalidInput)?;
+        File::from(sys::openat(&handle, name, flags, Mode::RUSR | Mode::WUSR)?)
+    } else {
+        create_lock_parent(lock_path)?;
+        File::from(sys::open(lock_path, flags, Mode::RUSR | Mode::WUSR)?)
+    };
+    let metadata = file.metadata()?;
+    if !metadata.is_file()
+        || (private.is_some()
+            && (metadata.uid() != rustix::process::geteuid().as_raw() || metadata.nlink() != 1))
+    {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "Expected a regular lock file"));
+    }
+    Ok(file)
+}
+
+#[cfg(not(unix))]
+fn open_lock(lock_path: &Path) -> io::Result<File> {
+    create_lock_parent(lock_path)?;
+    let file =
+        OpenOptions::new().read(true).write(true).create(true).truncate(false).open(lock_path)?;
+    if !file.metadata()?.is_file() {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "Expected a regular lock file"));
+    }
+    Ok(file)
+}
+
+fn create_lock_parent(lock_path: &Path) -> io::Result<()> {
+    if let Some(parent) = lock_path.parent().filter(|path| !path.as_os_str().is_empty()) {
+        fs::create_dir_all(parent)?;
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+fn coordination_dir() -> PathBuf {
+    // These locks coordinate access to the same file even across profiles with
+    // different config, data or cache locations.
+    let base =
+        std::env::home_dir().filter(|home| home.is_absolute()).unwrap_or_else(std::env::temp_dir);
+    let uid = rustix::process::geteuid().as_raw();
+    base.join(format!(".vsrustium-locks-{uid}"))
+}
+
+#[cfg(not(unix))]
+fn coordination_dir() -> PathBuf {
+    std::env::temp_dir().join("vsrustium-locks")
 }
 
 /// Compute a stable sidecar lock-file path for `target`.
@@ -111,7 +178,7 @@ pub fn coordination_lock_path(target: &Path) -> PathBuf {
     });
 
     let digest = fnv1a_64_path(&canonical);
-    std::env::temp_dir().join("vsrustium-locks").join(format!("{digest:016x}.lock"))
+    coordination_dir().join(format!("{digest:016x}.lock"))
 }
 
 fn fnv1a_64_path(path: &Path) -> u64 {
@@ -139,8 +206,36 @@ pub fn atomic_write(path: &Path, content: &[u8]) -> Result<()> {
     atomic_write_while_locked(path, content)
 }
 
+/// Reserves one destination across the editor's conflict check, history capture
+/// and atomic replacement. The editor must never wait on another window's lock.
+#[derive(Debug)]
+pub struct EditorWrite<'a> {
+    path: &'a Path,
+    _guard: FileLockGuard,
+}
+
+impl<'a> EditorWrite<'a> {
+    pub fn try_begin(path: &'a Path) -> Result<Self> {
+        let guard =
+            FileLockGuard::try_lock_exclusive(&coordination_lock_path(path)).map_err(|err| {
+                match err {
+                    WorkspaceError::FileLocked(_) => WorkspaceError::FileLocked(path.to_owned()),
+                    other => other,
+                }
+            })?;
+        Ok(Self { path, _guard: guard })
+    }
+
+    /// Bind the new baseline to the bytes we wrote. Reopening the file here
+    /// could accidentally accept a newer external edit as our own.
+    pub fn commit(self, bytes: &[u8]) -> Result<crate::FileSnapshot> {
+        atomic_write_while_locked(self.path, bytes)?;
+        Ok(crate::FileSnapshot::written(self.path, bytes))
+    }
+}
+
 /// Atomically write `content` to `path`, assuming the caller already holds the appropriate lock.
-fn atomic_write_while_locked(path: &Path, content: &[u8]) -> Result<()> {
+pub(crate) fn atomic_write_while_locked(path: &Path, content: &[u8]) -> Result<()> {
     let parent =
         path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or_else(|| Path::new("."));
 
@@ -251,7 +346,7 @@ pub fn create_file(path: &Path, content: &[u8]) -> Result<()> {
 
 /// Create a directory (including missing parent directories).
 pub fn create_dir(path: &Path) -> Result<()> {
-    if path.exists() {
+    if entry_exists(path)? {
         return Err(WorkspaceError::AlreadyExists(path.to_path_buf()));
     }
     fs::create_dir_all(path)
@@ -261,10 +356,10 @@ pub fn create_dir(path: &Path) -> Result<()> {
 /// Safely rename a file or directory, refusing to overwrite an existing destination unless
 /// `overwrite` is `true`.
 pub fn rename_entry(from: &Path, to: &Path, overwrite: bool) -> Result<()> {
-    if !from.exists() {
+    if !entry_exists(from)? {
         return Err(WorkspaceError::NotFound(from.to_path_buf()));
     }
-    if to.exists() && !overwrite {
+    if !overwrite && entry_exists(to)? {
         return Err(WorkspaceError::AlreadyExists(to.to_path_buf()));
     }
     if let Some(parent) = to.parent() {
@@ -274,6 +369,14 @@ pub fn rename_entry(from: &Path, to: &Path, overwrite: bool) -> Result<()> {
         }
     }
     fs::rename(from, to).map_err(|source| WorkspaceError::IoPath { path: to.to_path_buf(), source })
+}
+
+fn entry_exists(path: &Path) -> Result<bool> {
+    match fs::symlink_metadata(path) {
+        Ok(_) => Ok(true),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(source) => Err(WorkspaceError::IoPath { path: path.to_path_buf(), source }),
+    }
 }
 
 /// Explicit confirmation required before deleting filesystem entries.

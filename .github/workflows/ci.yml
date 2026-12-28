@@ -2,9 +2,14 @@ name: CI
 
 on:
   push:
-    branches: [main]
+    branches: [dev, main]
+    tags: ['v*']
   pull_request:
-    branches: [main]
+    branches: [dev, main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
 
 env:
   CARGO_TERM_COLOR: always
@@ -14,38 +19,38 @@ jobs:
   check:
     name: Format, Lint, Test & Feature Checks (Linux)
     runs-on: ubuntu-latest
-
+    outputs:
+      package_version: ${{ steps.version.outputs.version }}
     steps:
-      - name: Checkout repository
-        uses: actions/checkout@v4
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      # One version from this exact commit for both release jobs. Ordinary
+      # pushes and pull requests do not set the output or build packages.
+      - name: Validate release version
+        id: version
+        if: >-
+          github.event_name == 'workflow_dispatch' ||
+          (github.event_name == 'push' &&
+           (github.ref_type == 'tag' || contains(github.event.head_commit.message, '[BUILD]')))
+        run: |
+          version=$(python3 scripts/release.py version)
+          echo "version=$version" >> "$GITHUB_OUTPUT"
 
       - name: Install system dependencies
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends \
-            pkg-config \
-            libx11-dev \
-            libxcb1-dev \
-            libxcb-render0-dev \
-            libxcb-shape0-dev \
-            libxcb-xfixes0-dev \
-            libxcursor-dev \
-            libxi-dev \
-            libxrandr-dev \
-            libxkbcommon-dev \
-            libxkbcommon-x11-dev \
-            libwayland-dev \
-            libgtk-3-dev \
-            libfontconfig1-dev \
-            libgl1-mesa-dev
+        run: sudo bash scripts/linux-dependencies.sh
 
-      - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
 
-      - name: Cache Cargo artifacts
-        uses: Swatinem/rust-cache@v2
+      - name: Check packaging logic
+        run: |
+          python3 -B scripts/test-release.py
+          python3 -B scripts/test-update-manifest.py
+          python3 -B scripts/test-update-manifest.py --fixture "$RUNNER_TEMP/update-fixture"
 
       - name: Check formatting
         run: cargo fmt --all -- --check
@@ -54,21 +59,14 @@ jobs:
         run: cargo clippy --workspace --all-targets --locked -- -D warnings
 
       - name: Run workspace tests
+        env:
+          VSRUSTIUM_TEST_MANIFEST_FIXTURE: ${{ runner.temp }}/update-fixture
         run: cargo test --workspace --locked
 
       - name: Check each crate independently (feature unification guard)
         run: |
-          for crate in \
-            vsr-core \
-            vsr-config \
-            vsr-editor \
-            vsr-syntax \
-            vsr-workspace \
-            vsr-git \
-            vsr-terminal \
-            vsr-lsp \
-            vsr-app
-          do
+          for crate in vsr-core vsr-config vsr-editor vsr-syntax vsr-workspace \
+                       vsr-git vsr-terminal vsr-lsp vsr-app; do
             echo "==> Checking $crate independently"
             cargo check -p "$crate" --locked
           done
@@ -78,167 +76,111 @@ jobs:
           cargo run -p vsr-app --locked -- --version
           cargo run -p vsr-app --locked -- --smoke-test
 
-  cross-platform:
-    name: Check & Test (${{ matrix.os }})
-    runs-on: ${{ matrix.os }}
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [macos-latest, windows-latest]
+  windows:
+    name: Check & Test (Windows)
+    runs-on: windows-latest
+    steps: &platform-check
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo check --workspace --all-targets --locked
+      - run: cargo test --workspace --locked
+      - run: cargo run -p vsr-app --locked -- --smoke-test
 
-    steps:
-      - name: Checkout repository
-        uses: actions/checkout@v4
-
-      - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
-
-      - name: Cache Cargo artifacts
-        uses: Swatinem/rust-cache@v2
-
-      - name: Check workspace (all targets)
-        run: cargo check --workspace --all-targets --locked
-
-      # No GUI smoke test here: macOS/Windows runners have no display server,
-      # so only --version/--smoke-test (headless) could run; they are kept in
-      # the Linux `check` job. Note: vsr-lsp integration tests spawn `python3`
-      # mock LSP/DAP servers, which must be available on the runner.
-      - name: Run workspace tests
-        run: cargo test --workspace --locked
+  macos:
+    name: Check & Test (macOS)
+    runs-on: macos-latest
+    steps: *platform-check
 
   msrv:
     name: MSRV Check (Rust 1.91)
     runs-on: ubuntu-latest
-
     steps:
-      - name: Checkout repository
-        uses: actions/checkout@v4
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - run: sudo bash scripts/linux-dependencies.sh
+      - uses: dtolnay/rust-toolchain@1.91
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo check --workspace --all-targets --locked
 
-      - name: Install system dependencies
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends \
-            pkg-config \
-            libx11-dev \
-            libxcb1-dev \
-            libxcb-render0-dev \
-            libxcb-shape0-dev \
-            libxcb-xfixes0-dev \
-            libxcursor-dev \
-            libxi-dev \
-            libxrandr-dev \
-            libxkbcommon-dev \
-            libxkbcommon-x11-dev \
-            libwayland-dev \
-            libgtk-3-dev \
-            libfontconfig1-dev \
-            libgl1-mesa-dev
-
-      # Matches workspace rust-version = "1.91" in Cargo.toml
-      - name: Install Rust toolchain (MSRV)
-        uses: dtolnay/rust-toolchain@1.91
-
-      - name: Cache Cargo artifacts
-        uses: Swatinem/rust-cache@v2
-
-      - name: Check workspace at MSRV
-        run: cargo check --workspace --all-targets --locked
+  windows-portable:
+    needs: [check, msrv, windows]
+    if: needs.check.outputs.package_version != ''
+    uses: ./.github/workflows/windows.yml
+    with:
+      version: ${{ needs.check.outputs.package_version }}
 
   release-build:
-    name: Release Build (Linux)
+    name: Linux x86_64, Debian/Ubuntu and Arch/Artix
+    needs: [check, msrv]
+    if: needs.check.outputs.package_version != ''
     runs-on: ubuntu-latest
-    needs: check
-    # Only run on push to main when the commit message contains [BUILD].
-    # Ordinary pushes and pull requests skip this job entirely.
-    if: >-
-      github.event_name == 'push' &&
-      contains(github.event.head_commit.message, '[BUILD]')
-    # Needed to push the version-bump commit back to main.
-    permissions:
-      contents: write
-
+    env:
+      VERSION: ${{ needs.check.outputs.package_version }}
     steps:
-      - name: Checkout repository
-        uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
-          # Full history so git commit/push works reliably.
-          fetch-depth: 0
+          persist-credentials: false
 
-      - name: Install system dependencies
+      # Debian 12 provides glibc 2.36 and Python 3.11 independently of
+      # changes to the hosted runner. Only the output directory is writable.
+      - name: Build once, smoke-test and compare the Debian payload
         run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends \
-            pkg-config \
-            libx11-dev \
-            libxcb1-dev \
-            libxcb-render0-dev \
-            libxcb-shape0-dev \
-            libxcb-xfixes0-dev \
-            libxcursor-dev \
-            libxi-dev \
-            libxrandr-dev \
-            libxkbcommon-dev \
-            libxkbcommon-x11-dev \
-            libwayland-dev \
-            libgtk-3-dev \
-            libfontconfig1-dev \
-            libgl1-mesa-dev
+          mkdir "$RUNNER_TEMP/release"
+          docker run --rm --env VERSION --env CARGO_TARGET_DIR=/tmp/target \
+            --volume "$GITHUB_WORKSPACE:/src:ro" --workdir /src \
+            --volume "$RUNNER_TEMP/release:/out" \
+            rust:1-bookworm bash scripts/package-linux.sh /out
 
-      - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
-
-      - name: Cache Cargo artifacts
-        uses: Swatinem/rust-cache@v2
-
-      # Bump the workspace patch version in Cargo.toml. This also causes
-      # cargo to update Cargo.lock during the build below (no --locked).
-      - name: Bump patch version
-        id: bump
+      - name: Build and verify the Arch package in a disposable container
         run: |
-          NEW_VERSION=$(python3 scripts/bump-version.py)
-          echo "new_version=$NEW_VERSION" >> "$GITHUB_OUTPUT"
+          SOURCE_DATE_EPOCH=$(git show -s --format=%ct HEAD)
+          export SOURCE_DATE_EPOCH
+          docker run --rm --env VERSION --env SOURCE_DATE_EPOCH \
+            --env VSRUSTIUM_DISPOSABLE_BUILDER=1 \
+            --volume "$RUNNER_TEMP/release:/out" \
+            --volume "$GITHUB_WORKSPACE/scripts/package-arch.sh:/package-arch.sh:ro" \
+            archlinux:base-devel bash /package-arch.sh /out
 
-      # Build WITHOUT --locked so cargo updates Cargo.lock for the new
-      # workspace version. If the build fails, we never reach the commit
-      # step, so the repo is not bumped on failure.
-      - name: Build release binary
-        run: cargo build --release -p vsr-app
-
-      - name: Verify release binary CLI
+      - name: Verify the complete Linux release set
         run: |
-          ./target/release/vsr-app --version
-          ./target/release/vsr-app --smoke-test
-          ls -lh ./target/release/vsr-app
+          cd "$RUNNER_TEMP/release"
+          sha256sum --check --strict SHA256SUMS
 
-      - name: Package and verify Debian desktop app
-        run: |
-          python3 scripts/package-deb.py
-          package=(target/deb/vsrustium_${{ steps.bump.outputs.new_version }}_*.deb)
-          dpkg-deb --info "${package[0]}"
-          dpkg-deb --extract "${package[0]}" "$RUNNER_TEMP/vsr-package"
-          "$RUNNER_TEMP/vsr-package/usr/bin/vsr-app" --smoke-test
-
-      - name: Upload Debian package artifact
-        uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
-          name: vsrustium-debian-${{ steps.bump.outputs.new_version }}
-          path: ./target/deb/vsrustium_${{ steps.bump.outputs.new_version }}_*.deb
+          name: vsrustium-${{ env.VERSION }}-linux-x86_64-${{ github.sha }}
+          path: ${{ runner.temp }}/release/
           if-no-files-found: error
+          compression-level: 0
 
-      - name: Upload release binary artifact
-        uses: actions/upload-artifact@v4
+  linux-install:
+    name: Install and smoke-test on ${{ matrix.image }}
+    needs: [check, release-build]
+    if: needs.check.outputs.package_version != ''
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        image: ['debian:bookworm-slim', 'ubuntu:24.04', 'archlinux:base', 'artixlinux/artixlinux:base']
+    env:
+      VERSION: ${{ needs.check.outputs.package_version }}
+      DISTRO_IMAGE: ${{ matrix.image }}
+    steps:
+      - uses: actions/checkout@v7
         with:
-          name: vsr-app-release-${{ steps.bump.outputs.new_version }}
-          path: ./target/release/vsr-app
-
-      # Commit only Cargo.toml and Cargo.lock. The [skip ci] marker
-      # prevents GitHub Actions from triggering another workflow run on
-      # this push, avoiding an infinite loop. Never force-push: if the
-      # remote rejects the push (e.g. non-fast-forward), the step fails.
-      - name: Commit and push version bump
+          persist-credentials: false
+      - uses: actions/download-artifact@v8
+        with:
+          name: vsrustium-${{ env.VERSION }}-linux-x86_64-${{ github.sha }}
+          path: ${{ runner.temp }}/install-input/
+      - name: Install in a fresh distribution and check the installed binary
         run: |
-          git config user.name "github-actions[bot]"
-          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git add Cargo.toml Cargo.lock
-          git commit -m "chore: bump version to ${{ steps.bump.outputs.new_version }} [skip ci]"
-          git push origin HEAD:main
+          docker run --rm --env VERSION --env VSRUSTIUM_DISPOSABLE_BUILDER=1 \
+            --volume "$RUNNER_TEMP/install-input:/release:ro" \
+            --volume "$GITHUB_WORKSPACE/scripts/check-linux-install.sh:/check-install.sh:ro" \
+            "$DISTRO_IMAGE" bash /check-install.sh

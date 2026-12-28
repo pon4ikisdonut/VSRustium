@@ -108,6 +108,58 @@ impl SyntaxHighlighter {
         self.trees.clear();
     }
 
+    /// Byte ranges of enclosing code scopes, outermost first. A missing or
+    /// stale tree returns None, distinct from a parsed top-level line.
+    /// This only descends the cached path at the requested byte.
+    #[must_use]
+    pub fn enclosing_scopes(
+        &self,
+        doc_id: DocumentId,
+        version: u64,
+        language: LanguageId,
+        byte: usize,
+    ) -> Option<Vec<std::ops::Range<usize>>> {
+        let cached = self.trees.get(&doc_id)?;
+        if (cached.version, cached.language) != (version, language) {
+            return None;
+        }
+        let mut cursor = cached.tree.walk();
+        let mut scopes = Vec::new();
+        // Bound the cost even in adversarially nested input.
+        for _ in 0..128 {
+            if cursor.goto_first_child_for_byte(byte).is_none() {
+                break;
+            }
+            let node = cursor.node();
+            if !node.byte_range().contains(&byte) {
+                break;
+            }
+            // Prefer declarations to their blocks: a Python suite starts on
+            // its first statement, and an Allman brace may occupy its own line.
+            if node.is_named()
+                && (node.child_by_field_name("body").is_some()
+                    || node.child_by_field_name("consequence").is_some()
+                    || matches!(
+                        node.kind(),
+                        "object"
+                            | "array"
+                            | "element"
+                            | "jsx_element"
+                            | "style_element"
+                            | "script_element"
+                            | "rule_set"
+                            | "block_mapping_pair"
+                            | "else_clause"
+                            | "else_if_clause"
+                            | "switch_statement"
+                    ))
+            {
+                scopes.push(node.byte_range());
+            }
+        }
+        Some(scopes)
+    }
+
     /// Incrementally reparses `doc_id` after applying a sequence of [`SyntaxEdit`]s
     /// to its cached syntax tree, allowing Tree-sitter to reuse unchanged subtrees.
     pub fn reparse_with_edits(
@@ -118,39 +170,13 @@ impl SyntaxHighlighter {
         text: &str,
         edits: &[SyntaxEdit],
     ) -> Result<()> {
-        if !self.preload_language(language)? {
-            self.trees.remove(&doc_id);
-            return Ok(());
-        }
-
-        let old_tree = match self.trees.get_mut(&doc_id) {
-            Some(cached) if cached.language == language && cached.version == version => {
-                return Ok(());
-            }
-            Some(cached) if cached.language == language => {
-                for edit in edits {
-                    cached.tree.edit(&edit.to_input_edit());
-                }
-                Some(&cached.tree)
-            }
-            _ => None,
-        };
-
-        let Some(Some(grammar)) = self.grammars.get(&language) else {
-            return Ok(());
-        };
-        self.parser.set_language(&grammar.language).map_err(|err| SyntaxError::LanguageLoad {
-            language: language.display_name(),
-            message: err.to_string(),
-        })?;
-
-        let new_tree = self
-            .parser
-            .parse(text, old_tree)
-            .ok_or(SyntaxError::ParseFailed { language: language.display_name() })?;
-
-        self.trees.insert(doc_id, CachedTree { version, language, tree: new_tree });
-        Ok(())
+        self.parse_with_input_edits(
+            doc_id,
+            version,
+            language,
+            text,
+            edits.iter().copied().map(SyntaxEdit::to_input_edit),
+        )
     }
 
     /// Incrementally reparses `doc_id` if its `version` or `language` changed.
@@ -164,20 +190,33 @@ impl SyntaxHighlighter {
         text: &str,
         edit: Option<InputEdit>,
     ) -> Result<()> {
+        self.parse_with_input_edits(doc_id, version, language, text, edit.into_iter())
+    }
+
+    fn parse_with_input_edits(
+        &mut self,
+        doc_id: DocumentId,
+        version: u64,
+        language: LanguageId,
+        text: &str,
+        edits: impl ExactSizeIterator<Item = InputEdit>,
+    ) -> Result<()> {
         if !self.preload_language(language)? {
             self.trees.remove(&doc_id);
             return Ok(());
         }
 
-        let old_tree = match self.trees.get_mut(&doc_id) {
+        let old_tree = match self.trees.get(&doc_id) {
             Some(cached) if cached.language == language && cached.version == version => {
                 return Ok(());
             }
-            Some(cached) if cached.language == language => {
-                if let Some(input_edit) = edit {
-                    cached.tree.edit(&input_edit);
+            Some(cached) if cached.language == language && edits.len() != 0 => {
+                // Work on a copy so the cached version stays valid if parsing fails.
+                let mut tree = cached.tree.clone();
+                for edit in edits {
+                    tree.edit(&edit);
                 }
-                Some(&cached.tree)
+                Some(tree)
             }
             _ => None,
         };
@@ -192,7 +231,7 @@ impl SyntaxHighlighter {
 
         let new_tree = self
             .parser
-            .parse(text, old_tree)
+            .parse(text, old_tree.as_ref())
             .ok_or(SyntaxError::ParseFailed { language: language.display_name() })?;
 
         self.trees.insert(doc_id, CachedTree { version, language, tree: new_tree });
@@ -300,4 +339,55 @@ fn query_range(
     }
 
     resolve_captures(text, start, end, &raw)
+}
+
+#[cfg(test)]
+mod scope_tests {
+    use super::*;
+
+    #[test]
+    fn reparsing_without_edit_metadata_matches_a_fresh_parse() {
+        let id = DocumentId::new(1);
+        let original = "fn main() { let number = 1; }";
+        let updated = "fn main() { let phrase = \"hello\"; }";
+        let lang = LanguageId::Rust;
+        let expected = SyntaxHighlighter::new().highlight_document_range(
+            id,
+            2,
+            lang,
+            updated,
+            0,
+            updated.len(),
+        );
+
+        for with_explicit_empty_edits in [false, true] {
+            let mut highlighter = SyntaxHighlighter::new();
+            highlighter.reparse(id, 1, lang, original, None).expect("parse original");
+            if with_explicit_empty_edits {
+                highlighter.reparse_with_edits(id, 2, lang, updated, &[]).expect("parse updated");
+            }
+            let actual =
+                highlighter.highlight_document_range(id, 2, lang, updated, 0, updated.len());
+            assert_eq!(actual, expected);
+        }
+    }
+
+    #[test]
+    fn scopes_use_cached_declarations_and_reject_stale_trees() {
+        let mut highlighter = SyntaxHighlighter::new();
+        let id = DocumentId::new(7);
+        let lang = LanguageId::Rust;
+        let text =
+            "impl Коробка {\r\n  fn run()\r\n  {\r\n    // if false {\r\n    go();\r\n  }\r\n}\r\n";
+        let byte = text.find("go()").expect("call");
+        assert_eq!(highlighter.enclosing_scopes(id, 2, lang, byte), None);
+        highlighter.reparse(id, 2, lang, text, None).expect("parse");
+        let scopes = highlighter.enclosing_scopes(id, 2, lang, byte).expect("cached");
+        assert_eq!(scopes.len(), 2);
+        assert!(text[scopes[0].clone()].starts_with("impl Коробка"));
+        assert!(text[scopes[1].clone()].starts_with("fn run"));
+        assert_eq!(highlighter.enclosing_scopes(id, 3, lang, byte), None);
+        assert_eq!(highlighter.enclosing_scopes(id, 2, LanguageId::Go, byte), None);
+        assert_eq!(highlighter.enclosing_scopes(id, 2, lang, text.len()), Some(Vec::new()));
+    }
 }

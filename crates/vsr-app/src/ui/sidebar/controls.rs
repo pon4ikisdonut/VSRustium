@@ -106,19 +106,19 @@ mod tests {
     use crate::state::ActivityView;
     use egui::{pos2, Context, Event, Pos2};
 
-    fn frame(ctx: &Context, app: &mut VsrAppState, events: Vec<Event>) {
+    fn frame(ctx: &Context, app: &mut VsrAppState, events: Vec<Event>) -> egui::FullOutput {
         let input = egui::RawInput {
             screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(860.0, 500.0))),
             events,
             ..Default::default()
         };
-        let _ = ctx.run(input, |ctx| {
+        ctx.run(input, |ctx| {
             let panel = egui::SidePanel::left("sidebar")
                 .frame(egui::Frame::NONE)
                 .default_width(170.0)
                 .show(ctx, |ui| super::super::show(app, ui));
             assert_eq!(panel.response.rect.width(), 170.0);
-        });
+        })
     }
 
     fn click(ctx: &Context, app: &mut VsrAppState, pos: Pos2) {
@@ -135,6 +135,19 @@ mod tests {
                 }],
             );
         }
+    }
+
+    fn label_center(ctx: &Context, app: &mut VsrAppState, label: &str) -> Pos2 {
+        frame(ctx, app, vec![])
+            .shapes
+            .iter()
+            .find_map(|shape| match &shape.shape {
+                egui::Shape::Text(text) if text.galley.text() == label => {
+                    Some(text.pos + text.galley.size() / 2.0)
+                }
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("missing sidebar label {label:?}"))
     }
 
     #[test]
@@ -217,15 +230,17 @@ mod tests {
         crate::fonts::install_fonts(&ctx, None);
         let mut app = VsrAppState::new(None, crate::LogBuffer::default()).expect("app");
         app.active_view = ActivityView::SourceControl;
-        app.git_repo_root = Some("repo".into());
+        app.git.current.root = Some("repo".into());
         app.editor_focused = true;
-        app.git_amend = true;
-        click(&ctx, &mut app, pos2(42.0, 96.0));
+        app.git.current.amend = true;
+        let message = label_center(&ctx, &mut app, "Amend message (optional)");
+        click(&ctx, &mut app, message);
         assert!(!app.editor_focused);
         frame(&ctx, &mut app, vec![Event::Text("update".into())]);
-        assert_eq!(app.git_commit_message, "update");
-        click(&ctx, &mut app, pos2(48.0, 130.0));
+        assert_eq!(app.git.current.commit_message, "update");
+        let amend = label_center(&ctx, &mut app, "Amend");
+        click(&ctx, &mut app, amend);
         assert!(ctx.memory(|m| m.top_modal_layer().is_some()));
-        assert_eq!(app.git_commit_message, "update");
+        assert_eq!(app.git.current.commit_message, "update");
     }
 }

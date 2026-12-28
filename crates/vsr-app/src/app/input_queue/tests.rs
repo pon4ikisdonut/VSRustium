@@ -1,0 +1,400 @@
+use std::path::Path;
+
+use egui::{Context, Event, Key};
+
+use crate::app::VsrApp;
+use crate::state::{Overlay, VsrAppState};
+use crate::ui::editor_area;
+
+fn key_event(key: Key, pressed: bool) -> Event {
+    Event::Key { key, physical_key: None, pressed, repeat: false, modifiers: egui::Modifiers::NONE }
+}
+
+fn shortcut(key: Key) -> Event {
+    let mut event = key_event(key, true);
+    if let Event::Key { modifiers, .. } = &mut event {
+        modifiers.ctrl = true;
+        modifiers.command = true;
+    }
+    event
+}
+
+// Deliver one OS batch, then run the repaints it requests. Exercise both
+// shortcut dispatch and the actual widgets (including the editor's own keys).
+fn run_batch(app: &mut VsrApp, ctx: &Context, mut events: Vec<Event>) {
+    for _ in 0..16 {
+        let mut input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1000., 600.))),
+            events: std::mem::take(&mut events),
+            ..Default::default()
+        };
+        eframe::App::raw_input_hook(app, ctx, &mut input);
+        if input.events.is_empty() {
+            return;
+        }
+        let _ = ctx.run(input, |ctx| {
+            app.handle_global_shortcuts(ctx);
+            egui::CentralPanel::default().show(ctx, |ui| editor_area::show(&mut app.state, ui));
+            crate::ui::overlays::show(&mut app.state, ctx);
+            app.input.finish(ctx, &mut app.state);
+        });
+    }
+    panic!("input queue did not drain");
+}
+
+fn editing_app(root: &Path) -> anyhow::Result<(VsrApp, Context)> {
+    let paths = vsr_core::AppPaths::from_root_dirs(
+        root.join("config"),
+        root.join("data"),
+        root.join("cache"),
+    );
+    let state = VsrAppState::new_with_paths(None, crate::LogBuffer::default(), paths)?;
+    let ctx = Context::default();
+    let app = VsrApp::new(&eframe::CreationContext::_new_kittest(ctx.clone()), state);
+    Ok((app, ctx))
+}
+
+#[test]
+fn batched_edits_stay_in_their_groups_and_save_only_preceding_input() -> anyhow::Result<()> {
+    use std::fs;
+    let root = tempfile::tempdir()?;
+    let (mut app, ctx) = editing_app(root.path())?;
+    let left = root.path().join("left.txt");
+    let right = root.path().join("right.txt");
+    fs::write(&left, "\u{feff}L\r\n")?;
+    fs::write(&right, "R\n")?;
+    let left_id = app.state.open_file(&left).unwrap();
+    run_batch(&mut app, &ctx, vec![shortcut(Key::Num2)]);
+    let right_id = app.state.open_file(&right).unwrap();
+    assert_eq!(app.state.split_tabs(), Some([left_id, right_id]));
+    run_batch(
+        &mut app,
+        &ctx,
+        vec![
+            shortcut(Key::End),
+            shortcut(Key::Home),
+            Event::Text("右 ".into()),
+            shortcut(Key::Num1),
+            shortcut(Key::End),
+            shortcut(Key::Home),
+            Event::Text("лево ".into()),
+            shortcut(Key::S),
+            Event::Text("!".into()),
+        ],
+    );
+    assert_eq!(fs::read_to_string(&left)?, "\u{feff}лево L\r\n");
+    assert_eq!(fs::read_to_string(&right)?, "R\n");
+    assert_eq!(app.state.active_tab, Some(left_id));
+    assert_eq!(app.state.active_doc().unwrap().buffer.text(), "лево !L\r\n");
+    assert_eq!(app.state.tabs.iter().filter(|t| t.is_dirty()).count(), 2);
+    run_batch(&mut app, &ctx, vec![shortcut(Key::Num2)]);
+    assert_eq!(app.state.active_doc().unwrap().buffer.text(), "右 R\n");
+    run_batch(
+        &mut app,
+        &ctx,
+        vec![
+            Event::Paste("xy".into()),
+            key_event(Key::Backspace, true),
+            shortcut(Key::K),
+            key_event(Key::S, true),
+            Event::Text("s".into()),
+        ],
+    );
+    assert_eq!(fs::read_to_string(&left)?, "\u{feff}лево !L\r\n");
+    assert_eq!(fs::read_to_string(&right)?, "右 xR\n");
+    assert!(!app.state.has_dirty_tabs());
+    Ok(())
+}
+
+#[test]
+fn batched_custom_binding_sees_the_text_before_it() -> anyhow::Result<()> {
+    let root = tempfile::tempdir()?;
+    let (mut app, ctx) = editing_app(root.path())?;
+    app.state.new_untitled_tab();
+    app.state.keybindings.extend_from_jsonc(
+        r#"[{"key":"f3","command":"editor.action.selectAll","when":"editorTextFocus"}]"#,
+    )?;
+    run_batch(
+        &mut app,
+        &ctx,
+        vec![Event::Text("replace".into()), key_event(Key::F3, true), Event::Text("result".into())],
+    );
+    assert_eq!(app.state.active_doc().unwrap().buffer.text(), "result");
+    app.state.keybindings.extend_from_jsonc(
+        r#"[{"key":"q","command":"editor.action.selectAll","when":"editorTextFocus"},{"key":"w","command":"undo","when":"terminalFocus"}]"#,
+    )?;
+    run_batch(
+        &mut app,
+        &ctx,
+        vec![
+            key_event(Key::Q, true),
+            Event::Text("q".into()),
+            key_event(Key::Q, false),
+            key_event(Key::W, true),
+            Event::Text("w".into()),
+            key_event(Key::W, false),
+        ],
+    );
+    assert_eq!(app.state.active_doc().unwrap().buffer.text(), "w");
+    Ok(())
+}
+
+#[test]
+fn batched_click_switches_focus_between_edits() -> anyhow::Result<()> {
+    let root = tempfile::tempdir()?;
+    let (mut app, ctx) = editing_app(root.path())?;
+    let left = app.state.new_untitled_tab();
+    run_batch(&mut app, &ctx, vec![shortcut(Key::Num2)]);
+    let right = app.state.new_untitled_tab();
+    let pos = egui::pos2(160., 74.);
+    let button = |pressed| Event::PointerButton {
+        pos,
+        button: egui::PointerButton::Primary,
+        pressed,
+        modifiers: egui::Modifiers::NONE,
+    };
+    run_batch(
+        &mut app,
+        &ctx,
+        vec![
+            Event::Text("right".into()),
+            Event::PointerMoved(pos),
+            button(true),
+            button(false),
+            Event::Text("left".into()),
+        ],
+    );
+    assert_eq!(app.state.split_tabs(), Some([left, right]));
+    assert_eq!(app.state.active_tab, Some(left));
+    assert_eq!(app.state.active_doc().unwrap().buffer.text(), "left");
+    run_batch(&mut app, &ctx, vec![shortcut(Key::Num2)]);
+    assert_eq!(app.state.active_doc().unwrap().buffer.text(), "right");
+    Ok(())
+}
+
+#[test]
+fn quick_open_does_not_take_text_typed_after_enter() -> anyhow::Result<()> {
+    let root = tempfile::tempdir()?;
+    let (mut app, ctx) = editing_app(root.path())?;
+    let sibling = root.path().join("sibling.txt");
+    std::fs::write(&sibling, "original")?;
+    let file = app.state.open_file(&sibling).unwrap();
+    let other = root.path().join("other.txt");
+    std::fs::write(&other, "other")?;
+    app.state.open_file(&other).unwrap();
+    run_batch(
+        &mut app,
+        &ctx,
+        vec![
+            shortcut(Key::P),
+            Event::Text("sibling".into()),
+            key_event(Key::Enter, true),
+            key_event(Key::Enter, false),
+            key_event(Key::X, true),
+            Event::Text("x".into()),
+            shortcut(Key::S),
+        ],
+    );
+    assert_eq!(app.state.overlay, Overlay::None);
+    assert_eq!(std::fs::read_to_string(&other)?, "other");
+    assert_eq!(app.state.active_tab, Some(file));
+    assert_eq!(std::fs::read_to_string(&sibling)?, "xoriginal");
+    Ok(())
+}
+
+#[test]
+fn workspace_guard_intercepts_quit_and_native_close_after_the_settings_tab_closed(
+) -> anyhow::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let (mut app, ctx) = editing_app(dir.path())?;
+    let path = app.state.paths.settings_path();
+    let text = r#"{"editor.tabSize":6}"#;
+    app.state.open_settings_tab();
+    crate::ui::settings_view::drafts::edit(&app.state, &ctx, &path, text);
+    app.state.close_tab(app.state.active_tab.unwrap());
+    assert!(!app.state.has_dirty_tabs());
+    run_batch(&mut app, &ctx, vec![shortcut(Key::Q)]);
+    assert_eq!(app.state.overlay, Overlay::ConfirmWorkspace);
+
+    let frame = |app: &mut VsrApp, events, close| {
+        let mut input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(360., 420.))),
+            events,
+            ..Default::default()
+        };
+        if close {
+            input
+                .viewports
+                .get_mut(&input.viewport_id)
+                .unwrap()
+                .events
+                .push(egui::ViewportEvent::Close);
+        }
+        ctx.run(input, |ctx| {
+            crate::ui::overlays::show(&mut app.state, ctx);
+            app.input.finish(ctx, &mut app.state);
+        })
+    };
+    let click = |app: &mut VsrApp, label: &str| {
+        frame(app, vec![], false);
+        let output = frame(app, vec![], false);
+        let pos = output
+            .shapes
+            .iter()
+            .find_map(|shape| match &shape.shape {
+                egui::Shape::Text(text) if text.galley.text() == label => {
+                    let center = text.visual_bounding_rect().center();
+                    assert!(shape.clip_rect.contains(center));
+                    Some(center)
+                }
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("missing {label}"));
+        let button = |pressed| Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        frame(app, vec![Event::PointerMoved(pos), button(true)], false);
+        frame(app, vec![button(false)], false)
+    };
+    click(&mut app, "Cancel");
+    assert_eq!(app.state.overlay, Overlay::None);
+    assert!(!path.exists() && !app.state.should_quit);
+    let blocked = frame(&mut app, vec![], true);
+    assert!(blocked.viewport_output[&egui::ViewportId::ROOT]
+        .commands
+        .contains(&egui::ViewportCommand::CancelClose));
+    assert_eq!(app.state.overlay, Overlay::ConfirmWorkspace);
+    let saved = click(&mut app, "Save Changes");
+    assert!(saved.viewport_output[&egui::ViewportId::ROOT]
+        .commands
+        .contains(&egui::ViewportCommand::Close));
+    assert_eq!(std::fs::read_to_string(path)?, text);
+    assert!(!app.state.should_quit);
+    Ok(())
+}
+
+#[test]
+fn quit_on_a_clean_tab_cannot_discard_following_input() -> anyhow::Result<()> {
+    let root = tempfile::tempdir()?;
+    let (mut app, ctx) = editing_app(root.path())?;
+    app.state.new_untitled_tab();
+    app.state.hot_exit_enabled = false;
+    run_batch(
+        &mut app,
+        &ctx,
+        vec![shortcut(Key::Q), key_event(Key::X, true), Event::Text("x".into())],
+    );
+    assert_eq!(app.state.active_doc().unwrap().buffer.text(), "x");
+    let mut input = egui::RawInput::default();
+    input.viewports.get_mut(&input.viewport_id).unwrap().events.push(egui::ViewportEvent::Close);
+    let output = ctx.run(input, |ctx| app.input.finish(ctx, &mut app.state));
+    let viewport = &output.viewport_output[&egui::ViewportId::ROOT];
+    assert!(viewport.commands.contains(&egui::ViewportCommand::CancelClose));
+    assert!(matches!(app.state.overlay, Overlay::ConfirmQuit));
+    assert!(!app.state.should_quit);
+    Ok(())
+}
+
+#[test]
+fn merge_draft_survives_quit_shortcut_and_native_close_waits_for_batched_input(
+) -> anyhow::Result<()> {
+    let root = tempfile::tempdir()?;
+    let (mut app, ctx) = editing_app(root.path())?;
+    app.state.new_untitled_tab();
+    let source = "<<<<<<< HEAD\ncurrent\n=======\nincoming\n>>>>>>> topic\n";
+    app.state.active_doc_mut().unwrap().buffer = vsr_editor::TextBuffer::from_text(source);
+    app.state.overlay = Overlay::MergeEditor;
+    let frame = |app: &mut VsrApp, events, close| {
+        let mut input = egui::RawInput { events, ..Default::default() };
+        if close {
+            input
+                .viewports
+                .get_mut(&input.viewport_id)
+                .unwrap()
+                .events
+                .push(egui::ViewportEvent::Close);
+        }
+        eframe::App::raw_input_hook(app, &ctx, &mut input);
+        ctx.run(input, |ctx| {
+            app.handle_global_shortcuts(ctx);
+            crate::ui::overlays::show(&mut app.state, ctx);
+            app.input.finish(ctx, &mut app.state);
+        })
+    };
+    frame(&mut app, vec![], false);
+    frame(&mut app, vec![], false);
+    ctx.memory_mut(|m| m.request_focus(egui::Id::new("merge-editor").with("result")));
+    let direct = frame(&mut app, vec![Event::Text("work".into())], true);
+    assert!(direct.viewport_output[&egui::ViewportId::ROOT]
+        .commands
+        .contains(&egui::ViewportCommand::CancelClose));
+    assert!(!app.state.has_dirty_tabs());
+    let escape = key_event(Key::Escape, true);
+    frame(&mut app, vec![escape], false);
+    let shortcut = frame(&mut app, vec![shortcut(Key::Q)], false);
+    assert!(!shortcut.viewport_output[&egui::ViewportId::ROOT]
+        .commands
+        .contains(&egui::ViewportCommand::Close));
+    assert_eq!(app.state.overlay, Overlay::MergeEditor);
+    ctx.memory_mut(|m| m.request_focus(egui::Id::new("merge-editor").with("result")));
+    let first = frame(
+        &mut app,
+        vec![
+            Event::Text(" unsaved".into()),
+            key_event(Key::Enter, true),
+            Event::Text("tail".into()),
+        ],
+        true,
+    );
+    assert!(first.viewport_output[&egui::ViewportId::ROOT]
+        .commands
+        .contains(&egui::ViewportCommand::CancelClose));
+    let drained = frame(&mut app, vec![], false);
+    assert!(!drained.viewport_output[&egui::ViewportId::ROOT]
+        .commands
+        .contains(&egui::ViewportCommand::Close));
+    let prompt = frame(&mut app, vec![], false);
+    assert!(prompt.shapes.iter().any(
+        |s| matches!(&s.shape, egui::Shape::Text(t) if t.galley.text() == "Discard Drafts and Quit")
+    ));
+    assert_eq!(app.state.active_doc().unwrap().buffer.text(), source);
+    assert!(!app.state.should_quit);
+    Ok(())
+}
+
+#[test]
+fn batched_close_waits_for_edits_and_prompts_when_hot_exit_is_disabled() -> anyhow::Result<()> {
+    let root = tempfile::tempdir()?;
+    let (mut app, ctx) = editing_app(root.path())?;
+    app.state.new_untitled_tab();
+    app.state.hot_exit_enabled = false;
+    let mut input = egui::RawInput {
+        events: vec![Event::Text("old".into()), shortcut(Key::A), Event::Text("draft".into())],
+        ..Default::default()
+    };
+    input.viewports.get_mut(&input.viewport_id).unwrap().events.push(egui::ViewportEvent::Close);
+    let frame = |app: &mut VsrApp, mut input: egui::RawInput| {
+        eframe::App::raw_input_hook(app, &ctx, &mut input);
+        ctx.run(input, |ctx| {
+            app.handle_global_shortcuts(ctx);
+            egui::CentralPanel::default().show(ctx, |ui| editor_area::show(&mut app.state, ui));
+            app.input.finish(ctx, &mut app.state);
+        })
+    };
+    let first = frame(&mut app, input);
+    let viewport = &first.viewport_output[&egui::ViewportId::ROOT];
+    assert!(viewport.commands.contains(&egui::ViewportCommand::CancelClose));
+    assert!(viewport.repaint_delay.is_zero());
+    assert!(matches!(app.state.overlay, Overlay::None));
+    // Newly arriving text follows the previously queued select-all and edit.
+    frame(&mut app, egui::RawInput { events: vec![Event::Text("!".into())], ..Default::default() });
+    assert!(matches!(app.state.overlay, Overlay::None));
+    frame(&mut app, egui::RawInput::default());
+    assert_eq!(app.state.active_doc().unwrap().buffer.text(), "draft!");
+    assert!(matches!(app.state.overlay, Overlay::ConfirmQuit));
+    assert!(!app.state.should_quit);
+    Ok(())
+}
