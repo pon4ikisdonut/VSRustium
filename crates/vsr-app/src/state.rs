@@ -1804,7 +1804,7 @@ impl VsrAppState {
         self.next_tab_id += 1;
         let doc_lang = doc.language;
         let doc_ver = doc.version as i32;
-        self.lsp_host.ensure_started(doc_lang);
+        self.lsp_host.ensure_for(&canonical, doc_lang);
         if self.lsp_host.client(doc_lang).is_some_and(|client| !client.accepts_document(&canonical))
         {
             self.toast(NotificationLevel::Warning, "This file is outside the mounted project. It will not be sent to the container language server.");
@@ -2344,7 +2344,7 @@ impl VsrAppState {
             self.toast(NotificationLevel::Error, "Signature help position is outside the document");
             return None;
         };
-        self.lsp_host.ensure_started(context.language);
+        self.lsp_host.ensure_for(&context.path, context.language);
         let expected_versions =
             self.prepare_pending_request(LspRequestKind::SignatureHelp, &context.path);
         let request_id = self.lsp_host.request_signature_help(
@@ -2383,7 +2383,7 @@ impl VsrAppState {
             self.toast(NotificationLevel::Error, "Reference position is outside the document");
             return None;
         };
-        self.lsp_host.ensure_started(context.language);
+        self.lsp_host.ensure_for(&context.path, context.language);
         let expected_versions =
             self.prepare_pending_request(LspRequestKind::References, &context.path);
         let request_id = self.lsp_host.request_references(
@@ -2456,7 +2456,7 @@ impl VsrAppState {
             self.toast(NotificationLevel::Error, "Rename position is outside the document");
             return None;
         };
-        self.lsp_host.ensure_started(context.language);
+        self.lsp_host.ensure_for(&context.path, context.language);
         let expected_versions = self.prepare_pending_request(LspRequestKind::Rename, &context.path);
         let request_id = self.lsp_host.request_rename(
             &context.path,
@@ -2507,7 +2507,7 @@ impl VsrAppState {
                 Some(diagnostic)
             })
             .collect();
-        self.lsp_host.ensure_started(context.language);
+        self.lsp_host.ensure_for(&context.path, context.language);
         let expected_versions =
             self.prepare_pending_request(LspRequestKind::CodeAction, &context.path);
         let request_id = self.lsp_host.request_code_action(
@@ -2542,7 +2542,7 @@ impl VsrAppState {
     /// Requests the active document's symbol tree for the symbol picker.
     pub fn request_document_symbols(&mut self) -> Option<u64> {
         let context = self.active_lsp_context()?;
-        self.lsp_host.ensure_started(context.language);
+        self.lsp_host.ensure_for(&context.path, context.language);
         let expected_versions =
             self.prepare_pending_request(LspRequestKind::DocumentSymbol, &context.path);
         let request_id = self.lsp_host.request_document_symbols(
@@ -3069,15 +3069,15 @@ impl VsrAppState {
                         {
                             self.toast(NotificationLevel::Error, format!("Container language server: {error} No local fallback. Review Dev Containers to retry."));
                         }
-                        self.lsp_server_failed(language);
+                        self.lsp_session_failed(&session);
                     }
-                    self.lsp_states.insert(language, state);
+                    self.set_lsp_state(&session, state);
                 }
                 AsyncMessage::LspClientReady { session, server_name, client } => {
                     let language = session.language;
-                    self.lsp_host.register_client(language, client);
-                    self.lsp_states.insert(
-                        language,
+                    self.lsp_host.register_client(&session, client);
+                    self.set_lsp_state(
+                        &session,
                         LspServerState::Running { server_name: server_name.clone() },
                     );
                     self.log_buffer.push_info(
@@ -3087,14 +3087,20 @@ impl VsrAppState {
                     for tab in &mut self.tabs {
                         let TabContent::Editor(doc) = &mut tab.content else { continue };
                         let Some(path) = &doc.path else { continue };
-                        if doc.language == language && self.lsp_host.tracks(path, language) {
+                        if doc.language == language
+                            && self.lsp_host.tracks(path, language)
+                            && self.lsp_host.owns(&session, path)
+                        {
                             self.lsp_host.open_document(doc);
                         }
                     }
                 }
                 AsyncMessage::LspDiagnosticsBatch { session, updates } => {
                     for (path, diags) in updates {
-                        self.remember_diagnostics(session.language, &path);
+                        if !self.lsp_host.owns(&session, &path) {
+                            continue;
+                        }
+                        self.remember_diagnostics(&session, &path);
                         let buffer = self.buffer_for_path(&path);
                         let converted = diags
                             .into_iter()

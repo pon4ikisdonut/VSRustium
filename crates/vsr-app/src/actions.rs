@@ -322,7 +322,7 @@ pub fn execute_command(state: &mut VsrAppState, ctx: &Context, command_id: &str)
                     {
                         let lang = doc.language;
                         let p = path.clone();
-                        state.lsp_host.ensure_started(lang);
+                        state.lsp_host.ensure_for(&p, lang);
                         state.lsp_host.request_completion(&p, lang, pos);
                     }
                 }

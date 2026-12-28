@@ -384,7 +384,7 @@ pub fn show(state: &mut VsrAppState, ui: &mut Ui, tab_idx: usize, is_primary: bo
     let post_ver = doc.version;
     // The journal may also contain commands handled before this frame's keyboard input.
     if let Some(path) = doc.path.as_deref() {
-        if state.lsp_host.client(doc_lang).is_some() {
+        if state.lsp_host.document_client(path, doc_lang).is_some() {
             if let Some(plan) = plan_lsp_did_change(version_before, post_ver, &journal) {
                 state.lsp_host.did_change_lazy(
                     path,
@@ -409,9 +409,10 @@ pub fn show(state: &mut VsrAppState, ui: &mut Ui, tab_idx: usize, is_primary: bo
                     .get("editor.parameterHints.enabled")
                     .and_then(serde_json::Value::as_bool)
                     != Some(false)
-                && state
-                    .lsp_host
-                    .client(doc_lang)
+                && doc
+                    .path
+                    .as_deref()
+                    .and_then(|path| state.lsp_host.document_client(path, doc_lang))
                     .is_some_and(|client| client.triggers_signature_help(ch, active))
             {
                 state.request_signature_help();

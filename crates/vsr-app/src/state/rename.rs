@@ -168,7 +168,7 @@ impl VsrAppState {
             draft.path = doc.path.clone();
             draft.name = doc.display_name();
         }
-        self.lsp_host.ensure_started(doc.language);
+        self.lsp_host.ensure_for(&item.new, doc.language);
         self.lsp_host.open_document(doc);
         if language_changed && self.active_tab == Some(self.tabs[item.index].id) {
             self.invalidate_snippet_session();

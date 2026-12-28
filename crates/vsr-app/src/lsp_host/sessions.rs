@@ -1,5 +1,6 @@
 //! Exercise races through the application's real UI queue using temporary workspaces.
 use super::*;
+mod folders;
 use crate::LogBuffer;
 use std::fs;
 use std::time::{Duration, Instant};
@@ -23,7 +24,7 @@ fn workspace() -> (tempfile::TempDir, VsrAppState, PathBuf, PathBuf) {
 }
 
 fn launch(state: &mut VsrAppState, language: LanguageId) -> LspSession {
-    state.lsp_host.sessions.insert(language, Arc::new(()));
+    state.lsp_host.sessions.insert((language, 0), Arc::new(()));
     state.lsp_host.session(language).unwrap()
 }
 
@@ -253,7 +254,7 @@ fn wait_for(state: &mut VsrAppState, condition: impl Fn(&VsrAppState) -> bool) {
         assert!(
             Instant::now() < deadline,
             "server state: {:?}, symbols: {:?}",
-            state.lsp_states.get(&LanguageId::Rust),
+            state.active_doc().and_then(|d| state.server_for_document(d)),
             state.document_symbol_picker
         );
         std::thread::sleep(Duration::from_millis(15));
@@ -267,7 +268,10 @@ fn await_highlights(
     let deadline = Instant::now() + Duration::from_secs(20);
     let ctx = egui::Context::default();
     let doc = state.active_doc().unwrap().clone();
-    let client = state.lsp_host.client(doc.language).expect("initialized language server");
+    let client = state
+        .lsp_host
+        .document_client(doc.path.as_deref().unwrap(), doc.language)
+        .expect("initialized language server");
     assert!(client.semantic_legend().is_some(), "server did not advertise full semantic tokens");
     loop {
         state.drain_async_messages();
@@ -439,7 +443,7 @@ fn live_rust_analyzer_reopens_unsaved_secondary_root_after_label_change() {
     let file = b.join("src/lib.rs");
     state.open_file(&file).unwrap();
     let check_symbol = |state: &mut VsrAppState, symbol: &str| {
-        wait_for(state, |app| app.lsp_host.client(lang).is_some());
+        wait_for(state, |app| app.lsp_host.document_client(&file, lang).is_some());
         state.request_document_symbols().unwrap();
         wait_for(state, |app| {
             app.document_symbol_picker.as_ref().is_some_and(|picker| !picker.loading)
@@ -448,7 +452,7 @@ fn live_rust_analyzer_reopens_unsaved_secondary_root_after_label_change() {
         assert!(picker.symbols.iter().any(|entry| entry.name == symbol), "{picker:?}");
     };
     check_symbol(&mut state, "original");
-    let first = state.lsp_host.client(lang).unwrap();
+    let first = state.lsp_host.document_client(&file, lang).unwrap();
     let memory = "// unsaved\r\n/* 😀e\u{301} */ pub fn only_in_memory() {}\n";
     let unsaved = state.active_doc_mut().unwrap();
     unsaved.select_all();
@@ -471,23 +475,26 @@ fn live_rust_analyzer_reopens_unsaved_secondary_root_after_label_change() {
         assert_ne!(cursor.at(end), Some(&Some(egui::Color32::RED)));
     };
     state.rename_workspace_folder(&b, "Server").unwrap();
-    assert!(state.lsp_host.client(lang).is_none());
+    assert!(state.lsp_host.document_client(&file, lang).is_none());
     check_symbol(&mut state, "only_in_memory");
     assert!(!state.active_doc().unwrap().has_journal());
     check_semantic_function(&mut state);
     assert_eq!(fs::read_to_string(&file).unwrap(), "pub fn original() {}\n");
-    let second = state.lsp_host.client(lang).unwrap();
+    let second = state.lsp_host.document_client(&file, lang).unwrap();
     assert!(!Arc::ptr_eq(&first, &second));
     // Simulate the server leaving while its host still expects it to be alive.
     state.runtime.block_on(second.shutdown()).unwrap();
     wait_for(&mut state, |app| {
-        matches!(app.lsp_states.get(&lang), Some(LspServerState::Failed { .. }))
+        matches!(
+            app.server_for_document(app.active_doc().unwrap()),
+            Some(LspServerState::Failed { .. })
+        )
     });
-    assert!(state.lsp_host.client(lang).is_none());
-    state.lsp_host.ensure_started(lang);
+    assert!(state.lsp_host.document_client(&file, lang).is_none());
+    state.lsp_host.ensure_for(&file, lang);
     check_symbol(&mut state, "only_in_memory");
     check_semantic_function(&mut state);
-    let last = state.lsp_host.client(lang).unwrap();
+    let last = state.lsp_host.document_client(&file, lang).unwrap();
     state.lsp_host.shutdown_all();
     wait_for(&mut state, |_| last.status() == vsr_lsp::LspStatus::Stopped);
 }

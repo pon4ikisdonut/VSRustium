@@ -184,6 +184,10 @@ impl Cache {
         self.entries.retain(|e| e.path != path);
     }
 
+    pub(super) fn remove_session(&mut self, session: &LspSession) {
+        self.entries.retain(|e| !e.session.ptr_eq(&session.token));
+    }
+
     pub(super) fn remove_language(&mut self, lang: LanguageId) {
         self.entries.retain(|e| e.language != lang);
     }
@@ -238,7 +242,7 @@ impl LspHost {
         }
         let Some(path) = doc.path.as_deref() else { return Highlights::default() };
         let (Some(client), Some(session)) =
-            (self.document_client(path, doc.language), self.session(doc.language))
+            (self.document_client(path, doc.language), self.document_session(path, doc.language))
         else {
             return Highlights::default();
         };
@@ -385,7 +389,7 @@ mod tests {
         let mut doc = doc();
         let path = doc.path.clone().unwrap();
         let owner = Arc::new(());
-        let session = LspSession { language: doc.language, token: Arc::downgrade(&owner) };
+        let session = LspSession { language: doc.language, slot: 0, token: Arc::downgrade(&owner) };
         let mut cache = Cache::default();
         let now = Instant::now();
         let later = now + Duration::from_millis(40);
@@ -408,7 +412,8 @@ mod tests {
         assert!(matches!(refreshed.phase, Phase::Waiting(_)));
         refreshed.phase = Phase::Done(None);
         let other = Arc::new(());
-        let restarted = LspSession { language: doc.language, token: Arc::downgrade(&other) };
+        let restarted =
+            LspSession { language: doc.language, slot: 0, token: Arc::downgrade(&other) };
         let new = cache.touch(&doc, &path, &restarted, 1, later);
         assert!(matches!(new.phase, Phase::Waiting(_)));
         new.phase = Phase::Done(None);

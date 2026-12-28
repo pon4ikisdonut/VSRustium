@@ -78,6 +78,9 @@ pub struct LspClient {
     server_cmd: String,
     root_uri: String,
     workspace: Option<Arc<WorkspaceMap>>,
+    // Capture the exact wire values after any container URI mapping.
+    folder_list: Arc<OnceLock<Value>>,
+    folder_support: OnceLock<bool>,
     next_id: AtomicI64,
     status: Arc<AtomicU8>,
     sync_kind: AtomicU8,
@@ -214,6 +217,8 @@ impl LspClient {
         let reader_pending = Arc::clone(&pending);
         let reader_status = Arc::clone(&status);
         let reader_workspace = workspace.clone();
+        let folder_list = Arc::new(OnceLock::new());
+        let reader_folders = Arc::clone(&folder_list);
         let reader_span = tracing::debug_span!("lsp_reader", server = %server_cmd);
         let reader_task = tokio::spawn(
             async move {
@@ -229,6 +234,7 @@ impl LspClient {
                                 &refresh_tx,
                                 &replies,
                                 reader_workspace.as_deref(),
+                                reader_folders.get(),
                             )
                             .await;
                         }
@@ -271,6 +277,8 @@ impl LspClient {
             server_cmd,
             root_uri,
             workspace,
+            folder_list,
+            folder_support: OnceLock::new(),
             next_id: AtomicI64::new(1),
             status,
             sync_kind: AtomicU8::new(TextDocumentSyncKind::Full as u8),
@@ -307,6 +315,12 @@ impl LspClient {
     #[must_use]
     pub fn status(&self) -> LspStatus {
         decode_status(self.status.load(Ordering::Acquire))
+    }
+
+    /// True only when the initialized server explicitly supports multiple roots.
+    #[must_use]
+    pub fn supports_workspace_folders(&self) -> bool {
+        self.folder_support.get() == Some(&true)
     }
 
     /// Returns the document sync kind advertised by the server during `initialize`.
@@ -357,6 +371,7 @@ impl LspClient {
                 "general": { "positionEncodings": ["utf-16"] },
                 "workspace": {
                     "configuration": true,
+                    "workspaceFolders": true,
                     "semanticTokens": { "refreshSupport": true }
                 },
                 "textDocument": {
@@ -381,6 +396,11 @@ impl LspClient {
             self.request("initialize", params, DEFAULT_REQUEST_TIMEOUT).instrument(span).await;
         match result {
             Ok(caps) => {
+                let supported = caps
+                    .pointer("/capabilities/workspace/workspaceFolders/supported")
+                    .and_then(Value::as_bool)
+                    == Some(true);
+                let _ = self.folder_support.set(supported);
                 let detected = TextDocumentSyncKind::from_initialize_result(&caps);
                 if let Some(legend) = semantic::Legend::from_initialize_result(&caps) {
                     let _ = self.semantic_legend.set(legend);
@@ -712,6 +732,11 @@ impl LspClient {
         if let Some(workspace) = &self.workspace {
             workspace.outgoing(method, &mut params)?;
         }
+        if method == "initialize" {
+            let _ = self
+                .folder_list
+                .set(params.get("workspaceFolders").cloned().unwrap_or(Value::Null));
+        }
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         let span = tracing::debug_span!("lsp_request", server = %self.server_cmd, method, id);
 
@@ -938,6 +963,7 @@ async fn handle_incoming_message(
     refresh_tx: &watch::Sender<u64>,
     replies: &mpsc::WeakSender<WriterCmd>,
     workspace: Option<&WorkspaceMap>,
+    folders: Option<&Value>,
 ) {
     let mut msg: Value = match serde_json::from_slice(payload) {
         Ok(val) => val,
@@ -976,6 +1002,9 @@ async fn handle_incoming_message(
             Some("workspace/semanticTokens/refresh") => {
                 refresh_tx.send_modify(|revision| *revision = revision.wrapping_add(1));
                 json!({"jsonrpc":"2.0", "id":id, "result":null})
+            }
+            Some("workspace/workspaceFolders") => {
+                json!({"jsonrpc":"2.0", "id":id, "result":folders})
             }
             Some("workspace/configuration") => match msg["params"]["items"].as_array() {
                 // No per-section settings yet. Null asks the server to use its defaults.

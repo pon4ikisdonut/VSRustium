@@ -60,7 +60,8 @@ The goal is a fast native Rust editor for everyday use with familiar VS Code wor
 | Multi-root | [x] Keep surviving folder objects and refuse stale workspace saves | Edit a folder label, remove a sibling and save elsewhere. Check comments, extra fields and both open and external edits. |
 | Multi-root | [x] Folder-specific file exclusions | Check directory pruning, explicit false values, Quick Open, replacement previews and filter changes. |
 | Multi-root | [x] Conditional sibling exclusions | Match the same folder entry in Explorer, Quick Open, search and preview. Refuse newly hidden targets when applying a preview. |
-| Multi-root | [ ] Complete workspace schema and language routing | Route language servers without multi-root support to their own folders. |
+| Multi-root | [x] Route single-folder language servers | Resolve different local headers of the same name in separate roots and restart one server with an unsaved buffer. |
+| Multi-root | [ ] Expand workspace schema and server lifecycle | Support additional workspace fields and release idle folder processes on demand. |
 | Testing | [x] On dev, track Cargo packages, binary and test identity, hierarchy and source navigation | Two binaries with the same test name can run independently. |
 | Testing | [x] On dev, pytest, failed-test rerun and per-test diagnostics | Run parameterized tests, cancel a long run, rerun failures and navigate to the correct line. |
 | Testing | [x] Static node:test discovery and refresh, Python test debugging and LCOV import | Discover nested JS/TS tests without execution. Stop at a real Python breakpoint and navigate to an uncovered line. |

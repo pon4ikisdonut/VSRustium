@@ -57,7 +57,7 @@ fn change_language(state: &mut VsrAppState, language: LanguageId) {
     doc.diagnostics.clear();
     if let Some(path) = &doc.path {
         state.lsp_host.did_close(path, old);
-        state.lsp_host.ensure_started(language);
+        state.lsp_host.ensure_for(path, language);
         state.lsp_host.open_document(doc);
     }
     state.highlighter.remove_document(doc.id);
@@ -221,7 +221,7 @@ pub fn show(state: &mut VsrAppState, ui: &mut Ui) {
     if err.clicked() || warn.clicked() {
         execute_command(state, ui.ctx(), "workbench.actions.view.problems");
     }
-    if let Some(server) = state.active_doc().and_then(|d| state.lsp_states.get(&d.language)) {
+    if let Some(server) = state.active_doc().and_then(|d| state.server_for_document(d)) {
         let tooltip = match server {
             LspServerState::Running { server_name } => Some(server_name.as_str()),
             LspServerState::Starting => Some("Starting language server…"),

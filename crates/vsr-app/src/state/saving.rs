@@ -118,7 +118,7 @@ impl VsrAppState {
             doc.language = LanguageId::from_path(&path);
             options.apply(doc);
             doc.set_diagnostics(self.workspace_diagnostics.get(&path).cloned().unwrap_or_default());
-            self.lsp_host.ensure_started(doc.language);
+            self.lsp_host.ensure_for(&path, doc.language);
             self.lsp_host.open_document(doc);
         } else {
             self.lsp_host.did_save(&path, doc.language);
