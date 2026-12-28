@@ -13,6 +13,7 @@ The [20-workflow estimate](docs/PARITY.md) remains **67.5%**. The updates below 
 - Disable a managed extension for one project, stop affected running commands and retain profile-wide restrictions across updates.
 - Add a searchable keyboard shortcut editor, key recording, conflict checks, removal and reset. Keep JSONC comments and update the menu and palette after a change.
 - Resolve sequential task dependencies by label, preview the entire plan and stop before the next step on failure, cancellation or a changed definition.
+- Keep breakpoints for closed local files across restarts. Check the saved source before applying markers and leave restored conditions and log messages off until reviewed.
 - Edit DAP conditional breakpoints, hit counts and logpoints while debugging. Keep markers with edited lines through Undo and Redo and report unsupported modes.
 - Request semantic tokens from compatible language servers. Reject stale replies, preserve selection contrast and prevent duplicate edits after language server restarts.
 - List commands from enabled managed CommonJS packages before activation. Confirm the exact source, check dependencies and recheck the editor before dispatch.

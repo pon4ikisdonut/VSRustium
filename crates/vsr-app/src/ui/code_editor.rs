@@ -1504,7 +1504,7 @@ fn paint_breakpoint(
 ) {
     use vsr_editor::document::Breakpoint;
     let red = Color32::from_rgb(0xE5, 0x14, 0x00);
-    if unverified {
+    if unverified || point.needs_review() {
         painter.circle_stroke(center, 4.5, Stroke::new(1.75_f32, p.warning_fg));
     } else if matches!(point, Breakpoint::Log(_)) {
         let vertices =

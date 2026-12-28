@@ -6,6 +6,23 @@ use crate::buffer::{LineEnding, TextBuffer};
 use crate::cursor::Cursor;
 use crate::document::{breakpoints::RowChange, Breakpoints};
 
+/// Marker positions as of the last save. Optional links pair a draft marker
+/// with its exact zero-based disk row for the next hot-exit recovery.
+#[derive(Default)]
+pub struct SavedBreakpoints {
+    pub points: Breakpoints,
+    pub links: Vec<(usize, usize)>,
+}
+
+impl SavedBreakpoints {
+    fn apply(&mut self, change: &RowChange, reverse: bool) {
+        if !self.links.is_empty() {
+            change.project(&mut self.links, reverse);
+        }
+        change.clone().apply(&mut self.points, reverse);
+    }
+}
+
 /// Maximum number of undo transactions retained by default.
 pub const DEFAULT_MAX_HISTORY: usize = 1000;
 
@@ -343,11 +360,78 @@ impl UndoHistory {
     pub(crate) fn clear_hidden_breakpoints(&mut self) {
         for tx in self.undo_stack.iter_mut().chain(&mut self.redo_stack) {
             for change in &mut tx.row_changes {
-                if let RowChange::Shift { hidden, .. } = change {
-                    hidden.clear();
+                match change {
+                    RowChange::Shift { hidden, .. } => hidden.clear(),
+                    RowChange::Recovery { points, .. } => points.clear(),
+                    RowChange::Rotate { .. } => {}
                 }
             }
         }
+    }
+
+    /// A workspace switch also invalidates expressions hidden by a deletion.
+    pub fn review_hidden_breakpoints(&mut self) {
+        for tx in self.undo_stack.iter_mut().chain(&mut self.redo_stack) {
+            for change in &mut tx.row_changes {
+                match change {
+                    RowChange::Shift { hidden, .. } => {
+                        for (_, point) in hidden {
+                            point.require_review();
+                        }
+                    }
+                    RowChange::Recovery { points, .. } => points.require_review(),
+                    RowChange::Rotate { .. } => {}
+                }
+            }
+        }
+    }
+
+    /// Recovering a draft replaces the entire document. The line count delta
+    /// alone cannot describe where edits happened before the restart.
+    pub fn set_recovery_breakpoints(&mut self, saved: Breakpoints, links: Vec<(usize, usize)>) {
+        if let Some(tx) = self.undo_stack.last_mut() {
+            tx.row_changes = vec![RowChange::Recovery { points: saved, links: links.into() }];
+        }
+    }
+
+    /// Replay just the row transforms on shared marker snapshots, never the
+    /// text or live history. A new undo branch may no longer reach the save.
+    pub fn breakpoints_at_save(
+        &self,
+        current: &Breakpoints,
+        link_draft: bool,
+    ) -> Option<SavedBreakpoints> {
+        let mut saved = SavedBreakpoints {
+            points: current.clone(),
+            links: if link_draft {
+                current.iter().map(|&line| (line, line)).collect()
+            } else {
+                Vec::new()
+            },
+        };
+        if !self.is_dirty() {
+            return Some(saved);
+        }
+        if self.current_revision > self.saved_revision {
+            for tx in self.undo_stack.iter().rev() {
+                for row in tx.row_changes.iter().rev() {
+                    saved.apply(row, true);
+                }
+                if tx.revision_before == self.saved_revision {
+                    return Some(saved);
+                }
+            }
+        } else {
+            for tx in self.redo_stack.iter().rev() {
+                for row in &tx.row_changes {
+                    saved.apply(row, false);
+                }
+                if tx.revision_after == self.saved_revision {
+                    return Some(saved);
+                }
+            }
+        }
+        None
     }
 
     /// Undoes the most recent transaction, restoring buffer text and returning the

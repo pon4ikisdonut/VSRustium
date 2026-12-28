@@ -77,3 +77,47 @@ fn generic_edits_are_reversible_and_f9_has_no_leftover_condition() {
     assert!(doc.redo());
     assert_eq!(doc.breakpoints.get(2), Some(&Breakpoint::Condition("new".into())));
 }
+
+#[test]
+fn saved_projection_handles_delete_undo_redo_and_abandoned_branches_without_mutation() {
+    let mut doc = fixture();
+    let original = doc.breakpoints.clone();
+    doc.set_cursor_position(Position::new(1, 0));
+    doc.delete_lines();
+    let deleted = doc.breakpoints.clone();
+    let saved = doc.history.breakpoints_at_save(&doc.breakpoints, true).expect("saved revision");
+    assert_eq!(saved.points, original);
+    assert_eq!(saved.links, [(0, 0), (1, 2), (2, 3)]);
+    assert_eq!(doc.breakpoints, deleted);
+    doc.mark_saved();
+    assert!(doc.undo());
+    let saved = doc.history.breakpoints_at_save(&doc.breakpoints, true).expect("saved revision");
+    assert_eq!(saved.points, deleted);
+    assert_eq!(saved.links, [(0, 0), (2, 1), (3, 2)]);
+    assert_eq!(doc.breakpoints, original);
+    assert!(doc.redo());
+    assert_eq!(doc.breakpoints, deleted);
+    assert!(doc.undo());
+    doc.insert_line_above();
+    assert!(doc.history.breakpoints_at_save(&doc.breakpoints, true).is_none());
+}
+
+#[test]
+fn restored_code_never_becomes_enabled_by_a_move_undo_or_redo() {
+    let mut doc = fixture();
+    doc.set_cursor_position(Position::new(1, 0));
+    doc.delete_lines();
+    doc.history.review_hidden_breakpoints();
+    doc.breakpoints.require_review();
+    assert!(doc.undo());
+    assert_eq!(doc.breakpoints.get(1), Some(&Breakpoint::PendingCondition("x == 2".into())));
+    assert_eq!(doc.breakpoints.get(2), Some(&Breakpoint::PendingLog("value {x}".into())));
+    doc.insert_line_above();
+    assert!(doc.breakpoints.get(2).is_some_and(Breakpoint::needs_review));
+    assert!(doc.undo());
+    assert!(doc.redo());
+    assert!(doc.breakpoints.get(2).is_some_and(Breakpoint::needs_review));
+    doc.clear_breakpoints();
+    assert!(doc.undo());
+    assert!(doc.breakpoints.is_empty());
+}

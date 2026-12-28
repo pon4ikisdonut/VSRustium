@@ -91,7 +91,10 @@ impl VsrApp {
         }
         self.last_checkpoint = Instant::now();
         match crate::session::save(&self.state) {
-            Ok(()) => self.saved_session = key,
+            Ok(()) => {
+                self.saved_session = key;
+                self.state.checkpoint_breakpoints(true);
+            }
             Err(err) => {
                 self.state.hot_exit_enabled = false;
                 self.state
@@ -679,6 +682,7 @@ impl eframe::App for VsrApp {
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
         self.updates = crate::updates::Controller::default();
+        let mut keep_drafts = false;
         if self.state.hot_exit_enabled && self.session_root.as_ref() == self.state.workspace_id() {
             let result = if self.state.should_quit && self.state.has_dirty_tabs() {
                 crate::session::discard(&self.state)
@@ -687,8 +691,11 @@ impl eframe::App for VsrApp {
             };
             if let Err(err) = result {
                 tracing::error!("Could not finalize session: {err}");
+            } else {
+                keep_drafts = !self.state.should_quit;
             }
         }
+        self.state.checkpoint_breakpoints(keep_drafts);
         self.state.terminal_manager.close_all();
         self.state.lsp_host.shutdown_all();
         self.state.dap_host.shutdown();

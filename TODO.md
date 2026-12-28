@@ -89,6 +89,7 @@ The goal is a fast native Rust editor for everyday use with familiar VS Code wor
 - [x] **Merges** — aligned Current, Incoming and diff3 Base comparisons, per-conflict drafts, keyboard navigation and safe save.
 - [ ] **Git and merges** — branch and stash workflows, reconstruct missing base text from the Git index, handle non-text conflicts and improve explicit staging across repositories.
 - [x] **Tasks** — same-source sequential dependencies with reviewed host and container commands, cancellation and rerun.
+- [x] **Saved breakpoints** — restore local markers by profile and workspace, verify closed files and require fresh approval for expressions. Check recovery, Undo and live removal with debugpy.
 - [x] **Debug** — conditional breakpoints, hit counts, logpoints and live removal. Test with debugpy.
 - [x] **Debug** — session Watch panel, selected frames, stepping, explicit refresh, inline errors and stale response handling.
 - [ ] **Debug and tasks** — attach, parallel tasks, problem matchers and pre-launch tasks. Cover Windows quoting and cancellation.

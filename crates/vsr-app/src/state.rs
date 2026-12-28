@@ -1128,6 +1128,15 @@ impl VsrAppState {
         folders: Vec<(PathBuf, String)>,
         file: Option<PathBuf>,
     ) -> bool {
+        self.set_folders(folders, file, false)
+    }
+
+    pub(crate) fn set_folders(
+        &mut self,
+        folders: Vec<(PathBuf, String)>,
+        file: Option<PathBuf>,
+        editing_workspace: bool,
+    ) -> bool {
         let Some((canonical, _)) = folders.first().cloned() else { return false };
         // Invalidate any replace preview/apply state from a previous root.
         self.invalidate_replace_preview();
@@ -1165,6 +1174,7 @@ impl VsrAppState {
         self.container_shell = None;
         self.folders = folders;
         self.workspace_root = Some(canonical.clone());
+        self.switch_breakpoint_workspace(editing_workspace);
         self.reload_extension_scope();
         self.reload_launch_profiles();
         self.reset_lsp_folders();
@@ -1663,6 +1673,11 @@ impl VsrAppState {
             new_doc.auto_closing_brackets = doc.auto_closing_brackets;
             new_doc.breakpoints = std::mem::take(&mut doc.breakpoints);
             new_doc.breakpoints.truncate(new_doc.buffer.len_lines());
+            if self.file_snapshots.get(path).is_none_or(|old| {
+                old.size != snapshot.size || old.fnv1a_hash != snapshot.fnv1a_hash
+            }) {
+                new_doc.breakpoints.require_review();
+            }
             // LSP versions must stay monotonic across the reload: the server has
             // already seen `doc.version`, so the reloaded buffer continues at
             // `doc.version + 1` instead of restarting at 1 (which would regress
@@ -1679,6 +1694,7 @@ impl VsrAppState {
         self.tabs[tab_idx].content = TabContent::Editor(Box::new(new_doc));
         self.file_snapshots.insert(path.to_owned(), snapshot);
         self.conflict_states.remove(path);
+        self.sync_breakpoints_for_file(path);
         self.invalidate_snippet_session();
         true
     }
@@ -1796,6 +1812,7 @@ impl VsrAppState {
         self.next_doc_id += 1;
         let mut doc = EditorDocument::from_bytes(doc_id, Some(canonical.clone()), &bytes);
         self.resource_options(&canonical).apply(&mut doc);
+        self.debug.breakpoints.catalog.attach(&mut doc, snapshot);
         if let Some(diags) = self.workspace_diagnostics.get(&canonical) {
             doc.set_diagnostics(diags.clone());
         }
@@ -1924,9 +1941,7 @@ impl VsrAppState {
                 self.debug.breakpoints.draft = None;
             }
             if let Some(path) = &doc.path {
-                if !doc.breakpoints.is_empty() {
-                    self.sync_breakpoints_for_file(path);
-                }
+                self.close_breakpoint_editor(&doc);
                 self.closed_files.retain(|(file, _)| file != path);
                 if self.closed_files.len() >= 32 {
                     self.closed_files.remove(0);
@@ -3048,6 +3063,7 @@ impl VsrAppState {
                     self.reload_changed_settings(&paths);
                     // Check open files for external modifications
                     self.check_open_file_conflicts(&paths);
+                    self.refresh_breakpoint_sources(&paths);
                     if let (Some(root), Some(tree)) =
                         (self.workspace_root.clone(), &mut self.file_tree)
                     {

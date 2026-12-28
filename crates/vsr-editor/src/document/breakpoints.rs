@@ -11,6 +11,24 @@ pub enum Breakpoint {
     Condition(String),
     HitCount(NonZeroU32),
     Log(String),
+    /// Restored expressions stay inert until explicitly reviewed. Keep that
+    /// state on the marker itself so line moves and undo cannot enable it.
+    PendingCondition(String),
+    PendingLog(String),
+}
+
+impl Breakpoint {
+    pub fn needs_review(&self) -> bool {
+        matches!(self, Self::PendingCondition(_) | Self::PendingLog(_))
+    }
+
+    pub(crate) fn require_review(&mut self) {
+        match self {
+            Self::Condition(text) => *self = Self::PendingCondition(std::mem::take(text)),
+            Self::Log(text) => *self = Self::PendingLog(std::mem::take(text)),
+            _ => {}
+        }
+    }
 }
 
 /// One marker per zero-based line. Clones share their entries until an edit.
@@ -63,6 +81,13 @@ impl Breakpoints {
         *self = Self::default();
     }
 
+    /// A previously accepted expression must not follow a change of context.
+    pub fn require_review(&mut self) {
+        for point in Arc::make_mut(&mut self.0).values_mut() {
+            point.require_review();
+        }
+    }
+
     pub fn truncate(&mut self, line_count: usize) {
         if self.0.range(line_count..).next().is_some() {
             let _ = Arc::make_mut(&mut self.0).split_off(&line_count);
@@ -86,6 +111,23 @@ impl<'a> IntoIterator for &'a Breakpoints {
 pub(crate) enum RowChange {
     Shift { at: usize, count: usize, insert: bool, hidden: Vec<(usize, Breakpoint)> },
     Rotate { first: usize, last: usize, up: bool },
+    Recovery { points: Breakpoints, links: Arc<[(usize, usize)]> },
+}
+
+fn rotate(line: usize, first: usize, last: usize, up: bool) -> usize {
+    match (up, line) {
+        (true, n) if n == first => last,
+        (true, n) => n - 1,
+        (false, n) if n == last => first,
+        (false, n) => n + 1,
+    }
+}
+
+fn destinations(
+    links: &[(usize, usize)],
+    reverse: bool,
+) -> impl Iterator<Item = (usize, usize)> + '_ {
+    links.iter().map(move |&(draft, saved)| if reverse { (draft, saved) } else { (saved, draft) })
 }
 
 impl RowChange {
@@ -105,8 +147,54 @@ impl RowChange {
         Some(Self::Shift { at, count: old.abs_diff(new), insert: old < new, hidden: Vec::new() })
     }
 
+    /// Follow only existing markers back to their original rows. Do not
+    /// infer links for newly inserted text or rows hidden by a deletion.
+    pub(crate) fn project(&self, rows: &mut Vec<(usize, usize)>, reverse: bool) {
+        match self {
+            Self::Shift { at, count, insert, .. } => rows.retain_mut(|(_, line)| {
+                if *line >= *at {
+                    if *insert != reverse {
+                        *line += *count;
+                    } else if *line >= *at + *count {
+                        *line -= *count;
+                    } else {
+                        return false;
+                    }
+                }
+                true
+            }),
+            Self::Rotate { first, last, up } => {
+                for (_, line) in rows {
+                    if (*first..=*last).contains(line) {
+                        *line = rotate(*line, *first, *last, *up != reverse);
+                    }
+                }
+            }
+            Self::Recovery { links, .. } => {
+                let map: BTreeMap<_, _> = destinations(links, reverse).collect();
+                rows.retain_mut(|(_, line)| {
+                    let Some(dest) = map.get(line) else { return false };
+                    *line = *dest;
+                    true
+                });
+            }
+        }
+    }
+
     pub(crate) fn apply(&mut self, markers: &mut Breakpoints, reverse: bool) {
         match self {
+            Self::Recovery { points, links } => {
+                // Carry explicit removals and edits across a recovered draft's
+                // undo boundary, even when several markers have identical text.
+                for (from, to) in destinations(links, reverse) {
+                    if let Some(point) = markers.get(from) {
+                        points.set(to, point.clone());
+                    } else {
+                        points.remove(&to);
+                    }
+                }
+                std::mem::swap(markers, points);
+            }
             Self::Shift { at, count, insert, hidden } => {
                 let (at, count) = (*at, *count);
                 if markers.0.range(at..).next().is_none() && hidden.is_empty() {
@@ -136,12 +224,7 @@ impl RowChange {
                 let mut block = rows.split_off(&first);
                 rows.append(&mut block.split_off(&(last + 1)));
                 for (line, point) in block {
-                    let dest = match (*up != reverse, line) {
-                        (true, n) if n == first => last,
-                        (true, n) => n - 1,
-                        (false, n) if n == last => first,
-                        (false, n) => n + 1,
-                    };
+                    let dest = rotate(line, first, last, *up != reverse);
                     rows.insert(dest, point);
                 }
             }

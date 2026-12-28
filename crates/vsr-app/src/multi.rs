@@ -92,6 +92,7 @@ impl VsrAppState {
             &self.folders,
         )?;
         self.workspace_file = Some(target.canonicalize()?);
+        self.switch_breakpoint_workspace(true);
         self.stop_container_language();
         self.reload_clean_buffer(&target);
         self.saved_folders = saved;
@@ -144,7 +145,7 @@ impl VsrAppState {
         }
         let mut next = self.folders.clone();
         next.retain(|(p, _)| p != path);
-        self.activate_folders(next, self.workspace_file.clone());
+        self.set_folders(next, self.workspace_file.clone(), true);
     }
 }
 
@@ -180,7 +181,7 @@ pub(crate) fn command(state: &mut VsrAppState, ctx: &egui::Context, id: &str) {
                 let mut folders = state.folders.clone();
                 match add(&mut folders, &path, None) {
                     Ok(()) => {
-                        state.activate_folders(folders, state.workspace_file.clone());
+                        state.set_folders(folders, state.workspace_file.clone(), true);
                     }
                     Err(err) => state.toast(NotificationLevel::Error, err.to_string()),
                 }

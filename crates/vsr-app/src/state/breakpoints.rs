@@ -7,12 +7,17 @@ use vsr_core::DocumentId;
 use vsr_editor::document::{Breakpoint, Breakpoints, EditorDocument};
 use vsr_lsp::{DapBreakpoint, DapBreakpointSpec};
 
+mod catalog;
+mod storage;
 #[cfg(test)]
 mod tests;
+mod workspace;
 
 #[derive(Debug, Clone, Default)]
 pub(crate) struct State {
     pub draft: Option<Draft>,
+    pub catalog: catalog::Catalog,
+    pub detached: bool,
     sent: BTreeMap<PathBuf, Breakpoints>,
     pub issues: BTreeMap<PathBuf, BTreeMap<usize, String>>,
 }
@@ -22,6 +27,7 @@ impl State {
         // The editor can remain open while a short-lived program exits.
         self.sent.clear();
         self.issues.clear();
+        self.detached = false;
     }
 }
 
@@ -50,7 +56,11 @@ impl Mode {
         if text.trim().is_empty() {
             return Err("Enter a value or choose Line Breakpoint.");
         }
-        if text.len() > 2048 || text.chars().any(char::is_control) {
+        if text.len() > 2048
+            || text.chars().any(|c| {
+                c.is_control() || matches!(c, '\u{2028}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
+            })
+        {
             return Err("Use one line of up to 2048 UTF-8 bytes without control characters.");
         }
         match self {
@@ -85,9 +95,11 @@ impl Draft {
     fn new(doc: &EditorDocument, line: usize) -> Self {
         let previous = doc.breakpoints.get(line).cloned();
         let (mode, text) = match &previous {
-            Some(Breakpoint::Condition(expr)) => (Mode::Expression, expr.clone()),
+            Some(Breakpoint::Condition(expr) | Breakpoint::PendingCondition(expr)) => {
+                (Mode::Expression, expr.clone())
+            }
             Some(Breakpoint::HitCount(n)) => (Mode::HitCount, n.to_string()),
-            Some(Breakpoint::Log(msg)) => (Mode::Log, msg.clone()),
+            Some(Breakpoint::Log(msg) | Breakpoint::PendingLog(msg)) => (Mode::Log, msg.clone()),
             _ => (Mode::Expression, String::new()),
         };
         Self {
@@ -103,6 +115,10 @@ impl Draft {
         }
     }
 
+    pub fn needs_review(&self) -> bool {
+        self.previous.as_ref().is_some_and(Breakpoint::needs_review)
+    }
+
     fn matches(&self, doc: &EditorDocument) -> bool {
         self.id == doc.id
             && self.version == doc.version
@@ -113,6 +129,15 @@ impl Draft {
 
     pub fn apply(&self, state: &mut VsrAppState) -> Result<(), &'static str> {
         let point = self.mode.validate(&self.text)?;
+        if self.needs_review()
+            && self.path.as_ref().is_some_and(|path| {
+                path.canonicalize().ok().as_ref() != Some(path) || state.check_file_conflict(path)
+            })
+        {
+            return Err(
+                "The saved source changed. Review the file before enabling this breakpoint.",
+            );
+        }
         let doc = state
             .tabs
             .iter_mut()
@@ -135,20 +160,25 @@ pub(crate) fn description(point: &Breakpoint) -> String {
         Breakpoint::Condition(expr) => format!("Break if {expr}"),
         Breakpoint::HitCount(n) => format!("Hit count {n}"),
         Breakpoint::Log(message) => format!("Log {message}"),
+        Breakpoint::PendingCondition(_) => {
+            "Saved condition disabled. Edit to review and enable.".into()
+        }
+        Breakpoint::PendingLog(_) => "Saved logpoint disabled. Edit to review and enable.".into(),
     }
 }
 
 fn specs(points: &Breakpoints) -> Vec<DapBreakpointSpec> {
     points
         .entries()
-        .map(|(line, point)| {
+        .filter_map(|(line, point)| {
             let spec = DapBreakpointSpec::new(line + 1);
-            match point {
+            Some(match point {
                 Breakpoint::Line => spec,
                 Breakpoint::Condition(expr) => spec.with_condition(expr),
                 Breakpoint::HitCount(n) => spec.with_hit_condition(n.to_string()),
                 Breakpoint::Log(message) => spec.with_log_message(message),
-            }
+                Breakpoint::PendingCondition(_) | Breakpoint::PendingLog(_) => return None,
+            })
         })
         .collect()
 }
@@ -169,75 +199,92 @@ impl VsrAppState {
         self.debug_console_focused = false;
     }
 
+    fn active_breakpoints(&self) -> impl Iterator<Item = (&PathBuf, &Breakpoints)> {
+        let catalog = &self.debug.breakpoints.catalog;
+        let open = self.tabs.iter().filter_map(move |tab| {
+            let TabContent::Editor(doc) = &tab.content else { return None };
+            let path = doc.path.as_ref()?;
+            if self.conflict_states.contains_key(path)
+                || catalog.files.get(path).is_some_and(|e| e.changed())
+            {
+                return None;
+            }
+            Some((path, &doc.breakpoints))
+        });
+        let closed = catalog.files.iter().filter_map(move |(path, entry)| {
+            (entry.verified() && !self.has_breakpoint_editor(path)).then_some((path, &entry.points))
+        });
+        open.chain(closed)
+            .filter(|(_, points)| points.entries().any(|(_, point)| !point.needs_review()))
+    }
+
     pub(super) fn debug_breakpoints(&mut self) -> BTreeMap<PathBuf, Vec<DapBreakpointSpec>> {
-        let sent = &mut self.debug.breakpoints.sent;
-        sent.clear();
-        for tab in &self.tabs {
-            if let TabContent::Editor(doc) = &tab.content {
-                if let Some(path) = doc.path.as_ref().filter(|_| !doc.breakpoints.is_empty()) {
-                    sent.insert(path.clone(), doc.breakpoints.clone());
-                }
-            }
-        }
-        sent.iter().map(|(path, points)| (path.clone(), specs(points))).collect()
-    }
-
-    /// Send an empty replacement for the last removed marker, including on tab close.
-    pub fn sync_breakpoints_for_file(&mut self, path: &Path) {
-        if !self.dap_host.has_session() {
-            return;
-        }
-        let points = self
-            .tabs
+        self.checkpoint_breakpoints(self.hot_exit_enabled);
+        self.verify_breakpoint_sources(&[]);
+        let sent = self
+            .active_breakpoints()
+            .map(|(path, points)| (path.clone(), points.clone()))
+            .collect();
+        self.debug.breakpoints.sent = sent;
+        self.debug
+            .breakpoints
+            .sent
             .iter()
-            .find_map(|tab| match &tab.content {
-                TabContent::Editor(doc) if doc.path.as_deref() == Some(path) => {
-                    Some(&doc.breakpoints)
-                }
-                _ => None,
-            })
-            .filter(|points| !points.is_empty());
-        self.debug.breakpoints.issues.remove(path);
-        match points {
-            Some(points) => {
-                self.debug.breakpoints.sent.insert(path.to_owned(), points.clone());
-                self.dap_host.set_breakpoints_spec(path, &specs(points));
-            }
-            None => {
-                self.debug.breakpoints.sent.remove(path);
-                self.dap_host.set_breakpoints_spec(path, &[]);
-            }
-        }
+            .map(|(path, points)| (path.clone(), specs(points)))
+            .collect()
     }
 
-    /// Compare shared marker snapshots so ordinary repaints and typing do not
-    /// issue DAP requests. This also covers undo, hidden tabs and Save As.
+    /// User changes persist independently of Hot Exit and a running debugger.
+    pub fn sync_breakpoints_for_file(&mut self, path: &Path) {
+        if let Some(snapshot) = self.file_snapshots.get(path) {
+            for tab in &self.tabs {
+                if let TabContent::Editor(doc) = &tab.content {
+                    if doc.path.as_deref() == Some(path) {
+                        self.debug.breakpoints.catalog.observe(
+                            doc,
+                            *snapshot,
+                            self.hot_exit_enabled,
+                        );
+                        break;
+                    }
+                }
+            }
+        }
+        self.debug.breakpoints.catalog.flush();
+        self.sync_all_breakpoints();
+    }
+
+    /// This also runs during repaints. Compare shared marker snapshots only.
+    /// Clearing the last marker sends an empty replacement to a live adapter.
     pub fn sync_all_breakpoints(&mut self) {
-        if !self.dap_host.has_session() {
+        if !self.dap_host.has_session() || self.debug.breakpoints.detached {
             return;
         }
         let sent = &self.debug.breakpoints.sent;
         let mut changed = Vec::new();
         let mut seen = 0;
-        for tab in &self.tabs {
-            let TabContent::Editor(doc) = &tab.content else { continue };
-            let Some(path) = &doc.path else { continue };
-            let current = (!doc.breakpoints.is_empty()).then_some(&doc.breakpoints);
+        for (path, points) in self.active_breakpoints() {
             let previous = sent.get(path);
             seen += usize::from(previous.is_some());
-            if previous != current {
-                changed.push(path.clone());
+            if previous != Some(points) {
+                changed.push((path.clone(), points.clone()));
             }
         }
         if seen != sent.len() {
             for path in sent.keys() {
-                if !self.tabs.iter().any(|tab| matches!(&tab.content, TabContent::Editor(doc) if doc.path.as_ref() == Some(path))) {
-                    changed.push(path.clone());
+                if !self.active_breakpoints().any(|(current, _)| current == path) {
+                    changed.push((path.clone(), Breakpoints::default()));
                 }
             }
         }
-        for path in changed {
-            self.sync_breakpoints_for_file(&path);
+        for (path, points) in changed {
+            self.debug.breakpoints.issues.remove(&path);
+            self.dap_host.set_breakpoints_spec(&path, &specs(&points));
+            if points.is_empty() {
+                self.debug.breakpoints.sent.remove(&path);
+            } else {
+                self.debug.breakpoints.sent.insert(path, points);
+            }
         }
     }
 

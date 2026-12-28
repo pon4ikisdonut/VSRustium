@@ -324,8 +324,16 @@ pub fn restore(state: &mut VsrAppState) -> Result<usize> {
                 doc.language = language;
                 doc.scroll = scroll;
                 if let Some(b) = backup {
+                    let saved_points = std::mem::take(&mut doc.breakpoints);
+                    let version = doc.version;
                     let group = EditGroup::LineEnding { from: doc.line_ending(), to: b.ending };
                     doc.apply_ops(vec![EditOp::new(0, doc.buffer.text(), b.text)], cursors, group);
+                    let disk = if version != doc.version {
+                        Some(saved_points)
+                    } else {
+                        doc.breakpoints = saved_points;
+                        None
+                    };
                     doc.buffer.set_line_ending(b.ending);
                     doc.encoding = b.encoding;
                     doc.take_journal();
@@ -333,6 +341,9 @@ pub fn restore(state: &mut VsrAppState) -> Result<usize> {
                         let version = doc.version as i32;
                         let text = doc.buffer.text();
                         state.lsp_host.did_change(&path, language, version, text);
+                        if let Some(points) = disk {
+                            state.recover_breakpoints(points);
+                        }
                     }
                 } else {
                     doc.cursors = cursors;

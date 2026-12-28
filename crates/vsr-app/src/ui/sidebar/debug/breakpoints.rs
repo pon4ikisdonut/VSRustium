@@ -2,7 +2,7 @@ use super::{controls, explorer_button, section, ThemePalette, VsrAppState, ROW};
 use crate::state::{breakpoints::Mode, TabContent};
 use egui::{Button, ComboBox, Key, RichText, TextEdit, Ui, UiBuilder};
 use vsr_core::NotificationLevel;
-use vsr_editor::document::Breakpoint;
+use vsr_editor::document::{Breakpoint, Breakpoints};
 
 pub(super) fn editor(state: &mut VsrAppState, ui: &mut Ui, p: &ThemePalette) {
     let Some(mut draft) = state.debug.breakpoints.draft.take() else { return };
@@ -49,7 +49,19 @@ pub(super) fn editor(state: &mut VsrAppState, ui: &mut Ui, p: &ThemePalette) {
             if field.has_focus() {
                 controls::take_keyboard(state);
             }
-            accept = field.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
+            accept = !draft.needs_review() && field.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
+            if draft.needs_review() && matches!(draft.mode, Mode::Expression | Mode::Log) {
+                ui.colored_label(p.warning_fg, "Disabled until you review and apply. Only enable code you trust.");
+                egui::ScrollArea::vertical()
+                    .id_salt(("review-breakpoint", draft.id, draft.line))
+                    .max_height(110.)
+                    .show(ui, |ui| {
+                        if let Some(path) = &draft.path {
+                            ui.add(egui::Label::new(path.display().to_string()).wrap());
+                        }
+                        ui.add(egui::Label::new(RichText::new(&draft.text).monospace()).wrap());
+                    });
+            }
         }
         let valid = draft.mode.validate(&draft.text);
         if let Err(error) = &valid {
@@ -65,7 +77,7 @@ pub(super) fn editor(state: &mut VsrAppState, ui: &mut Ui, p: &ThemePalette) {
             cancel = ui.button("Cancel").clicked();
         });
         if matches!(draft.mode, Mode::Expression | Mode::Log) {
-            ui.weak("The debugger evaluates expressions in the program.");
+            ui.weak("The debugger evaluates expressions in the program. Breakpoints are stored as plain text in your local profile.");
         }
     });
     if cancel || (ui.input(|i| i.key_pressed(Key::Escape)) && !ui.memory(|m| m.any_popup_open())) {
@@ -91,16 +103,19 @@ pub(super) fn list(state: &mut VsrAppState, ui: &mut Ui, p: &ThemePalette) {
         crate::actions::execute_command(state, ui.ctx(), "editor.debug.action.toggleBreakpoint");
     }
     if explorer_button(&mut bar, p, '\u{eac1}', "Remove All Breakpoints").clicked() {
-        for tab in &mut state.tabs {
-            if let TabContent::Editor(doc) = &mut tab.content {
-                doc.clear_breakpoints();
-            }
-        }
-        state.debug.breakpoints.draft = None;
-        state.sync_all_breakpoints();
+        state.clear_all_breakpoints();
     }
     if !open {
         return;
+    }
+    if let Some(warning) = state.debug.breakpoints.catalog.warning {
+        ui.colored_label(p.warning_fg, warning);
+    }
+    if state.debug.breakpoints.detached {
+        ui.colored_label(
+            p.warning_fg,
+            "Workspace changed. Restart debugging to use its breakpoints.",
+        );
     }
     let cursor = state
         .tabs
@@ -118,48 +133,65 @@ pub(super) fn list(state: &mut VsrAppState, ui: &mut Ui, p: &ThemePalette) {
             state.edit_breakpoint(index, line);
         }
     }
-    let (mut target, mut edit, mut remove) = (None, None, None);
+    #[derive(Clone, Copy)]
+    enum Action {
+        Open,
+        Edit,
+        Remove,
+    }
+    let mut choice = None;
     let mut empty = true;
-    for (index, tab) in state.tabs.iter().enumerate() {
-        let TabContent::Editor(doc) = &tab.content else { continue };
-        let issues = doc.path.as_ref().and_then(|path| state.debug.breakpoints.issues.get(path));
-        for (line, point) in doc.breakpoints.entries() {
+    let mut pending = false;
+    let mut rows = |index: Option<usize>,
+                    path: Option<&std::path::Path>,
+                    name: &str,
+                    points: &Breakpoints,
+                    changed: bool| {
+        let issues = path.and_then(|path| state.debug.breakpoints.issues.get(path));
+        for (line, point) in points.entries() {
             empty = false;
+            pending |= point.needs_review();
             let issue = issues.and_then(|issues| issues.get(&line));
             let kind = match point {
                 Breakpoint::Line => "Line",
                 Breakpoint::Condition(_) => "If",
                 Breakpoint::HitCount(_) => "Hit",
                 Breakpoint::Log(_) => "Log",
+                Breakpoint::PendingCondition(_) => "If off",
+                Breakpoint::PendingLog(_) => "Log off",
             };
-            let title = format!("{kind} {} · {}", line + 1, doc.display_name());
-            let path = doc
-                .path
-                .as_ref()
-                .map(|p| p.display().to_string())
-                .unwrap_or_else(|| doc.display_name());
-            let color = if issue.is_some() { p.warning_fg } else { p.side_bar_fg };
-            ui.push_id((tab.id, line), |ui| {
+            let status = if changed { "Changed" } else { kind };
+            let title = format!("{status} {} · {name}", line + 1);
+            let source = path.map(|p| p.display().to_string()).unwrap_or_else(|| name.to_owned());
+            let color = if changed || issue.is_some() || point.needs_review() {
+                p.warning_fg
+            } else {
+                p.side_bar_fg
+            };
+            ui.push_id((index, path, line), |ui| {
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = 3.;
+                    let mut select = |action| {
+                        choice = Some((action, index, path.map(std::path::Path::to_owned), line))
+                    };
                     let row =
                         Button::new(RichText::new(title).color(color)).frame(false).truncate();
                     let response = ui.add_sized([(ui.available_width() - 68.).max(20.), ROW], row);
                     if response
                         .on_hover_text(format!(
-                            "{path}:{}\n{}",
+                            "{source}:{}\n{}",
                             line + 1,
                             crate::state::breakpoints::description(point)
                         ))
                         .clicked()
                     {
-                        target = Some((tab.id, line));
+                        select(Action::Open);
                     }
                     if ui.small_button("Edit").on_hover_text("Edit Breakpoint").clicked() {
-                        edit = Some((index, line));
+                        select(Action::Edit);
                     }
                     if ui.small_button("×").on_hover_text("Remove Breakpoint").clicked() {
-                        remove = Some((index, line));
+                        select(Action::Remove);
                     }
                 });
                 if let Some(issue) = issue {
@@ -167,6 +199,36 @@ pub(super) fn list(state: &mut VsrAppState, ui: &mut Ui, p: &ThemePalette) {
                 }
             });
         }
+    };
+    for (index, tab) in state.tabs.iter().enumerate() {
+        let TabContent::Editor(doc) = &tab.content else { continue };
+        let changed = doc.path.as_ref().is_some_and(|path| {
+            state.conflict_states.contains_key(path)
+                || state
+                    .debug
+                    .breakpoints
+                    .catalog
+                    .files
+                    .get(path)
+                    .is_some_and(|entry| entry.changed())
+        });
+        rows(Some(index), doc.path.as_deref(), &doc.display_name(), &doc.breakpoints, changed);
+    }
+    for (path, entry) in &state.debug.breakpoints.catalog.files {
+        if !entry.unbound() && state.has_breakpoint_editor(path) {
+            continue;
+        }
+        let name = path.file_name().unwrap_or(path.as_os_str()).to_string_lossy();
+        rows(None, Some(path), &name, &entry.points, entry.changed());
+    }
+    if pending {
+        ui.weak("Saved expressions are off. Choose Edit to review each one before debugging.");
+    }
+    if state.debug.breakpoints.catalog.files.values().any(|entry| entry.unbound()) {
+        ui.colored_label(
+            p.warning_fg,
+            "Source changed. Remove its saved markers to store new ones for this revision.",
+        );
     }
     if empty {
         super::super::panel_message(
@@ -174,25 +236,40 @@ pub(super) fn list(state: &mut VsrAppState, ui: &mut Ui, p: &ThemePalette) {
             "Click the gutter to toggle a breakpoint. Right-click to edit.",
         );
     }
-    if let Some((index, line)) = remove {
-        if let TabContent::Editor(doc) = &mut state.tabs[index].content {
-            let draft = &mut state.debug.breakpoints.draft;
-            if draft.as_ref().is_some_and(|d| d.id == doc.id && d.line == line) {
-                *draft = None;
-            }
-            doc.breakpoints.remove(&line);
-            if let Some(path) = doc.path.clone() {
-                state.sync_breakpoints_for_file(&path);
+    let Some((action, index, path, line)) = choice else { return };
+    let index = if let Some(index) = index {
+        index
+    } else if let Some(path) = path {
+        if matches!(action, Action::Remove) {
+            state.remove_saved_breakpoint(&path, line);
+            return;
+        }
+        let Some(index) = state.open_saved_breakpoint(&path, line) else { return };
+        index
+    } else {
+        return;
+    };
+    match action {
+        Action::Remove => {
+            if let TabContent::Editor(doc) = &mut state.tabs[index].content {
+                let draft = &mut state.debug.breakpoints.draft;
+                if draft.as_ref().is_some_and(|d| d.id == doc.id && d.line == line) {
+                    *draft = None;
+                }
+                doc.breakpoints.remove(&line);
+                if let Some(path) = doc.path.clone() {
+                    state.sync_breakpoints_for_file(&path);
+                }
             }
         }
-    } else if let Some((index, line)) = edit {
-        state.edit_breakpoint(index, line);
-    } else if let Some((id, line)) = target {
-        state.invalidate_snippet_session();
-        state.select_tab(id);
-        if let Some(doc) = state.active_doc_mut() {
-            doc.set_cursor_position(vsr_core::Position { line, character: 0 });
-            doc.scroll.first_visible_line = line.saturating_sub(5);
+        Action::Edit => state.edit_breakpoint(index, line),
+        Action::Open => {
+            state.invalidate_snippet_session();
+            state.select_tab(state.tabs[index].id);
+            if let Some(doc) = state.active_doc_mut() {
+                doc.set_cursor_position(vsr_core::Position { line, character: 0 });
+                doc.scroll.first_visible_line = line.saturating_sub(5);
+            }
         }
     }
 }

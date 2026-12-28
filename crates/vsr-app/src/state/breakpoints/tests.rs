@@ -3,6 +3,8 @@ use std::fs;
 use std::time::{Duration, Instant};
 use vsr_lsp::{DapLaunchConfig, DapState};
 
+mod persistence;
+
 fn app(base: &Path) -> VsrAppState {
     let paths = vsr_core::AppPaths::from_root_dirs(
         base.join("config"),
@@ -16,7 +18,7 @@ fn app(base: &Path) -> VsrAppState {
 fn empty_or_invalid_input_never_creates_a_plain_breakpoint() {
     let oversized = "字".repeat(683);
     for mode in [Mode::HitCount, Mode::Log, Mode::Expression] {
-        for value in ["", "  ", "a\nb", "a\0b", oversized.as_str()] {
+        for value in ["", "  ", "a\nb", "a\0b", "a\u{2028}b", "x\u{202e}y", oversized.as_str()] {
             assert!(mode.validate(value).is_err());
         }
     }

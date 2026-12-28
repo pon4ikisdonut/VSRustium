@@ -109,7 +109,11 @@ impl VsrAppState {
         self.file_snapshots.insert(path.clone(), snapshot);
         self.conflict_states.remove(&path);
         if moving {
+            self.debug.breakpoints.catalog.forget(&path);
             if let Some(previous) = doc.path.replace(path.clone()) {
+                self.debug.breakpoints.catalog.forget(&previous);
+                doc.breakpoints.require_review();
+                doc.history.review_hidden_breakpoints();
                 self.lsp_host.did_close(&previous, doc.language);
                 self.pending_lsp_requests.retain(|_, request| request.path != previous);
                 self.file_snapshots.remove(&previous);
@@ -127,6 +131,7 @@ impl VsrAppState {
             let name = doc.display_name();
             self.toast(NotificationLevel::Info, format!("Saved {name}"));
         }
+        self.sync_breakpoints_for_file(&path);
         crate::keybindings::reload_if_needed(self, &path);
         self.spawn_git_status();
         self.spawn_git_gutter(&path);

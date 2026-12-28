@@ -68,7 +68,7 @@ fn overlaps(path: &Path, target: &Path) -> bool {
         })
 }
 
-fn remap(path: &Path, from: &Path, to: &Path) -> Option<PathBuf> {
+pub(super) fn remap(path: &Path, from: &Path, to: &Path) -> Option<PathBuf> {
     let suffix = path.strip_prefix(from).ok()?;
     Some(if suffix.as_os_str().is_empty() { to.to_owned() } else { to.join(suffix) })
 }
@@ -161,6 +161,8 @@ impl VsrAppState {
         if language_changed {
             self.highlighter.remove_document(doc.id);
             doc.language = language;
+            doc.breakpoints.require_review();
+            doc.history.review_hidden_breakpoints();
         }
         doc.set_diagnostics(Vec::new());
         doc.git_markers.clear();
@@ -197,7 +199,7 @@ impl VsrAppState {
                 *path = new;
             }
         }
-        self.sync_all_breakpoints();
+        self.rename_breakpoints(from, to);
         self.invalidate_folder_results();
         if let (Some(tree), Some(parent)) = (&mut self.file_tree, from.parent()) {
             // Expanded rows are ordered parent before child.
