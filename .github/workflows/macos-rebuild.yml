@@ -1,0 +1,49 @@
+name: Rebuild macOS packages from a release tag
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Existing version tag (vX.Y.Z)
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  package:
+    runs-on: macos-15-intel
+    strategy:
+      fail-fast: false
+      matrix:
+        target: [x86_64-apple-darwin, aarch64-apple-darwin]
+    env:
+      TARGET: ${{ matrix.target }}
+      TAG: ${{ inputs.tag }}
+    steps:
+      - name: Validate tag name
+        run: '[[ "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]'
+      - uses: actions/checkout@v7
+        with:
+          ref: refs/tags/${{ inputs.tag }}
+          persist-credentials: false
+      - name: Identify release source
+        run: |
+          echo "VERSION=${TAG#v}" >> "$GITHUB_ENV"
+          echo "REVISION=$(git rev-parse HEAD)" >> "$GITHUB_ENV"
+          git log -1 --oneline
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.target }}
+      - run: cargo build --locked --release -p vsr-app --target "$TARGET"
+      - run: bash scripts/package-macos.sh "$TARGET"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: vsrustium-${{ env.VERSION }}-${{ matrix.target }}-${{ env.REVISION }}
+          path: target/macos/*/*.zip*
+          if-no-files-found: error
+          compression-level: 0
