@@ -13,6 +13,10 @@ fn project() -> Result<(tempfile::TempDir, PathBuf, VsrAppState)> {
     let root = base.join("workspace");
     fs::create_dir(&root)?;
     state.workspace_root = Some(root.clone());
+    // Install the same document routes as a real folder switch without
+    // starting watchers or granting permission to run local servers.
+    state.folders = vec![(root.clone(), "workspace".into())];
+    state.reset_lsp_folders();
     Ok((dir, root, state))
 }
 
