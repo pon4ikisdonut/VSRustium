@@ -558,7 +558,7 @@ fn fuzzy_score(candidate: &str, query_lower: &str) -> Option<i64> {
     let file_name_start = cand_lower.rfind('/').map_or(0, |i| i + 1);
     let mut score = 0i64;
     let mut search_from = 0usize;
-    let mut prev_match_idx: Option<usize> = None;
+    let mut prev_match_end = None;
 
     for qch in query_lower.chars() {
         let slice = &cand_lower[search_from..];
@@ -577,12 +577,12 @@ fn fuzzy_score(candidate: &str, query_lower: &str) -> Option<i64> {
                 score += 12;
             }
         }
-        if prev_match_idx.is_some_and(|p| abs_idx == p + 1) {
+        if prev_match_end == Some(abs_idx) {
             score += 14;
         }
 
-        prev_match_idx = Some(abs_idx);
         search_from = abs_idx + qch.len_utf8();
+        prev_match_end = Some(search_from);
     }
 
     // Prefer shorter relative paths slightly on ties.

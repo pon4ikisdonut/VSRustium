@@ -268,7 +268,9 @@ impl GitService {
             {
                 let st = self.status(repo_root).await?;
                 let rel_str = rel_path.to_string_lossy();
-                let is_untracked = st.untracked.iter().any(|c| c.path == rel_str.as_ref());
+                #[cfg(windows)]
+                let rel_str = rel_str.replace('\\', "/");
+                let is_untracked = st.untracked.iter().any(|c| c.path == rel_str);
                 if is_untracked {
                     let full = repo_root.join(rel_path);
                     if full.is_file() {
@@ -536,6 +538,8 @@ fn is_unborn_head_error(stderr: &str) -> bool {
         || lower.contains("invalid reference: head")
         || lower.contains("invalid reference: 'head'")
         || lower.contains("ambiguous argument 'head'")
+        || lower.contains("no such ref: head")
+        || lower.contains("no such ref: 'head'")
         || lower.contains("unknown revision")
 }
 

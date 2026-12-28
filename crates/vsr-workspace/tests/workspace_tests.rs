@@ -1,6 +1,6 @@
 use std::collections::BTreeMap;
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::thread;
@@ -268,10 +268,13 @@ fn recent_workspaces_persist_pin_prune_and_recover() {
 #[tokio::test]
 async fn workspace_watcher_emits_debounced_events() {
     let dir = TempDir::new().expect("tempdir");
+    let root = dir.path().join("target").join("project");
+    fs::create_dir_all(root.join("node_modules")).unwrap();
     let mut watcher =
-        WorkspaceWatcher::start(dir.path(), Duration::from_millis(80)).expect("start watcher");
+        WorkspaceWatcher::start(&root, Duration::from_millis(80)).expect("start watcher");
 
-    let target = dir.path().join("watched.txt");
+    let target = root.join("watched.txt");
+    fs::write(root.join("node_modules").join("ignored.txt"), "dependency").unwrap();
     fs::write(&target, "hello watcher").expect("write watched");
 
     let batch = tokio::time::timeout(Duration::from_secs(3), watcher.recv())
@@ -283,6 +286,9 @@ async fn workspace_watcher_emits_debounced_events() {
         ev.path.file_name() == target.file_name()
             && matches!(ev.kind, WatchEventKind::Created | WatchEventKind::Modified)
     }));
+    assert!(batch
+        .iter()
+        .all(|ev| ev.path.file_name() != Some(std::ffi::OsStr::new("ignored.txt"))));
 }
 
 #[test]
@@ -345,13 +351,76 @@ fn file_snapshot_detects_external_changes_and_deletions() {
 
 #[test]
 fn watcher_ignores_git_objects_target_and_node_modules() {
-    assert!(should_ignore_watch_path(Path::new("/repo/.git/objects/ab/1234")));
-    assert!(should_ignore_watch_path(Path::new("/repo/.git/index.lock")));
-    assert!(should_ignore_watch_path(Path::new("/repo/target/debug/app")));
-    assert!(should_ignore_watch_path(Path::new("/repo/node_modules/pkg/index.js")));
-    assert!(!should_ignore_watch_path(Path::new("/repo/src/main.rs")));
-    assert!(!should_ignore_watch_path(Path::new("/repo/.git/HEAD")));
-    assert!(!should_ignore_watch_path(Path::new("/repo/src/target.rs")));
+    assert!(should_ignore_watch_path(Path::new(".git/objects/ab/1234")));
+    assert!(should_ignore_watch_path(Path::new(".git/index.lock")));
+    assert!(should_ignore_watch_path(Path::new("target/debug/app")));
+    assert!(should_ignore_watch_path(Path::new("node_modules/pkg/index.js")));
+    assert!(!should_ignore_watch_path(Path::new("src/main.rs")));
+    assert!(!should_ignore_watch_path(Path::new(".git/HEAD")));
+    assert!(!should_ignore_watch_path(Path::new("src/target.rs")));
+}
+
+#[test]
+fn fuzzy_ranking_rewards_adjacent_multibyte_characters() {
+    let files = [PathBuf::from("яxзык"), PathBuf::from("языxк")];
+    let matches = fuzzy_filter_files(&files, Path::new(""), "яз", 2);
+    assert_eq!(matches.len(), 2);
+    assert_eq!(matches[0].path, files[1]);
+    assert_eq!(matches[0].score, matches[1].score + 14);
+}
+
+#[cfg(unix)]
+#[test]
+fn dangling_symlinks_count_as_existing_entries() {
+    use std::os::unix::fs::symlink;
+
+    let dir = TempDir::new().unwrap();
+    let from = dir.path().join("from");
+    let to = dir.path().join("to");
+    symlink("first-missing", &from).unwrap();
+    symlink("second-missing", &to).unwrap();
+    assert!(matches!(create_dir(&to), Err(WorkspaceError::AlreadyExists(path)) if path == to));
+    assert!(matches!(
+        rename_entry(&from, &to, false),
+        Err(WorkspaceError::AlreadyExists(path)) if path == to
+    ));
+    assert_eq!(fs::read_link(&to).unwrap(), Path::new("second-missing"));
+    assert!(rename_entry(&from, &to, true).is_ok());
+    assert_eq!(fs::read_link(&to).unwrap(), Path::new("first-missing"));
+}
+
+#[cfg(unix)]
+#[test]
+fn coordination_lock_directory_and_file_are_private() {
+    use std::os::unix::fs::MetadataExt;
+
+    if let Some(target) = std::env::var_os("VSR_WORKSPACE_CHECK_LOCK_TARGET") {
+        let lock = coordination_lock_path(Path::new(&target));
+        assert!(matches!(
+            FileLockGuard::try_lock_exclusive(&lock),
+            Err(WorkspaceError::FileLocked(_))
+        ));
+        return;
+    }
+
+    let dir = TempDir::new().unwrap();
+    let target = dir.path().join("file");
+    let lock = coordination_lock_path(&target);
+    let _guard = FileLockGuard::lock_exclusive(&lock).unwrap();
+    let lock_dir = fs::symlink_metadata(lock.parent().unwrap()).unwrap();
+    let lock_file = fs::symlink_metadata(&lock).unwrap();
+    assert!(lock_dir.is_dir());
+    assert!(lock_file.is_file());
+    assert_eq!(lock_dir.uid(), lock_file.uid());
+    assert_eq!(lock_dir.mode() & 0o077, 0);
+    assert_eq!(lock_file.mode() & 0o077, 0);
+    let status = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", "coordination_lock_directory_and_file_are_private"])
+        .env("VSR_WORKSPACE_CHECK_LOCK_TARGET", &target)
+        .env("XDG_CACHE_HOME", dir.path().join("other-cache"))
+        .status()
+        .unwrap();
+    assert!(status.success());
 }
 
 #[test]

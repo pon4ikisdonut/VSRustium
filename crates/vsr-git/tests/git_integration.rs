@@ -134,6 +134,49 @@ index 1111111..2222222 100644
 }
 
 #[test]
+fn diff_hunks_exclude_headers_for_the_next_file() {
+    let raw = "\
+diff --git a/demo.rs b/demo.rs
+--- a/demo.rs
++++ /dev/null
+@@ -1 +0,0 @@
+-old
+diff --git a/demo.rs b/demo.rs
+--- /dev/null
++++ b/demo.rs
+@@ -0,0 +1 @@
++new
+";
+    let parsed = parse_unified_diff(raw, "demo.rs", false);
+    assert_eq!(parsed.hunks.len(), 2);
+    assert_eq!(parsed.hunks[0].lines.len(), 1);
+    assert_eq!(parsed.hunks[0].lines[0].content, "old");
+    assert_eq!(parsed.hunks[1].lines.len(), 1);
+    assert_eq!(parsed.hunks[1].lines[0].content, "new");
+}
+
+#[tokio::test]
+async fn blame_on_unborn_head_is_empty() {
+    let repo = init_temp_repo();
+    let file = Path::new("pending.rs");
+    fs::write(repo.path().join(file), "fn pending() {}\n").unwrap();
+    stage(repo.path(), file).await.unwrap();
+    assert!(blame(repo.path(), file).await.unwrap().is_empty());
+}
+
+#[cfg(windows)]
+#[tokio::test]
+async fn discard_nested_untracked_file_with_backslash() {
+    let repo = init_temp_repo();
+    let root = repo.path();
+    let rel = Path::new(r"sub\new.rs");
+    fs::create_dir(root.join("sub")).unwrap();
+    fs::write(root.join(rel), "fn pending() {}\n").unwrap();
+    discard_changes(root, rel).await.unwrap();
+    assert!(!root.join(rel).exists());
+}
+
+#[test]
 fn parse_log_and_branches_outputs() {
     let log_raw = b"abcdef1234567890\x1fabcdef1\x1fAlice\x1falice@example.com\x1f1700000000\x1ffeat: add parser | unicode \xf0\x9f\x9a\x80\x1e\n";
     let commits = parse_log_output(log_raw);

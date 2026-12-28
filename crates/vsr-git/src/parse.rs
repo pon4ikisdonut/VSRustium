@@ -209,6 +209,12 @@ pub fn parse_unified_diff(raw: &str, path: &str, staged: bool) -> FileDiff {
     let mut new_line = 0usize;
 
     for line in raw.lines() {
+        if line.starts_with("diff --git ") {
+            if let Some(hunk) = current.take() {
+                hunks.push(hunk);
+            }
+            continue;
+        }
         if line.starts_with("@@ ") {
             if let Some(hunk) = current.take() {
                 hunks.push(hunk);
