@@ -173,17 +173,43 @@ fn concurrent_profile_saves_keep_the_losing_draft_dirty() -> anyhow::Result<()> 
         std::thread::spawn(move || {
             let mut state = window(paths).unwrap();
             let id = state.open_file(&path).unwrap();
+            let baseline = state.file_snapshots[&path];
             state.active_doc_mut().unwrap().insert_text(label);
-            ready.send(()).unwrap();
-            other.recv_timeout(Duration::from_secs(30)).unwrap();
+            ready.send(None).unwrap();
+            assert_eq!(other.recv_timeout(Duration::from_secs(30)).unwrap(), None);
             let saved = state.save_tab_inner(id, false);
+            // A failed attempt alone does not establish that the other window
+            // has committed. Require exactly one first-attempt winner before
+            // testing a retry against the newer on-disk revision.
+            ready.send(Some(saved)).unwrap();
+            let other_saved = other.recv_timeout(Duration::from_secs(30)).unwrap().unwrap();
+            assert_ne!(
+                saved,
+                other_saved,
+                "first save in {label}: {:?}",
+                state.status_toast.as_ref().map(|toast| &toast.message)
+            );
             let doc = state.active_doc().unwrap();
             assert_eq!(doc.is_dirty(), !saved);
             assert_eq!(doc.buffer.text(), format!("{label}base"));
             if !saved {
-                // Even if the first attempt hit the live lock, a retry must
-                // compare with the old baseline and refuse the newer bytes.
+                assert_eq!(state.file_snapshots[&path], baseline);
+                let busy = vsr_workspace::WorkspaceError::FileLocked(path.clone());
+                let message = &state.status_toast.as_ref().unwrap().message;
+                assert!(
+                    message == &format!("Save failed: {busy}")
+                        || matches!(state.conflict_state(&path), Some(ConflictState::Modified(_))),
+                    "unexpected first failure for {label}: {message}"
+                );
+                let winner = fs::read(&path).unwrap();
+                assert_ne!(winner, b"base");
                 assert!(!state.save_tab(id));
+                assert!(matches!(state.conflict_state(&path), Some(ConflictState::Modified(_))));
+                let doc = state.active_doc().unwrap();
+                assert!(doc.is_dirty());
+                assert_eq!(doc.buffer.text(), format!("{label}base"));
+                assert_eq!(state.file_snapshots[&path], baseline);
+                assert_eq!(fs::read(&path).unwrap(), winner);
             }
             (saved, label)
         })

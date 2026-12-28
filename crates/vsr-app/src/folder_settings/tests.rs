@@ -132,14 +132,24 @@ fn unsaved_workspace_never_promotes_first_root_and_reloads_one_folder() -> Resul
 }
 
 fn finish_scans(state: &mut VsrAppState) {
-    for _ in 0..500 {
+    // Applying a preview can include multiple fsyncs before the next index
+    // update. Wait for the actual completion flags, including on slow disks.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    loop {
         state.drain_async_messages();
         if !state.search.running && !state.search.replace_running && !state.file_index.is_empty() {
             return;
         }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "Workspace scan timed out (search={}, preview or apply={}, apply={}, indexed={})",
+            state.search.running,
+            state.search.replace_running,
+            state.search.replace_apply_running,
+            state.file_index.len()
+        );
         std::thread::sleep(std::time::Duration::from_millis(10));
     }
-    panic!("Workspace scans did not complete");
 }
 
 #[test]
