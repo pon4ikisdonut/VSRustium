@@ -306,6 +306,12 @@ pub fn builtin_commands() -> Vec<CommandDescriptor> {
         cmd!("remote.ssh.terminal", "New Terminal...", Some("Remote-SSH"), None),
         #[cfg(target_os = "linux")]
         cmd!("remote.ssh.folder", "Open Remote Folder...", Some("Remote-SSH"), None),
+        cmd!(
+            "workbench.action.languageServerTrust",
+            "Manage Language Server Trust",
+            Some("Workspace"),
+            None
+        ),
         cmd!("git.openMergeEditor", "Open Merge Editor", Some("Git"), None),
         cmd!("editor.emmet.action.expandAbbreviation", "Expand Abbreviation", Some("Emmet"), None),
         // Run and Debug

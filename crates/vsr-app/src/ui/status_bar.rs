@@ -221,7 +221,15 @@ pub fn show(state: &mut VsrAppState, ui: &mut Ui) {
     if err.clicked() || warn.clicked() {
         execute_command(state, ui.ctx(), "workbench.actions.view.problems");
     }
-    if let Some(server) = state.active_doc().and_then(|d| state.server_for_document(d)) {
+    if crate::lsp_host::trust::needs_review(state) {
+        let label = if left.available_width() > 380. { "LSP off" } else { "" };
+        if item(&mut left, Some('\u{ea75}'), label, fg)
+            .on_hover_text("Local language servers are off. Manage Language Server Trust…")
+            .clicked()
+        {
+            execute_command(state, ui.ctx(), "workbench.action.languageServerTrust");
+        }
+    } else if let Some(server) = state.active_doc().and_then(|d| state.server_for_document(d)) {
         let tooltip = match server {
             LspServerState::Running { server_name } => Some(server_name.as_str()),
             LspServerState::Starting => Some("Starting language server…"),

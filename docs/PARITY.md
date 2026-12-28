@@ -31,7 +31,7 @@ Use an isolated profile and disposable projects for these checks. [HANDOFF.md](.
 | Integrated terminals | 1 | Start a local shell, resize, split and close a PTY. | Terminal profile management and shell integration vary by platform. |
 | Theme switching | 1 | Preview a theme, cancel, then import a self-contained JSONC theme and reopen. | External icon packs and theme inheritance have limits. |
 | Settings and shortcuts | 1 | Edit one named folder's tab width and save a JSONC shortcut. Check that the other folder is unchanged. | Advanced conditions still use JSONC. Folder overrides have a fixed scope. |
-| Language intelligence | 0.5 | Open two Rust roots, change one buffer without saving, restart rust-analyzer and check the new session. | Features depend on the installed server. Full UTF-16 foreground tokens work up to 512 KiB. Other token modes and workspace edits are incomplete. |
+| Language intelligence | 0.5 | Open two Rust roots, approve local servers on dev, change one buffer without saving, restart rust-analyzer and check the new session. | Features depend on the installed server. Full UTF-16 foreground tokens work up to 512 KiB. Other token modes and workspace edits are incomplete. |
 | Debugging | 0.5 | Choose a folder-specific debugpy launch, break, watch an expression and step into another frame. | Local launches and selected Python launches in a Linux container. On dev, saved markers support local files up to 8 MiB and require review for expressions. Attach and compound launches remain open. |
 | Build tasks | 0.5 | Resolve a named folder, review a process task and rerun it after editing tasks.json. | Dependencies require the same file and sequence order. Local single-line matchers work on dev. Parallel tasks, background matching and custom shells remain incomplete. |
 | Conflict resolution | 0.5 | Edit a merge result, inspect diff3 base text when present and check for remaining markers. | Base comparisons require diff3 markers. Staging is separate. Non-text conflicts and custom marker lengths remain open. |
@@ -46,6 +46,8 @@ Use an isolated profile and disposable projects for these checks. [HANDOFF.md](.
 | Settings Sync | 0.5 | Export editor preferences to a new file, import selected keys into another profile, then reconcile a changed value. | Manual transfer of 13 editor keys through a folder the user synchronizes. No account, transport, background merge or shortcut sync. |
 
 ## Changes on dev since 0.2.1
+
+On development builds after 0.2.2, choose **Manage Language Server Trust** before checking language features. Include a second run with local servers off. Editing and syntax highlighting should still work.
 
 See the [unreleased changes](../CHANGELOG.md) for additions to the workflows above. The current score remains **13.5 out of 20**. Each partial workflow still has at least one important gap.
 

@@ -224,6 +224,8 @@ fn live_single_root_clangd_keeps_its_own_header_and_unsaved_buffer_after_restart
     doc.insert_text(
         "#include \"source.hpp\"\n// 😀\nint run() { return beta() + ONLY_IN_BETA; }\n",
     );
+    assert!(state.lsp_host.sessions.is_empty());
+    crate::lsp_host::trust::approve(&mut state);
     let ready = |app: &VsrAppState| {
         app.lsp_host.document_client(&first, lang).is_some()
             && app.lsp_host.document_client(&second, lang).is_some()

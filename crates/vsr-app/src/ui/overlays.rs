@@ -71,6 +71,9 @@ pub fn show(state: &mut VsrAppState, ctx: &Context) {
         Overlay::Marketplace => crate::marketplace::show(state, ctx),
         Overlay::Testing => crate::testing::show(state, ctx),
         Overlay::Containers => crate::containers::show(state, ctx),
+        Overlay::LanguageTrust { generation } => {
+            crate::lsp_host::trust::show(state, ctx, generation)
+        }
         Overlay::Profiles => crate::profiles::show(state, ctx),
         Overlay::Notebook => crate::notebook::show(state, ctx),
         Overlay::RemoteSsh => crate::remote::show(state, ctx),

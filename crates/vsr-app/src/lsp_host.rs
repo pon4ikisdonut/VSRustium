@@ -19,6 +19,7 @@ use crate::state::{AsyncMessage, TabContent, VsrAppState};
 
 mod container;
 mod routing;
+pub(crate) mod trust;
 use routing::{Routes, ServerKey};
 pub(crate) mod semantic;
 #[cfg(test)]
@@ -75,6 +76,8 @@ pub struct LspHost {
     clients: HashMap<ServerKey, Arc<LspClient>>,
     sessions: HashMap<ServerKey, Arc<()>>,
     routes: Routes,
+    local_trusted: bool,
+    review_generation: u64,
     documents: HashMap<PathBuf, LanguageId>,
     // A failed or detached container session must not start a local process.
     // Keep this preference in this window, scoped to one canonical root.
@@ -123,6 +126,8 @@ impl LspHost {
             clients: HashMap::new(),
             sessions: HashMap::new(),
             routes: Routes::default(),
+            local_trusted: false,
+            review_generation: 0,
             documents: HashMap::new(),
             container_languages: HashMap::new(),
             semantic: semantic::Cache::default(),
@@ -149,6 +154,8 @@ impl LspHost {
     pub fn set_workspace_root(&mut self, root: PathBuf) {
         if self.root_path.as_ref() != Some(&root) {
             self.shutdown_all();
+            self.local_trusted = false;
+            self.review_generation = self.review_generation.wrapping_add(1);
             self.folders.clear();
             self.routes = Routes::default();
             self.root_path = Some(root);
@@ -162,6 +169,12 @@ impl LspHost {
         if self.folders == next && self.root_path.as_ref() == root {
             return false;
         }
+        // A label change restarts the server but does not expand its scope.
+        // Compare native paths, never URI strings or display labels.
+        if !self.routes.same_roots(folders) {
+            self.local_trusted = false;
+        }
+        self.review_generation = self.review_generation.wrapping_add(1);
         self.shutdown_all();
         self.root_path = root.cloned();
         self.folders = next;
@@ -250,7 +263,9 @@ impl LspHost {
         container: Option<crate::containers::language::Launch>,
     ) {
         let (lang, slot) = key;
-        if self.sessions.contains_key(&key) {
+        // Both the primary server and every negotiated fallback pass here.
+        // Docker uses a separate review of its exact target and command.
+        if (container.is_none() && !self.local_trusted) || self.sessions.contains_key(&key) {
             return;
         }
         let Some(spec) = default_server_for_language(lang) else {
@@ -372,6 +387,10 @@ impl LspHost {
         content: impl FnOnce() -> String,
     ) {
         self.semantic.remove_path(path);
+        if !self.in_workspace(path) {
+            self.documents.remove(path);
+            return;
+        }
         self.documents.insert(path.to_owned(), lang);
         self.ensure_secondary(path, lang);
         let Some(client) = self.document_client(path, lang) else {
@@ -840,7 +859,7 @@ impl VsrAppState {
 }
 
 fn no_running_server_message() -> String {
-    "No running LSP server for this language".to_owned()
+    "No running LSP server for this language. Check Manage Language Server Trust in the Command Palette.".to_owned()
 }
 
 /// Converts an editor (Unicode scalar) position to the UTF-16 position expected

@@ -81,6 +81,9 @@ pub enum Overlay {
     Profiles,
     Notebook,
     RemoteSsh,
+    LanguageTrust {
+        generation: u64,
+    },
     MergeEditor,
     LocalHistory,
     GoToLine,
@@ -1171,6 +1174,7 @@ impl VsrAppState {
         }
         self.file_index.clear();
         if self.workspace_file != file {
+            self.lsp_host.invalidate_workspace();
             self.saved_folders.clear();
         }
         crate::tasks::reset(self);

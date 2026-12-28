@@ -6,7 +6,7 @@ use std::fs;
 use std::time::{Duration, Instant};
 use vsr_core::{AppPaths, DiagnosticSeverity};
 
-fn workspace() -> (tempfile::TempDir, VsrAppState, PathBuf, PathBuf) {
+pub(super) fn workspace() -> (tempfile::TempDir, VsrAppState, PathBuf, PathBuf) {
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path().canonicalize().unwrap();
     let a = root.join("alpha");
@@ -442,6 +442,9 @@ fn live_rust_analyzer_reopens_unsaved_secondary_root_after_label_change() {
     let lang = LanguageId::Rust;
     let file = b.join("src/lib.rs");
     state.open_file(&file).unwrap();
+    assert!(state.lsp_host.sessions.is_empty());
+    assert!(super::trust::needs_review(&state));
+    super::trust::approve(&mut state);
     let check_symbol = |state: &mut VsrAppState, symbol: &str| {
         wait_for(state, |app| app.lsp_host.document_client(&file, lang).is_some());
         state.request_document_symbols().unwrap();

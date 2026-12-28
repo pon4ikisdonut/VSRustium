@@ -6,6 +6,8 @@ Use an absolute `VSRUSTIUM_USER_DATA_DIR` for isolated GUI and test runs on ever
 
 ## Issue fixes on dev
 
+**#35** — `lsp_host/trust.rs` keeps the local language server decision in memory. All process routes pass through `launch_at`. Changing membership or opening a different workspace requires a new review. Label changes alone preserve approval. Verify both shared rust-analyzer and per-folder clangd with unsaved edits. Docker uses its existing separate confirmation.
+
 This pass addresses [Issues #1–31](https://github.com/pon4ikisdonut/VSRustium/issues) from the review of dev. The fixes cover update deadlines and tag parsing, protocol queues and framing, PTY lifecycle, syntax caches, editor commands, Git paths, watchers and locks, LSP edits, debug watches, Open VSX curl resolution, Debian audits and POSIX container tasks. See Unreleased for user-visible changes.
 
 Unix coordination locks now use a private directory scoped to the effective user and independent of the active profile. Older binaries use another directory. Close older instances before editing the same files with the updated build. Test container execution on a running Docker host. The argument and configuration tests use fixtures and do not start an Alpine container.

@@ -4,6 +4,8 @@
 
 ### Workbench
 
+- Ask before starting any local language server. Limit the approval to the folders in this window. Stop the servers from the same review (#35).
+
 - Preserve the launching shell’s PATH in Windows terminals, including compiler directories added for the current session. Explicit task environment values still take precedence.
 - Show local task diagnostics for GCC, TypeScript and custom single-line matchers. Link Problems to source locations and clear stale task results after edits.
 - Display trees from approved local extensions. Load child items on demand and require confirmation for tree commands. Pass the host bridge over stdin and preserve Unicode line separators inside documents.

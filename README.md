@@ -261,6 +261,8 @@ Files over 512 KiB use viewport-based syntax highlighting and a sampled minimap.
 
 ## Language servers and debugging
 
+**Local servers start disabled on `dev` after 0.2.2.** Open a folder, select **LSP off** in the status bar or run **Manage Language Server Trust** in the Command Palette. Inspect the folder paths before choosing **Trust and Enable**. Servers can read unsaved files and run build scripts or plugins on your computer. **Keep Off** preserves ordinary editing and syntax highlighting. Use **Stop Local Servers** in the same dialog to revoke permission. The choice lasts for the current folders in this window. Adding or removing a folder, opening another workspace or restarting requires another review. Dev Container servers have a separate approval.
+
 VSRustium discovers these optional language servers on `PATH` and communicates over stdio.
 
 | Language | Executable |
@@ -271,7 +273,7 @@ VSRustium discovers these optional language servers on `PATH` and communicates o
 | Go | `gopls` |
 | C and C++ | `clangd` |
 
-Depending on the server, the editor supports diagnostics, hover, completion, parameter hints, definitions, references, rename, quick fixes, document symbols and formatting. Tree-sitter highlighting works independently of language servers. Each window shares one session per language across folders. Servers receive the list of workspace folders, but some index only the first. After a disconnect, the replacement session receives the current open buffers, including unsaved text. Stale responses from older sessions are ignored.
+Depending on the server, the editor supports diagnostics, hover, completion, parameter hints, definitions, references, rename, quick fixes, document symbols and formatting. Tree-sitter highlighting works independently of language servers. Servers that support workspace folders share a session. Other servers can run in up to eight folders per language. After a disconnect, the replacement session receives the current open buffers, including unsaved text. Stale responses from older sessions are ignored.
 
 For debugging, install `lldb-dap` or `debugpy-adapter` on `PATH`. In Run and Debug, enter a program manually or select a profile from each folder's `.vscode/launch.json` or the saved workspace's `launch` object. Press `F5`, review the resolved program, arguments, working directory and environment, then choose **Trust and Start**. A changed target needs a new review. Set breakpoints, step through code, inspect the stack and variables, or evaluate expressions in the Debug Console. Compound launches, attach and `preLaunchTask` remain unsupported.
 

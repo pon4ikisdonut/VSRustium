@@ -82,6 +82,8 @@ The goal is a fast native Rust editor for everyday use with familiar VS Code wor
 
 ## P2 — Daily use and remaining parity
 
+- [x] Start local language servers only after a workspace review. Test cancellation, changing roots, revocation and secondary servers.
+
 - [x] **Recovery** — guard writes against competing editors, save conflicts and a lost SSHFS mount. Retain drafts when disabling Hot Exit.
 - [ ] **Trust** — centralize per-folder trust and verify recovery across upgrades, crashes and network outages.
 - [x] **Editor** — add Sticky Scroll for the editor and Explorer and reduce the cost of Unicode input and file loading.

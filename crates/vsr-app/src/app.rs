@@ -162,6 +162,7 @@ impl VsrApp {
         if matches!(
             self.state.overlay,
             Overlay::MergeEditor
+                | Overlay::LanguageTrust { .. }
                 | Overlay::ConfirmWorkspace
                 | Overlay::RemoteSsh
                 | Overlay::Containers

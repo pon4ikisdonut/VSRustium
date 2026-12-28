@@ -28,6 +28,11 @@ impl Routes {
         }
     }
 
+    pub(super) fn same_roots(&self, folders: &[(PathBuf, String)]) -> bool {
+        self.slots.len() == folders.len()
+            && folders.iter().enumerate().all(|(i, (p, _))| self.slots.get(p) == Some(&i))
+    }
+
     pub(super) fn clear_sessions(&mut self) {
         self.split.clear();
         self.secondary.clear();
@@ -53,6 +58,14 @@ impl LspSession {
 }
 
 impl LspHost {
+    pub(super) fn in_workspace(&self, path: &Path) -> bool {
+        let Some(root) = self.root_path.as_ref() else { return false };
+        if self.routes.slots.is_empty() {
+            return path.starts_with(root);
+        }
+        path.ancestors().any(|dir| self.routes.slots.contains_key(dir))
+    }
+
     pub(super) fn session_at(&self, key: ServerKey) -> Option<LspSession> {
         let token = Arc::downgrade(self.sessions.get(&key)?);
         Some(LspSession { language: key.0, slot: key.1, token })
@@ -99,6 +112,9 @@ impl LspHost {
     }
 
     pub(crate) fn ensure_for(&mut self, path: &Path, lang: LanguageId) {
+        if !self.in_workspace(path) {
+            return;
+        }
         match self.routes.key(path, lang) {
             Some((_, 0)) => self.ensure_started(lang),
             Some(_) => self.ensure_secondary(path, lang),
