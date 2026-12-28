@@ -126,6 +126,19 @@ Profiles, selective settings sync, and a limited extension test adapter API are 
 
 On `dev`, periodic Hot Exit writes run in the background. The workbench keeps one recovery writer per window. Switching workspaces, disabling recovery or closing the app waits for any unfinished checkpoint. In a paired WSL2 run of the [input benchmark](scripts/measure-input.sh), 17 of 480 keystrokes took over 50 ms with foreground recovery. None crossed that threshold with the background writer. Median delay stayed near 9.5 ms. These figures include the X11 display and exclude physical monitor latency.
 
+<details>
+<summary>See the Git index comparison and a notebook plot</summary>
+
+**Merge Editor** shows the common ancestor from Git next to the current branch. Select **Base only** to keep the original text for this conflict.
+
+![Base and current lines compared in Merge Editor](docs/merge-index.png)
+
+**Jupyter Notebook** displays the output of a local Python kernel. Use **Apply Cell** and save the document to keep the chart.
+
+![A notebook cell with text and a PNG bar chart](docs/notebook-output.png)
+
+</details>
+
 ### New in 0.2.2
 
 This release merges all fixes and features developed since `v0.2.1` together with security hardening from the audit (PR #32). Download it from [VSRustium 0.2.2](https://github.com/pon4ikisdonut/VSRustium/releases/tag/v0.2.2).

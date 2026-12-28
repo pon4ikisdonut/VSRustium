@@ -232,6 +232,35 @@ fn hidden_user_drafts_and_dirty_shortcut_tabs_block_confirmation() -> Result<()>
 }
 
 #[test]
+fn review_distinguishes_selected_and_skipped_shortcuts() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let paths = base(temp.path())?;
+    fs::write(
+        paths.keybindings_path(),
+        r#"[{"key":"ctrl+alt+o","command":"workbench.action.quickOpen"},
+            {"key":"ctrl+alt+w","command":"external.not.installed"}]"#,
+    )?;
+    let parts = Parts { shortcuts: true, ..Default::default() };
+    let review = Review::load(&paths, request("Teal Desk", parts))?;
+    let out = Context::default().run(RawInput::default(), |ctx| {
+        egui::CentralPanel::default().show(ctx, |ui| {
+            review.draw(ui, true);
+        });
+    });
+    let labels: Vec<_> = out
+        .shapes
+        .iter()
+        .filter_map(|s| match &s.shape {
+            egui::Shape::Text(t) => Some(t.galley.text()),
+            _ => None,
+        })
+        .collect();
+    assert!(labels.iter().any(|text| text.ends_with("0 settings  ·  1 shortcut rule")));
+    assert!(labels.iter().any(|text| text.starts_with("Skipped 1 rule with ")));
+    Ok(())
+}
+
+#[test]
 fn narrow_picker_previews_before_creating_and_supports_back_and_cancel() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let paths = base(dir.path())?;

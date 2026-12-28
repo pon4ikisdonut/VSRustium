@@ -4,6 +4,17 @@ Updated **2026-12-28**. Repository [pon4ikisdonut/VSRustium](https://github.com/
 
 Use an absolute `VSRUSTIUM_USER_DATA_DIR` for isolated GUI and test runs on every platform. This cycle started from [8cc3c02](https://github.com/pon4ikisdonut/VSRustium/commit/8cc3c02) on `main`. The current development branch is `dev`. Check for concurrent upstream changes before integrating.
 
+## Desktop verification on dev
+
+[00dbcfb](https://github.com/pon4ikisdonut/VSRustium/actions/runs/52253280436) passed all ten jobs after retrying a macOS runner allocation. Local suites passed 805 tests on Windows GNU and 840 on Debian 12 under WSL2. The live GitHub release metadata and Open VSX checks also passed separately. The packaged Linux app started two independent clangd processes only after approval and stopped both when trust was revoked.
+
+On [500fcf9](https://github.com/pon4ikisdonut/VSRustium/actions/runs/52254396600), the Linux debug executable passed these X11 checks with isolated user data.
+
+- Opened a new profile in its own process. It copied the selected settings and one supported keybinding, skipped an unknown command and left the source files byte-for-byte unchanged.
+- Inspected both build steps before approval. The first step prepared the directory, the second created the program, and the program verified its working directory, arguments and environment under debugpy.
+- Loaded the common ancestor for two conflicts, changed a choice, undid it and saved the resolved file. Git still reported the same three unmerged index entries.
+- Ran a cell that emitted a PNG, interrupted a long-running cell, then read a variable from the same kernel in a third cell. The saved PNG matched the input bytes.
+
 ## Workbench changes after the issue fixes
 
 **Profile creation** — `profiles/template.rs` shares the 13 editor fields with manual sync. It stages the selected User files in one directory and checks the source again under the write lock. `publish_directory` refuses an existing target. Exercise the race between creators, dirty editors and a second process changing a source file. A process that ignores the app lock can still change a source after the final check. A crash can leave an unpublished temporary directory or a reserved data root.

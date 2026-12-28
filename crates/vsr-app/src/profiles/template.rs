@@ -119,6 +119,11 @@ fn read(path: &Path) -> Result<(Snapshot, Option<Vec<u8>>)> {
     Snapshot::read(path, PROFILE_LIMIT)
 }
 
+fn count_label(count: usize, item: &str) -> String {
+    let plural = if count == 1 { "" } else { "s" };
+    format!("{count} {item}{plural}")
+}
+
 impl Review {
     pub fn draw(&self, ui: &mut egui::Ui, idle: bool) -> Action {
         let contents = &self.contents;
@@ -126,16 +131,18 @@ impl Review {
         let shortcuts = contents.bindings.len();
         ui.label(egui::RichText::new(format!("Create “{}”", self.request.name)).strong().size(18.));
         ui.label(format!(
-            "From {}  ·  {settings} settings  ·  {shortcuts} shortcut rules",
-            self.source.profile_name()
+            "From {}  ·  {}  ·  {}",
+            self.source.profile_name(),
+            count_label(settings, "setting"),
+            count_label(shortcuts, "shortcut rule")
         ));
         if contents.custom_theme {
             ui.label("The custom theme stays here. The new profile uses Default Dark Modern.");
         }
         if contents.skipped > 0 {
             ui.label(format!(
-                "Skipped {} rules with extra fields or unsupported commands, keys or conditions.",
-                contents.skipped
+                "Skipped {} with extra fields or unsupported commands, keys or conditions.",
+                count_label(contents.skipped, "rule")
             ));
         }
         if self.request.parts.shortcuts && shortcuts == 0 {
