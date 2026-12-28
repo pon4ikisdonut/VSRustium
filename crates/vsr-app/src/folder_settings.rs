@@ -58,8 +58,8 @@ impl Scope {
         match self {
             Self::User => true,
             // Explicit allowlist: never let a repository or .code-workspace file
-            // override terminal.integrated.shell, update.mode, files.hotExit,
-            // workbench.localHistory.enabled, files.autoSave, or other security keys.
+            // override terminal.integrated.shell, update.mode,
+            // workbench.localHistory.enabled, or arbitrary unknown keys.
             Self::Workspace | Self::SavedWorkspace => {
                 Self::Folder.supports(key)
                     || matches!(
@@ -67,6 +67,9 @@ impl Scope {
                         "workbench.colorTheme"
                             | "workbench.iconTheme"
                             | "editor.fontFamily"
+                            | "files.autoSave"
+                            | "files.autoSaveDelay"
+                            | "files.hotExit"
                             | "files.defaultLanguage"
                             | "terminal.integrated.fontSize"
                             | "window.zoomLevel"

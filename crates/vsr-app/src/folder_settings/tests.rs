@@ -406,11 +406,12 @@ fn workspace_settings_block_shell_and_security_overrides() -> Result<()> {
     assert_eq!(state.settings.workbench_color_theme, "Default Light Modern");
     assert!(!Scope::Workspace.supports("terminal.integrated.shell"));
     assert!(!Scope::SavedWorkspace.supports("terminal.integrated.shell"));
-    assert!(!Scope::Workspace.supports("files.hotExit"));
-    assert!(!Scope::SavedWorkspace.supports("files.autoSave"));
     assert!(!Scope::Workspace.supports("workbench.localHistory.enabled"));
     assert!(!Scope::Workspace.supports("update.mode"));
     assert!(!Scope::SavedWorkspace.supports("update.mode"));
+    assert!(Scope::Workspace.supports("files.autoSave"));
+    assert!(Scope::Workspace.supports("files.autoSaveDelay"));
+    assert!(Scope::Workspace.supports("files.hotExit"));
     assert!(Scope::User.supports("terminal.integrated.shell"));
     Ok(())
 }
