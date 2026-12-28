@@ -77,6 +77,7 @@ The goal is a fast native Rust editor for everyday use with familiar VS Code wor
 | Extensions | [x] Explicit command activation for managed CommonJS packages | Review the exact command source, cancel host replacement and check command disposal. |
 | Extensions | [x] Native extension trees | Load provider children on demand, refresh by event, preserve expanded IDs and reject stale command actions. |
 | Extensions | [x] Review a managed package for the active document language | Open a file without running code, reject a stale review and activate a Node extension without dispatching a command. |
+| Extensions | [x] Review extension activation in the workbench | Test approval, cancellation, a changed module, an editor switch and returning to Test Explorer. |
 | Extensions | [ ] More activation events, multiple hosts and more APIs | Run a documented fixture set with independent activation, crash recovery and explicit trust. |
 | Containers | [x] Verified Docker lifecycle and container tasks | Exercise shell, task, test selection, stop, start, reconnect and rebuild with a disposable project. |
 | Containers | [x] Run a language server in a pinned Linux Dev Container | Confirm the command and verify an unsaved edit, URI mapping, diagnostics, invalidation and explicit host fallback. |

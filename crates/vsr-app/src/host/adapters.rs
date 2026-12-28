@@ -65,7 +65,7 @@ pub(crate) fn current(state: &VsrAppState, controller: &Arc<Controller>) -> bool
 }
 
 pub(crate) fn busy(state: &VsrAppState) -> bool {
-    state.host.checking.is_some() || state.host.pending.is_some()
+    state.host.busy()
 }
 
 pub(crate) fn submit(

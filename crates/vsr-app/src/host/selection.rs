@@ -67,15 +67,15 @@ pub(super) struct Selection {
 
 impl Selection {
     // Called from the worker under the shared installation lock.
-    pub(super) fn verify(&mut self, folder: &Path, owner: Option<&str>) -> Result<()> {
+    pub(super) fn verify(&self, folder: &Path, owner: Option<&str>) -> Result<()> {
         ensure!(
             folder == self.extension.path
                 && owner.is_some_and(|id| id.eq_ignore_ascii_case(&self.extension.id))
                 && read_manifest(folder)? == self.extension.manifest,
             "Selected package changed. Refresh Extensions and try again."
         );
-        if let Trigger::Language(doc) = &mut self.trigger {
-            doc.verify(&self.extension)?;
+        if let Trigger::Language(doc) = &self.trigger {
+            doc.verify()?;
         }
         Ok(())
     }

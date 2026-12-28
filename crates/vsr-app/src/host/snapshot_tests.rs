@@ -224,7 +224,7 @@ fn crossing_workspaces_aborts_preflight_and_oversized_input_is_not_sent() -> Res
     let mut state = isolated(dir.path())?;
     let (_tx, rx) = mpsc::channel();
     state.host.checking =
-        Some(Checking { workspace: Workspace::capture(&state), result: rx, next: Next::Review });
+        Some(Checking { target: review::Target::capture(&state), result: rx, next: Next::Review });
     state.workspace_root = Some(dir.path().to_path_buf());
     poll(&mut state, &egui::Context::default());
     assert!(state.host.checking.is_none() && state.host.process.is_none());

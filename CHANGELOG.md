@@ -6,6 +6,7 @@ The [workflow score](docs/PARITY.md) remains **67.5%**. The fixes improve existi
 
 ### Workbench
 
+- Review Node launches in the editor even when the desktop has no Zenity installation. Recheck approved files before replacing the current host.
 - Open History in Test Explorer to compare recent runs, search failures and revisit a recorded source line. The last eight runs stay in memory for the current workspace session.
 - Inspect local language servers in Manage Language Server Trust. Stop a server without open documents to free its slot while keeping the other servers and the current trust decision.
 - Activate an installed CommonJS extension for the active file’s language from the Extensions panel after reviewing the package and editor. Opening a document alone never starts the extension.

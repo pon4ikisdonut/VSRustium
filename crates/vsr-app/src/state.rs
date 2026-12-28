@@ -86,6 +86,7 @@ pub enum Overlay {
     LanguageTrust {
         generation: u64,
     },
+    ExtensionTrust,
     MergeEditor,
     LocalHistory,
     GoToLine,

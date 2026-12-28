@@ -44,12 +44,12 @@ fn install(state: &mut VsrAppState, name: &str, deps: &[&str]) -> Result<Install
     Ok(ext)
 }
 
-// Take the checked result without opening a native dialog. Only the opt-in
+// Take the checked result without opening a dialog. Only the opt-in
 // test below simulates explicit approval.
 fn check(state: &mut VsrAppState, command: &str) -> Result<Launch> {
     activate_command(state, "demo.main", command);
     let check = state.host.checking.take().context("Expected a background check")?;
-    ensure!(check.workspace.matches(state));
+    ensure!(check.target.matches(state));
     check.result.recv_timeout(Duration::from_secs(8))?
 }
 

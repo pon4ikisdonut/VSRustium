@@ -61,11 +61,11 @@ fn project(dir: &Path) -> Result<VsrAppState> {
     Ok(state)
 }
 
-// Intercept the request before the native dialog. Tests simulate the user's
-// Yes only when explicitly testing post-approval checks or the Node fixture.
+// Intercept the request before the review dialog. Tests simulate approval
+// only when explicitly testing post-approval checks or the Node fixture.
 fn checked(state: &mut VsrAppState, next: Next) -> Result<Launch> {
     let check = state.host.checking.take().context("Expected a background check")?;
-    ensure!(check.next == next && check.workspace.matches(state));
+    ensure!(check.next == next && check.target.matches(state));
     check.result.recv_timeout(Duration::from_secs(8))?
 }
 

@@ -3,6 +3,7 @@ pub(crate) mod adapters;
 mod on_command;
 pub(crate) mod on_language;
 mod process;
+pub(crate) mod review;
 mod selection;
 pub(crate) mod trees;
 
@@ -103,7 +104,7 @@ enum Next {
 }
 
 struct Checking {
-    workspace: Workspace,
+    target: review::Target,
     result: Receiver<Result<Launch>>,
     next: Next,
 }
@@ -153,6 +154,7 @@ pub(crate) struct Host {
     package_locks: Vec<PackageLock>,
     workspace: Option<Workspace>,
     checking: Option<Checking>,
+    review: Option<Box<review::Dialog>>,
     // The package that owns this host, never one of its dependencies.
     pub owner: Option<String>,
     pub commands: Vec<(String, String)>,
@@ -200,6 +202,7 @@ fn activation(folder: &Path) -> Result<(Value, ExtensionManifest)> {
 struct Launch {
     folder: PathBuf,
     request: Value,
+    source: review::Source,
     locks: Vec<PackageLock>,
     requires_code: bool,
     owner: Option<String>,
@@ -213,14 +216,15 @@ impl Launch {
         data: &Path,
         folder: PathBuf,
         scope: Option<&Scope>,
-        mut selection: Option<Selection>,
+        selection: Option<Selection>,
     ) -> Result<Self> {
         let mut locks: Vec<_> = lock_for_host(data, &folder)?.into_iter().collect();
         let owner = locks.first().map(|lock| lock.id.clone());
-        if let Some(selection) = &mut selection {
+        if let Some(selection) = &selection {
             selection.verify(&folder, owner.as_deref())?;
         }
         let (request, manifest) = activation(&folder)?;
+        let source = review::Source::capture(&folder, &request, &manifest, owner.is_some())?;
         ensure!(
             selection.as_ref().is_none_or(|s| s.extension.manifest == manifest),
             "Selected package changed during the check."
@@ -245,7 +249,7 @@ impl Launch {
             scope.check_host(data, &mut locks)?;
         }
         let requires_code = report.required.iter().any(|entry| entry.status == Status::Code);
-        Ok(Self { folder, request, locks, requires_code, owner, selection })
+        Ok(Self { folder, request, source, locks, requires_code, owner, selection })
     }
 
     fn description(&self, state: &VsrAppState) -> String {
@@ -266,42 +270,19 @@ impl Launch {
         )
     }
 
-    fn confirm(self, state: &mut VsrAppState) -> Result<()> {
-        let title = if let Some(selection) = &self.selection {
-            selection.check_current(state)?;
-            match selection.trigger {
-                Trigger::Command(_) => "Trust this extension and run the selected command?",
-                Trigger::Language(_) => "Trust and activate this extension for the active file?",
-            }
-        } else {
-            "Trust and run this extension?"
-        };
-        if rfd::MessageDialog::new()
-            .set_title(title)
-            .set_description(self.description(state))
-            .set_level(rfd::MessageLevel::Warning)
-            .set_buttons(rfd::MessageButtons::YesNo)
-            .show()
-            != rfd::MessageDialogResult::Yes
-        {
-            return Ok(());
-        }
-        self.approve(state)
-    }
-
     fn approve(self, state: &mut VsrAppState) -> Result<()> {
-        if !matches!(self.selection.as_ref().map(|s| &s.trigger), Some(Trigger::Language(_))) {
-            return self.start_approved(state);
+        // Files can change during review. Hold the original locks until
+        // the second worker has acquired its own and verified the launch.
+        let scope = Scope::capture(state).ok();
+        if let Some(selection) = &self.selection {
+            selection.check_current(state)?;
         }
-        // The native dialog can remain open while files change. Keep the
-        // original locks until the second worker has acquired and verified
-        // its own. Only an explicit Yes can schedule StartApproved.
-        let scope = Scope::capture(state).map_err(anyhow::Error::msg)?;
         let data = state.paths.data_dir.clone();
         schedule(state, Next::StartApproved, move || {
-            let checked = Self::prepare(&data, self.folder, Some(&scope), self.selection)?;
+            let checked = Self::prepare(&data, self.folder, scope.as_ref(), self.selection)?;
             ensure!(
                 self.request == checked.request
+                    && self.source == checked.source
                     && self.owner == checked.owner
                     && self.requires_code == checked.requires_code
                     && self
@@ -361,7 +342,7 @@ pub(crate) fn run_folder(state: &mut VsrAppState, folder: &Path) {
     begin(state, folder.to_path_buf(), None);
 }
 fn begin(state: &mut VsrAppState, folder: PathBuf, selection: Option<Selection>) {
-    if state.host.checking.is_some() || state.host.pending.is_some() {
+    if state.host.busy() {
         state.toast(NotificationLevel::Warning, "Extension host is busy. Try again shortly.");
         return;
     }
@@ -379,7 +360,8 @@ fn schedule(
 ) {
     let (tx, rx) = mpsc::channel();
     let repaint = state.repaint_cb.clone();
-    state.host.checking = Some(Checking { workspace: Workspace::capture(state), result: rx, next });
+    state.host.checking =
+        Some(Checking { target: review::Target::capture(state), result: rx, next });
     state.runtime.spawn_blocking(move || {
         if tx.send(job()).is_ok() {
             if let Some(wake) = repaint {
@@ -391,9 +373,12 @@ fn schedule(
 
 fn poll_launch(state: &mut VsrAppState, ctx: &egui::Context) {
     let Some(check) = &state.host.checking else { return };
-    if !check.workspace.matches(state) {
+    if !check.target.matches(state) {
         state.host.checking = None;
-        state.toast(NotificationLevel::Warning, "Workspace changed. Extension check cancelled.");
+        state.toast(
+            NotificationLevel::Warning,
+            "Editor, workspace or host changed. Extension check cancelled.",
+        );
         return;
     }
     let ready = match check.result.try_recv() {
@@ -407,7 +392,7 @@ fn poll_launch(state: &mut VsrAppState, ctx: &egui::Context) {
     let next = check.next;
     state.host.checking = None;
     if let Err(error) = ready.and_then(|launch| match next {
-        Next::Review => launch.confirm(state),
+        Next::Review => review::open(state, launch),
         Next::StartApproved => launch.start_approved(state),
     }) {
         state.toast(NotificationLevel::Error, format!("Cannot start Node extension: {error:#}"));
@@ -427,7 +412,8 @@ fn stop_if_workspace_changed(state: &mut VsrAppState) -> bool {
 /// The set of locks includes required dependencies, never optional pack members.
 pub(crate) fn before_disable(state: &mut VsrAppState, id: &str) {
     // A pending dependency walk may still be discovering the package being disabled.
-    let checking = state.host.checking.take().is_some();
+    let reviewing = review::dismiss(state);
+    let checking = state.host.checking.take().is_some() || reviewing;
     if state.host.package_locks.iter().any(|lock| lock.id.eq_ignore_ascii_case(id)) {
         state.host = Host::default();
         state.toast(NotificationLevel::Info, format!("Stopped extension host using {id}"));
@@ -437,7 +423,8 @@ pub(crate) fn before_disable(state: &mut VsrAppState, id: &str) {
 }
 
 pub(crate) fn refresh_workspace(state: &mut VsrAppState) {
-    if state.host.checking.as_ref().is_some_and(|check| !check.workspace.matches(state)) {
+    review::cancel_if_stale(state);
+    if state.host.checking.as_ref().is_some_and(|check| !check.target.matches(state)) {
         state.host.checking = None;
     }
     if !stop_if_workspace_changed(state)
@@ -494,6 +481,10 @@ fn workspace_payload(state: &VsrAppState, request: &mut Value) -> Result<()> {
     Ok(())
 }
 impl Host {
+    fn busy(&self) -> bool {
+        self.pending.is_some() || self.checking.is_some() || self.review.is_some()
+    }
+
     fn send(&mut self, request: Value, pending: Pending) -> Result<()> {
         let process = self.process.as_ref().ok_or_else(|| anyhow::anyhow!("Extension stopped"))?;
         process.input.try_send(request).map_err(|_| anyhow::anyhow!("Host unavailable"))?;
@@ -503,7 +494,7 @@ impl Host {
     }
 }
 fn submit(state: &mut VsrAppState, request: Value) -> Result<()> {
-    ensure!(state.host.pending.is_none() && state.host.checking.is_none(), "Extension is busy");
+    ensure!(!state.host.busy(), "Extension is busy");
     let (request, pending) = payload(state, request, None)?;
     state.host.send(request, pending)
 }
@@ -532,11 +523,13 @@ pub(crate) fn poll(state: &mut VsrAppState, ctx: &egui::Context) {
     adapters::cancel_if_requested(state);
     if state.should_quit || ctx.input(|input| input.viewport().close_requested()) {
         state.host.checking = None;
+        review::dismiss(state);
         if state.host.pending.as_ref().is_some_and(|pending| pending.after_activation.is_some()) {
             state.host = Host::default();
         }
         return;
     }
+    review::cancel_if_stale(state);
     poll_launch(state, ctx);
     if let Some(catalog) = state.host.process.as_ref().and_then(Process::take_changes) {
         if let Err(error) = state.host.trees.update(catalog) {

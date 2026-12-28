@@ -5,7 +5,6 @@ use super::{
     selection::{eligible, Selection, Trigger},
     EditTarget, Scope, VsrAppState, Workspace, MAX_EDITOR_BYTES,
 };
-use crate::install::{read_folder, FolderIdentity};
 use anyhow::{ensure, Context, Result};
 use serde_json::Value;
 use std::{
@@ -74,7 +73,7 @@ pub(crate) fn offers(state: &VsrAppState) -> BTreeMap<&Path, Offer<'_>> {
 }
 
 pub(crate) fn busy(state: &VsrAppState) -> bool {
-    state.host.checking.is_some() || state.host.pending.is_some()
+    state.host.busy()
 }
 
 pub(crate) fn activate(state: &mut VsrAppState, package: &str, language: LanguageId) {
@@ -96,7 +95,6 @@ pub(crate) fn activate(state: &mut VsrAppState, package: &str, language: Languag
         workspace: Workspace::capture(state),
         owner: state.host.owner.clone(),
         process: state.host.process.as_ref().map(|p| p.child.id()),
-        identity: None,
     };
     let selection = Selection {
         extension: offer.extension.clone(),
@@ -114,7 +112,6 @@ pub(super) struct Document {
     workspace: Workspace,
     owner: Option<String>,
     process: Option<u32>,
-    identity: Option<FolderIdentity>,
 }
 
 impl fmt::Debug for Document {
@@ -153,17 +150,7 @@ impl Document {
         Ok(())
     }
 
-    // Shared locks exclude package edits made in another VSRustium window.
-    // Recheck manual filesystem edits too, including a changed local module
-    // with an unchanged package.json, before using an approved request.
-    pub(super) fn verify(&mut self, extension: &InstalledExtension) -> Result<()> {
-        let (manifest, identity) = read_folder(&extension.path)?;
-        ensure!(
-            manifest == extension.manifest
-                && self.identity.as_ref().is_none_or(|old| *old == identity),
-            "Extension files changed. Refresh Extensions and review activation again."
-        );
-        self.identity = Some(identity);
+    pub(super) fn verify(&self) -> Result<()> {
         ensure!(
             node_path(&self.folder.canonicalize()?)? == node_path(&self.folder)?
                 && node_path(&self.file.canonicalize()?)? == node_path(&self.file)?
