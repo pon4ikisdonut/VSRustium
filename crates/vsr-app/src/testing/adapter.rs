@@ -17,6 +17,7 @@ use serde_json::json;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::Instant;
 use tokio::sync::oneshot;
 
 #[derive(Default)]
@@ -79,6 +80,7 @@ pub(super) fn settings(ui: &mut Ui, state: &mut VsrAppState, model: &mut Explore
             provider: Provider::Extension,
             adapter: Binding { controller: Some(controller.clone()), ..Binding::default() },
             auto: super::auto::Auto::new(model.auto.enabled),
+            history: std::mem::take(&mut model.history),
             ..Explorer::new(model.root.clone())
         };
         publish_diagnostics(state, &model.tests);
@@ -127,6 +129,7 @@ pub(super) fn can_measure(model: &Explorer, state: &VsrAppState) -> bool {
 
 pub(crate) struct Job {
     review: Review,
+    started: Instant,
     result: oneshot::Sender<Report>,
     cancel: oneshot::Receiver<()>,
 }
@@ -153,11 +156,12 @@ impl Job {
             let parsed = response
                 .map_err(anyhow::Error::msg)
                 .and_then(|reply| self.review.validate(reply, || self.result.is_closed()));
-            let report = parsed.unwrap_or_else(|error| Report {
+            let mut report = parsed.unwrap_or_else(|error| Report {
                 status: "Could not run tests",
                 output: format!("Adapter error: {error:#}").chars().take(8192).collect(),
                 ..Report::default()
             });
+            report.elapsed = Some(self.started.elapsed());
             if self.result.send(report).is_ok() {
                 ctx.request_repaint();
             }
@@ -220,7 +224,8 @@ fn submit(model: &Explorer, state: &mut VsrAppState, action: Action) -> Result<P
     }
     let (cancel, signal) = oneshot::channel();
     let (tx, result) = oneshot::channel();
-    adapters::submit(state, controller, input, Job { review, result: tx, cancel: signal })?;
+    let job = Job { review, started: Instant::now(), result: tx, cancel: signal };
+    adapters::submit(state, controller, input, job)?;
     Ok(Pending { action, changed: false, result, cancel: Some(cancel) })
 }
 

@@ -33,6 +33,7 @@ pub(super) struct Runner {
 #[derive(Default)]
 pub(super) struct Report {
     pub status: &'static str,
+    pub elapsed: Option<std::time::Duration>,
     pub output: String,
     pub tests: Cases,
     pub incomplete: bool,
@@ -118,6 +119,7 @@ impl Runner {
     }
 
     pub async fn run(self, action: Action, mut cancel: oneshot::Receiver<()>) -> Report {
+        let started = std::time::Instant::now();
         let mut report = Report { status: "Finished", ..Report::default() };
         match self.run_inner(&action, &mut cancel, &mut report).await {
             Err(e) if e.kind() == io::ErrorKind::Interrupted => {
@@ -149,6 +151,7 @@ impl Runner {
                     .push_str("\nSome selected tests did not report a result. Discover again.\n");
             }
         }
+        report.elapsed = Some(started.elapsed());
         report
     }
 

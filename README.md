@@ -94,6 +94,8 @@ Profiles, selective settings sync, and a limited extension test adapter API are 
 
 ### In development after 0.2.2
 
+**Compare test runs** — After running tests, choose **History** in Test Explorer. Pick one of the last eight runs, search names or messages and filter failures. Choose a source location to open it in the active folder. Lines can move after edits. Counts cover the full report, with up to 1,024 saved details per run. History stays in memory across folder switches in the same workspace. Clear it from the panel or reopen the workspace.
+
 **Free a language server slot** — Run **Manage Language Server Trust** in the Command Palette. A server marked **Idle** has no open documents, including background tabs. Its own indexing may still be running. Use **Stop Idle** to free that slot without revoking trust. Reopening a matching file can restart the server. **Stop Local Servers** stops all local servers and revokes approval. Container sessions have separate controls.
 
 **Activate an extension for a language** — Open a local file, then go to **Extensions → Installed**. Select **Activate for Rust…** or the matching language under an enabled VSRustium-managed CommonJS package. Review the package, editor, workspace folder and any host replacement. Approving starts Node.js with your permissions, including access to files, the network and unsaved editor text. Activation does not invoke a command. Only exact `onLanguage` events for recognized languages qualify. Plain Text, files outside the workspace and buffers above 2 MiB are excluded. Save a multi-folder workspace first.

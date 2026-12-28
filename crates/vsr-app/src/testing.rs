@@ -4,6 +4,7 @@ mod auto;
 mod cargo;
 mod coverage;
 mod debug;
+mod history;
 mod runner;
 #[cfg(test)]
 mod tests;
@@ -15,7 +16,7 @@ pub(crate) use auto::Watch;
 use egui::{Button, Context, ScrollArea, Ui};
 use runner::{Report, Runner};
 use serde::Deserialize;
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use tokio::sync::oneshot;
@@ -256,7 +257,7 @@ struct Explorer {
     status: &'static str,
     output: String,
     lines: Vec<std::ops::Range<usize>>,
-    history: VecDeque<String>,
+    history: history::History,
     pending: Option<Pending>,
     auto: auto::Auto,
     debug_review: Option<debug::Review>,
@@ -287,10 +288,14 @@ impl Explorer {
     }
 
     fn reset_if_changed(&mut self, state: &mut VsrAppState) {
-        if state.active_root().map_or(!self.root.as_os_str().is_empty(), |root| *root != self.root)
+        if self.history.bind(state)
+            || state
+                .active_root()
+                .map_or(!self.root.as_os_str().is_empty(), |root| *root != self.root)
         {
             self.stop();
             let mut next = Self::new(state.active_root().cloned().unwrap_or_default());
+            next.history = std::mem::take(&mut self.history);
             next.auto.enabled = self.auto.enabled;
             if self.provider == Provider::Node {
                 next.provider = Provider::Node;
@@ -303,9 +308,11 @@ impl Explorer {
             publish_diagnostics(state, &self.tests);
         } else if self.adapter.revoked(state) {
             self.stop();
+            self.history.revoke_adapter();
             *self = Self {
                 provider: Provider::Extension,
                 status: "Extension stopped or changed. Choose an adapter again.",
+                history: std::mem::take(&mut self.history),
                 ..Self::new(self.root.clone())
             };
             publish_diagnostics(state, &self.tests);
@@ -320,6 +327,7 @@ impl Explorer {
                 python: std::mem::take(&mut self.python),
                 auto: auto::Auto::new(self.auto.enabled),
                 coverage: std::mem::take(&mut self.coverage),
+                history: std::mem::take(&mut self.history),
                 ..Self::default()
             };
             publish_diagnostics(state, &self.tests);
@@ -437,6 +445,10 @@ impl Explorer {
     }
 
     fn receive(&mut self, action: Action, mut report: Report) {
+        // Snapshot only this reply, before selected cases merge with the live tree.
+        if let Some(run) = history::Run::capture(self, &action, &report) {
+            self.history.push(run);
+        }
         if matches!(action, Action::Coverage(_)) && report.status != "Cancelled" {
             self.coverage.generated(report.coverage.take(), &report.output);
         }
@@ -451,18 +463,6 @@ impl Explorer {
         }
         if self.status == "Cancelled" || self.status == "Could not run tests" {
             return;
-        }
-        if !matches!(action, Action::Discover) {
-            let count = |status| report.tests.values().filter(|case| case.status == status).count();
-            self.history.push_front(format!(
-                "{} · {} passed, {} failed, {} skipped · {}",
-                chrono::Local::now().format("%H:%M:%S"),
-                count(Status::Passed),
-                count(Status::Failed),
-                count(Status::Skipped),
-                self.status
-            ));
-            self.history.truncate(8);
         }
         if self.provider == Provider::Extension && matches!(action, Action::Discover) {
             self.adapter.index = report.adapter_index;
@@ -530,7 +530,7 @@ fn render(state: &mut VsrAppState, ctx: &Context, panel: Option<&mut Ui>) {
     model.poll(state);
     if let Some(ui) = panel {
         let close = ScrollArea::vertical()
-            .id_salt("testing-side")
+            .id_salt(("testing-side", model.history.visible()))
             .show(ui, |ui| {
                 egui::Frame::new().inner_margin(8.).show(ui, |ui| draw(ui, state, &mut model)).inner
             })
@@ -545,6 +545,7 @@ fn render(state: &mut VsrAppState, ctx: &Context, panel: Option<&mut Ui>) {
     let dialog = egui::Modal::new(id).show(ctx, |ui| {
         ui.set_width((ctx.screen_rect().width() - 70.).clamp(240., 900.));
         ScrollArea::vertical()
+            .id_salt(("testing-dialog", model.history.visible()))
             .max_height((ctx.screen_rect().height() - 64.).max(180.))
             .show(ui, |ui| draw(ui, state, &mut model))
             .inner
@@ -604,6 +605,7 @@ fn settings(ui: &mut Ui, state: &mut VsrAppState, model: &mut Explorer) {
                 python: std::mem::take(&mut model.python),
                 auto: auto::Auto::new(model.auto.enabled),
                 coverage: std::mem::take(&mut model.coverage),
+                history: std::mem::take(&mut model.history),
                 ..Explorer::default()
             };
             publish_diagnostics(state, &model.tests);
@@ -709,18 +711,27 @@ fn draw(ui: &mut Ui, state: &mut VsrAppState, model: &mut Explorer) -> bool {
                 egui::RichText::new("TEST EXPLORER").size(11.).color(state.palette.side_bar_fg),
             );
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                ui.add(
-                    Button::new(egui::RichText::new('\u{ea76}').font(icons::codicon_font(16.)))
-                        .frame(false),
-                )
-                .on_hover_text("Close Test Explorer")
-                .clicked()
+                let close = ui
+                    .add(
+                        Button::new(egui::RichText::new('\u{ea76}').font(icons::codicon_font(16.)))
+                            .frame(false),
+                    )
+                    .on_hover_text("Close Test Explorer")
+                    .clicked();
+                if model.pending.is_none() {
+                    model.history.toggle(ui);
+                }
+                close
             })
             .inner
         })
         .inner;
     if state.active_root().is_none() {
         ui.label("Open a workspace folder first.");
+        return close;
+    }
+    if model.history.visible() {
+        model.history.show(ui, state);
         return close;
     }
     settings(ui, state, model);
@@ -777,13 +788,6 @@ fn draw(ui: &mut Ui, state: &mut VsrAppState, model: &mut Explorer) -> bool {
         }
     }
     ui.separator();
-    if !model.history.is_empty() {
-        ui.collapsing("Recent Test Runs", |ui| {
-            for summary in &model.history {
-                ui.label(summary);
-            }
-        });
-    }
     ui.horizontal(|ui| {
         ui.strong("Output");
         if !model.output.is_empty() && ui.small_button("Copy").clicked() {
