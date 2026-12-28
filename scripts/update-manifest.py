@@ -188,9 +188,9 @@ def check_deb(path, version, expected_hash):
                                 and field(fields, "Version: ") == version
                                 and field(fields, "Architecture: ") == "amd64",
                                 "Unexpected Debian package identity")
-                        runtime = re.match(r"libc6 \(>= ([0-9]+)\.([0-9]+)\)(?:,|$)",
+                        runtime = re.match(r"libc6 \(>= ([0-9]+)\.([0-9]+)(?:\.([0-9]+))?\)(?:,|$)",
                                            field(fields, "Depends: "))
-                        require(runtime and tuple(map(int, runtime.groups())) <= (2, 36),
+                        require(runtime and tuple(int(part or "0") for part in runtime.groups()) <= (2, 36, 0),
                                 "Unsupported Debian glibc requirement")
                     else:
                         tar_payload(payload, "deb", expected_hash)

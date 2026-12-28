@@ -177,11 +177,19 @@ class ManifestTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "Windows checksum"):
             m.audit(*self.args)
 
+    def test_debian_glibc_accepts_an_optional_patch_component(self):
+        for version in ("2.2.5", "2.36", "2.36.0"):
+            with self.subTest(version=version):
+                stage_files(self.stage, VERSION, glibc=version)
+                self.assertTrue(m.audit(*self.args))
+
     def test_payload_mismatch_even_with_recomputed_checksums(self):
         for kwargs, error in [
             ({"machine": b"\x4c\x01"}, "PE32"),
             ({"elf_arch": b"\xb7\0"}, "ELF64"),
             ({"glibc": "2.43"}, "glibc"),
+            ({"glibc": "2.36.1"}, "glibc"),
+            ({"glibc": "2.36.0.0"}, "glibc"),
             ({"arch": "aarch64"}, "Arch package"),
             ({"deb_version": "0.2.1"}, "Debian package"),
             ({"banner": "0.1.9"}, "version banner"),
