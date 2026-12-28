@@ -6,7 +6,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock, Weak};
 
 use tokio::runtime::Runtime;
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, oneshot};
 use vsr_core::{Diagnostic, LanguageId, LspServerState, Position, Range, TextEdit};
 use vsr_editor::{EditorDocument, TextBuffer};
 use vsr_lsp::{
@@ -75,6 +75,8 @@ pub struct LspHost {
     runtime: Arc<Runtime>,
     clients: HashMap<ServerKey, Arc<LspClient>>,
     sessions: HashMap<ServerKey, Arc<()>>,
+    // Dropping the sender wakes a cold launch before it has a published client.
+    starting: HashMap<ServerKey, oneshot::Sender<()>>,
     routes: Routes,
     local_trusted: bool,
     review_generation: u64,
@@ -125,6 +127,7 @@ impl LspHost {
             runtime,
             clients: HashMap::new(),
             sessions: HashMap::new(),
+            starting: HashMap::new(),
             routes: Routes::default(),
             local_trusted: false,
             review_generation: 0,
@@ -254,12 +257,19 @@ impl LspHost {
         self.launch_at((lang, 0), container);
     }
 
+    fn begin_launch(&mut self, key: ServerKey) -> (LspSession, oneshot::Receiver<()>) {
+        let token = Arc::downgrade(self.sessions.entry(key).or_default());
+        let (stop, cancelled) = oneshot::channel();
+        self.starting.insert(key, stop);
+        (LspSession { language: key.0, slot: key.1, token }, cancelled)
+    }
+
     fn launch_at(
         &mut self,
         key: ServerKey,
         container: Option<crate::containers::language::Launch>,
     ) {
-        let (lang, slot) = key;
+        let (lang, _) = key;
         // Both the primary server and every negotiated fallback pass here.
         // Docker uses a separate review of its exact target and command.
         if self.sessions.contains_key(&key)
@@ -274,8 +284,7 @@ impl LspHost {
             return;
         }
         let Some((root_uri, folders)) = self.launch_folders(key) else { return };
-        let token = Arc::downgrade(self.sessions.entry(key).or_default());
-        let session = LspSession { language: lang, slot, token };
+        let (session, mut cancelled) = self.begin_launch(key);
         let tx = self.tx.clone();
         let repaint = Arc::clone(&self.repaint_cb);
         let server_name =
@@ -294,6 +303,9 @@ impl LspHost {
                 }
             };
             let failed = |error| {
+                if session.token.strong_count() == 0 {
+                    return;
+                }
                 send(AsyncMessage::LspStateChanged {
                     session: session.clone(),
                     state: LspServerState::Failed { error },
@@ -303,7 +315,11 @@ impl LspHost {
                 return;
             }
             let launched = if let Some(plan) = &container {
-                plan.spawn(&session.token).await
+                tokio::select! {
+                    biased;
+                    _ = &mut cancelled => return,
+                    launched = plan.spawn(&session.token) => launched,
+                }
             } else {
                 LspClient::spawn_for_language(lang, &root_uri).map_err(|e| e.to_string())
             };
@@ -311,7 +327,10 @@ impl LspHost {
                 Ok(client) => Arc::new(client),
                 Err(err) => return failed(err),
             };
-            if let Err(err) = client.initialize_with_folders(&folders).await {
+            let stop = async {
+                let _ = cancelled.await;
+            };
+            if let Err(err) = client.initialize_cancellable(&folders, stop).await {
                 return failed(if container.is_some() {
                     format!("Could not initialize {server_name}. Check that {} is installed in the container and supports stdio. {err}", spec.command)
                 } else {
@@ -766,6 +785,7 @@ impl LspHost {
     /// Gracefully shuts down all active language servers on exit or workspace switch.
     pub fn shutdown_all(&mut self) {
         self.sessions.clear();
+        self.starting.clear();
         self.routes.clear_sessions();
         self.documents.clear();
         self.semantic = semantic::Cache::default();
@@ -814,6 +834,7 @@ impl VsrAppState {
     pub(crate) fn lsp_server_failed(&mut self, lang: LanguageId) {
         self.lsp_host.semantic.remove_language(lang);
         self.lsp_host.sessions.retain(|(language, _), _| *language != lang);
+        self.lsp_host.starting.retain(|(language, _), _| *language != lang);
         self.pending_lsp_requests.retain(|_, request| !self.lsp_host.tracks(&request.path, lang));
         self.lsp_host.routes.forget_language(lang);
         let keys: Vec<_> =
@@ -1068,6 +1089,39 @@ fn should_use_incremental_sync(sync_kind: TextDocumentSyncKind, changes: &[LspTe
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn failed_startup_does_not_retry_or_cancel_a_replacement_or_sibling() {
+        use tokio::sync::oneshot::error::TryRecvError::{Closed, Empty};
+        let (_temp, mut state, _, _) = sessions::workspace();
+        let lang = LanguageId::Cpp;
+        let (first, mut failed) = state.lsp_host.begin_launch((lang, 0));
+        let (_, mut sibling) = state.lsp_host.begin_launch((lang, 1));
+        let (_, mut independent) = state.lsp_host.begin_launch((LanguageId::Rust, 0));
+        let timeout = || AsyncMessage::LspStateChanged {
+            session: first.clone(),
+            state: LspServerState::Failed { error: "initialize timed out".into() },
+        };
+        state.async_tx.send(timeout()).unwrap();
+        state.drain_async_messages();
+        assert!(matches!(failed.try_recv(), Err(Closed)));
+        assert!(state.lsp_host.session(lang).is_none());
+        assert!(matches!(state.lsp_states.get(&lang), Some(LspServerState::Failed { .. })));
+        assert!(matches!(sibling.try_recv(), Err(Empty)));
+
+        let (next, mut replacement) = state.lsp_host.begin_launch((lang, 0));
+        state.async_tx.send(timeout()).unwrap();
+        state.drain_async_messages();
+        assert!(matches!(replacement.try_recv(), Err(Empty)));
+        assert!(next.token.upgrade().is_some());
+        state.lsp_server_failed(lang);
+        assert!(matches!(replacement.try_recv(), Err(Closed)));
+        assert!(matches!(sibling.try_recv(), Err(Closed)));
+        assert!(matches!(independent.try_recv(), Err(Empty)));
+        state.lsp_host.shutdown_all();
+        assert!(matches!(independent.try_recv(), Err(Closed)));
+        assert!(state.lsp_host.starting.is_empty());
+    }
 
     #[test]
     fn opening_and_reloading_without_a_server_never_materializes_full_text() {

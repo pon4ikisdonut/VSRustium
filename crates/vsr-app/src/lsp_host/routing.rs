@@ -141,6 +141,7 @@ impl LspHost {
     /// The capabilities of a later secondary must not rejoin a split session.
     pub(crate) fn register_client(&mut self, session: &LspSession, client: Arc<LspClient>) {
         let lang = session.language;
+        self.starting.remove(&session.key());
         self.clients.insert(session.key(), Arc::clone(&client));
         if session.slot == 0
             && self.folders.len() > 1
@@ -201,6 +202,7 @@ impl VsrAppState {
     pub(super) fn detach_lsp_session(&mut self, session: &LspSession) {
         let key = session.key();
         self.lsp_host.sessions.remove(&key);
+        self.lsp_host.starting.remove(&key);
         self.lsp_host.semantic.remove_session(session);
         if let Some(client) = self.lsp_host.clients.remove(&key) {
             self.lsp_host.stop_client(client);

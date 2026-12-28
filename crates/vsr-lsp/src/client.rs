@@ -24,6 +24,7 @@ use crate::types::{
 };
 
 pub mod semantic;
+mod startup;
 pub mod workspace;
 use workspace::WorkspaceMap;
 
@@ -385,6 +386,14 @@ impl LspClient {
         &self,
         folders: &[(String, String)],
     ) -> Result<Value, LspError> {
+        self.initialize_cancellable(folders, std::future::pending()).await
+    }
+
+    async fn handshake(
+        &self,
+        folders: &[(String, String)],
+        timeout: Duration,
+    ) -> Result<Value, LspError> {
         let span = tracing::info_span!("lsp_initialize", server = %self.server_cmd);
         let mut params = json!({
             "processId": std::process::id(),
@@ -414,31 +423,21 @@ impl LspClient {
                 folders.iter().map(|(uri, name)| json!({"uri":uri,"name":name})).collect(),
             );
         }
-        let result =
-            self.request("initialize", params, DEFAULT_REQUEST_TIMEOUT).instrument(span).await;
-        match result {
-            Ok(caps) => {
-                let supported = caps
-                    .pointer("/capabilities/workspace/workspaceFolders/supported")
-                    .and_then(Value::as_bool)
-                    == Some(true);
-                let _ = self.folder_support.set(supported);
-                let detected = TextDocumentSyncKind::from_initialize_result(&caps);
-                if let Some(legend) = semantic::Legend::from_initialize_result(&caps) {
-                    let _ = self.semantic_legend.set(legend);
-                }
-                let _ =
-                    self.signature_triggers.set(SignatureTriggers::from_initialize_result(&caps));
-                self.sync_kind.store(detected as u8, Ordering::Release);
-                self.notify("initialized", json!({})).await?;
-                self.status.store(encode_status(LspStatus::Ready), Ordering::Release);
-                Ok(caps)
-            }
-            Err(err) => {
-                self.status.store(encode_status(LspStatus::Failed), Ordering::Release);
-                Err(err)
-            }
+        let caps = self.request("initialize", params, timeout).instrument(span).await?;
+        let supported = caps
+            .pointer("/capabilities/workspace/workspaceFolders/supported")
+            .and_then(Value::as_bool)
+            == Some(true);
+        let _ = self.folder_support.set(supported);
+        let detected = TextDocumentSyncKind::from_initialize_result(&caps);
+        if let Some(legend) = semantic::Legend::from_initialize_result(&caps) {
+            let _ = self.semantic_legend.set(legend);
         }
+        let _ = self.signature_triggers.set(SignatureTriggers::from_initialize_result(&caps));
+        self.sync_kind.store(detected as u8, Ordering::Release);
+        self.notify("initialized", json!({})).await?;
+        self.status.store(encode_status(LspStatus::Ready), Ordering::Release);
+        Ok(caps)
     }
 
     /// Sends `textDocument/didOpen`.
@@ -896,11 +895,13 @@ impl LspClient {
             Ok(Ok(status)) => Ok(ShutdownOutcome::ExitedGracefully { exit_code: status.code() }),
             Ok(Err(err)) => Err(LspError::Io(err)),
             Err(_) => {
-                tracing::warn!(
-                    server = %self.server_cmd,
-                    timeout_ms = u64::try_from(graceful_timeout.as_millis()).unwrap_or(u64::MAX),
-                    "LSP server did not exit gracefully; escalating to kill"
-                );
+                if !graceful_timeout.is_zero() {
+                    tracing::warn!(
+                        server = %self.server_cmd,
+                        timeout_ms = u64::try_from(graceful_timeout.as_millis()).unwrap_or(u64::MAX),
+                        "LSP server did not exit gracefully; escalating to kill"
+                    );
+                }
                 if let Err(err) = child.start_kill() {
                     tracing::debug!(error = %err, "start_kill failed (process may have raced exit)");
                 }
