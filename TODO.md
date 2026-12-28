@@ -82,6 +82,7 @@ The goal is a fast native Rust editor for everyday use with familiar VS Code wor
 
 ## P2 — Daily use and remaining parity
 
+- [x] **Notebooks** — decode bounded PNG output, apply the edited cell, interrupt an active execution and verify reuse of the same kernel.
 - [x] **Git merges** — read all three regular Git stages, match each conflict before offering Base and preserve drafts, line endings and Undo.
 - [x] **Debug and tasks** — run a reviewed local preLaunchTask and sequential prerequisites, then start the debugger only if the approved inputs still match.
 - [x] **Profiles** — review the editor, appearance and shortcut categories separately. Verify skipped rules, competing creators and changes after preview.
@@ -111,7 +112,7 @@ The goal is a fast native Rust editor for everyday use with familiar VS Code wor
 - [x] **Settings** — isolated local profiles and manual file sync with a strict settings allowlist and conflict detection.
 - [x] **Settings** — graphical shortcut editing, recording, conflicts, live menu hints and JSONC editing.
 - [ ] **Settings** — profile management and optional account sync with reviewed conflict resolution.
-- [ ] **Notebooks and remote** — rich output, kernel selection, interruption, SSH reconnect, port forwarding and WSL.
+- [ ] **Notebooks and remote** — interactive output, kernel selection, SSH reconnect, port forwarding and WSL.
 - [ ] **Workbench** — Markdown fidelity, CSS Emmet and Tab expansion, icon themes, keyboard-only navigation, accessibility and localization.
 - [x] **Performance** — reproducible [startup, memory and editor measurements](docs/PERFORMANCE.md) with a controlled executable page cache on Linux.
 - [x] **Input latency** — measure the first settled text and the delay to an updated line in Xvfb. Test 4 KiB and 8 MiB files with and without recovery. Move periodic recovery writes off the UI thread.

@@ -47,9 +47,8 @@ chrono.workspace = true
 dirs.workspace = true
 tempfile.workspace = true
 ed25519-dalek = { version = "2.2", default-features = false, features = ["std"] }
+base64ct = { version = "1.8", features = ["alloc"] }
+image = { version = "0.25", default-features = false, features = ["png"] }
 
 [target.'cfg(unix)'.dependencies]
 rustix = { version = "1.1", features = ["fs", "process"] }
-
-[dev-dependencies]
-image = { version = "0.25", default-features = false, features = ["png"] }

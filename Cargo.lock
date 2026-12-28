@@ -4071,6 +4071,7 @@ version = "0.2.2"
 dependencies = [
  "anyhow",
  "arboard",
+ "base64ct",
  "chrono",
  "dirs",
  "ed25519-dalek",

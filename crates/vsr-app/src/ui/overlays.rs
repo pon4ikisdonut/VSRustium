@@ -17,6 +17,9 @@ pub(crate) fn cancel_theme_preview(state: &mut VsrAppState) {
 
 /// Renders whichever overlay is currently open.
 pub fn show(state: &mut VsrAppState, ctx: &Context) {
+    if state.overlay != Overlay::Notebook {
+        crate::notebook::dismiss(ctx);
+    }
     if state.overlay != Overlay::ThemePicker {
         cancel_theme_preview(state);
     }

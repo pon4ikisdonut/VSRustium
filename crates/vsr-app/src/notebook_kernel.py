@@ -1,4 +1,6 @@
-"""Line-delimited JSON bridge to one local Python kernel."""
+"""Line-delimited JSON bridge to one explicitly approved local Python kernel."""
+import base64
+import binascii
 import json
 import queue
 import re
@@ -7,31 +9,165 @@ import sys
 import threading
 import time
 
-requests = queue.Queue()
+# One run and its optional interrupt. There is no queue of future cells.
+requests = queue.Queue(maxsize=2)
 closed = threading.Event()
+MAX_INPUT = 6 * 128 * 1024 + 256
+MAX_PNG_INPUT = 1536 * 1024
+MAX_PNG_BYTES = 1024 * 1024
+MAX_PNG_TOTAL = 2 * 1024 * 1024
+MAX_IMAGES = 4
+MAX_TEXT = 32768
+MAX_OUTPUTS = 256
+WHITESPACE = str.maketrans("", "", " \t\r\n\v\f")
 
 
 def receive():
     try:
-        for line in sys.stdin.buffer:
-            requests.put(line)
+        # Use a private buffered reader so a blocked daemon doesn't hold the
+        # interpreter's stdin lock when the kernel fails and Python exits.
+        with open(0, "rb", closefd=False) as reader:
+            while True:
+                line = reader.readline(MAX_INPUT + 1)
+                if not line or len(line) > MAX_INPUT or not line.endswith(b"\n"):
+                    break
+                requests.put(json.loads(line))
     finally:
         closed.set()
         requests.put(None)
 
 
-def execute(client, source):
-    request = client.execute(source, allow_stdin=False)
-    deadline = time.monotonic() + 120
-    outputs = []
-    remaining = 32768
-    truncated = False
-    count = None
-    while not closed.is_set():
-        if time.monotonic() > deadline:
-            raise TimeoutError("Cell exceeded 120 seconds")
+def take_interrupt(run_id):
+    try:
+        command = requests.get_nowait()
+    except queue.Empty:
+        return False
+    if command is None:
+        return False
+    if command["op"] != "interrupt":
+        raise RuntimeError("Unexpected second execution request")
+    return command["id"] == run_id
+
+
+class Output:
+    def __init__(self):
+        self.items = []
+        self.remaining = MAX_TEXT
+        self.image_budget = MAX_PNG_TOTAL
+        self.images = 0
+        self.truncated = False
+
+    def text(self, value):
+        # Slice before processing a large stream message. Byte accounting is
+        # separate from the independent PNG budget.
+        if not isinstance(value, str):
+            self.truncated = True
+            return ""
+        self.truncated |= len(value) > self.remaining
+        text = re.sub(r"\x1b\[[0-9;]*m", "", value[:self.remaining])
+        data = text.encode("utf-8", errors="replace")
+        self.truncated |= len(data) > self.remaining
+        data = data[:self.remaining]
+        self.remaining -= len(data)
+        return data.decode("utf-8", errors="ignore")
+
+    def png(self, value):
+        if (self.images >= MAX_IMAGES or not isinstance(value, str)
+                or len(value) > min(MAX_PNG_INPUT, self.image_budget)
+                or not value.isascii()):
+            return None
+        self.images += 1
+        self.image_budget -= len(value)
+        encoded = value.translate(WHITESPACE)
+        if len(encoded) > ((MAX_PNG_BYTES + 2) // 3) * 4:
+            return None
         try:
-            msg = client.get_iopub_msg(timeout=0.25)
+            raw = base64.b64decode(encoded, validate=True)
+        except (ValueError, binascii.Error):
+            return None
+        if len(raw) > MAX_PNG_BYTES or not raw.startswith(b"\x89PNG\r\n\x1a\n"):
+            return None
+        # Never decompress in Python. The native renderer checks dimensions,
+        # decompression and the current cell's texture budget.
+        return encoded
+
+    def append(self, kind, body):
+        if kind not in ("stream", "error", "execute_result", "display_data"):
+            return
+        if len(self.items) >= MAX_OUTPUTS:
+            self.truncated = True
+            return
+        if kind == "stream":
+            text = self.text(body["text"])
+            if text:
+                name = "stderr" if body["name"] == "stderr" else "stdout"
+                self.items.append(dict(output_type=kind, name=name, text=text))
+        elif kind == "error":
+            ename = self.text(body["ename"][:128])
+            evalue = self.text(body["evalue"][:512])
+            trace = []
+            for line in body["traceback"]:
+                if not self.remaining or len(trace) == 256:
+                    self.truncated = True
+                    break
+                trace.append(self.text(line))
+            self.items.append(dict(output_type=kind, ename=ename, evalue=evalue, traceback=trace))
+        else:
+            bundle = body["data"]
+            data = {}
+            if "image/png" in bundle:
+                png = self.png(bundle["image/png"])
+                if png is not None:
+                    data["image/png"] = png
+                else:
+                    self.truncated = True
+            if "text/plain" in bundle:
+                data["text/plain"] = self.text(bundle["text/plain"])
+            elif not data:
+                data["text/plain"] = self.text("[Rich output omitted]")
+            entry = dict(output_type=kind, metadata={}, data=data)
+            if kind == "execute_result":
+                entry["execution_count"] = body["execution_count"]
+            self.items.append(entry)
+
+    def finish(self):
+        if self.truncated:
+            self.items.append(dict(output_type="stream", name="stderr", text="[Output truncated]"))
+        return self.items
+
+
+def execute(manager, client, command):
+    run_id = command["id"]
+    # Handle a cancellation queued during startup without submitting the code.
+    if take_interrupt(run_id) or closed.is_set():
+        return dict(id=run_id, cancelled=True)
+    request = client.execute(command["source"], allow_stdin=False)
+    deadline = time.monotonic() + 120
+    output = Output()
+    count = None
+    interrupt_deadline = None
+    signalled = False
+    idle = False
+    while not closed.is_set():
+        now = time.monotonic()
+        if now >= deadline:
+            raise TimeoutError("Cell exceeded 120 seconds. Closing the Python kernel.")
+        if take_interrupt(run_id) and interrupt_deadline is None:
+            interrupt_deadline = now + 5
+        if interrupt_deadline is not None:
+            if now >= interrupt_deadline:
+                raise TimeoutError("Kernel did not respond to Interrupt within 5 seconds. "
+                                   "Closing the Python kernel.")
+            # Avoid signalling an idle kernel before the request reaches it.
+            if count is not None and not signalled and not idle:
+                try:
+                    manager.interrupt_kernel()
+                except Exception as error:
+                    raise RuntimeError("Interrupt failed. Closing the Python kernel: "
+                                       + str(error)) from error
+                signalled = True
+        try:
+            msg = (client.get_shell_msg if idle else client.get_iopub_msg)(timeout=0.1)
         except queue.Empty:
             continue
         if msg["parent_header"].get("msg_id") != request:
@@ -39,49 +175,24 @@ def execute(client, source):
         kind = msg["msg_type"]
         body = msg["content"]
         if kind == "status" and body["execution_state"] == "idle":
-            break
-        if kind == "execute_input":
+            # Drain this request's shell reply too. A subsequent run must
+            # never consume a late result or be interrupted by this request.
+            idle = True
+        elif kind == "execute_reply" and idle:
+            if interrupt_deadline is not None and body.get("ename") == "KeyboardInterrupt":
+                return dict(id=run_id, cancelled=True)
+            return dict(id=run_id, outputs=output.finish(), execution_count=count)
+        elif kind == "execute_input":
             count = body["execution_count"]
-            continue
-        if kind == "clear_output":
-            outputs.clear()
-            remaining = 32768
-            truncated = False
-            continue
-        if remaining <= 0 or len(outputs) >= 256:
-            truncated = True
-            continue
-        if kind == "stream":
-            text = body["text"]
-        elif kind == "error":
-            text = "\n".join(body["traceback"])
-        elif kind in ("execute_result", "display_data"):
-            text = body["data"].get("text/plain", "[Rich output omitted]")
+        elif kind == "clear_output":
+            output = Output()
         else:
-            continue
-        text = re.sub(r"\x1b\[[0-9;]*m", "", text)
-        data = text.encode("utf-8", errors="replace")
-        truncated |= len(data) > remaining
-        text = data[:remaining].decode("utf-8", errors="ignore")
-        remaining -= len(data)
-        if kind == "stream":
-            outputs.append(dict(output_type=kind, name=body["name"], text=text))
-        elif kind == "error":
-            outputs.append(dict(output_type=kind, ename=body["ename"][:128],
-                                evalue=body["evalue"][:512], traceback=text.splitlines()))
-        else:
-            entry = dict(output_type=kind, metadata={}, data={"text/plain": text})
-            if kind == "execute_result":
-                entry["execution_count"] = body["execution_count"]
-            outputs.append(entry)
-    if truncated:
-        outputs.append(dict(output_type="stream", name="stderr", text="[Output truncated]"))
-    return dict(outputs=outputs, execution_count=count)
+            output.append(kind, body)
 
 
 def main():
     from jupyter_client import KernelManager
-    manager = KernelManager(kernel_name="python3")
+    manager = KernelManager(kernel_name="python3", autorestart=False)
     manager.kernel_spec.argv = [sys.executable, "-I", "-m", "ipykernel_launcher",
                                 "-f", "{connection_file}"]
     client = None
@@ -92,17 +203,24 @@ def main():
         client.start_channels()
         client.wait_for_ready(timeout=20)
         while not closed.is_set():
-            line = requests.get()
-            if line is None:
+            command = requests.get()
+            if command is None:
                 break
-            result = execute(client, json.loads(line))
+            if command["op"] == "interrupt":
+                # The matching cell already finished. Never signal the next one.
+                continue
+            if command["op"] != "run":
+                raise RuntimeError("Unknown kernel request")
+            result = execute(manager, client, command)
             if not closed.is_set():
-                print(json.dumps(result), flush=True)
+                print(json.dumps(result, separators=(",", ":")), flush=True)
     finally:
-        if client:
-            client.stop_channels()
-        if manager.has_kernel:
-            manager.shutdown_kernel(now=True)
+        try:
+            if client:
+                client.stop_channels()
+        finally:
+            if manager.has_kernel:
+                manager.shutdown_kernel(now=True)
 
 
 if __name__ == "__main__":
