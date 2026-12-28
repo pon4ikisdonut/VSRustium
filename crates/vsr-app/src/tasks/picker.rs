@@ -23,7 +23,7 @@ struct Dialog {
     stage: Stage,
 }
 
-fn background<T: Send + 'static>(
+pub(super) fn background<T: Send + 'static>(
     state: &VsrAppState,
     work: impl FnOnce(&oneshot::Sender<Result<T, String>>) -> Result<T, String> + Send + 'static,
 ) -> Pending<T> {

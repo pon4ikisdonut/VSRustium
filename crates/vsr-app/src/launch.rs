@@ -1,6 +1,8 @@
 //! Folder and workspace launch configurations. Discovery never runs code.
 //! F5 reviews the selected profile, then a single explicit approval can run it.
 
+pub(crate) mod prelaunch;
+
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -21,6 +23,18 @@ const PLATFORM: &str = if cfg!(windows) {
     "linux"
 };
 type Launch = (&'static DebugAdapterSpec, DapLaunchConfig);
+
+pub(crate) enum Start {
+    Manual,
+    Pending,
+    Approved(Launch),
+}
+
+#[derive(Debug)]
+struct Resolved {
+    launch: Launch,
+    task: Option<prelaunch::Preview>,
+}
 
 // Environment overrides can change which code runs. Keep them visible before
 // approval, with debug formatting so control characters cannot hide entries.
@@ -63,20 +77,20 @@ struct Source {
 }
 
 impl Source {
-    fn read(&mut self, budget: &mut u64) -> Vec<Value> {
+    fn read(&mut self, budget: &mut u64) -> (Vec<Value>, String) {
         self.names.clear();
         self.error = None;
         match read_configs(&self.path, self.folder.is_none(), budget) {
-            Ok(configs) => {
+            Ok((configs, text)) => {
                 self.names = configs
                     .iter()
                     .filter_map(|config| config["name"].as_str().map(str::to_owned))
                     .collect();
-                configs
+                (configs, text)
             }
             Err(error) => {
                 self.error = Some(format!("{}: {error}", self.path.display()));
-                Vec::new()
+                (Vec::new(), String::new())
             }
         }
     }
@@ -129,6 +143,7 @@ struct Review {
     target: Target,
     file: Option<PathBuf>,
     launch: Launch,
+    task: Option<prelaunch::Preview>,
     approved: bool,
 }
 
@@ -184,7 +199,7 @@ impl VsrAppState {
         });
     }
 
-    pub(crate) fn resolve_launch_profile(&mut self) -> Result<Option<Launch>, String> {
+    pub(crate) fn resolve_launch_profile(&mut self) -> Result<Start, String> {
         let file = self.active_doc().and_then(|doc| doc.path.clone());
         let profiles = &mut self.debug.launch;
         if profiles.project.folders != self.folders
@@ -193,7 +208,23 @@ impl VsrAppState {
             self.reload_launch_profiles();
             return Err("Workspace changed. Select a configuration again.".into());
         }
-        profiles.request(file.as_deref())
+        // The task owns its one-shot continuation. Never fall through to a
+        // manual launch when approval is stale, consumed or still loading.
+        if let Some(task) =
+            profiles.review.take_if(|r| r.approved && r.task.is_some()).and_then(|r| r.task)
+        {
+            task.start(self)?;
+            return Ok(Start::Pending);
+        }
+        let result = profiles.request(file.as_deref())?;
+        if let Some(mut review) = profiles.review.take() {
+            if let Some(task) = &mut review.task {
+                task.prepare(self, &review.target, &review.launch)?;
+            }
+            self.debug.launch.review = Some(review);
+            return Ok(Start::Pending);
+        }
+        Ok(result.map_or(Start::Manual, Start::Approved))
     }
 }
 
@@ -203,6 +234,9 @@ impl LaunchProfiles {
     }
 
     pub fn poll(&mut self) {
+        if let Some(task) = self.review.as_mut().and_then(|r| r.task.as_mut()) {
+            task.poll();
+        }
         let Some(pending) = &self.pending else { return };
         let result = pending.lock().unwrap_or_else(|e| e.into_inner()).try_recv();
         match result {
@@ -275,6 +309,10 @@ impl LaunchProfiles {
             .map(|review| (review.target.path.as_path(), review.launch.0, &review.launch.1))
     }
 
+    pub fn task_review(&self, ui: &mut egui::Ui) -> Option<bool> {
+        self.review.as_ref()?.task.as_ref().map(|task| task.show(ui))
+    }
+
     pub fn approve(&mut self) {
         if let Some(review) = &mut self.review {
             review.approved = true;
@@ -291,7 +329,7 @@ impl LaunchProfiles {
         if self.loading() {
             return Err("Loading debug configurations. Try again when the list is ready.".into());
         }
-        let Some(launch) = self.resolve(file)? else {
+        let Some(Resolved { launch, task }) = self.resolve(file)? else {
             if previous.is_some_and(|review| review.approved) {
                 return Err("Launch selection changed. Review it again.".into());
             }
@@ -301,7 +339,12 @@ impl LaunchProfiles {
             return Err("Choose a configuration".into());
         };
         if let Some(old) = previous.filter(|review| review.approved) {
-            if old.target == *target && old.file.as_deref() == file && old.launch == launch {
+            if old.task.is_none()
+                && task.is_none()
+                && old.target == *target
+                && old.file.as_deref() == file
+                && old.launch == launch
+            {
                 return Ok(Some(launch));
             }
             return Err("Debug configuration or active file changed. Review it again.".into());
@@ -310,6 +353,7 @@ impl LaunchProfiles {
             target: target.clone(),
             file: file.map(Path::to_owned),
             launch,
+            task,
             approved: false,
         });
         Ok(None)
@@ -317,7 +361,7 @@ impl LaunchProfiles {
 
     // Re-read just the selected source. Never fall back to a differently scoped
     // profile with an identical name if the selected entry has disappeared.
-    fn resolve(&mut self, file: Option<&Path>) -> Result<Option<Launch>, String> {
+    fn resolve(&mut self, file: Option<&Path>) -> Result<Option<Resolved>, String> {
         if self.selection == Selection::Automatic
             && self.project.folders.len() == 1
             && self.project.workspace_file.is_none()
@@ -335,7 +379,7 @@ impl LaunchProfiles {
             .find(|source| source.path == target.path)
             .ok_or("Launch source is missing. Reload configurations.")?;
         let mut budget = MAX_LAUNCH_BYTES;
-        let configs = source.read(&mut budget);
+        let (configs, text) = source.read(&mut budget);
         let folder = source.folder;
         let error = source.error.clone();
         self.refresh_names();
@@ -355,18 +399,28 @@ impl LaunchProfiles {
         let (root, _) =
             folders.get(folder.unwrap_or(0)).ok_or("Open a folder to launch a program")?;
         let name = self.selected_name();
-        let (spec, mut config) = resolve_config(config, root, file, folders, folder.is_none())
-            .map_err(|error| format!("{name}: {error}"))?;
+        let mut fields = platform_fields(config, PLATFORM)?;
+        let task = fields
+            .remove("preLaunchTask")
+            .map(|value| prelaunch::Preview::new(value, folder, text))
+            .transpose()?;
+        let (spec, mut config) =
+            resolve_fields(&fields, root, file, folders, folder.is_none(), None)
+                .map_err(|error| format!("{name}: {error}"))?;
         config.name = name;
-        Ok(Some((spec, config)))
+        Ok(Some(Resolved { launch: (spec, config), task }))
     }
 }
 
-fn read_configs(path: &Path, workspace: bool, budget: &mut u64) -> Result<Vec<Value>, String> {
+fn read_configs(
+    path: &Path,
+    workspace: bool,
+    budget: &mut u64,
+) -> Result<(Vec<Value>, String), String> {
     let metadata = match path.metadata() {
         Ok(metadata) => metadata,
         Err(error) if !workspace && error.kind() == std::io::ErrorKind::NotFound => {
-            return Ok(Vec::new())
+            return Ok((Vec::new(), String::new()))
         }
         Err(error) => return Err(error.to_string()),
     };
@@ -384,7 +438,7 @@ fn read_configs(path: &Path, workspace: bool, budget: &mut u64) -> Result<Vec<Va
     let mut document = vsr_config::parse_jsonc_value(text.trim_start_matches('\u{feff}'))
         .map_err(|e| e.to_string())?;
     if workspace {
-        let Some(launch) = document.get_mut("launch") else { return Ok(Vec::new()) };
+        let Some(launch) = document.get_mut("launch") else { return Ok((Vec::new(), text)) };
         document = launch.take();
     }
     let Some(Value::Array(configs)) = document.get_mut("configurations").map(Value::take) else {
@@ -400,7 +454,7 @@ fn read_configs(path: &Path, workspace: bool, budget: &mut u64) -> Result<Vec<Va
             return Err(format!("Duplicate configuration name '{name}'"));
         }
     }
-    Ok(configs)
+    Ok((configs, text))
 }
 
 pub(crate) fn adapter(id: &str) -> Result<&'static DebugAdapterSpec, String> {
@@ -461,16 +515,6 @@ fn platform_fields(value: &Value, platform: &str) -> Result<Map<String, Value>, 
     Ok(fields)
 }
 
-fn resolve_config(
-    value: &Value,
-    root: &Path,
-    file: Option<&Path>,
-    folders: &[(PathBuf, String)],
-    workspace_level: bool,
-) -> Result<Launch, String> {
-    resolve_for(value, root, file, folders, workspace_level, None)
-}
-
 /// The named source remains a host file. Expand data arguments one token at a
 /// time using container paths, while program and cwd still require bind checks.
 pub(crate) fn container_profile(
@@ -484,28 +528,28 @@ pub(crate) fn container_profile(
         return Err("Select a regular .vscode/launch.json inside the mounted folder.".into());
     }
     let mut budget = MAX_LAUNCH_BYTES;
-    let configs = read_configs(&path, false, &mut budget)?;
+    let (configs, _) = read_configs(&path, false, &mut budget)?;
     let value = configs
         .iter()
         .find(|v| v["name"].as_str() == Some(&target.name))
         .ok_or("The selected launch configuration is missing. Reload and review it again.")?;
+    let fields = platform_fields(value, PLATFORM)?;
     let (adapter, config) =
-        resolve_for(value, &folder.0, file, std::slice::from_ref(folder), false, Some(mount))?;
+        resolve_fields(&fields, &folder.0, file, std::slice::from_ref(folder), false, Some(mount))?;
     if adapter.id != "debugpy" {
         return Err("Dev Container debugging supports Python launch configurations only.".into());
     }
     Ok(config)
 }
 
-fn resolve_for(
-    value: &Value,
+fn resolve_fields(
+    fields: &Map<String, Value>,
     root: &Path,
     file: Option<&Path>,
     folders: &[(PathBuf, String)],
     workspace_level: bool,
     mount: Option<&str>,
 ) -> Result<Launch, String> {
-    let fields = &platform_fields(value, PLATFORM)?;
     let request = required(fields, "request")?;
     if request != "launch" {
         return Err(format!("Unsupported request '{request}'. Use 'launch'."));
@@ -682,7 +726,8 @@ mod tests {
         assert!(profiles.resolve(Some(&file)).expect_err("attach").contains("attach"));
         let (run, _) = profiles.choices().nth(1).expect("run entry");
         profiles.selection = run;
-        let (adapter, config) = profiles.resolve(Some(&file)).expect("resolve").expect("profile");
+        let (adapter, config) =
+            profiles.resolve(Some(&file)).expect("resolve").expect("profile").launch;
         assert_eq!(adapter.command, "lldb-dap");
         assert_eq!(config.program, root.join("target/my app"));
         assert_eq!(config.cwd, Some(root.join("src")));
@@ -708,7 +753,7 @@ mod tests {
         let root = dir.path();
         let path = root.join(".vscode/launch.json");
         let mut profiles = single(root);
-        let (adapter, config) = profiles.resolve(None).expect("resolve").expect("profile");
+        let (adapter, config) = profiles.resolve(None).expect("resolve").expect("profile").launch;
         assert_eq!(adapter.command, "debugpy-adapter");
         assert_eq!(config.program, root.join("main.py"));
         assert_eq!(config.cwd, Some(root.to_path_buf()));
@@ -742,7 +787,6 @@ mod tests {
             ("env", json!({"A":null})),
             ("env", json!({"A=B":"bad"})),
             ("console", json!("integratedTerminal")),
-            ("preLaunchTask", json!("build")),
             ("debugServer", json!(1234)),
             ("windows", json!({"type":"debugpy"})),
             ("linux", json!(false)),
@@ -750,7 +794,9 @@ mod tests {
             let mut invalid_config = config.clone();
             invalid_config[field] = invalid;
             assert!(
-                resolve_config(&invalid_config, dir.path(), None, &[], false).is_err(),
+                platform_fields(&invalid_config, PLATFORM)
+                    .and_then(|fields| resolve_fields(&fields, dir.path(), None, &[], false, None))
+                    .is_err(),
                 "{field}"
             );
         }
@@ -828,20 +874,20 @@ mod tests {
             profiles.names,
             ["Run (Server)", "Run (Client)", "Run (Workspace)", "Ambiguous (Workspace)"]
         );
-        let first = profiles.resolve(Some(&file)).unwrap().unwrap().1;
+        let first = profiles.resolve(Some(&file)).unwrap().unwrap().launch.1;
         assert_eq!(first.cwd, Some(server.clone()));
         assert_eq!(first.program, server.join("server.py"));
         assert_eq!(Path::new(&first.args[2]), Path::new("../client/src/main.py"));
         assert_eq!(first.env[0].1, client.to_str().unwrap());
         let choices = profiles.choices().map(|(choice, _)| choice).collect::<Vec<_>>();
         profiles.selection = choices[1].clone();
-        let second = profiles.resolve(Some(&file)).unwrap().unwrap().1;
+        let second = profiles.resolve(Some(&file)).unwrap().unwrap().launch.1;
         assert_eq!(second.program, client.join("browser.py"));
         assert_eq!(second.args[0], client.to_str().unwrap());
         assert_eq!(second.args[1], server.to_str().unwrap());
         assert_eq!(Path::new(&second.args[2]), Path::new("src/main.py"));
         profiles.selection = choices[2].clone();
-        let shared = profiles.resolve(Some(&file)).unwrap().unwrap().1;
+        let shared = profiles.resolve(Some(&file)).unwrap().unwrap().launch.1;
         assert_eq!(shared.cwd.as_deref(), Some(client.as_path()));
         assert_eq!(shared.program, client.join("src/test.py"));
         assert_eq!(Path::new(&shared.args[0]), Path::new("src/main.py"));
@@ -917,7 +963,7 @@ mod tests {
         state.reload_launch_profiles();
         state.debug.launch.poll();
         assert_eq!(state.debug.launch.names, ["New"]);
-        assert!(state.resolve_launch_profile().unwrap().is_none());
+        assert!(matches!(state.resolve_launch_profile(), Ok(Start::Pending)));
         assert!(state.debug.launch.reviewing());
         state.folders[0].1 = "Renamed".into();
         assert!(state.resolve_launch_profile().is_err());

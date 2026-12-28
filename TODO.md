@@ -82,6 +82,7 @@ The goal is a fast native Rust editor for everyday use with familiar VS Code wor
 
 ## P2 — Daily use and remaining parity
 
+- [x] **Debug and tasks** — run a reviewed local preLaunchTask and sequential prerequisites, then start the debugger only if the approved inputs still match.
 - [x] **Profiles** — review the editor, appearance and shortcut categories separately. Verify skipped rules, competing creators and changes after preview.
 - [x] Review Amend requests, keep global shortcuts out of modal dialogs and bound console history.
 - [x] Verify multiline Unicode rename previews, snippet budgets and Sticky Scroll on large files.
@@ -105,7 +106,7 @@ The goal is a fast native Rust editor for everyday use with familiar VS Code wor
 - [x] **Saved breakpoints** — restore local markers by profile and workspace, verify closed files and require fresh approval for expressions. Check recovery, Undo and live removal with debugpy.
 - [x] **Debug** — conditional breakpoints, hit counts, logpoints and live removal. Test with debugpy.
 - [x] **Debug** — session Watch panel, selected frames, stepping, explicit refresh, inline errors and stale response handling.
-- [ ] **Debug and tasks** — attach, parallel tasks, multiline and remote problem matchers and pre-launch tasks. Cover Windows quoting and cancellation.
+- [ ] **Debug and tasks** — attach, parallel tasks, multiline and remote problem matchers, and background prerequisites. Cover Windows quoting and cancellation.
 - [x] **Settings** — isolated local profiles and manual file sync with a strict settings allowlist and conflict detection.
 - [x] **Settings** — graphical shortcut editing, recording, conflicts, live menu hints and JSONC editing.
 - [ ] **Settings** — profile management and optional account sync with reviewed conflict resolution.

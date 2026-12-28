@@ -3,10 +3,11 @@
 
 use super::{
     picker::{checked, receive, request, Pending},
+    prelaunch::Build,
     problems::{self, Capture, Registry, Report},
     Destination, Picker, Plan, Route, Workspace,
 };
-use crate::state::{Overlay, VsrAppState};
+use crate::state::{Overlay, PanelTab, VsrAppState};
 use egui::Context;
 use std::{path::PathBuf, sync::Arc, time::Duration};
 use vsr_core::NotificationLevel;
@@ -22,6 +23,10 @@ pub(crate) struct Runner {
 impl Runner {
     pub(super) fn busy(&self) -> bool {
         self.active.is_some()
+    }
+
+    pub(crate) fn prelaunch(&self) -> bool {
+        self.active.as_ref().is_some_and(|run| run.build.is_some())
     }
 }
 
@@ -80,6 +85,8 @@ struct Run {
     checking: Option<Pending<Arc<Plan>>>,
     capture: Option<Capture>,
     report: Report,
+    // Not stored in LastTask. A manual rerun never inherits debug approval.
+    build: Option<Arc<Build>>,
 }
 
 fn launch(
@@ -87,6 +94,7 @@ fn launch(
     plan: &Plan,
     index: usize,
     previous: Option<TerminalId>,
+    prelaunch: bool,
 ) -> Result<(TerminalId, Option<Capture>), String> {
     let task = &plan.steps[index];
     let mut options = task.terminal_options(state.container_shell.as_ref())?;
@@ -100,9 +108,17 @@ fn launch(
     }
     let reveal = previous.is_none()
         || (state.overlay == Overlay::None
-            && state.terminal_focused
+            && (state.terminal_focused
+                || (prelaunch
+                    && state.panel_visible
+                    && state.active_panel_tab == PanelTab::Terminal))
             && state.terminal_manager.active_id() == previous);
+    // Show build output without capturing Shift+F5 as terminal input.
+    let keep_focus = prelaunch && reveal && (previous.is_none() || !state.terminal_focused);
     let id = state.try_start_terminal(options, Some(title), reveal)?;
+    if keep_focus {
+        state.terminal_focused = false;
+    }
     state.request_repaint();
     Ok((id, capture))
 }
@@ -112,10 +128,19 @@ pub(super) fn start(
     workspace: Arc<Workspace>,
     plan: Arc<Plan>,
 ) -> Result<(), String> {
+    start_plan(state, workspace, plan, None)
+}
+
+pub(super) fn start_plan(
+    state: &mut VsrAppState,
+    workspace: Arc<Workspace>,
+    plan: Arc<Plan>,
+    build: Option<Arc<Build>>,
+) -> Result<(), String> {
     if state.task_runner.busy() || !workspace.is_current(state) {
         return Err("Task selection changed. Reopen Run Task.".into());
     }
-    let (terminal, capture) = launch(state, &plan, 0, None)?;
+    let (terminal, capture) = launch(state, &plan, 0, None, build.is_some())?;
     if plan.steps.iter().any(|step| matches!(step.matcher, Ok(Some(_)))) {
         problems::clear(state, Some(&plan.source.canonical_root));
     }
@@ -128,6 +153,7 @@ pub(super) fn start(
         checking: None,
         capture,
         report: Report::default(),
+        build,
     });
     Ok(())
 }
@@ -188,8 +214,11 @@ impl Run {
         }
         if let Some(request) = &mut self.checking {
             if receive(request)?.is_some() {
+                if let Some(build) = &self.build {
+                    build.verify(next)?;
+                }
                 (self.terminal, self.capture) =
-                    launch(state, &self.plan, next, Some(self.terminal))?;
+                    launch(state, &self.plan, next, Some(self.terminal), self.build.is_some())?;
                 self.step = next;
                 self.checking = None;
             }
@@ -206,12 +235,27 @@ pub(crate) fn terminate(state: &mut VsrAppState) {
         return;
     };
     run.stop(state);
+    if run.build.is_some() && !state.dap_host.has_session() {
+        state.debug.status_message = "Pre-launch task cancelled.".into();
+    }
     state.toast(NotificationLevel::Info, "Task cancelled.");
 }
 
 pub(crate) fn poll(state: &mut VsrAppState, ctx: &Context) {
     problems::edited(state);
     let Some(mut run) = state.task_runner.active.take() else { return };
+    let closing =
+        state.overlay == Overlay::ConfirmQuit || ctx.input(|i| i.viewport().close_requested());
+    if run.build.as_ref().is_some_and(|build| closing || !build.current(state)) {
+        run.stop(state);
+        let message =
+            "Launch cancelled. The workspace, active file, configuration or debugger changed.";
+        if !state.dap_host.has_session() {
+            state.debug.status_message = message.into();
+        }
+        state.toast(NotificationLevel::Warning, message);
+        return;
+    }
     // The approved file substitutions are fixed. Users can keep editing or
     // switch tabs, but a different workspace or container voids the plan.
     if !run.workspace.same_project(state) || state.should_quit {
@@ -219,7 +263,7 @@ pub(crate) fn poll(state: &mut VsrAppState, ctx: &Context) {
         state.toast(NotificationLevel::Warning, "Workspace or container closed. Task cancelled.");
         return;
     }
-    if state.overlay == Overlay::ConfirmQuit || ctx.input(|i| i.viewport().close_requested()) {
+    if closing {
         run.checking = None;
         state.task_runner.active = Some(run);
         return;
@@ -231,12 +275,24 @@ pub(crate) fn poll(state: &mut VsrAppState, ctx: &Context) {
         }
         Ok(true) => {
             let summary = run.report.publish(state);
+            if let Some(build) = run.build {
+                if let Err(error) = build.finish(state) {
+                    state.debug.report_error(error.clone());
+                    state.toast(NotificationLevel::Error, error);
+                    return;
+                }
+            }
             state.toast(
                 NotificationLevel::Info,
                 format!("Task {:?} completed.{summary}", run.plan.label),
             )
         }
-        Err(error) => state.toast(NotificationLevel::Error, error),
+        Err(error) => {
+            if run.build.is_some() {
+                state.debug.report_error(error.clone());
+            }
+            state.toast(NotificationLevel::Error, error);
+        }
     }
 }
 

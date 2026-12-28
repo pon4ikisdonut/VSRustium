@@ -204,8 +204,11 @@ pub fn execute_command(state: &mut VsrAppState, ctx: &Context, command_id: &str)
             }
         }
         "workbench.action.debug.stop" => {
-            if state.dap_host.has_session() {
+            if state.dap_host.has_session() || state.task_runner.prelaunch() {
                 state.stop_debug_session();
+            } else if state.debug.launch.reviewing() {
+                state.debug.launch.cancel_review();
+                state.debug.status_message = "Launch cancelled.".into();
             } else if state.debug.container.reviewing() {
                 state.debug.container.cancel();
                 state.debug.status_message = "Container launch cancelled.".into();

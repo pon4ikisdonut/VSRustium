@@ -3786,21 +3786,20 @@ impl VsrAppState {
 
     /// Starts a DAP debug session using the selected profile or the manual fields.
     pub fn start_debug_session(&mut self) {
-        if self.dap_host.has_session() {
+        if self.dap_host.has_session() || self.task_runner.prelaunch() {
             return;
         }
         if self.debug.container.selected {
             self.review_container_debug();
             return;
         }
-        let profile = self.resolve_launch_profile();
-        if self.debug.launch.reviewing() {
-            return;
-        }
-        let result = profile.and_then(|profile| match profile {
-            Some(config) => Ok(config),
-            None => self.debug.manual_config(self.active_root().map(PathBuf::as_path)),
-        });
+        use crate::launch::Start;
+        let result = match self.resolve_launch_profile() {
+            Ok(Start::Pending) => return,
+            Ok(Start::Approved(config)) => Ok(config),
+            Ok(Start::Manual) => self.debug.manual_config(self.active_root().map(PathBuf::as_path)),
+            Err(error) => Err(error),
+        };
         let (spec, config) = match result {
             Ok(config) => config,
             Err(error) => {
@@ -3844,6 +3843,13 @@ impl VsrAppState {
 
     /// Stops the current DAP debug session.
     pub fn stop_debug_session(&mut self) {
+        self.debug.launch.cancel_review();
+        if self.task_runner.prelaunch() {
+            crate::tasks::terminate(self);
+            if !self.dap_host.has_session() {
+                return;
+            }
+        }
         self.dap_host.shutdown_session();
         self.debug.reset_session();
         self.debug.status_message = "Stopping...".to_owned();

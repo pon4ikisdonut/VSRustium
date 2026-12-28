@@ -661,8 +661,13 @@ fn show_items(
             }
             Command(name, id, shortcut) => {
                 let enabled = match id {
-                    "workbench.action.debug.start" => !debugging,
-                    "workbench.action.debug.stop" => debugging,
+                    "workbench.action.debug.start" => !debugging && !state.task_runner.prelaunch(),
+                    "workbench.action.debug.stop" => {
+                        debugging
+                            || state.task_runner.prelaunch()
+                            || state.debug.launch.reviewing()
+                            || state.debug.container.reviewing()
+                    }
                     "workbench.action.debug.continue"
                     | "workbench.action.debug.stepOver"
                     | "workbench.action.debug.stepInto"

@@ -166,6 +166,23 @@ impl DapHost {
         breakpoints: BTreeMap<PathBuf, Vec<DapBreakpointSpec>>,
         python: Option<PythonCode>,
     ) {
+        let executable = match &python {
+            Some(review) => Some(PathBuf::from(&review.adapter)).filter(|p| p.is_absolute()),
+            None => vsr_lsp::find_in_path(spec.command),
+        };
+        self.start_local(spec, config, breakpoints, executable, python.map(|p| p.code));
+    }
+
+    // A pre-launch task may change the filesystem between review and launch.
+    // Keep the reviewed absolute adapter path through the final spawn.
+    pub(crate) fn start_local(
+        &mut self,
+        spec: &DebugAdapterSpec,
+        config: DapLaunchConfig,
+        breakpoints: BTreeMap<PathBuf, Vec<DapBreakpointSpec>>,
+        executable: Option<PathBuf>,
+        code: Option<&'static str>,
+    ) {
         self.shutdown_session();
         let generation = self.generation;
         if !spec.uses_stdio() {
@@ -179,13 +196,8 @@ impl DapHost {
             return;
         }
         let _guard = self.runtime.enter();
-        // Tests pin a reviewed interpreter and adapter. All other launches
-        // resolve the executable once here, including direct host callers.
-        let executable = match &python {
-            Some(review) => Some(PathBuf::from(&review.adapter)).filter(|p| p.is_absolute()),
-            None => vsr_lsp::find_in_path(spec.command),
-        };
         let session = match executable
+            .filter(|path| path.is_absolute())
             .ok_or_else(|| format!("Adapter '{}' not available on PATH", spec.command))
             .and_then(|path| DapSession::spawn(path, spec.args).map_err(|e| e.to_string()))
         {
@@ -202,7 +214,7 @@ impl DapHost {
             }
         };
         drop(_guard);
-        self.run_session(session, config, breakpoints, python.map(|p| p.code));
+        self.run_session(session, config, breakpoints, code);
     }
 
     pub(crate) fn start_container(

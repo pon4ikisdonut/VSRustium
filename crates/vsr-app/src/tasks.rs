@@ -11,6 +11,7 @@ mod dependencies;
 mod execution;
 mod picker;
 mod plan;
+pub(crate) mod prelaunch;
 pub(crate) mod problems;
 mod runner;
 pub(crate) mod variables;

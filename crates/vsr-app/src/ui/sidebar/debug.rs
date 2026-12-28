@@ -32,11 +32,19 @@ pub(super) fn show_debug(state: &mut VsrAppState, ui: &mut Ui) {
         ui.add_space(5.0);
     }
     let active = state.dap_host.has_session();
+    let building = state.task_runner.prelaunch();
     if active {
         toolbar(state, ui, &p);
         if let Some(label) = state.debug.container.label() {
             ui.weak(label);
         }
+    } else if building {
+        ui.horizontal_wrapped(|ui| {
+            ui.spinner();
+            if ui.button("Stop Pre-Launch Task").clicked() {
+                state.stop_debug_session();
+            }
+        });
     } else {
         launch_picker(state, ui, &p);
         state.debug_destination(ui);
@@ -56,6 +64,8 @@ pub(super) fn show_debug(state: &mut VsrAppState, ui: &mut Ui) {
             if section(ui, &p, "CALL STACK", 0.0).0 {
                 call_stack(state, ui, &p);
             }
+        } else if building {
+            super::panel_message(ui, &state.debug.status_message);
         } else if state.debug.launch.loading() {
             ui.spinner();
             super::panel_message(ui, "Loading launch configurations…");
@@ -136,6 +146,7 @@ fn launch_review(state: &mut VsrAppState, ui: &mut Ui, p: &ThemePalette) {
         .inner_margin(egui::Margin::symmetric(12, 6))
         .show(ui, |ui| {
             ui.spacing_mut().item_spacing.y = 5.0;
+            ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Wrap);
             ui.strong("Review launch");
             ui.label(RichText::new(&config.name).color(p.side_bar_fg));
             ui.label(RichText::new(source.display().to_string()).size(12.0).color(p.muted_fg));
@@ -155,9 +166,18 @@ fn launch_review(state: &mut VsrAppState, ui: &mut Ui, p: &ThemePalette) {
             if config.stop_on_entry {
                 ui.label("Stop on entry");
             }
-            ui.label("Only launch a trusted program. It runs locally with your permissions.");
+            let task = state.debug.launch.task_review(ui);
+            let action = if task.is_some() {
+                "Trust, Run Task and Debug"
+            } else {
+                ui.label("Only launch a trusted program. It runs locally with your permissions.");
+                "Trust and Start"
+            };
             ui.horizontal_wrapped(|ui| {
-                (ui.button("Trust and Start").clicked(), ui.button("Cancel").clicked())
+                (
+                    ui.add_enabled(task.unwrap_or(true), egui::Button::new(action)).clicked(),
+                    ui.button("Cancel").clicked(),
+                )
             })
             .inner
         })

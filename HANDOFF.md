@@ -8,6 +8,8 @@ Use an absolute `VSRUSTIUM_USER_DATA_DIR` for isolated GUI and test runs on ever
 
 **Profile creation** — `profiles/template.rs` shares the 13 editor fields with manual sync. It stages the selected User files in one directory and checks the source again under the write lock. `publish_directory` refuses an existing target. Exercise the race between creators, dirty editors and a second process changing a source file. A process that ignores the app lock can still change a source after the final check. A crash can leave an unpublished temporary directory or a reserved data root.
 
+**Pre-launch tasks** — `launch/prelaunch.rs` hands a single request to `tasks/prelaunch.rs` and the existing PTY runner. Recheck the launch selection, worktree paths, debug adapter and both JSONC files at each step. A change after the final check remains possible. Exercise a first build creating the target, Stop Debugging, task termination and a configuration change during an earlier step. Set `VSRUSTIUM_TEST_DEBUGPY=1` for the live adapter.
+
 ## Issue fixes on dev
 
 [Changes after the 0.2.2 packaging update](https://github.com/pon4ikisdonut/VSRustium/compare/2fe4658...570e927e0ed4f55cdcbb33dcea802a4e029bd082) address the 18 reported issues #35 and #37–53. The public 0.2.2 packages predate these fixes. A reference here records the implementation and does not change the issue status.

@@ -94,6 +94,8 @@ Profiles, selective settings sync, and a limited extension test adapter API are 
 
 ### In development after 0.2.2
 
+**Build before debugging** — In a named `.vscode/launch.json` configuration, set `"preLaunchTask": "build"` to the exact label in the same folder’s `.vscode/tasks.json`. Press **F5**, inspect the task steps and the local debug adapter, then choose **Trust, Run Task and Debug**. A build may create the program. A failure, cancellation or change to the launch inputs prevents debugging. Sequential dependencies are supported. Background tasks, parallel plans, workspace-level launch configurations and containers cannot use this option.
+
 **Copy selected profile preferences** — Open **File → Preferences → Profiles** and enter a new name. Select **Editor**, **Appearance** or **Keyboard Shortcuts**. Choose **Review Profile…**, check the values and skipped rules, then select **Create and Open in New Window**. Leave all three boxes empty for a blank profile. Save the selected User files first. Each must fit in 1 MiB. Appearance includes built-in themes only. Rules with arguments, custom commands or unsupported conditions are skipped. Extensions, trust decisions, drafts and project settings stay in the original profile.
 
 **Local language servers** — Open a folder, select **LSP off** and review the folders before choosing **Trust and Enable**. To withdraw approval in this window, run **Manage Language Server Trust** and choose **Stop Local Servers**. Changing the set of folders requires another review.
@@ -293,7 +295,7 @@ VSRustium discovers these optional language servers on `PATH` and communicates o
 
 Depending on the server, the editor supports diagnostics, hover, completion, parameter hints, definitions, references, rename, quick fixes, document symbols and formatting. Tree-sitter highlighting works independently of language servers. Servers that support workspace folders share a session. Other servers can run in up to eight folders per language. After a disconnect, the replacement session receives the current open buffers, including unsaved text. Stale responses from older sessions are ignored.
 
-For debugging, install `lldb-dap` or `debugpy-adapter` on `PATH`. In Run and Debug, enter a program manually or select a profile from each folder's `.vscode/launch.json` or the saved workspace's `launch` object. Press `F5`, review the resolved program, arguments, working directory and environment, then choose **Trust and Start**. A changed target needs a new review. Set breakpoints, step through code, inspect the stack and variables, or evaluate expressions in the Debug Console. Compound launches, attach and `preLaunchTask` remain unsupported.
+For debugging, install `lldb-dap` or `debugpy-adapter` on `PATH`. In Run and Debug, enter a program manually or select a profile from each folder's `.vscode/launch.json` or the saved workspace's `launch` object. Press `F5`, review the resolved program, arguments, working directory and environment, then choose **Trust and Start**. A changed target needs a new review. Set breakpoints, step through code, inspect the stack and variables, or evaluate expressions in the Debug Console. Compound launches and attach remain unsupported. Development builds support local `preLaunchTask` as described above.
 
 For example, this JSONC profile launches the current Python file and pauses at entry.
 

@@ -427,10 +427,11 @@ fn context_keys(state: &VsrAppState) -> ContextKeys {
     let in_quick_open = matches!(state.overlay, Overlay::QuickOpen | Overlay::CommandPalette);
 
     let mut keys = ContextKeys::new()
-        .with_bool("inDebugMode", state.dap_host.has_session())
+        .with_bool("inDebugMode", state.dap_host.has_session() || state.task_runner.prelaunch())
         .with_str(
             "debugState",
             match (state.dap_host.has_session(), state.debug.dap_state) {
+                (false, _) if state.task_runner.prelaunch() => "initializing",
                 (false, _) => "inactive",
                 (true, Some(vsr_lsp::DapState::Stopped)) => "stopped",
                 (true, Some(vsr_lsp::DapState::Running)) => "running",
