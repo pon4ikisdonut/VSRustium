@@ -7,19 +7,19 @@ on:
         description: Existing version tag (vX.Y.Z)
         required: true
         type: string
+      runner:
+        description: macOS build host
+        required: true
+        type: choice
+        options: [macos-15, macos-latest, macos-15-intel]
 
 permissions:
   contents: read
 
 jobs:
   package:
-    runs-on: macos-15-intel
-    strategy:
-      fail-fast: false
-      matrix:
-        target: [x86_64-apple-darwin, aarch64-apple-darwin]
+    runs-on: ${{ inputs.runner }}
     env:
-      TARGET: ${{ matrix.target }}
       TAG: ${{ inputs.tag }}
     steps:
       - name: Validate tag name
@@ -35,15 +35,19 @@ jobs:
           git log -1 --oneline
       - uses: dtolnay/rust-toolchain@stable
         with:
-          targets: ${{ matrix.target }}
+          targets: aarch64-apple-darwin,x86_64-apple-darwin
       - uses: Swatinem/rust-cache@v2
         with:
-          key: ${{ matrix.target }}
-      - run: cargo build --locked --release -p vsr-app --target "$TARGET"
-      - run: bash scripts/package-macos.sh "$TARGET"
+          key: macos-both
+      - name: Build and verify both architectures on one host
+        run: |
+          for target in aarch64-apple-darwin x86_64-apple-darwin; do
+            cargo build --locked --release -p vsr-app --target "$target"
+            bash scripts/package-macos.sh "$target"
+          done
       - uses: actions/upload-artifact@v7
         with:
-          name: vsrustium-${{ env.VERSION }}-${{ matrix.target }}-${{ env.REVISION }}
+          name: vsrustium-${{ env.VERSION }}-both-apple-darwin-${{ env.REVISION }}
           path: target/macos/*/*.zip*
           if-no-files-found: error
           compression-level: 0
