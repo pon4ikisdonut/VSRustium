@@ -284,3 +284,35 @@ fn live_sshfs_round_trip_when_requested() -> anyhow::Result<()> {
     assert_eq!(state.active_doc().unwrap().path.as_ref(), Some(&rescued));
     Ok(())
 }
+
+#[test]
+fn workspace_edits_check_unopened_remote_files_before_editing_open_tabs() -> anyhow::Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let root = tmp.path().canonicalize()?;
+    let mut state = setup(&root)?;
+    let open = root.join("a-local.txt");
+    fs::write(&open, "before")?;
+    state.open_file(&open).unwrap();
+    let mount = fixture(&state, &root);
+    let closed = mount.local.join("remote.txt");
+    fs::write(&closed, "before")?;
+    state.remote.mounted = Some(mount);
+
+    let edit = vsr_core::TextEdit::new(
+        vsr_core::Range::new(vsr_core::Position::new(0, 0), vsr_core::Position::new(0, 6)),
+        "after",
+    );
+    let change = vsr_lsp::LspWorkspaceEdit {
+        changes: [
+            (vsr_lsp::path_to_file_uri(&open), vec![edit.clone()]),
+            (vsr_lsp::path_to_file_uri(&closed), vec![edit]),
+        ]
+        .into(),
+    };
+    let plan = state.validate_workspace_edit(&change, &Default::default()).unwrap();
+    assert_eq!(plan.documents[0].path, open);
+    assert!(state.apply_validated_workspace_edit(&plan).is_err());
+    assert_eq!(state.active_doc().unwrap().buffer.text(), "before");
+    assert_eq!(fs::read_to_string(closed)?, "before");
+    Ok(())
+}

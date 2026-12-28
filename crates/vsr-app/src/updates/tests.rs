@@ -73,7 +73,7 @@ fn run(p: &AppPaths, request: Request, now: u64, fake: &mut Fake) -> Outcome {
 fn semver_comparison_and_fixed_release_page() {
     let (_dir, p) = profile();
     let mut fake = Fake::default();
-    for tag in ["v0.1.8", "0.1.9", "v0.1.9+repack"] {
+    for tag in ["v0.1.8", "0.1.9"] {
         fake.send(&release(tag));
         assert!(matches!(run(&p, Request::Manual, NOW, &mut fake), Outcome::Current));
     }
@@ -99,7 +99,9 @@ fn semver_comparison_and_fixed_release_page() {
 fn rejects_prereleases_unpublished_invalid_and_malformed_replies() {
     let (_dir, p) = profile();
     let mut fake = Fake::default();
-    for tag in ["v0.1.10-rc.3", "v02.8.9", "vv1.0.0", "1.2", "../bad", "0.2.0#url", ""] {
+    for tag in
+        ["v0.1.10-rc.3", "v0.1.10+build", "v02.8.9", "vv1.0.0", "1.2", "../bad", "0.2.0#url", ""]
+    {
         fake.send(&release(tag));
         assert!(matches!(run(&p, Request::Manual, NOW, &mut fake), Outcome::Failed(_)));
     }
@@ -111,6 +113,25 @@ fn rejects_prereleases_unpublished_invalid_and_malformed_replies() {
     }
     fake.reply = Some(Response::Ok(vec![0xff], None));
     assert!(matches!(run(&p, Request::Manual, NOW, &mut fake), Outcome::Failed(_)));
+}
+
+#[test]
+fn rejects_build_metadata_in_a_revalidated_cache() {
+    let (_dir, paths) = profile();
+    let mut fake = Fake::default();
+    fake.send(&release("v0.1.10"));
+    assert!(matches!(run(&paths, Request::Manual, NOW, &mut fake), Outcome::Offered(_)));
+    let history_path = paths.data_dir.join("updates-v1/history.json");
+    let mut history: Value = serde_json::from_slice(&fs::read(&history_path).unwrap()).unwrap();
+    history["cached"]["tag"] = json!("v0.1.10+build");
+    fs::write(&history_path, history.to_string()).unwrap();
+
+    fake.reply = Some(Response::Unchanged);
+    let result = check(&paths, Request::Manual, NOW, INSTALLED, Platform::Windows, &mut fake);
+    assert!(result.is_err());
+    assert!(fake.requests.last().unwrap().is_some());
+    let history: Value = serde_json::from_slice(&fs::read(history_path).unwrap()).unwrap();
+    assert!(history["cached"].is_null());
 }
 
 #[test]
@@ -354,4 +375,26 @@ fn compact_notification_is_clickable_and_never_opens_links_from_notes() {
     let (out, action) = draw(vec![click(false)]);
     assert!(out.platform_output.commands.is_empty());
     assert!(matches!(action,super::Action::Save(Request::Skip(v)) if v=="0.1.10"));
+}
+
+#[test]
+fn stale_rate_limits_recover_for_manual_and_automatic_checks() {
+    for (last, until) in [(NOW + 60, NOW + 7200), (NOW - 60, NOW + DAY + 1), (NOW, u64::MAX)] {
+        for request in [Request::Manual, Request::Automatic] {
+            let (_dir, p) = profile();
+            let dir = p.data_dir.join("updates-v1");
+            fs::create_dir_all(&dir).unwrap();
+            let path = dir.join("history.json");
+            let old = json!({"last_check": last, "limited_until": until, "next_check": until,
+                             "skipped": "0.1.10"});
+            fs::write(&path, old.to_string()).unwrap();
+            let mut fake = Fake { reply: Some(Response::Unavailable), ..Default::default() };
+            assert!(matches!(run(&p, request, NOW, &mut fake), Outcome::Unavailable));
+            assert_eq!(fake.requests.len(), 1);
+            let saved: Value = serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
+            assert_eq!(saved["limited_until"], 0);
+            assert_eq!(saved["skipped"], "0.1.10");
+            assert!(matches!(run(&p, Request::Automatic, NOW + 1, &mut fake), Outcome::Quiet));
+        }
+    }
 }

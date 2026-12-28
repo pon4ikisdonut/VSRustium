@@ -195,7 +195,7 @@ Select a VSRustium-managed extension to **Disable**, **Enable**, **Uninstall** o
 
 To reconnect, start the stopped container and open a fresh terminal. **Use Local Terminals** switches future terminals back to the host. Rebuilding can discard changes inside the container and creates a new ID. Select the new container again. Files, Git and debugging still use the host. In 0.2.1 language servers also run on the host. See the container language server instructions above for `dev`.
 
-**Tasks inside a container** — Connect with **Use for New Terminals**, open **Run Task**, choose the container, approve **Read container folder** and review the resolved command. Process tasks and `/bin/sh` tasks use Linux overrides and the selected root. A custom working directory requires GNU `env --chdir`. Avoid secrets in `options.env` because the CLI receives them as command arguments. A failed container task never retries on the host.
+**Tasks inside a container** — Connect with **Use for New Terminals**, open **Run Task**, choose the container, approve **Read container folder** and review the resolved command. Process tasks and `/bin/sh` tasks use Linux overrides and the selected root. A custom working directory uses the container’s `/bin/sh`. Avoid secrets in `options.env` because the CLI receives them as command arguments. A failed container task never retries on the host.
 
 ### Editing and running projects
 

@@ -2670,11 +2670,16 @@ impl VsrAppState {
                     edits,
                 });
             } else {
+                let canonical = std::fs::canonicalize(&path)
+                    .map_err(|err| format!("Cannot resolve {}: {err}", path.display()))?;
                 // A document that was open at request time but has since closed
                 // must not be silently replaced from an unrelated disk snapshot.
-                if expected_versions.contains_key(&path) {
+                if expected_versions.contains_key(&path)
+                    || expected_versions.contains_key(&canonical)
+                {
                     return Err(format!("Stale workspace edit for closed {}", path.display()));
                 }
+                let path = canonical;
                 let before = FileSnapshot::capture(&path)
                     .map_err(|err| format!("Cannot snapshot {}: {err}", path.display()))?;
                 let bytes = std::fs::read(&path)
@@ -2728,6 +2733,15 @@ impl VsrAppState {
                     return Err(format!("Stale workspace edit for {}", document.path.display()));
                 }
             } else {
+                self.remote.check_write(&document.path)?;
+                let current_path = std::fs::canonicalize(&document.path)
+                    .map_err(|err| format!("Cannot resolve {}: {err}", document.path.display()))?;
+                if current_path != document.path {
+                    return Err(format!(
+                        "Workspace edit target moved: {}",
+                        document.path.display()
+                    ));
+                }
                 let Some(expected) = document.expected_snapshot else {
                     return Err("Workspace edit has no file snapshot".to_owned());
                 };
@@ -2789,7 +2803,6 @@ impl VsrAppState {
             } else {
                 vsr_workspace::atomic_write(&document.path, document.updated_text.as_bytes())
                     .map_err(|err| format!("Cannot write {}: {err}", document.path.display()))?;
-                self.capture_file_snapshot(&document.path);
             }
         }
         self.spawn_file_index_if_root();
@@ -4542,6 +4555,31 @@ mod tests {
         let before = state.active_doc().expect("active doc").buffer.text();
         assert!(state.apply_validated_workspace_edit(&stale_plan).is_err());
         assert_eq!(state.active_doc().expect("active doc").buffer.text(), before);
+    }
+
+    #[test]
+    fn workspace_edits_reject_aliases_to_closed_files_and_do_not_track_their_snapshots() {
+        let (dir, mut state, _) = state_with_plain_text("open");
+        let path = dir.path().join("closed.txt");
+        std::fs::write(&path, "before").unwrap();
+        std::fs::create_dir(dir.path().join("child")).unwrap();
+        let alias_uri =
+            vsr_lsp::path_to_file_uri(&dir.path().join("child")).trim_end_matches('/').to_owned()
+                + "/../closed.txt";
+        let uri = vsr_lsp::path_to_file_uri(&path);
+        let edit = TextEdit::new(Range::new(Position::new(0, 0), Position::new(0, 6)), "after");
+        let mut change = LspWorkspaceEdit {
+            changes: HashMap::from([(uri, vec![edit.clone()]), (alias_uri.clone(), vec![edit])]),
+        };
+        assert!(state
+            .validate_workspace_edit(&change, &HashMap::new())
+            .unwrap_err()
+            .contains("duplicate"));
+        change.changes.remove(&alias_uri);
+        let plan = state.validate_workspace_edit(&change, &HashMap::new()).unwrap();
+        state.apply_validated_workspace_edit(&plan).unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "after");
+        assert!(!state.file_snapshots.contains_key(&path.canonicalize().unwrap()));
     }
 
     #[test]

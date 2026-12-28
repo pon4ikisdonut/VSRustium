@@ -41,6 +41,7 @@ fn stable(tag: &str) -> Result<Version> {
     ensure!(tag.len() <= 128, "Invalid release tag");
     let version = Version::parse(tag.strip_prefix('v').unwrap_or(tag))?;
     ensure!(version.pre.is_empty(), "This release is a prerelease");
+    ensure!(version.build.is_empty(), "This release has build metadata");
     Ok(version)
 }
 
@@ -226,12 +227,19 @@ pub(super) fn check(
         history.save(&path)?;
         return Ok(Report::new(Outcome::Saved, history.next_check.saturating_sub(now)));
     }
-    if history.limited_until > now {
-        return Ok(Report::new(Outcome::RateLimited, history.limited_until - now));
+    // Older versions copied the same unbounded reset time into both deadlines.
+    // Ignore either deadline after clock rollback or beyond our scheduling horizon.
+    if history.last_check <= now {
+        let limited = history.limited_until.saturating_sub(now);
+        if (1..=DAY).contains(&limited) {
+            return Ok(Report::new(Outcome::RateLimited, limited));
+        }
+        let scheduled = history.next_check.saturating_sub(now);
+        if !manual && (1..=DAY).contains(&scheduled) {
+            return Ok(Report::new(Outcome::Quiet, scheduled));
+        }
     }
-    if !manual && history.next_check > now && history.last_check <= now {
-        return Ok(Report::new(Outcome::Quiet, history.next_check - now));
-    }
+    history.limited_until = 0;
     let etag = history.etag.as_deref().filter(|s| history.cached.is_some() && valid_etag(s));
     let response = transport.get(etag, now);
     history.last_check = now;

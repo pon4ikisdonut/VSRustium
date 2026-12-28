@@ -264,8 +264,8 @@ mod tests {
     #[tokio::test]
     async fn header_at_limit_allows_a_split_separator() {
         let (mut tx, mut rx) = duplex(64);
-        let mut reader = LspFrameReader::default();
-        reader.max_header_bytes = b"Content-Length: 2".len();
+        let mut reader =
+            LspFrameReader { max_header_bytes: b"Content-Length: 2".len(), ..Default::default() };
 
         tx.write_all(b"Content-Length: 2\r\n").await.expect("header");
         tokio::select! {

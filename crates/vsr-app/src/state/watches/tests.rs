@@ -26,6 +26,25 @@ fn result(value: &str) -> DapEvaluateResult {
 }
 
 #[test]
+fn reapplying_a_watch_queues_it_but_other_rows_remain_duplicates() {
+    let mut watches = Watches::default();
+    commit(&mut watches, None, "counter");
+    commit(&mut watches, None, "other");
+    let id = watches.rows[0].id;
+    watches.rows[0].status = Status::Idle;
+
+    watches.edit(Some(id));
+    let mut draft = watches.draft.take().unwrap();
+    assert!(watches.validate(&draft).is_ok());
+    draft.text = " counter ".into();
+    watches.apply(&draft).unwrap();
+    assert_eq!(watches.rows[0].expression, "counter");
+    assert!(matches!(watches.rows[0].status, Status::Queued));
+    draft.text = "other".into();
+    assert_eq!(watches.validate(&draft), Err("Already watching this expression."));
+}
+
+#[test]
 fn only_explicit_single_line_expressions_enter_the_bounded_queue() {
     let mut list = Watches::default();
     list.edit(None);

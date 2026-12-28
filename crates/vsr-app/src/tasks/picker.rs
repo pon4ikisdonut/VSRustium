@@ -404,9 +404,7 @@ pub(super) fn review(ui: &mut Ui, plan: &Plan) {
             }
             if let Some(folder) = &task.container {
                 if task.cwd.to_str() != Some(folder.path.as_str()) {
-                    ui.weak(
-                        "Custom directories require /usr/bin/env with --chdir in this container.",
-                    );
+                    ui.weak("Custom directories require /bin/sh in this container.");
                 }
                 if !task.env.is_empty() {
                     ui.weak(

@@ -21,7 +21,7 @@ fn registry_url(url: &str) -> bool {
 
 fn fetch(url: &str, query: Option<&str>, limit: u64) -> Result<Vec<u8>> {
     ensure!(registry_url(url), "Invalid registry URL");
-    let mut command = Command::new("curl");
+    let mut command = Command::new(crate::system_curl::curl_path()?);
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
@@ -57,7 +57,7 @@ fn fetch(url: &str, query: Option<&str>, limit: u64) -> Result<Vec<u8>> {
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .spawn()
-        .context("Cannot start curl. Install curl to use Open VSX")?;
+        .context("Cannot start system curl for Open VSX")?;
     let mut bytes = Vec::new();
     let result =
         child.stdout.take().context("Missing curl output")?.take(limit + 1).read_to_end(&mut bytes);

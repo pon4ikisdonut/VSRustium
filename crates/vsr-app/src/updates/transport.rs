@@ -1,6 +1,7 @@
 //! Fixed-origin transport. The caller runs this on a blocking worker, never in an egui frame.
+use super::policy::DAY;
+use crate::system_curl::curl_path;
 use anyhow::{bail, ensure, Context, Result};
-use std::path::PathBuf;
 use std::process::Stdio;
 use std::time::Duration;
 use tokio::{io::AsyncReadExt, process::Command, runtime::Handle, sync::oneshot};
@@ -23,16 +24,6 @@ pub(super) trait Transport {
 pub(super) struct Github {
     pub runtime: Handle,
     pub cancel: oneshot::Receiver<()>,
-}
-
-fn curl_path() -> Result<PathBuf> {
-    // Never let an untrusted folder supply an executable for an automatic check.
-    #[cfg(windows)]
-    let paths = [PathBuf::from(std::env::var_os("SystemRoot").context("Missing SystemRoot")?)
-        .join("System32/curl.exe")];
-    #[cfg(not(windows))]
-    let paths = [PathBuf::from("/usr/bin/curl"), PathBuf::from("/bin/curl")];
-    paths.into_iter().find(|p| p.is_absolute() && p.is_file()).context("System curl is unavailable")
 }
 
 pub(super) fn valid_etag(value: &str) -> bool {
@@ -121,7 +112,7 @@ fn parse(bytes: &[u8], now: u64) -> Result<Response> {
             let reset = field("x-ratelimit-reset")
                 .and_then(|s| s.parse::<u64>().ok())
                 .map(|s| s.saturating_sub(now));
-            let wait = retry.into_iter().chain(reset).max().unwrap_or(3600).max(60);
+            let wait = retry.into_iter().chain(reset).max().unwrap_or(3600).clamp(60, DAY);
             Ok(Response::RateLimited(now.saturating_add(wait)))
         }
         _ => bail!("GitHub could not provide release information"),
@@ -131,6 +122,21 @@ fn parse(bytes: &[u8], now: u64) -> Result<Response> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn rate_limit_headers_are_bounded() {
+        let now = 1_710_450_000;
+        for (status, header, wait) in [
+            (429, "Retry-After: 18446744073709551615", DAY),
+            (403, "X-RateLimit-Reset: 1710457200000", DAY),
+            (429, "Retry-After: 0", 60),
+            (403, "Retry-After: 120\r\nX-RateLimit-Reset: 1710457200", 7200),
+        ] {
+            let raw = format!("HTTP/2 {status}\r\n{header}\r\n\r\n");
+            assert!(matches!(parse(raw.as_bytes(), now).unwrap(),
+                Response::RateLimited(until) if until == now + wait));
+        }
+    }
+
     #[test]
     fn bounded_headers_and_no_redirects() {
         assert!(valid_etag("W/\"v18\""));

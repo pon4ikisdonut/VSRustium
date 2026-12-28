@@ -73,10 +73,8 @@ impl TaskFolder {
         if executable.starts_with('-') || executable.trim().is_empty() {
             return Err("Expected an executable name or POSIX path in the container".into());
         }
-        if cwd != self.path && executable.contains('=') {
-            return Err(
-                "An executable containing '=' cannot use a custom container directory".into()
-            );
+        if !cwd.starts_with('/') {
+            return Err("Expected an absolute POSIX directory in the container".into());
         }
         Ok(())
     }
@@ -102,9 +100,14 @@ impl TaskFolder {
             opts.args.push(format!("--remote-env={key}={value}"));
         }
         if cwd != self.path {
-            // This CLI has no --cwd. GNU env switches directory and directly
-            // execs the literal argv. Tasks in the default folder need no helper.
-            opts.args.extend(["/usr/bin/env".into(), format!("--chdir={cwd}"), "--".into()]);
+            // The directory and command are positional arguments to a fixed POSIX script.
+            opts.args.extend([
+                "/bin/sh".into(),
+                "-c".into(),
+                r#"cd "$1" && shift && exec "$@""#.into(),
+                "vsrustium-task".into(),
+                cwd.into(),
+            ]);
         }
         opts.args.push(executable.to_owned());
         opts.args.extend_from_slice(args);
@@ -165,7 +168,17 @@ mod tests {
         assert_eq!(opts.args[10..], args);
         assert!(folder.terminal("--docker-path", &args, &folder.path, &vars).is_err());
         let opts = folder.terminal("tool", &args, "/project/sub dir", &vars).unwrap();
-        assert_eq!(opts.args[9..13], ["/usr/bin/env", "--chdir=/project/sub dir", "--", "tool"]);
-        assert_eq!(opts.args[13..], args);
+        assert_eq!(
+            opts.args[9..15],
+            [
+                "/bin/sh",
+                "-c",
+                r#"cd "$1" && shift && exec "$@""#,
+                "vsrustium-task",
+                "/project/sub dir",
+                "tool"
+            ]
+        );
+        assert_eq!(opts.args[15..], args);
     }
 }

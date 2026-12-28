@@ -27,6 +27,7 @@ mod remote;
 mod session;
 pub mod snippets;
 pub mod state;
+mod system_curl;
 mod tasks;
 mod testing;
 pub mod theme;

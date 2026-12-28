@@ -78,7 +78,7 @@ impl Watches {
         if text.is_empty() {
             return Err("Enter an expression.");
         }
-        if self.rows.iter().any(|row| row.expression == text) {
+        if self.rows.iter().any(|row| Some(row.id) != draft.id && row.expression == text) {
             return Err("Already watching this expression.");
         }
         if let Some(id) = draft.id {
