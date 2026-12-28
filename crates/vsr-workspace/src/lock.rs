@@ -234,6 +234,16 @@ impl<'a> EditorWrite<'a> {
     }
 }
 
+fn create_write_temp(path: &Path) -> io::Result<File> {
+    let mut options = OpenOptions::new();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    options.write(true).create_new(true).open(path)
+}
+
 /// Atomically write `content` to `path`, assuming the caller already holds the appropriate lock.
 pub(crate) fn atomic_write_while_locked(path: &Path, content: &[u8]) -> Result<()> {
     let parent =
@@ -242,25 +252,25 @@ pub(crate) fn atomic_write_while_locked(path: &Path, content: &[u8]) -> Result<(
     fs::create_dir_all(parent)
         .map_err(|source| WorkspaceError::IoPath { path: parent.to_path_buf(), source })?;
 
-    let existing_perms = fs::metadata(path).ok().map(|m| m.permissions());
+    let existing_perms = match fs::symlink_metadata(path) {
+        Ok(meta) if meta.is_file() => Some(meta.permissions()),
+        Ok(_) => None,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => None,
+        Err(source) => return Err(WorkspaceError::IoPath { path: path.to_owned(), source }),
+    };
     let file_name = path.file_name().and_then(|n| n.to_str()).unwrap_or("file");
     let tmp_path = parent.join(format!(".{file_name}.{}.vsrtmp", Uuid::new_v4()));
 
+    let temp_error = |source| WorkspaceError::IoPath { path: tmp_path.clone(), source };
+    // Only clean up a file we successfully created. Keep it private until
+    // all content is written, then restore the destination mode before sync.
+    let mut tmp = create_write_temp(&tmp_path).map_err(temp_error)?;
     let write_res = (|| -> Result<()> {
-        let mut tmp = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&tmp_path)
-            .map_err(|source| WorkspaceError::IoPath { path: tmp_path.clone(), source })?;
-
-        tmp.write_all(content)
-            .map_err(|source| WorkspaceError::IoPath { path: tmp_path.clone(), source })?;
-        tmp.sync_all()
-            .map_err(|source| WorkspaceError::IoPath { path: tmp_path.clone(), source })?;
-
+        tmp.write_all(content).map_err(temp_error)?;
         if let Some(perms) = existing_perms {
-            let _ = tmp.set_permissions(perms);
+            tmp.set_permissions(perms).map_err(temp_error)?;
         }
+        tmp.sync_all().map_err(temp_error)?;
         drop(tmp);
 
         fs::rename(&tmp_path, path)
@@ -407,5 +417,40 @@ pub fn delete_entry(path: &Path, confirmation: DeleteConfirmation) -> Result<()>
     } else {
         fs::remove_file(path)
             .map_err(|source| WorkspaceError::IoPath { path: path.to_path_buf(), source })
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::{symlink, PermissionsExt};
+
+    #[test]
+    fn atomic_temp_starts_private_and_preserves_existing_modes() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+        let file = create_write_temp(&path).unwrap();
+        assert_eq!(file.metadata().unwrap().permissions().mode() & 0o077, 0);
+        drop(file);
+        for mode in [0o600, 0o750] {
+            fs::set_permissions(&path, fs::Permissions::from_mode(mode)).unwrap();
+            atomic_write_while_locked(&path, b"{}").unwrap();
+            assert_eq!(fs::metadata(&path).unwrap().permissions().mode() & 0o777, mode);
+            assert_eq!(fs::read(&path).unwrap(), b"{}");
+        }
+    }
+
+    #[test]
+    fn atomic_replacement_does_not_inherit_link_target_mode() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("target");
+        let link = dir.path().join("link");
+        fs::write(&target, b"original").unwrap();
+        fs::set_permissions(&target, fs::Permissions::from_mode(0o644)).unwrap();
+        symlink(&target, &link).unwrap();
+        atomic_write_while_locked(&link, b"new").unwrap();
+        assert_eq!(fs::read(&target).unwrap(), b"original");
+        assert_eq!(fs::read(&link).unwrap(), b"new");
+        assert_eq!(fs::metadata(&link).unwrap().permissions().mode() & 0o077, 0);
     }
 }

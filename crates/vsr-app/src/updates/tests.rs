@@ -398,3 +398,13 @@ fn stale_rate_limits_recover_for_manual_and_automatic_checks() {
         }
     }
 }
+
+#[cfg(unix)]
+#[test]
+fn update_state_directory_starts_private() {
+    use std::os::unix::fs::PermissionsExt;
+    let (_dir, p) = profile();
+    run(&p, Request::Remind("0.2.0".into()), NOW, &mut Fake::default());
+    let meta = fs::metadata(p.data_dir.join("updates-v1")).unwrap();
+    assert_eq!(meta.permissions().mode() & 0o077, 0);
+}

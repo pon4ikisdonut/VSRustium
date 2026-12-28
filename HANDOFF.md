@@ -6,6 +6,8 @@ Use an absolute `VSRUSTIUM_USER_DATA_DIR` for isolated GUI and test runs on ever
 
 ## Issue fixes on dev
 
+**#37, #38, #40** — `folder_settings.rs` checks file type and size before decoding project settings. Workspace JSONC allows 4 MiB total so long folder lists and comments survive Save As. Data outside the folder list is limited to 1 MiB. `vsr_workspace::snapshot` opens regular files without following a final link. On Unix, `atomic_write_while_locked` creates private temporary files and propagates permission failures. Only local file URIs can reach path resolution.
+
 **#39, #41, #44** — `vsr-lsp` filters executable search paths. `DapHost` passes the resolved path into the adapter launch. Check Node startup through both the one-shot and long-running bridges. Confirm environment values are visible in local and container launch reviews.
 
 **#35** — `lsp_host/trust.rs` keeps the local language server decision in memory. All process routes pass through `launch_at`. Changing membership or opening a different workspace requires a new review. Label changes alone preserve approval. Verify both shared rust-analyzer and per-folder clangd with unsaved edits. Docker uses its existing separate confirmation.

@@ -9,7 +9,6 @@ use tokio::runtime::Runtime;
 use tokio::sync::mpsc;
 use vsr_core::{Diagnostic, LanguageId, LspServerState, Position, Range, TextEdit};
 use vsr_editor::{EditorDocument, TextBuffer};
-use vsr_lsp::client::normalize_extended_windows_path;
 use vsr_lsp::{
     default_server_for_language, extract_hover_text, find_in_path, path_to_file_uri, LspClient,
     LspDocumentSymbol, LspLocation, LspTextEdit, TextDocumentSyncKind,
@@ -1001,37 +1000,39 @@ pub fn apply_char_text_edits(buffer: &TextBuffer, edits: &[TextEdit]) -> Result<
 /// Converts a `file://` URI into a local filesystem `PathBuf`.
 pub fn file_uri_to_path(uri: &str) -> Option<PathBuf> {
     let rest = uri.strip_prefix("file://")?;
-    // Normalize extended-length Windows paths (`\\?\` prefix, possibly in
-    // forward-slash URI form) to standard drive/UNC paths first.
-    let decoded = normalize_extended_windows_path(&percent_decode(rest));
-    // Windows drive-letter URIs look like `file:///C:/...`; after stripping
-    // `file://` the path starts with `/C:/`, which is not a valid Windows
-    // path. Drop the leading slash when it precedes a drive letter (`X:`).
-    // Unix absolute paths (`/tmp/...`) and UNC paths (`//server/share` or
-    // `server/share` from `file://server/share`) are left untouched.
-    let bytes = decoded.as_bytes();
-    if bytes.len() >= 3 && bytes[0] == b'/' && bytes[1].is_ascii_alphabetic() && bytes[2] == b':' {
-        return Some(PathBuf::from(&decoded[1..]));
+    let (authority, path) = rest.split_once('/')?;
+    if !authority.is_empty() && !authority.eq_ignore_ascii_case("localhost") {
+        return None;
     }
-    Some(PathBuf::from(decoded))
+    // Check separators after decoding, before any filesystem operation. The
+    // only accepted extended prefix is the one followed by a local drive.
+    let decoded = percent_decode(path)?;
+    if decoded.contains('\0') {
+        return None;
+    }
+    let drive = decoded.strip_prefix("/?/").unwrap_or(&decoded);
+    if let [letter, b':', tail @ ..] = drive.as_bytes() {
+        if letter.is_ascii_alphabetic() {
+            return tail.starts_with(b"/").then(|| PathBuf::from(drive));
+        }
+    }
+    if decoded.starts_with(['/', '\\']) {
+        return None;
+    }
+    Some(PathBuf::from(format!("/{decoded}")))
 }
 
-fn percent_decode(input: &str) -> String {
-    let bytes = input.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b'%' && i + 2 < bytes.len() {
-            if let (Some(h), Some(l)) = (hex_val(bytes[i + 1]), hex_val(bytes[i + 2])) {
-                out.push((h << 4) | l);
-                i += 3;
-                continue;
-            }
+fn percent_decode(input: &str) -> Option<String> {
+    let mut bytes = input.bytes();
+    let mut out = Vec::with_capacity(input.len());
+    while let Some(byte) = bytes.next() {
+        if byte == b'%' {
+            out.push((hex_val(bytes.next()?)? << 4) | hex_val(bytes.next()?)?);
+        } else {
+            out.push(byte);
         }
-        out.push(bytes[i]);
-        i += 1;
     }
-    String::from_utf8_lossy(&out).into_owned()
+    String::from_utf8(out).ok()
 }
 
 fn hex_val(b: u8) -> Option<u8> {
@@ -1101,11 +1102,26 @@ mod tests {
     }
 
     #[test]
-    fn unc_file_uri_is_preserved() {
-        let path = file_uri_to_path("file:////server/share/my%20file.rs").expect("decode uri");
-        assert_eq!(path, PathBuf::from("//server/share/my file.rs"));
-        let path = file_uri_to_path("file://server/share/my%20file.rs").expect("decode uri");
-        assert_eq!(path, PathBuf::from("server/share/my file.rs"));
+    fn rejects_nonlocal_and_invalid_file_uris() {
+        for uri in [
+            "file://server/share/file.rs",
+            "file:////server/share/file.rs",
+            "file://localhost//server/share/file.rs",
+            "file:///%2Fserver/share/file.rs",
+            "file:///%5Cserver/share/file.rs",
+            "file:///tmp/%00file.rs",
+            "file:///tmp/%FF",
+            "file:///tmp/%",
+            "file:///C:relative",
+        ] {
+            assert_eq!(file_uri_to_path(uri), None, "{uri}");
+        }
+    }
+
+    #[test]
+    fn localhost_file_uris_use_local_paths() {
+        assert_eq!(file_uri_to_path("file://LOCALHOST/tmp/a"), Some(PathBuf::from("/tmp/a")));
+        assert_eq!(file_uri_to_path("file://localhost/C%3A/a"), Some(PathBuf::from("C:/a")));
     }
 
     #[test]
@@ -1117,20 +1133,17 @@ mod tests {
     }
 
     #[test]
-    fn extended_windows_unc_path_uri_round_trip() {
+    fn extended_windows_unc_path_is_not_local() {
         let uri = path_to_file_uri(Path::new(r"\\?\UNC\server\share\my file.rs"));
         assert_eq!(uri, "file:////server/share/my%20file.rs");
-        let path = file_uri_to_path(&uri).expect("decode uri");
-        assert_eq!(path, PathBuf::from("//server/share/my file.rs"));
+        assert!(file_uri_to_path(&uri).is_none());
     }
 
     #[test]
     fn uri_with_extended_prefix_decodes_to_standard_path() {
         let path = file_uri_to_path("file:////?/C:/Users/Test/my%20file.rs").expect("decode uri");
         assert_eq!(path, PathBuf::from("C:/Users/Test/my file.rs"));
-        let path =
-            file_uri_to_path("file:////?/UNC/server/share/my%20file.rs").expect("decode uri");
-        assert_eq!(path, PathBuf::from("//server/share/my file.rs"));
+        assert!(file_uri_to_path("file:////?/UNC/server/share/my%20file.rs").is_none());
     }
 
     #[test]

@@ -5,7 +5,10 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use crate::folder_settings::{apply_workspace, read_folder, validate_folder_size, Scope};
+use crate::folder_settings::{
+    apply_workspace, read_folder, read_workspace, validate_folder_size, validate_workspace_size,
+    Scope,
+};
 use crate::jsonc::{member_range, top_level_tokens};
 use anyhow::{ensure, Context, Result};
 use serde_json::Value;
@@ -50,24 +53,30 @@ impl Document {
         }
     }
 
-    fn load(&mut self, user: &Path) -> Result<()> {
-        self.source = match self.scope {
-            Scope::Folder => read_folder(&self.path)?,
-            Scope::SavedWorkspace => {
-                let outer = fs::read_to_string(&self.path)?;
-                let value = parse_jsonc_value(&outer)?;
-                ensure!(value.is_object(), "Expected an object in the workspace file");
-                let layer = match member_range(&outer, "settings")? {
-                    Some(span) => outer[span].to_owned(),
-                    None => String::new(),
-                };
-                self.outer = Some(outer);
-                layer
-            }
-            _ => match fs::read_to_string(&self.path) {
-                Err(err) if err.kind() == io::ErrorKind::NotFound => String::new(),
-                result => result?,
+    fn read_source(&self) -> Result<String> {
+        match self.scope {
+            Scope::Folder | Scope::Workspace => read_folder(&self.path),
+            Scope::SavedWorkspace => read_workspace(&self.path),
+            Scope::User => match fs::read_to_string(&self.path) {
+                Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(String::new()),
+                result => Ok(result?),
             },
+        }
+    }
+
+    fn load(&mut self, user: &Path) -> Result<()> {
+        let source = self.read_source()?;
+        self.source = if self.scope == Scope::SavedWorkspace {
+            let value = parse_jsonc_value(&source)?;
+            ensure!(value.is_object(), "Expected an object in the workspace file");
+            let layer = match member_range(&source, "settings")? {
+                Some(span) => source[span].to_owned(),
+                None => String::new(),
+            };
+            self.outer = Some(source);
+            layer
+        } else {
+            source
         };
         self.draft = self.source.clone();
         if self.draft.trim().is_empty() {
@@ -92,7 +101,7 @@ impl Document {
     }
 
     pub fn save(&mut self, user: &Path, text: String) -> Result<()> {
-        if self.scope == Scope::Folder {
+        if self.scope != Scope::User {
             validate_folder_size(&text)?;
         }
         let overrides = parse_jsonc_value(&text)?;
@@ -100,6 +109,7 @@ impl Document {
         let (outer, text) = if self.scope == Scope::SavedWorkspace {
             let original = self.outer.as_deref().context("Reload a valid workspace first")?;
             let outer = replace_settings(original, &text, &overrides)?;
+            validate_workspace_size(&outer)?;
             // Comments surrounding the nested object now belong to the outer JSONC.
             // Keep them there once, even when the next edit uses a checkbox or dropdown.
             let span = member_range(&outer, "settings")?.context("Missing settings object")?;
@@ -111,14 +121,12 @@ impl Document {
         if let Some(dir) = self.path.parent() {
             fs::create_dir_all(dir)?;
         }
-        vsr_workspace::read_modify_write_locked(&self.path, |bytes| {
-            if bytes != self.outer.as_ref().unwrap_or(&self.source).as_bytes() {
-                return Err(
-                    io::Error::other("Settings changed on disk. Reload before saving.").into()
-                );
-            }
-            Ok(outer.as_ref().unwrap_or(&text).as_bytes().to_vec())
-        })?;
+        let write = vsr_workspace::EditorWrite::try_begin(&self.path)?;
+        ensure!(
+            &self.read_source()? == self.outer.as_ref().unwrap_or(&self.source),
+            "Settings changed on disk. Reload before saving."
+        );
+        write.commit(outer.as_ref().unwrap_or(&text).as_bytes())?;
         self.outer = outer;
         self.values = values;
         self.overrides = overrides;

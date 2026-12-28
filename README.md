@@ -94,6 +94,8 @@ Profiles, selective settings sync, and a limited extension test adapter API are 
 
 ### In development after 0.2.2
 
+**Project settings** — Keep `.vscode/settings.json` within 1 MiB. A `.code-workspace` file can use up to 4 MiB including the folder list and up to 1 MiB outside that list. Use regular files and a real `.vscode` directory. Links and Windows directory junctions are rejected. The language server accepts local file URIs, including `localhost`.
+
 **Review launch settings** — Both debug confirmations show all environment overrides. Use absolute directories in `PATH` for language servers, debug adapters and Node. The extension host ignores `NODE_OPTIONS` and `NODE_PATH`.
 
 **Build errors in Problems** — Add `"problemMatcher": "$gcc"` or `"problemMatcher": "$tsc"` to an executable step in a local task. Check the matcher in the task preview. After the plan finishes or a compiler exits with an error, open **Problems** with **Ctrl+Shift+M**. Click a message to jump to its location. Editing the file clears outdated task markers. On Windows the terminal inherits PATH from the process that launched the editor. A task can override it in `options.env`. Use `[]` to disable a matcher. Custom patterns can match one line of output. Remote and container matching, background tasks and multiline patterns are unavailable.

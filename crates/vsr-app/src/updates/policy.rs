@@ -207,6 +207,11 @@ pub(super) fn check(
         return Ok(Report::new(Outcome::Disabled, DAY));
     }
     let dir = paths.data_dir.join("updates-v1");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        std::fs::DirBuilder::new().recursive(true).mode(0o700).create(&dir)?;
+    }
     let _lock = match FileLockGuard::try_lock_exclusive(&dir.join("check.lock")) {
         Ok(lock) => lock,
         Err(WorkspaceError::FileLocked(_)) => return Ok(Report::new(Outcome::Busy, 60)),

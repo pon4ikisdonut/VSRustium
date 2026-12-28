@@ -4,6 +4,8 @@
 
 ### Workbench
 
+- Limit project settings to 1 MiB and reject linked settings files. Create private temporary files on Unix and reject nonlocal language server file URIs (#37, #38, #40).
+
 - Resolve adapters and servers using absolute PATH entries. Isolate Node extension launches from inherited startup options and show debugger environment overrides before approval (#39, #41, #44).
 
 - Ask before starting any local language server. Limit the approval to the folders in this window. Stop the servers from the same review (#35).

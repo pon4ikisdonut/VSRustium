@@ -1,6 +1,7 @@
 //! Bind the JSONC source to the roots opened by this window before editing it.
 
 use super::{add, layout::Layout, Folders, SavedFolders};
+use crate::folder_settings::{read_workspace, validate_workspace_size};
 use crate::tasks::variables::{command_path, relative};
 use anyhow::{ensure, Context, Result};
 use serde_json::{json, Value};
@@ -64,10 +65,9 @@ fn resolve(base: &Path, entries: &[Value]) -> Result<Folders> {
 }
 
 pub(crate) fn read(path: &Path) -> Result<(Folders, SavedFolders)> {
-    // The window stores the canonical file path. Use the very same base when
-    // opening a workspace through a symlink and when saving it later.
+    // Reject links before canonicalization would hide the final component.
+    let source = read_workspace(path)?;
     let path = path.canonicalize()?;
-    let source = fs::read_to_string(&path)?;
     let (_, entries, _) = parse(&source)?;
     let folders = resolve(path.parent().context("Missing workspace directory")?, &entries)?;
     let originals = folders.iter().map(|(root, _)| root.clone()).zip(entries).collect();
@@ -173,13 +173,15 @@ pub(super) fn save(
     let source = match file {
         Some(file) => {
             ensure!(file.canonicalize()? == file, "Workspace file moved. Reopen it first.");
-            fs::read_to_string(file)?
+            read_workspace(file)?
         }
         None => NEW_WORKSPACE.to_owned(),
     };
     let same = file == Some(path);
     let expected = if same { None } else { destination(path)? };
     let (text, entries) = prepare(&source, file.and_then(Path::parent), &base, saved, active)?;
+
+    validate_workspace_size(&text)?;
 
     // Validate the generated paths against the requested order and identity,
     // including cases where a directory disappeared or a link was retargeted.
@@ -190,7 +192,7 @@ pub(super) fn save(
     // A newly created empty file also counts as a conflicting Save As.
     if let Some(file) = file {
         ensure!(
-            file.canonicalize()? == file && fs::read(file)? == source.as_bytes(),
+            file.canonicalize()? == file && read_workspace(file)? == source,
             "Workspace changed on disk"
         );
     }

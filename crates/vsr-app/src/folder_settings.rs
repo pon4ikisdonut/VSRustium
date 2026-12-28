@@ -36,6 +36,9 @@ pub(crate) fn exclusion_filter(
 
 const FOLDER_FILE: &str = ".vscode/settings.json";
 const MAX_FOLDER_BYTES: u64 = 1024 * 1024;
+// Large folder lists and their JSONC comments survive Save Workspace As.
+// The settings and all other top-level data still share the 1 MiB budget.
+const MAX_PROJECT_BYTES: u64 = 4 * MAX_FOLDER_BYTES;
 const SEMANTIC: &str = "editor.semanticHighlighting.enabled";
 
 #[cfg(test)]
@@ -119,7 +122,7 @@ impl Scope {
 }
 
 pub(crate) fn apply_workspace(base: &mut Settings, path: &Path) -> Result<()> {
-    let source = fs::read_to_string(path)?;
+    let source = read_workspace(path)?;
     let mut workspace = parse_jsonc_value(&source)?;
     if let Some(layer) = workspace.get_mut("settings") {
         Scope::SavedWorkspace.apply(base, layer.take())?;
@@ -128,20 +131,56 @@ pub(crate) fn apply_workspace(base: &mut Settings, path: &Path) -> Result<()> {
 }
 
 pub(crate) fn read_folder(path: &Path) -> Result<String> {
-    let meta = match path.metadata() {
-        Ok(meta) => meta,
-        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(String::new()),
-        Err(e) => return Err(e.into()),
-    };
-    ensure!(meta.is_file(), "Expected a regular settings file");
+    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        match parent.symlink_metadata() {
+            Ok(meta) => ensure!(
+                vsr_workspace::snapshot::regular_metadata(&meta, true),
+                "Expected a regular settings directory"
+            ),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(String::new()),
+            Err(e) => return Err(e.into()),
+        }
+    }
+    match path.symlink_metadata() {
+        Ok(meta) => read_settings_file(path, meta, MAX_FOLDER_BYTES),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(String::new()),
+        Err(e) => Err(e.into()),
+    }
+}
+
+pub(crate) fn read_workspace(path: &Path) -> Result<String> {
+    let text = read_settings_file(path, path.symlink_metadata()?, MAX_PROJECT_BYTES)?;
+    validate_workspace_size(&text)?;
+    Ok(text)
+}
+
+pub(crate) fn validate_workspace_size(text: &str) -> Result<()> {
+    let bytes = text.len() as u64;
+    ensure!(bytes <= MAX_PROJECT_BYTES, "Workspace file exceeds 4 MiB");
+    if bytes > MAX_FOLDER_BYTES {
+        let folders = crate::jsonc::member_range(text, "folders")?
+            .filter(|range| text[range.clone()].starts_with('['))
+            .map_or(0, |span| span.len() as u64);
+        ensure!(bytes - folders <= MAX_FOLDER_BYTES, "Workspace settings exceed 1 MiB");
+    }
+    Ok(())
+}
+
+fn read_settings_file(path: &Path, meta: fs::Metadata, limit: u64) -> Result<String> {
+    ensure!(
+        vsr_workspace::snapshot::regular_metadata(&meta, false),
+        "Expected a regular settings file"
+    );
+    ensure!(meta.len() <= limit, "Settings file exceeds {} MiB", limit / MAX_FOLDER_BYTES);
+    let file = vsr_workspace::snapshot::open_regular_nofollow(path)?;
     let mut text = String::new();
-    fs::File::open(path)?.take(MAX_FOLDER_BYTES + 1).read_to_string(&mut text)?;
-    validate_folder_size(&text)?;
+    file.take(limit + 1).read_to_string(&mut text)?;
+    ensure!(text.len() as u64 <= limit, "Settings file exceeds {} MiB", limit / MAX_FOLDER_BYTES);
     Ok(text)
 }
 
 pub(crate) fn validate_folder_size(text: &str) -> Result<()> {
-    ensure!(text.len() as u64 <= MAX_FOLDER_BYTES, "Folder settings exceed 1 MiB");
+    ensure!(text.len() as u64 <= MAX_FOLDER_BYTES, "Workspace settings exceed 1 MiB");
     Ok(())
 }
 
@@ -347,10 +386,9 @@ impl VsrAppState {
             apply_workspace(settings, file)?;
         } else if self.folders.len() <= 1 {
             if let Some(root) = &self.workspace_root {
-                let path = root.join(FOLDER_FILE);
-                if path.is_file() {
-                    Scope::Workspace
-                        .apply(settings, parse_jsonc_value(&fs::read_to_string(path)?)?)?;
+                let source = read_folder(&root.join(FOLDER_FILE))?;
+                if !source.is_empty() {
+                    Scope::Workspace.apply(settings, parse_jsonc_value(&source)?)?;
                 }
             }
         }

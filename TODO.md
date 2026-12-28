@@ -82,6 +82,8 @@ The goal is a fast native Rust editor for everyday use with familiar VS Code wor
 
 ## P2 — Daily use and remaining parity
 
+- [x] Bound reads and saves of workspace settings, keep temporary writes private on Unix and reject network file URIs from language servers.
+
 - [x] Resolve developer tools from absolute directories and show all debug environment overrides during review.
 
 - [x] Start local language servers only after a workspace review. Test cancellation, changing roots, revocation and secondary servers.

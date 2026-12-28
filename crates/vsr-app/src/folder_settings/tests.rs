@@ -415,3 +415,74 @@ fn workspace_settings_block_shell_and_security_overrides() -> Result<()> {
     assert!(Scope::User.supports("terminal.integrated.shell"));
     Ok(())
 }
+
+#[test]
+fn large_folder_metadata_has_its_own_bounded_budget() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let workspace = dir.path().join("metadata.code-workspace");
+    let large = " ".repeat(MAX_FOLDER_BYTES as usize);
+    let source = format!(r#"{{"folders":[{large}],"settings":{{"editor.tabSize":3}}}}"#);
+    fs::write(&workspace, &source)?;
+    assert_eq!(read_workspace(&workspace)?, source);
+    let oversized = format!(r#"{{"folders":[],"settings":{{{large}}}}}"#);
+    fs::write(&workspace, &oversized)?;
+    assert!(read_workspace(&workspace).is_err());
+    let excess = format!(r#"{{"folders":[{}]}}"#, " ".repeat(MAX_PROJECT_BYTES as usize));
+    fs::write(&workspace, &excess)?;
+    assert!(read_workspace(&workspace).is_err());
+    assert!(validate_workspace_size(&excess).is_err());
+    Ok(())
+}
+
+#[test]
+fn workspace_and_single_folder_enforce_the_same_read_limit() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let root = dir.path();
+    let mut state = state_in(root)?;
+    state.workspace_root = Some(root.to_owned());
+    let mut settings = Settings::default();
+    state.apply_workspace_layer(&mut settings)?;
+    let folder = root.join(FOLDER_FILE);
+    fs::create_dir(root.join(".vscode"))?;
+    let workspace = root.join("project.code-workspace");
+    assert!(apply_workspace(&mut settings, &workspace).is_err());
+    let mut text = "{}".to_owned();
+    text.push_str(&" ".repeat(MAX_FOLDER_BYTES as usize - 2));
+    fs::write(&folder, &text)?;
+    fs::write(&workspace, &text)?;
+    state.apply_workspace_layer(&mut settings)?;
+    apply_workspace(&mut settings, &workspace)?;
+    text.push(' ');
+    fs::write(&folder, &text)?;
+    fs::write(&workspace, &text)?;
+    assert!(state.apply_workspace_layer(&mut settings).is_err());
+    assert!(apply_workspace(&mut settings, &workspace).is_err());
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn workspace_and_single_folder_reject_settings_links() -> Result<()> {
+    use std::os::unix::fs::symlink;
+    let dir = tempfile::tempdir()?;
+    let root = dir.path();
+    let mut state = state_in(root)?;
+    state.workspace_root = Some(root.to_owned());
+    let mut settings = Settings::default();
+    let target = root.join("settings.json");
+    fs::write(&target, r#"{"folders":[{"path":"."}]}"#)?;
+    let workspace = root.join("linked.code-workspace");
+    symlink(&target, &workspace)?;
+    assert!(apply_workspace(&mut settings, &workspace).is_err());
+    assert!(!state.open_workspace(&workspace));
+    let linked_dir = root.join("linked-settings");
+    fs::create_dir(&linked_dir)?;
+    fs::write(linked_dir.join("settings.json"), "{}")?;
+    symlink(&linked_dir, root.join(".vscode"))?;
+    assert!(state.apply_workspace_layer(&mut settings).is_err());
+    fs::remove_file(root.join(".vscode"))?;
+    fs::create_dir(root.join(".vscode"))?;
+    symlink(&target, root.join(FOLDER_FILE))?;
+    assert!(state.apply_workspace_layer(&mut settings).is_err());
+    Ok(())
+}
