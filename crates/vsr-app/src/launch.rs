@@ -136,6 +136,7 @@ pub(crate) struct LaunchProfiles {
 
 impl VsrAppState {
     pub(crate) fn reload_launch_profiles(&mut self) {
+        self.debug.container.cancel();
         let project = Arc::new(Project {
             folders: self.folders.clone(),
             workspace_file: self.workspace_file.clone(),
@@ -456,6 +457,43 @@ fn resolve_config(
     folders: &[(PathBuf, String)],
     workspace_level: bool,
 ) -> Result<Launch, String> {
+    resolve_for(value, root, file, folders, workspace_level, None)
+}
+
+/// The named source remains a host file. Expand data arguments one token at a
+/// time using container paths, while program and cwd still require bind checks.
+pub(crate) fn container_profile(
+    target: &Target,
+    folder: &(PathBuf, String),
+    file: Option<&Path>,
+    mount: &str,
+) -> Result<DapLaunchConfig, String> {
+    let path = folder.0.join(".vscode/launch.json");
+    if target.path.as_ref() != &path || path.canonicalize().ok().as_ref() != Some(&path) {
+        return Err("Select a regular .vscode/launch.json inside the mounted folder.".into());
+    }
+    let mut budget = MAX_LAUNCH_BYTES;
+    let configs = read_configs(&path, false, &mut budget)?;
+    let value = configs
+        .iter()
+        .find(|v| v["name"].as_str() == Some(&target.name))
+        .ok_or("The selected launch configuration is missing. Reload and review it again.")?;
+    let (adapter, config) =
+        resolve_for(value, &folder.0, file, std::slice::from_ref(folder), false, Some(mount))?;
+    if adapter.id != "debugpy" {
+        return Err("Dev Container debugging supports Python launch configurations only.".into());
+    }
+    Ok(config)
+}
+
+fn resolve_for(
+    value: &Value,
+    root: &Path,
+    file: Option<&Path>,
+    folders: &[(PathBuf, String)],
+    workspace_level: bool,
+    mount: Option<&str>,
+) -> Result<Launch, String> {
     let fields = &platform_fields(value, PLATFORM)?;
     let request = required(fields, "request")?;
     if request != "launch" {
@@ -483,7 +521,7 @@ fn resolve_config(
     }
     let scoped = workspace_level && folders.len() > 1;
     let mut remaining = MAX_LAUNCH_BYTES as usize;
-    let mut expand = |text: &str| -> Result<String, String> {
+    let mut expand = |text: &str, container: Option<&str>| -> Result<String, String> {
         if scoped
             && [
                 "${workspaceFolder}",
@@ -498,7 +536,7 @@ fn resolve_config(
         {
             return Err("Use a named folder such as ${workspaceFolder:Client} in a workspace launch configuration".into());
         }
-        let value = expand_variables(text, root, file, folders)?;
+        let value = crate::tasks::variables::expand_for(text, root, file, folders, container)?;
         remaining =
             remaining.checked_sub(value.len()).ok_or("Expanded configuration exceeds 1 MiB")?;
         Ok(value)
@@ -521,9 +559,9 @@ fn resolve_config(
         }
         Ok(path)
     };
-    let program = path(expand(required(fields, "program")?)?)?;
+    let program = path(expand(required(fields, "program")?, None)?)?;
     let cwd = match fields.get("cwd") {
-        Some(_) => path(expand(required(fields, "cwd")?)?)?,
+        Some(_) => path(expand(required(fields, "cwd")?, None)?)?,
         None if scoped => folders
             .iter()
             .filter_map(|(folder, _)| tool_root(folder).ok())
@@ -535,7 +573,7 @@ fn resolve_config(
     let mut args = Vec::new();
     if let Some(values) = fields.get("args") {
         for arg in values.as_array().ok_or("Expected an array of strings for 'args'")? {
-            args.push(expand(arg.as_str().ok_or("Expected a string in 'args'")?)?);
+            args.push(expand(arg.as_str().ok_or("Expected a string in 'args'")?, mount)?);
         }
     }
     let mut env = Vec::new();
@@ -544,7 +582,10 @@ fn resolve_config(
             if key.is_empty() || key.contains(['=', '\0']) || key.contains("${") {
                 return Err("Invalid environment variable name".to_owned());
             }
-            env.push((key.clone(), expand(value.as_str().ok_or("Expected a string in 'env'")?)?));
+            env.push((
+                key.clone(),
+                expand(value.as_str().ok_or("Expected a string in 'env'")?, mount)?,
+            ));
         }
     }
     let stop_on_entry = match fields.get("stopOnEntry") {

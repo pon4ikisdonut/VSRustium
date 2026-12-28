@@ -51,11 +51,11 @@ fn mounted_project_requires_exact_identity_labels_and_no_shadow_mounts() {
     let launch = plan(dir.path());
     let root = &launch.route.root;
     let info = json!({
-        "id":launch.route.id, "os":"linux", "status":"running",
+        "id":launch.route.id, "os":"linux", "status":"running", "pid": 101, "started": "2026-01-01T00:00:00Z",
         "root":root, "config":launch.route.config_path,
         "mounts":[["bind",root,launch.mount.folder],["volume","cache","/tmp"]]
     });
-    let check = |v: &Value| launch.check_mount(v.to_string().as_bytes());
+    let check = |v: &Value| launch.route.check_mount(&launch.mount, v.to_string().as_bytes());
     check(&info).unwrap();
     for (key, value) in [
         ("id", json!("a".repeat(12))),
@@ -63,6 +63,8 @@ fn mounted_project_requires_exact_identity_labels_and_no_shadow_mounts() {
         ("os", json!("windows")),
         ("status", json!("exited")),
         ("status", json!("paused")),
+        ("pid", json!(0)),
+        ("started", json!("")),
         ("root", json!("foreign")),
         ("config", json!("")),
         ("config", json!("other/file.json")),

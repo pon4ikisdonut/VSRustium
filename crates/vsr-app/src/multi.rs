@@ -92,6 +92,7 @@ impl VsrAppState {
             &self.folders,
         )?;
         self.workspace_file = Some(target.canonicalize()?);
+        self.stop_container_debug();
         self.switch_breakpoint_workspace(true);
         self.stop_container_language();
         self.reload_clean_buffer(&target);

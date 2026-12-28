@@ -68,9 +68,13 @@ impl WorkspaceMap {
         &self.local
     }
 
+    pub(crate) fn active(&self) -> bool {
+        self.session.strong_count() > 0
+    }
+
     #[must_use]
     pub fn contains(&self, path: &Path) -> bool {
-        self.session.strong_count() > 0
+        self.active()
             && path != self.local
             && path.starts_with(&self.local)
             && path.to_str().is_some_and(plain_path)
@@ -86,11 +90,43 @@ impl WorkspaceMap {
         Ok(())
     }
 
-    pub(super) fn incoming_uri(&self, uri: &str) -> Result<String, LspError> {
-        let remote = decode(uri).ok_or_else(invalid)?;
+    /// DAP uses raw POSIX paths. Never URI-decode a literal file name.
+    pub fn outgoing_file(&self, local: &Path) -> Result<PathBuf, LspError> {
+        self.verify(local)?;
+        Ok(self.remote.join(local.strip_prefix(&self.local).map_err(|_| invalid())?))
+    }
+
+    /// A launch cwd may be the bind root itself or a real subdirectory.
+    pub fn outgoing_directory(&self, local: &Path) -> Result<PathBuf, LspError> {
+        if !self.active()
+            || !local.to_str().is_some_and(plain_path)
+            || !local.is_dir()
+            || local.canonicalize().ok().as_deref() != Some(local)
+        {
+            return Err(LspError::Protocol(
+                "Expected a directory inside the verified bind mount".into(),
+            ));
+        }
+        let relative = local.strip_prefix(&self.local).map_err(|_| invalid())?;
+        Ok(if relative.as_os_str().is_empty() {
+            self.remote.clone()
+        } else {
+            self.remote.join(relative)
+        })
+    }
+
+    pub(crate) fn incoming_file(&self, remote: &Path) -> Result<PathBuf, LspError> {
+        if !remote.to_str().is_some_and(plain_path) {
+            return Err(invalid());
+        }
         let local = self.local.join(remote.strip_prefix(&self.remote).map_err(|_| invalid())?);
         self.verify(&local)?;
-        Ok(path_to_file_uri(&local))
+        Ok(local)
+    }
+
+    pub(super) fn incoming_uri(&self, uri: &str) -> Result<String, LspError> {
+        let remote = decode(uri).ok_or_else(invalid)?;
+        Ok(path_to_file_uri(&self.incoming_file(&remote)?))
     }
 
     fn send_uri(&self, value: &mut Value, root: bool) -> Result<(), LspError> {

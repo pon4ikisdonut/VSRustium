@@ -1,5 +1,6 @@
 //! Explicit project-scoped Dev Container operations. Workspace files stay on the host.
 mod commands;
+pub(crate) mod debug;
 mod inventory;
 pub(crate) mod language;
 #[cfg(all(test, target_os = "linux"))]
@@ -338,6 +339,7 @@ impl Dialog {
             let id = self.selected.clone().ok_or("Select a container")?;
             let route = Route::connect(root, &id, config)?;
             if state.container_shell.as_ref() != Some(&route) {
+                state.stop_container_debug();
                 state.stop_container_language();
             }
             state.container_shell = Some(route);
@@ -368,6 +370,7 @@ impl Dialog {
                 .as_ref()
                 .is_some_and(|r| r.root == root && Some(&r.id) == self.selected.as_ref())
         {
+            state.stop_container_debug();
             state.stop_container_language();
         }
         if action == Action::Rebuild {
@@ -650,6 +653,7 @@ pub(crate) fn show(state: &mut VsrAppState, ctx: &Context) {
             match modal.inner {
                 Intent::Local => {
                     // Closing also cancels a pending check for "Use for New Terminals".
+                    state.stop_container_debug();
                     state.stop_container_language();
                     state.container_shell = None;
                     state.toast(NotificationLevel::Info, "New terminals use the local shell");

@@ -12,6 +12,8 @@ use tokio::sync::{mpsc, oneshot, Mutex, Notify};
 use tokio::task::JoinHandle;
 use tracing::Instrument;
 
+mod mounted;
+use crate::client::workspace::WorkspaceMap;
 use crate::codec::{LspFrameReader, LspFrameWriter};
 use crate::error::LspError;
 use crate::servers::find_in_path;
@@ -313,6 +315,7 @@ type DapPendingMap = Arc<Mutex<HashMap<i64, oneshot::Sender<Result<Value, LspErr
 /// framing codec and child cleanup discipline.
 pub struct DapSession {
     adapter_cmd: String,
+    mount: Option<mounted::Mounted>,
     seq: AtomicI64,
     state: Arc<Mutex<Lifecycle>>,
     writer_tx: Mutex<Option<mpsc::Sender<DapWriterCmd>>>,
@@ -327,8 +330,32 @@ impl DapSession {
     pub fn spawn(adapter_cmd: impl Into<String>, args: &[&str]) -> Result<Self, LspError> {
         let adapter_cmd = adapter_cmd.into();
         let mut command = Command::new(&adapter_cmd);
+        command.args(args);
+        Self::spawn_command(adapter_cmd, command, None)
+    }
+
+    /// Use a caller-verified stdio transport. The logical adapter name controls
+    /// launch semantics only. Never look up or run a second, local adapter.
+    pub fn spawn_mapped_debugpy(
+        command: Command,
+        workspace: WorkspaceMap,
+    ) -> Result<Self, LspError> {
+        if !workspace.active() {
+            return Err(LspError::Closed);
+        }
+        Self::spawn_command(
+            "debugpy-adapter".into(),
+            command,
+            Some(mounted::Mounted::new(workspace)),
+        )
+    }
+
+    fn spawn_command(
+        adapter_cmd: String,
+        mut command: Command,
+        mount: Option<mounted::Mounted>,
+    ) -> Result<Self, LspError> {
         command
-            .args(args)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
@@ -403,6 +430,7 @@ impl DapSession {
 
         Ok(Self {
             adapter_cmd,
+            mount,
             seq: AtomicI64::new(1),
             state,
             writer_tx: Mutex::new(Some(writer_tx)),
@@ -427,6 +455,12 @@ impl DapSession {
             .is_some_and(|name| name.eq_ignore_ascii_case("debugpy-adapter"))
     }
 
+    /// The stdio child transports DAP to an adapter inside a mapped workspace.
+    #[must_use]
+    pub fn is_mapped(&self) -> bool {
+        self.mount.is_some()
+    }
+
     /// Returns the current lifecycle state.
     pub async fn state(&self) -> DapState {
         self.state.lock().await.state
@@ -434,7 +468,11 @@ impl DapSession {
 
     /// Receives the next event emitted by the adapter, if still open.
     pub async fn next_event(&self) -> Option<DapEvent> {
-        self.events.recv().await
+        let mut event = self.events.recv().await?;
+        if let Some(mount) = &self.mount {
+            mount.event(&mut event.body);
+        }
+        Some(event)
     }
 
     /// Sends DAP `initialize`.
@@ -471,7 +509,7 @@ impl DapSession {
         config: &DapLaunchConfig,
         code: &'static str,
     ) -> Result<Value, LspError> {
-        if !self.is_debugpy() || !config.program.is_absolute() {
+        if self.mount.is_some() || !self.is_debugpy() || !config.program.is_absolute() {
             return Err(LspError::Protocol(
                 "Python code requires debugpy and an absolute interpreter path".into(),
             ));
@@ -516,6 +554,9 @@ impl DapSession {
         source_path: &Path,
         specs: &[DapBreakpointSpec],
     ) -> Result<Vec<DapBreakpoint>, LspError> {
+        if self.mount.is_some() && source_path.to_str().is_none() {
+            return Err(LspError::Protocol("Mounted breakpoint paths must be UTF-8".into()));
+        }
         let breakpoints: Vec<Value> = specs.iter().map(breakpoint_spec_to_json).collect();
         let body = self
             .request(
@@ -705,7 +746,17 @@ impl DapSession {
     }
 
     /// Sends a raw DAP request and waits for its matching response.
-    pub async fn request(&self, command: &str, arguments: Value) -> Result<Value, LspError> {
+    pub async fn request(&self, command: &str, mut arguments: Value) -> Result<Value, LspError> {
+        if let Some(mount) = &self.mount {
+            if !mount.outgoing(command, &mut arguments)? {
+                return Ok(json!({"breakpoints":[]}));
+            }
+        }
+        let source = if self.mount.is_some() && command == "setBreakpoints" {
+            arguments["source"]["path"].as_str().map(PathBuf::from)
+        } else {
+            None
+        };
         let seq = self.seq.fetch_add(1, Ordering::Relaxed);
         let (tx, rx) = oneshot::channel();
         self.pending.lock().await.insert(seq, tx);
@@ -725,7 +776,11 @@ impl DapSession {
         if result.is_err() {
             self.pending.lock().await.remove(&seq);
         }
-        result
+        let mut body = result?;
+        if let Some(mount) = &self.mount {
+            mount.incoming(command, source.as_deref(), &mut body)?;
+        }
+        Ok(body)
     }
 
     /// Closes stdin, waits briefly for adapter exit, and kills + reaps on timeout.

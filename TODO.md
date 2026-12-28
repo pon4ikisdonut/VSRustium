@@ -76,7 +76,8 @@ The goal is a fast native Rust editor for everyday use with familiar VS Code wor
 | Extensions | [ ] More activation events, multiple hosts and more APIs | Run a documented fixture set with independent activation, crash recovery and explicit trust. |
 | Containers | [x] Verified Docker lifecycle and container tasks | Exercise shell, task, test selection, stop, start, reconnect and rebuild with a disposable project. |
 | Containers | [x] Run a language server in a pinned Linux Dev Container | Confirm the command and verify an unsaved edit, URI mapping, diagnostics, invalidation and explicit host fallback. |
-| Containers | [ ] More LSP layouts, Git, debug and extension transport | A tool installed only inside the container works there. Host fallback always requires an explicit choice. |
+| Containers | [x] Python debugging over a pinned local Linux container | Launch a saved program, check paths and variables, edit breakpoints, stop and invalidate approval on restart. |
+| Containers | [ ] More LSP layouts, Git, other adapters and extension transport | A tool installed only inside the container works there. Host fallback always requires an explicit choice. |
 
 ## P2 — Daily use and remaining parity
 

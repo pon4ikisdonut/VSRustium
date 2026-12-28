@@ -577,6 +577,7 @@ pub struct HoverPopupState {
 #[derive(Debug, Clone, Default)]
 pub struct DebugPanelState {
     pub(crate) launch: crate::launch::LaunchProfiles,
+    pub(crate) container: crate::containers::debug::Controller,
     pub(crate) breakpoints: breakpoints::State,
     pub(crate) watches: watches::Watches,
     revision: u64,
@@ -631,7 +632,7 @@ impl DebugPanelState {
         ))
     }
 
-    fn report_error(&mut self, message: String) {
+    pub(crate) fn report_error(&mut self, message: String) {
         self.console_lines.push(format!("[error] {message}"));
         self.status_message = message;
     }
@@ -653,7 +654,8 @@ impl DebugPanelState {
         self.clear_frames();
     }
 
-    fn reset_session(&mut self) {
+    pub(crate) fn reset_session(&mut self) {
+        self.container.reset();
         self.watches = watches::Watches::default();
         self.revision = 0;
         self.resume_pending = false;
@@ -1171,6 +1173,7 @@ impl VsrAppState {
             self.saved_folders.clear();
         }
         crate::tasks::reset(self);
+        self.stop_container_debug();
         self.stop_container_language();
         self.workspace_file = file;
         self.container_shell = None;
@@ -3543,6 +3546,7 @@ impl VsrAppState {
     /// Drains all DAP host messages from background tasks into DebugPanelState.
     /// Messages carry a generation ID; stale messages are discarded.
     pub fn drain_dap_messages(&mut self) {
+        self.poll_container_debug();
         self.sync_all_breakpoints();
         while let Ok(msg) = self.dap_rx.try_recv() {
             let generation = match &msg {
@@ -3727,6 +3731,11 @@ impl VsrAppState {
                     self.debug.status_message = message;
                 }
                 crate::dap_host::DapHostMessage::LaunchFailed { message, .. } => {
+                    let message = if let Some(label) = self.debug.container.label() {
+                        format!("{label}: {message}. Check that debugpy-adapter is on PATH in the container.")
+                    } else {
+                        message
+                    };
                     self.dap_host.shutdown_session();
                     self.debug.reset_session();
                     self.debug.report_error(message);
@@ -3744,6 +3753,10 @@ impl VsrAppState {
     /// Starts a DAP debug session using the selected profile or the manual fields.
     pub fn start_debug_session(&mut self) {
         if self.dap_host.has_session() {
+            return;
+        }
+        if self.debug.container.selected {
+            self.review_container_debug();
             return;
         }
         let profile = self.resolve_launch_profile();
@@ -3777,16 +3790,26 @@ impl VsrAppState {
         if self.dap_host.has_session() {
             return;
         }
+        let breakpoints = self.prepare_debug_target(&config, spec.command, python.is_some());
+        self.dap_host.start_configured(spec, config, breakpoints, python);
+    }
+
+    pub(crate) fn prepare_debug_target(
+        &mut self,
+        config: &DapLaunchConfig,
+        adapter: &str,
+        interpreter: bool,
+    ) -> BTreeMap<PathBuf, Vec<vsr_lsp::DapBreakpointSpec>> {
         self.debug.reset_session();
         let breakpoints = self.debug_breakpoints();
         self.debug.dap_state = Some(DapState::Initializing);
-        self.debug.status_message = format!("Starting {}...", spec.command);
-        self.debug.console_lines.push(format!("Starting {} with {}", config.name, spec.command));
-        let target = if python.is_some() { "Interpreter" } else { "Program" };
+        self.debug.status_message = format!("Starting {adapter}...");
+        self.debug.console_lines.push(format!("Starting {} with {adapter}", config.name));
+        let target = if interpreter { "Interpreter" } else { "Program" };
         self.debug.console_lines.push(format!("{target}: {}", config.program.display()));
         self.panel_visible = true;
         self.active_panel_tab = PanelTab::DebugConsole;
-        self.dap_host.start_configured(spec, config, breakpoints, python);
+        breakpoints
     }
 
     /// Stops the current DAP debug session.

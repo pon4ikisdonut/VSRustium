@@ -84,6 +84,7 @@ pub struct DapHost {
     runtime: Arc<Runtime>,
     session: Option<Arc<DapSession>>,
     session_task: Option<tokio::task::JoinHandle<()>>,
+    closing_containers: Vec<tokio::task::JoinHandle<()>>,
     requests: Option<mpsc::UnboundedSender<Request>>,
     generation: u64,
     // Adapters can reuse thread and frame IDs at consecutive stops. The event
@@ -101,6 +102,7 @@ impl DapHost {
             runtime,
             session: None,
             session_task: None,
+            closing_containers: Vec::new(),
             requests: None,
             generation: 0,
             revision: Arc::default(),
@@ -191,6 +193,35 @@ impl DapHost {
                 return;
             }
         };
+        drop(_guard);
+        self.run_session(session, config, breakpoints, python.map(|p| p.code));
+    }
+
+    pub(crate) fn start_container(
+        &mut self,
+        command: tokio::process::Command,
+        mount: vsr_lsp::client::workspace::WorkspaceMap,
+        config: DapLaunchConfig,
+        breakpoints: BTreeMap<PathBuf, Vec<DapBreakpointSpec>>,
+    ) -> Result<(), String> {
+        self.shutdown_session();
+        let session = {
+            let _guard = self.runtime.enter();
+            DapSession::spawn_mapped_debugpy(command, mount)
+                .map_err(|err| format!("Could not start Docker stdio: {err}"))?
+        };
+        self.run_session(Arc::new(session), config, breakpoints, None);
+        Ok(())
+    }
+
+    fn run_session(
+        &mut self,
+        session: Arc<DapSession>,
+        config: DapLaunchConfig,
+        breakpoints: BTreeMap<PathBuf, Vec<DapBreakpointSpec>>,
+        code: Option<&'static str>,
+    ) {
+        let generation = self.generation;
         self.session = Some(Arc::clone(&session));
         let (requests, mut queue) = Requests::new(breakpoints);
         self.requests = Some(requests);
@@ -205,7 +236,7 @@ impl DapHost {
                 let capabilities = configure_session(
                     &session,
                     config,
-                    python.map(|p| p.code),
+                    code,
                     &mut queue,
                     initialized_rx,
                     &tx,
@@ -296,10 +327,15 @@ impl DapHost {
             let old_gen = self.generation;
             self.generation += 1;
             let tx = self.tx.clone();
-            self.runtime.spawn(async move {
+            let mapped = session.is_mapped();
+            let closing = self.runtime.spawn(async move {
                 let _ = session.shutdown().await;
                 let _ = tx.send(DapHostMessage::Terminated { generation: old_gen });
             });
+            if mapped {
+                self.closing_containers.retain(|task| !task.is_finished());
+                self.closing_containers.push(closing);
+            }
         } else {
             self.generation += 1;
         }
@@ -573,6 +609,24 @@ impl DapHost {
     /// Cleanly shuts down the active session and releases all resources.
     pub fn shutdown(&mut self) {
         self.shutdown_session();
+        // Killing the local Docker client alone cannot guarantee that the
+        // Python process stops. Let disconnect reach the adapter before the
+        // desktop runtime is dropped, including an immediately preceding Stop.
+        // Interactive stops and switches always use shutdown_session instead.
+        if self.closing_containers.is_empty() || tokio::runtime::Handle::try_current().is_ok() {
+            return;
+        }
+        let pending = std::mem::take(&mut self.closing_containers);
+        self.runtime.block_on(async move {
+            let finish = async {
+                for task in pending {
+                    let _ = task.await;
+                }
+            };
+            if tokio::time::timeout(std::time::Duration::from_secs(3), finish).await.is_err() {
+                tracing::warn!("Timed out waiting for Dev Container debugger shutdown");
+            }
+        });
     }
 }
 

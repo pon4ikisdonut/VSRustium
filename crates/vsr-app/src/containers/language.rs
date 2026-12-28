@@ -5,7 +5,7 @@
 pub(super) mod live;
 #[cfg(test)]
 mod tests;
-mod transport;
+pub(super) mod transport;
 
 use super::{Action, Config, Dialog, Intent, Route, Ui, VsrAppState};
 use serde_json::Value;
@@ -15,19 +15,20 @@ use vsr_lsp::default_server_for_language;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct Mount {
-    folder: String,
-    user: String,
+    pub(super) folder: String,
+    pub(super) user: String,
 }
 
 impl Mount {
     pub(super) fn parse(bytes: &[u8]) -> Result<Self, String> {
         let text = std::str::from_utf8(bytes).map_err(|_| "Expected UTF-8 devcontainer.json")?;
-        let config = vsr_config::parse_jsonc_value(text).map_err(|_| {
-            "Review the JSON in devcontainer.json before starting a language server"
-        })?;
+        let config = vsr_config::parse_jsonc_value(text)
+            .map_err(|_| "Review the JSON in devcontainer.json before starting a container tool")?;
         if ["dockerComposeFile", "service", "remoteEnv"].iter().any(|key| config.get(key).is_some())
         {
-            return Err("Container language servers require a single container without Compose or remoteEnv.".into());
+            return Err(
+                "Container tools require a single container without Compose or remoteEnv.".into()
+            );
         }
         let folder = config
             .get("workspaceFolder")

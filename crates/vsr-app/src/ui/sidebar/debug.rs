@@ -34,8 +34,12 @@ pub(super) fn show_debug(state: &mut VsrAppState, ui: &mut Ui) {
     let active = state.dap_host.has_session();
     if active {
         toolbar(state, ui, &p);
+        if let Some(label) = state.debug.container.label() {
+            ui.weak(label);
+        }
     } else {
         launch_picker(state, ui, &p);
+        state.debug_destination(ui);
     }
     ui.add_space(8.0);
     ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
@@ -55,6 +59,8 @@ pub(super) fn show_debug(state: &mut VsrAppState, ui: &mut Ui) {
         } else if state.debug.launch.loading() {
             ui.spinner();
             super::panel_message(ui, "Loading launch configurations…");
+        } else if state.debug.container.selected {
+            state.container_debug_review(ui);
         } else if state.debug.launch.reviewing() {
             launch_review(state, ui, &p);
         } else {
@@ -111,6 +117,7 @@ fn launch_picker(state: &mut VsrAppState, ui: &mut Ui, p: &ThemePalette) {
             });
     });
     if selection != launch.selection {
+        state.debug.container.cancel();
         launch.cancel_review();
         launch.selection = selection;
         state.debug.status_message.clear();
@@ -352,7 +359,11 @@ fn call_stack(state: &mut VsrAppState, ui: &mut Ui, p: &ThemePalette) {
         state.select_debug_frame(frame);
     }
     if let Some((path, line, column)) = location {
-        state.open_file_at(&path, line, column);
+        if state.debug.container.allows_frame(&path) {
+            state.open_file_at(&path, line, column);
+        } else {
+            state.debug.report_error("The frame source moved outside the verified mount.".into());
+        }
     }
 }
 

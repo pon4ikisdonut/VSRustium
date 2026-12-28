@@ -96,7 +96,7 @@ pub(crate) fn expand_variables(
 
 // Map each substitution independently. Replacing a host path in the final
 // string could rewrite literal command text or expand a path twice.
-pub(super) fn expand_for(
+pub(crate) fn expand_for(
     text: &str,
     root: &Path,
     file: Option<&Path>,

@@ -205,6 +205,9 @@ pub fn execute_command(state: &mut VsrAppState, ctx: &Context, command_id: &str)
         "workbench.action.debug.stop" => {
             if state.dap_host.has_session() {
                 state.stop_debug_session();
+            } else if state.debug.container.reviewing() {
+                state.debug.container.cancel();
+                state.debug.status_message = "Container launch cancelled.".into();
             } else {
                 state.toast(NotificationLevel::Info, "No active debug session");
             }
