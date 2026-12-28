@@ -17,7 +17,10 @@ pub fn show(state: &mut VsrAppState, ui: &mut Ui) {
         bar.y_range(),
         egui::Stroke::new(1.0_f32, p.activity_bar_border),
     );
-    let slot = bar.height().min(8. * 48.) / 8.;
+    let extension = (state.host.trees.count() > 0
+        || state.active_view == ActivityView::ExtensionViews)
+        .then_some((ActivityView::ExtensionViews, '\u{eb86}', "Extension Views", 0));
+    let slot = (bar.height() / if extension.is_some() { 9. } else { 8. }).min(48.);
     let mut pending = None;
     let views = [
         (
@@ -37,7 +40,7 @@ pub fn show(state: &mut VsrAppState, ui: &mut Ui) {
         (ActivityView::Extensions, '\u{eae6}', "Extensions (Ctrl+Shift+X)", 0),
         (ActivityView::Testing, '\u{ea79}', "Test Explorer", 0),
     ];
-    for (i, (view, glyph, tip, count)) in views.into_iter().enumerate() {
+    for (i, (view, glyph, tip, count)) in views.into_iter().chain(extension).enumerate() {
         let rect =
             Rect::from_min_size(bar.min + vec2(0., slot * i as f32), vec2(bar.width(), slot));
         let resp = ui
@@ -142,6 +145,9 @@ pub fn show(state: &mut VsrAppState, ui: &mut Ui) {
     }
     if let Some(view) = pending {
         toggle_activity_view(state, view);
+        if view == ActivityView::ExtensionViews && state.sidebar_visible {
+            state.host.trees.open_sole();
+        }
         if view == ActivityView::SourceControl {
             state.spawn_git_status();
         }

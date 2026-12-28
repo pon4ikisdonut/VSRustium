@@ -39,6 +39,10 @@ pub(super) fn show_extensions(state: &mut VsrAppState, ui: &mut Ui) {
             if ui.button("Run Local Node Extension...").clicked() {
                 crate::host::pick(state);
             }
+            if state.host.trees.count() > 0 && ui.button("Show Extension Views").clicked() {
+                state.active_view = crate::state::ActivityView::ExtensionViews;
+                state.host.trees.open_sole();
+            }
             if ui.button("Focus Search").clicked() {
                 focus = true;
             }

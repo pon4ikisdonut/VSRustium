@@ -34,6 +34,7 @@ pub fn show(state: &mut VsrAppState, ui: &mut Ui) {
         ActivityView::Debug => show_debug(state, &mut body),
         ActivityView::Testing => crate::testing::sidebar(state, &mut body),
         ActivityView::Extensions => show_extensions(state, &mut body),
+        ActivityView::ExtensionViews => crate::host::trees::show(state, &mut body),
     }
 }
 

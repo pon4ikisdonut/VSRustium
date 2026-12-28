@@ -1,0 +1,12 @@
+{
+  "name": "trees",
+  "publisher": "fixture",
+  "version": "1.0.0",
+  "engines": { "vscode": "^1.91.0" },
+  "main": "./index.cjs",
+  "contributes": {
+    "views": {
+      "explorer": [{ "id": "fixture.view", "name": "Workspace Tree" }]
+    }
+  }
+}

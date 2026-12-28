@@ -58,6 +58,7 @@ function channel() {
   const listeners = new Set();
   const report = error => notify('Extension listener failed: ' + error);
   return {
+    clear() { listeners.clear(); },
     subscribe(fn, receiver, disposables) {
       const bound = fn.bind(receiver);
       const item = new Disposable(() => listeners.delete(bound));
@@ -118,6 +119,7 @@ const api = {
   }
 };
 const testing = installTesting(api);
+const trees = installTrees(api);
 const load = Module._load;
 Module._load = function(id, ...args) { return id === 'vscode' ? api : load.call(this, id, ...args); };
 
@@ -237,26 +239,37 @@ async function handle(request) {
     const tests = await calls.run({...call, canEdit:false}, () => testing.execute(request.test));
     return {tests, messages:call.messages};
   }
+  if (request.tree) {
+    if (!extension || request.doc || request.command || request.treeCommand)
+      throw Error('Unexpected tree request');
+    const tree = await calls.run({...call, canEdit:false}, () => trees.read(request.tree));
+    return {tree, messages:call.messages};
+  }
   calls.run({...call, canEdit:false}, () => observe(request.doc, call));
   try {
     await calls.run(call, async () => {
       if (!extension) {
         const folder = path.dirname(request.manifest), pkg = require(request.manifest);
+        trees.manifest(pkg);
         titles = new Map((pkg.contributes?.commands || []).map(c => [c.command,c.title]));
         extension = require(request.entry);
         await extension.activate({subscriptions, extensionPath:folder, extensionUri:Uri.file(folder), asAbsolutePath:p => path.resolve(folder,p)});
-      } else await api.commands.executeCommand(request.command);
+      } else if (request.treeCommand) await trees.execute(request.treeCommand);
+      else await api.commands.executeCommand(request.command);
     });
   } finally { call.canEdit = false; }
   return {messages:call.messages, edited:call.edited};
 }
-(async () => {
-  for await (const line of require('node:readline').createInterface({input:process.stdin})) {
+return (async () => {
+  for await (const line of requests) {
+    const [seq, request] = JSON.parse(line);
     let reply;
-    try { reply = await handle(JSON.parse(line)); }
+    try { reply = await handle(request); }
     catch (error) { reply = {error:display(error)}; }
     try { reply.controllers = testing.list(); }
     catch (error) { reply = {error:display(error)}; }
+    reply.seq = seq;
+    reply.views = trees.catalog();
     reply.commands = [...commands.keys()].map(id => [id, display(titles?.get(id) || id)]);
     send(JSON.stringify(reply) + '\n');
   }

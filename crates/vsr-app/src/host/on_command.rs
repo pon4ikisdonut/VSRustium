@@ -39,7 +39,7 @@ fn common_js(manifest: &ExtensionManifest) -> bool {
 }
 
 // The trust dialog must be able to show the complete, unambiguous ID.
-fn valid(id: &str) -> bool {
+pub(super) fn valid(id: &str) -> bool {
     !id.is_empty()
         && id.len() <= 512
         && id.chars().all(|c| !c.is_whitespace() && c.escape_debug().count() == 1)

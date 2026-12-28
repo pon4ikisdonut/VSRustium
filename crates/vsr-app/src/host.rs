@@ -1,6 +1,8 @@
 //! One explicitly trusted local Node extension per window.
 pub(crate) mod adapters;
 mod on_command;
+mod process;
+pub(crate) mod trees;
 
 use crate::{
     install::{
@@ -14,13 +16,14 @@ use crate::{
 use anyhow::{ensure, Result};
 use on_command::Selection;
 pub(crate) use on_command::{activate_command, offers};
+use process::Process;
 use serde::Deserialize;
 use serde_json::{json, Value};
+#[cfg(test)]
+use std::process::Command;
 use std::{
-    io::{BufRead, BufReader, Read, Write},
     path::{Path, PathBuf},
-    process::{Child, Command, Stdio},
-    sync::mpsc::{self, Receiver, SyncSender},
+    sync::mpsc::{self, Receiver},
     time::Instant,
 };
 use vsr_core::{DocumentId, NotificationLevel};
@@ -29,63 +32,16 @@ use vsr_lsp::{ExtensionManifest, ExtensionRegistry, ExtensionSource};
 #[derive(Default, Deserialize)]
 #[serde(default)]
 struct Reply {
+    seq: u64,
+    notice: Option<trees::Catalog>,
+    views: Option<trees::Catalog>,
+    tree: Option<trees::Page>,
     commands: Vec<(String, String)>,
     controllers: Vec<adapters::Controller>,
     tests: Option<crate::testing::adapter::Response>,
     messages: Vec<String>,
     edited: Option<String>,
     error: Option<String>,
-}
-struct Process {
-    child: Child,
-    input: SyncSender<Value>,
-    output: Receiver<Result<Reply>>,
-}
-impl Drop for Process {
-    fn drop(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
-    }
-}
-impl Process {
-    const BRIDGE: &str = concat!(
-        include_str!("host/controllers.cjs"),
-        "\n",
-        include_str!("host/test_run.cjs"),
-        "\n",
-        include_str!("extension_host.cjs")
-    );
-
-    fn spawn() -> Result<Self> {
-        let mut child = Command::new("node")
-            .args(["-e", Self::BRIDGE])
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .spawn()?;
-        let mut writer = child.stdin.take().unwrap();
-        let mut reader = BufReader::new(child.stdout.take().unwrap());
-        let (input, requests) = mpsc::sync_channel::<Value>(1);
-        let (results, output) = mpsc::sync_channel(1);
-        std::thread::spawn(move || {
-            for request in requests {
-                let result = (|| -> Result<Reply> {
-                    serde_json::to_writer(&mut writer, &request)?;
-                    writer.write_all(b"\n")?;
-                    writer.flush()?;
-                    let mut line = String::new();
-                    reader.by_ref().take(16 * 1024 * 1024).read_line(&mut line)?;
-                    ensure!(line.ends_with('\n'), "Host stopped or exceeded response limit");
-                    Ok(serde_json::from_str(&line)?)
-                })();
-                let failed = result.is_err();
-                if results.send(result).is_err() || failed {
-                    break;
-                }
-            }
-        });
-        Ok(Self { child, input, output })
-    }
 }
 /// The user's approval covers the current workspace. Keep the paths (without
 /// aliases) so a label change doesn't stop the host. Comparing raw paths does
@@ -161,6 +117,7 @@ struct Pending {
     target: Option<EditTarget>,
     after_activation: Option<String>,
     test: Option<crate::testing::adapter::Job>,
+    tree: Option<trees::Request>,
 }
 
 #[derive(Default)]
@@ -174,6 +131,8 @@ pub(crate) struct Host {
     pub owner: Option<String>,
     pub commands: Vec<(String, String)>,
     controllers: Vec<std::sync::Arc<adapters::Controller>>,
+    pub trees: trees::Views,
+    source: Option<PathBuf>,
     pending: Option<Pending>,
 }
 // Rust canonicalization returns extended-length Windows paths. CommonJS
@@ -296,7 +255,8 @@ impl Launch {
         // Validate and capture the exact editor input before replacing an existing host.
         let (request, pending) = payload(state, self.request, command)?;
         state.host = Host {
-            process: Some(Process::spawn()?),
+            process: Some(Process::start(state.repaint_cb.clone())?),
+            source: Some(self.folder),
             package_locks: self.locks,
             owner: self.owner,
             workspace: Some(Workspace::capture(state)),
@@ -417,6 +377,19 @@ fn payload(
             "path":path,"dirty":doc.is_dirty(),"eol":doc.line_ending().as_str()
         });
     }
+    workspace_payload(state, &mut request)?;
+    let pending = Pending {
+        started: Instant::now(),
+        activation,
+        target,
+        after_activation,
+        test: None,
+        tree: None,
+    };
+    Ok((request, pending))
+}
+
+fn workspace_payload(state: &VsrAppState, request: &mut Value) -> Result<()> {
     request["root"] = json!(state.workspace_root.as_deref().map(node_path).transpose()?);
     let folders = state
         .folders
@@ -424,14 +397,13 @@ fn payload(
         .map(|(folder, name)| Ok((node_path(folder)?, name)))
         .collect::<Result<Vec<_>>>()?;
     request["folders"] = json!(folders);
-    let pending =
-        Pending { started: Instant::now(), activation, target, after_activation, test: None };
-    Ok((request, pending))
+    Ok(())
 }
 impl Host {
     fn send(&mut self, request: Value, pending: Pending) -> Result<()> {
         let process = self.process.as_ref().ok_or_else(|| anyhow::anyhow!("Extension stopped"))?;
         process.input.try_send(request).map_err(|_| anyhow::anyhow!("Host unavailable"))?;
+        self.trees.cancel_review();
         self.pending = Some(pending);
         Ok(())
     }
@@ -459,6 +431,9 @@ pub(crate) fn execute(state: &mut VsrAppState, id: &str) {
     }
 }
 pub(crate) fn poll(state: &mut VsrAppState, ctx: &egui::Context) {
+    if !trees::visible(state) {
+        state.host.trees.cancel_review();
+    }
     stop_if_workspace_changed(state);
     adapters::cancel_if_requested(state);
     if state.should_quit || ctx.input(|input| input.viewport().close_requested()) {
@@ -469,8 +444,21 @@ pub(crate) fn poll(state: &mut VsrAppState, ctx: &egui::Context) {
         return;
     }
     poll_launch(state, ctx);
-    let Some(pending) = &state.host.pending else { return };
+    if let Some(catalog) = state.host.process.as_ref().and_then(Process::take_changes) {
+        if let Err(error) = state.host.trees.update(catalog) {
+            state.host = Host::default();
+            state.toast(NotificationLevel::Error, error.to_string());
+            return;
+        }
+    }
     let Some(process) = &state.host.process else { return };
+    let Some(pending) = &state.host.pending else {
+        if !matches!(process.output.try_recv(), Err(mpsc::TryRecvError::Empty)) {
+            state.host = Host::default();
+            state.toast(NotificationLevel::Error, "Extension host disconnected.");
+        }
+        return;
+    };
     let timeout = if pending.test.is_some() { 120 } else { 20 };
     let result = match process.output.try_recv() {
         Ok(reply) => reply,
@@ -487,6 +475,13 @@ pub(crate) fn poll(state: &mut VsrAppState, ctx: &egui::Context) {
             state.toast(NotificationLevel::Error, e.to_string());
         }
         Ok(mut reply) => {
+            if let Some(catalog) = reply.views.take() {
+                if let Err(error) = state.host.trees.update(catalog) {
+                    state.host = Host::default();
+                    state.toast(NotificationLevel::Error, error.to_string());
+                    return;
+                }
+            }
             if let Err(error) =
                 adapters::update(&mut state.host, std::mem::take(&mut reply.controllers))
             {
@@ -496,6 +491,10 @@ pub(crate) fn poll(state: &mut VsrAppState, ctx: &egui::Context) {
             }
             if let Some(job) = pending.test {
                 adapters::finish(state, ctx, job, reply);
+                return;
+            }
+            if let Some(request) = pending.tree {
+                trees::finish(state, request, reply);
                 return;
             }
             if let Some(e) = reply.error {
@@ -512,9 +511,10 @@ pub(crate) fn poll(state: &mut VsrAppState, ctx: &egui::Context) {
                 state.toast(
                     NotificationLevel::Info,
                     format!(
-                        "Extension registered {} commands and {} test controllers",
+                        "Extension registered {} commands, {} test controllers and {} tree views",
                         reply.commands.len(),
-                        state.host.controllers.len()
+                        state.host.controllers.len(),
+                        state.host.trees.count()
                     ),
                 );
             }
@@ -560,15 +560,6 @@ mod snapshot_tests;
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn node_bridge_fits_windows_command_line_even_with_crlf_and_quoting() {
-        // Upper bound for the MS CRT quoting rules, including a possible
-        // extra CR per line and room for the executable, -e and trailing NUL.
-        let text = Process::BRIDGE;
-        let escaped = text.encode_utf16().count() + text.matches(['\n', '\\', '"']).count();
-        assert!(escaped + 1024 <= 32_767, "Node bridge needs up to {escaped} UTF-16 units");
-    }
 
     #[test]
     fn launch_rechecks_dependencies_and_never_requests_their_activation() -> Result<()> {

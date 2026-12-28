@@ -1,0 +1,172 @@
+//! One ordered request stream and one continuous reader. Provider events may
+//! arrive between replies; only the latest view registry is needed by the UI.
+use super::{trees::Catalog, Reply};
+use anyhow::{ensure, Result};
+use serde_json::Value;
+use std::{
+    io::{BufRead, BufReader, BufWriter, Read, Write},
+    process::{Child, Command, Stdio},
+    sync::{
+        mpsc::{self, Receiver, SyncSender},
+        Arc, Mutex,
+    },
+};
+
+type Repaint = Option<Arc<dyn Fn() + Send + Sync>>;
+type Changes = Arc<Mutex<Option<Catalog>>>;
+
+const LOADER: &str = include_str!("bootstrap.cjs");
+const BRIDGE: &str = concat!(
+    include_str!("controllers.cjs"),
+    "\n",
+    include_str!("test_run.cjs"),
+    "\n",
+    include_str!("trees.cjs"),
+    "\n",
+    include_str!("../extension_host.cjs")
+);
+
+pub(super) struct Process {
+    pub child: Child,
+    pub input: SyncSender<Value>,
+    pub output: Receiver<Result<Reply>>,
+    changes: Changes,
+}
+
+impl Drop for Process {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+impl Process {
+    #[cfg(test)]
+    pub fn spawn() -> Result<Self> {
+        Self::start(None)
+    }
+
+    pub fn start(repaint: Repaint) -> Result<Self> {
+        let mut child = Command::new("node")
+            .args(["-e", LOADER])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()?;
+        let writer = BufWriter::new(child.stdin.take().unwrap());
+        let reader = BufReader::new(child.stdout.take().unwrap());
+        let (input, requests) = mpsc::sync_channel(1);
+        let (results, output) = mpsc::sync_channel(1);
+        let changes = Changes::default();
+        let updates = changes.clone();
+        let disconnected = results.clone();
+        std::thread::spawn(move || {
+            if let Err(err) = write_requests(writer, requests) {
+                let _ = disconnected.send(Err(err));
+            }
+        });
+        std::thread::spawn(move || {
+            if let Err(err) = read_replies(reader, &results, &updates, &repaint) {
+                if results.send(Err(err)).is_ok() {
+                    if let Some(wake) = repaint {
+                        wake();
+                    }
+                }
+            }
+        });
+        Ok(Self { child, input, output, changes })
+    }
+
+    pub fn take_changes(&self) -> Option<Catalog> {
+        self.changes.lock().unwrap_or_else(|e| e.into_inner()).take()
+    }
+}
+
+fn write_requests(mut writer: impl Write, requests: Receiver<Value>) -> Result<()> {
+    // The only executable record is compiled into this binary. All later
+    // records are ordinary JSON values, including paths and editor text.
+    serde_json::to_writer(&mut writer, BRIDGE)?;
+    writer.write_all(b"\n")?;
+    for (seq, request) in (1_u64..).zip(requests) {
+        serde_json::to_writer(&mut writer, &(seq, request))?;
+        writer.write_all(b"\n")?;
+        writer.flush()?;
+    }
+    Ok(())
+}
+
+fn read_replies(
+    mut reader: impl BufRead,
+    results: &SyncSender<Result<Reply>>,
+    changes: &Changes,
+    repaint: &Repaint,
+) -> Result<()> {
+    let mut expected = 1;
+    loop {
+        let mut line = String::new();
+        reader.by_ref().take(16 * 1024 * 1024).read_line(&mut line)?;
+        ensure!(line.ends_with('\n'), "Host stopped or exceeded response limit");
+        let mut reply: Reply = serde_json::from_str(&line)?;
+        if let Some(catalog) = reply.notice.take() {
+            ensure!(reply.seq == 0 && line.len() <= 64 * 1024, "Invalid view event");
+            let replaced = changes.lock().unwrap_or_else(|e| e.into_inner()).replace(catalog);
+            if replaced.is_some() {
+                continue;
+            }
+        } else {
+            ensure!(reply.seq == expected, "Unexpected extension host response");
+            expected += 1;
+            if results.send(Ok(reply)).is_err() {
+                return Ok(());
+            }
+        }
+        if let Some(wake) = repaint {
+            wake();
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn coalesced_notices_cannot_consume_the_next_reply_or_reuse_a_sequence() -> Result<()> {
+        let records = concat!(
+            "{\"notice\":{\"version\":1,\"items\":[]}}\n",
+            "{\"notice\":{\"version\":2,\"items\":[{\"id\":\"view\",\"title\":\"Tree\",\"serial\":2,\"revision\":2}]}}\n",
+            "{\"seq\":1,\"messages\":[\"ready\"]}\n",
+            "{\"seq\":1,\"edited\":\"late\"}\n"
+        );
+        let (sender, received) = mpsc::sync_channel(2);
+        let changes = Changes::default();
+        let error = read_replies(records.as_bytes(), &sender, &changes, &None).unwrap_err();
+        assert!(error.to_string().contains("Unexpected"));
+        assert_eq!(received.try_recv()??.messages, ["ready"]);
+        assert!(received.try_recv().is_err());
+        let mut views = crate::host::trees::Views::default();
+        views.update(changes.lock().unwrap().take().unwrap())?;
+        assert_eq!(views.count(), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn windows_argv_contains_only_a_small_bootstrap_and_first_input_keeps_its_frame() -> Result<()>
+    {
+        let escaped = LOADER.encode_utf16().count() + LOADER.matches(['\n', '\\', '"']).count();
+        assert!(escaped < 4096);
+        assert!(BRIDGE.len() < 512 * 1024);
+        let request =
+            serde_json::json!({"command":"русский 🚀", "doc":{"text":"a\nb\r\n\u{2028}\u{2029}c"}});
+        let (tx, rx) = mpsc::channel();
+        tx.send(request.clone())?;
+        drop(tx);
+        let mut bytes = Vec::new();
+        write_requests(&mut bytes, rx)?;
+        let mut lines = std::str::from_utf8(&bytes)?.lines();
+        assert_eq!(serde_json::from_str::<String>(lines.next().unwrap())?, BRIDGE);
+        assert_eq!(serde_json::from_str::<(u64, Value)>(lines.next().unwrap())?, (1, request));
+        assert!(lines.next().is_none());
+        Ok(())
+    }
+}

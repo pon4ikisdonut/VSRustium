@@ -2,7 +2,13 @@
 
 ## [Unreleased](https://github.com/pon4ikisdonut/VSRustium/compare/v0.2.2...dev)
 
-No unreleased changes yet.
+### Workbench
+
+- Preserve the launching shell’s PATH in Windows terminals, including compiler directories added for the current session. Explicit task environment values still take precedence.
+- Show local task diagnostics for GCC, TypeScript and custom single-line matchers. Link Problems to source locations and clear stale task results after edits.
+- Display trees from approved local extensions. Load child items on demand and require confirmation for tree commands. Pass the host bridge over stdin and preserve Unicode line separators inside documents.
+- Launch Python debugging inside a trusted single-folder Linux Dev Container. Confirm the exact Docker target and command, translate source paths and reject stale approvals.
+- Move periodic Hot Exit writes off the UI thread. Retain the recovery lock through each write and commit the latest edits or the explicit discard on exit. Measure first text and input latency under an isolated X11 display.
 
 ## [0.2.2](https://github.com/pon4ikisdonut/VSRustium/compare/v0.2.1...v0.2.2) — 2026-12-28
 
@@ -29,14 +35,11 @@ The [20-workflow estimate](docs/PARITY.md) remains **67.5%**. The updates below 
 - Run selected Python tests once and inspect line coverage in Test Explorer. Reject changed files, stale selections and incomplete reports.
 - Disable a managed extension for one project, stop affected running commands and retain profile-wide restrictions across updates.
 - Add a searchable keyboard shortcut editor, key recording, conflict checks, removal and reset. Keep JSONC comments and update the menu and palette after a change.
-- Preserve the launching shell’s PATH in Windows terminals, including compiler directories added for the current session. Explicit task environment values still take precedence.
-- Show local task diagnostics for GCC, TypeScript and custom single-line matchers. Link Problems to source locations and clear stale task results after edits.
 - Resolve sequential task dependencies by label, preview the entire plan and stop before the next step on failure, cancellation or a changed definition.
 - Keep breakpoints for closed local files across restarts. Check the saved source before applying markers and leave restored conditions and log messages off until reviewed.
 - Edit DAP conditional breakpoints, hit counts and logpoints while debugging. Keep markers with edited lines through Undo and Redo and report unsupported modes.
 - Request semantic tokens from compatible language servers. Reject stale replies, preserve selection contrast and prevent duplicate edits after language server restarts.
 - List commands from enabled managed CommonJS packages before activation. Confirm the exact source, check dependencies and recheck the editor before dispatch.
-- Launch Python debugging inside a trusted single-folder Linux Dev Container. Confirm the exact Docker target and command, translate source paths and reject stale approvals.
 - Run a language server from a pinned local Linux container after separate confirmation. Translate project paths and reject stale sessions, remote endpoints and targets outside the bind mount.
 - Measure selected JS and TS tests in one run. Match nested node:test selections by their complete names and reject extra, repeated or missing results.
 - Discover and run tests supplied by a trusted local CommonJS extension. Keep IDs across refresh, rerun failures and inspect reported statement locations in Code Coverage.
@@ -50,7 +53,6 @@ The [20-workflow estimate](docs/PARITY.md) remains **67.5%**. The updates below 
 - Apply the profile’s save rules to files outside the active workspace after a root change, including delayed saves and Save As.
 - Keep dirty editors, Undo history, breakpoints and saved baselines attached to their paths after an Explorer file or directory rename.
 - Offer to save, discard or keep workspace folders, names and hidden JSON settings drafts when quitting or opening another local project. Recheck editor recovery after the settings change.
-- Move periodic Hot Exit writes off the UI thread. Retain the recovery lock through each write and commit the latest edits or the explicit discard on exit. Measure first text and input latency under an isolated X11 display.
 - Avoid starting an automatic check or waking the window five seconds after launch when the loaded update mode is manual or disabled.
 
 ## [0.2.1](https://github.com/pon4ikisdonut/VSRustium/compare/v0.1.6...v0.2.1) — 2026-12-27

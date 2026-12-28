@@ -89,6 +89,7 @@ pub(crate) fn submit(
             after_activation: None,
             target: None,
             test: Some(job),
+            tree: None,
         },
     )?;
     state.request_repaint();

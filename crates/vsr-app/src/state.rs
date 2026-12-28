@@ -50,6 +50,7 @@ pub enum ActivityView {
     Debug,
     Testing,
     Extensions,
+    ExtensionViews,
 }
 
 /// Active tab in the bottom panel.
