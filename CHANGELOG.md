@@ -4,6 +4,8 @@
 
 ### Workbench
 
+- Show the actual edited text in rename previews, bound snippet expansion and preserve semantic colors in Sticky Scroll on large files (#48, #49, #53).
+
 - Require SSHFS symlink containment, resolve unmount and test cancellation tools by absolute path and check Git discard targets before removing untracked files (#45).
 
 - Constrain file creation and deletion to the selected workspace. Recheck remote writes and keep extension themes and their includes inside the extension directory (#46, #47).

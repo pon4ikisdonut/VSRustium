@@ -101,19 +101,24 @@ fn headers(
         let start = buffer.line_to_char(line);
         let len = buffer.line_len_chars(line).min(MAX_HEADER_CHARS);
         let text = buffer.slice_chars(start, start + len);
-        let (byte, spans) = if let Some(source) = full_text {
-            let start = buffer.line_to_byte(line);
-            let spans = highlighter.highlight_document_range(
+        let byte = buffer.line_to_byte(line);
+        let spans = if let Some(source) = full_text {
+            highlighter.highlight_document_range(
                 doc.id,
                 doc.version,
                 doc.language,
                 source,
-                start,
-                start + text.len(),
-            );
-            (start, spans)
+                byte,
+                byte + text.len(),
+            )
         } else {
-            (0, lex_highlight_range(doc.language, &text, 0, text.len()))
+            // The row painter uses document bytes for lexical and semantic tokens.
+            let mut spans = lex_highlight_range(doc.language, &text, 0, text.len());
+            for span in &mut spans {
+                span.byte_start += byte;
+                span.byte_end += byte;
+            }
+            spans
         };
         rows.push(Header { line, text, byte, spans });
         lower = line + 1;
@@ -294,6 +299,17 @@ mod tests {
         let rows = headers(&doc, &mut syntax, &[3, 4, 5, 6], 4, None);
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].text, "\tif ok {");
+        let header = &rows[0];
+        let offset = source.find(&header.text).unwrap();
+        assert!(offset > FULL_SYNTAX_LIMIT);
+        assert_eq!(header.byte, offset);
+        assert!(!header.spans.is_empty());
+        for span in &header.spans {
+            assert_eq!(
+                &source[span.byte_start..span.byte_end],
+                &header.text[span.byte_start - offset..span.byte_end - offset]
+            );
+        }
         assert!(headers(&doc, &mut syntax, &[270, 271], 4, None).is_empty());
         assert_eq!(row_limit(60., 19.), 0);
         assert_eq!(row_limit(160., 19.), 2);

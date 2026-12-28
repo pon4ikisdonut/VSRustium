@@ -6,6 +6,8 @@ Use an absolute `VSRUSTIUM_USER_DATA_DIR` for isolated GUI and test runs on ever
 
 ## Issue fixes on dev
 
+**#48, #49, #53** — Rename previews store validated UTF-8 byte ranges for each document. Snippet limits cover source, variables, mirrored fields and the expanded result. Sticky Scroll uses the original document position for semantic highlighting even when syntax is computed per line.
+
 **#45** — SSHFS requires `contain_symlinks`. Verify mount and unmount with a compatible build. Windows test cancellation uses System32. On Unix, Git checks each directory using a handle and removes a file relative to its verified parent. On Windows, Git rechecks the full path and refuses reparse points. Neither workflow excludes every concurrent replacement of the final name.
 
 **#46, #47** — `state/rename.rs` validates Explorer targets and rechecks SSHFS before changes. Verify create and delete in the second root and on a disconnected mount. The extension theme loader checks each include against the canonical package directory, file count and cumulative bytes.

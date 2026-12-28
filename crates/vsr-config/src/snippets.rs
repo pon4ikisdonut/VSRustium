@@ -1,5 +1,6 @@
 use crate::jsonc::parse_jsonc;
 use serde::{Deserialize, Serialize};
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::path::Path;
 use vsr_core::{Result, VsrError};
@@ -61,16 +62,14 @@ pub struct SnippetContext {
     /// One-based line number (`$TM_LINE_NUMBER`).
     pub tm_line_number: usize,
     pub clipboard: String,
+    /// Reject snippets that reference a clipboard value too large to retain.
+    pub clipboard_too_large: bool,
 }
 
 impl SnippetContext {
     /// Builds a snippet context from an optional file path, 1-based line number, and clipboard.
     #[must_use]
-    pub fn from_file(
-        path: Option<&Path>,
-        line_number: usize,
-        clipboard: impl Into<String>,
-    ) -> Self {
+    pub fn from_file(path: Option<&Path>, line_number: usize, clipboard: impl AsRef<str>) -> Self {
         let (tm_filename, tm_filename_base, tm_filepath) = match path {
             Some(p) => (
                 p.file_name().and_then(|s| s.to_str()).unwrap_or_default().to_owned(),
@@ -79,25 +78,35 @@ impl SnippetContext {
             ),
             None => (String::new(), String::new(), String::new()),
         };
+        let clipboard = clipboard.as_ref();
+        let clipboard_too_large = clipboard.len() > MAX_OUTPUT_BYTES;
         Self {
             tm_filename,
             tm_filename_base,
             tm_filepath,
             tm_line_number: line_number.max(1),
-            clipboard: clipboard.into(),
+            clipboard: if clipboard_too_large { String::new() } else { clipboard.to_owned() },
+            clipboard_too_large,
         }
     }
 
-    fn resolve_var(&self, name: &str) -> Option<String> {
-        match name {
-            "TM_FILENAME" => Some(self.tm_filename.clone()),
-            "TM_FILENAME_BASE" => Some(self.tm_filename_base.clone()),
-            "TM_FILEPATH" => Some(self.tm_filepath.clone()),
-            "TM_LINE_NUMBER" => Some(self.tm_line_number.to_string()),
-            "TM_LINE_INDEX" => Some(self.tm_line_number.saturating_sub(1).to_string()),
-            "CLIPBOARD" => Some(self.clipboard.clone()),
-            _ => None,
-        }
+    fn resolve_var(
+        &self,
+        name: &str,
+        budget: &mut ParseBudget,
+    ) -> std::result::Result<Option<Cow<'_, str>>, ()> {
+        let value = match name {
+            "TM_FILENAME" => Cow::Borrowed(self.tm_filename.as_str()),
+            "TM_FILENAME_BASE" => Cow::Borrowed(self.tm_filename_base.as_str()),
+            "TM_FILEPATH" => Cow::Borrowed(self.tm_filepath.as_str()),
+            "TM_LINE_NUMBER" => Cow::Owned(self.tm_line_number.to_string()),
+            "TM_LINE_INDEX" => Cow::Owned(self.tm_line_number.saturating_sub(1).to_string()),
+            "CLIPBOARD" if self.clipboard_too_large => return Err(()),
+            "CLIPBOARD" => Cow::Borrowed(self.clipboard.as_str()),
+            _ => return Ok(None),
+        };
+        budget.variable_bytes = budget.variable_bytes.checked_sub(value.len()).ok_or(())?;
+        Ok(Some(value))
     }
 }
 
@@ -128,16 +137,37 @@ pub struct ExpandedSnippet {
 /// Expands VS Code snippet syntax (`$0`, `$1`, `${1:default}`, `$TM_FILENAME`,
 /// `$TM_FILENAME_BASE`, `$TM_FILEPATH`, `$TM_LINE_NUMBER`, `$CLIPBOARD`, `\$` escapes)
 /// and returns the rendered text along with ordered tabstop byte/char ranges.
+/// Returns an empty expansion on overflow. Editors should use [`try_expand_snippet`]
+/// to distinguish overflow from an intentionally empty body.
 #[must_use]
 pub fn expand_snippet(body: &str, ctx: &SnippetContext) -> ExpandedSnippet {
+    try_expand_snippet(body, ctx)
+        .unwrap_or_else(|| ExpandedSnippet { text: String::new(), tabstops: Vec::new() })
+}
+
+/// Abort the complete expansion if any stage exceeds its budget.
+#[must_use]
+pub fn try_expand_snippet(body: &str, ctx: &SnippetContext) -> Option<ExpandedSnippet> {
+    if body.len() > MAX_OUTPUT_BYTES {
+        return None;
+    }
+    let mut budget = ParseBudget { variable_bytes: MAX_OUTPUT_BYTES, fields: MAX_TABSTOPS };
     let mut defaults = BTreeMap::new();
     let mut template = Template::default();
-    parse_template(body, ctx, &mut template, &mut defaults, 0);
+    parse_template(body, ctx, &mut template, &mut defaults, 0, &mut budget).ok()?;
     let mut rendered = RenderedSnippet::default();
-    render_template(&template, &defaults, &mut rendered, &mut Vec::new());
+    render_template(&template, &defaults, &mut rendered, &mut Vec::new())?;
     let RenderedSnippet { text, mut tabstops, .. } = rendered;
     tabstops.sort_by_key(|ts| if ts.index == 0 { (1, 0) } else { (0, ts.index) });
-    ExpandedSnippet { text, tabstops }
+    Some(ExpandedSnippet { text, tabstops })
+}
+
+/// Independent caps for source, variable substitutions, output, and cached defaults.
+pub const MAX_OUTPUT_BYTES: usize = 1024 * 1024;
+
+struct ParseBudget {
+    variable_bytes: usize,
+    fields: usize,
 }
 
 const MAX_NESTING: usize = 32;
@@ -155,10 +185,11 @@ fn parse_template(
     template: &mut Template,
     defaults: &mut BTreeMap<usize, Template>,
     depth: usize,
-) {
+    budget: &mut ParseBudget,
+) -> std::result::Result<(), ()> {
     if depth >= MAX_NESTING {
         template.text.push_str(body);
-        return;
+        return Ok(());
     }
 
     let mut chars = body.chars().peekable();
@@ -188,7 +219,7 @@ fn parse_template(
                     template.text.push_str("${");
                     continue;
                 };
-                expand_braced(&inner, ctx, template, defaults, depth + 1);
+                expand_braced(&inner, ctx, template, defaults, depth + 1, budget)?;
             }
             Some(d) if d.is_ascii_digit() => {
                 let mut num = String::new();
@@ -201,6 +232,7 @@ fn parse_template(
                     }
                 }
                 if let Ok(index) = num.parse::<usize>() {
+                    budget.fields = budget.fields.checked_sub(1).ok_or(())?;
                     template.fields.push((index, template.text.len()));
                 }
             }
@@ -214,7 +246,7 @@ fn parse_template(
                         break;
                     }
                 }
-                if let Some(val) = ctx.resolve_var(&name) {
+                if let Some(val) = ctx.resolve_var(&name, budget)? {
                     template.text.push_str(&val);
                 } else {
                     template.text.push('$');
@@ -226,6 +258,7 @@ fn parse_template(
             }
         }
     }
+    Ok(())
 }
 
 #[derive(Default)]
@@ -233,12 +266,17 @@ struct RenderedSnippet {
     text: String,
     tabstops: Vec<SnippetTabstop>,
     char_offset: usize,
+    default_bytes: usize,
 }
 
 impl RenderedSnippet {
-    fn push(&mut self, text: &str) {
+    fn push(&mut self, text: &str) -> Option<()> {
+        if text.len() > MAX_OUTPUT_BYTES - self.text.len() {
+            return None;
+        }
         self.text.push_str(text);
         self.char_offset += text.chars().count();
+        Some(())
     }
 }
 
@@ -249,12 +287,15 @@ fn render_template(
     defaults: &BTreeMap<usize, Template>,
     out: &mut RenderedSnippet,
     ancestors: &mut Vec<usize>,
-) {
+) -> Option<()> {
     let mut previous_byte = 0;
     for &(index, byte) in &template.fields {
-        out.push(&template.text[previous_byte..byte]);
+        out.push(&template.text[previous_byte..byte])?;
         previous_byte = byte;
-        if ancestors.contains(&index) || out.tabstops.len() >= MAX_TABSTOPS {
+        if out.tabstops.len() >= MAX_TABSTOPS {
+            return None;
+        }
+        if ancestors.contains(&index) {
             continue;
         }
         let source_order = out.tabstops.len();
@@ -273,7 +314,7 @@ fn render_template(
         if let Some(default) = defaults.get(&index) {
             if ancestors.len() < MAX_NESTING {
                 ancestors.push(index);
-                render_template(default, defaults, out, ancestors);
+                render_template(default, defaults, out, ancestors)?;
                 ancestors.pop();
             }
         }
@@ -282,9 +323,13 @@ fn render_template(
         stop.source_order_end = source_order_end;
         stop.end_byte = out.text.len();
         stop.end_char = out.char_offset;
+        out.default_bytes += stop.end_byte - start_byte;
+        if out.default_bytes > MAX_OUTPUT_BYTES {
+            return None;
+        }
         stop.default_text = out.text[start_byte..stop.end_byte].to_owned();
     }
-    out.push(&template.text[previous_byte..]);
+    out.push(&template.text[previous_byte..])
 }
 
 fn read_braced(chars: &mut std::iter::Peekable<std::str::Chars<'_>>) -> Option<String> {
@@ -320,7 +365,8 @@ fn expand_braced(
     template: &mut Template,
     defaults: &mut BTreeMap<usize, Template>,
     depth: usize,
-) {
+    budget: &mut ParseBudget,
+) -> std::result::Result<(), ()> {
     let (head, fallback) = match inner.split_once(':') {
         Some((h, f)) => (h, Some(f)),
         None => (inner, None),
@@ -332,17 +378,18 @@ fn expand_braced(
                 // Reserve the first explicit default before parsing its children.
                 entry.insert(Template::default());
                 let mut default = Template::default();
-                parse_template(value, ctx, &mut default, defaults, depth);
+                parse_template(value, ctx, &mut default, defaults, depth, budget)?;
                 defaults.insert(index, default);
             }
         }
+        budget.fields = budget.fields.checked_sub(1).ok_or(())?;
         template.fields.push((index, template.text.len()));
-        return;
+        return Ok(());
     }
 
-    match (ctx.resolve_var(head), fallback) {
+    match (ctx.resolve_var(head, budget)?, fallback) {
         (Some(value), _) if !value.is_empty() => template.text.push_str(&value),
-        (_, Some(fallback)) => parse_template(fallback, ctx, template, defaults, depth),
+        (_, Some(fallback)) => parse_template(fallback, ctx, template, defaults, depth, budget)?,
         (Some(_), None) => {}
         (None, None) => {
             template.text.push_str("${");
@@ -350,6 +397,7 @@ fn expand_braced(
             template.text.push('}');
         }
     }
+    Ok(())
 }
 
 /// Loads snippets from a VS Code JSON/JSONC snippets document.
@@ -409,6 +457,23 @@ mod tests {
             })
             .collect();
         assert_eq!(stops, [(1, 1, 3, "a🦀"), (2, 2, 3, "🦀"), (2, 4, 5, "🦀"), (3, 6, 7, "3")]);
+    }
+
+    #[test]
+    fn snippet_budgets_cover_direct_variables_mirrors_and_nested_defaults() {
+        let ctx = SnippetContext::from_file(None, 1, "🦀".repeat(MAX_OUTPUT_BYTES / 8));
+        let exact = try_expand_snippet("${1:$CLIPBOARD}$1", &ctx).expect("exact limit");
+        assert_eq!(exact.text.len(), MAX_OUTPUT_BYTES);
+        assert_eq!(exact.tabstops[1].end_char, MAX_OUTPUT_BYTES / 4);
+        for body in
+            ["${1:$CLIPBOARD}$1x", "$CLIPBOARD$CLIPBOARD$CLIPBOARD", "${1:${2:${3:$CLIPBOARD}}}"]
+        {
+            assert!(try_expand_snippet(body, &ctx).is_none());
+        }
+        let oversized = SnippetContext::from_file(None, 1, "x".repeat(MAX_OUTPUT_BYTES + 1));
+        assert!(oversized.clipboard.is_empty());
+        assert!(try_expand_snippet("$CLIPBOARD", &oversized).is_none());
+        assert_eq!(expand_snippet("ok", &oversized).text, "ok");
     }
 
     #[test]

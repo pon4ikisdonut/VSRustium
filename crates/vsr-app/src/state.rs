@@ -462,6 +462,17 @@ pub struct ValidatedDocumentEdit {
     pub updated_text: String,
     /// Editor-coordinate edits, retained for previews and tests.
     pub edits: Vec<TextEdit>,
+    /// Byte ranges in original_text, computed once with the validated source buffer.
+    preview_ranges: Vec<std::ops::Range<usize>>,
+}
+
+impl ValidatedDocumentEdit {
+    pub(crate) fn preview_edits(&self) -> impl Iterator<Item = (&TextEdit, &str)> {
+        self.edits
+            .iter()
+            .zip(&self.preview_ranges)
+            .map(|(edit, range)| (edit, &self.original_text[range.clone()]))
+    }
 }
 
 /// Signature-help response state for the next UI layer.
@@ -2643,6 +2654,14 @@ impl VsrAppState {
                     })
                     .collect()
             };
+        let preview_ranges = |buffer: &TextBuffer, edits: &[TextEdit]| {
+            edits
+                .iter()
+                .map(|edit| {
+                    buffer.pos_to_byte(edit.range.start)..buffer.pos_to_byte(edit.range.end)
+                })
+                .collect()
+        };
         let mut documents = Vec::new();
         for (uri, raw_edits) in &edit.changes {
             if raw_edits.is_empty() {
@@ -2677,6 +2696,7 @@ impl VsrAppState {
                     expected_snapshot: None,
                     original_text,
                     updated_text,
+                    preview_ranges: preview_ranges(&buffer, &edits),
                     edits,
                 });
             } else {
@@ -2711,6 +2731,7 @@ impl VsrAppState {
                     expected_snapshot: Some(after),
                     original_text: text,
                     updated_text,
+                    preview_ranges: preview_ranges(&buffer, &edits),
                     edits,
                 });
             }
@@ -4569,6 +4590,23 @@ mod tests {
         assert!(state.rename_picker.as_ref().is_some_and(|picker| picker.phase
             == RenamePickerPhase::Loading
             && picker.request_id.is_some()));
+    }
+
+    #[test]
+    fn rename_preview_preserves_unicode_and_multiline_ranges() {
+        let (_dir, state, path) = state_with_plain_text("first\r\n😀old value\r\nβeta\r\n");
+        let edits = vec![
+            TextEdit::new(Range::new(Position::new(1, 2), Position::new(1, 5)), "new"),
+            TextEdit::new(Range::new(Position::new(1, 6), Position::new(2, 1)), "suffix"),
+        ];
+        let changes = HashMap::from([(vsr_lsp::path_to_file_uri(&path), edits)]);
+        let plan = state
+            .validate_workspace_edit(&LspWorkspaceEdit { changes }, &state.open_document_versions())
+            .expect("valid workspace edit");
+        let doc = &plan.documents[0];
+        let preview: Vec<_> = doc.preview_edits().map(|(_, old)| old).collect();
+        assert_eq!(preview, ["old", "value\r\nβ"]);
+        assert_eq!(doc.updated_text, "first\r\n😀new suffixeta\r\n");
     }
 
     #[test]

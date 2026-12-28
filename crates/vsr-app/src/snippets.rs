@@ -6,7 +6,10 @@
 
 use std::collections::BTreeMap;
 
-use vsr_config::{expand_snippet, Snippet, SnippetContext};
+use vsr_config::{
+    snippets::{try_expand_snippet, MAX_OUTPUT_BYTES},
+    Snippet, SnippetContext,
+};
 use vsr_core::{DocumentId, LanguageId, LineEnding};
 use vsr_editor::{normalize_line_endings, Cursor, EditGroup, EditOp, EditorDocument};
 
@@ -162,9 +165,18 @@ pub fn expand_snippet_for_document(
     ctx: &SnippetContext,
     ending: LineEnding,
 ) -> SnippetExpansion {
+    try_expand_for_document(snippet, ctx, ending)
+        .unwrap_or_else(|| SnippetExpansion { text: String::new(), tabstops: Vec::new() })
+}
+
+fn try_expand_for_document(
+    snippet: &Snippet,
+    ctx: &SnippetContext,
+    ending: LineEnding,
+) -> Option<SnippetExpansion> {
     let body = normalize_line_endings(&snippet.body.as_text(), ending);
     let ctx = normalize_context(ctx, ending);
-    let expanded = expand_snippet(&body, &ctx);
+    let expanded = try_expand_snippet(&body, &ctx)?;
     let tabstops = expanded
         .tabstops
         .into_iter()
@@ -176,7 +188,7 @@ pub fn expand_snippet_for_document(
             end_char: stop.end_char,
         })
         .collect();
-    SnippetExpansion { text: expanded.text, tabstops }
+    Some(SnippetExpansion { text: expanded.text, tabstops })
 }
 
 fn normalize_context(ctx: &SnippetContext, ending: LineEnding) -> SnippetContext {
@@ -211,7 +223,7 @@ pub fn apply_expansion(
         return None;
     }
 
-    let expansion = expand_snippet_for_document(&matched.snippet, ctx, doc.buffer.line_ending());
+    let expansion = try_expand_for_document(&matched.snippet, ctx, doc.buffer.line_ending())?;
     let text_len = expansion.text.chars().count();
     let insertion_end = start.checked_add(text_len)?;
     let mut tabstops: Vec<SnippetTabstop> = expansion
@@ -313,6 +325,13 @@ impl SnippetSession {
         let group = &self.tabstops[self.current..];
         let group = &group[..group.partition_point(|stop| stop.index == index)];
         let relative = op.start_char - active.start_char;
+        // A later paste can also fan out to all mirrors. Keep the primary edit
+        // and end the session if copying it would exceed the expansion budget.
+        let mirror_bytes =
+            op.old_text.len().saturating_add(op.new_text.len()).saturating_mul(group.len() - 1);
+        if mirror_bytes > MAX_OUTPUT_BYTES {
+            return false;
+        }
         let mirrors: Vec<_> = group[1..]
             .iter()
             .rev()
@@ -443,6 +462,34 @@ mod tests {
                 scope: scope.map(str::to_owned),
             },
         )
+    }
+
+    #[test]
+    fn oversized_snippet_leaves_the_trigger_and_history_unchanged() {
+        let registry = BTreeMap::from([snippet("pair", "pair", "${1:$CLIPBOARD}$1", None)]);
+        let matched =
+            find_snippet_match(&registry, "pair", 4, LanguageId::PlainText).expect("valid snippet");
+        let mut doc = EditorDocument::from_text(DocumentId(2), None, LanguageId::PlainText, "pair");
+        let version = doc.version;
+        let ctx = SnippetContext::from_file(None, 1, "x".repeat(MAX_OUTPUT_BYTES / 2 + 1));
+        assert!(apply_expansion(&mut doc, 7, &matched, 0, &ctx).is_none());
+        assert_eq!(doc.buffer.text(), "pair");
+        assert_eq!(doc.version, version);
+    }
+
+    #[test]
+    fn large_mirror_edit_keeps_only_the_primary_change() {
+        let registry = BTreeMap::from([snippet("triple", "tri", "$1/$1/$1", None)]);
+        let matched =
+            find_snippet_match(&registry, "tri", 3, LanguageId::PlainText).expect("valid snippet");
+        let mut doc = EditorDocument::from_text(DocumentId(2), None, LanguageId::PlainText, "tri");
+        let mut session = apply_expansion(&mut doc, 7, &matched, 0, &SnippetContext::default())
+            .expect("valid snippet");
+        let before = doc.cursors.clone();
+        let text = "x".repeat(MAX_OUTPUT_BYTES / 2 + 1);
+        doc.insert_text(&text);
+        assert!(!session.on_edit(&mut doc, &before));
+        assert_eq!(doc.buffer.text(), format!("{text}//"));
     }
 
     #[test]

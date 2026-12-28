@@ -676,7 +676,7 @@ fn symbol_kind_label(kind: u32) -> &'static str {
 /// This is the LSP symbol rename, distinct from the filesystem rename overlay.
 fn show_rename_picker(state: &mut VsrAppState, ctx: &Context) {
     let p = state.palette.clone();
-    let Some(picker) = state.rename_picker.clone() else {
+    let Some(picker) = state.rename_picker.as_mut() else {
         return;
     };
 
@@ -704,9 +704,9 @@ fn show_rename_picker(state: &mut VsrAppState, ctx: &Context) {
             RenamePickerPhase::Input => {
                 ui.label(RichText::new("Enter new name:").size(12.0).color(p.muted_fg));
                 ui.add_space(4.0);
-                if let Some(rp) = state.rename_picker.as_mut() {
+                {
                     let resp = ui.add(
-                        egui::TextEdit::singleline(&mut rp.new_name)
+                        egui::TextEdit::singleline(&mut picker.new_name)
                             .hint_text("New symbol name…")
                             .desired_width(f32::INFINITY),
                     );
@@ -716,7 +716,7 @@ fn show_rename_picker(state: &mut VsrAppState, ctx: &Context) {
                     }
                 }
                 if ctx.input(|i| i.key_pressed(Key::Enter)) {
-                    let name = state.rename_picker.as_ref().unwrap().new_name.clone();
+                    let name = picker.new_name.clone();
                     if !name.trim().is_empty() {
                         request_rename = Some(name);
                     }
@@ -724,7 +724,7 @@ fn show_rename_picker(state: &mut VsrAppState, ctx: &Context) {
                 ui.add_space(6.0);
                 ui.horizontal(|ui| {
                     if ui.button("Rename").clicked() {
-                        let name = state.rename_picker.as_ref().unwrap().new_name.clone();
+                        let name = picker.new_name.clone();
                         if !name.trim().is_empty() {
                             request_rename = Some(name);
                         }
@@ -773,19 +773,7 @@ fn show_rename_picker(state: &mut VsrAppState, ctx: &Context) {
                                     .monospace()
                                     .color(p.accent),
                             );
-                            for edit_item in &doc.edits {
-                                let old_text = doc
-                                    .original_text
-                                    .chars()
-                                    .skip(edit_item.range.start.character)
-                                    .take(
-                                        edit_item
-                                            .range
-                                            .end
-                                            .character
-                                            .saturating_sub(edit_item.range.start.character),
-                                    )
-                                    .collect::<String>();
+                            for (edit_item, old_text) in doc.preview_edits() {
                                 ui.label(
                                     RichText::new(format!(
                                         "    line {}: replace '{}' with '{}'",

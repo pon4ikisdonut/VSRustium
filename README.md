@@ -94,6 +94,8 @@ Profiles, selective settings sync, and a limited extension test adapter API are 
 
 ### In development after 0.2.2
 
+**Rename and snippets** — Inspect the full replaced text in multi-line rename previews. Snippet expansion is limited to 1 MiB. If an edit would exceed the linked field budget, the editor keeps the primary edit and stops mirroring it.
+
 **SSHFS and Git** — Use an SSHFS build that supports `contain_symlinks` and install `fusermount3`. Untracked file discard refuses symbolic links and Windows reparse points.
 
 **Explorer and themes** — Create files and folders one name at a time in the selected folder. On an unavailable SSH mount, reconnect before creating or deleting files. Extension themes can include other files inside their package, up to 16 files and 4 MiB total.
