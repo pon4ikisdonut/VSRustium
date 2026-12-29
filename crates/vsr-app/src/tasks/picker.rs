@@ -1,7 +1,7 @@
 //! The workbench owns the overlay, the overlay owns this request. Dropping
 //! or replacing it discards late results, including approved launch requests.
 
-use super::{runner, Destination, Group, Picker, Plan, Workspace};
+use super::{plan::MAX_PARALLEL, runner, Destination, Group, Picker, Plan, Workspace};
 use crate::state::{Overlay, VsrAppState};
 use egui::{Context, Id, Key, Modifiers, ScrollArea, Ui};
 use std::sync::{Arc, Mutex};
@@ -402,11 +402,19 @@ pub(super) fn review(ui: &mut Ui, plan: &Plan) {
     ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Wrap);
     ui.weak(format!("Workspace folder  {}", plan.root.display()));
     let count = plan.steps.len();
+    let nested = plan.nested();
     if plan.parallel != 0 {
-        ui.strong(format!("{} · {} commands in parallel", plan.label, plan.parallel));
+        if plan.parallel == 1 {
+            ui.strong(format!("{} · 1 shared prerequisite", plan.label));
+        } else if nested {
+            ui.strong(format!("{} · {count} steps · up to {MAX_PARALLEL} at once", plan.label));
+            ui.weak("Steps start when their listed prerequisites succeed. Shared steps run once.");
+        } else {
+            ui.strong(format!("{} · {} commands in parallel", plan.label, plan.parallel));
+        }
         ui.weak("Each command opens its own terminal. A failure or closing a terminal stops the other running steps. Changes already made cannot be undone.");
         if count > plan.parallel {
-            ui.weak("The final command runs only after every parallel command succeeds.");
+            ui.weak("The final command runs only after every prerequisite succeeds.");
         }
     } else if count > 1 || plan.steps[0].label != plan.source.title(&plan.label) {
         let summary =
@@ -423,7 +431,18 @@ pub(super) fn review(ui: &mut Ui, plan: &Plan) {
     for (index, task) in plan.steps.iter().enumerate() {
         ui.push_id(index, |ui| {
             ui.separator();
-            if plan.parallel == 0 {
+            if nested && index < plan.parallel {
+                ui.strong(format!("{}/{count}  {}", index + 1, task.label));
+                let deps = &plan.after[index];
+                if deps.is_empty() {
+                    ui.weak("Ready at start");
+                } else if let [step] = deps.as_slice() {
+                    ui.weak(format!("Wait for step  {}", step + 1));
+                } else {
+                    let numbers = deps.iter().map(|n| (n + 1).to_string()).collect::<Vec<_>>();
+                    ui.weak(format!("Wait for steps  {}", numbers.join(", ")));
+                }
+            } else if plan.parallel == 0 {
                 ui.strong(format!("{}/{count}  {}", index + 1, task.label));
             } else if index < plan.parallel {
                 ui.strong(format!("Parallel {}/{}  {}", index + 1, plan.parallel, task.label));

@@ -72,7 +72,7 @@ fn parallel_review_preserves_each_command_and_separates_the_final_step() {
 }
 
 #[test]
-fn parallel_groups_are_explicit_bounded_and_limited_to_independent_foreground_leaves() {
+fn parallel_groups_are_explicit_bounded_and_limited_to_foreground_tasks() {
     let (_temp, workspace) = project();
     let root = &workspace.folders[0].0;
     let valid = json!({"version":"2.0.0","type":"process","tasks":[
@@ -89,7 +89,7 @@ fn parallel_groups_are_explicit_bounded_and_limited_to_independent_foreground_le
         (0, "dependsOn", json!(["A", "B", "C", "D", "E"]), "2 to 4"),
         (0, "dependsOn", json!(["A", "A"]), "Duplicate"),
         (0, "dependsOn", json!(["A", "Build"]), "cycle"),
-        (1, "dependsOn", json!("B"), "cannot have dependencies"),
+        (1, "dependsOn", json!("Build"), "cycle"),
         (2, "isWatching", json!(true), "Background"),
         (3, "isBackground", json!(true), "Background"),
         (4, "problemMatcher", json!("$gcc"), "problemMatcher"),
@@ -107,6 +107,112 @@ fn parallel_groups_are_explicit_bounded_and_limited_to_independent_foreground_le
     write(root, inherited);
     let picker = Picker::load(&workspace, Group::Build, || false).unwrap();
     assert!(matches!(picker.preview, Err(e) if e.contains("selected task")));
+}
+
+#[test]
+fn nested_parallel_review_shows_sequence_barriers_joins_and_shared_steps_once() {
+    let (_temp, workspace) = project();
+    let root = &workspace.folders[0].0;
+    let mut document = json!({"version":"2.0.0","type":"process","tasks":[
+        {"label":"Build","group":"build","dependsOn":["prep","compile","package"],
+         "dependsOrder":"sequence","command":"publish","problemMatcher":"$gcc"},
+        {"label":"prep","command":"prep"},
+        {"label":"compile","dependsOn":["assets","api"],"dependsOrder":"parallel","command":"link"},
+        {"label":"assets","dependsOn":["js","css"],"dependsOrder":"parallel"},
+        {"label":"js","command":"js","dependsOn":"shared"},
+        {"label":"css","command":"css","dependsOn":"shared"},
+        {"label":"api","command":"api","dependsOn":"shared"},
+        {"label":"shared","command":"shared"},
+        {"label":"package","command":"package"}
+    ]});
+    write(root, document.clone());
+    let mut picker = Picker::load(&workspace, Group::Build, || false).unwrap();
+    assert!(picker.approved().is_none());
+    picker.trusted = true;
+    let plan = picker.approved().unwrap();
+    assert!(plan.nested());
+    assert_eq!(plan.parallel, 7);
+    assert_eq!(
+        plan.steps.iter().map(|t| t.executable.as_str()).collect::<Vec<_>>(),
+        ["prep", "shared", "js", "css", "api", "link", "package", "publish"]
+    );
+    assert_eq!(plan.after, [vec![], vec![0], vec![1], vec![1], vec![1], vec![2, 3, 4], vec![5]]);
+    let ctx = egui::Context::default();
+    let output = ctx.run(Default::default(), |ctx| {
+        egui::CentralPanel::default().show(ctx, |ui| picker::review(ui, &plan));
+    });
+    let labels: Vec<_> = output
+        .shapes
+        .iter()
+        .filter_map(|s| match &s.shape {
+            egui::Shape::Text(t) => Some(t.galley.text()),
+            _ => None,
+        })
+        .collect();
+    for label in [
+        "Build · 8 steps · up to 4 at once",
+        "Ready at start",
+        "2/8  shared",
+        "Wait for steps  3, 4, 5",
+        "After all succeed  Build",
+    ] {
+        assert!(labels.contains(&label), "{labels:?}");
+    }
+
+    // The first task was resolved before encountering any parallel children.
+    document["tasks"][1]["problemMatcher"] = json!("$gcc");
+    write(root, document);
+    let picker = Picker::load(&workspace, Group::Build, || false).unwrap();
+    assert!(matches!(picker.preview, Err(e) if e.contains("prep") && e.contains("problemMatcher")));
+}
+
+#[test]
+fn nested_parallel_accepts_exactly_64_nodes_including_the_final_command() {
+    let (_temp, workspace) = project();
+    let root = &workspace.folders[0].0;
+    let mut tasks = vec![json!({"label":"Build","group":"build","command":"finish",
+        "dependsOrder":"parallel","dependsOn":["step61","step62"]})];
+    for i in 0..63 {
+        let mut task = json!({"label":format!("step{i}"),"command":"compile"});
+        if i >= 2 {
+            task["dependsOn"] = json!(format!("step{}", i - 2));
+        }
+        tasks.push(task);
+    }
+    write(root, json!({"version":"2.0.0","type":"process","tasks":tasks}));
+    let plan = Picker::load(&workspace, Group::Build, || false).unwrap().preview.unwrap();
+    assert_eq!(plan.parallel, 63);
+    assert_eq!(plan.steps.len(), 64);
+    assert!(plan.after[0].is_empty() && plan.after[31].is_empty());
+    assert_eq!(plan.after[62], [61]);
+    tasks[0]["dependsOn"] = json!(["step63", "step62"]);
+    tasks.push(json!({"label":"step63","command":"compile","dependsOn":"step61"}));
+    write(root, json!({"version":"2.0.0","type":"process","tasks":tasks}));
+    let picker = Picker::load(&workspace, Group::Build, || false).unwrap();
+    assert!(matches!(picker.preview, Err(e) if e.contains("at most 64")));
+}
+
+#[test]
+fn nested_parallel_merges_late_constraints_and_refuses_conflicting_sequences() {
+    let (_temp, workspace) = project();
+    let root = &workspace.folders[0].0;
+    let mut document = json!({"version":"2.0.0","type":"process","tasks":[
+        {"label":"Build","group":"build","dependsOrder":"parallel","dependsOn":["b","forward"]},
+        {"label":"forward","dependsOn":["a","b"],"dependsOrder":"sequence"},
+        {"label":"reverse","dependsOn":["b","a"],"dependsOrder":"sequence"},
+        {"label":"a","command":"a"}, {"label":"b","command":"b"}
+    ]});
+    write(root, document.clone());
+    let plan = Picker::load(&workspace, Group::Build, || false).unwrap().preview.unwrap();
+    assert_eq!(plan.steps[0].label, "a");
+    assert_eq!(plan.steps[1].label, "b");
+    assert_eq!(plan.after, [vec![], vec![0]]);
+    document["tasks"][0]["dependsOn"] = json!(["reverse", "forward"]);
+    write(root, document);
+    let mut picker = Picker::load(&workspace, Group::Build, || false).unwrap();
+    assert!(matches!(&picker.preview, Err(e) if e.contains("cycle") && e.contains("sequence")));
+    picker.trusted = true;
+    assert!(picker.approved().is_none());
 }
 
 #[test]
@@ -223,7 +329,7 @@ fn cycles_invalid_order_unknown_labels_and_unsupported_steps_invalidate_the_enti
         (json!({"label":"bad","dependsOn":"missing"}), "Unknown dependency"),
         (json!({"label":"bad","dependsOn":["ok","ok"],"dependsOrder":"sequence"}), "Duplicate"),
         (json!({"label":"bad","dependsOn":["ok","other"]}), "sequence"),
-        (json!({"label":"bad","dependsOn":["ok","other"],"dependsOrder":"parallel"}), "Parallel"),
+        (json!({"label":"bad","dependsOn":["ok","all"],"dependsOrder":"parallel"}), "cycle"),
         (json!({"label":"bad","dependsOn":"ok","dependsOrder":false}), "sequence"),
         (json!({"label":"bad","dependsOn":[]}), "non-empty"),
         (json!({"label":"bad","dependsOn":[{"label":"ok"}]}), "literal"),

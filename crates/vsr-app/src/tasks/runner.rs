@@ -3,6 +3,7 @@
 
 use super::{
     picker::{checked, receive, request, Pending},
+    plan::MAX_PARALLEL,
     prelaunch::Build,
     problems::{self, Capture, Registry, Report},
     Destination, Picker, Plan, Route, Workspace,
@@ -82,10 +83,10 @@ struct Run {
     plan: Arc<Plan>,
     step: usize,
     terminal: TerminalId,
-    // The first dependency uses terminal. The rest are in plan order
-    // until the barrier opens and the optional final command takes over.
-    peers: Vec<TerminalId>,
-    checking: Option<Pending<Arc<Plan>>>,
+    // Keep ownership even after exit until all graph steps succeed.
+    // Launch order can differ from review order when a child is slow.
+    peers: Vec<(usize, TerminalId)>,
+    checking: Option<(usize, Pending<Arc<Plan>>)>,
     capture: Option<Capture>,
     report: Report,
     // Not stored in LastTask. A manual rerun never inherits debug approval.
@@ -106,7 +107,7 @@ fn launch(
         Some(folder) => format!("Dev Container {:.12} · {}", folder.route.id, task.label),
         None => task.label.clone(),
     };
-    if index < plan.parallel {
+    if index < plan.parallel && !plan.nested() {
         title = format!("Parallel {}/{} · {title}", index + 1, plan.parallel);
     } else if plan.steps.len() > 1 {
         title = format!("{}/{} · {title}", index + 1, plan.steps.len());
@@ -179,7 +180,7 @@ impl Run {
     }
 
     fn terminals(&self) -> impl Iterator<Item = TerminalId> + '_ {
-        std::iter::once(self.terminal).chain(self.peers.iter().copied())
+        std::iter::once(self.terminal).chain(self.peers.iter().map(|&(_, id)| id))
     }
 
     fn stop_terminal(state: &mut VsrAppState, id: TerminalId) {
@@ -203,12 +204,11 @@ impl Run {
             self.checking = None;
         }
         if self.step < self.plan.parallel {
-            let finished = self.inspect_parallel(state)?;
-            let launched = self.peers.len() + 1;
-            if closing || (launched == self.plan.parallel && !finished) {
-                return Ok(false);
-            }
-            return self.next(state, launched);
+            let next = self.inspect_parallel(state)?;
+            return match next {
+                Some(i) if !closing => self.next(state, i),
+                _ => Ok(false),
+            };
         }
         if closing {
             return Ok(false);
@@ -246,17 +246,20 @@ impl Run {
         self.next(state, self.step + 1)
     }
 
-    fn inspect_parallel(&self, state: &VsrAppState) -> Result<bool, String> {
+    fn inspect_parallel(&self, state: &VsrAppState) -> Result<Option<usize>, String> {
         // Inspect every child even when the first is still running. Continue
         // doing so during source checks and while the quit dialog is open.
-        let mut finished = true;
-        for (index, id) in self.terminals().enumerate() {
+        let mut launched = 0u64;
+        let mut finished = 0u64;
+        let mut running = 0;
+        for (index, id) in std::iter::once((0, self.terminal)).chain(self.peers.iter().copied()) {
+            launched |= 1 << index;
             let tab = state
                 .terminal_manager
                 .get(id)
                 .ok_or("Parallel task terminal closed. Remaining steps cancelled.")?;
             let Some(status) = tab.session.exit_status() else {
-                finished = false;
+                running += 1;
                 continue;
             };
             if !status.success() {
@@ -266,15 +269,33 @@ impl Run {
                     self.plan.steps[index].label
                 ));
             }
+            finished |= 1 << index;
         }
-        Ok(finished)
+        if running >= MAX_PARALLEL {
+            return Ok(None);
+        }
+        // A lower-numbered step may have become runnable while verifying
+        // a different one. Never apply the earlier directory check to it.
+        if let Some((index, _)) = &self.checking {
+            return Ok(Some(*index));
+        }
+        if self.peers.len() + 1 == self.plan.parallel {
+            return Ok((running == 0).then_some(self.plan.parallel));
+        }
+        Ok(self.plan.after.iter().enumerate().find_map(|(i, deps)| {
+            (launched & (1 << i) == 0 && deps.iter().all(|&d| finished & (1 << d) != 0))
+                .then_some(i)
+        }))
     }
 
     fn next(&mut self, state: &mut VsrAppState, next: usize) -> Result<bool, String> {
         if next == self.plan.steps.len() {
             return Ok(true);
         }
-        if let Some(request) = &mut self.checking {
+        if let Some((index, request)) = &mut self.checking {
+            if *index != next {
+                return Err("Task order changed. Review the plan again.".into());
+            }
             if receive(request)?.is_some() {
                 if let Some(build) = &self.build {
                     build.verify(next)?;
@@ -289,7 +310,7 @@ impl Run {
                         .map_err(|error| format!("{:?}: {error}", self.plan.steps[next].label))?;
                 if next < self.plan.parallel {
                     debug_assert!(capture.is_none());
-                    self.peers.push(id);
+                    self.peers.push((next, id));
                 } else {
                     self.peers.clear();
                     self.terminal = id;
@@ -299,7 +320,7 @@ impl Run {
                 self.checking = None;
             }
         } else {
-            self.checking = Some(request(state, checked(self.plan.clone(), next)));
+            self.checking = Some((next, request(state, checked(self.plan.clone(), next))));
         }
         Ok(false)
     }

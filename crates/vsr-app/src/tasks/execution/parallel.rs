@@ -3,6 +3,8 @@
 use super::*;
 use crate::state::Overlay;
 
+mod nested;
+
 fn gate(name: &str) -> Value {
     #[cfg(unix)]
     let (program, args) = ("/bin/sh", json!(["-c", "read gate"]));

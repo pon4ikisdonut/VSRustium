@@ -4,7 +4,7 @@
 use super::{task_config, Entry, Source, Task, TaskFolder, Workspace, MAX_BYTES, PLATFORM};
 use serde_json::Value;
 use std::{
-    collections::HashSet,
+    collections::{HashMap, HashSet},
     mem::size_of,
     path::{Path, PathBuf},
     sync::Arc,
@@ -12,21 +12,29 @@ use std::{
 
 // Also bounds recursive depth, work spent merging inherited defaults and the
 // number of PTYs a single approval can create.
-const MAX_NODES: usize = 64;
+// One bit per command when merging subtrees, including shared prerequisites.
+const MAX_NODES: usize = u64::BITS as usize;
 const MAX_PLAN_BYTES: usize = 4 * MAX_BYTES as usize;
-const MAX_PARALLEL: usize = 4;
+pub(super) const MAX_PARALLEL: usize = 4;
 
 pub(super) struct Plan {
     pub source: Arc<Source>,
     pub root: PathBuf,
     pub label: String,
     pub steps: Vec<Task>,
-    // Zero for a sequential plan. Otherwise the first N commands are
-    // independent leaves, optionally followed by the root command.
+    // Number of commands scheduled as a graph, excluding the optional
+    // final command. Purely sequential plans keep the original DFS order.
     pub parallel: usize,
+    pub after: Vec<Vec<usize>>,
 }
 
 impl Plan {
+    pub(super) fn nested(&self) -> bool {
+        self.parallel > MAX_PARALLEL
+            || self.parallel == 1
+            || self.after.iter().any(|deps| !deps.is_empty())
+    }
+
     pub(super) fn resolve(
         entry: &Entry,
         workspace: &Workspace,
@@ -39,21 +47,35 @@ impl Plan {
             root,
             container,
             visiting: HashSet::new(),
-            done: HashSet::new(),
+            done: HashMap::new(),
             steps: Vec::new(),
-            parallel: 0,
+            waits: Vec::new(),
             remaining: MAX_PLAN_BYTES,
         };
-        graph.visit(&entry.task)?;
+        let root_node = graph.visit(&entry.task)?;
         if graph.steps.is_empty() {
             return Err("This task has no commands to run".into());
         }
+        let (parallel, after) = if root_node.parallel {
+            let count = graph.steps.len() - usize::from(root_node.has_command);
+            // A sequence may contain a parallel group *after* a command.
+            // Check every non-final matcher once the whole graph is known.
+            for task in &graph.steps[..count] {
+                if !matches!(task.matcher, Ok(None)) {
+                    return Err(format!("{:?}: Parallel plans require an empty problemMatcher on prerequisites. Set it on the final command instead.", task.label));
+                }
+            }
+            (count, graph.schedule(count)?)
+        } else {
+            (0, Vec::new())
+        };
         Ok(Arc::new(Self {
             source: entry.source.clone(),
             root: root.clone(),
             label: entry.label().to_owned(),
             steps: graph.steps,
-            parallel: graph.parallel,
+            parallel,
+            after,
         }))
     }
 
@@ -116,17 +138,30 @@ struct Graph<'a> {
     root: &'a Path,
     container: Option<Arc<TaskFolder>>,
     visiting: HashSet<String>,
-    done: HashSet<String>,
+    done: HashMap<String, Branch>,
     steps: Vec<Task>,
-    parallel: usize,
+    waits: Vec<u64>,
     remaining: usize,
 }
 
+#[derive(Clone, Copy)]
+struct Branch {
+    commands: u64,
+    parallel: bool,
+    has_command: bool,
+}
+
+struct Node {
+    dependencies: Vec<Arc<Value>>,
+    command: Option<Task>,
+    parallel: bool,
+}
+
 impl Graph<'_> {
-    fn visit(&mut self, definition: &Value) -> Result<(), String> {
+    fn visit(&mut self, definition: &Value) -> Result<Branch, String> {
         let label = definition["label"].as_str().ok_or("Missing task label")?;
-        if self.done.contains(label) {
-            return Ok(()); // A shared prerequisite runs once per approved plan.
+        if let Some(branch) = self.done.get(label) {
+            return Ok(*branch); // Retain every join, without duplicating any commands.
         }
         if self.visiting.len() + self.done.len() >= MAX_NODES {
             return Err(format!("A task plan may contain at most {MAX_NODES} tasks and groups"));
@@ -135,23 +170,77 @@ impl Graph<'_> {
             return Err(format!("Dependency cycle at task {label:?}"));
         }
         // Release the merged defaults before descending into another task.
-        let (dependencies, command) =
+        let Node { dependencies, command, parallel } =
             self.resolve_node(definition).map_err(|error| format!("{label:?}: {error}"))?;
+        let mut branch = Branch { commands: 0, parallel, has_command: command.is_some() };
         for dependency in dependencies {
-            self.visit(&dependency)?;
+            let child = self.visit(&dependency)?;
+            if !parallel {
+                // Sequence gates the *entire* next subtree, except work
+                // already shared with earlier siblings of this sequence.
+                let new = child.commands & !branch.commands;
+                for (i, waits) in self.waits.iter_mut().enumerate() {
+                    if new & (1 << i) != 0 {
+                        *waits |= branch.commands;
+                    }
+                }
+            }
+            branch.commands |= child.commands;
+            branch.parallel |= child.parallel;
         }
         if let Some(command) = command {
+            self.waits.push(branch.commands);
+            branch.commands |= 1 << self.steps.len();
             self.steps.push(command);
         }
         self.visiting.remove(label);
-        self.done.insert(label.to_owned());
-        Ok(())
+        self.done.insert(label.to_owned(), branch);
+        Ok(branch)
     }
 
-    fn resolve_node(
-        &mut self,
-        definition: &Value,
-    ) -> Result<(Vec<Arc<Value>>, Option<Task>), String> {
+    // A later sequence may constrain an already visited shared task.
+    // Sort only after merging all edges so step zero is always runnable.
+    // Keep only direct predecessors for both the review and the runner.
+    fn schedule(&mut self, count: usize) -> Result<Vec<Vec<usize>>, String> {
+        let final_command = self.steps.split_off(count);
+        let mut pending: Vec<_> = self.steps.drain(..).enumerate().collect();
+        let mut order = Vec::<usize>::new();
+        let mut after = Vec::new();
+        let mut ready = 0u64;
+        while !pending.is_empty() {
+            let Some(index) = pending.iter().position(|(id, _)| self.waits[*id] & !ready == 0)
+            else {
+                return Err(format!(
+                    "Conflicting sequence order creates a dependency cycle. Cannot schedule {:?}.",
+                    pending[0].1.label
+                ));
+            };
+            let (id, task) = pending.remove(index);
+            let mut direct = self.waits[id];
+            for &prior in &order {
+                if direct & (1 << prior) != 0 {
+                    let inherited = self.waits[prior];
+                    direct &= !inherited;
+                    self.waits[id] |= inherited;
+                }
+            }
+            after.push(
+                order
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(i, &prior)| (direct & (1 << prior) != 0).then_some(i))
+                    .collect(),
+            );
+            ready |= 1 << id;
+            order.push(id);
+            self.steps.push(task);
+        }
+        // The root command, if present, follows the complete graph.
+        self.steps.extend(final_command);
+        Ok(after)
+    }
+
+    fn resolve_node(&mut self, definition: &Value) -> Result<Node, String> {
         let platform = if self.container.is_some() { "linux" } else { PLATFORM };
         let config = task_config(&self.source.defaults, definition, platform)?;
         for key in ["isBackground", "isWatching"] {
@@ -160,12 +249,8 @@ impl Graph<'_> {
             }
         }
         let deps = dependencies(&config, self.source)?;
-        if config["dependsOrder"] == "parallel" {
-            if self.visiting.len() != 1 || self.parallel != 0 {
-                return Err(
-                    "Parallel dependencies are only supported on the selected root task.".into()
-                );
-            }
+        let parallel = config["dependsOrder"] == "parallel";
+        if parallel {
             if self.container.is_some()
                 || self.source.folder.is_none()
                 || self.source.canonical_path
@@ -180,12 +265,9 @@ impl Graph<'_> {
                 || !(2..=MAX_PARALLEL).contains(&deps.len())
             {
                 return Err(format!(
-                    "Set dependsOrder \"parallel\" on the selected task with 2 to {MAX_PARALLEL} independent commands."
+                    "Set dependsOrder \"parallel\" on the selected task or group with 2 to {MAX_PARALLEL} dependencies."
                 ));
             }
-            self.parallel = deps.len();
-        } else if self.parallel != 0 && !deps.is_empty() {
-            return Err("Parallel commands cannot have dependencies of their own.".into());
         }
         if config.get("command").is_none() {
             if deps.is_empty() {
@@ -206,7 +288,7 @@ impl Graph<'_> {
             {
                 return Err("Unsupported command settings on a task group".into());
             }
-            return Ok((deps, None));
+            return Ok(Node { dependencies: deps, command: None, parallel });
         }
 
         let mut task = Task::resolve(
@@ -216,9 +298,6 @@ impl Graph<'_> {
             &self.workspace.folders,
             self.container.clone(),
         )?;
-        if self.parallel != 0 && self.visiting.len() > 1 && !matches!(task.matcher, Ok(None)) {
-            return Err("Parallel commands require an empty problemMatcher. Set it on the final command instead.".into());
-        }
         task.label = self.source.title(&task.label);
         // Include vector entries: thousands of inherited empty arguments must
         // still consume budget even though their string lengths are zero.
@@ -233,7 +312,7 @@ impl Graph<'_> {
                 .sum::<usize>();
         self.remaining =
             self.remaining.checked_sub(bytes).ok_or("Expanded task plan exceeds 4 MiB")?;
-        Ok((deps, Some(task)))
+        Ok(Node { dependencies: deps, command: Some(task), parallel })
     }
 }
 
