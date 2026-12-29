@@ -107,9 +107,10 @@ fn resolve_real_index(width: usize) -> Result<()> {
         git(&second, &["add", "--", ".gitattributes"]);
     }
     let base_underline = if width == 7 { "" } else { "=======\n" };
+    let prefix = if width == 7 { "title\n" } else { "<<< value\n<<<<<<< note\ntitle\n" };
     let write = |v: &str| -> Result<()> {
         let underline = if v == "original" { base_underline } else { "" };
-        fs::write(&path,format!("\u{feff}title\n{v} one\n{underline}unchanged 1\nunchanged 2\nunchanged 3\nunchanged 4\nunchanged 5\n{v} two\nsuffix\n"))?;
+        fs::write(&path,format!("\u{feff}{prefix}{v} one\n{underline}unchanged 1\nunchanged 2\nunchanged 3\nunchanged 4\nunchanged 5\n{v} two\nsuffix\n"))?;
         git(&second, &["--literal-pathspecs", "add", "--", name]);
         git(&second, &["commit", "-m", v]);
         Ok(())
@@ -145,7 +146,10 @@ fn resolve_real_index(width: usize) -> Result<()> {
     let before = index();
     assert_eq!(before.lines().count(), 3);
     let original = fs::read_to_string(&path)?.replace('\n', "\r\n");
-    assert_eq!(original.lines().nth(1), Some(format!("{} HEAD", "<".repeat(width)).as_str()));
+    assert_eq!(
+        original.lines().nth(prefix.lines().count()),
+        Some(format!("{} HEAD", "<".repeat(width)).as_str())
+    );
     fs::write(&path, &original)?;
     let paths =
         vsr_core::AppPaths::from_root_dirs(dir.join("config"), dir.join("data"), dir.join("cache"));
@@ -196,9 +200,10 @@ fn resolve_real_index(width: usize) -> Result<()> {
     assert!(s.apply(&mut state));
     assert!(s.finish(&mut state));
     let saved = fs::read_to_string(&path)?;
-    assert!(saved.starts_with(&format!("\u{feff}title\r\n{first_base}unchanged 1\r\n")));
+    let prefix = prefix.replace('\n', "\r\n");
+    assert!(saved.starts_with(&format!("\u{feff}{prefix}{first_base}unchanged 1\r\n")));
     assert!(saved.ends_with("incoming two\r\nsuffix\r\n"));
-    assert!(!saved.contains("<<<<<<<"));
+    assert!(!saved.contains(&"<".repeat(width)));
     assert_eq!(index(), before);
     assert_eq!(fs::read_to_string(first.join("note.txt"))?, "base\n");
     Ok(())

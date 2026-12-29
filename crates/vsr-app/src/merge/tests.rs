@@ -101,6 +101,27 @@ fn custom_diff3_preserves_literal_dividers_unicode_crlf_and_undo() {
 }
 
 #[test]
+fn literal_opener_exception_does_not_hide_nested_mixed_or_broken_markers() {
+    let block = "<<<<<<<<<< HEAD\nours\n==========\ntheirs\n>>>>>>>>>> topic\n";
+    for bad in [
+        format!("<<< value\n>>>\n{block}"),
+        format!("<<< value\n===\n>>> end\n{block}"),
+        format!("<<<<<<< HEAD\nours\n=======\ntheirs\n{block}"),
+        format!("<<<<<<< HEAD\n<<< value\n=======\ntheirs\n{block}"),
+        format!("  <<< indented\n{block}"),
+        format!("<<<   \n{block}"),
+        format!("<<<<<<<<<< same\n{block}"),
+        format!("{block}<<< trailing\n"),
+        block.replace("ours", "<<< nested"),
+        block.replace(">>>>>>>>>> topic", ">>> topic"),
+        block.replace("==========", "==="),
+    ] {
+        let source = Source::new(bad.clone());
+        assert!(source.problem.is_some() && source.hunks.is_empty(), "{bad:?}");
+    }
+}
+
+#[test]
 fn custom_conflicts_require_consistent_bounded_widths_and_labels() {
     let block =
         |n| format!("{} HEAD\na\n{}\nb\n{} topic\n", "<".repeat(n), "=".repeat(n), ">".repeat(n));

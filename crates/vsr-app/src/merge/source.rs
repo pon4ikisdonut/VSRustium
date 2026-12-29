@@ -142,6 +142,7 @@ enum Marker {
 fn detect_width(text: &str) -> usize {
     let mut opened = [false; 129];
     let mut divided = [false; 129];
+    let mut first_divider = None;
     let mut fallback = None;
     for line in text.strip_prefix('\u{feff}').unwrap_or(text).lines() {
         let Some(&first @ (b'<' | b'=' | b'>')) = line.as_bytes().first() else { continue };
@@ -151,15 +152,24 @@ fn detect_width(text: &str) -> usize {
         }
         match marker(line, size) {
             Some(Marker::Head) => {
+                // A new opener after a matching divider, before any tail,
+                // must not hide an unfinished conflict. Let scan reject it.
+                if let Some(prior) = first_divider {
+                    return prior;
+                }
                 fallback.get_or_insert(size);
                 opened[size] = true;
             }
-            Some(Marker::Divider) if opened[size] => divided[size] = true,
+            Some(Marker::Divider) if opened[size] => {
+                // A different width can still be literal text inside a side.
+                divided[size] = true;
+                first_divider.get_or_insert(size);
+            }
             Some(Marker::Tail) if divided[size] => return size,
             _ => {}
         }
     }
-    fallback.unwrap_or(DEFAULT_WIDTH)
+    first_divider.or(fallback).unwrap_or(DEFAULT_WIDTH)
 }
 
 fn marker(line: &str, width: usize) -> Option<Marker> {
@@ -282,7 +292,10 @@ impl Source {
                 Some(Marker::Unknown)
                     if head.is_none() && self.hunks.is_empty() && row.starts_with("<<<") && {
                         let n = row.bytes().take_while(|&b| b == b'<').count();
-                        n <= 128 && n != self.marker_size && row[n..].starts_with(' ')
+                        n <= 128
+                            && n != self.marker_size
+                            && row[n..].starts_with(' ')
+                            && !row[n..].trim().is_empty()
                     } => {}
                 // A Setext heading can have a line of equals signs. A
                 // divider matching this file's markers remains ambiguous.
