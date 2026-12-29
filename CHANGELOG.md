@@ -8,6 +8,11 @@ The [20-workflow estimate](docs/PARITY.md) remains **67.5%**. The changes below 
 
 ### Added
 
+- Hold `Ctrl+Tab` to choose a recent editor. Reverse with Shift and cancel with Escape. The picker shows unsaved changes and workspace folder labels.
+- Run the discovered unittest, pytest or node:test cases in the current saved file, including tests hidden by the view filter.
+- Parse multiline diagnostics from local tasks. A repeated final pattern can report multiple problems under one filename.
+- Review conflicting extension recommendations from a workspace and its folders. Approved Node commands can now present native single-choice lists through `showQuickPick`.
+- Inspect published ports for the selected local Docker container. Copy a loopback address after checking that the endpoint and bindings still match.
 - Stage or unstage a group of changes from the inline or side-by-side Git diff. Both open comparisons update without rewriting the file.
 - Press `Ctrl+K V` to preview unsaved Markdown beside the editor. On narrow windows the live preview moves below the text.
 - Switch between Seti, monochrome and hidden file icons in the active profile. A short search no longer clips the next list of results in Quick Input.
@@ -32,6 +37,8 @@ The [20-workflow estimate](docs/PARITY.md) remains **67.5%**. The changes below 
 
 ### Improved and fixed
 
+- Keep the staged hunk and unrelated changes visible when a background Git status read finishes after the index write.
+- Isolate concurrent Jupyter kernels from the shared IPython history database. Each kernel's input history lives in memory until shutdown.
 - Keep the Test Explorer filter, results and output visible together when discovery finishes. Recognize the Markdown preview shortcut when the desktop delivers only the modified V release.
 - Convert between editor rows and UTF-16 language server positions for mixed line endings. Send a full snapshot for a change inside a CRLF pair and resume incremental updates on the next ordinary edit.
 - Distinguish same-name drafts and display hidden directional controls explicitly when closing editors or switching folders.

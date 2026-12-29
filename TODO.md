@@ -79,6 +79,7 @@ The goal is a fast native Rust editor for everyday use with familiar VS Code wor
 | Testing | [x] Tagged profiles and provisional results | Filter groups and coverage by inherited tags, interrupt a run, change a source and verify the next report. |
 | Testing | [x] One approved test folder in a multi-root window | Confirm the specific installed package and active file's folder. Switch roots during a run. Revoke the adapter and require fresh approval. |
 | Testing | [ ] More adapter workflows | Support concurrent independent folder sessions, continuous runs and remote adapters with explicit review. |
+| Testing | [x] Run discovered local tests in the current file | Use two modules with the same test name. Include hidden cases, leave the neighbor untouched and reject changed sources. Check pytest, unittest and node:test. |
 | Extensions | [x] On dev, disable, enable, uninstall and update managed extensions with rollback | Keep external installations read-only and preserve the enabled state. Continue testing locked files and concurrent windows. |
 | Extensions | [x] Recommendations, dependency checks and editor snapshot events | Distinguish required packages from packs and reject missing or disabled requirements. Dispose commands on shutdown. |
 | Extensions | [x] Workspace-specific enablement | Verify two folders, profile-wide restrictions, the active host and its required packages. |
@@ -89,10 +90,13 @@ The goal is a fast native Rust editor for everyday use with familiar VS Code wor
 | Extensions | [x] Explicit and implicit `onView` activation | Open a managed extension tree without an item command. Check cancellation, ambiguous IDs, missing providers and changed packages. |
 | Extensions | [x] Review a literal `workspaceContains` match in a single folder | Activate an installed package only after review. Replace the matched file, a parent or the package between preview and confirmation and require a fresh review. |
 | Extensions | [ ] More activation events, multiple hosts and more APIs | Run a documented fixture set with independent activation, crash recovery and explicit trust. |
+| Extensions | [x] Native single-choice input during a reviewed Node command | Filter duplicate labels, preserve the original choice object, cancel and change the editor while waiting. |
+| Extensions | [x] Review conflicting workspace recommendations | Compare two folders and the workspace file. Show both sources, keep exclusions out of installation actions and avoid network requests on review. |
 | Containers | [x] Verified Docker lifecycle and container tasks | Exercise shell, task, test selection, stop, start, reconnect and rebuild with a disposable project. |
 | Containers | [x] Run a language server in a pinned Linux Dev Container | Confirm the command and verify an unsaved edit, URI mapping, diagnostics, invalidation and explicit host fallback. |
 | Containers | [x] Python debugging over a pinned local Linux container | Launch a saved program, check paths and variables, edit breakpoints, stop and invalidate approval on restart. |
 | Containers | [ ] More LSP layouts, Git, other adapters and extension transport | A tool installed only inside the container works there. Host fallback always requires an explicit choice. |
+| Containers | [x] Inspect published ports of the selected local Docker container | Check IPv4 and IPv6 bindings, changed process identity, expiration and refusal to copy a public binding. |
 
 ## P2 — Daily use and remaining parity
 
@@ -136,7 +140,8 @@ The goal is a fast native Rust editor for everyday use with familiar VS Code wor
 - [x] **Saved breakpoints** — restore local markers by profile and workspace, verify closed files and require fresh approval for expressions. Check recovery, Undo and live removal with debugpy.
 - [x] **Debug** — conditional breakpoints, hit counts, logpoints and live removal. Test with debugpy.
 - [x] **Debug** — session Watch panel, selected frames, stepping, explicit refresh, inline errors and stale response handling.
-- [ ] **Debug and tasks** — attach, nested parallel tasks, multiline and remote problem matchers, and background prerequisites. Cover Windows quoting and cancellation.
+- [x] **Task diagnostics** — collect repeated diagnostic lines under a filename, reset at invalid input and open the exact row and column from Problems.
+- [ ] **Debug and tasks** — attach, nested parallel tasks, remote problem matchers and background prerequisites. Cover Windows quoting and cancellation.
 - [x] **Settings** — isolated local profiles and manual file sync with a strict settings allowlist and conflict detection.
 - [x] **Settings** — graphical shortcut editing, recording, conflicts, live menu hints and JSONC editing.
 - [x] **Tasks** — start independent reviewed local prerequisites in parallel. Cancel the group and try a failing child. Choose the active folder's default pre-launch build.
@@ -148,6 +153,9 @@ The goal is a fast native Rust editor for everyday use with familiar VS Code wor
 - [x] **Themes** — select a built-in icon style for the current profile. Restore the picker height after filtering and test a workspace override.
 - [x] **Terminals** — rename, reset and cycle through open sessions. Check the target process receives only the intended shell input.
 - [x] **Git** — stage and unstage a reviewed text hunk, preserving a second staged file and the exact working bytes. Check stale comparisons, CRLF conversion and both diff layouts.
+- [x] **Git** — overlap a watcher status read with a reviewed hunk write, switch repositories and verify both staged and unrelated paths in the late reply.
+- [x] **Editor** — switch recent tabs with Ctrl+Tab, disambiguate identical names across roots and cancel the preview without a focus-change save.
+- [x] **Notebooks** — run two kernels concurrently and verify independent in-memory histories, counters and variables.
 - [ ] **Settings** — profile management and optional account sync with reviewed conflict resolution.
 - [x] **Notebook interpreter** — choose a local Python executable, review the first launch, detect a changed target and preserve unapplied work on cancellation.
 - [x] **Notebook cells** — edit structure, preview Markdown, move with the keyboard, cancel Python launch and apply an output exactly once. Undo restores the original JSON.

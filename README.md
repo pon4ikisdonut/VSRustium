@@ -107,6 +107,7 @@ The [development branch](https://github.com/pon4ikisdonut/VSRustium/tree/dev) st
 3. Drag a tab to the outer quarter of the editor to split the view. With two editors open, drag between them to swap. Escape cancels the drag. The current limit is two side-by-side editors. Choose **Pin Editor** from the tab menu to keep a tab at the start of their shared strip. Bulk close and middle-click skip pinned tabs. The close button and `Ctrl+W` still work. Session recovery remembers pins on restored files.
 4. Select a repository in Source Control. Click its branch in the sidebar or status bar to search local and cached branches. For **Create New Branch…**, check the directory and starting commit before **Create and Switch**. For **Track origin/name…**, review both commits and choose **Track and Switch**. This creates a local branch from the cached commit without fetching. Tracking requires a clean local worktree, a conventional fetch mapping and a free local name. Save drafts in that repository before switching branches.
 5. The merge editor recognizes labeled Git conflict markers from 3 to 128 characters wide. Review any partial block before accepting a merge.
+6. Hold `Ctrl` and press `Tab` to cycle through recently used editors. Add `Shift` to reverse direction. The list shows folder names and a dot for unsaved changes. Release `Ctrl` to switch or press `Esc` to stay in the current editor. Browsing the list does not trigger a focus-change save. Use the physical Control key on macOS too.
 
 #### Stage part of a file
 
@@ -172,10 +173,35 @@ With the terminal focused, `Ctrl+Shift+C` copies a selection. On Windows, `Ctrl+
 - To start independent local prerequisites together, list two to four labels in `dependsOn` and set `"dependsOrder": "parallel"` in the same `tasks.json`. Review all commands before running. The final command waits for all prerequisites to succeed. **Tasks: Terminate Task** cancels the group. Use sequential steps for nested dependencies, problem matchers on child tasks or a pre-launch build.
 - For a named launch in a folder's `.vscode/launch.json`, `"preLaunchTask": "${defaultBuildTask}"` selects the single default build task in that folder. Review the resolved commands and debug target before approval.
 
+If a local tool prints a filename followed by one or more diagnostic lines, put a `problemMatcher` like this on the task. This example reads `src/main.rs` on one line and `5:9 warning W12 use a more descriptive name` on the next. The final pattern repeats for additional messages about the same file.
+
+```json
+{
+  "problemMatcher": {
+    "owner": "orbit",
+    "source": "Orbit",
+    "fileLocation": "relative",
+    "pattern": [
+      { "regexp": "^(.+\\.rs)$", "file": 1 },
+      {
+        "regexp": "^(\\d+):(\\d+) (warning|error) (\\w+) (.+)$",
+        "line": 1, "column": 2, "severity": 3, "code": 4, "message": 5,
+        "loop": true
+      }
+    ]
+  }
+}
+```
+
+Use one to six patterns. Capture the file, line and message once each across the group. Only the last pattern in a multiline group may repeat. Run the reviewed task and open **Problems** with `Ctrl+Shift+M`. Select a row to jump to the reported line and column.
+
+![A task reports a warning and an error for two lines in the same file](docs/task-problems.png)
+
 #### Review and run tests
 
 - Enter `@failed` in **Filter tests** to see failures. Combine a status and a name with `@failed login`. Use `@failed @skipped` for either outcome or `!@skipped` to hide skipped tests. Other filters include `@passed`, `@ready`, `@missing` and, for live adapters, `@queued` and `@running`. Escape a literal name with `\@failed`. The filter changes the tree only. **Run All** and **Rerun Failed** include hidden tests.
 - Select **Python · pytest** or **Python · unittest** in Testing. **Python definitions** lists matching definitions from saved files without importing modules. Open a row to inspect the source. When ready, approve the folder and use **Discover** for runtime IDs, parameterized tests and runner-specific rules.
+- To run one saved local test file, choose unittest, pytest or node:test and use **Discover**. With the file active, choose **Run File** or **Testing: Run Tests in Current File**. This includes discovered cases hidden by the filter. If the file changed, save it and discover again. Closing the Test Explorer dialog clears approval. The palette then opens the review instead of starting code. Project imports and test hooks can run. The file limit is 1 MiB. Node requires 22.18 or later and unambiguous names.
 - For an extension adapter in a multi-root workspace, first open a file from the intended folder. Under **Extension adapter**, verify the full path and choose **Installed extensions…** or **Load Folder Adapter…**. Review the package before **Trust and Load**. Test support is detected after loading. Select a controller, approve the folder and adapter, then use **Discover**. Choose a Run or Coverage profile to filter by test tag. In-progress status is provisional until the final report arrives.
 - The multi-root test process receives one folder and no editor text. Changing folders stops it and requires new approval. Node runs with your operating-system permissions. Only approve code you trust. For a contributed tree, go to **Extensions → Open Tree…**, review the extension and choose **Trust and Open View**. This opens a native tree without dispatching a command on an item.
 - In a coverage report, **Lowest %** lists files by the fraction of lines covered, starting with the least covered file.
@@ -183,11 +209,23 @@ With the terminal focused, `Ctrl+Shift+C` copies a selection. On Windows, `Ctrl+
 
 ![Test Explorer lists four Python definitions before the folder is trusted](docs/python-preview.png)
 
+#### Review extension choices
+
+Select **Extensions → More Actions → Review Workspace Recommendations** or enter `@recommended:workspace` in the Extensions search box. Expand **CONFLICTS** and select an extension ID to see which workspace file or folders requested it and which excluded it. Hover over a path to read it in full. An exclusion takes priority. The review uses local files only.
+
+A trusted Node command can ask you to choose one item with `vscode.window.showQuickPick`. Check the extension and command at the top. Filter the list, use the arrow keys and press Enter, or click a row. **Cancel** or Escape returns no selection. **Stop Extension** ends the host. This subset accepts arrays of strings or labeled objects with descriptions and details. It supports up to 128 choices, four prompts per command and five minutes per visible prompt.
+
+#### Check published container ports
+
+For a trusted running Dev Container on a supported local Docker endpoint, use **Check Published Ports**. Review the host address, protocol and container port. **Copy** rechecks the container and its bindings before copying a numeric loopback address. Public and all-interface bindings are display-only. Use **Refresh Ports** after a change or after one minute. This view does not open a browser, probe a service or create a tunnel.
+
 #### Edit a notebook
 
 Open an `.ipynb` file and choose **Open Notebook Editor**. **Cells** adds, moves or deletes code and Markdown cells. In Markdown, `Ctrl+Enter` switches between source and preview. In code, `Ctrl+Enter` runs the current cell. Review the interpreter, folder and source before the first local execution. `Shift+Enter` applies the edit and any existing result, then advances if another cell exists. Applying never reruns Python. Use `Alt+Up` or `Alt+Down` to move between clean cells. Each applied change can be undone in the document. Save the file separately.
 
 For several Python cells, choose **Run All…**. Review the code, interpreter and working directory before **Trust and Run All Locally**. The command needs a fresh kernel. Shut down any existing one first. It accepts up to 32 non-empty code cells totaling 128 KiB. Python runs with your account's permissions. Stopping at an error or pressing **Interrupt** leaves later cells untouched. Inspect the completed results and use **Apply Results** once, or discard them. Discarding output cannot undo side effects of executed code. **Cells → Clear All Outputs…** also resets execution counts. Both edits support one-step Undo.
+
+Each local kernel keeps its own input history in memory. Running two notebooks at once does not require either kernel to write to the user's shared IPython history database. History ends when that kernel stops.
 
 #### Share shortcuts between profiles
 
