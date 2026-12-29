@@ -14,10 +14,40 @@ pub struct Declaration {
     pub kind: u32,
 }
 
+// rust-analyzer treats an associated function as a method only when
+// it has a self parameter. Ignore leading comments and attributes.
+fn has_receiver(node: Node<'_>) -> bool {
+    let Some(params) = node.child_by_field_name("parameters") else { return false };
+    let mut walk = params.walk();
+    let first = params
+        .named_children(&mut walk)
+        .take(16)
+        .find(|n| !n.is_extra() && n.kind() != "attribute_item");
+    first.is_some_and(|p| {
+        p.kind() == "self_parameter"
+            || p.child_by_field_name("pattern").is_some_and(|pat| pat.kind() == "self")
+    })
+}
+
+fn class_member(node: Node<'_>) -> bool {
+    let Some(mut parent) = node.parent() else { return false };
+    if parent.kind() == "decorated_definition" {
+        let Some(block) = parent.parent() else { return false };
+        parent = block;
+    }
+    matches!(parent.kind(), "block" | "field_declaration_list")
+        && parent.parent().is_some_and(|n| {
+            matches!(n.kind(), "class_definition" | "class_specifier" | "struct_specifier")
+        })
+}
+
 fn declaration(node: Node<'_>) -> Option<Declaration> {
     let kind = match node.kind() {
-        "mod_item" | "namespace_definition" | "internal_module" => 2,
-        "impl_item" | "class_definition" | "class_declaration" | "class_specifier" => 5,
+        "mod_item" | "internal_module" => 2,
+        "namespace_definition" => 3,
+        "class_definition" | "class_declaration" | "class_specifier" => 5,
+        "function_item" | "function_signature_item" if has_receiver(node) => 6,
+        "function_definition" if class_member(node) => 6,
         "method_definition" | "method_declaration" => 6,
         "enum_item" | "enum_declaration" | "enum_specifier" => 10,
         "trait_item" | "interface_declaration" => 11,
@@ -35,11 +65,14 @@ fn declaration(node: Node<'_>) -> Option<Declaration> {
             12
         }
         "const_item" | "static_item" => 14,
-        "struct_item"
-        | "struct_specifier"
-        | "type_spec"
-        | "type_alias_declaration"
-        | "type_item" => 23,
+        "impl_item" => 19,
+        "struct_item" | "struct_specifier" | "union_item" => 23,
+        "type_spec" => match node.child_by_field_name("type")?.kind() {
+            "struct_type" => 23,
+            "interface_type" => 11,
+            _ => 26,
+        },
+        "type_alias_declaration" | "type_item" => 26,
         _ => return None,
     };
     let name = match node.kind() {
@@ -122,6 +155,34 @@ impl SyntaxHighlighter {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cached_declarations_distinguish_methods_from_nested_and_associated_functions() {
+        for (language, text, expected) in [
+            (
+                LanguageId::Rust,
+                "type Id = u32; trait Fly { fn run(&self); } impl Pilot { fn new() {} fn go(/* step */ &mut self) { fn local() {} } }",
+                vec![("Id",26),("Fly",11),("run",6),("Pilot",19),("new",12),("go",6),("local",12)],
+            ),
+            (
+                LanguageId::Python,
+                "class Planet:\n  @classmethod\n  def create(cls):\n    def inner(): pass\n  def radius(self): pass\ndef outside(): pass\n",
+                vec![("Planet",5),("create",6),("inner",12),("radius",6),("outside",12)],
+            ),
+            (
+                LanguageId::Go,
+                "package orbit\ntype Shape interface {}\ntype Circle struct {}\ntype Radius int\n",
+                vec![("Shape",11),("Circle",23),("Radius",26)],
+            ),
+        ] {
+            let mut syntax = SyntaxHighlighter::new();
+            let id = DocumentId::new(1);
+            syntax.reparse(id, 1, language, text, None).expect("parse");
+            let rows = syntax.cached_declarations(id, 1, language, None).unwrap()
+                .into_iter().map(|d| (&text[d.name], d.kind)).collect::<Vec<_>>();
+            assert_eq!(rows, expected, "{language:?}");
+        }
+    }
 
     #[test]
     fn cached_declarations_follow_only_the_current_caret_path() {
