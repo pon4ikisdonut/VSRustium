@@ -278,6 +278,7 @@ fn grid(state: &mut VsrAppState, ui: &Ui, grid_rect: Rect, id: TerminalId) {
     let painter = ui.painter_at(grid_rect);
     painter.rect_filled(grid_rect, CornerRadius::ZERO, p.terminal_bg);
 
+    let mut input_error = None;
     let mut copy_text_out: Option<String> = None;
 
     {
@@ -445,24 +446,33 @@ fn grid(state: &mut VsrAppState, ui: &Ui, grid_rect: Rect, id: TerminalId) {
                     if (modifiers.ctrl || modifiers.command) && modifiers.shift {
                         if let Some(clip) = crate::actions::read_from_clipboard() {
                             let payload = vsr_terminal::wrap_paste(&clip, snap.bracketed_paste());
-                            let _ = tab.session.write_bytes(&payload);
+                            if let Err(error) = tab.session.write_bytes(&payload) {
+                                input_error = Some(error);
+                            }
                         }
                         continue;
                     }
                 }
                 if let Event::Paste(text) = &ev {
                     let payload = vsr_terminal::wrap_paste(text, snap.bracketed_paste());
-                    let _ = tab.session.write_bytes(&payload);
+                    if let Err(error) = tab.session.write_bytes(&payload) {
+                        input_error = Some(error);
+                    }
                     continue;
                 }
                 if let Some(bytes) = encode_terminal_event(&ev, snap.application_cursor()) {
                     if tab.session.scrollback() > 0 {
                         tab.session.set_scrollback(0);
                     }
-                    let _ = tab.session.write_bytes(&bytes);
+                    if let Err(error) = tab.session.write_bytes(&bytes) {
+                        input_error = Some(error);
+                    }
                 }
             }
         }
+    }
+    if let Some(error) = input_error {
+        state.toast(vsr_core::NotificationLevel::Error, error.to_string());
     }
     if let Some(text) = copy_text_out {
         crate::actions::copy_to_clipboard(ui.ctx(), &text);

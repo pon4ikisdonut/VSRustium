@@ -169,3 +169,20 @@ fn tracks_bracketed_paste_application_cursor_and_bell() {
 
     let _ = session.shutdown();
 }
+
+#[test]
+fn child_not_reading_does_not_block_input_resize_snapshot_or_close() {
+    let opts = TerminalSpawnOptions::default()
+        .with_shell("/bin/sh")
+        .with_args(["-c", "stty raw -echo && echo READY && exec sleep 8"]);
+    let session = TerminalSession::spawn(opts).unwrap();
+    assert!(wait_for_text(&session, "READY", Duration::from_secs(3)).contains("READY"));
+    let start = Instant::now();
+    session.write_bytes(&vec![b'x'; 1024 * 1024]).unwrap();
+    assert!(session.write_bytes(&vec![0; 4 * 1024 * 1024 + 1]).is_err());
+    session.resize(20, 40).unwrap();
+    assert_eq!(session.snapshot().cols, 40);
+    session.shutdown().unwrap();
+    assert!(session.write_bytes(b"a").is_err());
+    assert!(start.elapsed() < Duration::from_secs(5));
+}
