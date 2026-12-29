@@ -1,4 +1,5 @@
 //! Desktop-only stable release notifications. Installation remains an explicit, external step.
+mod compare;
 pub(crate) mod manifest;
 mod policy;
 #[cfg(test)]
@@ -14,6 +15,33 @@ use vsr_core::NotificationLevel;
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 const START_DELAY: Duration = Duration::from_secs(5);
+
+/// Names are derived only from a parsed stable version and a known target.
+/// Both the notification and the offline manifest use this same catalog.
+#[derive(Clone, Copy)]
+enum ReleaseFile {
+    Windows,
+    Standalone,
+    Deb,
+    Arch,
+    AppImage,
+    MacArm,
+    MacIntel,
+}
+
+impl ReleaseFile {
+    fn name(self, version: &semver::Version) -> String {
+        match self {
+            Self::Windows => format!("vsrustium-{version}-windows-x86_64.zip"),
+            Self::Standalone => "vsr-app".into(),
+            Self::Deb => format!("vsrustium_{version}_amd64.deb"),
+            Self::Arch => format!("vsrustium-{version}-1-x86_64.pkg.tar.zst"),
+            Self::AppImage => format!("vsrustium-{version}-x86_64.AppImage"),
+            Self::MacArm => format!("vsrustium-{version}-macos-arm64.zip"),
+            Self::MacIntel => format!("vsrustium-{version}-macos-x86_64.zip"),
+        }
+    }
+}
 
 #[cfg(target_os = "linux")]
 pub(crate) fn package_label() -> &'static str {
@@ -49,12 +77,14 @@ pub(crate) struct Controller {
     due: Option<Instant>,
     job: Option<Job>,
     offer: Option<Box<Offer>>,
+    comparison: compare::Comparison,
     show_notes: bool,
     queued_manual: bool,
 }
 
 impl Controller {
     fn start(&mut self, state: &VsrAppState, ctx: &Context, request: Request) {
+        self.comparison = compare::Comparison::Idle;
         let automatic = matches!(request, Request::Automatic);
         let (tx, rx) = oneshot::channel();
         let (stop, cancel) = oneshot::channel();
@@ -148,6 +178,7 @@ impl Controller {
             *self = Self::default();
         }
         self.poll(state, now);
+        self.comparison.poll();
         if manual {
             if self.offer.as_ref().is_some_and(|o| o.pending) && self.job.is_none() {
                 self.offer = None;
@@ -182,11 +213,20 @@ impl Controller {
             return;
         }
         if let Some(offer) = self.offer.as_ref() {
-            match notification(ctx, &state.palette, offer, &mut self.show_notes, self.job.is_none())
-            {
+            match notification(
+                ctx,
+                &state.palette,
+                offer,
+                &mut self.show_notes,
+                self.job.is_none(),
+                &self.comparison,
+            ) {
                 Action::Save(pref) => self.start(state, ctx, pref),
+                Action::Compare(expected) => self.comparison.choose(state, ctx, expected),
+                Action::CancelComparison => self.comparison = compare::Comparison::Idle,
                 Action::Dismiss => {
                     self.offer = None;
+                    self.comparison = compare::Comparison::Idle;
                     ctx.request_repaint();
                 }
                 Action::None => {}
@@ -197,6 +237,8 @@ impl Controller {
 
 enum Action {
     None,
+    Compare(compare::Expected),
+    CancelComparison,
     Save(Request),
     Dismiss,
 }
@@ -207,6 +249,7 @@ fn notification(
     offer: &Offer,
     show_notes: &mut bool,
     enabled: bool,
+    comparison: &compare::Comparison,
 ) -> Action {
     let mut action = Action::None;
     egui::Area::new(Id::new("update-offer"))
@@ -233,42 +276,55 @@ fn notification(
                             }
                         });
                     });
-                    ui.label(format!("Installed {VERSION}    →    Latest {}", offer.version));
-                    if offer.pending {
-                        ui.label(format!("{} is not available yet.", offer.download.label()));
-                    } else if let Some(size) = offer.size {
-                        let kind = offer.download.label();
-                        ui.weak(format!("{kind}  ·  {:.1} MiB", size as f64 / 1048576.));
-                    } else {
-                        ui.weak("See the release page for packages and build instructions.");
-                    }
-                    if offer.skipped {
-                        ui.label("You skipped this version.");
-                    }
-                    if !offer.release.notes.is_empty() {
-                        if ui
-                            .link(if *show_notes {
-                                "Hide release notes"
+                    // Bound the details separately so Dismiss and the release
+                    // actions remain reachable in small windows.
+                    egui::ScrollArea::vertical()
+                        .id_salt("offer-details")
+                        .max_height((ctx.screen_rect().height() - 179.).clamp(55., 460.))
+                        .show(ui, |ui| {
+                            ui.label(format!(
+                                "Installed {VERSION}    →    Latest {}",
+                                offer.version
+                            ));
+                            if offer.pending {
+                                ui.label(format!(
+                                    "{} is not available yet.",
+                                    offer.download.label()
+                                ));
+                            } else if let Some(size) = offer.size {
+                                let kind = offer.download.label();
+                                ui.weak(format!("{kind}  ·  {:.1} MiB", size as f64 / 1048576.));
                             } else {
-                                "Show release notes"
-                            })
-                            .clicked()
-                        {
-                            *show_notes = !*show_notes;
-                        }
-                        if *show_notes {
-                            egui::ScrollArea::vertical()
-                                .id_salt("notes")
-                                .max_height((ctx.screen_rect().height() - 304.).clamp(60., 250.))
-                                .show(ui, |ui| {
+                                ui.weak(
+                                    "See the release page for packages and build instructions.",
+                                );
+                            }
+                            if offer.skipped {
+                                ui.label("You skipped this version.");
+                            }
+                            if let Some(expected) = offer.comparison() {
+                                comparison.show(ui, &expected, enabled, &mut action);
+                            }
+                            if !offer.release.notes.is_empty() {
+                                if ui
+                                    .link(if *show_notes {
+                                        "Hide release notes"
+                                    } else {
+                                        "Show release notes"
+                                    })
+                                    .clicked()
+                                {
+                                    *show_notes = !*show_notes;
+                                }
+                                if *show_notes {
                                     ui.add(
                                         egui::Label::new(&offer.release.notes)
                                             .wrap()
                                             .selectable(true),
                                     );
-                                });
-                        }
-                    }
+                                }
+                            }
+                        });
                     ui.add_enabled_ui(enabled, |ui| {
                         ui.horizontal_wrapped(|ui| {
                             let (bg, fg) = (

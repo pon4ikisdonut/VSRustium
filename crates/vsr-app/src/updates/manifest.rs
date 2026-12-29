@@ -2,6 +2,7 @@
 //! No network, extraction or execution of downloaded files.
 mod package;
 mod portable;
+use super::ReleaseFile;
 use anyhow::{ensure, Context, Result};
 use ed25519_dalek::{Signature, VerifyingKey};
 pub use package::{verify_update_asset, UpdateChannel, UpdateTarget, VerifiedPackage};
@@ -17,7 +18,7 @@ use std::{
 const PIN: &str = include_str!("release-key.hex");
 const MANIFEST: &str = "update-manifest.json";
 const SIGNATURE: &str = "update-manifest.json.sig";
-const MAX_ASSET: u64 = 512 * 1024 * 1024;
+pub(super) const MAX_ASSET: u64 = 512 * 1024 * 1024;
 
 // Fields are in the canonical serialization order used by scripts/update-manifest.py.
 #[derive(Deserialize, Serialize)]
@@ -48,7 +49,7 @@ pub fn verify_update(directory: &Path) -> Result<(String, String)> {
     verify(directory, PIN, super::VERSION)
 }
 
-fn hex(text: &str, length: usize) -> bool {
+pub(super) fn hex(text: &str, length: usize) -> bool {
     text.len() == length && text.bytes().all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c))
 }
 
@@ -86,7 +87,7 @@ fn ordinary(meta: &fs::Metadata) -> bool {
     !meta.is_symlink()
 }
 
-fn open_file(dir: &Path, name: &str, limit: u64) -> Result<(File, u64)> {
+pub(super) fn open_file(dir: &Path, name: &str, limit: u64) -> Result<(File, u64)> {
     let path = dir.join(name);
     let meta = fs::symlink_metadata(&path).with_context(|| format!("Missing {name}"))?;
     ensure!(
@@ -130,49 +131,26 @@ fn parse(bytes: &[u8], installed: &str) -> Result<Manifest> {
     let macs = version >= Version::new(0, 2, 3);
     ensure!(m.schema == if macs { 2 } else { 1 }, "Unsupported manifest version");
     let mut expected = vec![
-        (
-            "windows",
-            "x86_64",
-            "portable-zip",
-            "windows-10",
-            format!("vsrustium-{version}-windows-x86_64.zip"),
-        ),
-        ("linux", "x86_64", "standalone", "glibc-2.36", "vsr-app".into()),
-        ("linux", "x86_64", "deb", "glibc-2.36", format!("vsrustium_{version}_amd64.deb")),
-        (
-            "linux",
-            "x86_64",
-            "arch",
-            "glibc-2.36",
-            format!("vsrustium-{version}-1-x86_64.pkg.tar.zst"),
-        ),
-        (
-            "linux",
-            "x86_64",
-            "appimage",
-            "glibc-2.36",
-            format!("vsrustium-{version}-x86_64.AppImage"),
-        ),
+        ("windows", "x86_64", "portable-zip", "windows-10", ReleaseFile::Windows),
+        ("linux", "x86_64", "standalone", "glibc-2.36", ReleaseFile::Standalone),
+        ("linux", "x86_64", "deb", "glibc-2.36", ReleaseFile::Deb),
+        ("linux", "x86_64", "arch", "glibc-2.36", ReleaseFile::Arch),
+        ("linux", "x86_64", "appimage", "glibc-2.36", ReleaseFile::AppImage),
     ];
     if macs {
-        for arch in ["arm64", "x86_64"] {
-            expected.push((
-                "macos",
-                arch,
-                "app-zip",
-                "macos-11.0",
-                format!("vsrustium-{version}-macos-{arch}.zip"),
-            ));
-        }
+        expected.extend([
+            ("macos", "arm64", "app-zip", "macos-11.0", ReleaseFile::MacArm),
+            ("macos", "x86_64", "app-zip", "macos-11.0", ReleaseFile::MacIntel),
+        ]);
     }
     ensure!(m.assets.len() == expected.len(), "Unexpected release target count");
-    for (asset, (platform, arch, kind, runtime, name)) in m.assets.iter().zip(expected) {
+    for (asset, (platform, arch, kind, runtime, target)) in m.assets.iter().zip(expected) {
         ensure!(
             asset.arch == arch
                 && asset.platform == platform
                 && asset.kind == kind
                 && asset.runtime == runtime
-                && asset.name == name,
+                && asset.name == target.name(&version),
             "Unexpected release target for {kind}"
         );
         ensure!(

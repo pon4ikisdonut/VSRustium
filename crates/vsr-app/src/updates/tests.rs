@@ -1,3 +1,5 @@
+mod files;
+
 use super::policy::{check, Outcome, Platform, Request, DAY};
 use super::transport::{Response, Transport};
 use anyhow::{bail, Result};
@@ -514,16 +516,31 @@ fn pending_mac_offer_retries_only_after_a_click() -> Result<()> {
 }
 
 fn click_offer(offer: &super::policy::Offer, button: &str) -> (super::Action, egui::Context) {
+    click_sized(offer, button, egui::vec2(640., 420.))
+}
+
+fn click_sized(
+    offer: &super::policy::Offer,
+    button: &str,
+    size: egui::Vec2,
+) -> (super::Action, egui::Context) {
     let palette = crate::theme::ThemePalette::from_theme(&vsr_config::find_theme("Dark Modern"));
     let ctx = egui::Context::default();
-    let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(640., 420.));
+    let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, size);
     let mut notes = true;
     let mut draw = |events| {
         let mut action = super::Action::None;
         let frame = ctx.run(
             egui::RawInput { screen_rect: Some(screen), events, ..Default::default() },
             |ctx| {
-                action = super::notification(ctx, &palette, offer, &mut notes, true);
+                action = super::notification(
+                    ctx,
+                    &palette,
+                    offer,
+                    &mut notes,
+                    true,
+                    &super::compare::Comparison::Idle,
+                );
             },
         );
         (frame, action)
@@ -561,8 +578,102 @@ fn click_offer(offer: &super::policy::Offer, button: &str) -> (super::Action, eg
     };
     draw(vec![click(true)]);
     let (out, action) = draw(vec![click(false)]);
-    assert!(out.platform_output.commands.is_empty());
+    if button == "Copy SHA-256" {
+        assert!(
+            matches!(out.platform_output.commands.as_slice(), [egui::OutputCommand::CopyText(text)] if *text==offer.comparison().unwrap().digest)
+        );
+    } else {
+        assert!(out.platform_output.commands.is_empty());
+    }
     (action, ctx)
+}
+
+#[test]
+fn compare_file_uses_only_the_offered_artifact_and_handles_old_304_caches() -> Result<()> {
+    let (_dir, p) = profile();
+    let mut fake = Fake::default();
+    let mut data = release("v0.1.10");
+    data["assets"][0]["digest"] = json!(format!("sha256:{}", "a".repeat(64)));
+    data["assets"][1]["digest"] = json!(format!("sha256:{}", "b".repeat(64)));
+    data["assets"][0]["browser_download_url"] = json!("https://example.invalid/never-use-this");
+    fake.send(&data);
+    {
+        let Outcome::Offered(o) = run(&p, Request::Manual, NOW, &mut fake) else {
+            panic!("no offer")
+        };
+        let expected = o.comparison().unwrap();
+        assert_eq!(expected.size, 12345);
+        assert_eq!(expected.name, "vsrustium-0.1.10-windows-x86_64.zip");
+        assert_eq!(expected.digest, "a".repeat(64));
+        let (action, _) = click_offer(&o, "Compare File…");
+        assert!(matches!(action,super::Action::Compare(v) if v==expected));
+        click_offer(&o, "Copy SHA-256");
+        let (action, _) = click_sized(&o, "Skip This Version", egui::vec2(346., 268.));
+        assert!(matches!(action, super::Action::Save(Request::Skip(_))));
+    }
+    let path = p.data_dir.join("updates-v1/history.json");
+    let mut cache: Value = serde_json::from_slice(&fs::read(&path)?)?;
+    assert!(!cache.to_string().contains("example.invalid"));
+    fake.reply = Some(Response::Unchanged);
+    {
+        let Outcome::Offered(o) =
+            check(&p, Request::Manual, NOW + 1, INSTALLED, Platform::Linux, &mut fake)?.outcome
+        else {
+            panic!("no offer")
+        };
+        let expected = o.comparison().unwrap();
+        assert_eq!(expected.name, "vsr-app");
+        assert_eq!(expected.size, 54321);
+        assert_eq!(expected.digest, "b".repeat(64));
+    }
+    cache["cached"]["checksums"]["vsr-app"] = json!("not a digest");
+    fs::write(&path, serde_json::to_vec(&cache)?)?;
+    fake.reply = Some(Response::Unchanged);
+    {
+        let Outcome::Offered(o) =
+            check(&p, Request::Manual, NOW + 2, INSTALLED, Platform::Linux, &mut fake)?.outcome
+        else {
+            panic!("no offer")
+        };
+        assert!(o.comparison().is_none());
+    }
+    cache["cached"].as_object_mut().unwrap().remove("checksums");
+    fs::write(&path, serde_json::to_vec(&cache)?)?;
+    fake.send(&data);
+    let Outcome::Offered(o) = run(&p, Request::Manual, NOW + 3, &mut fake) else {
+        panic!("no offer")
+    };
+    assert!(o.comparison().is_some() && fake.requests.last() == Some(&None));
+    Ok(())
+}
+
+#[test]
+fn compare_file_cannot_use_an_ambiguous_or_malformed_github_digest() {
+    let (_dir, p) = profile();
+    let mut fake = Fake::default();
+    let mut data = release("v0.1.10");
+    for digest in [
+        Value::Null,
+        json!(123),
+        json!(""),
+        json!("sha256:0123"),
+        json!(format!("sha256:{}", "G".repeat(64))),
+        json!(format!("sha256:{}\n", "1".repeat(64))),
+        json!(format!("md5:{}", "b".repeat(64))),
+    ] {
+        data["assets"][0]["digest"] = digest;
+        fake.send(&data);
+        let Outcome::Offered(o) = run(&p, Request::Manual, NOW, &mut fake) else {
+            panic!("no offer")
+        };
+        assert!(!o.pending && o.size == Some(12345) && o.comparison().is_none());
+    }
+    data["assets"][0]["digest"] = json!(format!("sha256:{}", "d".repeat(64)));
+    let duplicate = data["assets"][0].clone();
+    data["assets"].as_array_mut().unwrap().push(duplicate);
+    fake.send(&data);
+    let Outcome::Offered(o) = run(&p, Request::Manual, NOW, &mut fake) else { panic!("no offer") };
+    assert!(o.pending && o.comparison().is_none());
 }
 
 #[test]
