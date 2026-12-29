@@ -1,3 +1,5 @@
+mod copy;
+
 use egui::{
     pos2, vec2, Align2, Color32, CornerRadius, Event, FontId, Key, Rect, ScrollArea, Sense, Stroke,
     Ui,
@@ -420,26 +422,30 @@ fn grid(state: &mut VsrAppState, ui: &Ui, grid_rect: Rect, id: TerminalId) {
             }
         }
 
-        // Forward keyboard events to live PTY when focused
+        // A stopped terminal can still provide a selection for copying.
         if active
             && state.terminal_focused
+            && ui.input(|i| i.focused)
             && !ui.memory(|m| m.any_popup_open())
             && !crate::app::editing_text_field(ui.ctx())
-            && matches!(state.overlay, crate::state::Overlay::None)
+            && !crate::app::modal_input_active(state, ui.ctx())
         {
             let (events, modifiers) = ui.input(|i| (i.events.clone(), i.modifiers));
+            let mut shortcut = copy::Shortcut::begin(ui.ctx(), id);
             for ev in events {
-                let copy = match &ev {
-                    Event::Copy => crate::app::shifted_clipboard(modifiers),
-                    Event::Key { key: Key::C, pressed: true, modifiers, .. } => {
-                        (modifiers.ctrl || modifiers.command) && modifiers.shift
-                    }
-                    _ => false,
-                };
-                if copy {
+                let action = shortcut.route(&ev, modifiers, state.terminal_selection.is_some());
+                if let copy::Action::Copy { clear } = action {
                     if let Some(sel) = state.terminal_selection {
                         copy_text_out = Some(extract_terminal_selection(&snap, sel));
+                        if clear {
+                            state.terminal_selection = None;
+                            state.terminal_selecting = false;
+                            ui.ctx().request_repaint();
+                        }
                     }
+                    continue;
+                }
+                if !snap.alive || action == copy::Action::Ignore {
                     continue;
                 }
                 if let Event::Key { key: Key::V, pressed: true, modifiers, .. } = &ev {
@@ -460,7 +466,7 @@ fn grid(state: &mut VsrAppState, ui: &Ui, grid_rect: Rect, id: TerminalId) {
                     }
                     continue;
                 }
-                if let Some(bytes) = encode_terminal_event(&ev, snap.application_cursor()) {
+                if let Some(bytes) = action.bytes(&ev, snap.application_cursor()) {
                     if tab.session.scrollback() > 0 {
                         tab.session.set_scrollback(0);
                     }
@@ -468,6 +474,9 @@ fn grid(state: &mut VsrAppState, ui: &Ui, grid_rect: Rect, id: TerminalId) {
                         input_error = Some(error);
                     }
                 }
+            }
+            if snap.alive {
+                shortcut.finish(ui.ctx());
             }
         }
     }
