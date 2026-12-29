@@ -118,6 +118,27 @@ fn build_command(
             "Dev Container CLI not found. Install @devcontainers/cli on an absolute PATH entry.",
         )
     })?;
+    // An absolute PATH entry can still point into the project. Reject both
+    // project-owned links and external aliases resolving back into the tree.
+    let project = root.canonicalize()?;
+    let original = native(root);
+    let resolved = native(&project);
+    let external = |path: &Path| {
+        let candidate = native(path);
+        path.is_absolute()
+            && !candidate.starts_with(&original)
+            && !candidate.starts_with(&resolved)
+            && path.canonicalize().is_ok_and(|file| !file.starts_with(&project) && file.is_file())
+    };
+    if !external(&cli.program)
+        || cli.script.as_deref().is_some_and(|script| !external(script))
+        || route.is_some_and(|r| !external(&r.docker))
+    {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "Dev Container tools must be existing files outside the project. Check PATH and reconnect.",
+        ));
+    }
     let mut cmd = Command::new(cli.program);
     if let Some(script) = cli.script {
         cmd.arg(script);
@@ -200,4 +221,47 @@ fn unpinned_tests_require_discovery_before_building_a_command() {
             OsStr::new("python3")
         ]
     );
+}
+
+#[test]
+fn test_cli_checks_absolute_paths_and_their_resolved_targets() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("project");
+    std::fs::create_dir(&root).unwrap();
+    let local = root.join(format!("devcontainer{}", std::env::consts::EXE_SUFFIX));
+    std::fs::write(&local, b"project file").unwrap();
+    let build =
+        |program| build_command(&root, None, "python3", Some(Cli { program, script: None }));
+    for bad in [
+        PathBuf::from("devcontainer"),
+        local.clone(),
+        dir.path().join("missing"),
+        dir.path().to_owned(),
+    ] {
+        assert!(build(bad).is_err());
+    }
+    let bin = dir.path().join("bin");
+    std::fs::create_dir(&bin).unwrap();
+    assert!(build(bin.join("../project").join(local.file_name().unwrap())).is_err());
+
+    let external = std::env::current_exe().unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::symlink;
+        let alias = dir.path().join("alias");
+        symlink(&external, &alias).unwrap();
+        assert!(build(alias.clone()).is_ok());
+        std::fs::remove_file(&alias).unwrap();
+        symlink(&local, &alias).unwrap();
+        assert!(build(alias).is_err());
+        let link = root.join("alias");
+        symlink(&external, &link).unwrap();
+        assert!(build(link).is_err());
+        let via_link = dir.path().join("project-link");
+        symlink(&root, &via_link).unwrap();
+        let cli = Cli { program: via_link.join("alias"), script: None };
+        assert!(build_command(&via_link, None, "python3", Some(cli)).is_err());
+    }
+    let cli = Cli { program: external, script: Some(local) };
+    assert!(build_command(&root, None, "python3", Some(cli)).is_err());
 }

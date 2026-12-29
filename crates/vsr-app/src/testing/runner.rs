@@ -533,10 +533,12 @@ mod tests {
 
     #[test]
     fn container_commands_preserve_arguments_and_use_python3() {
+        let dir = tempfile::tempdir().unwrap();
+        let route = crate::containers::fixture_runner_route(&dir, "a folder");
         let runner = Runner {
-            root: PathBuf::from("a folder"),
+            root: route.root.clone(),
             in_container: true,
-            route: Some(crate::containers::fixture_route(Path::new("a folder"))),
+            route: Some(route),
             provider: Provider::Pytest,
             python: "local-only-python".into(),
         };
@@ -545,7 +547,11 @@ mod tests {
         // A Windows npm installation can use node.exe followed by the CLI script.
         let exec = argv.iter().position(|v| *v == "exec").expect("container exec");
         assert!(exec <= 1);
-        assert_eq!(&argv[exec..exec + 3], ["exec", "--workspace-folder", "a folder"]);
+        assert_eq!(&argv[exec..exec + 2], ["exec", "--workspace-folder"]);
+        assert_eq!(
+            Path::new(argv[exec + 2]).canonicalize().unwrap(),
+            runner.root.canonicalize().unwrap()
+        );
         assert_eq!(argv[exec + 7], "python3");
         assert_eq!(argv.last().unwrap().to_string_lossy(), "file.py::test[spaces ; []]");
     }

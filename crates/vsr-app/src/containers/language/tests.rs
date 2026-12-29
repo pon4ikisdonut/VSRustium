@@ -254,6 +254,15 @@ fn docker_socket_must_remain_outside_the_workspace_and_match_its_identity() {
     symlink(&host, &alias).unwrap();
     let pin = socket(&url(&alias), &root).unwrap();
     assert_eq!(pin, socket(&url(&host), &root).unwrap());
+    // Retarget the alias while both original sockets are still listening.
+    let other = dir.path().join("other.sock");
+    let _other = UnixListener::bind(&other).unwrap();
+    std::fs::remove_file(&alias).unwrap();
+    symlink(&other, &alias).unwrap();
+    assert_ne!(pin, socket(&url(&alias), &root).unwrap());
+    std::fs::remove_file(&alias).unwrap();
+    symlink(&host, &alias).unwrap();
+    assert_eq!(pin, socket(&url(&alias), &root).unwrap());
     std::fs::remove_file(&host).unwrap();
     let _second = UnixListener::bind(&host).unwrap();
     assert_ne!(pin, socket(&url(&alias), &root).unwrap());

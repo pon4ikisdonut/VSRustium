@@ -88,19 +88,22 @@ fn cli_actions_use_literal_workspace_and_opt_in_rebuild() {
 
 #[test]
 fn pinned_npm_terminals_and_tests_use_the_same_full_id() {
-    let root = Path::new("folder ; yes &");
-    let r = fixture_route(root);
+    let dir = tempfile::tempdir().unwrap();
+    let mut r = fixture_runner_route(&dir, "folder ; yes &");
     let shell = r.shell().unwrap();
-    assert_eq!(shell.shell.as_deref(), Some("node"));
-    assert_eq!(shell.args[0], "CLI with spaces/devcontainer.js");
+    assert_eq!(shell.shell.as_deref(), r.cli.program.to_str());
+    assert_eq!(Path::new(&shell.args[0]), r.cli.script.as_deref().unwrap());
     assert_eq!(shell.args[5], r.id);
-    let mut cli = exec(root, Some(&r), "python3").unwrap();
+    let mut cli = exec(&r.root, Some(&r), "python3").unwrap();
     cli.args(["-c", "name['a & b']"]);
     let cmd = cli.as_std();
-    assert_eq!(cmd.get_program(), "node");
+    assert_eq!(cmd.get_program(), r.cli.program.as_os_str());
     let args: Vec<_> = cmd.get_args().map(|s| s.to_string_lossy().to_string()).collect();
     assert_eq!(args[..8], shell.args[..8]);
     assert_eq!(args[8..], ["python3", "-c", "name['a & b']"]);
+    r.docker = r.root.join("docker");
+    fs::write(&r.docker, b"project file").unwrap();
+    assert!(exec(&r.root, Some(&r), "python3").is_err());
 }
 
 #[test]

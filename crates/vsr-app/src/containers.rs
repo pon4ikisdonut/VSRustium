@@ -153,6 +153,20 @@ pub(crate) fn fixture_route(root: &Path) -> Route {
     }
 }
 
+/// Build argv against real absolute files without invoking any CLI.
+#[cfg(test)]
+pub(crate) fn fixture_runner_route(base: &tempfile::TempDir, name: &str) -> Route {
+    let root = base.path().join(name);
+    fs::create_dir(&root).unwrap();
+    let mut route = fixture_route(&root);
+    let script = base.path().join("CLI with spaces/devcontainer.js");
+    fs::create_dir(script.parent().unwrap()).unwrap();
+    fs::write(&script, b"fixture only").unwrap();
+    route.cli = Cli { program: std::env::current_exe().unwrap(), script: Some(script) };
+    route.docker = route.cli.program.clone();
+    route
+}
+
 /// Only used after Test Explorer's independent trust and container opt-in.
 pub(crate) fn exec(
     root: &Path,
