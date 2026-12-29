@@ -129,12 +129,11 @@ fn rust_reference_lens_refuses_changed_preview_and_invalid_utf16() {
     assert!(!state.lsp_picker_open());
 }
 
-#[test]
-fn live_rust_reference_lens_round_trips_local_paths_and_orders_implementations() {
-    if std::env::var("VSRUSTIUM_TEST_RUST_ANALYZER").as_deref() != Ok("1") {
-        return;
-    }
-    let (_temp, mut state, a, _) = workspace();
+const TRAIT: &str = "mod satellite;\r\npub trait Orbit {}\r\n";
+const IMPLEMENTATIONS: &str =
+    "impl crate::Orbit for u8 {}\r\n\r\nimpl crate::Orbit for bool {}\r\n";
+
+fn orbit(a: &Path) -> (PathBuf, PathBuf) {
     fs::create_dir(a.join("src")).unwrap();
     let name = "Орбита (Orbit)!'.rs";
     fs::write(
@@ -144,9 +143,74 @@ fn live_rust_reference_lens_round_trips_local_paths_and_orders_implementations()
     .unwrap();
     let source = a.join("src").join(name);
     let target = a.join("src/satellite.rs");
-    fs::write(&source, "mod satellite;\r\npub trait Orbit {}\r\n").unwrap();
-    let code = "impl crate::Orbit for u8 {}\r\n\r\nimpl crate::Orbit for bool {}\r\n";
-    fs::write(&target, code).unwrap();
+    fs::write(&source, TRAIT).unwrap();
+    fs::write(&target, IMPLEMENTATIONS).unwrap();
+    (source, target)
+}
+
+#[test]
+fn rust_reference_lens_requeries_the_open_uri_after_an_empty_resolution() {
+    let (_temp, mut state, a, _) = workspace();
+    let (source, disk) = orbit(&a);
+    state.open_file(&source).unwrap();
+    let (_, client) = recorder(&mut state, 0, "rust-lens");
+    state.lsp_host.local_trusted = true;
+    let ctx = Context::default();
+    crate::fonts::install_fonts(&ctx, None);
+    let uri = path_to_file_uri(&source);
+    // rust-analyzer may encode punctuation differently from didOpen.
+    let alternate = uri.replace("%28Orbit%29%21%27", "(Orbit)!'");
+    assert_ne!(alternate, uri);
+    for (count, locations) in
+        [(0, json!([])), (2, json!([target(&disk, 2, 0), target(&disk, 0, 0)]))]
+    {
+        let mut reply = lens(&source, locations);
+        reply["range"] = range(1, 10);
+        reply["command"]["arguments"][0] = json!(alternate);
+        reply["command"]["arguments"][1] = json!({"line":1, "character":10});
+        configure(
+            &state,
+            &client,
+            json!({
+                "items":[{"range":reply["range"],"data":0}], "replies":[reply]
+            }),
+        );
+        run(&mut state, &ctx);
+        wait(&mut state, &ctx);
+        let rows = state.lens_picker.as_ref().unwrap().rows.as_ref().unwrap().as_ref().unwrap();
+        assert_eq!((rows.items.len(), rows.skipped), (1, 0));
+        assert_eq!(rows.items[0].2.as_ref().unwrap().len(), count);
+        if count == 0 {
+            frame(&mut state, &ctx, Some(Key::Escape));
+            assert!(!state.lsp_picker_open());
+        }
+    }
+    let record = dump(&state, &client);
+    let events = record[1].as_array().unwrap();
+    assert_eq!(events.len(), 5);
+    assert_eq!(events[0], json!(["didOpen", uri, TRAIT]));
+    for i in [1, 3] {
+        assert_eq!(events[i][0], "textDocument/codeLens");
+        assert_eq!(events[i][1]["textDocument"]["uri"], uri);
+        assert_eq!(events[i + 1][0], "codeLens/resolve");
+    }
+    state.go_to_lens(0);
+    let picker = state.definition_picker.as_ref().unwrap();
+    assert_eq!(picker.targets.len(), 2);
+    assert_eq!(picker.targets[0].range.start, Position::zero());
+    assert_eq!(picker.targets[1].range.start, Position::new(2, 0));
+    until(&mut state, &ctx, |s| s.definition_picker.as_ref().is_some_and(|p| p.preview.is_some()));
+    frame(&mut state, &ctx, Some(Key::Escape));
+    assert!(!state.lsp_picker_open());
+}
+
+#[test]
+fn live_rust_reference_lens_round_trips_local_paths_and_orders_implementations() {
+    if std::env::var("VSRUSTIUM_TEST_RUST_ANALYZER").as_deref() != Ok("1") {
+        return;
+    }
+    let (_temp, mut state, a, _) = workspace();
+    let (source, target) = orbit(&a);
     let tab = state.open_file(&source).unwrap();
     let ctx = Context::default();
     crate::fonts::install_fonts(&ctx, None);
@@ -156,10 +220,40 @@ fn live_rust_reference_lens_round_trips_local_paths_and_orders_implementations()
     assert!(client.supports_rust_reference_lenses());
     // A cold server can answer with zero locations before indexing the crate.
     let started = Instant::now();
+    let mut previous = None;
+    let mut attempts = 0;
+    let diagnostics = client.diagnostics_receiver();
     let index = loop {
+        attempts += 1;
+        let before = client.has_background_work();
         run(&mut state, &ctx);
         wait(&mut state, &ctx);
         let rows = state.lens_picker.as_ref().unwrap().rows.as_ref().unwrap();
+        // Distinguish RPC errors, empty lists, skipped lenses and genuinely
+        // empty local targets without logging server text, URIs or arguments.
+        let result = match rows {
+            Ok(rows) => Ok((
+                rows.items.len(),
+                rows.skipped,
+                rows.items
+                    .iter()
+                    .filter_map(|row| row.2.as_ref().map(|t| t.len()))
+                    .collect::<Vec<_>>(),
+            )),
+            Err(message) => Err(*message),
+        };
+        let after = client.has_background_work();
+        let revision = client.inlay_revision();
+        let issues = diagnostics.borrow().values().map(Vec::len).sum::<usize>();
+        let sample = (before, after, revision, issues, result);
+        if previous.as_ref() != Some(&sample) {
+            eprintln!(
+                "Rust lens attempt {attempts} at {:?}: status={:?}, busy={before}->{after}, \
+                 inlay revision={revision}, diagnostics={issues}, result(rows, skipped, local counts)={:?}",
+                started.elapsed(), client.status(), sample.4
+            );
+            previous = Some(sample);
+        }
         if let Ok(rows) = rows {
             if let Some(i) =
                 rows.items.iter().position(|row| row.2.as_ref().is_some_and(|r| r.len() == 2))
@@ -167,7 +261,11 @@ fn live_rust_reference_lens_round_trips_local_paths_and_orders_implementations()
                 break i;
             }
         }
-        assert!(started.elapsed() < Duration::from_secs(60), "No pair of Rust implementations");
+        assert!(
+            started.elapsed() < Duration::from_secs(60),
+            "No pair of Rust implementations after {attempts} requests, status={:?}, last={previous:?}",
+            client.status()
+        );
         frame(&mut state, &ctx, Some(Key::Escape));
         std::thread::sleep(Duration::from_millis(250));
     };
@@ -185,7 +283,7 @@ fn live_rust_reference_lens_round_trips_local_paths_and_orders_implementations()
     let doc = state.active_doc().unwrap();
     assert_eq!(doc.path.as_ref(), Some(&target));
     assert_eq!(doc.cursor_position(), Position::new(2, 0));
-    assert_eq!(fs::read_to_string(&target).unwrap(), code);
+    assert_eq!(fs::read_to_string(&target).unwrap(), IMPLEMENTATIONS);
     state.lsp_host.shutdown_all();
     wait_for(&mut state, |_| client.status() == vsr_lsp::LspStatus::Stopped);
 }
