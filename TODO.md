@@ -29,7 +29,8 @@ The goal is a fast native Rust editor for everyday use with familiar VS Code wor
 - [x] Check an individual local package against the signed manifest and the build OS and architecture. Test wrong targets, changed data, renamed files, missing signatures and the empty pin. Retain the strict full-directory verifier for publishers.
 - [x] Verify a local package against the signed catalog, client platform, explicitly chosen channel and declared runtime. Reject an unknown channel, mixed runtime families, old versions and ambiguous targets.
 - [x] Measure glibc on Linux x86_64 GNU and the system version on macOS for an explicitly selected channel. Check authentication and package integrity before running any fixed system tool. Cover missing keys, mismatched versions and unexpected output.
-- [ ] Identify the actual installation channel and check the running system before offering a package. Add a reliable Windows version check. Until then, keep the release link and manual checksums. The empty pin must continue to reject installation.
+- [x] On Windows x64, check a signed portable ZIP against the running client version. Reject unknown builds and server editions. Cover Windows 10 and 11 boundaries.
+- [ ] Identify the actual installation channel and check the running system before offering a package. Until then, keep the release link and manual checksums. The empty pin must continue to reject installation.
 
 ### U3 — Download, verify and stage
 
@@ -82,6 +83,7 @@ The goal is a fast native Rust editor for everyday use with familiar VS Code wor
 | Testing | [x] Python source preview | Navigate to a saved pytest or unittest definition without importing it. Keep the collector's parameter IDs, failures and review controls intact during a refresh. |
 | Testing | [x] Tagged profiles and provisional results | Filter groups and coverage by inherited tags, interrupt a run, change a source and verify the next report. |
 | Testing | [x] One approved test folder in a multi-root window | Confirm the specific installed package and active file's folder. Switch roots during a run. Revoke the adapter and require fresh approval. |
+| Testing | [x] Keep the last result visible when a tree filter hides the test | Run one passing test with `@failed` active. Check its group, open the run and clear the filter without rerunning. |
 | Testing | [ ] More adapter workflows | Support concurrent independent folder sessions, continuous runs and remote adapters with explicit review. |
 | Testing | [x] Run discovered local tests in the current file | Use two modules with the same test name. Include hidden cases, leave the neighbor untouched and reject changed sources. Check pytest, unittest and node:test. |
 | Testing | [x] Run the unittest or pytest case at the cursor | Include decorated and parameterized cases. Repeat the original choice after moving the cursor and reject late collection changes. |
@@ -184,6 +186,9 @@ The goal is a fast native Rust editor for everyday use with familiar VS Code wor
 - [x] **Terminal profiles** — select a local named shell, set or reset the default for new and split sessions, preserve User JSONC and refuse stale changes.
 - [ ] **Notebooks and remote** — interactive output, non-Python kernels, SSH reconnect, port forwarding and WSL.
 - [x] **CSS Emmet** — expand common CSS shorthands through the command, preserve semicolons and support one-step undo.
+- [x] **Workbench** — pin and remove recent workspaces from Welcome and Open Recent. Check a narrow window, a restart and an update in another window.
+- [x] **Editor** — fold and unfold blocks from the keyboard. Leave selected lines visible, bound Fold All and test mismatched brackets.
+- [x] **Language tools** — inspect Code Lens titles and jump to their lines without executing server commands. Test an actual `gopls` session and late replies.
 - [ ] **Workbench** — Markdown fidelity, broader Emmet syntax, external icon packs, keyboard-only navigation, accessibility and localization.
 - [x] **Performance** — reproducible [startup, memory and editor measurements](docs/PERFORMANCE.md) with a controlled executable page cache on Linux.
 - [x] **Performance** — move developer tool discovery off the desktop thread, keep manual adapter choices and compare release builds on the same long search path.

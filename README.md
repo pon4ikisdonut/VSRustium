@@ -100,6 +100,10 @@ Profiles, selective settings sync, and a limited extension test adapter API are 
 
 The [development branch](https://github.com/pon4ikisdonut/VSRustium/tree/dev) still reports the 0.2.3 Cargo version. Use the commit in the Actions artifact name to identify a development build. The [published 0.2.3 packages](https://github.com/pon4ikisdonut/VSRustium/releases/tag/v0.2.3) predate the changes below.
 
+#### Choose a recent project
+
+On Welcome, pin a folder or workspace to keep it near the top. **More...** or `Ctrl+R` opens the searchable list. Hover over a shortened path to check the full location. **Remove from Recently Opened** forgets a recent entry and leaves its files on disk. A second window can update the list without losing a pin saved by the first.
+
 #### Work with two projects
 
 1. In a workspace with two or more folders, right-click a top-level folder and choose **Move Folder Up** or **Move Folder Down**. In longer lists, use **Move Folder to Top** or **Move Folder to Bottom**. Save the workspace to keep that order. The command center shows the workspace name.
@@ -167,9 +171,15 @@ Press `Ctrl+K`, then `V`, or run **Markdown: Open Preview to the Side**. The pan
 
 Run **Markdown: Open Preview** or press `Ctrl+Shift+V`. The read-only preview supports task lists, inline code, fenced blocks and tables with up to 12 columns. Use `\|` for a literal pipe in a table cell. The same renderer handles Markdown notebook cells. It accepts up to 128 KiB and never fetches images or runs embedded HTML. If the clipboard is empty and the shortcut does nothing, release V before the modifiers or use the palette.
 
+#### Fold a block
+
+Use **View → Folding** or press `Ctrl+Shift+[` inside a block. Press `Ctrl+Shift+]` on the header to expand it. `Ctrl+K Ctrl+0` folds the document and `Ctrl+K Ctrl+J` expands it. Fold All leaves selected text visible and supports up to 16,384 ranges. Switch to one cursor for folding.
+
 #### Read code with a language server
 
 The window opens while VSRustium checks for local language servers and debug adapters in the background. The Debug view shows **Checking…** during discovery. You can still select an adapter manually. Launching a server still requires folder approval.
+
+Use **Go → Show Code Lenses** to list titles from an approved local server, for example `gopls` in a Go file with `//go:generate` directives. Choose a title to jump to its line. This never runs the generator or any other server command. The document limit is 512 KiB. The server must advertise Code Lens when it starts.
 
 On a symbol, press `Alt+F12` for **Peek Definition**. The preview highlights the target and shows unsaved workspace text when available. Choose a result, press Enter to open it or Esc to keep your current location. `F12` jumps directly to a single definition. The preview is read-only and limited to workspace files up to 2 MiB.
 
@@ -237,7 +247,7 @@ Use one to six patterns. Capture the file, line and message once each across the
 
 #### Review and run tests
 
-- Enter `@failed` in **Filter tests** to see failures. Combine a status and a name with `@failed login`. Use `@failed @skipped` for either outcome or `!@skipped` to hide skipped tests. Other filters include `@passed`, `@ready`, `@missing` and, for live adapters, `@queued` and `@running`. Escape a literal name with `\@failed`. The filter changes the tree only. **Run All** and **Rerun Failed** include hidden tests.
+- Enter `@failed` in **Filter tests** to see failures. Combine a status and a name with `@failed login`. Use `@failed @skipped` for either outcome or `!@skipped` to hide skipped tests. Other filters include `@passed`, `@ready`, `@missing` and, for live adapters, `@queued` and `@running`. Escape a literal name with `\@failed`. The filter changes the tree only. Check **Output** for the last run and its counts even when every result is hidden. **Clear Filter** restores the tree without repeating the run. **Run All** and **Rerun Failed** include hidden tests.
 - Select **Python · pytest** or **Python · unittest** in Testing. **Python definitions** lists matching definitions from saved files without importing modules. Open a row to inspect the source. When ready, approve the folder and use **Discover** for runtime IDs, parameterized tests and runner-specific rules.
 - To run one saved local test file, choose unittest, pytest or node:test and use **Discover**. With the file active, choose **Run File** or **Testing: Run Tests in Current File**. This includes discovered cases hidden by the filter. If the file changed, save it and discover again. Closing the Test Explorer dialog clears approval. The palette then opens the review instead of starting code. Project imports and test hooks can run. The file limit is 1 MiB. Node requires 22.18 or later and unambiguous names.
 - To run a single Python test, place one cursor on its decorator, declaration or body with no selection. Run **Testing: Run Test at Cursor** after discovery. A pytest function includes all its parameters. **Rerun** keeps that choice when the cursor moves. A changed ID or location requires fresh discovery. Equal IDs alone cannot detect changes to external parameter data. Use this only with trusted plugins and project code.

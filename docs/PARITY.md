@@ -53,6 +53,8 @@ Use an isolated profile and disposable projects for these checks. [HANDOFF.md](.
 
 Use two folders containing a file with the same name. Start a draft in one, select the other for tests and search within its breadcrumb path. Check that the selected file opens at the requested line. Change roots during extension testing and verify that the previous controller loses approval. The [dev instructions](../README.md#on-dev-after-023) cover these steps. These checks deepen the existing rows without changing the score.
 
+Pin a recent workspace in one window and remove another entry in a second window. Open the list again and check the pin and both directories. In the editor, fold a nested block, unfold it and try Fold All with a selection. Use Show Code Lenses in a Go file and confirm the generator stays idle. In Testing, filter to failures and run a passing test. Check the last result before clearing the filter.
+
 Repeat the notebook and workspace checks with CRLF files and a selection after the edited cells. Undo should restore the original bytes. While closing multiple tabs, pin a pending editor and finish the save prompt. The pinned tab should stay open. Return to the previous folder twice and check that each unsaved draft appears once.
 
 ## Changes on dev since 0.2.2
