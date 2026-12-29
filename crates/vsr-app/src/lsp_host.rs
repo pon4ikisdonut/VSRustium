@@ -522,7 +522,7 @@ impl LspHost {
 
     // Queue this barrier before spawning so a request observes the didOpen or
     // latest didChange sent earlier in the same UI frame.
-    fn after_notifications(
+    pub(crate) fn after_notifications(
         &self,
         request: impl std::future::Future<Output = Option<AsyncMessage>> + Send + 'static,
     ) {
@@ -651,6 +651,29 @@ impl LspHost {
 
     fn allocate_request_id(&self) -> u64 {
         self.next_request_id.fetch_add(1, Ordering::Relaxed)
+    }
+
+    pub(crate) fn symbol_source(
+        &self,
+        state: &VsrAppState,
+        path: &Path,
+        lang: LanguageId,
+    ) -> Option<LspSession> {
+        if !self.local_trusted
+            || !trust::current(state, self.review_generation)
+            || state.remote.is_mounted()
+            || self.active_container_language() == Some(lang)
+        {
+            return None;
+        }
+        let client = self.document_client(path, lang)?;
+        if !client.supports_workspace_symbols()
+            || client.status() != vsr_lsp::LspStatus::Ready
+            || client.sync_kind() == TextDocumentSyncKind::None
+        {
+            return None;
+        }
+        self.document_session(path, lang)
     }
 
     /// Requests `textDocument/signatureHelp` and returns the application request ID.
@@ -843,6 +866,7 @@ impl LspHost {
 impl VsrAppState {
     fn clear_lsp_interactions(&mut self) {
         self.lens_picker = None;
+        self.workspace_symbols = None;
         self.definition_picker = None;
         self.pending_lsp_requests.clear();
         self.signature_help = None;
@@ -879,6 +903,7 @@ impl VsrAppState {
 
     pub(crate) fn lsp_server_failed(&mut self, lang: LanguageId) {
         self.lens_picker.take_if(|p| p.session.language == lang);
+        self.workspace_symbols.take_if(|p| p.session.language == lang);
         self.definition_picker.take_if(|p| p.session.language == lang);
         self.lsp_host.semantic.remove_language(lang);
         self.lsp_host.inlay.remove_language(lang);

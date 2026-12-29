@@ -1,6 +1,7 @@
 //! F12 and Peek share the same source identity, target checks and navigation.
 //! Only the selected row can initiate a disk read. A new selection drops the
 //! old receiver, so a delayed preview can never navigate to the previous row.
+pub(crate) mod symbols;
 mod target;
 
 use super::*;

@@ -172,6 +172,12 @@ pub fn builtin_commands() -> Vec<CommandDescriptor> {
             Some("Go"),
             Some("Ctrl+Shift+O")
         ),
+        cmd!(
+            "workbench.action.showAllSymbols",
+            "Go to Symbol in Workspace...",
+            Some("Go"),
+            Some("Ctrl+T")
+        ),
         // Layout & Views
         cmd!(
             "workbench.action.toggleSidebarVisibility",

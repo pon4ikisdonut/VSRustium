@@ -526,6 +526,7 @@ pub fn execute_command(state: &mut VsrAppState, ctx: &Context, command_id: &str)
         "workbench.action.gotoSymbol" => {
             state.request_document_symbols();
         }
+        "workbench.action.showAllSymbols" => state.show_workspace_symbols(),
         "editor.action.triggerSignatureHelp" => {
             state.request_signature_help();
         }

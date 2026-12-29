@@ -182,6 +182,7 @@ const MENUS: &[(&str, Key, &[Item])] = &[
             Command("Go to File...", "workbench.action.quickOpen", "Ctrl+P"),
             Command("Focus and Select Breadcrumbs", "breadcrumbs.focusAndSelect", "Ctrl+Shift+."),
             Command("Go to Symbol in Editor...", "workbench.action.gotoSymbol", "Ctrl+Shift+O"),
+            Command("Go to Symbol in Workspace...", "workbench.action.showAllSymbols", "Ctrl+T"),
             Command("Go to Line/Column...", "workbench.action.gotoLine", "Ctrl+G"),
             Command("Go to Bracket", "editor.action.jumpToBracket", "Ctrl+Shift+\\"),
             Separator,

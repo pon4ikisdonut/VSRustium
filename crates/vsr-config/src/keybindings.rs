@@ -195,6 +195,7 @@ impl KeybindingMatcher {
             ("alt+right", "workbench.action.navigateForward", switch_editor),
             ("ctrl+g", "workbench.action.gotoLine", None),
             ("ctrl+shift+o", "workbench.action.gotoSymbol", Some("editorTextFocus")),
+            ("ctrl+t", "workbench.action.showAllSymbols", Some("editorTextFocus")),
             ("ctrl+s", "workbench.action.files.save", Some("!terminalFocus")),
             ("ctrl+shift+s", "workbench.action.files.saveAs", None),
             ("ctrl+o", "workbench.action.files.openFile", None),

@@ -6,6 +6,7 @@ use serde_json::json;
 mod definition;
 mod idle;
 mod lens;
+mod symbols;
 
 const RECORDER: &str = r#"
 import sys, json
@@ -29,18 +30,33 @@ while True:
         p = msg['params']
         assert p['capabilities']['textDocument']['definition']['linkSupport']
         info = [p['rootUri'], [w['uri'] for w in p['workspaceFolders']]]
-        folders = {'supported': sys.argv[1] in ('multi', 'lens', 'lens8')}
+        folders = {'supported': sys.argv[1] in ('multi', 'lens', 'lens8', 'symbols', 'symbols8')}
         caps = dict(workspace=dict(workspaceFolders=folders), textDocumentSync=1)
         if sys.argv[1] in ('lens', 'lens8'):
             assert p['capabilities']['textDocument']['codeLens'] == {'dynamicRegistration': False}
             caps['positionEncoding'] = 'utf-8' if sys.argv[1] == 'lens8' else 'utf-16'
             caps['codeLensProvider'] = {'resolveProvider': True}
+        elif sys.argv[1] in ('symbols', 'symbols8'):
+            assert p['capabilities']['workspace']['symbol'] == {'dynamicRegistration': False}
+            caps['positionEncoding'] = 'utf-8' if sys.argv[1] == 'symbols8' else 'utf-16'
+            caps['workspaceSymbolProvider'] = {'resolveProvider': True}
         send(msg['id'], dict(capabilities=caps))
     elif m in ['textDocument/didOpen','textDocument/didSave','textDocument/didChange','textDocument/didClose']:
         p = msg['params']
         d = p['textDocument']
         text = d.get('text') if 'contentChanges' not in p else p['contentChanges'][0]['text']
         events.append([m.split('/')[-1], d['uri'], text])
+    elif m == 'test/symbols':
+        symbols = msg['params']
+        send(msg['id'], None)
+    elif m == 'workspace/symbol':
+        q = msg['params']['query']
+        assert msg['params'] == {'query': q}
+        events.append([m, q, msg['id']])
+        if q != 'hold': send(msg['id'], symbols[q])
+    elif m == '$/cancelRequest' and sys.argv[1].startswith('symbols'):
+        events.append([m, msg['params']['id']])
+        send(msg['params']['id'], symbols.get('hold'))
     elif m == 'test/definitions':
         definitions = msg['params']
         send(msg['id'], None)

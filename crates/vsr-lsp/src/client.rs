@@ -28,6 +28,7 @@ pub mod lens;
 mod rpc;
 pub mod semantic;
 mod startup;
+pub mod symbols;
 pub mod workspace;
 use workspace::WorkspaceMap;
 
@@ -130,6 +131,7 @@ pub struct LspClient {
     // Capture the exact wire values after any container URI mapping.
     folder_list: Arc<OnceLock<Value>>,
     folder_support: OnceLock<bool>,
+    workspace_symbols: OnceLock<bool>,
     next_id: AtomicI64,
     status: Arc<AtomicU8>,
     sync_kind: AtomicU8,
@@ -357,6 +359,7 @@ impl LspClient {
             workspace,
             folder_list,
             folder_support: OnceLock::new(),
+            workspace_symbols: OnceLock::new(),
             next_id: AtomicI64::new(1),
             status,
             sync_kind: AtomicU8::new(TextDocumentSyncKind::Full as u8),
@@ -504,6 +507,7 @@ impl LspClient {
         if self.workspace.is_none() {
             params["capabilities"]["textDocument"]["codeLens"] =
                 json!({"dynamicRegistration": false});
+            params["capabilities"]["workspace"]["symbol"] = json!({"dynamicRegistration": false});
         }
         if !folders.is_empty() {
             params["workspaceFolders"] = Value::Array(
@@ -521,6 +525,8 @@ impl LspClient {
             .utf16_positions
             .set(caps["capabilities"].get("positionEncoding").is_none_or(|v| v == "utf-16"));
         if self.utf16_positions.get() == Some(&true) {
+            let _ =
+                self.workspace_symbols.set(self.workspace.is_none() && symbols::provider(&caps));
             let _ = self.inlay_providers.set(inlay::Providers::new(&caps));
             if self.workspace.is_none() {
                 if let Some(provider) = lens::Provider::from_initialize(&caps) {

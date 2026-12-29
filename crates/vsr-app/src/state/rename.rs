@@ -20,7 +20,7 @@ struct EditorMove {
     baseline: FileSnapshot,
 }
 
-fn valid_name(name: &str) -> bool {
+pub(super) fn valid_name(name: &str) -> bool {
     if name.trim().is_empty()
         || name.ends_with(['.', ' '])
         || name.contains(['/', '\\', ':', '*', '?', '"', '<', '>', '|'])

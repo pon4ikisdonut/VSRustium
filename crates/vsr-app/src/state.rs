@@ -835,6 +835,7 @@ pub struct VsrAppState {
     pub signature_help: Option<SignatureHelpState>,
     pub(crate) definition_picker: Option<definition::Picker>,
     pub(crate) lens_picker: Option<crate::lsp_host::lens::Picker>,
+    pub(crate) workspace_symbols: Option<definition::symbols::Picker>,
     /// One-shot navigation. Only the painted pane knows the actual cell and viewport widths.
     pub(crate) reveal_target: Option<(DocumentId, u64, Position)>,
     pub references_picker: Option<ReferencesPickerState>,
@@ -1055,6 +1056,7 @@ impl VsrAppState {
             signature_help: None,
             definition_picker: None,
             lens_picker: None,
+            workspace_symbols: None,
             reveal_target: None,
             references_picker: None,
             rename_picker: None,
@@ -2103,6 +2105,7 @@ impl VsrAppState {
             // On close, prefer the currently visible neighbor.
             self.definition_picker = None;
             self.lens_picker = None;
+            self.workspace_symbols = None;
             let other = self.secondary_tab.filter(|id| self.split_editor && *id != tab_id);
             self.join_editors();
             if let Some(next) =
@@ -2479,6 +2482,7 @@ impl VsrAppState {
     pub fn lsp_picker_open(&self) -> bool {
         self.definition_picker.is_some()
             || self.lens_picker.is_some()
+            || self.workspace_symbols.is_some()
             || self.references_picker.is_some()
             || self.rename_picker.is_some()
             || self.code_action_picker.is_some()

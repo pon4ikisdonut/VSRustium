@@ -515,6 +515,10 @@ fn advanced_lsp_default_keybindings_use_editor_context() {
             KeyEventSpec::new(Modifiers { ctrl: true, shift: true, ..Modifiers::none() }, "o"),
             "workbench.action.gotoSymbol",
         ),
+        (
+            KeyEventSpec::new(Modifiers { ctrl: true, ..Modifiers::none() }, "t"),
+            "workbench.action.showAllSymbols",
+        ),
     ];
     for (event, command) in cases {
         assert_eq!(
@@ -524,6 +528,7 @@ fn advanced_lsp_default_keybindings_use_editor_context() {
     }
     // All advanced LSP commands must not fire while a terminal owns the keyboard.
     for event in [
+        KeyEventSpec::new(Modifiers { ctrl: true, ..Modifiers::none() }, "t"),
         KeyEventSpec::new(Modifiers::none(), "f2"),
         KeyEventSpec::new(Modifiers { ctrl: true, ..Modifiers::none() }, "."),
         KeyEventSpec::new(Modifiers { shift: true, ..Modifiers::none() }, "f12"),

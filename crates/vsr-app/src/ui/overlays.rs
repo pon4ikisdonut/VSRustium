@@ -4,6 +4,7 @@
 mod definition;
 mod lens;
 mod quick_input;
+mod symbols;
 
 use egui::{Align2, Context, CornerRadius, Key, RichText, ScrollArea, Stroke, Ui};
 use vsr_core::NotificationLevel;
@@ -34,6 +35,7 @@ pub fn show(state: &mut VsrAppState, ctx: &Context) {
     }
     if state.overlay != Overlay::None {
         state.lens_picker = None;
+        state.workspace_symbols = None;
     }
     if state.overlay == Overlay::ConfirmWorkspace {
         crate::multi::guard::show(state, ctx);
@@ -42,6 +44,10 @@ pub fn show(state: &mut VsrAppState, ctx: &Context) {
     // LSP pickers take priority over the generic overlay system
     if state.lens_picker.is_some() {
         lens::show(state, ctx);
+        return;
+    }
+    if state.workspace_symbols.is_some() {
+        symbols::show(state, ctx);
         return;
     }
     if state.definition_picker.is_some() {
