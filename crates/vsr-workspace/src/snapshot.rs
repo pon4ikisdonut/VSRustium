@@ -55,6 +55,27 @@ pub fn open_regular_nofollow(path: &Path) -> io::Result<fs::File> {
     Ok(file)
 }
 
+/// Limit document and locked read allocations even if the file grows after stat.
+pub const MAX_DOCUMENT_BYTES: u64 = 64 * 1024 * 1024;
+
+fn read_handle(file: fs::File, limit: u64) -> io::Result<Vec<u8>> {
+    use std::io::Read;
+    let too_large = || io::Error::new(io::ErrorKind::InvalidData, "File exceeds read limit");
+    if file.metadata()?.len() > limit {
+        return Err(too_large());
+    }
+    let mut bytes = Vec::new();
+    file.take(limit.saturating_add(1)).read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > limit {
+        return Err(too_large());
+    }
+    Ok(bytes)
+}
+
+pub(crate) fn read_regular(path: &Path, limit: u64) -> io::Result<Vec<u8>> {
+    read_handle(open_regular_nofollow(path)?, limit.min(MAX_DOCUMENT_BYTES))
+}
+
 /// Files above this size skip content hashing in [`check_external_modification`] and compare
 /// `(mtime_unix_nanos, size)` only.
 const MAX_HASH_BYTES: u64 = 16 * 1024 * 1024;
@@ -97,16 +118,14 @@ impl FileSnapshot {
     /// A replacement between reading the document and recording the snapshot
     /// must not cause the newer contents to be considered already loaded.
     pub fn read(path: &Path) -> Result<(Vec<u8>, Self)> {
-        use std::io::Read;
-        let mut file = fs::File::open(path).map_err(|e| map_io_err(path, e))?;
+        let file = open_regular_nofollow(path).map_err(|e| map_io_err(path, e))?;
         let meta = file.metadata().map_err(|e| map_io_err(path, e))?;
         let mtime_unix_nanos = meta
             .modified()
             .ok()
             .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
             .map_or(0, |d| d.as_nanos());
-        let mut bytes = Vec::with_capacity(meta.len().min(MAX_HASH_BYTES) as usize);
-        file.read_to_end(&mut bytes).map_err(|e| map_io_err(path, e))?;
+        let bytes = read_handle(file, MAX_DOCUMENT_BYTES).map_err(|e| map_io_err(path, e))?;
         let snapshot = Self::baseline(&bytes, mtime_unix_nanos);
         Ok((bytes, snapshot))
     }
@@ -133,7 +152,8 @@ impl FileSnapshot {
 
     /// Capture the current snapshot of `path` on disk.
     pub fn capture(path: &Path) -> Result<Self> {
-        let meta = fs::metadata(path).map_err(|source| map_io_err(path, source))?;
+        let file = open_regular_nofollow(path).map_err(|e| map_io_err(path, e))?;
+        let meta = file.metadata().map_err(|e| map_io_err(path, e))?;
         let size = meta.len();
         let mtime_unix_nanos = meta
             .modified()
@@ -141,14 +161,11 @@ impl FileSnapshot {
             .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
             .map_or(0, |d| d.as_nanos());
 
-        let fnv1a_hash = if size <= MAX_HASH_BYTES {
-            let bytes = fs::read(path).map_err(|source| map_io_err(path, source))?;
-            fnv1a_64_bytes(&bytes)
-        } else {
-            0
-        };
-
-        Ok(Self { mtime_unix_nanos, size, fnv1a_hash })
+        if size <= MAX_HASH_BYTES {
+            let bytes = read_handle(file, MAX_HASH_BYTES).map_err(|e| map_io_err(path, e))?;
+            return Ok(Self::baseline(&bytes, mtime_unix_nanos));
+        }
+        Ok(Self { mtime_unix_nanos, size, fnv1a_hash: 0 })
     }
 }
 
@@ -161,44 +178,11 @@ pub fn check_external_modification(
     path: &Path,
     snapshot: &FileSnapshot,
 ) -> Result<ExternalChangeStatus> {
-    let meta = match fs::metadata(path) {
-        Ok(m) => m,
-        Err(err) if err.kind() == io::ErrorKind::NotFound => {
-            return Ok(ExternalChangeStatus::Deleted);
-        }
-        Err(source) => return Err(map_io_err(path, source)),
-    };
-
-    let size = meta.len();
-    let mtime_unix_nanos = meta
-        .modified()
-        .ok()
-        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-        .map_or(0, |d| d.as_nanos());
-
-    if size <= MAX_HASH_BYTES {
-        let bytes = match fs::read(path) {
-            Ok(b) => b,
-            Err(err) if err.kind() == io::ErrorKind::NotFound => {
-                return Ok(ExternalChangeStatus::Deleted);
-            }
-            Err(source) => return Err(map_io_err(path, source)),
-        };
-        let hash = fnv1a_64_bytes(&bytes);
-        if size == snapshot.size && hash == snapshot.fnv1a_hash {
-            return Ok(ExternalChangeStatus::Unchanged);
-        }
-        return Ok(ExternalChangeStatus::Modified(FileSnapshot {
-            mtime_unix_nanos,
-            size,
-            fnv1a_hash: hash,
-        }));
-    }
-
-    if size == snapshot.size && mtime_unix_nanos == snapshot.mtime_unix_nanos {
-        Ok(ExternalChangeStatus::Unchanged)
-    } else {
-        Ok(ExternalChangeStatus::Modified(FileSnapshot { mtime_unix_nanos, size, fnv1a_hash: 0 }))
+    match FileSnapshot::capture(path) {
+        Err(WorkspaceError::NotFound(_)) => Ok(ExternalChangeStatus::Deleted),
+        Err(err) => Err(err),
+        Ok(now) if snapshot.same_contents(&now) => Ok(ExternalChangeStatus::Unchanged),
+        Ok(now) => Ok(ExternalChangeStatus::Modified(now)),
     }
 }
 

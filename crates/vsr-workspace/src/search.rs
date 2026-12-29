@@ -11,8 +11,6 @@ use regex::{Regex, RegexBuilder};
 use serde::{Deserialize, Serialize};
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, BinaryHeap};
-use std::fs::File;
-use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
@@ -413,9 +411,7 @@ pub fn search_workspace(root: &Path, options: &SearchOptions) -> Result<SearchSu
                 return None;
             }
 
-            let mut file = File::open(path).ok()?;
-            let mut buf = Vec::new();
-            file.read_to_end(&mut buf).ok()?;
+            let buf = crate::snapshot::read_regular(path, options.max_file_size_bytes).ok()?;
             if is_probably_binary(&buf) {
                 return None;
             }

@@ -319,7 +319,8 @@ pub(crate) fn atomic_write_while_locked(path: &Path, content: &[u8]) -> Result<(
 pub fn read_file_locked(path: &Path) -> Result<Vec<u8>> {
     let lock_path = coordination_lock_path(path);
     let _guard = FileLockGuard::lock_exclusive(&lock_path)?;
-    fs::read(path).map_err(|source| WorkspaceError::IoPath { path: path.to_path_buf(), source })
+    crate::snapshot::read_regular(path, crate::snapshot::MAX_DOCUMENT_BYTES)
+        .map_err(|source| WorkspaceError::IoPath { path: path.to_path_buf(), source })
 }
 
 /// Perform a read-modify-write cycle under a single uninterrupted exclusive file lock.
@@ -337,7 +338,7 @@ where
 {
     let lock_path = coordination_lock_path(path);
     let _guard = FileLockGuard::lock_exclusive(&lock_path)?;
-    let existing = match fs::read(path) {
+    let existing = match crate::snapshot::read_regular(path, crate::snapshot::MAX_DOCUMENT_BYTES) {
         Ok(bytes) => bytes,
         Err(err) if err.kind() == io::ErrorKind::NotFound => Vec::new(),
         Err(source) => {
@@ -402,6 +403,17 @@ pub fn rename_entry(from: &Path, to: &Path, overwrite: bool) -> Result<()> {
             fs::create_dir_all(parent)
                 .map_err(|source| WorkspaceError::IoPath { path: parent.to_path_buf(), source })?;
         }
+    }
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    if !overwrite {
+        use rustix::fs::{renameat_with, RenameFlags, CWD};
+        return renameat_with(CWD, from, CWD, to, RenameFlags::NOREPLACE).map_err(|err| {
+            if err == rustix::io::Errno::EXIST {
+                WorkspaceError::AlreadyExists(to.to_owned())
+            } else {
+                WorkspaceError::IoPath { path: to.to_owned(), source: err.into() }
+            }
+        });
     }
     fs::rename(from, to).map_err(|source| WorkspaceError::IoPath { path: to.to_path_buf(), source })
 }
