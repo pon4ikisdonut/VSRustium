@@ -221,6 +221,7 @@ impl Tree {
         ui: &mut Ui,
         palette: &ThemePalette,
         tests: &Cases,
+        live: Option<&super::adapter::Live>,
         height: f32,
     ) -> Option<Source> {
         let mut toggle = None;
@@ -267,13 +268,15 @@ impl Tree {
                                     }
                                     Key::Test(id) => {
                                         let case = &tests[id];
-                                        let (status, color) = match case.status {
-                                            Status::Ready => ("Ready", palette.muted_fg),
-                                            Status::Passed => ("Passed", palette.git_added),
-                                            Status::Failed => ("Failed", palette.error_fg),
-                                            Status::Skipped => ("Skipped", palette.warning_fg),
-                                            Status::Missing => ("No result", palette.muted_fg),
-                                        };
+                                        let (status, color) = live
+                                            .and_then(|run| run.badge(id, palette))
+                                            .unwrap_or(match case.status {
+                                                Status::Ready => ("Ready", palette.muted_fg),
+                                                Status::Passed => ("Passed", palette.git_added),
+                                                Status::Failed => ("Failed", palette.error_fg),
+                                                Status::Skipped => ("Skipped", palette.warning_fg),
+                                                Status::Missing => ("No result", palette.muted_fg),
+                                            });
                                         ui.label(RichText::new(status).size(11.).color(color));
                                         ui.selectable_label(selected, &row.label)
                                             .on_hover_text(id.name.as_ref())

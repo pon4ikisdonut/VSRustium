@@ -60,6 +60,14 @@ exports.activate = ({subscriptions}) => {
   };
 
   const details = new WeakMap();
+  // The integration test releases each step only after seeing the previous
+  // snapshot. Cancellation also releases the gate without a fixed sleep.
+  async function gate(step, token) {
+    const file = uri.fsPath + '.continue-' + step;
+    while (!fs.existsSync(file) && !token.isCancellationRequested) {
+      await new Promise(resolve => setTimeout(resolve, 10));
+    }
+  }
   async function runProfile(request, token) {
     assert.equal(v.window.activeTextEditor, undefined);
     assert.equal(request.continuous, false);
@@ -80,6 +88,9 @@ exports.activate = ({subscriptions}) => {
     }
     const run = controller.createTestRun(request);
     const text = rows(), visited = new Set();
+    const stream = mode === 'stream';
+    if (stream) mode = undefined;
+    let step = 0;
     try {
       assert.equal(run.token, token);
       if (mode === 'cancelRun') {
@@ -97,6 +108,14 @@ exports.activate = ({subscriptions}) => {
         run.enqueued(item);
         run.started(item);
         run.appendOutput(item.parent.id + ' → ' + item.id + '\r\n');
+        if (stream && ++step > 1) {
+          await gate(step, token);
+          if (token.isCancellationRequested) {
+            run.appendOutput('late output');
+            run.failed(item, new v.TestMessage('late failure'));
+            return;
+          }
+        }
         const line = item.range.start.line;
         if (text[line] === 'skip') {
           run.skipped(item);
@@ -153,7 +172,7 @@ exports.activate = ({subscriptions}) => {
     fast.dispose();
     fast = quick();
   }));
-  for (const action of ['throw', 'hang', 'dispose', 'change', 'cancelRefresh', 'cancelRun',
+  for (const action of ['throw', 'hang', 'dispose', 'change', 'stream', 'cancelRefresh', 'cancelRun',
                         'cancelDetails', 'renameDuringRun']) {
     subscriptions.push(v.commands.registerCommand('fixture.' + action, () => {
       if (action === 'dispose') controller.dispose();

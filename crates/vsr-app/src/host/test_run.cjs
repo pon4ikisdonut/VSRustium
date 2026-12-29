@@ -92,11 +92,34 @@ async function runTests(controller, profile, catalog, input, source, token) {
   const request = new api.TestRunRequest([...selected.keys()], [], profile);
   const files = [];
   let output = '', truncated = false, ended = false, failureBytes = 0;
+  // The selected Map is private and ordered exactly like input.include.
+  // A profile may reorder request.include, but it cannot change these slots.
+  // Never send item paths, failure locations or coverage before final review.
+  const running = new Set();
+  let timer, sent = 0;
+  function changed() {
+    if (!input.stream || timer || sent >= 1024 || token.isCancellationRequested) return;
+    timer = setTimeout(() => {
+      timer = undefined;
+      if (token.isCancellationRequested) return;
+      const states = [...selected].map(([item, entry]) =>
+        entry.status === 'ready' ? (running.has(item) ? 'r' : 'q') : entry.status[0]).join('');
+      const progress = {seq:input.stream, serial:input.serial, generation:input.generation,
+        profile:input.profile, states, output:display(output.slice(-512))};
+      sent++;
+      send(JSON.stringify({progress}) + '\n');
+    }, 125);
+  }
   const short = v => display(String(v).slice(0, 4096));
   function result(item, status, failure) {
     if (ended || parents.has(item)) return;
     const entry = selected.get(item);
     if (!entry || entry.status !== 'ready') throw Error('Unexpected or duplicate test result');
+    changed();
+    if (status === 'running') {
+      running.add(item);
+      return;
+    }
     if (!status) return;
     entry.status = status;
     if (failure !== undefined) {
@@ -117,7 +140,7 @@ async function runTests(controller, profile, catalog, input, source, token) {
     create(name) {
       return task.run = {
         name, token, isPersisted:false,
-        enqueued:item => result(item), started:item => result(item),
+        enqueued:item => result(item), started:item => result(item, 'running'),
         skipped:item => result(item, 'skipped'), passed:item => result(item, 'passed'),
         failed:(item, message) => result(item, 'failed', message ?? 'Test failed'),
         errored:(item, message) => result(item, 'failed', message ?? 'Test error'),
@@ -125,6 +148,7 @@ async function runTests(controller, profile, catalog, input, source, token) {
           if (ended || truncated) return;
           const piece = String(value).slice(0, 131073);
           output += piece;
+          changed();
           if (output.length > 131072) {
             truncated = true;
             output = output.slice(0, 131072) + '\nOutput truncated.\n';
@@ -154,6 +178,7 @@ async function runTests(controller, profile, catalog, input, source, token) {
     return response;
   } finally {
     ended = true;
+    clearTimeout(timer);
     delete context.testTask;
   }
 }

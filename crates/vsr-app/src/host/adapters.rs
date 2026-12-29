@@ -9,6 +9,18 @@ use std::sync::Arc;
 use std::time::Instant;
 use vsr_core::NotificationLevel;
 
+mod stream;
+pub(super) use stream::Mailbox;
+pub(crate) use stream::Progress;
+
+pub(crate) fn progress(state: &VsrAppState, controller: &Arc<Controller>) -> Option<Progress> {
+    let job = state.host.pending.as_ref()?.test.as_ref()?;
+    if job.cancel_sent.is_some() || !current(state, controller) {
+        return None;
+    }
+    state.host.process.as_ref()?.take_progress().filter(|p| p.serial == controller.serial)
+}
+
 #[derive(Debug, Deserialize, PartialEq, Eq)]
 pub(crate) struct Profile {
     pub serial: u32,
@@ -90,7 +102,11 @@ pub(crate) fn submit(
     test["id"] = json!(controller.id);
     test["serial"] = json!(controller.serial);
     let request = json!({"folders":[[node_path(root)?, label]], "test":test});
-    ensure!(serde_json::to_vec(&request)?.len() <= 3 * 1024 * 1024, "Test request exceeds 3 MiB");
+    // Reserve room for the stream sequence assigned by the writer.
+    ensure!(
+        serde_json::to_vec(&request)?.len() + 32 <= 3 * 1024 * 1024,
+        "Test request exceeds 3 MiB"
+    );
     state.host.send(
         request,
         Pending {

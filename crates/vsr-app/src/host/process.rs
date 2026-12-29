@@ -1,6 +1,10 @@
 //! One ordered request stream and one continuous reader. Provider events may
 //! arrive between replies; only the latest view registry is needed by the UI.
-use super::{trees::Catalog, Reply};
+use super::{
+    adapters::{Mailbox, Progress},
+    trees::Catalog,
+    Reply,
+};
 use anyhow::{ensure, Result};
 use serde_json::Value;
 use std::{
@@ -37,6 +41,7 @@ pub(super) struct Process {
     input: SyncSender<Outbound>,
     pub output: Receiver<Result<Reply>>,
     changes: Changes,
+    progress: Mailbox,
 }
 
 impl Drop for Process {
@@ -85,6 +90,8 @@ impl Process {
         let (results, output) = mpsc::sync_channel(1);
         let changes = Changes::default();
         let updates = changes.clone();
+        let progress = Mailbox::default();
+        let stream = progress.clone();
         let disconnected = results.clone();
         std::thread::spawn(move || {
             if let Err(err) = write_requests(writer, requests) {
@@ -92,7 +99,7 @@ impl Process {
             }
         });
         std::thread::spawn(move || {
-            if let Err(err) = read_replies(reader, &results, &updates, &repaint) {
+            if let Err(err) = read_replies(reader, &results, &updates, &stream, &repaint) {
                 if results.send(Err(err)).is_ok() {
                     if let Some(wake) = repaint {
                         wake();
@@ -100,10 +107,11 @@ impl Process {
                 }
             }
         });
-        Ok(Self { child, input, output, changes })
+        Ok(Self { child, input, output, changes, progress })
     }
 
     pub(super) fn send(&self, request: Value) -> Result<()> {
+        self.progress.begin(request.get("test"));
         self.input
             .try_send(Outbound::Request(request))
             .map_err(|_| anyhow::anyhow!("Host unavailable"))
@@ -116,6 +124,10 @@ impl Process {
     pub fn take_changes(&self) -> Option<Catalog> {
         self.changes.lock().unwrap_or_else(|e| e.into_inner()).take()
     }
+
+    pub(super) fn take_progress(&self) -> Option<Progress> {
+        self.progress.take()
+    }
 }
 
 fn write_requests(mut writer: impl Write, requests: Receiver<Outbound>) -> Result<()> {
@@ -127,9 +139,15 @@ fn write_requests(mut writer: impl Write, requests: Receiver<Outbound>) -> Resul
     let mut test = false;
     for message in requests {
         match message {
-            Outbound::Request(request) => {
+            Outbound::Request(mut request) => {
                 seq += 1;
                 test = request.get("test").is_some();
+                if matches!(
+                    request.pointer("/test/action").and_then(Value::as_str),
+                    Some("run" | "coverage")
+                ) {
+                    request["test"]["stream"] = seq.into();
+                }
                 serde_json::to_writer(&mut writer, &(seq, request))?;
             }
             Outbound::CancelTest => {
@@ -149,6 +167,7 @@ fn read_replies(
     mut reader: impl BufRead,
     results: &SyncSender<Result<Reply>>,
     changes: &Changes,
+    stream: &Mailbox,
     repaint: &Repaint,
 ) -> Result<()> {
     let mut expected = 1;
@@ -157,7 +176,20 @@ fn read_replies(
         reader.by_ref().take(16 * 1024 * 1024).read_line(&mut line)?;
         ensure!(line.ends_with('\n'), "Host stopped or exceeded response limit");
         let mut reply: Reply = serde_json::from_str(&line)?;
-        if let Some(catalog) = reply.notice.take() {
+        if let Some(progress) = reply.progress.take() {
+            ensure!(
+                reply.seq == 0
+                    && reply.notice.is_none()
+                    && reply.tests.is_none()
+                    && reply.edited.is_none()
+                    && reply.error.is_none(),
+                "Invalid test event"
+            );
+            stream.publish(progress, expected, line.len())?;
+            // Host::poll already wakes every 32 ms during a request. No
+            // extra UI wakeups or blocking sends for intermediate snapshots.
+            continue;
+        } else if let Some(catalog) = reply.notice.take() {
             ensure!(reply.seq == 0 && line.len() <= 64 * 1024, "Invalid view event");
             let replaced = changes.lock().unwrap_or_else(|e| e.into_inner()).replace(catalog);
             if replaced.is_some() {
@@ -166,6 +198,7 @@ fn read_replies(
         } else {
             ensure!(reply.seq == expected, "Unexpected extension host response");
             expected += 1;
+            stream.begin(None);
             if results.send(Ok(reply)).is_err() {
                 return Ok(());
             }
@@ -200,13 +233,38 @@ mod tests {
         );
         let (sender, received) = mpsc::sync_channel(2);
         let changes = Changes::default();
-        let error = read_replies(records.as_bytes(), &sender, &changes, &None).unwrap_err();
+        let error = read_replies(records.as_bytes(), &sender, &changes, &Mailbox::default(), &None)
+            .unwrap_err();
         assert!(error.to_string().contains("Unexpected"));
         assert_eq!(received.try_recv()??.messages, ["ready"]);
         assert!(received.try_recv().is_err());
         let mut views = crate::host::trees::Views::default();
         views.update(changes.lock().unwrap().take().unwrap())?;
         assert_eq!(views.count(), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn test_previews_and_view_notices_do_not_advance_command_sequences() -> Result<()> {
+        let records = concat!(
+            "{\"progress\":{\"seq\":1,\"generation\":2,\"serial\":1,\"profile\":3,\"states\":\"r\",\"output\":\"start\"}}\n",
+            "{\"notice\":{\"version\":1,\"items\":[]}}\n",
+            "{\"progress\":{\"seq\":1,\"generation\":2,\"serial\":1,\"profile\":3,\"states\":\"p\",\"output\":\"done\"}}\n",
+            "{\"seq\":1,\"messages\":[\"test\"]}\n",
+            "{\"seq\":2,\"messages\":[\"command\"]}\n",
+            "{\"progress\":{\"seq\":1,\"generation\":2,\"serial\":1,\"profile\":3,\"states\":\"f\",\"output\":\"late\"}}\n"
+        );
+        let stream = Mailbox::default();
+        stream.begin(Some(&serde_json::json!({"action":"run","serial":1,"generation":2,"profile":3,"include":[["x"]]})));
+        let (sender, received) = mpsc::sync_channel(3);
+        let changes = Changes::default();
+        let error =
+            read_replies(records.as_bytes(), &sender, &changes, &stream, &None).unwrap_err();
+        assert!(error.to_string().contains("No test run"));
+        assert!(changes.lock().unwrap().is_some() && stream.take().is_none());
+        assert_eq!(received.try_recv()??.messages, ["test"]);
+        assert_eq!(received.try_recv()??.messages, ["command"]);
+        assert!(received.try_recv().is_err());
         Ok(())
     }
 

@@ -263,6 +263,7 @@ struct Explorer {
     debug_review: Option<debug::Review>,
     coverage: coverage::Panel,
     adapter: adapter::Binding,
+    live: Option<adapter::Live>,
 }
 
 impl Explorer {
@@ -275,6 +276,7 @@ impl Explorer {
     }
 
     fn stop(&mut self) {
+        self.live = None;
         self.auto.pause();
         self.debug_review = None;
         if let Some(cancel) = self.pending.as_mut().and_then(|p| p.cancel.take()) {
@@ -402,7 +404,20 @@ impl Explorer {
         debug::discard_stale(self, state);
         self.coverage.poll();
         let Some(mut pending) = self.pending.take() else { return };
-        match pending.result.try_recv() {
+        let result = pending.result.try_recv();
+        if matches!(result, Err(oneshot::error::TryRecvError::Empty))
+            && !pending.changed
+            && pending.cancel.is_some()
+        {
+            if let Some(live) = &mut self.live {
+                if !live.poll(state, &self.adapter, matches!(pending.action, Action::Coverage(_))) {
+                    self.live = None;
+                }
+            }
+        } else {
+            self.live = None;
+        }
+        match result {
             Ok(report) => {
                 if pending.changed && matches!(pending.action, Action::Discover) {
                     self.status = "Files changed during discovery";
@@ -745,6 +760,9 @@ fn draw(ui: &mut Ui, state: &mut VsrAppState, model: &mut Explorer) -> bool {
     }
     settings(ui, state, model);
     actions(ui, state, model);
+    if let Some(live) = &model.live {
+        live.show(ui);
+    }
     if !close {
         model.auto_discovery(state, ui);
     }
@@ -762,14 +780,18 @@ fn draw(ui: &mut Ui, state: &mut VsrAppState, model: &mut Explorer) -> bool {
         model.tree.rebuild(model.provider, &model.tests);
     }
     let height = ((ui.ctx().screen_rect().height() - 330.) * 0.5).clamp(72., 480.);
-    ui.weak(format!(
-        "{} of {} tests · {} failed",
-        model.tree.matched,
-        model.tests.len(),
-        model.tree.failed.len()
-    ));
+    if model.live.is_none() {
+        ui.weak(format!(
+            "{} of {} tests · {} failed",
+            model.tree.matched,
+            model.tests.len(),
+            model.tree.failed.len()
+        ));
+    }
     let mut open = ui
-        .add_enabled_ui(!measuring, |ui| model.tree.show(ui, &state.palette, &model.tests, height))
+        .add_enabled_ui(!measuring, |ui| {
+            model.tree.show(ui, &state.palette, &model.tests, model.live.as_ref(), height)
+        })
         .inner
         .or(coverage_source);
     debug::show(ui, state, model);
@@ -781,7 +803,11 @@ fn draw(ui: &mut Ui, state: &mut VsrAppState, model: &mut Explorer) -> bool {
                 open = Some(source.clone());
             }
         }
-        if let Some(error) = &case.failure {
+        if let Some(error) = case
+            .failure
+            .as_ref()
+            .filter(|_| model.live.as_ref().is_none_or(|live| !live.includes(id)))
+        {
             ui.colored_label(state.palette.error_fg, &error.message);
             if let Some(source) = &error.source {
                 if ui.link(format!("Go to Failure · line {}", source.line)).clicked() {
@@ -803,6 +829,9 @@ fn draw(ui: &mut Ui, state: &mut VsrAppState, model: &mut Explorer) -> bool {
             ui.ctx().copy_text(model.output.clone());
         }
     });
+    if let Some(live) = &model.live {
+        live.output(ui);
+    }
     ScrollArea::both().id_salt("test-output").max_height(height).show_rows(
         ui,
         ui.text_style_height(&egui::TextStyle::Monospace),

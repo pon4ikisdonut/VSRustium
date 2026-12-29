@@ -1,6 +1,8 @@
 //! An explicit provider, independent from every local or container runner.
 //! No watch event, activation event or paint can ask it to discover or run.
 mod profiles;
+mod progress;
+pub(super) use progress::Live;
 mod report;
 mod sources;
 #[cfg(test)]
@@ -169,7 +171,11 @@ impl Job {
     }
 }
 
-fn submit(model: &Explorer, state: &mut VsrAppState, mut action: Action) -> Result<Pending> {
+fn submit(
+    model: &Explorer,
+    state: &mut VsrAppState,
+    mut action: Action,
+) -> Result<(Pending, Option<Live>)> {
     ensure!(can_discover(model, state), "Choose and trust an available test controller first.");
     let controller = model.adapter.controller.as_ref().context("Missing test controller")?;
     let mut review = Review {
@@ -182,6 +188,7 @@ fn submit(model: &Explorer, state: &mut VsrAppState, mut action: Action) -> Resu
         coverage: false,
     };
     let mut input = json!({"action":"discover"});
+    let mut live = None;
     if !matches!(action, Action::Discover) {
         let mut ids = match &action {
             Action::All => model.tests.keys().cloned().collect(),
@@ -231,6 +238,7 @@ fn submit(model: &Explorer, state: &mut VsrAppState, mut action: Action) -> Resu
         input = json!({"action":if review.coverage {"coverage"} else {"run"},
             "generation":review.generation, "profile":profile.serial, "include":include,
             "sources":review.sources});
+        live = Some(Live::new(index.clone(), profile.serial, &ids));
         // A tagged Run All only updates matching leaves. Keep the other cases
         // and their IDs in the tree. Rerun repeats this exact filtered set.
         if !review.coverage && (!matches!(action, Action::All) || ids.len() != model.tests.len()) {
@@ -242,7 +250,7 @@ fn submit(model: &Explorer, state: &mut VsrAppState, mut action: Action) -> Resu
     let job =
         Job { review, started: Instant::now(), result: tx, cancel: signal, cancel_sent: None };
     adapters::submit(state, controller, input, job)?;
-    Ok(Pending { action, changed: false, result, cancel: Some(cancel) })
+    Ok((Pending { action, changed: false, result, cancel: Some(cancel) }, live))
 }
 
 pub(super) fn start(model: &mut Explorer, state: &mut VsrAppState, action: Action) {
@@ -258,7 +266,7 @@ pub(super) fn start(model: &mut Explorer, state: &mut VsrAppState, action: Actio
                 ..Report::default()
             },
         ),
-        Ok(pending) => {
+        Ok((pending, live)) => {
             // Refresh can replace test items even if cancelled. Only a
             // complete discovery reply establishes a new runnable index.
             if matches!(pending.action, Action::Discover) {
@@ -272,6 +280,7 @@ pub(super) fn start(model: &mut Explorer, state: &mut VsrAppState, action: Actio
             };
             model.output.clear();
             model.lines.clear();
+            model.live = live;
             model.pending = Some(pending);
         }
     }

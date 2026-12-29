@@ -100,10 +100,118 @@ impl Fixture {
         click(&self.ctx, &mut self.state, label);
     }
 
+    fn preview(&mut self, statuses: [&str; 3]) {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            crate::host::poll(&mut self.state, &self.ctx);
+            poll(&mut self.state, &self.ctx);
+            {
+                let model = self.stored.lock().unwrap();
+                assert!(model.pending.is_some(), "{}", model.output);
+                let preview = model.live.as_ref().expect("pending preview");
+                let rows = model
+                    .tests
+                    .keys()
+                    .filter_map(|id| {
+                        preview.badge(id, &self.state.palette).map(|(status, _)| status)
+                    })
+                    .collect::<Vec<_>>();
+                if rows == statuses {
+                    assert!(model.history.is_empty() && model.output.is_empty());
+                    assert!(model.tests.values().all(|case| case.status == Status::Ready));
+                    assert!(self.state.workspace_diagnostics.is_empty());
+                    break;
+                }
+                assert!(Instant::now() < deadline, "Expected {statuses:?}, saw {rows:?}");
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
     fn command(&mut self, id: &str) {
         crate::host::execute(&mut self.state, id);
         self.wait();
     }
+}
+
+#[test]
+fn live_test_progress_is_provisional_and_cannot_cross_cancel_or_rerun() -> Result<()> {
+    if std::env::var("VSRUSTIUM_TEST_NODE").as_deref() != Ok("1") {
+        return Ok(());
+    }
+    let mut live = Fixture::new()?;
+    live.click("Run · Check");
+    live.click("Suite · math");
+    for cancel in [true, false] {
+        live.command("fixture.stream");
+        live.click("Run All");
+        live.preview(["Passed", "Running", "Queued"]);
+        let output = frame(&live.ctx, &mut live.state, vec![]);
+        let labels = output
+            .shapes
+            .iter()
+            .filter_map(|s| match &s.shape {
+                egui::Shape::Text(t) => Some(t.galley.text()),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        for expected in ["1 / 3 completed", "Passed", "Running", "Queued"] {
+            assert!(labels.contains(&expected), "{expected}: {labels:?}");
+        }
+        let gate = live.root.join(format!("{FILE}.continue-2"));
+        fs::write(&gate, "")?;
+        live.preview(["Passed", "Failed", "Running"]);
+        fs::remove_file(gate)?;
+        if cancel {
+            live.click("Cancel");
+            assert!(live.stored.lock().unwrap().live.is_none());
+            live.wait();
+            let model = live.stored.lock().unwrap();
+            assert_eq!(model.status, "Cancelled");
+            assert!(model.live.is_none() && model.output.is_empty() && model.history.is_empty());
+            assert!(model.last.is_none() && model.tree.failed.is_empty());
+            assert!(live.state.workspace_diagnostics.is_empty());
+        } else {
+            fs::write(live.root.join(format!("{FILE}.continue-3")), "")?;
+            live.wait();
+            let model = live.stored.lock().unwrap();
+            assert_eq!(model.status, "Failed", "{}", model.output);
+            assert!(model.live.is_none());
+            assert_eq!(model.history.len(), 1);
+            assert_eq!(model.tree.failed.len(), 1);
+            assert_eq!(model.output.lines().collect::<Vec<_>>(), ["a/b → x", "a/b → y", "a/b → z"]);
+            assert_eq!(model.tests.values().filter(|case| case.status == Status::Ready).count(), 2);
+            assert!(live.state.workspace_diagnostics.contains_key(&live.root.join(FILE)));
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn live_test_progress_is_removed_when_a_reviewed_source_changes() -> Result<()> {
+    if std::env::var("VSRUSTIUM_TEST_NODE").as_deref() != Ok("1") {
+        return Ok(());
+    }
+    let mut live = Fixture::new()?;
+    live.click("Arithmetic (3)");
+    live.command("fixture.stream");
+    live.click("Run Group");
+    live.preview(["Passed", "Running", "Queued"]);
+    let source = live.root.join(FILE);
+    fs::write(&source, "Changed during the run\n")?;
+    live.state.test_watch.changed(&[source]);
+    poll(&mut live.state, &live.ctx);
+    assert!(live.stored.lock().unwrap().live.is_none());
+    for step in [2, 3] {
+        fs::write(live.root.join(format!("{FILE}.continue-{step}")), "")?;
+    }
+    live.wait();
+    let model = live.stored.lock().unwrap();
+    assert_eq!(model.status, "Adapter sources changed. Discover again.");
+    assert!(model.live.is_none() && model.output.is_empty() && model.history.is_empty());
+    assert!(model.tests.values().all(|case| case.status == Status::Ready));
+    assert!(live.state.workspace_diagnostics.is_empty());
+    Ok(())
 }
 
 #[test]

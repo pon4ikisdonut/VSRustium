@@ -56,6 +56,7 @@ struct Reply {
     commands: Vec<(String, String)>,
     controllers: Vec<adapters::Controller>,
     tests: Option<crate::testing::adapter::Response>,
+    progress: Option<adapters::Progress>,
     messages: Vec<String>,
     edited: Option<String>,
     error: Option<String>,
