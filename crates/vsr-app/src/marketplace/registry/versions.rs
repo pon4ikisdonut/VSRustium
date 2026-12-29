@@ -89,7 +89,7 @@ impl Release {
     pub fn check(self, cancelled: &std::sync::atomic::AtomicBool) -> Result<Checked> {
         self.recheck(
             &fetch(&self.metadata, None, MAX_METADATA)
-                .context("Selected version unavailable. Refresh versions.")?,
+                .context("Could not check the selected version")?,
         )?;
         ensure!(!cancelled.load(std::sync::atomic::Ordering::Acquire), "Version lookup cancelled");
         let checksum = fetch(&format!("{}.sha256", self.stem), None, 1024)?;

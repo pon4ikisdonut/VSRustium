@@ -587,6 +587,10 @@ pub(crate) fn show(state: &mut VsrAppState, ctx: &egui::Context) {
     }
     let dialog = egui::Modal::new(id()).show(ctx, |ui| {
         ui.set_width((ctx.screen_rect().width() - 72.).clamp(240., 680.));
+        // A centered Area remembers the previous frame's content height.
+        // Size scrollable results from the window after an asynchronous
+        // lookup so the rows don't move under the pointer on every frame.
+        ui.set_max_height((ctx.screen_rect().height() - 48.).max(100.));
         if let Some(review) = browser.review.take() {
             if review.show(ui, &state.extensions) {
                 if browser.discard_versions(state, ctx) || browser.discard_stale(state, ctx) {

@@ -27,6 +27,63 @@ fn browser(state: &VsrAppState, ctx: &Context) -> Result<Browser> {
 }
 
 #[test]
+fn version_picker_keeps_the_same_row_under_the_pointer_after_loading() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let mut state = app(tmp.path())?;
+    let ctx = Context::default();
+    ctx.style_mut(|s| s.animation_time = 0.);
+    state.overlay = Overlay::Marketplace;
+    let mut dialog = browser(&state, &ctx)?;
+    dialog.versions.as_mut().unwrap().page = None;
+    dialog.store(&ctx);
+    let frame = |state: &mut VsrAppState, events| {
+        ctx.run(
+            RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, egui::vec2(1360., 840.))),
+                events,
+                ..Default::default()
+            },
+            |ctx| show(state, ctx),
+        )
+    };
+    for _ in 0..4 {
+        frame(&mut state, vec![]);
+    }
+    let mut dialog = Browser::take(&state, &ctx);
+    let releases = (0..25)
+        .map(|patch| {
+            let mut item = release();
+            item.version.patch = patch;
+            item
+        })
+        .collect();
+    dialog.versions.as_mut().unwrap().page =
+        Some(Arc::new(Page { offset: 0, total: 25, releases }));
+    dialog.store(&ctx);
+    let row = |output: &egui::FullOutput| {
+        output
+            .shapes
+            .iter()
+            .find_map(|s| match &s.shape {
+                egui::Shape::Text(t) if t.galley.text() == "6.7.1" => {
+                    let center = t.visual_bounding_rect().center();
+                    assert!(s.clip_rect.contains(center));
+                    Some(center)
+                }
+                _ => None,
+            })
+            .expect("second version row")
+    };
+    frame(&mut state, vec![]);
+    let at = row(&frame(&mut state, vec![]));
+    for _ in 0..10 {
+        let now = row(&frame(&mut state, vec![Event::PointerMoved(at)]));
+        assert!((now.y - at.y).abs() <= 1., "version moved from {at:?} to {now:?}");
+    }
+    Ok(())
+}
+
+#[test]
 fn versions_require_newer_managed_packages_and_reject_swapped_selection() -> Result<()> {
     let tmp = tempfile::tempdir()?;
     let mut state = app(tmp.path())?;
@@ -139,6 +196,7 @@ fn versions_narrow_review_cancels_to_the_version_list_without_fetching() -> Resu
     }
     find(&mut state, "6.7.0");
     find(&mut state, "Install…");
+    find(&mut state, "Refresh");
     let page = Browser::take(&state, &ctx);
     assert!(page.review.is_none() && page.versions.is_some() && page.task.is_none());
     assert!(state.extensions.local(&release().id).is_none());

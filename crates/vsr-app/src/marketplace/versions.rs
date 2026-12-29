@@ -206,6 +206,9 @@ impl Browser {
             if end < page.total && ui.button("Next").clicked() {
                 navigate = Some(end);
             }
+            if ui.button("Refresh").on_hover_text("Reload this page from Open VSX").clicked() {
+                navigate = Some(page.offset);
+            }
         });
         let mut selected = None;
         let mut empty = true;

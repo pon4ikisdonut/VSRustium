@@ -90,6 +90,7 @@ fn fetch(url: &str, query: Option<Query<'_>>, limit: u64) -> Result<Vec<u8>> {
         bytes.len() as u64 <= limit && status.code() != Some(63),
         "Registry response exceeds size limit"
     );
+    ensure!(status.code() != Some(28), "Open VSX timed out. Try again.");
     ensure!(status.success(), "Open VSX request failed ({status})");
     Ok(bytes)
 }
