@@ -15,9 +15,9 @@ use vsr_core::{
 use vsr_editor::{EditorDocument, FindOptions, GitDiffMarker, TextBuffer};
 use vsr_git::{FileDiff, GutterMark, GutterMarkKind};
 use vsr_lsp::{
-    discover_available_servers, DapLaunchConfig, DapScope, DapStackFrame, DapState, DapThread,
-    DapVariable, DiscoveredServer, ExtensionRegistry, LspCodeAction, LspDocumentSymbol,
-    LspLocation, LspSignatureHelp, LspWorkspaceEdit,
+    DapLaunchConfig, DapScope, DapStackFrame, DapState, DapThread, DapVariable, DiscoveredServer,
+    ExtensionRegistry, LspCodeAction, LspDocumentSymbol, LspLocation, LspSignatureHelp,
+    LspWorkspaceEdit,
 };
 use vsr_syntax::SyntaxHighlighter;
 use vsr_terminal::TerminalManager;
@@ -42,6 +42,7 @@ pub use debug_console::DebugConsole;
 mod rename;
 mod saving;
 mod split;
+mod tool_discovery;
 pub(crate) mod watches;
 
 /// Active view shown in the Primary Side Bar.
@@ -616,6 +617,7 @@ pub struct DebugPanelState {
     revision: u64,
     resume_pending: bool,
     pub selected_adapter: String,
+    pub(crate) adapter_pinned: bool,
     pub program_path: String,
     pub args_text: String,
     pub status_message: String,
@@ -824,6 +826,7 @@ pub struct VsrAppState {
     pub code_action_picker: Option<CodeActionPickerState>,
     pub document_symbol_picker: Option<DocumentSymbolPickerState>,
     pub discovered_servers: Vec<DiscoveredServer>,
+    pub(crate) tools: tool_discovery::Discovery,
     pub lsp_states: HashMap<LanguageId, LspServerState>,
     pub debug: DebugPanelState,
     pub extensions: ExtensionRegistry,
@@ -907,18 +910,13 @@ impl VsrAppState {
         };
 
         let recent_workspaces = RecentWorkspaces::load_or_default(&paths.recent_workspaces_path());
-        let discovered_servers = discover_available_servers();
-        let mut lsp_states = HashMap::new();
-        for srv in &discovered_servers {
-            let state = if srv.is_available() {
-                LspServerState::Stopped
-            } else {
-                LspServerState::Unavailable {
-                    reason: format!("{} not found on PATH", srv.spec.command),
-                }
-            };
-            lsp_states.insert(srv.spec.language, state);
-        }
+        // Headless callers only need the catalog. Resolve PATH after the
+        // desktop has painted, leaving status entries vacant until then.
+        let discovered_servers = vsr_lsp::DEFAULT_SERVERS
+            .iter()
+            .cloned()
+            .map(|spec| DiscoveredServer { spec, executable: None })
+            .collect();
 
         let mut extensions = ExtensionRegistry::new();
         extensions.scan_default_dirs(&paths.extensions_dir(), false);
@@ -930,7 +928,7 @@ impl VsrAppState {
         let dap_host = crate::dap_host::DapHost::new(Arc::clone(&runtime), dap_tx.clone());
 
         let debug = DebugPanelState {
-            selected_adapter: detect_default_dap_adapter(),
+            selected_adapter: tool_discovery::FALLBACK.to_owned(),
             status_message: "Idle — DAP session ready".to_owned(),
             console_lines: [
                 "VSRustium Debug Console (live DAP)".to_owned(),
@@ -1042,7 +1040,8 @@ impl VsrAppState {
             code_action_picker: None,
             document_symbol_picker: None,
             discovered_servers,
-            lsp_states,
+            tools: Default::default(),
+            lsp_states: HashMap::new(),
             debug,
             extensions,
             extension_scope_error: None,
@@ -3860,7 +3859,10 @@ impl VsrAppState {
         let result = match self.resolve_launch_profile() {
             Ok(Start::Pending) => return,
             Ok(Start::Approved(config)) => Ok(config),
-            Ok(Start::Manual) => self.debug.manual_config(self.active_root().map(PathBuf::as_path)),
+            Ok(Start::Manual) => {
+                self.debug.adapter_pinned = true;
+                self.debug.manual_config(self.active_root().map(PathBuf::as_path))
+            }
             Err(error) => Err(error),
         };
         let (spec, config) = match result {
@@ -4119,7 +4121,7 @@ impl VsrAppState {
             anyhow::bail!("untitled tab missing");
         }
 
-        // Verify LSP discovery & terminal manager initialized cleanly
+        // Verify the built-in LSP catalog and terminal manager initialized cleanly.
         let lsp_count = state.discovered_servers.len();
         let theme_count = vsr_config::builtin_themes().len();
         let cmd_count = vsr_core::builtin_commands().len();
@@ -4136,13 +4138,6 @@ impl VsrAppState {
 
 fn split_globs(input: &str) -> Vec<String> {
     input.split(',').map(str::trim).filter(|s| !s.is_empty()).map(ToOwned::to_owned).collect()
-}
-
-fn detect_default_dap_adapter() -> String {
-    vsr_lsp::discover_debug_adapters()
-        .into_iter()
-        .find(|entry| entry.spec.uses_stdio() && entry.is_available())
-        .map_or_else(|| "lldb-dap".to_owned(), |entry| entry.spec.command.to_owned())
 }
 
 #[cfg(test)]

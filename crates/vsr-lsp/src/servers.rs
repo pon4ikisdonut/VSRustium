@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
 use serde::Serialize;
@@ -88,11 +89,19 @@ pub fn default_server_for_language(language: LanguageId) -> Option<LspServerSpec
 /// Checks availability of every configured default language server on `PATH`.
 #[must_use]
 pub fn discover_available_servers() -> Vec<DiscoveredServer> {
+    discover_with(find_in_path)
+}
+
+fn discover_with(mut lookup: impl FnMut(&str) -> Option<PathBuf>) -> Vec<DiscoveredServer> {
+    // Share hits and misses only within this pass. A later launch must
+    // resolve its executable again, even if discovery just succeeded.
+    let mut commands = HashMap::new();
     DEFAULT_SERVERS
         .iter()
         .cloned()
         .map(|spec| {
-            let executable = find_in_path(spec.command);
+            let executable =
+                commands.entry(spec.command).or_insert_with(|| lookup(spec.command)).clone();
             DiscoveredServer { spec, executable }
         })
         .collect()
@@ -110,20 +119,24 @@ pub fn find_in_path(binary: &str) -> Option<PathBuf> {
         return None;
     }
     let path_var = std::env::var_os("PATH")?;
-    search_directories(binary, std::env::split_paths(&path_var))
+    search_directories(binary, std::env::split_paths(&path_var), is_executable)
 }
 
-fn search_directories(binary: &str, dirs: impl Iterator<Item = PathBuf>) -> Option<PathBuf> {
+fn search_directories(
+    binary: &str,
+    dirs: impl Iterator<Item = PathBuf>,
+    executable: impl Fn(&Path) -> bool,
+) -> Option<PathBuf> {
     for dir in dirs.filter(|path| path.is_absolute()) {
         let candidate = dir.join(binary);
-        if is_executable(&candidate) {
+        if executable(&candidate) {
             return Some(candidate);
         }
         #[cfg(windows)]
         {
             for ext in ["exe", "cmd", "bat"] {
                 let with_ext = dir.join(format!("{binary}.{ext}"));
-                if is_executable(&with_ext) {
+                if executable(&with_ext) {
                     return Some(with_ext);
                 }
             }
@@ -152,6 +165,23 @@ mod tests {
     use super::*;
 
     #[test]
+    fn server_discovery_shares_hits_and_misses_only_within_one_pass() {
+        let mut calls = HashMap::<String, usize>::new();
+        for pass in 1..=2 {
+            let servers = discover_with(|command| {
+                *calls.entry(command.to_owned()).or_default() += 1;
+                (command == "clangd").then(|| PathBuf::from("clangd"))
+            });
+            assert_eq!(servers.len(), DEFAULT_SERVERS.len());
+            for (entry, spec) in servers.iter().zip(DEFAULT_SERVERS) {
+                assert_eq!(&entry.spec, spec);
+                assert_eq!(entry.is_available(), spec.command == "clangd");
+                assert_eq!(calls[spec.command], pass);
+            }
+        }
+    }
+
+    #[test]
     fn executable_search_skips_empty_and_relative_directories() {
         let exe = std::env::current_exe().expect("test binary");
         let name = exe.file_name().expect("file name").to_str().expect("UTF-8 binary name");
@@ -161,7 +191,10 @@ mod tests {
             "relative".into(),
             exe.parent().expect("test directory").to_owned(),
         ];
-        assert_eq!(search_directories(name, dirs.into_iter()), Some(exe.clone()));
+        // Even a matching executable in the working directory must never
+        // be considered. Do not rely on the CI runner's current directory.
+        assert_eq!(search_directories(name, dirs.clone().into_iter(), |_| true), Some(exe.clone()));
+        assert_eq!(search_directories(name, dirs.into_iter(), is_executable), Some(exe.clone()));
         assert_eq!(find_in_path(exe.to_str().expect("UTF-8 test path")), Some(exe.clone()));
         assert!(find_in_path(&format!("./{name}")).is_none());
         assert!(find_in_path("").is_none());

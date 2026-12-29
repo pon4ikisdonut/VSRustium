@@ -648,6 +648,9 @@ impl eframe::App for VsrApp {
         crate::testing::poll(&mut self.state, ctx);
         crate::remote::poll(&mut self.state, ctx);
         self.state.drain_dap_messages();
+        if self.desktop && !self.state.should_quit {
+            self.state.poll_tool_discovery(ctx);
+        }
 
         if self.state.theme.name != self.last_theme_name {
             apply_egui_visuals(ctx, &self.state.palette);

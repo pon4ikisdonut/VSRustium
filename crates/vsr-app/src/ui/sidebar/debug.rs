@@ -3,7 +3,7 @@ mod variables;
 mod watches;
 
 use egui::{Align2, ComboBox, FontId, Response, TextEdit, UiBuilder};
-use vsr_lsp::{DapState, DiscoveredDebugAdapter};
+use vsr_lsp::{DapState, DEFAULT_DEBUG_ADAPTERS};
 
 use super::{
     controls, explorer_button, header_bar, icons, section_header, vec2, Rect, RichText, ScrollArea,
@@ -242,6 +242,9 @@ fn configuration(state: &mut VsrAppState, ui: &mut Ui, p: &ThemePalette, manual:
                         .desired_width(rect.width()),
                 );
                 controls::focus_border(ui, p, rect, input.has_focus());
+                // Keep the command stable while the user prepares a manual launch,
+                // including a deliberate choice of the initial fallback.
+                debug.adapter_pinned |= input.has_focus() || input.changed();
                 focused |= input.has_focus();
             }
         }
@@ -254,29 +257,25 @@ fn configuration(state: &mut VsrAppState, ui: &mut Ui, p: &ThemePalette, manual:
 fn adapters(state: &mut VsrAppState, ui: &mut Ui, p: &ThemePalette) {
     let (open, actions) = section(ui, p, "DETECTED ADAPTERS", 28.0);
     let mut bar = ui.new_child(UiBuilder::new().max_rect(actions));
-    let refresh = explorer_button(&mut bar, p, '\u{eb37}', "Rescan Debug Adapters").clicked();
-    if !open && !refresh {
-        return;
+    if state.tools.busy() {
+        bar.disable();
     }
-    let id = ui.id().with("debug_adapters");
-    let cached = ui.data(|d| d.get_temp::<Vec<DiscoveredDebugAdapter>>(id));
-    let adapters = if let Some(entries) = cached.filter(|_| !refresh) {
-        entries
-    } else {
-        let entries = vsr_lsp::discover_debug_adapters();
-        ui.data_mut(|d| d.insert_temp(id, entries.clone()));
-        entries
-    };
+    if explorer_button(&mut bar, p, '\u{eb37}', "Rescan Debug Adapters").clicked() {
+        state.tools.rescan_adapters(ui.ctx());
+    }
     if open {
-        for entry in adapters {
-            let command = entry.spec.command;
-            let supported = entry.spec.uses_stdio();
+        for spec in DEFAULT_DEBUG_ADAPTERS {
+            let command = spec.command;
+            let supported = spec.uses_stdio();
             let (status, color) = if !supported {
                 ("TCP unsupported", p.muted_fg)
-            } else if entry.is_available() {
-                ("Found", p.git_added)
             } else {
-                ("Missing", p.muted_fg)
+                match state.tools.available(command) {
+                    Some(true) => ("Found", p.git_added),
+                    Some(false) => ("Missing", p.muted_fg),
+                    None if state.tools.busy() => ("Checking…", p.muted_fg),
+                    None => ("Unknown", p.muted_fg),
+                }
             };
             let selected = state.debug.selected_adapter == command;
             let row = ui
@@ -284,6 +283,7 @@ fn adapters(state: &mut VsrAppState, ui: &mut Ui, p: &ThemePalette) {
                 .inner;
             if supported && row.clicked() {
                 state.debug.selected_adapter = command.to_owned();
+                state.debug.adapter_pinned = true;
             }
             ui.painter().text(
                 row.rect.right_center() - vec2(12.0, 0.0),
