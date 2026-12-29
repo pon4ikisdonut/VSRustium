@@ -15,12 +15,58 @@ use crate::ui::icons::codicon;
 
 type Results = Arc<Result<Vec<FindMatch>, String>>;
 
+#[cfg(test)]
+mod select_tests;
+
+fn scan_key(doc: &EditorDocument, options: &vsr_editor::FindOptions) -> Id {
+    Id::new((
+        doc.id,
+        doc.version,
+        &options.query,
+        options.case_sensitive,
+        options.whole_word,
+        options.use_regex,
+    ))
+}
+
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Action {
     Previous,
     Next,
+    SelectAll,
     Replace,
     ReplaceAll,
+}
+
+fn pending_slot() -> Id {
+    Id::new("editor-find-select-all")
+}
+
+// Keep a single intent across consecutive paints, never the text or matches.
+// Check events before the fields consume them, including edits that happen to
+// leave the query unchanged.
+fn resume_selection(ui: &Ui) -> Option<Id> {
+    let (pass, request) = ui.data_mut(|d| d.remove_temp::<Option<(u64, Id)>>(pending_slot()))??;
+    if ui.ctx().cumulative_pass_nr().saturating_sub(pass) > 1
+        || ui.input(|i| {
+            !i.focused
+                || i.events.iter().any(|e| {
+                    matches!(
+                        e,
+                        egui::Event::Key { pressed: true, .. }
+                            | egui::Event::PointerButton { pressed: true, .. }
+                            | egui::Event::Text(_)
+                            | egui::Event::Paste(_)
+                            | egui::Event::Cut
+                            | egui::Event::Ime(_)
+                            | egui::Event::WindowFocused(false)
+                    )
+                })
+        })
+    {
+        return None;
+    }
+    Some(request)
 }
 
 pub(super) fn show_find_bar(
@@ -32,15 +78,19 @@ pub(super) fn show_find_bar(
     primary: bool,
 ) -> Option<Results> {
     let font_size = state.tab_options(tab_idx).editor_font_size;
-    let accepts_input = !crate::app::modal_input_active(state, ui.ctx());
+    let accepts_input = state.terminal_find.is_none()
+        && !crate::app::modal_input_active(state, ui.ctx())
+        && !ui.memory(|m| m.any_popup_open());
     let TabContent::Editor(doc) = &mut state.tabs.get_mut(tab_idx)?.content else {
         return None;
     };
     let bar = &mut state.find_bar;
     let mut action = None;
+    let mut pending = None;
     let focus = accepts_input && bar.request_focus;
     if primary {
-        action = widget(ui, bounds, bar, &state.palette, accepts_input);
+        pending = resume_selection(ui).filter(|_| accepts_input && !focus);
+        action = widget(ui, bounds, bar, &state.palette, accepts_input, pending.is_some());
         if !bar.open {
             state.editor_focused = true;
             state.debug_console_focused = false;
@@ -49,14 +99,7 @@ pub(super) fn show_find_bar(
     }
 
     let options = bar.options();
-    let key = Id::new((
-        doc.id,
-        doc.version,
-        &options.query,
-        options.case_sensitive,
-        options.whole_word,
-        options.use_regex,
-    ));
+    let key = scan_key(doc, &options);
     let results = if options.query.is_empty() {
         None
     } else {
@@ -82,16 +125,54 @@ pub(super) fn show_find_bar(
         bar.error = error.cloned();
         ui.ctx().request_repaint();
     }
+    let request = Id::new((pane, key, bar.show_replace, ui.memory(|m| m.focused())));
+    let select_all =
+        action == Some(Action::SelectAll) || (action.is_none() && pending == Some(request));
     if matches.is_empty() {
         bar.current_match = 0;
         ui.data_mut(|d| d.remove::<Id>(slot));
+        if select_all && results.is_none() && !bar.query.is_empty() {
+            // cached_scan will request the next paint when its worker returns.
+            let pass = ui.ctx().cumulative_pass_nr();
+            ui.data_mut(|d| d.insert_temp(pending_slot(), Some((pass, request))));
+            if pending.is_none() {
+                ui.ctx().request_repaint();
+            }
+        } else if pending.is_some() {
+            // Replace "Searching…" even when the counter stays at zero.
+            ui.ctx().request_repaint();
+        }
         return results;
     }
 
-    let fresh = focus || ui.data(|d| d.get_temp::<Id>(slot)) != Some(key);
+    let fresh = focus
+        || bar.current_match >= matches.len()
+        || ui.data(|d| d.get_temp::<Id>(slot)) != Some(key);
     if fresh {
         ui.data_mut(|d| d.insert_temp(slot, key));
         bar.current_match = first_at(matches, doc.primary_cursor().start());
+    }
+    if select_all {
+        // Validate the entire set before even navigating to its first match.
+        // In particular a rejected query must preserve the previous selection.
+        match doc.select_find_matches(matches) {
+            Ok(true) => {
+                bar.open = false;
+                bar.request_focus = false;
+                ui.memory_mut(|m| m.stop_text_input());
+                state.editor_focused = true;
+                state.terminal_focused = false;
+                state.debug_console_focused = false;
+                state.reveal_target = Some((doc.id, doc.version, doc.cursor_position()));
+                state.cursor_blink_epoch = std::time::Instant::now();
+                state.invalidate_snippet_session();
+                ui.ctx().request_repaint();
+                return None;
+            }
+            Err(error) => state.toast(NotificationLevel::Warning, error.to_string()),
+            Ok(false) => {}
+        }
+        return results;
     }
     if matches!(action, Some(Action::Replace | Action::ReplaceAll)) {
         let options = bar.options();
@@ -161,6 +242,8 @@ fn keyboard(ui: &Ui, bar: &mut FindBarState, replace: bool) -> Option<Action> {
         }
         if input.consume_key(Modifiers::SHIFT, Key::Enter) {
             Some(Action::Previous)
+        } else if input.consume_key(Modifiers::ALT, Key::Enter) {
+            Some(Action::SelectAll)
         } else if replace && input.consume_key(Modifiers::COMMAND, Key::Enter) {
             Some(Action::ReplaceAll)
         } else if input.consume_key(Modifiers::NONE, Key::Enter) {
@@ -177,6 +260,7 @@ fn widget(
     bar: &mut FindBarState,
     p: &ThemePalette,
     accepts_input: bool,
+    waiting: bool,
 ) -> Option<Action> {
     let id = ui.id().with("editor_find_bar");
     let query = id.with("query");
@@ -291,6 +375,8 @@ fn widget(
                     StrokeKind::Inside,
                 );
                 response.on_hover_text(error);
+            } else {
+                response.on_hover_text("Select All Matches (Alt+Enter)");
             }
             for (i, (glyph, tip, value)) in [
                 ('\u{eab1}', "Match Case (Alt+C)", &mut bar.case_sensitive),
@@ -308,7 +394,9 @@ fn widget(
 
             let found = bar.total_matches > 0;
             if count_width > 0. && !bar.query.is_empty() {
-                let count = if found {
+                let count = if waiting {
+                    "Searching…".to_owned()
+                } else if found {
                     format!("{} of {}", bar.current_match + 1, bar.total_matches)
                 } else if bar.error.is_some() {
                     "Invalid regex".to_owned()
@@ -322,7 +410,7 @@ fn widget(
                     Align2::CENTER_CENTER,
                     count,
                     FontId::proportional(12.),
-                    if found { p.foreground } else { p.error_fg },
+                    if waiting || found { p.foreground } else { p.error_fg },
                 );
             }
             for (x, glyph, tip, command) in [
@@ -344,7 +432,8 @@ fn widget(
             if expanded {
                 let mut second = field.translate(vec2(0., height - 34.));
                 second.max.x = second.max.x.min(rect.right() - 54.);
-                input(ui, p, second, replace, &mut bar.replace_text, "Replace", 0.);
+                input(ui, p, second, replace, &mut bar.replace_text, "Replace", 0.)
+                    .on_hover_text("Select All Matches (Alt+Enter)");
                 for (offset, glyph, tip, command) in [
                     (14., '\u{eb3d}', "Replace (Enter)", Action::Replace),
                     (38., '\u{eb3c}', "Replace All (Ctrl+Enter)", Action::ReplaceAll),
@@ -440,6 +529,8 @@ mod tests {
             (Modifiers::SHIFT, false, Action::Previous),
             (Modifiers::NONE, true, Action::Replace),
             (Modifiers::COMMAND, true, Action::ReplaceAll),
+            (Modifiers::ALT, false, Action::SelectAll),
+            (Modifiers::ALT, true, Action::SelectAll),
         ] {
             egui::__run_test_ui(|ui| {
                 ui.input_mut(|input| {
