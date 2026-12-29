@@ -390,14 +390,16 @@ pub fn execute_command(state: &mut VsrAppState, ctx: &Context, command_id: &str)
             state.find_bar.show_replace = true;
             state.find_bar.request_focus = true;
         }
-        "undo" => {
+        "undo" | "redo" => {
             if let Some(doc) = state.active_doc_mut() {
-                doc.undo();
-            }
-        }
-        "redo" => {
-            if let Some(doc) = state.active_doc_mut() {
-                doc.redo();
+                let changed = if command_id == "undo" { doc.undo() } else { doc.redo() };
+                if changed {
+                    // Global shortcuts consume the key before the editor sees it.
+                    // Reveal the restored primary caret without resetting selections.
+                    state.reveal_target = Some((doc.id, doc.version, doc.cursor_position()));
+                    state.cursor_blink_epoch = std::time::Instant::now();
+                    ctx.request_repaint();
+                }
             }
         }
         "editor.action.selectAll" => {

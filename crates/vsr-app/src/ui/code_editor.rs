@@ -318,10 +318,10 @@ pub fn show(state: &mut VsrAppState, ui: &mut Ui, tab_idx: usize, is_primary: bo
                 id == doc.id && version == doc.version && pos == doc.cursor_position()
             })
         {
-            let pos = doc.cursor_position();
             rows::request_unfold(ui, pane, doc);
-            doc.scroll.first_visible_line =
-                pos.line.saturating_sub(5.min(geometry.page_rows() - 1));
+            // Navigation already sets its context. History restores the caret
+            // alone, so keep the viewport when the restored row still fits.
+            ensure_cursor_visible(doc, geometry.page_rows());
             if wrap_cols == usize::MAX {
                 reveal_column(doc, editor_rect.width() - gutter_w - 12., char_width, tab_size);
             } else {
@@ -1815,14 +1815,12 @@ fn handle_keyboard_input(
                             Key::ArrowRight => doc.move_right(shift, true),
                             Key::Home => doc.move_to_boundary(CursorBoundary::DocumentStart, shift),
                             Key::End => doc.move_to_boundary(CursorBoundary::DocumentEnd, shift),
-                            Key::Z if shift => {
-                                doc.redo();
-                            }
-                            Key::Z => {
-                                doc.undo();
-                            }
-                            Key::Y => {
-                                doc.redo();
+                            Key::Z | Key::Y => {
+                                let redo = key == Key::Y || shift;
+                                let changed = if redo { doc.redo() } else { doc.undo() };
+                                if changed {
+                                    rows::request_unfold(ui, ui.id().with("editor-pane"), doc);
+                                }
                             }
                             Key::A => doc.select_all(),
                             Key::C if !has_copy => {
@@ -2352,6 +2350,14 @@ mod input_tests {
         assert_eq!(draw(&mut state, vec![Event::Text("Ж".into())]), start);
         assert_eq!(state.active_doc().unwrap().cursor_position().character, col + 2);
         // Reveal a distant cursor even when the previous origin is already gone.
+        assert_eq!(draw(&mut state, vec![key(Key::Home, Modifiers::NONE)]), 0);
+        crate::actions::execute_command(&mut state, &ctx, "undo");
+        assert!(draw(&mut state, vec![]) > col / 2);
+        assert_eq!(state.active_doc().unwrap().cursor_position().character, col + 1);
+        assert_eq!(draw(&mut state, vec![key(Key::Home, Modifiers::NONE)]), 0);
+        crate::actions::execute_command(&mut state, &ctx, "redo");
+        assert!(draw(&mut state, vec![]) > col / 2);
+        assert_eq!(state.active_doc().unwrap().cursor_position().character, col + 2);
         assert_eq!(draw(&mut state, vec![key(Key::Home, Modifiers::NONE)]), 0);
         assert!(draw(&mut state, vec![key(Key::End, Modifiers::NONE)]) > col / 2);
         assert_eq!(state.active_doc().unwrap().cursor_position().character, col + 7);

@@ -305,6 +305,52 @@ fn emmet_unknown_input_selection_and_shift_tab_keep_normal_indentation() -> anyh
 }
 
 #[test]
+fn history_shortcuts_reveal_the_restored_caret_once_after_navigation() -> anyhow::Result<()> {
+    use vsr_core::Position;
+
+    let dir = tempfile::tempdir()?;
+    let (mut app, ctx) = editing_app(dir.path())?;
+    app.state.settings.editor_word_wrap = vsr_config::WordWrap::Off;
+    app.state.new_untitled_tab();
+    let doc = app.state.active_doc_mut().unwrap();
+    doc.language = vsr_core::LanguageId::Rust;
+    let prefix = "Ж🌍\t".repeat(150);
+    doc.replace_all_text(&format!(
+        "{}fn f() {{\r\n{prefix}x\r\n}}\r\n{}",
+        "// pad\r\n".repeat(7),
+        "// tail\r\n".repeat(50),
+    ));
+    let col = prefix.chars().count();
+    doc.set_selection(Position::new(8, col), Position::new(8, col + 1));
+    let before = doc.cursors.clone();
+    doc.insert_text("yz");
+    let after = doc.cursors.clone();
+    for (key, expected) in [(Key::Z, before), (Key::Y, after)] {
+        // Same viewport as Go to Line 27 followed by dismissing Peek.
+        let doc = app.state.active_doc_mut().unwrap();
+        doc.set_cursor_position(Position::new(26, 0));
+        doc.scroll.first_visible_line = 21;
+        doc.scroll.offset_x = 0.;
+        doc.folded_lines.insert(7);
+        run_batch(&mut app, &ctx, vec![shortcut(key)]);
+        let doc = app.state.active_doc_mut().unwrap();
+        assert_eq!(doc.cursors, expected);
+        assert_eq!(doc.cursor_position().line, 8);
+        assert!(doc.scroll.first_visible_line <= 8);
+        assert!(doc.scroll.offset_x > 0.);
+        assert!(!doc.folded_lines.contains(&7));
+
+        doc.scroll.first_visible_line = 21;
+        doc.scroll.offset_x = 0.;
+        run_batch(&mut app, &ctx, vec![Event::PointerMoved(egui::pos2(200., 180.))]);
+        let doc = app.state.active_doc().unwrap();
+        assert_eq!(doc.scroll.first_visible_line, 21);
+        assert_eq!(doc.scroll.offset_x, 0.);
+    }
+    Ok(())
+}
+
+#[test]
 fn tab_drag_escape_precedes_shortcuts_and_mirror_typing_is_applied_once() -> anyhow::Result<()> {
     let root = tempfile::tempdir()?;
     let (mut app, ctx) = editing_app(root.path())?;
