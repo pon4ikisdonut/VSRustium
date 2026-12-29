@@ -14,7 +14,7 @@ use vsr_core::DocumentId;
 
 pub(super) const CHANGED: &str = "Current file changed. Save it and Discover tests again.";
 const DISCOVER: &str = "No matching tests. Use Discover for this file’s test provider.";
-const LIMIT: usize = 1024 * 1024;
+pub(super) const LIMIT: usize = 1024 * 1024;
 const RUST: &str = "Discover ordinary #[test] functions in one local Cargo lib, bin or integration test target. Custom harnesses, generated tests and ambiguous sources are unsupported.";
 
 pub(super) fn eligible(model: &Explorer, state: &VsrAppState) -> Result<(), &'static str> {
@@ -60,8 +60,9 @@ pub(super) struct Plan {
     pub path: PathBuf,
     pub revision: [u8; 32],
     pub cargo: Option<Arc<cargo::Catalog>>,
-    doc: DocumentId,
-    version: u64,
+    pub interpreter: Option<Arc<super::continuous::Interpreter>>,
+    pub doc: DocumentId,
+    pub version: u64,
 }
 
 pub(super) struct CursorRun {
@@ -139,6 +140,7 @@ impl Plan {
             path: path.clone(),
             revision,
             cargo,
+            interpreter: None,
             doc: doc.id,
             version: doc.version,
         })

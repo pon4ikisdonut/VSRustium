@@ -268,14 +268,14 @@ def run_pytest():
                 (item.nodeid, *self.locations[item.nodeid]) for item in session.items
             ):
                 pytest.exit("Test selection changed or is ambiguous. Discover again.", returncode=4)
-            if at_cursor:
+            if file_run:
                 # Plugins can edit session.items even after collection_finish.
                 # Keep the actual objects as well as their reviewed IDs.
                 self.remaining = {item.nodeid: item for item in session.items}
 
         @pytest.hookimpl(tryfirst=True)
         def pytest_runtest_protocol(self, item):
-            if not at_cursor:
+            if not file_run:
                 return
             if len(self.remaining) == len(requested):
                 verify_file()

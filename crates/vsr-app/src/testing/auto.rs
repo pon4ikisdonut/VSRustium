@@ -132,6 +132,10 @@ impl Auto {
     pub(super) fn stale(&self) -> bool {
         self.stale
     }
+
+    pub(super) fn invalidate(&mut self) {
+        self.stale = true;
+    }
 }
 
 impl Explorer {
@@ -156,11 +160,19 @@ impl Explorer {
         }
         let measuring =
             matches!(self.pending.as_ref().map(|p| &p.action), Some(Action::Coverage(_)));
+        let mut echo = None;
         let matched = paths.iter().any(|path| {
             path.strip_prefix(&self.root)
                 .ok()
                 .or_else(|| path.strip_prefix(Path::new(ordinary.as_deref()?)).ok())
                 .is_some_and(|relative| {
+                    if self
+                        .continuous
+                        .as_ref()
+                        .is_some_and(|session| session.saved_echo(relative, &mut echo))
+                    {
+                        return false;
+                    }
                     relevant(self.provider, relative)
                         || (self.provider == Provider::Extension
                             && (self.adapter.tracks(relative)
@@ -181,6 +193,7 @@ impl Explorer {
             return;
         }
         self.auto.stale = true;
+        self.continuous = None;
         self.debug_review = None;
         self.coverage.clear_generated();
         if let Some(pending) = &mut self.pending {

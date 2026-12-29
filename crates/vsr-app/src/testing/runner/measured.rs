@@ -167,6 +167,9 @@ fn python(
         return Err(io::Error::other("Test selection exceeds 4 MiB. Select a smaller group."));
     }
     let program = debug::executable(runner.python.trim(), cwd).map_err(io::Error::other)?;
+    if let Some(interpreter) = plan.and_then(|plan| plan.interpreter.as_ref()) {
+        interpreter.verify(&program)?;
+    }
     let provider = if runner.provider == Provider::Pytest { "pytest" } else { "unittest" };
     let mut cmd = runner.command(&program)?;
     cmd.args(["-I", "-B", "-u", "-X", "utf8"]);

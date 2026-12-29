@@ -3,6 +3,8 @@ pub(crate) mod adapter;
 mod auto;
 mod cargo;
 mod commands;
+mod continuous;
+pub(crate) use continuous::manual_save;
 mod coverage;
 mod current;
 pub(crate) use commands::RunCommand;
@@ -276,6 +278,7 @@ struct Explorer {
     pending: Option<Pending>,
     auto: auto::Auto,
     debug_review: Option<debug::Review>,
+    continuous: Option<continuous::Session>,
     coverage: coverage::Panel,
     adapter: adapter::Binding,
     live: Option<adapter::Live>,
@@ -298,6 +301,7 @@ impl Explorer {
     }
 
     fn stop(&mut self) {
+        self.stop_continuous();
         self.clear_preview();
         self.auto.pause();
         self.debug_review = None;
@@ -400,6 +404,9 @@ impl Explorer {
         } else {
             self.coverage.clear_generated();
         }
+        // Explicit runs replace the on-save session. Its own save path restores
+        // consent only after starting the exact reviewed plan.
+        self.continuous = None;
         self.auto.pause();
         self.debug_review = None;
         let runner = Runner {
@@ -431,12 +438,13 @@ impl Explorer {
 
     fn poll(&mut self, state: &mut VsrAppState) {
         self.reset_if_changed(state);
+        self.check_continuous(state);
         debug::discard_stale(self, state);
         self.coverage.poll();
         let Some(mut pending) = self.pending.take() else { return };
         self.output_run = None;
         if let Action::File(plan) = &pending.action {
-            if pending.changed || !plan.current(self, state) {
+            if pending.changed || (pending.cancel.is_some() && !plan.current(self, state)) {
                 pending.changed = true;
                 if let Some(cancel) = pending.cancel.take() {
                     let _ = cancel.send(());
@@ -462,6 +470,9 @@ impl Explorer {
             || matches!(pending.action, Action::Coverage(_))
         {
             self.clear_preview();
+        }
+        if !matches!(result, Err(oneshot::error::TryRecvError::Empty)) {
+            self.finish_continuous(&pending, result.as_ref().ok());
         }
         match result {
             Ok(report) => {
@@ -836,6 +847,7 @@ fn actions(ui: &mut Ui, state: &mut VsrAppState, model: &mut Explorer) {
 
 fn draw(ui: &mut Ui, state: &mut VsrAppState, model: &mut Explorer) -> bool {
     let cursor_review = model.debug_review.as_ref().is_some_and(debug::Review::at_cursor);
+    let reviewing = model.continuous.as_ref().is_some_and(continuous::Session::reviewing);
     let close = ui
         .horizontal(|ui| {
             ui.label(
@@ -849,7 +861,7 @@ fn draw(ui: &mut Ui, state: &mut VsrAppState, model: &mut Explorer) -> bool {
                     )
                     .on_hover_text("Close Test Explorer")
                     .clicked();
-                if model.pending.is_none() && !cursor_review {
+                if model.pending.is_none() && !cursor_review && !reviewing {
                     model.history.toggle(ui);
                 }
                 close
@@ -869,6 +881,9 @@ fn draw(ui: &mut Ui, state: &mut VsrAppState, model: &mut Explorer) -> bool {
     }
     if model.history.visible() {
         model.history.show(ui, state);
+        return close;
+    }
+    if continuous::show(ui, state, model) {
         return close;
     }
     settings(ui, state, model);

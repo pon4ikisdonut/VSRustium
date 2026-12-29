@@ -1940,7 +1940,7 @@ fn handle_keyboard_input(
     let _ = Modifiers::NONE;
     if save_requested {
         if let Some(tab_id) = state.tabs.get(tab_idx).map(|t| t.id) {
-            state.save_tab(tab_id);
+            crate::testing::manual_save(state, ctx, tab_id);
         }
     }
 }

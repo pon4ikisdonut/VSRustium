@@ -89,7 +89,7 @@ pub fn execute_command(state: &mut VsrAppState, ctx: &Context, command_id: &str)
             if let Some(id) = state.active_tab {
                 let has_path = state.active_tab_ref().and_then(|t| t.file_path()).is_some();
                 if has_path {
-                    state.save_tab(id);
+                    crate::testing::manual_save(state, ctx, id);
                 } else if let Some(dest) = rfd::FileDialog::new().save_file() {
                     state.save_tab_as(id, dest);
                 }
