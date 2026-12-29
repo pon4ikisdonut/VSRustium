@@ -1,5 +1,6 @@
 //! One debounced, padded viewport for the active text editor. Replacing it
 //! drops the reply channel, even when returning to the same file and version.
+use std::fmt::Write;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Weak};
@@ -10,7 +11,7 @@ use tokio::sync::{oneshot, Semaphore};
 use vsr_core::{DocumentId, LanguageId, Position};
 use vsr_editor::{EditorDocument, TextBuffer};
 use vsr_lsp::client::inlay::{Hint, Kind};
-use vsr_lsp::{path_to_file_uri, LspError, LspPosition, LspRange, LspStatus, TextDocumentSyncKind};
+use vsr_lsp::{path_to_file_uri, LspError, LspRange, LspStatus, TextDocumentSyncKind};
 
 use super::{position_from_lsp, semantic::MAX_DOCUMENT_BYTES, LspHost, LspSession};
 
@@ -37,27 +38,29 @@ impl Hints {
     }
 
     fn decode(buffer: &TextBuffer, hints: &[Hint]) -> Self {
-        let mut rows = Vec::new();
-        for group in hints.chunk_by(|a, b| a.position.line == b.position.line) {
-            let line = group[0].position.line as usize;
-            let mut labels = Vec::new();
-            let mut details = Vec::new();
-            for hint in group {
-                let point = Position::new(line, hint.position.character as usize);
-                let Some(pos) = position_from_lsp(buffer, point) else { continue };
-                let label = contextual_label(buffer, pos, hint);
-                details.push(format!("Column {} · {label}", pos.character + 1));
-                labels.push(label);
-                if labels.len() == MAX_PER_LINE {
-                    break;
+        // The client sorts by wire position. Projection preserves order but a
+        // single wire line can cover several editor rows, each with its own cap.
+        let mut rows = Vec::<Annotation>::new();
+        let mut count = 0;
+        for hint in hints {
+            let Some(pos) = position_from_lsp(buffer, hint.position.into()) else { continue };
+            if let Some(row) = rows.last_mut().filter(|row| row.line == pos.line) {
+                if count == MAX_PER_LINE {
+                    continue;
                 }
-            }
-            if !labels.is_empty() {
+                let label = contextual_label(buffer, pos, hint);
+                row.text.push_str("   ·   ");
+                row.text.push_str(&label);
+                let _ = write!(row.detail, "\nColumn {} · {label}", pos.character + 1);
+                count += 1;
+            } else {
+                let label = contextual_label(buffer, pos, hint);
                 rows.push(Annotation {
-                    line,
-                    text: labels.join("   ·   "),
-                    detail: details.join("\n"),
+                    line: pos.line,
+                    detail: format!("Column {} · {label}", pos.character + 1),
+                    text: label,
                 });
+                count = 1;
             }
         }
         Self(rows.into())
@@ -106,13 +109,22 @@ fn window(buffer: &TextBuffer, visible: Range<usize>) -> Option<Range<usize>> {
     })
 }
 
-fn wire_range(buffer: &TextBuffer, lines: &Range<usize>) -> LspRange {
-    let last = lines.end - 1;
-    let units = buffer.char_col_to_utf16_col(last, buffer.line_len_chars(last));
-    LspRange {
-        start: LspPosition { line: lines.start as u32, character: 0 },
-        end: LspPosition { line: last as u32, character: units as u32 },
+fn wire_range(buffer: &TextBuffer, lines: &Range<usize>) -> Option<LspRange> {
+    if lines.is_empty() || lines.end > buffer.len_lines() {
+        return None;
     }
+    let start = buffer.line_to_char(lines.start);
+    let last = lines.end - 1;
+    let mut end = buffer.line_to_char(last) + buffer.line_len_chars(last);
+    if lines.end < buffer.len_lines() {
+        // The client accepts hints at the endpoint. Keep it before a Ropey
+        // separator so the first point on the next row stays out of scope.
+        end = end.min(buffer.line_to_char(lines.end) - 1);
+    }
+    Some(LspRange {
+        start: buffer.char_to_lsp(start)?.into(),
+        end: buffer.char_to_lsp(end)?.into(),
+    })
 }
 
 enum Reply {
@@ -264,11 +276,10 @@ impl LspHost {
             }
             _ => {}
         }
-        let range = wire_range(&doc.buffer, &entry.lines);
-        if range.start == range.end {
+        let Some(range) = wire_range(&doc.buffer, &entry.lines).filter(|r| r.start != r.end) else {
             entry.phase = Phase::Done(Hints::default());
             return empty;
-        }
+        };
         let (mut sender, rx) = oneshot::channel();
         entry.phase = Phase::Pending(rx);
         let permits = Arc::clone(&self.inlay.permits);
@@ -312,6 +323,7 @@ impl LspHost {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use vsr_lsp::LspPosition;
 
     #[test]
     fn inlay_range_has_bounded_padding_and_exact_utf16_endpoints() {
@@ -319,20 +331,93 @@ mod tests {
         let lines = window(&buffer, 100..118).unwrap();
         assert_eq!(lines, 68..150);
         assert_eq!(
-            wire_range(&buffer, &lines),
+            wire_range(&buffer, &lines).unwrap(),
             LspRange {
                 start: LspPosition { line: 68, character: 0 },
                 end: LspPosition { line: 149, character: 3 },
             }
         );
         let last = window(&buffer, 690..701).unwrap();
-        assert_eq!(wire_range(&buffer, &last).end, LspPosition { line: 700, character: 0 });
+        assert_eq!(
+            wire_range(&buffer, &last).unwrap().end,
+            LspPosition { line: 700, character: 0 }
+        );
         assert!(window(&buffer, 10..610).is_none());
         assert!(window(&buffer, 700..702).is_none());
         assert!(window(&buffer, 0..0).is_none());
         let buffer = TextBuffer::from_text(&format!("{}\nhi", "x".repeat(MAX_RANGE_BYTES + 1)));
         assert!(window(&buffer, 0..1).is_none());
         assert_eq!(window(&buffer, 1..2), Some(1..2));
+    }
+
+    #[test]
+    fn inlay_range_can_start_and_end_inside_one_wire_line() {
+        let buffer = TextBuffer::from_text(&"😀\u{2028}".repeat(700));
+        let lines = window(&buffer, 100..118).unwrap();
+        assert_eq!(lines, 68..150);
+        assert_eq!(
+            wire_range(&buffer, &lines).unwrap(),
+            LspRange {
+                start: LspPosition { line: 0, character: 204 },
+                end: LspPosition { line: 0, character: 449 },
+            }
+        );
+        assert!(window(&buffer, 10..610).is_none());
+        assert!(wire_range(&buffer, &(0..0)).is_none());
+        assert!(wire_range(&buffer, &(700..702)).is_none());
+        let text = format!("{}\u{2029}hi", "x".repeat(MAX_RANGE_BYTES + 1));
+        let buffer = TextBuffer::from_text(&text);
+        assert!(window(&buffer, 0..1).is_none());
+        let lines = window(&buffer, 1..2).unwrap();
+        assert_eq!(lines, 1..2);
+        let range = wire_range(&buffer, &lines).unwrap();
+        assert_eq!(range.start, LspPosition { line: 0, character: MAX_RANGE_BYTES as u32 + 2 });
+        assert_eq!(range.end.character - range.start.character, 2);
+    }
+
+    #[test]
+    fn inlay_decode_groups_and_caps_hints_by_editor_row_across_rope_separators() {
+        let point = |line, character| LspPosition { line, character };
+        let at = |line, character| Hint {
+            position: point(line, character),
+            label: ": i32".into(),
+            kind: Kind::Type,
+        };
+        for sep in ['\u{2028}', '\u{2029}', '\u{85}', '\u{b}', '\u{c}'] {
+            let buffer = TextBuffer::from_text(&format!("a{sep}b\nx\r😀{sep}yz\r\nlast{sep}"));
+            for (lines, start, end) in [
+                (0..1, point(0, 0), point(0, 1)),
+                (1..2, point(0, 2), point(0, 3)),
+                (2..4, point(1, 0), point(2, 2)),
+                (4..5, point(2, 3), point(2, 5)),
+                (5..7, point(3, 0), point(3, 5)),
+            ] {
+                assert_eq!(wire_range(&buffer, &lines), Some(LspRange { start, end }));
+            }
+            let mut input: Vec<_> = (0..=MAX_PER_LINE).map(|_| at(0, 1)).collect();
+            input.extend([
+                at(0, 2),
+                at(0, 3),
+                at(1, 0),
+                at(1, 1),
+                at(2, 1),
+                at(2, 5),
+                at(2, 6),
+                at(3, 4),
+                at(4, 0),
+            ]);
+            let hints = Hints::decode(&buffer, &input);
+            assert_eq!(hints.at(0).unwrap().detail.lines().count(), MAX_PER_LINE);
+            for (line, name) in [(1, "b"), (2, "x")] {
+                let detail = &hints.at(line).unwrap().detail;
+                assert!(detail.starts_with("Column 1 · "));
+                assert!(detail.ends_with(&format!("\nColumn 2 · {name}: i32")));
+            }
+            assert!(hints.at(3).is_none()); // split surrogate
+            assert_eq!(hints.at(4).unwrap().detail, "Column 3 · yz: i32");
+            assert_eq!(hints.at(5).unwrap().detail, "Column 5 · last: i32");
+            assert!(hints.at(6).is_none()); // invalid wire line
+        }
     }
 
     #[test]

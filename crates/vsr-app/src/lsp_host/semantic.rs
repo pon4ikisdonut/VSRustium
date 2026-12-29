@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 
 use egui::{Color32, Context};
 use tokio::sync::{oneshot, Semaphore};
-use vsr_core::{DocumentId, LanguageId};
+use vsr_core::{DocumentId, LanguageId, Position};
 use vsr_editor::{EditorDocument, TextBuffer};
 use vsr_lsp::client::semantic::{Baseline, Legend, Token};
 use vsr_lsp::{path_to_file_uri, LspPosition, LspRange, LspStatus, TextDocumentSyncKind};
@@ -87,10 +87,13 @@ impl Decoded {
         let mut styles = Vec::new();
         let mut index = HashMap::new();
         for group in tokens.chunk_by(|a, b| a.line == b.line) {
-            let line = group[0].line as usize;
-            let mut chars = buffer.line_slice(line)?.chars();
-            let mut offset = buffer.line_to_byte(line);
-            let mut units = 0;
+            // A wire line can span several rope lines. Seek once, then walk
+            // the ordered tokens through every scalar except CR and LF.
+            let origin = Position::new(group[0].line as usize, group[0].start as usize);
+            let first = buffer.lsp_to_char(origin)?;
+            let mut chars = buffer.rope().chars_at(first);
+            let mut offset = buffer.char_to_byte(first);
+            let mut units = group[0].start;
             let mut advance = |target: u32| {
                 while units < target {
                     let ch = chars.next()?;
@@ -240,16 +243,12 @@ fn eligible(doc: &EditorDocument, palette: &ThemePalette) -> bool {
 
 // Split panes, pinned headers and the minimap share the same document cache.
 // Query its bounded extent once per revision, independently of scrolling.
-// The final rope line excludes previous line endings and is empty after an EOL.
+// EOF may lie on a different line in the editor and on the wire.
 fn document_range(buffer: &TextBuffer) -> Option<LspRange> {
     if !(1..=MAX_DOCUMENT_BYTES).contains(&buffer.len_bytes()) {
         return None;
     }
-    let last = buffer.len_lines().checked_sub(1)?;
-    let end = LspPosition {
-        line: u32::try_from(last).ok()?,
-        character: u32::try_from(buffer.line_slice(last)?.len_utf16_cu()).ok()?,
-    };
+    let end = buffer.char_to_lsp(buffer.len_chars())?.into();
     Some(LspRange { start: LspPosition::default(), end })
 }
 
@@ -387,6 +386,40 @@ mod tests {
         let range = document_range(&TextBuffer::from_text(&boundary)).unwrap();
         assert_eq!(range.end.character as usize, MAX_DOCUMENT_BYTES / 2);
         assert!(document_range(&TextBuffer::from_text(&(boundary + "x"))).is_none());
+    }
+
+    #[test]
+    fn semantic_offsets_and_range_follow_wire_lines_across_rope_separators() {
+        for sep in ['\u{2028}', '\u{2029}', '\u{85}', '\u{b}', '\u{c}'] {
+            let text = format!("a{sep}b\nx\r😀{sep}yz\r\nlast{sep}");
+            let buffer = TextBuffer::from_text(&text);
+            assert_eq!(document_range(&buffer).unwrap().end, LspPosition { line: 3, character: 5 });
+            let tokens = [
+                span(0, 0, 1),
+                span(0, 2, 3),
+                span(1, 0, 1),
+                span(2, 0, 4),
+                span(2, 4, 5),
+                span(3, 0, 4),
+            ];
+            let decoded = Decoded::from_tokens(&buffer, &tokens, 9).unwrap();
+            let slices: Vec<_> =
+                decoded.highlights.spans.iter().map(|s| &text[s.start..s.end]).collect();
+            let across = format!("😀{sep}y");
+            assert_eq!(slices, ["a", "b", "x", across.as_str(), "z", "last"]);
+            let sparse = Decoded::from_tokens(&buffer, &[span(2, 3, 5)], 10).unwrap();
+            let target = &sparse.highlights.spans[0];
+            assert_eq!(&text[target.start..target.end], "yz");
+            for invalid in [
+                span(0, 2, 4), // LF
+                span(1, 0, 2), // CR
+                span(2, 1, 2), // split surrogate
+                span(2, 4, 6), // CRLF
+                span(4, 0, 1), // editor row only
+            ] {
+                assert!(Decoded::from_tokens(&buffer, &[invalid], 9).is_none());
+            }
+        }
     }
 
     #[test]
