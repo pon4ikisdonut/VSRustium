@@ -8,11 +8,21 @@ fn hidden(ch: char) -> bool {
 
 /// Show the exact code point without allowing it to reorder a label or add a line.
 pub(crate) fn text(input: &str) -> Cow<'_, str> {
-    let Some(start) = input.find(hidden) else { return Cow::Borrowed(input) };
+    escape(input, hidden)
+}
+
+/// Keep the line layout and indentation of code in an execution prompt.
+/// The interpreter receives the original input, never this display copy.
+pub(crate) fn code(input: &str) -> Cow<'_, str> {
+    escape(input, |ch| !matches!(ch, '\n' | '\t') && hidden(ch))
+}
+
+fn escape(input: &str, mask: impl Fn(char) -> bool) -> Cow<'_, str> {
+    let Some(start) = input.find(&mask) else { return Cow::Borrowed(input) };
     let mut out = String::with_capacity(input.len());
     out.push_str(&input[..start]);
     for ch in input[start..].chars() {
-        if hidden(ch) {
+        if mask(ch) {
             out.extend(ch.escape_unicode());
         } else {
             out.push(ch);
@@ -36,6 +46,14 @@ pub(crate) fn visible(input: &str, max: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn execution_reviews_keep_indentation_but_expose_hidden_code_points() {
+        let plain = "if True:\n\tprint('Пример 🌍')\n";
+        assert!(matches!(code(plain), Cow::Borrowed(_)));
+        let source = "x = 0\r\n# test\u{202e}\n\tprint(x)\u{7}";
+        assert_eq!(code(source), "x = 0\\u{d}\n# test\\u{202e}\n\tprint(x)\\u{7}");
+    }
 
     #[test]
     fn review_escapes_control_and_direction_marks_only() {

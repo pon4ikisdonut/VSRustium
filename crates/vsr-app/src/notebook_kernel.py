@@ -183,7 +183,10 @@ def execute(manager, client, command):
         elif kind == "execute_reply" and idle:
             if interrupt_deadline is not None and body.get("ename") == "KeyboardInterrupt":
                 return dict(id=run_id, cancelled=True)
-            return dict(id=run_id, outputs=output.finish(), execution_count=count)
+            # A full output buffer can omit an error. Never infer success
+            # from an empty list of visible tracebacks when running a batch.
+            return dict(id=run_id, outputs=output.finish(), execution_count=count,
+                        status=body.get("status"))
         elif kind == "execute_input":
             count = body["execution_count"]
         elif kind == "clear_output":

@@ -6,6 +6,7 @@ mod interpreter;
 mod keys;
 mod output;
 mod png;
+mod run_all;
 
 use crate::jsonc::{member_range, top_level_tokens};
 use crate::state::{Overlay, VsrAppState};
@@ -58,6 +59,12 @@ fn apply_result(
     let span = top_level_tokens(array).skip(1).step_by(2).nth(index)?;
     let start = cells.start + span.start;
     let object = &array[span];
+    let updated = patch_cell(object, edited, reply)?;
+    text.replace_range(start..start + object.len(), &updated);
+    (text.len() <= MAX_FILE).then_some(text)
+}
+
+fn patch_cell(object: &str, edited: &str, reply: Option<&Value>) -> Option<String> {
     let source = member_range(object, "source").ok()??;
     let original: Value = serde_json::from_str(&object[source.clone()]).ok()?;
     let mut changes = Vec::new();
@@ -85,8 +92,9 @@ fn apply_result(
         }
     }
     changes.sort_unstable_by_key(|(span, _)| std::cmp::Reverse(span.start));
+    let mut text = object.to_owned();
     for (span, value) in changes {
-        text.replace_range(start + span.start..start + span.end, &value);
+        text.replace_range(span, &value);
     }
     (text.len() <= MAX_FILE).then_some(text)
 }
@@ -105,6 +113,8 @@ struct Draft {
     focus_source: bool,
     confirm_close: bool,
     quit_after_close: bool,
+    batch: Option<run_all::Batch>,
+    batch_error: Option<String>,
 }
 
 fn binding(state: &VsrAppState) -> egui::Id {
@@ -134,7 +144,12 @@ pub(crate) fn intercept_close(ctx: &egui::Context) -> bool {
             .as_ref()
             != Some(text)
     });
-    if !edited && draft.exec.kernel.is_none() && !draft.exec.busy() && draft.exec.reply.is_none() {
+    if !edited
+        && draft.exec.kernel.is_none()
+        && !draft.exec.busy()
+        && draft.exec.reply.is_none()
+        && draft.batch.is_none()
+    {
         return false;
     }
     draft.confirm_close = true;
@@ -159,11 +174,21 @@ pub(crate) fn show(state: &mut VsrAppState, ctx: &egui::Context) {
         .data_mut(|d| d.remove_temp::<Draft>(slot()))
         .filter(|draft| draft.binding == Some(id))
         .unwrap_or_default();
+    let workspace = run_all::workspace(state);
+    if let Some(batch) = &mut draft.batch {
+        batch.check_workspace(workspace, &mut draft.exec);
+    }
     let running = draft.exec.busy();
     draft.exec.poll(ctx);
     draft.focus_source |= running && !draft.exec.busy();
     let mut applied = false;
-    let prompting = draft.exec.prompt_open() || draft.menu.is_some() || draft.confirm_close;
+    let prompting = draft.exec.prompt_open()
+        || draft.menu.is_some()
+        || draft.confirm_close
+        || draft.batch.is_some();
+    let batch_visible = draft.batch.is_some() && !draft.confirm_close;
+    let mut batch_intent = run_all::Intent::Wait;
+    let mut can_advance = false;
     let mut protect = false;
     let mut structure = None;
     let mut approval = None;
@@ -202,6 +227,14 @@ pub(crate) fn show(state: &mut VsrAppState, ctx: &egui::Context) {
                 draft.quit_after_close = false;
             }
             return ui.button(discard).clicked();
+        }
+        if let (Some(batch), Some(doc)) = (&mut draft.batch, state.active_doc()) {
+            can_advance = !covered && !ui.input(|i| i.viewport().close_requested());
+            if !can_advance {
+                ui.disable();
+            }
+            batch_intent = batch.show(ui, &mut draft.exec, doc);
+            return false;
         }
         if draft.menu.is_some() {
             if let (Some(doc), Some(items)) = (state.active_doc(), draft.book.as_deref().and_then(|b| b["cells"].as_array())) {
@@ -273,6 +306,21 @@ pub(crate) fn show(state: &mut VsrAppState, ctx: &egui::Context) {
                 {
                     draft.menu = Some(cells::Menu::Actions);
                 }
+                if ui.add_enabled(!dirty && !running && draft.exec.kernel.is_none(),
+                    egui::Button::new("Run All…"))
+                    .on_hover_text("Review all non-empty code cells before starting a fresh local Python kernel.")
+                    .on_disabled_hover_text("Apply or revert the cell and shut down the current kernel first.")
+                    .clicked()
+                {
+                    draft.batch_error = None;
+                    match run_all::Batch::prepare(doc.buffer.text(), book, workspace) {
+                        Ok(batch) => {
+                            draft.batch = Some(batch);
+                            draft.exec.review_all();
+                        }
+                        Err(error) => draft.batch_error = Some(error.to_string()),
+                    }
+                }
                 if markdown {
                     ui.add_space(4.);
                     if shortcut == Some(Action::Run) {
@@ -286,7 +334,10 @@ pub(crate) fn show(state: &mut VsrAppState, ctx: &egui::Context) {
                 close
             })
             .inner;
-        if draft.menu.is_some() || close {
+        if let Some(message) = &draft.batch_error {
+            ui.colored_label(ui.visuals().error_fg_color, message);
+        }
+        if draft.menu.is_some() || draft.batch.is_some() || close {
             protect = dirty;
             return close;
         }
@@ -425,7 +476,34 @@ pub(crate) fn show(state: &mut VsrAppState, ctx: &egui::Context) {
         close
     });
     let dismiss = escape || dialog.should_close();
-    if prompting && dismiss {
+    if batch_visible {
+        if let (Some(batch), Some(doc)) = (&mut draft.batch, state.active_doc_mut()) {
+            if can_advance {
+                if dismiss {
+                    batch_intent = run_all::Intent::Cancel;
+                }
+                if !matches!(batch_intent, run_all::Intent::Wait | run_all::Intent::Pause)
+                    || (running && !draft.exec.busy())
+                {
+                    ctx.request_repaint();
+                }
+                let apply = matches!(batch_intent, run_all::Intent::Apply);
+                match batch.update(batch_intent, &mut draft.exec, doc) {
+                    Ok(true) => {}
+                    Ok(false) => {
+                        applied = apply;
+                        draft.batch = None;
+                    }
+                    Err(error) => {
+                        draft.batch_error = Some(error.to_string());
+                        draft.batch = None;
+                        draft.exec.cancel_prompt();
+                        draft.exec.reply = None;
+                    }
+                }
+            }
+        }
+    } else if prompting && dismiss {
         draft.menu = None;
         draft.confirm_close = false;
         draft.quit_after_close = false;
@@ -448,12 +526,18 @@ pub(crate) fn show(state: &mut VsrAppState, ctx: &egui::Context) {
     }
     if applied {
         state.invalidate_snippet_session();
+        draft.batch_error = None;
         draft.book = None;
         draft.edited = None;
         draft.preview = Preview::default();
         draft.apply_error = false;
     }
-    if prompting && !draft.exec.prompt_open() && draft.menu.is_none() && !draft.confirm_close {
+    if prompting
+        && !draft.exec.prompt_open()
+        && draft.menu.is_none()
+        && !draft.confirm_close
+        && draft.batch.is_none()
+    {
         draft.focus_source = true;
     }
     let close = dialog.inner || (!prompting && dismiss);

@@ -179,7 +179,7 @@ impl Execution {
         self.notice = None;
     }
 
-    fn interrupt(&mut self) {
+    pub(super) fn interrupt(&mut self) {
         let (Some(kernel), Some(running)) = (&self.kernel, self.running.as_mut()) else { return };
         if running.interrupting {
             return;
@@ -236,7 +236,28 @@ impl Execution {
         code: &str,
         cwd: Option<&Path>,
     ) -> Option<Interpreter> {
-        self.selection.show(ui, code, cwd)
+        self.selection.show(ui, cwd, "Trust and Run Locally", |ui| {
+            super::interpreter::review_code(ui, code);
+        })
+    }
+
+    pub(super) fn review_all(&mut self) {
+        self.selection.review();
+    }
+
+    pub(super) fn prompt_all(
+        &mut self,
+        ui: &mut egui::Ui,
+        cwd: Option<&Path>,
+        preview: impl FnOnce(&mut egui::Ui),
+    ) -> Option<Interpreter> {
+        self.selection.show(ui, cwd, "Trust and Run All Locally", preview)
+    }
+
+    pub(super) fn shutdown(&mut self) {
+        self.kernel = None;
+        self.running = None;
+        self.notice = Some("Closing the Python kernel. Run Cell will require approval.");
     }
 
     pub(super) fn approve(&mut self, python: Interpreter, code: &str, cwd: Option<PathBuf>) {
@@ -303,9 +324,7 @@ impl Execution {
 
     pub(super) fn shutdown_control(&mut self, ui: &mut egui::Ui) {
         if self.kernel.is_some() && ui.button("Shut Down Kernel").clicked() {
-            self.kernel = None;
-            self.running = None;
-            self.notice = Some("Closing the Python kernel. Run Cell will require approval.");
+            self.shutdown();
         }
     }
 

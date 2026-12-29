@@ -5,6 +5,14 @@ use std::time::SystemTime;
 const MISSING: &str = "Select an existing Python executable.";
 const CHANGED: &str = "Python changed or became unavailable. Select Python again.";
 
+pub(super) fn review_code(ui: &mut egui::Ui, code: &str) {
+    let display = crate::ui::review::code(code);
+    if matches!(display, std::borrow::Cow::Owned(_)) {
+        ui.colored_label(ui.visuals().warn_fg_color, "Control or direction marks are shown as Unicode escapes. Python runs the original code.");
+    }
+    ui.add(egui::Label::new(egui::RichText::new(display).monospace()).wrap());
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct Interpreter {
     // Use the original name for execution so Python can locate pyvenv.cfg.
@@ -114,8 +122,9 @@ impl Selection {
     pub(super) fn show(
         &mut self,
         ui: &mut egui::Ui,
-        code: &str,
         cwd: Option<&Path>,
+        confirm: &str,
+        preview: impl FnOnce(&mut egui::Ui),
     ) -> Option<Interpreter> {
         match self.prompt.as_mut()? {
             Prompt::Choose { path, error, focus } => {
@@ -169,12 +178,14 @@ impl Selection {
                     );
                     match python.as_ref() {
                         Ok(python) => {
-                            ui.add(egui::Label::new(format!("Python: {}", python.path.display())).wrap());
+                            let path = python.path.to_string_lossy();
+                            ui.add(egui::Label::new(format!("Python: {}", crate::ui::review::text(&path))).wrap());
                             if let Some(folder) = cwd {
-                                ui.add(egui::Label::new(format!("Working directory: {folder:?}")).wrap());
+                                let folder = folder.to_string_lossy();
+                                ui.add(egui::Label::new(format!("Working directory: {}", crate::ui::review::text(&folder))).wrap());
                             }
                             ui.separator();
-                            ui.add(egui::Label::new(egui::RichText::new(code).monospace()).wrap());
+                            preview(ui);
                         }
                         Err(message) => {
                             ui.colored_label(ui.visuals().error_fg_color, *message);
@@ -190,7 +201,7 @@ impl Selection {
                 if cancel.clicked() {
                     self.cancel();
                 } else if let Ok(python) = python {
-                    if ui.button("Trust and Run Locally").clicked() && !first {
+                    if ui.button(confirm).clicked() && !first {
                         return Some(python.clone());
                     }
                 } else if ui.button("Select Python").clicked() {
