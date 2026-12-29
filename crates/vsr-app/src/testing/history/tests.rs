@@ -75,7 +75,7 @@ fn snapshots_distinguish_missing_selected_results_from_old_or_unrequested_cases(
     reply.tests.insert(test.clone(), Case { status: Status::Passed, ..Case::default() });
     reply.tests.insert(id("unsolicited"), failed("outside selection"));
     model.receive(Action::Selected(selected), reply);
-    let latest = &model.history.runs[0];
+    let latest = model.current_output_run().unwrap();
     assert_eq!(latest.kind, "Run Selected");
     assert_eq!(latest.elapsed, Some(Duration::from_millis(127)));
     assert_eq!(latest.counts.total(), 2);
@@ -88,13 +88,51 @@ fn snapshots_distinguish_missing_selected_results_from_old_or_unrequested_cases(
     assert_eq!(model.tests[&test].status, Status::Passed);
     assert_eq!(model.tests[&stale].status, Status::Missing);
     for (action, status) in [
-        (Action::Discover, "Discovered"),
+        (Action::Discover, "Finished"),
         (Action::All, "Cancelled"),
         (Action::All, "Could not run tests"),
     ] {
         model.receive(action, Report { status, ..Report::default() });
+        assert!(model.current_output_run().is_none());
     }
     assert_eq!(model.history.len(), 2);
+}
+
+#[test]
+fn adapter_output_summary_uses_reported_totals_and_rejects_late_replies() -> Result<()> {
+    let (_temp, root, mut state) = fixture()?;
+    let mut model = Explorer { provider: Provider::Extension, ..Explorer::new(root) };
+    model.poll(&mut state);
+    let test = |name: &str| TestId {
+        target: Target::Extension { controller: "local".into(), parents: Arc::default() },
+        name: name.into(),
+    };
+    let mut reply = Report { status: "No result", incomplete: true, ..Report::default() };
+    reply.tests.insert(test("skipped"), Case { status: Status::Skipped, ..Case::default() });
+    model.receive(Action::Selected(vec![test("skipped"), test("missing")]), reply);
+    let (ctx, stored) = sidebar(model);
+    frame(&ctx, &mut state, vec![]);
+    let output = frame(&ctx, &mut state, vec![]);
+    let text = labels(&output);
+    assert!(text.contains(&"0 passed · 0 failed · 1 skipped · 1 missing"), "{text:?}");
+    assert!(text.contains(&"Partial results · runner output truncated"));
+    let mut model = stored.lock().unwrap();
+    for changed in [false, true] {
+        let (cancel, _cancelled) = oneshot::channel();
+        let (tx, result) = oneshot::channel();
+        model.pending =
+            Some(Pending { action: Action::All, changed, result, cancel: Some(cancel) });
+        assert!(model.current_output_run().is_none());
+        assert!(tx.send(Report { status: "Finished", ..Report::default() }).is_ok());
+        if !changed {
+            model.stop();
+        }
+        model.poll(&mut state);
+        assert!(model.current_output_run().is_none());
+        assert_eq!(model.history.len(), 1);
+        assert!(model.pending.is_none());
+    }
+    Ok(())
 }
 
 #[test]
@@ -179,6 +217,7 @@ fn sibling_editor_switch_keeps_history_but_reopening_the_workspace_drops_late_re
     model.poll(&mut state);
     assert_eq!(model.root, sibling);
     assert!(!model.trusted);
+    assert!(model.current_output_run().is_none());
     assert_eq!(model.history.runs[0].root, root);
     model.receive(Action::All, Report { status: "Finished", ..Report::default() });
     assert_eq!(model.history.len(), 2);
@@ -193,6 +232,7 @@ fn sibling_editor_switch_keeps_history_but_reopening_the_workspace_drops_late_re
     model.poll(&mut state);
     assert_eq!(cancelled.try_recv(), Ok(()));
     assert!(model.history.is_empty() && model.pending.is_none());
+    assert!(model.current_output_run().is_none());
     model.receive(Action::All, Report { status: "Finished", ..Report::default() });
     state.workspace_file = Some(root.join("different.code-workspace"));
     model.poll(&mut state);
@@ -290,6 +330,7 @@ fn narrow_sidebar_filters_old_failures_opens_their_line_and_clears_only_history(
     click(&ctx, &mut state, "Clear History");
     let model = stored.lock().unwrap();
     assert!(model.history.is_empty() && !model.history.visible());
+    assert!(model.current_output_run().is_none());
     assert!(!model.trusted && model.pending.is_none());
     assert_eq!(model.output, "Current output");
     assert_eq!(model.tree.failed.as_slice(), std::slice::from_ref(&target));
@@ -318,6 +359,7 @@ fn changing_provider_revokes_trust_and_preserves_searchable_session_results() ->
             model.provider == Provider::Rust && model.history.runs[0].provider == Provider::Python
         );
         assert!(!model.trusted && model.tests.is_empty());
+        assert!(model.current_output_run().is_none());
     }
     click(&ctx, &mut state, "History");
     click(&ctx, &mut state, "Search tests and messages");

@@ -73,11 +73,26 @@ impl History {
         self.view = None;
     }
 
-    pub fn push(&mut self, mut run: Run) {
+    pub fn push(&mut self, mut run: Run) -> u64 {
         self.next_number += 1;
         run.number = self.next_number;
         self.runs.push_front(run);
         self.runs.truncate(MAX_RUNS);
+        self.next_number
+    }
+}
+
+impl Explorer {
+    fn current_output_run(&self) -> Option<&Run> {
+        let run = self.history.runs.front()?;
+        (self.output_run == Some(run.number)
+            && self.pending.is_none()
+            && !self.auto.stale()
+            && self.status == run.status
+            && self.root == run.root
+            && self.provider == run.provider
+            && self.in_container == run.in_container)
+            .then_some(run)
     }
 }
 

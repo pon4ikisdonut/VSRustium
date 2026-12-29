@@ -1,4 +1,4 @@
-use super::{History, Row, Run, Status, VsrAppState, MAX_RUNS};
+use super::{Explorer, History, Row, Run, Status, VsrAppState, MAX_RUNS};
 use crate::state::Overlay;
 use egui::{Label, RichText, ScrollArea, TextEdit, Ui};
 use vsr_core::NotificationLevel;
@@ -12,7 +12,51 @@ pub(super) struct View {
     selected: Option<usize>,
 }
 
+impl Explorer {
+    pub(in crate::testing) fn show_output_run(&mut self, ui: &mut Ui) {
+        let Some(run) = self.current_output_run() else { return };
+        let details = ui.horizontal_wrapped(|ui| {
+            let link = ui
+                .link(format!("Last run #{}", run.number))
+                .on_hover_text("View this run in History, including filtered tests");
+            ui.label(format!("{} · {}", run.kind, run.status));
+            link.clicked()
+        });
+        if run.counts.total() == 0 {
+            ui.weak("No individual test results were reported.");
+        } else {
+            ui.label(run.counts_label());
+            if let (1, [row]) = (run.counts.total(), run.rows.as_slice()) {
+                ui.horizontal(|ui| {
+                    let name = crate::ui::review::text(&row.name);
+                    let label = ui.add(Label::new(format!("Test · {name}")).truncate());
+                    if !row.group.is_empty() {
+                        let group = crate::ui::review::text(&row.group);
+                        if ui.available_width() > 48. {
+                            ui.add(Label::new(RichText::new(group.as_ref()).weak()).truncate());
+                        } else {
+                            label.on_hover_text(group.as_ref());
+                        }
+                    }
+                });
+            }
+        }
+        if run.incomplete {
+            ui.weak("Partial results · runner output truncated");
+        }
+        if details.inner {
+            self.history.open_latest();
+        }
+    }
+}
+
 impl History {
+    fn open_latest(&mut self) {
+        let mut view = View::default();
+        view.filter(&self.runs[0]);
+        self.view = Some(view);
+    }
+
     pub fn toggle(&mut self, ui: &mut Ui) {
         if self.is_empty() {
             return;
@@ -22,9 +66,7 @@ impl History {
                 self.view = None;
             }
         } else if ui.small_button("History").on_hover_text("Review recent test runs").clicked() {
-            let mut view = View::default();
-            view.filter(&self.runs[0]);
-            self.view = Some(view);
+            self.open_latest();
         }
     }
 
@@ -68,6 +110,18 @@ impl History {
 }
 
 impl Run {
+    fn counts_label(&self) -> String {
+        let counts = &self.counts;
+        let mut line = format!(
+            "{} passed · {} failed · {} skipped",
+            counts.passed, counts.failed, counts.skipped
+        );
+        if counts.missing != 0 {
+            line.push_str(&format!(" · {} missing", counts.missing));
+        }
+        line
+    }
+
     pub(super) fn title(&self) -> String {
         format!("Run #{} · {} · {}", self.number, self.finished.format("%H:%M:%S"), self.status)
     }
@@ -95,15 +149,7 @@ impl Run {
             }
         }
         ui.weak(stamp);
-        let counts = &self.counts;
-        let mut line = format!(
-            "{} passed · {} failed · {} skipped",
-            counts.passed, counts.failed, counts.skipped
-        );
-        if counts.missing != 0 {
-            line.push_str(&format!(" · {} missing", counts.missing));
-        }
-        ui.label(line);
+        ui.label(self.counts_label());
         if !self.runner_error.is_empty() {
             ui.weak("Runner output · excerpt");
             ui.add(
@@ -123,7 +169,7 @@ impl Run {
                 "Runner output was truncated. Some results may be missing.",
             );
         }
-        let omitted = counts.total() - self.rows.len();
+        let omitted = self.counts.total() - self.rows.len();
         if omitted != 0 {
             ui.weak(format!(
                 "{omitted} details omitted by history limits. Failures are saved first."

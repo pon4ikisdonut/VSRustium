@@ -266,6 +266,8 @@ struct Explorer {
     output: String,
     lines: Vec<std::ops::Range<usize>>,
     history: history::History,
+    // History survives a change of editor root or runner. Output does not.
+    output_run: Option<u64>,
     pending: Option<Pending>,
     auto: auto::Auto,
     debug_review: Option<debug::Review>,
@@ -427,6 +429,7 @@ impl Explorer {
         debug::discard_stale(self, state);
         self.coverage.poll();
         let Some(mut pending) = self.pending.take() else { return };
+        self.output_run = None;
         if let Action::File(plan) = &pending.action {
             if pending.changed || !plan.current(self, state) {
                 pending.changed = true;
@@ -503,9 +506,8 @@ impl Explorer {
 
     fn receive(&mut self, action: Action, mut report: Report) {
         // Snapshot only this reply, before selected cases merge with the live tree.
-        if let Some(run) = history::Run::capture(self, &action, &report) {
-            self.history.push(run);
-        }
+        self.output_run =
+            history::Run::capture(self, &action, &report).map(|run| self.history.push(run));
         if matches!(action, Action::Coverage(_)) && report.status != "Cancelled" {
             self.coverage.generated(report.coverage.take(), &report.output);
         }
@@ -875,12 +877,24 @@ fn draw(ui: &mut Ui, state: &mut VsrAppState, model: &mut Explorer) -> bool {
     let coverage_source = model.coverage.show(ui, state, &model.root, measuring);
     let height = ((ui.ctx().screen_rect().height() - 330.) * 0.5).clamp(72., 480.);
     if model.live.is_none() {
-        ui.weak(format!(
-            "{} of {} tests · {} failed total",
-            model.tree.matched,
-            model.tests.len(),
-            model.tree.failed.len()
-        ));
+        // Keep this row one line high, including when a reply changes which
+        // tests match while the user is pointing at the tree below.
+        ui.horizontal(|ui| {
+            if model.tree.matched < model.tests.len()
+                && !model.tree.filter.trim().is_empty()
+                && ui.add_enabled(!measuring, Button::new("Clear Filter").small()).clicked()
+            {
+                model.tree.filter.clear();
+                model.tree.refilter(model.provider, &model.tests, None);
+            }
+            let count = format!(
+                "{} of {} tests visible · {} failed total",
+                model.tree.matched,
+                model.tests.len(),
+                model.tree.failed.len()
+            );
+            ui.add(egui::Label::new(egui::RichText::new(count).weak()).truncate());
+        });
     }
     let mut open = ui
         .add_enabled_ui(!measuring, |ui| {
@@ -928,6 +942,8 @@ fn draw(ui: &mut Ui, state: &mut VsrAppState, model: &mut Explorer) -> bool {
     });
     if let Some(live) = &model.live {
         live.output(ui);
+    } else {
+        model.show_output_run(ui);
     }
     ScrollArea::both().id_salt("test-output").max_height(height).show_rows(
         ui,
