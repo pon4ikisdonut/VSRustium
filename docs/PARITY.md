@@ -51,6 +51,10 @@ Use an isolated profile and disposable projects for these checks. [HANDOFF.md](.
 
 ## Checks added after 0.2.3
 
+- From Explorer, open the last file after cancelling the Run menu. Split Down, use Quick Open and save the two groups independently.
+- Select a word with Ctrl+Shift+L, then test Alt+Enter in both Find fields with a regex. Check the same three selections through a reviewed Node command and Undo. The 512-selection limit, a single local host and the lack of arbitrary groups still apply.
+- Run two tests, filter out a failure, open History, rerun failures from the palette and cancel a slow run. Verify execution with test-side markers.
+
 Replace four two-digit values by dragging a column. Type two characters, save and undo once. Compare the restored CRLF bytes and selections. Repeat with `Shift+Alt+I` and a partially selected last line. Stack two editors, save each group separately, drag the divider and rotate them. Exit Zen Mode by mouse and by double Escape, both from a normal window and from full screen. The limit remains two groups with a shared tab bar. Rectangular drags cover visible rows only.
 
 Give two roots the same name and replace a phrase inside the second root’s `src` folder only. Compare the unsaved file against a local branch. Navigate two different-sized changes, pick a different snapshot and verify the current branch and staging area. In an approved Node command, filter a multiple-choice list, accept two identically labeled objects and check that cancelling a second prompt leaves the editor intact.

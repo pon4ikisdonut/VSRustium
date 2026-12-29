@@ -8,6 +8,10 @@ The [20-workflow estimate](docs/PARITY.md) remains **67.5%**. The changes below 
 
 ### Added
 
+- Select whole words or literal selections across a file with Ctrl+Shift+L or Ctrl+F2. Alt+Enter in Find and Replace turns the current matches into selections, including regex matches. Ctrl+D now searches the rope without storing every match.
+- Focus the Explorer tree with Ctrl+Shift+E. Navigate with the arrows, Home, End and Enter, then return to the editor with Escape.
+- Run all tests, rerun the previous selection or its failures and cancel an active run from the Command Palette.
+- Expose multiple selections and a single undoable edit to reviewed local Node commands. Validate UTF-16 positions and the 2 MiB limit on both sides.
 - Stack two editor groups, rotate them, resize the divider and restore the layout on reopening the session. Use Zen Mode to hide the surrounding panels temporarily.
 - Hold Shift+Alt and drag to edit a column. Alt+click toggles a caret. The Selection menu can add cursors above, below or at line ends and copy lines in either direction.
 - Undo a continuous run of typing across multiple selections in one step. Copy Line preserves mixed separators inside the copied block and keeps breakpoints on the original rows.
@@ -72,6 +76,9 @@ The [20-workflow estimate](docs/PARITY.md) remains **67.5%**. The changes below 
 - Review a native tree view before activating its extension. Test Explorer supports tagged Run and Coverage profiles and provisional progress. In multi-root projects it can start a test-only host for the folder of the active file.
 
 ### Improved and fixed
+
+- A new Split Down or Split Right takes keyboard focus. Quick Open keeps the original document in the first group. A short divider drag now survives a move and release in the same frame.
+- Restore Explorer focus after dismissing a title menu with Escape. Prevent Alt shortcuts on X11 from inserting the shortcut letter in Find, Replace or the current document.
 
 - Skip shadowed shortcut rules when duplicating a profile or exporting shortcuts. A rule hidden by an excluded command must not become active in the destination.
 - Keep Cargo test links and exact file selection when Cargo reports a different spelling of the same workspace path on Windows or a directory alias on Unix.

@@ -133,15 +133,25 @@ Select text and jump elsewhere in the file with `Ctrl+G`. Use `Alt+Left` to rest
 
 Place a single cursor on or just after a bracket and press `Ctrl+Shift+\` for **Go to Bracket**. **Selection → Select to Bracket** includes both brackets. A bracket under the cursor takes priority over one immediately before it. The commands use the same matching rules as the editor highlight.
 
+#### Navigate Explorer with the keyboard
+
+Press `Ctrl+Shift+E` to focus an open folder’s tree. Up and Down step through visible entries. Right expands a folder or moves to its first child. Left collapses it or moves up a level. Home and End go to the ends of the tree. Enter opens a file or toggles a folder. Escape returns to the editor. Cancelling a top menu with Escape leaves the tree selection in place.
+
 #### Two editor groups and Zen Mode
 
-Use **View → Editor Layout → Split Down** for stacked panes or **Split Right** for columns. Drag the divider to resize the panes. Double-click it to return to an equal split. With the editor focused, press `Shift+Alt+0` (`Cmd+Alt+0` on Mac) to rotate the pair. If both panes cannot fit, the focused one stays visible until there is room again.
+Use **View → Editor Layout → Split Down** for stacked panes or **Split Right** for columns. A new group takes focus. Use `Ctrl+P` to open a second file there. Drag the divider to resize the panes. Double-click it to return to an equal split. With the editor focused, press `Shift+Alt+0` (`Cmd+Alt+0` on Mac) to rotate the pair. If both panes cannot fit, the focused one stays visible until there is room again.
 
 Press `Ctrl+1` for the left or upper editor and `Ctrl+2` for the right or lower editor. Use `Ctrl+P` to open a file in that group. The two groups share a tab strip. Two views of one document also share its cursors, scrolling and Undo history. Other documents keep independent edits.
 
 Choose **View → Appearance → Zen Mode** or press `Ctrl+K` then `Z` (`Cmd+K` then `Z` on Mac). The window requests full screen and hides the sidebar, activity bar, bottom panel, status bar and minimap. You can reopen the sidebar or panel temporarily. Choose **Exit Zen Mode**, repeat the shortcut, or press Escape twice in the editor after dismissing any active controls. The original panels return. A manual F11 change takes precedence over automatic full-screen restoration.
 
 ![Two Rust files stacked in Zen Mode with the exit control and shared tab strip](docs/stacked-zen.png)
+
+#### Select matching text
+
+- Put one caret on `total` and press `Ctrl+Shift+L` or `Ctrl+F2`. On macOS use `Cmd+Shift+L` or `Cmd+F2`. This selects complete, case-sensitive words in the current document, skipping `totalCount` and `Total`. Start with an explicit selection to match its exact text inside longer words. `Ctrl+D` adds one occurrence at a time.
+- In Find or Replace, use `Alt+C` for case, `Alt+W` for whole words and `Alt+R` for regular expressions. Press `Alt+Enter` in either field to select the matches and return to the editor. The replacement field stays unused. Type once or invoke a command. A single Undo restores the previous text and selections.
+- Work with up to 512 selections. Select All Occurrences scans documents up to 16 MiB. Literal selections for these commands can span lines and contain up to 65,536 characters. A rejected selection leaves the previous cursors intact.
 
 #### Edit several rows at once
 
@@ -294,6 +304,8 @@ Use one to six patterns. Capture the file, line and message once each across the
 
 #### Review and run tests
 
+Use the Command Palette for **Testing: Run All Tests**, **Rerun Last Run**, **Rerun Failed Tests** and **Cancel Test Run**. Choose and trust the folder and provider in Test Explorer first. The rerun commands use the live profile and its previous results, even with History open or a filter hiding failures. After source changes, run Discover again.
+
 - Enter `@failed` in **Filter tests** to see failures. Combine a status and a name with `@failed login`. Use `@failed @skipped` for either outcome or `!@skipped` to hide skipped tests. Other filters include `@passed`, `@ready`, `@missing` and, for live adapters, `@queued` and `@running`. Escape a literal name with `\@failed`. The filter changes the tree only. Check **Output** for the last run and its counts even when every result is hidden. **Clear Filter** restores the tree without repeating the run. **Run All** and **Rerun Failed** include hidden tests.
 - Select **Python · pytest** or **Python · unittest** in Testing. **Python definitions** lists matching definitions from saved files without importing modules. Open a row to inspect the source. When ready, approve the folder and use **Discover** for runtime IDs, parameterized tests and runner-specific rules.
 - For **Rust · Cargo**, approve the folder and use **Discover**. In a saved file, place one cursor on a conventional `#[test]` and choose **Testing: Run Test at Cursor**. **Run File** uses the discovered tests in that source file. Both actions keep the exact Cargo package, target and module names even with a tree filter active. Test discovery can compile project code. Save changes and discover again after editing sources or the manifest. These actions work with the standard Rust test harness for a library, binary or integration test. Doctests, generated functions and ambiguous module paths are outside this selection mode.
@@ -306,6 +318,12 @@ Use one to six patterns. Capture the file, line and message once each across the
 - In a single local folder, an installed extension can offer **Check Cargo.toml…** for `workspaceContains:Cargo.toml`. Review the matched file, root, profile and extension before **Trust and Activate**. Automatic activation, globs and container paths are excluded.
 
 ![Test Explorer lists four Python definitions before the folder is trusted](docs/python-preview.png)
+
+#### Edit selections from a local extension
+
+A reviewed CommonJS command can read up to 512 entries in `vscode.window.activeTextEditor.selections` and submit up to 512 changes in a single edit. The first entry is `selection`. Activation receives only the primary selection. Commands see unsaved text, so check the package before choosing **Trust and Run Command**.
+
+Offsets use UTF-16. Overlapping changes, split surrogate pairs and positions inside CRLF reject the batch. The document, replacement text and resulting content each have a 2 MiB limit. Switching documents or changing the selections while a request is pending can invalidate the result. A successful edit is undoable and still needs Save.
 
 #### Review extension choices
 

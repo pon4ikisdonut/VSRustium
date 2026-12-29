@@ -115,6 +115,11 @@ The goal is a fast native Rust editor for everyday use with familiar VS Code wor
 
 ## P2 — Daily use and remaining parity
 
+- [x] **Find** — select all literal occurrences or the active Find results. Exercise Unicode, zero-width matches, overlaps, CRLF, 512 cursors and a search completing after the query changes.
+- [x] **Explorer** — navigate visible rows, restore focus after a menu closes and refuse a stale selection. Test a short drag and immediate Quick Open in a new editor group.
+- [x] **Testing** — dispatch Run All, Rerun Last Run, Rerun Failed and Cancel via the palette. Check the live profile with filtered rows and History open.
+- [x] **Extension host** — read all selections in an explicit command. Check rejected offsets, size accounting, stale replies and a single Undo.
+
 - [x] **Editor** — navigate and select bracket pairs. Test crossed delimiters, Unicode, folded rows and a late match for an edited document.
 - [x] **Editor** — undo a continuous replacement in one step and measure grouping separately from typing and rendering.
 - [x] **Navigation** — share Back and Forward history across the toolbar, palette, menu and keyboard. Restore selections on unchanged versions and skip closed tabs.

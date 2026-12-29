@@ -10,6 +10,10 @@ The maintainer's [second dev series](https://github.com/pon4ikisdonut/VSRustium/
 
 ### Regression checks for the current development branch
 
+- **Keyboard navigation.** Open a folder with at least 60 files in a 440 × 302 window. Use Ctrl+Shift+E, Home, Right and End. Dismiss a top menu with Escape and press Enter to open the focused file. Split Down, open another file with Quick Open and edit both panes. Verify the file path on each save and drag the divider a short distance before rotating the split.
+- **Occurrences.** Use Ctrl+Shift+L on `delta` next to `pre_delta`, `δelta` and emoji. Run the bundled test fixture’s **Uppercase Selections and Mark Carets** in a disposable folder. Save, undo and compare the original CRLF bytes. Repeat in Find and Replace with `d.lta`, Alt+R, Alt+C, Alt+W and Alt+Enter on X11. Check that the letters used for the shortcuts never reach the query or the editor.
+- **Test commands.** Run two local unittest cases, one failing. Filter to `@passed`, open History, fix the failure and rerun failed tests. Check a marker from each test, repeat the last run and cancel a slow run before it can write its final marker.
+
 - **Zen Mode.** Use a real window manager for the full-screen check. Enter with Ctrl+K then Z, open Find, press Escape once and check that Zen stays on. Use Ctrl+B, return to the editor and press Escape twice. Verify the original size, panels and draft. Repeat starting in F11 full screen and leave with the mouse. Check a manual F11 change, IME, completion, drag cancellation and keybinding overrides.
 - **Two groups.** Stack two unsaved documents with Split Down. Resize, rotate and switch between them. Press Ctrl+Q with the lower editor active in Zen, restart with the same profile and check the split axis, ratio, both drafts and focus. Test Save with Ctrl+1 and Ctrl+2. Double-click the divider, then resize below the minimum and back. A second view on the same document shares caret and scroll state.
 - **Multiple cursors.** Check Shift+Alt+drag across unequal rows, an empty line, a tab, a wrapped line and non-ASCII text. Cancel mid-drag and check the old selections. Type one word over a column and verify one Undo and one Redo on CRLF. Exercise `insert_cursor`, `column`, `copy_lines` and the 512-cursor limit. On Linux, Shift+Alt+Down adds a cursor and copying uses Ctrl+Shift+Alt+Down.
@@ -58,6 +62,12 @@ The maintainer's [second dev series](https://github.com/pon4ikisdonut/VSRustium/
 - **Shell and debugging.** Test interrupt with an empty selection and copy with a selection. On Unix kill a terminal with an unsubmitted command. The write handle must close without injecting input. In the parallel task fixture, cancel while a child waits for input. Retry and verify the parent runs once. A DAP adapter and its launch each get a separate 30-second startup budget. The ignored `cold_initialize_outlasts` and `cold_launch_outlasts` tests each exercise an 11-second delay.
 - **Notebook.** Run a reviewed Python batch in a fresh kernel. Let a second cell use a variable from the first and force an exception before a final sentinel. Apply the completed responses once. `notebook/output_edits.rs` limits each edit to output fields and execution counts. Check unknown metadata, selections, breakpoint positions and byte-exact Undo on CRLF.
 - **Git and settings.** Open the cached branch picker from both entry points. Cancel once, then track a remote branch without fetching. Check the upstream, worktree and open documents. Repeat with an unsaved file. For shortcut sync review selected rules in two disposable profiles and try importing a conflict and a clipboard chord.
+
+### Validation of keyboard navigation, occurrences and test commands
+
+[The code through d6d3a88](https://github.com/pon4ikisdonut/VSRustium/compare/345b7d2...d6d3a88) passed 1,487 Windows GNU and 1,555 Debian 12 WSL2 Rust tests, strict Clippy and the two opt-in timing tests on both hosts. Checked Rust 1.91 on Linux. The release executables reported 160 and 161 commands, respectively. All 20 CLI checks passed on each host. Verified X11, native Wayland under Weston, saving and undoing over SSHFS, recovery after unmount, Open VSX and the live GitHub release metadata for 0.2.3.
+
+On X11 the local Node command changed exactly three words. The file stayed untouched until Save and Undo restored the original bytes. Alt+Enter selected three whole-word regex matches from each Find field. The short divider drag moved it from y=403 to y=451. The unittest fixture showed only the failed case ran on both retries. The cancelled process left no final marker after its original deadline.
 
 ### Validation of Zen Mode, stacked groups and column editing
 
