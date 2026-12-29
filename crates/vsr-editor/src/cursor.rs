@@ -646,55 +646,7 @@ pub fn build_move_lines_up_ops(
     buffer: &TextBuffer,
     cursors: &[Cursor],
 ) -> Option<(Vec<EditOp>, Vec<Cursor>)> {
-    let ranges = selected_line_ranges(buffer, cursors);
-    let movable: Vec<(usize, usize)> = ranges.into_iter().filter(|&(start, _)| start > 0).collect();
-    if movable.is_empty() {
-        return None;
-    }
-
-    let ending = buffer.line_ending().as_str();
-    let ending_len = ending.chars().count();
-    let mut ops = Vec::with_capacity(movable.len());
-    let mut moved_info: Vec<(usize, usize, usize)> = Vec::with_capacity(movable.len());
-
-    // Process from bottom to top so earlier line indices remain untouched.
-    for &(start_line, end_line) in movable.iter().rev() {
-        let prev_line = start_line - 1;
-        let prev_text = buffer.line_content(prev_line);
-        let mut moved: Vec<String> =
-            (start_line..=end_line).map(|l| buffer.line_content(l)).collect();
-        moved.push(prev_text.clone());
-
-        let replace_start = buffer.line_to_char(prev_line);
-        let replace_end = buffer.line_to_char(end_line) + buffer.line_len_chars(end_line);
-        let old_text = buffer.slice_chars(replace_start, replace_end);
-        let new_text = moved.join(ending);
-        let shift = prev_text.chars().count() + ending_len;
-
-        ops.push(EditOp::new(replace_start, old_text, new_text));
-        moved_info.push((start_line, end_line, shift));
-    }
-
-    let shift_pos = |char_idx: usize| -> usize {
-        let line = buffer.char_to_line(char_idx);
-        for &(s, e, shift) in &moved_info {
-            if line >= s && line <= e {
-                return char_idx.saturating_sub(shift);
-            }
-        }
-        char_idx
-    };
-
-    let new_cursors = cursors
-        .iter()
-        .map(|c| Cursor {
-            anchor: shift_pos(c.anchor),
-            head: shift_pos(c.head),
-            preferred_col: c.preferred_col,
-        })
-        .collect();
-
-    Some((ops, new_cursors))
+    build_move_lines_ops(buffer, cursors, true)
 }
 
 /// Builds a reverse-ordered batch of ops swapping every disjoint selected line
@@ -703,59 +655,56 @@ pub fn build_move_lines_down_ops(
     buffer: &TextBuffer,
     cursors: &[Cursor],
 ) -> Option<(Vec<EditOp>, Vec<Cursor>)> {
-    let total_lines = buffer.len_lines();
-    let ranges = selected_line_ranges(buffer, cursors);
-    let movable: Vec<(usize, usize)> =
-        ranges.into_iter().filter(|&(_, end)| end + 1 < total_lines).collect();
-    if movable.is_empty() {
-        return None;
-    }
+    build_move_lines_ops(buffer, cursors, false)
+}
 
-    let ending = buffer.line_ending().as_str();
-    let ending_len = ending.chars().count();
-    let mut ops = Vec::with_capacity(movable.len());
-    let mut moved_info: Vec<(usize, usize, usize)> = Vec::with_capacity(movable.len());
-
-    // Process from bottom to top so earlier line indices remain untouched.
-    for &(start_line, end_line) in movable.iter().rev() {
-        let next_line = end_line + 1;
-        let next_text = buffer.line_content(next_line);
-        let mut moved: Vec<String> = Vec::with_capacity(end_line - start_line + 2);
-        moved.push(next_text.clone());
-        for l in start_line..=end_line {
-            moved.push(buffer.line_content(l));
+fn build_move_lines_ops(
+    buffer: &TextBuffer,
+    cursors: &[Cursor],
+    up: bool,
+) -> Option<(Vec<EditOp>, Vec<Cursor>)> {
+    let mut ops = Vec::new();
+    let mut moved = cursors.to_vec();
+    for (start, end) in selected_line_ranges(buffer, cursors).into_iter().rev() {
+        let (first, middle, last) = if up && start > 0 {
+            (start - 1, start, end)
+        } else if !up && end + 1 < buffer.len_lines() {
+            (start, end + 1, end + 1)
+        } else {
+            continue;
+        };
+        let left = buffer.line_to_char(first);
+        let right = buffer.line_to_char(middle);
+        let limit = buffer.line_to_char(last) + buffer.line_len_chars_with_ending(last);
+        let mut replacement = buffer.slice_chars(right, limit);
+        let mut new_left = left + limit - right;
+        if last + 1 == buffer.len_lines() {
+            // The unterminated final line needs the separator from the left block.
+            let separator = buffer.line_to_char(middle - 1) + buffer.line_len_chars(middle - 1);
+            replacement.push_str(&buffer.slice_chars(separator, right));
+            new_left += right - separator;
+            replacement.push_str(&buffer.slice_chars(left, separator));
+        } else {
+            replacement.push_str(&buffer.slice_chars(left, right));
         }
+        ops.push(EditOp::new(left, buffer.slice_chars(left, limit), replacement));
 
-        let replace_start = buffer.line_to_char(start_line);
-        let replace_end = buffer.line_to_char(next_line) + buffer.line_len_chars(next_line);
-        let old_text = buffer.slice_chars(replace_start, replace_end);
-        let new_text = moved.join(ending);
-        let shift = next_text.chars().count() + ending_len;
-
-        ops.push(EditOp::new(replace_start, old_text, new_text));
-        moved_info.push((start_line, end_line, shift));
-    }
-
-    let shift_pos = |char_idx: usize| -> usize {
-        let line = buffer.char_to_line(char_idx);
-        for &(s, e, shift) in &moved_info {
-            if line >= s && line <= e {
-                return char_idx + shift;
+        for (cursor, dest) in cursors.iter().zip(&mut moved) {
+            if (start..=end).contains(&buffer.char_to_line(cursor.start())) {
+                // Move both ends together, including an exclusive end on the next row.
+                let shift = |p: usize| {
+                    if up {
+                        p - (right - left)
+                    } else {
+                        (p + (new_left - left)).min(limit)
+                    }
+                };
+                dest.anchor = shift(cursor.anchor);
+                dest.head = shift(cursor.head);
             }
         }
-        char_idx
-    };
-
-    let new_cursors = cursors
-        .iter()
-        .map(|c| Cursor {
-            anchor: shift_pos(c.anchor),
-            head: shift_pos(c.head),
-            preferred_col: c.preferred_col,
-        })
-        .collect();
-
-    Some((ops, new_cursors))
+    }
+    (!ops.is_empty()).then_some((ops, moved))
 }
 
 /// Builds reverse-ordered ops deleting all lines covered by `cursors`.

@@ -580,6 +580,46 @@ fn document_bytes_bom_crlf_and_diagnostics() {
 }
 
 #[test]
+fn moving_whole_lines_keeps_selection_direction_and_mixed_endings() {
+    let original = "a\r\nβb\ncc\r\nz";
+    for reversed in [false, true] {
+        for up in [false, true] {
+            let mut doc =
+                EditorDocument::from_text(DocumentId::new(1), None, LanguageId::Rust, original);
+            doc.set_cursor_position(Position::new(1, 0));
+            doc.select_line();
+            if reversed {
+                let c = doc.primary_cursor();
+                doc.cursors = vec![Cursor::selection(c.head, c.anchor)];
+            }
+            if up {
+                assert!(doc.move_lines_up());
+                assert_eq!(doc.buffer.text(), "βb\na\r\ncc\r\nz");
+            } else {
+                assert!(doc.move_lines_down());
+                assert_eq!(doc.buffer.text(), "a\r\ncc\r\nβb\nz");
+            }
+            assert_eq!(doc.primary_cursor().selected_text(&doc.buffer), "βb\n");
+            assert_eq!(doc.primary_cursor().is_reversed(), reversed);
+            assert!(doc.undo());
+            assert_eq!(doc.buffer.text(), original);
+        }
+    }
+}
+
+#[test]
+fn moving_whole_line_to_unterminated_eof_keeps_separator_and_valid_selection() {
+    let mut doc =
+        EditorDocument::from_text(DocumentId::new(1), None, LanguageId::Rust, "α\nβ\r\nz");
+    doc.set_cursor_position(Position::new(1, 0));
+    doc.select_line();
+    assert!(doc.move_lines_down());
+    assert_eq!(doc.buffer.text(), "α\nz\r\nβ");
+    assert_eq!(doc.primary_cursor().selected_text(&doc.buffer), "β");
+    assert_eq!(doc.primary_cursor().end(), doc.buffer.len_chars());
+}
+
+#[test]
 fn phase2_line_actions_and_disjoint_multi_cursor_move() {
     use vsr_editor::CaseTransform;
 

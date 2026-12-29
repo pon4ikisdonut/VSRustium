@@ -769,12 +769,19 @@ impl EditorDocument {
     }
 
     fn apply_move(&mut self, ops: Vec<EditOp>, cursors: Vec<Cursor>, up: bool) {
-        let changes = ops
-            .iter()
-            .map(|op| {
-                let first = self.buffer.char_to_line(op.start_char);
-                let last = self.buffer.char_to_line(op.start_char + op.old_text.chars().count());
-                RowChange::Rotate { first, last, up }
+        let changes = selected_line_ranges(&self.buffer, &self.cursors)
+            .into_iter()
+            .rev()
+            .filter_map(|(start, end)| {
+                if up {
+                    Some(RowChange::Rotate { first: start.checked_sub(1)?, last: end, up })
+                } else {
+                    (end + 1 < self.buffer.len_lines()).then_some(RowChange::Rotate {
+                        first: start,
+                        last: end + 1,
+                        up,
+                    })
+                }
             })
             .collect();
         self.apply_with_rows(ops, cursors, EditGroup::Command, Some(changes));
