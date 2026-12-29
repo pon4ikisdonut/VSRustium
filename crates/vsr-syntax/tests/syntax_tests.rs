@@ -160,6 +160,21 @@ fn viewport_range_restricts_returned_spans() {
 }
 
 #[test]
+fn markdown_unclosed_links_preserve_other_inline_spans() {
+    let text = "[first] [[ draft [notes `café`\n[next]";
+    let spans = vsr_syntax::lex_highlight_range(LanguageId::Markdown, text, 0, text.len());
+    let tokens: Vec<_> = spans.iter().map(|s| (&text[s.byte_start..s.byte_end], s.kind)).collect();
+    assert_eq!(
+        tokens,
+        [
+            ("[first]", HighlightKind::Namespace),
+            ("`café`", HighlightKind::String),
+            ("[next]", HighlightKind::Namespace),
+        ]
+    );
+}
+
+#[test]
 fn lexical_fallback_highlights_yaml_sql_shell_markdown_cpp() {
     let mut hl = SyntaxHighlighter::new();
 

@@ -323,6 +323,7 @@ fn lex_markdown(text: &str, start: usize, end: usize) -> Vec<HighlightSpan> {
 fn lex_markdown_inline(spans: &mut Vec<HighlightSpan>, base: usize, line: &str) {
     let bytes = line.as_bytes();
     let mut i = 0usize;
+    let mut may_close_bracket = true;
     while i < bytes.len() {
         if bytes[i] == b'`' {
             if let Some(close) = bytes[i + 1..].iter().position(|&b| b == b'`') {
@@ -332,13 +333,15 @@ fn lex_markdown_inline(spans: &mut Vec<HighlightSpan>, base: usize, line: &str) 
                 continue;
             }
         }
-        if bytes[i] == b'[' {
+        if bytes[i] == b'[' && may_close_bracket {
             if let Some(close) = bytes[i + 1..].iter().position(|&b| b == b']') {
                 let mid = i + 1 + close;
                 push_span(spans, base + i, base + mid + 1, HighlightKind::Namespace);
                 i = mid + 1;
                 continue;
             }
+            // The remaining suffix contains no closing bracket.
+            may_close_bracket = false;
         }
         i += line[i..].chars().next().map_or(1, char::len_utf8);
     }
