@@ -97,6 +97,69 @@ fn inlay_dynamic_registration_filters_files_and_discards_late_results_after_id_r
 }
 
 #[test]
+fn inlay_named_static_id_can_be_retired_and_reused_without_reviving_cached_hints() {
+    let (_temp, mut state, a, _) = workspace();
+    let client = attach_mock_server(&mut state, &a, "inlay-named");
+    let runtime = Arc::clone(&state.runtime);
+    let ctx = egui::Context::default();
+    let call = |method, params| {
+        runtime.block_on(client.request(method, params, Duration::from_secs(3))).unwrap()
+    };
+    let register = |language| {
+        let mut request = registration(language);
+        let entry = &mut request["params"]["registrations"][0];
+        entry["id"] = json!("initial");
+        entry["registerOptions"]["id"] = json!("initial");
+        call("test/inlayCapability", request)
+    };
+    let remove = |key: &str| {
+        call(
+            "test/inlayCapability",
+            json!({"method":"client/unregisterCapability","params":{
+                (key):[{"id":"initial","method":"textDocument/inlayHint"}]
+            }}),
+        )
+    };
+    assert!(client.supports_inlay_hints_for_file(LanguageId::PlainText));
+    assert!(!client.supports_inlay_hints_for_file(LanguageId::Rust));
+    wait_until(|| {
+        poll(&mut state, &ctx, 0..1, true);
+        call("test/count", json!({})) == json!(1)
+    });
+    assert_eq!(call("test/inlayRelease", json!({})), json!(1));
+    wait_until(|| poll(&mut state, &ctx, 0..1, true).at(0).is_some());
+    assert_eq!(register("rust")["error"]["code"], -32602);
+    assert_eq!(client.inlay_revision(), 0);
+    assert_eq!(poll(&mut state, &ctx, 0..1, true).at(0).unwrap().text, "hello: Old");
+
+    let accepted = |response: serde_json::Value| {
+        assert_eq!(response.get("result"), Some(&serde_json::Value::Null), "{response}");
+    };
+    accepted(remove("unregisterations"));
+    assert!(poll(&mut state, &ctx, 0..1, true).at(0).is_none());
+    assert_eq!(remove("unregistrations")["error"]["code"], -32602);
+    assert_eq!(client.inlay_revision(), 1);
+    accepted(register("rust"));
+    assert!(client.supports_inlay_hints_for_file(LanguageId::Rust));
+    assert!(!client.supports_inlay_hints_for_file(LanguageId::PlainText));
+    assert!(poll(&mut state, &ctx, 0..1, true).at(0).is_none());
+    assert_eq!(call("test/count", json!({})), json!(1));
+
+    accepted(remove("unregistrations"));
+    accepted(register("plaintext"));
+    assert!(!client.supports_inlay_hints_for_file(LanguageId::Rust));
+    assert_eq!(client.inlay_revision(), 4);
+    wait_until(|| {
+        let hints = poll(&mut state, &ctx, 0..1, true);
+        let Some(row) = hints.at(0) else { return false };
+        assert_eq!(row.text, "hello: New");
+        true
+    });
+    assert_eq!(call("test/count", json!({})), json!(2));
+    state.lsp_host.shutdown_all();
+}
+
+#[test]
 fn inlay_dynamic_capabilities_cannot_override_encoding_or_a_static_provider() {
     for mode in ["inlay", "inlay-utf8"] {
         let (_temp, mut state, a, _) = workspace();

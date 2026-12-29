@@ -334,6 +334,9 @@ while True:
             assert caps['textDocument']['inlayHint'] == dict(dynamicRegistration=True)
             provider = dict(textDocumentSync=1)
             if mode != 'inlay-dynamic': provider['inlayHintProvider'] = {}
+            if mode == 'inlay-named':
+                provider['inlayHintProvider'] = dict(
+                    id='initial', documentSelector=[dict(language='plaintext', scheme='file')])
             if mode == 'inlay-utf8': provider['positionEncoding'] = 'utf-8'
             send(id=msg['id'], result=dict(capabilities=provider))
             continue

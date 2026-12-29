@@ -93,6 +93,8 @@ struct Registration<'a> {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Options<'a> {
+    #[serde(default, deserialize_with = "present")]
+    id: Option<String>,
     #[serde(borrow, rename = "documentSelector")]
     selector: &'a RawValue,
     #[serde(default, rename = "resolveProvider")]
@@ -102,6 +104,10 @@ struct Options<'a> {
 }
 
 type Registry = BTreeMap<String, Selector>;
+
+fn valid_id(id: &str) -> bool {
+    (1..=256).contains(&id.len())
+}
 
 fn batch(add: bool, raw: &str) -> Option<Registry> {
     #[derive(Deserialize)]
@@ -131,11 +137,17 @@ fn batch(add: bool, raw: &str) -> Option<Registry> {
     let mut changes = Registry::new();
     for entry in entries {
         let Registration { id, method, options } = object(entry.get())?;
-        if method != METHOD || !(1..=256).contains(&id.len()) || options.is_some() != add {
+        if method != METHOD || !valid_id(&id) || options.is_some() != add {
             return None;
         }
         let selector = match options {
-            Some(raw) => Selector::parse(object::<Options>(raw.get())?.selector.get())?,
+            Some(raw) => {
+                let options = object::<Options>(raw.get())?;
+                if options.id.as_ref().is_some_and(|inner| inner != &id) {
+                    return None;
+                }
+                Selector::parse(options.selector.get())?
+            }
             None => Selector::default(),
         };
         if changes.insert(id, selector).is_some() {
@@ -147,32 +159,41 @@ fn batch(add: bool, raw: &str) -> Option<Registry> {
 
 #[derive(Default)]
 pub(in crate::client) struct Providers {
-    fixed: Option<Selector>,
-    dynamic: RwLock<Registry>,
+    anonymous: Option<Selector>,
+    named: RwLock<Registry>,
 }
 
 impl Providers {
     pub(in crate::client) fn new(result: &Value) -> Self {
+        if !super::supported(result) {
+            return Self::default();
+        }
         let provider = &result["capabilities"]["inlayHintProvider"];
-        let fixed = if super::supported(result) {
-            match provider.get("documentSelector") {
-                None | Some(Value::Null) => Some(Selector::default()),
-                Some(Value::Array(filters))
-                    if filters.len() <= MAX_FILTERS && filters.iter().all(Value::is_object) =>
-                {
-                    Selector::collect(filters.iter().map(|f| Filter::deserialize(f).ok()))
-                }
-                _ => None,
+        let selector = match provider.get("documentSelector") {
+            None | Some(Value::Null) => Some(Selector::default()),
+            Some(Value::Array(filters))
+                if filters.len() <= MAX_FILTERS && filters.iter().all(Value::is_object) =>
+            {
+                Selector::collect(filters.iter().map(|f| Filter::deserialize(f).ok()))
             }
-        } else {
-            None
+            _ => None,
         };
-        Self { fixed, ..Self::default() }
+        let Some(selector) = selector else { return Self::default() };
+        // StaticRegistrationOptions.id is revocable in the same namespace
+        // as later registrations. A malformed ID must not become permanent.
+        match provider.get("id") {
+            None => Self { anonymous: Some(selector), ..Self::default() },
+            Some(Value::String(id)) if valid_id(id) => Self {
+                named: RwLock::new(Registry::from([(id.clone(), selector)])),
+                ..Self::default()
+            },
+            _ => Self::default(),
+        }
     }
 
     pub(super) fn matches(&self, language: Option<&str>) -> bool {
-        self.fixed.as_ref().is_some_and(|s| s.matches(language))
-            || self.dynamic.read().is_ok_and(|map| map.values().any(|s| s.matches(language)))
+        self.anonymous.as_ref().is_some_and(|s| s.matches(language))
+            || self.named.read().is_ok_and(|map| map.values().any(|s| s.matches(language)))
     }
 
     pub(in crate::client) fn update(
@@ -186,7 +207,7 @@ impl Providers {
         // Validate the entire batch before changing any ID. Publish the new
         // revision with the registry change, including removal of the last ID.
         refresh.send_if_modified(|revision| {
-            let Ok(mut current) = self.dynamic.write() else { return false };
+            let Ok(mut current) = self.named.write() else { return false };
             if (add && current.len() + changes.len() > MAX_PROVIDERS)
                 || changes.keys().any(|id| current.contains_key(id) == add)
             {
@@ -236,6 +257,41 @@ mod tests {
         assert!(!fixed.matches(None) && !fixed.matches(Some("typescript")));
         let many = vec![json!({"language":"rust"}); MAX_FILTERS + 1];
         assert!(Selector::parse(&json!(many).to_string()).is_none());
+    }
+
+    #[test]
+    fn inlay_registration_ids_are_shared_bounded_and_validated_before_commit() {
+        let initialized = |id: Value| {
+            Providers::new(&json!({"capabilities":{"inlayHintProvider":{
+                "id":id, "documentSelector":[{"language":"rust"}]
+            }}}))
+        };
+        let providers = initialized(json!("initial"));
+        let (refresh, revision) = watch::channel(0);
+        let register = |entries: Value| {
+            let raw = to_raw_value(&json!({"registrations":entries})).unwrap();
+            providers.update("client/registerCapability", Some(&raw), &refresh)
+        };
+        let first = add("first", json!([{"language":"plaintext"}]));
+        let mut second = add("second", json!([{"language":"python"}]));
+        for invalid in [Value::Null, json!(1), json!([]), json!(""), json!("x".repeat(257))] {
+            assert!(!initialized(invalid.clone()).matches(Some("rust")));
+            second["registerOptions"]["id"] = invalid;
+            assert!(!register(json!([first, second])));
+        }
+        second["registerOptions"]["id"] = json!("different");
+        assert!(!register(json!([first, second])));
+        assert!(!register(json!([first, add("initial", Value::Null)])));
+        assert_eq!(*revision.borrow(), 0);
+        assert!(providers.matches(Some("rust")) && !providers.matches(Some("plaintext")));
+
+        second["registerOptions"]["id"] = json!("second");
+        assert!(register(json!([first, second])));
+        assert!(providers.matches(Some("python")) && providers.matches(Some("plaintext")));
+        let rest: Vec<_> = (3..MAX_PROVIDERS).map(|i| add(&i.to_string(), Value::Null)).collect();
+        assert!(register(json!(rest)));
+        assert!(!register(json!([add("overflow", Value::Null)])));
+        assert_eq!(*revision.borrow(), 2);
     }
 
     #[test]
