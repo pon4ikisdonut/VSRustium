@@ -346,6 +346,39 @@ fn tracking_picker_rechecks_unsaved_editors_preserves_drafts_and_switches_exactl
     Ok(())
 }
 
+// A file watcher may see Git's new HEAD before the branch worker finishes
+// its post-check and the UI receives GitBranch. Only the matching reply
+// retires the reviewed ticket. Keep the final draft assertions independent.
+fn creation_processed(app: &VsrAppState, name: &str) -> bool {
+    app.git.current.snapshot.status.branch.as_deref() == Some(name)
+        && app.git.current.branch.ticket.is_none()
+}
+
+#[test]
+fn branch_creation_waits_for_its_reply_after_an_early_status_refresh() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let (mut app, ctx, a, _) = setup(tmp.path())?;
+    let name = "feature/early";
+    prepare(&mut app, &ctx, name);
+    let draft = &mut app.git.current.branch;
+    let plan = draft.review.take().unwrap();
+    let ticket = Arc::downgrade(draft.ticket.as_ref().unwrap());
+    app.overlay = Overlay::None;
+    // Force the observable ordering without a clock delay or a mock Git.
+    app.runtime.block_on(plan.create(|| true))?;
+    app.refresh_git(Some(&a));
+    wait(&mut app, |s| s.git.current.snapshot.status.branch.as_deref() == Some(name));
+    assert_eq!(app.git.current.branch.name, name);
+    assert!(!creation_processed(&app, name));
+    let reply =
+        Reply { session: app.git.session(), ticket, result: Ok(plan), created: true, ready: None };
+    app.async_tx.send(AsyncMessage::GitBranch(Box::new(reply))).unwrap();
+    wait(&mut app, |s| creation_processed(s, name));
+    assert!(app.git.current.branch.name.is_empty());
+    assert_eq!(git(&a, &["branch", "--show-current"]), name);
+    Ok(())
+}
+
 #[test]
 fn picker_and_palette_keep_drafts_and_require_explicit_confirmation() -> Result<()> {
     let tmp = tempfile::tempdir()?;
@@ -399,7 +432,7 @@ fn picker_and_palette_keep_drafts_and_require_explicit_confirmation() -> Result<
     wait(&mut app, |s| !s.git.current.branch.checking);
     click(&mut app, &ctx, "Create and Switch");
     assert_eq!(app.overlay, Overlay::None);
-    wait(&mut app, |s| s.git.current.snapshot.status.branch.as_deref() == Some("feature/δοκιμή"));
+    wait(&mut app, |s| creation_processed(s, "feature/δοκιμή"));
     assert_eq!(git(&a, &["rev-parse", "HEAD"]), head);
     assert_eq!(git(&a, &["show", ":note.txt"]), "staged");
     assert_eq!(fs::read_to_string(path)?, "work\n");
