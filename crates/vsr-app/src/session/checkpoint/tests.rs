@@ -30,6 +30,32 @@ fn wait(state: &VsrAppState) -> Result<u64> {
 }
 
 #[test]
+fn handing_off_an_in_flight_checkpoint_preserves_the_newer_live_editor() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let mut live = window(temp.path())?;
+    begin(&mut live);
+    let id = live.new_untitled_tab();
+    live.active_doc_mut().unwrap().insert_text("earlier");
+    start(&live, &egui::Context::default(), fingerprint(&live))?;
+    live.active_doc_mut().unwrap().insert_text(" and later");
+    live.set_tab_pinned(id, true);
+    let before = live.tabs.len();
+
+    // Drop joins the writer before the same window reacquires the lock.
+    // The earlier snapshot must not turn into a second untitled editor.
+    begin(&mut live);
+    assert!(live.hot_exit_enabled);
+    assert_eq!(live.tabs.len(), before);
+    assert_eq!(live.active_tab, Some(id));
+    assert!(live.tab_pinned(id));
+    assert_eq!(live.active_doc().unwrap().buffer.text(), "earlier and later");
+    let mut separate = window(temp.path())?;
+    assert_eq!(restore(&mut separate)?, 1);
+    assert_eq!(separate.active_doc().unwrap().buffer.text(), "earlier");
+    Ok(())
+}
+
+#[test]
 fn captured_text_survives_later_edits_and_round_trips_through_the_old_reader() -> Result<()> {
     let temp = tempfile::tempdir()?;
     let mut live = window(temp.path())?;

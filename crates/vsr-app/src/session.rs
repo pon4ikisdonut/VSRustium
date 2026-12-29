@@ -4,18 +4,48 @@ mod checkpoint;
 mod storage;
 pub(crate) use checkpoint::{start as start_checkpoint, Owner, Progress};
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, VecDeque};
 use std::fs;
 use std::hash::{DefaultHasher, Hash, Hasher};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 
 use anyhow::{ensure, Result};
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use vsr_core::{LanguageId, LineEnding, NotificationLevel};
 use vsr_editor::{normalize_cursors, Cursor, EditGroup, EditOp, EncodingInfo, ScrollState};
 use vsr_workspace::{atomic_write, FileLockGuard, FileSnapshot, WorkspaceError};
 
 use crate::state::{TabContent, VsrAppState};
+
+/// The editor retains tabs when changing folders in the same window. Track
+/// the last checkpoint this window wrote or restored, without keeping any
+/// document text. A different window starts with its own empty history.
+#[derive(Clone, Default)]
+pub(crate) struct History(Arc<Mutex<VecDeque<Revision>>>);
+
+struct Revision {
+    path: PathBuf,
+    digest: [u8; 32],
+}
+
+impl History {
+    fn seen(&self, path: &Path, digest: &[u8; 32]) -> bool {
+        self.0
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .any(|entry| entry.path == path && &entry.digest == digest)
+    }
+
+    fn remember(&self, path: &Path, digest: [u8; 32]) {
+        let mut recent = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        recent.retain(|entry| entry.path != path);
+        recent.push_front(Revision { path: path.to_owned(), digest });
+        recent.truncate(128);
+    }
+}
 
 #[derive(Serialize, Deserialize)]
 struct Session<T = String> {
@@ -237,7 +267,7 @@ fn persist(state: &VsrAppState, keep_edits: bool) -> Result<()> {
     if let Err(err) = owner.finish() {
         tracing::warn!("Retrying failed recovery checkpoint on close: {err}");
     }
-    capture(state, keep_edits).write(&path)
+    capture(state, keep_edits).write(&path, &state.recovery_history)
 }
 
 // The JSON shape is unchanged. A captured rope shares its immutable chunks
@@ -251,11 +281,12 @@ impl Serialize for Captured {
 }
 
 impl Session<Captured> {
-    fn write(&self, path: &std::path::Path) -> Result<()> {
+    fn write(&self, path: &Path, history: &History) -> Result<()> {
         let bytes = serde_json::to_vec(self)?;
         ensure!(bytes.len() as u64 <= storage::MAX_SESSION_BYTES, "Session exceeds 64 MiB");
         storage::validate(path)?;
         atomic_write(path, &bytes)?;
+        history.remember(path, Sha256::digest(&bytes).into());
         Ok(())
     }
 }
@@ -316,6 +347,12 @@ pub fn restore(state: &mut VsrAppState) -> Result<usize> {
         }
     };
     ensure!(session.workspace.as_ref() == state.workspace_id(), "Session workspace mismatch");
+    // Compare the entire validated checkpoint. If another window saved a
+    // different draft under the same title or ID, recover it independently.
+    let digest = Sha256::digest(&bytes).into();
+    if state.recovery_history.seen(&path, &digest) {
+        return Ok(0);
+    }
     let explicit = state.active_doc().and(state.active_tab);
     let mut active = None;
     let mut secondary = None;
@@ -414,13 +451,13 @@ pub fn restore(state: &mut VsrAppState) -> Result<usize> {
         state.select_tab(id);
     }
     state.editor_focused = state.active_doc().is_some();
+    state.recovery_history.remember(&path, digest);
     Ok(restored)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::path::Path;
 
     fn window(dir: &Path) -> Result<VsrAppState> {
         let paths = vsr_core::AppPaths::from_root_dirs(
@@ -431,6 +468,78 @@ mod tests {
         let mut state = VsrAppState::new_with_paths(None, crate::LogBuffer::default(), paths)?;
         state.workspace_root = Some(dir.to_owned());
         Ok(state)
+    }
+
+    #[test]
+    fn returning_to_a_workspace_keeps_live_drafts_and_does_not_replay_old_tabs() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let base = dir.path().canonicalize()?;
+        let other = base.join("second");
+        fs::create_dir(&other)?;
+        let file = base.join("notes.txt");
+        fs::write(&file, "disk")?;
+        let mut state = window(&base)?;
+        begin(&mut state);
+        let first = state.open_file(&file).unwrap();
+        state.active_doc_mut().unwrap().insert_text("draft ");
+        let second = state.new_untitled_tab();
+        state.active_doc_mut().unwrap().insert_text("first");
+        state.set_tab_pinned(second, true);
+        state.secondary_tab = Some(first);
+        state.split_editor = true;
+        save(&state)?;
+
+        state.open_folder(&other);
+        begin(&mut state);
+        state.active_doc_mut().unwrap().insert_text(" edit");
+        state.set_tab_pinned(second, false);
+        let before = state.tabs.iter().map(|t| t.id).collect::<Vec<_>>();
+        state.open_folder(&base);
+        begin(&mut state);
+        assert!(state.hot_exit_enabled);
+        assert_eq!(state.tabs.iter().map(|t| t.id).collect::<Vec<_>>(), before);
+        assert_eq!(state.active_tab, Some(second));
+        assert!(!state.tab_pinned(second));
+        assert_eq!(state.active_doc().unwrap().buffer.text(), "first edit");
+        assert!(state.active_doc_mut().unwrap().undo());
+        assert_eq!(state.active_doc().unwrap().buffer.text(), "first");
+        assert_eq!(fs::read_to_string(file)?, "disk");
+        Ok(())
+    }
+
+    #[test]
+    fn revisiting_recovery_does_not_suppress_new_drafts_from_another_window() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let base = dir.path().canonicalize()?;
+        let mut first = window(&base)?;
+        let mut second = window(&base)?;
+        begin(&mut first);
+        first.new_untitled_tab();
+        first.active_doc_mut().unwrap().insert_text("ours");
+        save(&first)?;
+        first.session_lock = None;
+        begin(&mut second);
+        assert_eq!(second.active_doc().unwrap().buffer.text(), "ours");
+        second.active_doc_mut().unwrap().insert_text(" changed elsewhere");
+        save(&second)?;
+        second.session_lock = None;
+        begin(&mut first);
+        assert_eq!(first.active_doc().unwrap().buffer.text(), "ours");
+        let editors = first
+            .tabs
+            .iter()
+            .filter_map(|tab| match &tab.content {
+                TabContent::Editor(doc) => Some(doc.buffer.text()),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(editors, ["ours", "ours changed elsewhere"]);
+        let count = first.tabs.len();
+        // Even a rapid switch before the first periodic write must not
+        // replay the already recovered external draft a second time.
+        begin(&mut first);
+        assert_eq!(first.tabs.len(), count);
+        Ok(())
     }
 
     #[test]

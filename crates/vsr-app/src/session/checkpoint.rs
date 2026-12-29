@@ -93,5 +93,6 @@ pub(crate) fn start(state: &VsrAppState, ctx: &egui::Context, key: u64) -> Resul
     ensure!(requested(state), "Hot exit is disabled");
     let (owner, path) = current_owner(state)?;
     let snapshot = capture(state, true);
-    owner.start(&state.runtime, ctx, key, move || snapshot.write(&path))
+    let history = state.recovery_history.clone();
+    owner.start(&state.runtime, ctx, key, move || snapshot.write(&path, &history))
 }

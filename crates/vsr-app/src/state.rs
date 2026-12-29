@@ -767,6 +767,7 @@ pub struct VsrAppState {
     pub full_screen: bool,
     pub hot_exit_enabled: bool,
     pub(crate) session_lock: Option<crate::session::Owner>,
+    pub(crate) recovery_history: crate::session::History,
     /// True only after the user explicitly chooses to discard changes on exit.
     pub should_quit: bool,
 
@@ -999,6 +1000,7 @@ impl VsrAppState {
             full_screen: false,
             hot_exit_enabled: false,
             session_lock: None,
+            recovery_history: crate::session::History::default(),
             should_quit: false,
 
             overlay: Overlay::None,
