@@ -37,8 +37,9 @@ Without a GUI:
                                 Linux: standalone, deb, arch or appimage with glibc-MAJOR.MINOR
                                 macOS: app-zip with macos-MAJOR.MINOR
       --verify-update-host DIRECTORY CHANNEL
-                                Verify the same package, then check the signed minimum
-                                with system getconf (Linux x86_64 GNU) or sw_vers (macOS).
+                                Verify the same package, then check the signed minimum.
+                                Uses the native version on Windows 10/11 x64 (client),
+                                getconf on Linux x86_64 GNU or sw_vers on macOS.
                                 No installation. Other builds require manual comparison.
 
 Examples:

@@ -264,6 +264,21 @@ fn check_host_runtime(source: &Path, pin: &str, installed: &str, version: &str) 
     let never = || -> Result<String> { panic!("unexpected runtime probe") };
     assert!(channel.verify_with(source, pin, installed, Platform::Windows, never).is_err());
     assert!(channel.verify_with(source, pin, version, Platform::Linux, never).is_err());
+    let portable = UpdateChannel::parse("portable-zip")?;
+    assert!(portable.verify_with(source, pin, installed, Platform::Linux, never).is_err());
+    assert!(portable.verify_with(source, pin, version, Platform::Windows, never).is_err());
+    let windows = |value: &str| {
+        portable.verify_with(source, pin, installed, Platform::Windows, || Ok(value.to_owned()))
+    };
+    for valid in ["windows-10", "windows-11"] {
+        let (report, detected) = windows(valid)?;
+        assert_eq!(report.kind, "portable-zip");
+        assert_eq!(report.runtime, "windows-10");
+        assert_eq!(detected, valid);
+    }
+    for invalid in ["windows-9", "windows-10.0", "glibc-2.36", ""] {
+        assert!(windows(invalid).is_err(), "{invalid}");
+    }
     let mac = UpdateChannel::parse("app-zip")?;
     if version == "0.2.3" {
         for build in [Platform::MacArm, Platform::MacIntel] {

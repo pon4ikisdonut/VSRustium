@@ -1,6 +1,35 @@
 //! No workspace, environment or manifest input can select a program or argument.
 use anyhow::Result;
 
+#[cfg(all(target_os = "windows", target_arch = "x86_64"))]
+pub(super) fn detect() -> Result<String> {
+    // Both calls use ntdll!RtlGetVersion. No PATH, shell, product-name
+    // string, environment override or program in the download directory.
+    let version = windows_version::OsVersion::current();
+    windows_runtime(
+        version.major,
+        version.minor,
+        version.pack,
+        version.build,
+        windows_version::is_server(),
+    )
+}
+
+#[cfg(any(test, all(target_os = "windows", target_arch = "x86_64")))]
+fn windows_runtime(major: u32, minor: u32, pack: u32, build: u32, server: bool) -> Result<String> {
+    // Windows 10 and 11 both report NT 10.0. Use the client release
+    // boundaries from Microsoft Windows release health. At the signed
+    // minimum's precision, a new Windows 11 build needs no allowlist update.
+    // Reject the gap between release families and out-of-policy values.
+    anyhow::ensure!(!server, "Expected a Windows client release");
+    match (major, minor, pack, build) {
+        (10, 0, 0, 10_240..=19_045) => Ok("windows-10".into()),
+        (10, 0, 0, 22_000..=65_535) => Ok("windows-11".into()),
+        _ => anyhow::bail!("Unsupported Windows NT {major}.{minor} SP{pack} build {build}"),
+    }
+}
+
+#[cfg(not(all(target_os = "windows", target_arch = "x86_64")))]
 pub(super) fn detect() -> Result<String> {
     #[cfg(unix)]
     if cfg!(all(
@@ -13,7 +42,7 @@ pub(super) fn detect() -> Result<String> {
     } else if cfg!(all(target_os = "macos", any(target_arch = "x86_64", target_arch = "aarch64"))) {
         return native::probe("/usr/bin/sw_vers", "-productVersion", true);
     }
-    anyhow::bail!("Host runtime checks require a Linux x86_64 GNU or macOS build")
+    anyhow::bail!("Host runtime checks require a Windows x64, Linux x86_64 GNU or macOS build")
 }
 
 #[cfg(any(unix, test))]
@@ -174,9 +203,84 @@ mod tests {
         Ok(())
     }
 
-    #[cfg(windows)]
     #[test]
-    fn host_runtime_never_infers_windows_version() {
+    fn host_runtime_windows_client_versions_use_build_boundaries() -> Result<()> {
+        for (build, expected) in [
+            (10_240, "windows-10"),
+            (17_763, "windows-10"),
+            (19_045, "windows-10"),
+            (22_000, "windows-11"),
+            (22_631, "windows-11"),
+            (26_100, "windows-11"),
+            (28_000, "windows-11"),
+        ] {
+            let runtime = windows_runtime(10, 0, 0, build, false)?;
+            assert_eq!(runtime, expected);
+            super::super::runtime_version("portable-zip", &runtime)?;
+            // Some Windows Server releases share a client build number.
+            assert!(windows_runtime(10, 0, 0, build, true).is_err());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn host_runtime_windows_rejects_old_unknown_and_inconsistent_versions() {
+        for (major, minor, pack, build) in [
+            (0, 0, 0, 0),
+            (6, 1, 1, 7601),
+            (6, 3, 0, 9600),
+            (6, 3, 0, 22_000),
+            (10, 0, 0, 0),
+            (10, 0, 0, 10_239),
+            (10, 0, 0, 19_046),
+            (10, 0, 0, 21_999),
+            (10, 0, 0, 65_536),
+            (10, 0, 0, u32::MAX),
+            (10, 0, 1, 22_000),
+            (10, 1, 0, 22_000),
+            (11, 0, 0, 22_000),
+        ] {
+            assert!(windows_runtime(major, minor, pack, build, false).is_err());
+        }
+    }
+
+    #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
+    #[test]
+    fn host_runtime_windows_live() -> Result<()> {
+        let version = windows_version::OsVersion::current();
+        assert!(version.major > 0 && version.build > 0, "missing native version");
+        if windows_version::is_server() || version.major < 10 {
+            assert!(detect().is_err());
+        } else {
+            let expected = if version.build >= 22_000 { "windows-11" } else { "windows-10" };
+            assert_eq!(detect()?, expected);
+        }
+        Ok(())
+    }
+
+    #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
+    #[test]
+    fn host_runtime_windows_ignores_environment_claims() -> Result<()> {
+        // Isolate spoofed variables to a single invocation of this test
+        // binary. Never change the shared environment of parallel tests.
+        let (_, module) = module_path!().split_once("::").unwrap();
+        let name = format!("{module}::host_runtime_windows_live");
+        let output = std::process::Command::new(std::env::current_exe()?)
+            .args(["--exact", &name])
+            .env("OS", "Windows_95")
+            .env("PROCESSOR_ARCHITECTURE", "ARM64")
+            .env("CurrentMajorVersionNumber", "6")
+            .env("CurrentBuildNumber", "7601")
+            .env("VSRUSTIUM_WINDOWS_VERSION", "windows-7")
+            .output()?;
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(output.status.success() && stdout.contains(&name), "{stdout}");
+        Ok(())
+    }
+
+    #[cfg(all(windows, not(target_arch = "x86_64")))]
+    #[test]
+    fn host_runtime_refuses_other_windows_builds() {
         assert!(detect().is_err());
     }
 }
