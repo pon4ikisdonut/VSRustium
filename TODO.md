@@ -81,6 +81,7 @@ The goal is a fast native Rust editor for everyday use with familiar VS Code wor
 | Testing | [x] One approved test folder in a multi-root window | Confirm the specific installed package and active file's folder. Switch roots during a run. Revoke the adapter and require fresh approval. |
 | Testing | [ ] More adapter workflows | Support concurrent independent folder sessions, continuous runs and remote adapters with explicit review. |
 | Testing | [x] Run discovered local tests in the current file | Use two modules with the same test name. Include hidden cases, leave the neighbor untouched and reject changed sources. Check pytest, unittest and node:test. |
+| Testing | [x] Run the unittest or pytest case at the cursor | Include decorated and parameterized cases. Repeat the original choice after moving the cursor and reject late collection changes. |
 | Extensions | [x] On dev, disable, enable, uninstall and update managed extensions with rollback | Keep external installations read-only and preserve the enabled state. Continue testing locked files and concurrent windows. |
 | Extensions | [x] Recommendations, dependency checks and editor snapshot events | Distinguish required packages from packs and reject missing or disabled requirements. Dispose commands on shutdown. |
 | Extensions | [x] Workspace-specific enablement | Verify two folders, profile-wide restrictions, the active host and its required packages. |
@@ -158,6 +159,8 @@ The goal is a fast native Rust editor for everyday use with familiar VS Code wor
 - [x] **Git** — overlap a watcher status read with a reviewed hunk write, switch repositories and verify both staged and unrelated paths in the late reply.
 - [x] **Editor** — switch recent tabs with Ctrl+Tab, disambiguate identical names across roots and cancel the preview without a focus-change save.
 - [x] **Editor** — add or remove a line-comment layer on mixed selections. Preserve Copy outside the chord, CRLF and Undo.
+- [x] **Editor** — compare an unsaved file against its current disk copy. Protect the draft during comparison. Test external changes, narrow conflict actions and a new revision between pointer press and release.
+- [x] **Terminals** — search retained output across soft wraps. Check deep history, case, wide cells, resize, a shell command after Escape and full-screen terminal programs.
 - [x] **Notebooks** — run two kernels concurrently and verify independent in-memory histories, counters and variables.
 - [ ] **Settings** — profile management and optional account sync with reviewed conflict resolution.
 - [x] **Notebook interpreter** — choose a local Python executable, review the first launch, detect a changed target and preserve unapplied work on cancellation.

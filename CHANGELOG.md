@@ -8,6 +8,9 @@ The [20-workflow estimate](docs/PARITY.md) remains **67.5%**. The changes below 
 
 ### Added
 
+- Compare a local draft with the saved file. Navigate changes with `F7` and `Shift+F7` or refresh the disk snapshot. The warning for an external change now wraps actions in narrow panes and offers the same comparison.
+- Search the active terminal's screen and scrollback. Enter and Shift+Enter navigate across wrapped lines. The terminal parser now supports scrolling more than one screen into history in debug builds.
+- Run the discovered unittest method or pytest function under the cursor. A parameterized function runs all its discovered cases.
 - Add one line-comment layer with `Ctrl+K Ctrl+C` or remove one with `Ctrl+K Ctrl+U`. Both commands also appear under Edit.
 - Match language server inlay hints by local file pattern. Hints refresh when a server reports that indexing finished, even after an empty response.
 - Hold `Ctrl+Tab` to choose a recent editor. Reverse with Shift and cancel with Escape. The picker shows unsaved changes and workspace folder labels.

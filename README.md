@@ -129,6 +129,16 @@ Select one or more blocks and run **Sort Lines Ascending**, **Sort Lines Descend
 
 Sorting compares Unicode code points. Case and whitespace matter. Removing duplicates keeps the first copy. One Undo restores the previous rows, selections and breakpoints. The combined selection limit is 16 MiB or 500,000 rows.
 
+#### Compare a draft with the saved file
+
+Choose **File → Compare Active File with Saved** on a modified local text file. Use `F7` and `Shift+F7` to move between changes. **Refresh** reads the latest disk version. Esc returns to the editor. The comparison leaves your draft, Undo history and save conflict checks intact. Auto Save pauses for the active document while the command palette or comparison is open.
+
+If another program changes the file, the warning above the editor offers **Compare** for an eligible draft. **Dismiss** leaves the next save check in place. **Overwrite anyway** permits the next save, including Auto Save, to replace that disk revision. If it changes again, you will need to review the newer version. A clean file can be reloaded.
+
+![A draft compared with the disk version after another program changed a UTF-8 file](docs/compare-saved.png)
+
+Each side accepts UTF-8 with or without a BOM, up to 1 MiB, 20,000 lines and 4 KiB per line. Large differences can appear as a single block with a warning.
+
 #### Add or remove one layer of comments
 
 Use **Edit → Add Line Comment** (`Ctrl+K Ctrl+C`) to comment selected lines, including any that already start with a comment. **Remove Line Comment** (`Ctrl+K Ctrl+U`) removes one layer and leaves ordinary code alone. Blank lines stay blank. With no selection, both commands work on the current line. To toggle comments, use `Ctrl+/`.
@@ -155,7 +165,7 @@ When a server reports background loading, the status bar shows **Working…** if
 
 ![Type and parameter hints for Rust code computing a moving average](docs/inlay-hints.png)
 
-#### Choose a terminal
+#### Choose and search a terminal
 
 Run **Terminal: Focus Next Terminal** or **Terminal: Focus Previous Terminal** to cycle through open sessions. Right-click a terminal tab to rename it or restore its original name with **Reset Name**. **Terminal: Rename…** opens the same input from the palette. The name belongs to the running session and never goes to the shell.
 
@@ -173,6 +183,10 @@ For example, the following User settings start a local Linux shell with a litera
 ```
 
 With the terminal focused, `Ctrl+Shift+C` copies a selection. On Windows, `Ctrl+C` copies and clears selected text. With no selection, `Ctrl+C` interrupts the foreground program. On macOS, use `Cmd+C` to copy. Killing a terminal discards queued input without submitting the current line.
+
+Press `Ctrl+F` (`Cmd+F` on macOS) or run **Terminal: Find**. Type a literal string, then use Enter and Shift+Enter to cycle through matches. Escape returns input to the shell. Alternate-screen programs keep the shortcut. To give `Ctrl+F` back to the shell everywhere in the terminal, add `{"key":"ctrl+f","command":"-workbench.action.terminal.focusFind"}` to User keybindings.
+
+Search ignores case and spans soft wraps. It covers the active screen and retained history, 1,000 scrollback rows by default. Queries accept 256 characters and results keep the most recent 10,000 non-overlapping matches. On a busy terminal the count may settle only after output pauses.
 
 #### Run a build
 
@@ -208,6 +222,7 @@ Use one to six patterns. Capture the file, line and message once each across the
 - Enter `@failed` in **Filter tests** to see failures. Combine a status and a name with `@failed login`. Use `@failed @skipped` for either outcome or `!@skipped` to hide skipped tests. Other filters include `@passed`, `@ready`, `@missing` and, for live adapters, `@queued` and `@running`. Escape a literal name with `\@failed`. The filter changes the tree only. **Run All** and **Rerun Failed** include hidden tests.
 - Select **Python · pytest** or **Python · unittest** in Testing. **Python definitions** lists matching definitions from saved files without importing modules. Open a row to inspect the source. When ready, approve the folder and use **Discover** for runtime IDs, parameterized tests and runner-specific rules.
 - To run one saved local test file, choose unittest, pytest or node:test and use **Discover**. With the file active, choose **Run File** or **Testing: Run Tests in Current File**. This includes discovered cases hidden by the filter. If the file changed, save it and discover again. Closing the Test Explorer dialog clears approval. The palette then opens the review instead of starting code. Project imports and test hooks can run. The file limit is 1 MiB. Node requires 22.18 or later and unambiguous names.
+- To run a single Python test, place one cursor on its decorator, declaration or body with no selection. Run **Testing: Run Test at Cursor** after discovery. A pytest function includes all its parameters. **Rerun** keeps that choice when the cursor moves. A changed ID or location requires fresh discovery. Equal IDs alone cannot detect changes to external parameter data. Use this only with trusted plugins and project code.
 - For an extension adapter in a multi-root workspace, first open a file from the intended folder. Under **Extension adapter**, verify the full path and choose **Installed extensions…** or **Load Folder Adapter…**. Review the package before **Trust and Load**. Test support is detected after loading. Select a controller, approve the folder and adapter, then use **Discover**. Choose a Run or Coverage profile to filter by test tag. In-progress status is provisional until the final report arrives.
 - The multi-root test process receives one folder and no editor text. Changing folders stops it and requires new approval. Node runs with your operating-system permissions. Only approve code you trust. For a contributed tree, go to **Extensions → Open Tree…**, review the extension and choose **Trust and Open View**. This opens a native tree without dispatching a command on an item.
 - In a coverage report, **Lowest %** lists files by the fraction of lines covered, starting with the least covered file.
