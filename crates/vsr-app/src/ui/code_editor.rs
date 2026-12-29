@@ -2,6 +2,8 @@
 //!
 //! Draws only visible lines for constant-time frame cost even on 100k+ line files.
 
+mod clipboard;
+pub(crate) use clipboard::forget_line_copy;
 mod find;
 mod inlay;
 mod overview;
@@ -22,7 +24,7 @@ use vsr_editor::{
 };
 use vsr_syntax::{HighlightKind, HighlightSpan, SyntaxHighlighter};
 
-use crate::actions::{copy_to_clipboard, read_from_clipboard};
+use crate::actions::read_from_clipboard;
 use crate::lsp_host::semantic::Highlights;
 use crate::state::{TabContent, VsrAppState};
 use crate::theme::ThemePalette;
@@ -262,9 +264,8 @@ pub fn show(state: &mut VsrAppState, ui: &mut Ui, tab_idx: usize, is_primary: bo
         && !crate::app::editing_text_field(&ctx)
         && !state.terminal_focused
         && !state.debug_console_focused
-        && !state.lsp_picker_open()
         && !state.find_bar.open
-        && matches!(state.overlay, crate::state::Overlay::None);
+        && !crate::app::modal_input_active(state, &ctx);
 
     // Draw background
     let mut painter = ui.painter_at(editor_rect);
@@ -1707,6 +1708,7 @@ fn handle_keyboard_input(
     let has_paste = events.iter().any(|e| matches!(e, Event::Paste(_)));
     let has_cut = events.contains(&Event::Cut);
     let has_copy = events.contains(&Event::Copy);
+    let line_clipboard = state.settings.editor_empty_selection_clipboard;
     let mut save_requested = false;
     state.validate_snippet_session(tab_idx);
 
@@ -1777,18 +1779,11 @@ fn handle_keyboard_input(
                     }
                 }
                 Event::Paste(text) => {
-                    doc.paste_text(&text);
+                    clipboard::paste(ctx, doc, &text, line_clipboard);
                 }
-                Event::Copy => {
-                    if let Some(selected) = selected_text(doc) {
-                        copy_to_clipboard(ctx, &selected);
-                    }
-                }
-                Event::Cut => {
-                    if let Some(selected) = selected_text(doc) {
-                        copy_to_clipboard(ctx, &selected);
-                        doc.delete_selections();
-                    }
+                Event::Copy | Event::Cut => {
+                    let modifiers = ui.input(|i| i.modifiers);
+                    clipboard::copy(ctx, doc, event == Event::Cut, line_clipboard, modifiers);
                 }
                 Event::Key { key, pressed: true, modifiers, .. } => {
                     let ctrl = modifiers.command || modifiers.ctrl;
@@ -1809,19 +1804,14 @@ fn handle_keyboard_input(
                             }
                             Key::A => doc.select_all(),
                             Key::C if !has_copy => {
-                                if let Some(sel) = selected_text(doc) {
-                                    copy_to_clipboard(ctx, &sel);
-                                }
+                                clipboard::copy(ctx, doc, false, line_clipboard, modifiers)
                             }
                             Key::X if !has_cut => {
-                                if let Some(sel) = selected_text(doc) {
-                                    copy_to_clipboard(ctx, &sel);
-                                    doc.delete_selections();
-                                }
+                                clipboard::copy(ctx, doc, true, line_clipboard, modifiers)
                             }
                             Key::V if !has_paste => {
                                 if let Some(text) = read_from_clipboard() {
-                                    doc.paste_text(&text);
+                                    clipboard::paste(ctx, doc, &text, line_clipboard);
                                 }
                             }
                             Key::S => {

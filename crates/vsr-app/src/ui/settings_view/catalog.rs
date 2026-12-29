@@ -136,6 +136,13 @@ pub(super) const SETTINGS: &[Setting] = &[
         true,
     ),
     item(
+        "editor.emptySelectionClipboard",
+        "Editor: Empty Selection Clipboard",
+        "Copy or cut the current line when a single cursor has no selection. User settings only.",
+        Check,
+        false,
+    ),
+    item(
         crate::emmet::TRIGGER_ON_TAB,
         "Emmet: Trigger Expansion On Tab",
         "Expand HTML and CSS abbreviations with Tab. Snippets and completions take priority. User settings only.",

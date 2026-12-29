@@ -149,6 +149,32 @@ pub(super) fn click(ctx: &Context, state: &mut VsrAppState, width: f32, label: &
 }
 
 #[test]
+fn empty_selection_clipboard_defaults_on_and_can_only_be_changed_by_the_user() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let mut state = state_in(dir.path())?;
+    let ctx = Context::default();
+    crate::fonts::install_fonts(&ctx, None);
+    let key = "editor.emptySelectionClipboard";
+    let setting = SETTINGS.iter().find(|s| s.key == key).unwrap();
+    assert!(Scope::User.supports(key));
+    for scope in [Scope::Workspace, Scope::SavedWorkspace, Scope::Folder] {
+        assert!(!scope.supports(key));
+    }
+    let scopes = Scopes::for_state(&state);
+    let mut page = Page { query: format!("@id:{key}"), ..Default::default() };
+    page.switch_scope(&scopes.user, &scopes);
+    assert_eq!(page.doc.values[key], true);
+    ctx.data_mut(|d| d.insert_temp(scopes.id(), page));
+    click(&ctx, &mut state, 910., setting.description);
+    assert_eq!(
+        vsr_config::parse_jsonc_value(&fs::read_to_string(state.paths.settings_path())?)?[key],
+        false
+    );
+    assert!(!state.settings.editor_empty_selection_clipboard);
+    Ok(())
+}
+
+#[test]
 fn emmet_search_counts_only_the_user_control_and_saves_it_in_the_profile() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let mut state = state_in(dir.path())?;

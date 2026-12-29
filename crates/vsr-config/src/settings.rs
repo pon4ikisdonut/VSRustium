@@ -126,6 +126,9 @@ pub struct Settings {
     #[serde(rename = "editor.insertSpaces", default = "default_true")]
     pub editor_insert_spaces: bool,
 
+    #[serde(rename = "editor.emptySelectionClipboard", default = "default_true")]
+    pub editor_empty_selection_clipboard: bool,
+
     #[serde(rename = "editor.wordWrap", default)]
     pub editor_word_wrap: WordWrap,
 
@@ -236,6 +239,7 @@ impl Default for Settings {
             editor_font_family: None,
             editor_tab_size: default_tab_size(),
             editor_insert_spaces: true,
+            editor_empty_selection_clipboard: true,
             editor_word_wrap: WordWrap::default(),
             editor_line_numbers: LineNumbers::default(),
             editor_minimap_enabled: true,
@@ -298,6 +302,13 @@ pub struct SettingsPatch {
 
     #[serde(rename = "editor.insertSpaces", default, skip_serializing_if = "Option::is_none")]
     pub editor_insert_spaces: Option<bool>,
+
+    #[serde(
+        rename = "editor.emptySelectionClipboard",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub editor_empty_selection_clipboard: Option<bool>,
 
     #[serde(rename = "editor.wordWrap", default, skip_serializing_if = "Option::is_none")]
     pub editor_word_wrap: Option<WordWrap>,
@@ -481,6 +492,9 @@ impl Settings {
         }
         if let Some(v) = patch.editor_insert_spaces {
             self.editor_insert_spaces = v;
+        }
+        if let Some(v) = patch.editor_empty_selection_clipboard {
+            self.editor_empty_selection_clipboard = v;
         }
         if let Some(v) = patch.editor_word_wrap {
             self.editor_word_wrap = v;

@@ -739,6 +739,7 @@ pub(crate) fn request_diff(
 pub fn copy_to_clipboard(ctx: &Context, text: &str) {
     if let Ok(mut cb) = arboard::Clipboard::new() {
         if cb.set_text(text.to_owned()).is_ok() {
+            crate::ui::code_editor::forget_line_copy(ctx);
             return;
         }
     }
