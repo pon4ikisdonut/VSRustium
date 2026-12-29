@@ -7,6 +7,9 @@ use tracing_subscriber::prelude::*;
 use vsr_app::{LogBuffer, OutputLogLayer, VsrApp, VsrAppState};
 use vsr_core::AppPaths;
 
+mod cli;
+use cli::{Goto, HELP};
+
 #[derive(Debug, PartialEq, Eq)]
 enum Verification {
     Release(PathBuf),
@@ -17,7 +20,9 @@ enum Verification {
 struct Options {
     profile: Option<String>,
     initial_path: Option<PathBuf>,
+    goto: Option<Goto>,
     new_window: bool,
+    help: bool,
     version: bool,
     smoke_test: bool,
     verify_update: Option<Verification>,
@@ -30,14 +35,38 @@ impl Options {
         while let Some(arg) = args.next() {
             match arg.to_str() {
                 Some("--") => {
-                    if options.initial_path.is_none() {
-                        options.initial_path = args.next().map(PathBuf::from);
+                    ensure!(!options.smoke_test, "Use --smoke-test only with an optional profile");
+                    if let Some(path) = args.next() {
+                        options.path(path)?;
+                        ensure!(args.next().is_none(), "Specify only one path");
                     }
                     break;
                 }
                 Some("--new-window" | "-n") => options.new_window = true,
-                Some("--version" | "-V") => options.version = true,
-                Some("--smoke-test") => options.smoke_test = true,
+                Some(flag @ ("--help" | "-h" | "--version" | "-V")) => {
+                    ensure!(first && args.next().is_none(), "Use {flag} on its own");
+                    options.help = matches!(flag, "--help" | "-h");
+                    options.version = !options.help;
+                    return Ok(options);
+                }
+                Some("--smoke-test") => {
+                    ensure!(!options.smoke_test, "Specify --smoke-test only once");
+                    options.smoke_test = true;
+                }
+                Some("--goto" | "-g") => {
+                    ensure!(
+                        options.goto.is_none() && options.initial_path.is_none(),
+                        "Specify only one path with --goto"
+                    );
+                    let mut value = args.next().context(Goto::USAGE)?;
+                    if value == "--" {
+                        value = args.next().context(Goto::USAGE)?;
+                        ensure!(args.next().is_none(), "Specify only one path after --");
+                    } else {
+                        ensure!(!value.as_encoded_bytes().starts_with(b"-"), Goto::USAGE);
+                    }
+                    options.goto = Some(Goto::parse(&value)?);
+                }
                 Some(flag @ ("--verify-update" | "--verify-update-asset")) => {
                     let path = args.next().with_context(|| format!("{flag} requires a path"))?;
                     ensure!(
@@ -61,13 +90,30 @@ impl Options {
                 Some(flag) if flag.starts_with("--profile=") => {
                     options.select(&flag["--profile=".len()..])?;
                 }
-                Some(flag) if flag.starts_with('-') => {}
-                _ if options.initial_path.is_none() => options.initial_path = Some(arg.into()),
-                _ => {}
+                _ if arg.as_encoded_bytes().starts_with(b"-") => {
+                    anyhow::bail!("Unknown option {arg:?}. Use --help for usage")
+                }
+                _ => options.path(arg)?,
             }
             first = false;
         }
+        ensure!(
+            !options.smoke_test
+                || (!options.new_window
+                    && options.initial_path.is_none()
+                    && options.goto.is_none()),
+            "Use --smoke-test only with an optional profile"
+        );
         Ok(options)
+    }
+
+    fn path(&mut self, path: OsString) -> anyhow::Result<()> {
+        ensure!(
+            !path.is_empty() && self.initial_path.is_none() && self.goto.is_none(),
+            "Specify only one nonempty path"
+        );
+        self.initial_path = Some(path.into());
+        Ok(())
     }
 
     fn select(&mut self, name: &str) -> anyhow::Result<()> {
@@ -80,6 +126,10 @@ impl Options {
 
 fn main() -> anyhow::Result<()> {
     let args = Options::parse(std::env::args_os().skip(1))?;
+    if args.help {
+        print!("{HELP}");
+        return Ok(());
+    }
     if let Some(verification) = args.verify_update {
         match verification {
             Verification::Release(dir) => {
@@ -104,6 +154,9 @@ fn main() -> anyhow::Result<()> {
         return Ok(());
     }
 
+    if let Some(target) = &args.goto {
+        ensure!(target.path.is_file(), "--goto requires an existing file: {:?}", target.path);
+    }
     let base = AppPaths::discover();
     let paths = match args.profile {
         Some(name) => base.open_profile(&name)?,
@@ -123,14 +176,17 @@ fn main() -> anyhow::Result<()> {
         .with(OutputLogLayer::new(log_buffer.clone()))
         .try_init();
 
-    let restore_folder = args.initial_path.is_none() && !args.new_window;
+    let restore_folder = args.initial_path.is_none() && args.goto.is_none() && !args.new_window;
     let profile = paths.profile_name();
     let title = if profile == AppPaths::DEFAULT_PROFILE {
         "VSRustium".to_owned()
     } else {
         format!("VSRustium — {profile}")
     };
-    let mut state = VsrAppState::new_with_paths(args.initial_path, log_buffer, paths)?;
+    let mut state = match &args.goto {
+        Some(target) => target.open(log_buffer, paths)?,
+        None => VsrAppState::new_with_paths(args.initial_path, log_buffer, paths)?,
+    };
     if restore_folder
         && state.settings.extra.get("window.restoreWindows").and_then(|v| v.as_str()) == Some("one")
     {
@@ -165,7 +221,13 @@ fn main() -> anyhow::Result<()> {
     eframe::run_native(
         "VSRustium",
         native_options,
-        Box::new(|cc| Ok(Box::new(VsrApp::new_desktop(cc, state)))),
+        Box::new(move |cc| {
+            let app = match args.goto {
+                Some(target) => target.desktop(cc, state)?,
+                None => VsrApp::new_desktop(cc, state),
+            };
+            Ok(Box::new(app))
+        }),
     )
     .map_err(|err| anyhow::anyhow!("eframe error: {err}"))
 }
@@ -176,6 +238,59 @@ mod tests {
 
     fn parse(args: &[&str]) -> anyhow::Result<Options> {
         Options::parse(args.iter().map(OsString::from))
+    }
+
+    #[test]
+    fn help_and_goto_respect_profiles_and_literal_paths() -> anyhow::Result<()> {
+        assert!(parse(&["-h"])?.help && parse(&["--help"])?.help);
+        for flag in [
+            "--verify-update DIRECTORY",
+            "--verify-update-asset FILE",
+            "--goto",
+            "--profile",
+            "--smoke-test",
+        ] {
+            assert!(HELP.contains(flag));
+        }
+        for literal in ["--help", "--goto", "-g", "file.txt:21"] {
+            let args = parse(&["--", literal])?;
+            assert!(!args.help && args.goto.is_none());
+            assert_eq!(args.initial_path, Some(literal.into()));
+        }
+        let args = parse(&["-n", "--profile=Work", "-g", "--", "-notes.txt:3"])?;
+        assert_eq!(args.profile.as_deref(), Some("Work"));
+        assert!(args.new_window && args.initial_path.is_none());
+        assert_eq!(args.goto.unwrap().path, PathBuf::from("-notes.txt"));
+        let args = parse(&["--goto", "file:1", "--profile", "Other"])?;
+        assert_eq!(args.profile.as_deref(), Some("Other"));
+        Ok(())
+    }
+
+    #[test]
+    fn ambiguous_launches_do_not_fall_back_to_opening_a_window() {
+        for args in [
+            &["--goto"][..],
+            &["-g", "--"],
+            &["-g", "-notes:4"],
+            &["-g", "--profile", "Work"],
+            &["--profile", "-g", "file:1"],
+            &["-g", "file:1", "--goto", "file:2"],
+            &["-g", "file:1", "--", "more"],
+            &["-g", "--", "file:1", "more"],
+            &["folder", "-g", "file:1"],
+            &["--goto", "file:1", "more"],
+            &["--goto", "file:1", "-V"],
+            &["--help", "--profile=Work"],
+            &["--profile", "Work", "-h"],
+            &["--smoke-test", "-g", "file:1"],
+            &["--goto", "file:1", "--smoke-test"],
+            &["--smoke-test", "file"],
+            &["--verify-update", "-g", "file:1"],
+            &["--goto", "file:1", "--verify-update-asset", "asset"],
+            &["--goto=file:1"],
+        ] {
+            assert!(parse(args).is_err(), "{args:?}");
+        }
     }
 
     #[test]
