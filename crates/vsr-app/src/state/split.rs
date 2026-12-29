@@ -67,10 +67,11 @@ impl VsrAppState {
         }
     }
 
-    /// At the two-group limit rotate the existing pair without evicting either tab.
+    /// An explicit split targets subsequent opens at the new group. At the
+    /// two-group limit only rotate the pair, preserving both tabs and focus.
     pub(crate) fn split_towards(&mut self, stacked: bool) {
         if !self.split_editor {
-            self.toggle_split();
+            self.focus_group(true);
         }
         if self.split_editor {
             self.dragged_tab_id = None;

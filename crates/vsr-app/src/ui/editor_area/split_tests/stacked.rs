@@ -37,6 +37,8 @@ fn split_down_keeps_focus_selection_and_undo_when_rotating_and_joining() -> anyh
     assert!(!state.split_editor);
     execute_command(&mut state, &ctx, DOWN);
     assert_eq!(state.split_tabs(), Some([lower, lower]));
+    assert!(state.right_pane_active && state.editor_focused);
+    execute_command(&mut state, &ctx, "workbench.action.focusFirstEditorGroup");
     let upper = state.new_untitled_tab();
     let selection = vsr_editor::Cursor::selection(0, 3);
     let doc = state.active_doc_mut().unwrap();
@@ -60,6 +62,8 @@ fn split_down_keeps_focus_selection_and_undo_when_rotating_and_joining() -> anyh
     assert_eq!(state.active_doc().unwrap().primary_cursor(), selection);
     execute_command(&mut state, &ctx, TOGGLE);
     assert!(state.split_layout.stacked);
+    assert!(!state.right_pane_active);
+    assert_eq!(state.active_doc().unwrap().primary_cursor(), selection);
     let input = RawInput {
         screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(600., 202.))),
         events: vec![Event::Text("new".into())],
@@ -121,6 +125,43 @@ fn split_down_drag_resizes_the_actual_drop_target_without_moving_the_caret() -> 
     assert!(width > 650. && width < 730.);
     frame(&ctx, &mut state, 1000., vec![press(pos, false)]);
     assert_eq!(state.active_doc().unwrap().primary_cursor(), selection);
+    Ok(())
+}
+
+#[test]
+fn split_divider_handles_a_first_drag_with_batched_move_and_release() -> anyhow::Result<()> {
+    for direction in [DOWN, RIGHT] {
+        let dir = tempfile::tempdir()?;
+        let (ctx, mut state) = window(dir.path())?;
+        state.new_untitled_tab();
+        execute_command(&mut state, &ctx, direction);
+        let frame = |state: &mut VsrAppState, events| {
+            let input = RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1000., 600.))),
+                events,
+                ..Default::default()
+            };
+            let _ = ctx.run(input, |ctx| {
+                egui::CentralPanel::default().frame(egui::Frame::NONE).show(ctx, |ui| {
+                    groups::resize(state, ui, ui.max_rect()).unwrap();
+                });
+            });
+        };
+        let start = pos2(500., 300.);
+        let end = if direction == DOWN { pos2(500., 211.) } else { pos2(350., 300.) };
+        frame(&mut state, vec![]);
+        frame(&mut state, vec![Event::PointerMoved(start), press(start, true)]);
+        assert_eq!(state.split_layout.first, 500);
+        frame(&mut state, vec![Event::PointerMoved(end), press(end, false)]);
+        let resized = state.split_layout.first;
+        assert!((345..=355).contains(&resized), "{direction}: {resized}");
+        for expected in [resized, 500] {
+            frame(&mut state, vec![press(end, true)]);
+            frame(&mut state, vec![press(end, false)]);
+            assert_eq!(state.split_layout.first, expected);
+        }
+        assert!(state.right_pane_active);
+    }
     Ok(())
 }
 
@@ -202,12 +243,12 @@ fn split_down_excludes_preview_and_modals_from_group_focus() -> anyhow::Result<(
     assert_eq!(state.active_tab, Some(other));
     assert!(state.active_doc().unwrap().buffer.text().is_empty());
     state.overlay = Overlay::CommandPalette;
-    point(&ctx, &mut state, 650., pos2(210., 390.));
+    point(&ctx, &mut state, 650., pos2(210., 145.));
     assert_eq!(state.active_tab, Some(other));
     state.overlay = Overlay::None;
-    point(&ctx, &mut state, 650., pos2(210., 345.));
+    point(&ctx, &mut state, 650., pos2(210., 145.));
     assert_eq!(state.active_tab, Some(markdown));
     assert!(state.editor_focused && !side::focused(&state));
-    assert_eq!(state.split_tabs(), Some([other, markdown]));
+    assert_eq!(state.split_tabs(), Some([markdown, other]));
     Ok(())
 }

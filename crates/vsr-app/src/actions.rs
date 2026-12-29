@@ -208,8 +208,12 @@ pub fn execute_command(state: &mut VsrAppState, ctx: &Context, command_id: &str)
         "workbench.action.toggleFullScreen" => crate::app::zen::toggle_full_screen(state, ctx),
         crate::app::zen::TOGGLE => crate::app::zen::toggle(state, ctx),
         "workbench.action.splitEditor" => state.toggle_split(),
-        "workbench.action.splitEditorRight" => state.split_towards(false),
-        "workbench.action.splitEditorDown" => state.split_towards(true),
+        "workbench.action.splitEditorRight" | "workbench.action.splitEditorDown" => {
+            if !state.split_editor && state.active_tab.is_some() {
+                ctx.memory_mut(|memory| memory.stop_text_input());
+            }
+            state.split_towards(command_id == "workbench.action.splitEditorDown");
+        }
         "workbench.action.toggleEditorGroupLayout" => {
             if state.split_editor {
                 state.split_towards(!state.split_layout.stacked);

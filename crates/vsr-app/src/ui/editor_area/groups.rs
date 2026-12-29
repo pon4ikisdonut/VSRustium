@@ -40,9 +40,17 @@ pub(super) fn resize(state: &mut VsrAppState, ui: &Ui, area: Rect) -> Option<[Re
             Sense::click_and_drag(),
         );
         let primary = PointerButton::Primary;
+        // A click-and-drag widget normally waits for a separate movement
+        // frame. Capture the press here so a move batched with the release
+        // still reports drag_stopped. Leave ordinary clicks at the same size.
+        if response.is_pointer_button_down_on() && ui.input(|i| i.pointer.primary_pressed()) {
+            ui.ctx().set_dragged_id(response.id);
+        }
         if response.double_clicked_by(primary) {
             state.split_layout.first = 500;
-        } else if response.dragged_by(primary) || response.drag_stopped_by(primary) {
+        } else if (response.dragged_by(primary) || response.drag_stopped_by(primary))
+            && ui.input(|i| i.pointer.is_decidedly_dragging())
+        {
             if let Some(pos) = ui.input(|i| i.pointer.interact_pos()) {
                 let (offset, length) = if stacked {
                     (pos.y - area.top(), area.height())

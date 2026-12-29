@@ -921,6 +921,71 @@ fn batched_click_switches_focus_between_edits() -> anyhow::Result<()> {
 }
 
 #[test]
+fn explicit_split_opens_ctrl_p_in_the_new_group_and_preserves_the_original() -> anyhow::Result<()> {
+    for (command, stacked) in
+        [("workbench.action.splitEditorDown", true), ("workbench.action.splitEditorRight", false)]
+    {
+        let dir = tempfile::tempdir()?;
+        let (mut app, ctx) = editing_app(dir.path())?;
+        let root = dir.path().canonicalize()?;
+        let target = root.join("sibling.txt");
+        std::fs::write(&target, "original")?;
+        app.state.workspace_root = Some(root);
+        app.state.file_index = vec![target.clone()].into();
+        let first = app.state.new_untitled_tab();
+        let selection = vsr_editor::Cursor::selection(5, 1);
+        let doc = app.state.active_doc_mut().unwrap();
+        doc.insert_text("draft");
+        doc.cursors = vec![selection];
+        app.state
+            .keybindings
+            .extend_from_jsonc(&format!(r#"[{{"key":"f3","command":"{command}"}}]"#))?;
+
+        run_batch(&mut app, &ctx, vec![shortcut(Key::F)]);
+        // The first pass of a newly opened egui Area only measures it.
+        // Send the release in the next frame before looking for text focus.
+        run_batch(&mut app, &ctx, vec![key_event(Key::F, false)]);
+        assert!(app.state.find_bar.open);
+        assert!(crate::app::editing_text_field(&ctx));
+        run_batch(&mut app, &ctx, vec![key_event(Key::F3, true)]);
+        assert!(app.state.right_pane_active && app.state.editor_focused);
+        assert!(!app.state.find_bar.open && !crate::app::editing_text_field(&ctx));
+        assert_eq!(app.state.split_layout.stacked, stacked);
+        assert_eq!(app.state.split_tabs(), Some([first, first]));
+        run_batch(
+            &mut app,
+            &ctx,
+            vec![
+                shortcut(Key::P),
+                Event::Text("sibling".into()),
+                key_event(Key::Enter, true),
+                key_event(Key::Enter, false),
+                Event::Text("new ".into()),
+            ],
+        );
+        let second = app.state.active_tab.unwrap();
+        assert_ne!(first, second);
+        assert_eq!(app.state.split_tabs(), Some([first, second]));
+        assert_eq!(app.state.active_doc().unwrap().buffer.text(), "new original");
+        assert_eq!(std::fs::read_to_string(&target)?, "original");
+        run_batch(&mut app, &ctx, vec![shortcut(Key::Num1)]);
+        let doc = app.state.active_doc_mut().unwrap();
+        assert_eq!(doc.primary_cursor(), selection);
+        assert_eq!(doc.buffer.text(), "draft");
+        assert!(doc.undo());
+        assert!(doc.buffer.is_empty());
+
+        // The legacy toggle still joins and then creates a first-focused mirror.
+        run_batch(&mut app, &ctx, vec![shortcut(Key::Backslash)]);
+        assert!(!app.state.split_editor);
+        run_batch(&mut app, &ctx, vec![shortcut(Key::Backslash)]);
+        assert_eq!(app.state.split_tabs(), Some([first, first]));
+        assert!(!app.state.right_pane_active && !app.state.split_layout.stacked);
+    }
+    Ok(())
+}
+
+#[test]
 fn quick_open_does_not_take_text_typed_after_enter() -> anyhow::Result<()> {
     let root = tempfile::tempdir()?;
     let (mut app, ctx) = editing_app(root.path())?;
