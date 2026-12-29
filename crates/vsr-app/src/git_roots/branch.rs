@@ -2,7 +2,7 @@
 //! Quick Input and commit drafts. A stale review cannot follow a selection.
 mod plan;
 mod tracking;
-pub(crate) use tracking::{track, Candidate};
+pub(crate) use tracking::{checkout, refresh as refresh_editors, track, Candidate};
 #[cfg(test)]
 mod tests;
 
@@ -167,8 +167,14 @@ fn confirm(state: &mut VsrAppState, ctx: &Context) {
             })));
         }
         drop(write_guard);
-        let _ =
-            tx.send(AsyncMessage::GitActionDone { session, root, submitted: None, ok, message });
+        let _ = tx.send(AsyncMessage::GitActionDone {
+            session,
+            root,
+            submitted: None,
+            reload: false,
+            ok,
+            message,
+        });
         ctx.request_repaint();
     });
 }

@@ -71,11 +71,7 @@ impl Item {
             }
             Action::CreateBranch => execute_command(state, ctx, "git.branch"),
             Action::Track(candidate) => crate::git_roots::branch::track(state, ctx, candidate),
-            Action::Checkout(name) => {
-                if state.git.current.snapshot.status.branch.as_deref() != Some(&name) {
-                    crate::actions::spawn_git_op(state, crate::actions::GitOp::Checkout(name));
-                }
-            }
+            Action::Checkout(name) => crate::git_roots::branch::checkout(state, ctx, name),
             Action::Tab(id) => state.select_tab(id),
             Action::File(path, Some(pos)) => state.open_file_at(
                 &path,

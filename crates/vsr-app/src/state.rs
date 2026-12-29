@@ -354,6 +354,7 @@ pub enum AsyncMessage {
         session: Weak<()>,
         root: PathBuf,
         submitted: Option<String>,
+        reload: bool,
         ok: bool,
         message: String,
     },
@@ -3165,9 +3166,14 @@ impl VsrAppState {
                         doc.set_git_markers(map);
                     }
                 }
-                AsyncMessage::GitActionDone { session, root, ok, message, submitted } => {
+                AsyncMessage::GitActionDone { session, root, ok, message, submitted, reload } => {
                     if !self.git.valid(&session) {
                         continue;
+                    }
+                    // A switch and its post-check can have different outcomes.
+                    // Reconcile actual disk changes, keeping any new drafts.
+                    if reload {
+                        crate::git_roots::branch::refresh_editors(self, &root);
                     }
                     if let Some(draft) = submitted.filter(|_| ok) {
                         self.git.commit_completed(&root, &draft);
@@ -3180,7 +3186,7 @@ impl VsrAppState {
                                 .for_path(&root)
                                 .map(|(_, r)| r.label.as_str())
                                 .unwrap_or("Git");
-                            format!("{name}: {message}")
+                            format!("{}: {message}", crate::ui::review::text(name))
                         } else {
                             message
                         },

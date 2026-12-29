@@ -64,6 +64,21 @@ fn saved(state: &VsrAppState, ctx: &Context, root: &Path) -> Result<()> {
     Ok(())
 }
 
+/// A local switch can also replace the files backing open editors. The
+/// mutation guard protects Git's index, not unsaved editor or settings drafts.
+pub(crate) fn checkout(state: &mut VsrAppState, ctx: &Context, name: String) {
+    let repo = &state.git.current;
+    let Some(root) = repo.root.as_deref() else { return };
+    if repo.snapshot.status.branch.as_deref() == Some(&name) {
+        return;
+    }
+    if let Err(error) = saved(state, ctx, root) {
+        state.toast(NotificationLevel::Warning, error.to_string());
+        return;
+    }
+    crate::actions::spawn_git_op(state, crate::actions::GitOp::Checkout(name));
+}
+
 pub(crate) fn track(state: &mut VsrAppState, ctx: &Context, target: Candidate) {
     if let Err(error) = saved(state, ctx, &target.root) {
         state.toast(NotificationLevel::Warning, error.to_string());
@@ -187,13 +202,19 @@ pub(super) fn deliver(state: &mut VsrAppState, reply: Reply) {
             created: true,
             ready: None,
         })));
-        let _ =
-            tx.send(AsyncMessage::GitActionDone { session, root, submitted: None, ok, message });
+        let _ = tx.send(AsyncMessage::GitActionDone {
+            session,
+            root,
+            submitted: None,
+            reload: false,
+            ok,
+            message,
+        });
         ctx.request_repaint();
     });
 }
 
-fn refresh(state: &mut VsrAppState, root: &Path) {
+pub(crate) fn refresh(state: &mut VsrAppState, root: &Path) {
     let files = state
         .tabs
         .iter()

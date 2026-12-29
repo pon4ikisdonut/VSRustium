@@ -567,6 +567,7 @@ pub fn spawn_git_op(state: &VsrAppState, op: GitOp) {
             session,
             root: repo,
             ok: false,
+            reload: false,
             submitted: None,
             message: "Wait for the current Git operation to finish.".into(),
         });
@@ -578,6 +579,7 @@ pub fn spawn_git_op(state: &VsrAppState, op: GitOp) {
         if session.strong_count() == 0 {
             return;
         }
+        let reload = matches!(op, GitOp::Checkout(_));
         let (ok, message) = match op {
             GitOp::Stage(rel) => match vsr_git::stage(&repo, &rel).await {
                 Ok(()) => (true, format!("Staged {rel}")),
@@ -614,8 +616,10 @@ pub fn spawn_git_op(state: &VsrAppState, op: GitOp) {
                 Err(e) => (false, format!("Amend failed: {e}")),
             },
             GitOp::Checkout(branch) => match vsr_git::checkout_branch(&repo, &branch).await {
-                Ok(()) => (true, format!("Switched to {branch}")),
-                Err(e) => (false, format!("Checkout failed: {e}")),
+                Ok(()) => (true, format!("Switched to {}", crate::ui::review::text(&branch))),
+                Err(e) => {
+                    (false, format!("Checkout failed: {}", crate::ui::review::text(&e.to_string())))
+                }
             },
             GitOp::Fetch => match vsr_git::fetch(&repo).await {
                 Ok(_) => (true, "Fetched remotes".to_owned()),
@@ -630,8 +634,14 @@ pub fn spawn_git_op(state: &VsrAppState, op: GitOp) {
                 Err(e) => (false, format!("Push failed: {e}")),
             },
         };
-        let _ =
-            tx.send(AsyncMessage::GitActionDone { session, root: repo, ok, message, submitted });
+        let _ = tx.send(AsyncMessage::GitActionDone {
+            session,
+            root: repo,
+            ok,
+            message,
+            submitted,
+            reload,
+        });
         if let Some(cb) = &repaint {
             cb();
         }

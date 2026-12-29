@@ -189,6 +189,43 @@ pub(super) fn cached_branch(root: &std::path::Path) -> String {
 }
 
 #[test]
+fn local_checkout_keeps_drafts_in_both_repositories_and_refreshes_clean_editors() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let (mut app, ctx, a, b) = setup(tmp.path())?;
+    git(&a, &["branch", "older"]);
+    fs::write(a.join("note.txt"), "newer\n")?;
+    git(&a, &["commit", "-am", "second version"]);
+    app.refresh_git(Some(&a));
+    crate::git_roots::stash::tests::wait(&mut app);
+    let other = app.open_file(&b.join("note.txt")).unwrap();
+    app.active_doc_mut().unwrap().insert_text("api ");
+    app.open_file(&a.join("note.txt")).unwrap();
+    app.git.select(&a);
+    app.git.current.commit_message = "keep this".into();
+    app.active_doc_mut().unwrap().insert_text("pending ");
+    checkout(&mut app, &ctx, "older".into());
+    assert!(app.status_toast.as_ref().is_some_and(|t| t.message.contains("unsaved")));
+    assert_eq!(git(&a, &["branch", "--show-current"]), "main");
+    assert_eq!(app.active_doc().unwrap().buffer.text(), "pending newer\n");
+    app.active_doc_mut().unwrap().undo();
+    checkout(&mut app, &ctx, "older".into());
+    wait(&mut app, |s| s.active_doc().unwrap().buffer.text() == "base\n");
+    crate::git_roots::stash::tests::wait(&mut app);
+    assert_eq!(git(&a, &["branch", "--show-current"]), "older");
+    assert_eq!(app.git.current.commit_message, "keep this");
+    // An edit started while Git was running survives delivery.
+    checkout(&mut app, &ctx, "main".into());
+    app.active_doc_mut().unwrap().insert_text("while switching ");
+    wait(&mut app, |s| s.conflict_state(&a.join("note.txt")).is_some());
+    assert_eq!(app.active_doc().unwrap().buffer.text(), "while switching base\n");
+    assert_eq!(fs::read_to_string(a.join("note.txt"))?, "newer\n");
+    app.select_tab(other);
+    assert_eq!(app.active_doc().unwrap().buffer.text(), "api base\n");
+    assert_eq!(git(&b, &["branch", "--show-current"]), "main");
+    Ok(())
+}
+
+#[test]
 fn branch_labels_open_the_same_searchable_picker_in_the_selected_repository() -> Result<()> {
     let tmp = tempfile::tempdir()?;
     let (mut app, ctx, a, b) = setup(tmp.path())?;
