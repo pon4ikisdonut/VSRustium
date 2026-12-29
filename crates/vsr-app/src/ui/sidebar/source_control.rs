@@ -195,6 +195,7 @@ fn repository_menu(ui: &mut Ui, state: &mut VsrAppState) {
         ('\u{ec1d}', "Fetch", "git.fetch"),
         ('\u{eb40}', "Pull", "git.pull"),
         ('\u{eb41}', "Push", "git.push"),
+        ('\u{ea68}', "Compare with Branch…", "git.compareWithBranch"),
         ('\u{ec26}', "Stash Changes…", "git.stash"),
         ('\u{ec28}', "Apply Stash…", "git.stashApply"),
         ('\u{ea60}', "Stage All Changes", "git.stageAll"),

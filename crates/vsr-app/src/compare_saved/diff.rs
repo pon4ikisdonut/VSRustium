@@ -68,6 +68,7 @@ pub(super) struct Diff {
     pub disk: Text,
     pub buffer: Text,
     pub changes: Vec<Change>,
+    pub max_rows: usize,
     pub external: bool,
     pub approximate: bool,
 }
@@ -87,7 +88,10 @@ impl Diff {
                 }
             },
         );
-        Self { disk, buffer, changes, external, approximate }
+        let mut diff = Self { disk, buffer, changes, external, approximate, max_rows: 0 };
+        // Include context in the height once, off the UI thread.
+        diff.max_rows = (0..diff.changes.len()).map(|i| diff.rows(i).len()).max().unwrap_or(0);
+        diff
     }
 
     /// Two unchanged context lines on each side, without including
@@ -136,6 +140,25 @@ impl Rows<'_> {
     }
 }
 
+pub(super) fn compare(
+    bytes: &[u8],
+    buffer: TextBuffer,
+    encoding: EncodingInfo,
+    external: bool,
+) -> Result<Diff> {
+    ensure!(bytes.len() <= MAX_BYTES, "Comparison supports up to 1 MiB per side.");
+    let text = std::str::from_utf8(bytes).context("The comparison source is not valid UTF-8")?;
+    let (text, source_encoding) = match text.strip_prefix('\u{feff}') {
+        Some(body) => (body, EncodingInfo::Utf8Bom),
+        None => (text, EncodingInfo::Utf8),
+    };
+    Ok(Diff::new(
+        Text::new(text.to_owned(), source_encoding)?,
+        Text::new(buffer.text(), encoding)?,
+        external,
+    ))
+}
+
 pub(super) fn load(
     path: &Path,
     baseline: FileSnapshot,
@@ -153,16 +176,12 @@ pub(super) fn load(
     ensure!(bytes.len() as u64 == before.len(), "The file changed while reading.");
     // A timestamp-only touch isn't a content change.
     let snapshot = FileSnapshot::from_bytes(&bytes, 0);
-    let text = std::str::from_utf8(&bytes).context("The saved file is not valid UTF-8")?;
-    let (text, disk_encoding) = match text.strip_prefix('\u{feff}') {
-        Some(body) => (body, EncodingInfo::Utf8Bom),
-        None => (text, EncodingInfo::Utf8),
-    };
-    let diff = Diff::new(
-        Text::new(text.to_owned(), disk_encoding)?,
-        Text::new(buffer.text(), encoding)?,
+    let diff = compare(
+        &bytes,
+        buffer,
+        encoding,
         baseline.size != snapshot.size || baseline.fnv1a_hash != snapshot.fnv1a_hash,
-    );
+    )?;
     // Catch same-size rewrites even on coarse timestamp filesystems, and
     // verify the path still names this handle after computing the diff.
     file.rewind()?;

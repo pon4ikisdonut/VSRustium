@@ -532,6 +532,7 @@ pub fn execute_command(state: &mut VsrAppState, ctx: &Context, command_id: &str)
             state.request_signature_help();
         }
         "git.branch" => crate::git_roots::branch::open(state),
+        "git.compareWithBranch" => crate::compare_saved::open_branch(state, ctx),
         "git.checkout" => {
             state.spawn_git_status();
             open_overlay(state, Overlay::BranchPicker);

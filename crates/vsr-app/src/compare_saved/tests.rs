@@ -96,6 +96,49 @@ fn palette_navigation_and_escape_leave_disk_selection_and_undo_intact() -> Resul
 }
 
 #[test]
+fn navigation_between_uneven_changes_keeps_controls_in_place() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let (mut state, _) = saved(temp.path())?;
+    let doc = state.active_doc_mut().unwrap();
+    doc.select_all();
+    doc.paste_text("one\r\nsame\r\nnew\r\nmore\r\nlast\r\n");
+    let ctx = Context::default();
+    open(&mut state, &ctx);
+    let handle = wait(&mut state, &ctx);
+    {
+        let view = handle.lock().unwrap();
+        let Phase::Ready { diff, .. } = &view.phase else { panic!() };
+        assert_eq!(diff.changes.len(), 2);
+        assert!(diff.rows(0).len() < diff.rows(1).len());
+        assert_eq!(diff.max_rows, diff.rows(1).len());
+    }
+    let positions = |state: &mut VsrAppState| {
+        // Allow the centered area to use the previous frame's measured size.
+        frame(state, &ctx, vec![]);
+        let output = frame(state, &ctx, vec![]);
+        ["Close", "Next", "Refresh"].map(|label| {
+            output
+                .shapes
+                .iter()
+                .find_map(|s| match &s.shape {
+                    egui::Shape::Text(t) if t.galley.text() == label => Some(t.pos),
+                    _ => None,
+                })
+                .unwrap()
+        })
+    };
+    let initial = positions(&mut state);
+    for (modifiers, expected) in [(Modifiers::NONE, 1), (Modifiers::SHIFT, 0)] {
+        frame(&mut state, &ctx, vec![key(Key::F7, modifiers)]);
+        assert_eq!(initial, positions(&mut state));
+        assert!(
+            matches!(handle.lock().unwrap().phase, Phase::Ready { selected, .. } if selected == expected)
+        );
+    }
+    Ok(())
+}
+
+#[test]
 fn external_changes_are_compared_without_adopting_a_new_baseline() -> Result<()> {
     let temp = tempfile::tempdir()?;
     let (mut state, path) = saved(temp.path())?;

@@ -149,7 +149,16 @@ async fn command(
         // A vanished .git must not silently redirect the operation to a parent.
         cmd.args(["--git-dir=.git", "--work-tree=."]);
     }
-    if private.is_some() || paths.is_some() {
+    // Older Git versions may not honor GIT_NO_LAZY_FETCH. Local object
+    // inspections must not contact a promisor remote to fetch missing data.
+    if private.is_some()
+        || paths.is_some()
+        || (read_only
+            && matches!(
+                args.first().copied(),
+                Some("for-each-ref" | "ls-tree" | "cat-file" | "rev-parse")
+            ))
+    {
         cmd.env("GIT_ALLOW_PROTOCOL", "").env_remove("GIT_ATTR_SOURCE");
     }
     if paths.is_some() {

@@ -1,5 +1,6 @@
 //! Read-only comparison. Keep the existing editor, selections, undo
 //! history and conflict baseline intact, including on a failed refresh.
+mod branch;
 mod diff;
 #[cfg(test)]
 mod tests;
@@ -24,6 +25,14 @@ fn id() -> Id {
 }
 
 pub(crate) fn eligible(state: &VsrAppState) -> Result<&EditorDocument, &'static str> {
+    let doc = local_file(state)?;
+    if !doc.is_dirty() {
+        return Err("The active file has no unsaved changes.");
+    }
+    Ok(doc)
+}
+
+fn local_file(state: &VsrAppState) -> Result<&EditorDocument, &'static str> {
     let doc = state.active_doc().ok_or("Open a local text file first.")?;
     let path = doc.path.as_ref().ok_or("Save this file once before comparing.")?;
     if state.remote.is_mounted() || !path.is_absolute() || !state.file_snapshots.contains_key(path)
@@ -34,9 +43,6 @@ pub(crate) fn eligible(state: &VsrAppState) -> Result<&EditorDocument, &'static 
     if !matches!(path.components().next(), Some(std::path::Component::Prefix(p)) if matches!(p.kind(), std::path::Prefix::Disk(_) | std::path::Prefix::VerbatimDisk(_)))
     {
         return Err("Comparison needs a local drive path.");
-    }
-    if !doc.is_dirty() {
-        return Err("The active file has no unsaved changes.");
     }
     if doc.malformed_utf8_count > 0 {
         return Err("Comparison requires a valid UTF-8 document.");
@@ -54,18 +60,30 @@ struct View {
     encoding: EncodingInfo,
     baseline: FileSnapshot,
     conflict: Option<ConflictState>,
+    branch: Option<branch::Scope>,
     phase: Phase,
 }
 
+enum Loaded {
+    Choices(branch::Picker),
+    Comparison(Diff),
+}
+
 enum Phase {
-    Loading(oneshot::Receiver<anyhow::Result<Diff>>),
+    Loading(oneshot::Receiver<anyhow::Result<Loaded>>),
+    Choosing(branch::Picker),
     Ready { diff: Diff, selected: usize, reset_scroll: bool },
     Error(String),
 }
 
 impl View {
     fn current(&self, state: &VsrAppState) -> bool {
-        eligible(state).is_ok_and(|doc| {
+        let editor = match &self.branch {
+            Some(scope) if scope.current(state, &self.path) => local_file(state),
+            Some(_) => return false,
+            None => eligible(state),
+        };
+        editor.is_ok_and(|doc| {
             doc.id == self.document
                 && doc.version == self.version
                 && doc.encoding == self.encoding
@@ -80,13 +98,22 @@ impl View {
             return;
         }
         if !self.current(state) {
-            self.phase =
-                Phase::Error("Editor or disk state changed. Refresh to compare again.".into());
+            self.phase = Phase::Error(if self.branch.is_some() {
+                "Editor or repository changed. Choose a branch again.".into()
+            } else {
+                "Editor or disk state changed. Refresh to compare again.".into()
+            });
             return;
         }
         let Phase::Loading(rx) = &mut self.phase else { return };
         self.phase = match rx.try_recv() {
-            Ok(Ok(diff)) => Phase::Ready { diff, selected: 0, reset_scroll: true },
+            Ok(Ok(Loaded::Choices(picker))) => Phase::Choosing(picker),
+            Ok(Ok(Loaded::Comparison(diff))) => {
+                Phase::Ready { diff, selected: 0, reset_scroll: true }
+            }
+            Ok(Err(e)) if self.branch.is_some() => {
+                Phase::Error(format!("Cannot compare with this branch. {e:#}"))
+            }
             Ok(Err(e)) => Phase::Error(format!("Cannot compare the saved file. {e:#}")),
             Err(oneshot::error::TryRecvError::Empty) => return,
             Err(_) => Phase::Error("Comparison stopped. Refresh to try again.".into()),
@@ -99,7 +126,16 @@ pub(crate) fn dismiss(ctx: &Context) {
 }
 
 pub(crate) fn open(state: &mut VsrAppState, ctx: &Context) {
-    let doc = match eligible(state) {
+    start(state, ctx, false);
+}
+
+pub(crate) fn open_branch(state: &mut VsrAppState, ctx: &Context) {
+    start(state, ctx, true);
+}
+
+fn start(state: &mut VsrAppState, ctx: &Context, from_branch: bool) {
+    let editor = if from_branch { local_file(state) } else { eligible(state) };
+    let doc = match editor {
         Ok(doc) => doc,
         Err(reason) => {
             state.toast(NotificationLevel::Info, reason);
@@ -107,10 +143,24 @@ pub(crate) fn open(state: &mut VsrAppState, ctx: &Context) {
         }
     };
     let (Some(tab_id), Some(path)) = (state.active_tab, doc.path.clone()) else { return };
+    let branch = if from_branch {
+        match branch::Scope::new(state, &path) {
+            Ok(scope) => Some(scope),
+            Err(error) => {
+                state.toast(NotificationLevel::Warning, error);
+                return;
+            }
+        }
+    } else {
+        None
+    };
     let baseline = state.file_snapshots[&path];
-    let buffer = doc.buffer.clone();
     let encoding = doc.encoding;
-    let (mut tx, rx) = oneshot::channel();
+    let phase = if let Some(scope) = &branch {
+        scope.list(state, ctx)
+    } else {
+        load_saved(state, ctx, path.clone(), baseline, doc)
+    };
     let view = View {
         path: path.clone(),
         document: doc.id,
@@ -118,10 +168,23 @@ pub(crate) fn open(state: &mut VsrAppState, ctx: &Context) {
         encoding,
         baseline,
         conflict: state.conflict_state(&path).cloned(),
-        phase: Phase::Loading(rx),
+        phase,
+        branch,
     };
     ctx.data_mut(|d| d.insert_temp(id(), Arc::new(Mutex::new(view))));
     crate::actions::open_overlay(state, Overlay::CompareSaved { tab_id });
+}
+
+fn load_saved(
+    state: &VsrAppState,
+    ctx: &Context,
+    path: PathBuf,
+    baseline: FileSnapshot,
+    doc: &EditorDocument,
+) -> Phase {
+    let buffer = doc.buffer.clone();
+    let encoding = doc.encoding;
+    let (mut tx, rx) = oneshot::channel();
     let ctx = ctx.clone();
     state.runtime.spawn(async move {
         // Closing or refreshing drops the receiver. Bound concurrent reads
@@ -134,7 +197,7 @@ pub(crate) fn open(state: &mut VsrAppState, ctx: &Context) {
         let Ok(permit) = permit else { return };
         let result = tokio::task::spawn_blocking(move || {
             let _permit = permit;
-            diff::load(&path, baseline, buffer, encoding)
+            diff::load(&path, baseline, buffer, encoding).map(Loaded::Comparison)
         })
         .await
         .unwrap_or_else(|e| Err(e.into()));
@@ -142,6 +205,7 @@ pub(crate) fn open(state: &mut VsrAppState, ctx: &Context) {
             ctx.request_repaint();
         }
     });
+    Phase::Loading(rx)
 }
 
 fn display_line(line: &str) -> (String, &'static str) {
@@ -164,7 +228,8 @@ fn display_line(line: &str) -> (String, &'static str) {
     (text, ending)
 }
 
-fn grid(ui: &mut Ui, p: &ThemePalette, rows: diff::Rows<'_>, height: f32, reset: bool) {
+fn grid(ui: &mut Ui, p: &ThemePalette, diff: &diff::Diff, index: usize, height: f32, reset: bool) {
+    let rows = diff.rows(index);
     let width = ui.available_width();
     let font = FontId::monospace(13.);
     let row = ui.fonts(|f| f.row_height(&font)).max(16.) + 5.;
@@ -173,7 +238,10 @@ fn grid(ui: &mut Ui, p: &ThemePalette, rows: diff::Rows<'_>, height: f32, reset:
     if reset {
         scroll = scroll.scroll_offset(egui::Vec2::ZERO);
     }
-    scroll.auto_shrink([false, true]).max_height(height).min_scrolled_height(row).show_rows(
+    // A centered modal must keep its controls under the pointer when F7
+    // switches between changes of different lengths.
+    let height = height.min(row * diff.max_rows as f32);
+    scroll.auto_shrink([false, false]).max_height(height).min_scrolled_height(row).show_rows(
         ui,
         row,
         rows.len(),
@@ -212,8 +280,20 @@ fn grid(ui: &mut Ui, p: &ThemePalette, rows: diff::Rows<'_>, height: f32, reset:
     );
 }
 
-fn body(ui: &mut Ui, p: &ThemePalette, view: &mut View, height: f32) {
+fn body(ui: &mut Ui, state: &VsrAppState, view: &mut View, height: f32) {
+    let p = &state.palette;
+    if let Some(scope) = &view.branch {
+        scope.heading(ui);
+    }
     let (diff, selected, reset) = match &mut view.phase {
+        Phase::Choosing(picker) => {
+            if let Some(choice) = picker.draw(ui, height) {
+                if let Some(scope) = &mut view.branch {
+                    view.phase = scope.compare(state, ui.ctx(), choice);
+                }
+            }
+            return;
+        }
         Phase::Loading(_) => {
             ui.spinner();
             return;
@@ -224,15 +304,24 @@ fn body(ui: &mut Ui, p: &ThemePalette, view: &mut View, height: f32) {
         }
         Phase::Ready { diff, selected, reset_scroll } => (diff, selected, reset_scroll),
     };
-    if diff.external || view.conflict.is_some() {
+    if view.branch.is_some() && view.conflict.is_some() {
+        ui.colored_label(
+            p.warning_fg,
+            "External change detected. The comparison uses the open editor.",
+        );
+    } else if diff.external || view.conflict.is_some() {
         ui.colored_label(p.warning_fg, "External change detected. Showing the disk snapshot. Saving still requires a conflict check.");
     }
     ui.horizontal_wrapped(|ui| {
-        ui.colored_label(
-            p.git_deleted,
-            format!("- Disk snapshot · {}", diff.disk.encoding.label()),
-        );
-        ui.colored_label(p.git_added, format!("+ Unsaved · {}", diff.buffer.encoding.label()));
+        let left = if view.branch.is_some() { "Git snapshot" } else { "Disk snapshot" };
+        let right =
+            if view.branch.is_some() && state.active_doc().is_some_and(|doc| !doc.is_dirty()) {
+                "Editor"
+            } else {
+                "Unsaved"
+            };
+        ui.colored_label(p.git_deleted, format!("- {left} · {}", diff.disk.encoding.label()));
+        ui.colored_label(p.git_added, format!("+ {right} · {}", diff.buffer.encoding.label()));
     });
     let count = diff.changes.len();
     if count == 0 {
@@ -263,7 +352,7 @@ fn body(ui: &mut Ui, p: &ThemePalette, view: &mut View, height: f32) {
         ui.weak("Shift+F7 / F7");
     });
     let available = (height - ui.min_rect().height() - 8.).max(60.);
-    grid(ui, p, diff.rows(*selected), available, std::mem::take(reset));
+    grid(ui, p, diff, *selected, available, std::mem::take(reset));
 }
 
 pub(crate) fn show(state: &mut VsrAppState, ctx: &Context, tab_id: u64) {
@@ -277,27 +366,37 @@ pub(crate) fn show(state: &mut VsrAppState, ctx: &Context, tab_id: u64) {
     view.poll(state);
     let mut close = ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape));
     let mut refresh = false;
+    let from_branch = view.branch.is_some();
     let height = (ctx.screen_rect().height() - 76.).clamp(90., 700.);
     let modal = egui::Modal::new(id()).show(ctx, |ui| {
         ui.set_width((ctx.screen_rect().width() - 60.).clamp(150., 1080.));
         ui.set_max_height(height + 52.);
         ui.horizontal_wrapped(|ui| {
-            ui.heading("Compare with Saved");
+            ui.heading(if from_branch { "Compare with Branch" } else { "Compare with Saved" });
             close |= ui.button("Close").clicked();
+            let label = if from_branch && !matches!(view.phase, Phase::Choosing(_)) {
+                "Branches…"
+            } else {
+                "Refresh"
+            };
             refresh = ui
-                .add_enabled(!matches!(view.phase, Phase::Loading(_)), egui::Button::new("Refresh"))
+                .add_enabled(!matches!(view.phase, Phase::Loading(_)), egui::Button::new(label))
                 .clicked();
         });
-        let name = view.path.file_name().unwrap_or_default().to_string_lossy();
+        let name = view
+            .branch
+            .as_ref()
+            .map(branch::Scope::label)
+            .unwrap_or_else(|| view.path.file_name().unwrap_or_default().to_string_lossy());
         ui.add(
             egui::Label::new(egui::RichText::new(review::text(&name).as_ref()).weak()).truncate(),
         )
         .on_hover_text(review::text(&view.path.to_string_lossy()).as_ref());
         ScrollArea::vertical()
-            .id_salt("saved-body")
+            .id_salt(("saved-body", matches!(view.phase, Phase::Choosing(_))))
             .max_height(height - 24.)
             .auto_shrink([false, true])
-            .show(ui, |ui| body(ui, &state.palette, &mut view, height - 24.));
+            .show(ui, |ui| body(ui, state, &mut view, height - 24.));
     });
     drop(view);
     if close || modal.should_close() {
@@ -308,6 +407,6 @@ pub(crate) fn show(state: &mut VsrAppState, ctx: &Context, tab_id: u64) {
         state.debug_console_focused = false;
         ctx.memory_mut(|m| m.stop_text_input());
     } else if refresh {
-        open(state, ctx);
+        start(state, ctx, from_branch);
     }
 }
