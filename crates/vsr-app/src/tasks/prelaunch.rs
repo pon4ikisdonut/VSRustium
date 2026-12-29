@@ -1,4 +1,4 @@
-//! Resolve a literal label in the launch file's own folder. This is a host
+//! Resolve a label or default build in the launch file's own folder. This is a host
 //! plan even when the window also has a Dev Container terminal binding.
 
 mod bindings;
@@ -8,6 +8,8 @@ use crate::launch::prelaunch::Ticket;
 use crate::VsrAppState;
 use bindings::Bindings;
 use std::sync::Arc;
+
+pub(crate) const DEFAULT_BUILD: &str = "${defaultBuildTask}";
 
 pub(crate) struct Build {
     workspace: Arc<Workspace>,
@@ -37,10 +39,27 @@ impl Build {
             let mut budget = MAX_CATALOG_BYTES;
             load_source(&path, Some(folder), &workspace, false, &mut budget, &mut entries)
                 .map_err(|error| format!("{}: {error}", path.display()))?;
-            let entry = entries
-                .into_iter()
-                .find(|entry| entry.label() == label)
-                .ok_or_else(|| format!("Task {label:?} was not found in {}.", path.display()))?;
+            let entry = if label == DEFAULT_BUILD {
+                let mut defaults = entries.iter().filter(|entry| {
+                    let group = super::group(&entry.task, super::PLATFORM);
+                    group["kind"] == "build" && group["isDefault"] == true
+                });
+                let entry = defaults.next().ok_or_else(|| {
+                    format!("Set a default build task in {} before debugging.", path.display())
+                })?;
+                if defaults.next().is_some() {
+                    return Err(format!(
+                        "Multiple default build tasks in {}. Choose one.",
+                        path.display()
+                    ));
+                }
+                entry
+            } else {
+                entries
+                    .iter()
+                    .find(|entry| entry.label() == label)
+                    .ok_or_else(|| format!("Task {label:?} was not found in {}.", path.display()))?
+            };
             if tx.is_closed() {
                 return Err("Launch cancelled.".into());
             }

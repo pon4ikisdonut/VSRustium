@@ -5,7 +5,7 @@
 mod tests;
 
 use super::{Launch, Project, Selection, Target, VsrAppState};
-use crate::tasks::prelaunch::Build;
+use crate::tasks::prelaunch::{Build, DEFAULT_BUILD};
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 use tokio::sync::oneshot;
@@ -75,9 +75,9 @@ impl Preview {
             .filter(|label| {
                 !label.trim().is_empty()
                     && !label.contains(char::is_control)
-                    && !label.contains("${")
+                    && (*label == DEFAULT_BUILD || !label.contains("${"))
             })
-            .ok_or("Use a literal task label for preLaunchTask.")?;
+            .ok_or("Use a literal task label or ${defaultBuildTask} for preLaunchTask.")?;
         Ok(Self { folder, label: label.to_owned(), phase: Phase::Requested(text.into()) })
     }
 

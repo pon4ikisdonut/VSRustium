@@ -235,10 +235,41 @@ fn live_debugpy_runs_the_program_created_by_the_last_step() {
 }
 
 #[test]
+fn default_build_requires_one_host_default_in_the_launch_folder_and_explicit_approval() {
+    let mut f = Fixture::new();
+    write(&f.root.join(".vscode/launch.json"), &launch(json!(DEFAULT_BUILD)));
+    let tasks = f.root.join(".vscode/tasks.json");
+    let default = json!({"kind":"build","isDefault":true});
+    let mut plan = build_plan();
+    plan["tasks"][1]["group"] = default.clone();
+    write(&f.sibling.join(".vscode/tasks.json"), &plan);
+    assert!(f.preview(false).unwrap_err().contains("Set a default"));
+    f.state.debug.launch.cancel_review();
+
+    plan["tasks"][0]["group"] = default;
+    write(&tasks, &plan);
+    assert!(f.preview(false).unwrap_err().contains("Multiple default"));
+    f.state.debug.launch.cancel_review();
+
+    plan["tasks"][0][crate::launch::PLATFORM] = json!({"group":"test"});
+    write(&tasks, &plan);
+    f.preview(false).unwrap();
+    assert!(f.state.terminal_manager.is_empty());
+    f.approve();
+    let received = f.root.join("target dir/received");
+    f.wait(|state| received.exists() && !state.task_runner.prelaunch());
+    assert!(!f.sibling.join("prepared").exists());
+    f.state.stop_debug_session();
+    f.state.terminal_manager.close_all();
+}
+
+#[test]
 fn malformed_labels_missing_commands_and_unsupported_tasks_never_start() {
     let mut f = Fixture::new();
     let path = f.root.join(".vscode/launch.json");
-    for label in [json!(""), json!("${defaultBuildTask}"), json!({"task":"compile"}), Value::Null] {
+    for label in
+        [json!(""), json!("prefix ${defaultBuildTask}"), json!({"task":"compile"}), Value::Null]
+    {
         write(&path, &launch(label));
         f.state.start_debug_session();
         assert!(!f.state.debug.launch.reviewing());
