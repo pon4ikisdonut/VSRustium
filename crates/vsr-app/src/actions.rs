@@ -127,6 +127,9 @@ pub fn execute_command(state: &mut VsrAppState, ctx: &Context, command_id: &str)
         | "workbench.action.saveWorkspaceAs" => crate::multi::command(state, ctx, command_id),
         "workbench.action.openRecent" => open_overlay(state, Overlay::RecentFolders),
         "workbench.action.reopenClosedEditor" => state.reopen_closed_file(),
+        crate::app::mru::PREVIOUS | crate::app::mru::LEAST => {
+            crate::app::mru::select(state, ctx, command_id);
+        }
         "workbench.action.quickOpen" => {
             open_overlay(state, Overlay::QuickOpen);
         }

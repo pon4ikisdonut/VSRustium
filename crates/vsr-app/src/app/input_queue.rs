@@ -12,11 +12,49 @@ mod tests;
 #[derive(Default)]
 pub(super) struct OrderedInput {
     pending: VecDeque<(Event, Modifiers)>,
+    shortcut_tab: Option<(usize, Event)>,
+    pub(super) tab_owned_by_widget: bool,
     deferred_close: bool,
     saw_v_press: bool,
 }
 
 impl OrderedInput {
+    // egui decides Tab focus traversal before widgets or shortcut dispatch
+    // can consume the event. Park only the workbench shortcut, then return
+    // it at its original position for binding lookup and shortcut recording.
+    pub(super) fn park_tab(&mut self, input: &mut RawInput) {
+        if let Some(i) = input.events.iter().position(super::mru::is_tab) {
+            self.shortcut_tab = Some((i, input.events.remove(i)));
+        }
+    }
+
+    pub(super) fn restore_tab(&mut self, ctx: &Context) {
+        if let Some((index, event)) = self.shortcut_tab.take() {
+            ctx.input_mut(|i| i.events.insert(index.min(i.events.len()), event));
+        }
+    }
+
+    // RawInput.modifiers describes the end of the OS batch. Multiple presses
+    // with Ctrl held can still be waiting behind the first one.
+    pub(super) fn more_switch_input(&self) -> bool {
+        self.pending
+            .iter()
+            .find(|(event, _)| {
+                !matches!(event, Event::Key { pressed: false, .. } | Event::PointerMoved(_))
+            })
+            .is_some_and(|(event, _)| {
+                matches!(event, Event::Key { modifiers, .. } if modifiers.ctrl)
+                    || matches!(
+                        event,
+                        Event::Key { key: Key::Escape, .. } | Event::WindowFocused(false)
+                    )
+            })
+    }
+
+    pub(super) fn closing(&self) -> bool {
+        self.deferred_close
+    }
+
     // With no clipboard text egui-winit 0.31 can swallow Ctrl+Shift+V
     // entirely except for the release. Observe every delivered batch before
     // modal and text-field handling: a Paste in another widget still owns

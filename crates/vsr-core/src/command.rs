@@ -133,6 +133,18 @@ pub fn builtin_commands() -> Vec<CommandDescriptor> {
             Some("File"),
             Some("Ctrl+Shift+T")
         ),
+        cmd!(
+            "workbench.action.quickOpenPreviousRecentlyUsedEditor",
+            "Open Previous Recently Used Editor",
+            Some("Go"),
+            Some("Ctrl+Tab")
+        ),
+        cmd!(
+            "workbench.action.quickOpenLeastRecentlyUsedEditor",
+            "Open Least Recently Used Editor",
+            Some("Go"),
+            Some("Ctrl+Shift+Tab")
+        ),
         cmd!("workbench.action.quickOpen", "Go to File...", Some("Go"), Some("Ctrl+P")),
         cmd!(
             "breadcrumbs.focusAndSelect",

@@ -175,6 +175,8 @@ impl KeybindingMatcher {
     #[must_use]
     pub fn with_defaults() -> Self {
         let debug_stopped = Some("debugState == 'stopped' && !terminalFocus && !overlayVisible");
+        let switch_editor =
+            Some("!terminalFocus && !debugConsoleFocus && !findWidgetVisible && !overlayVisible");
         let defaults = [
             ("ctrl+shift+p", "workbench.action.showCommands", None),
             ("f1", "workbench.action.showCommands", None),
@@ -186,6 +188,8 @@ impl KeybindingMatcher {
                 "workbench.action.reopenClosedEditor",
                 Some("!terminalFocus && !overlayVisible"),
             ),
+            ("ctrl+tab", "workbench.action.quickOpenPreviousRecentlyUsedEditor", switch_editor),
+            ("ctrl+shift+tab", "workbench.action.quickOpenLeastRecentlyUsedEditor", switch_editor),
             ("ctrl+g", "workbench.action.gotoLine", None),
             ("ctrl+shift+o", "workbench.action.gotoSymbol", Some("editorTextFocus")),
             ("ctrl+s", "workbench.action.files.save", Some("!terminalFocus")),

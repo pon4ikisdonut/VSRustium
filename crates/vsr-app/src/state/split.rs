@@ -54,6 +54,7 @@ impl VsrAppState {
     }
 
     pub(crate) fn join_editors(&mut self) {
+        self.mru.cancel();
         self.secondary_tab = None;
         self.right_pane_active = false;
         self.split_editor = false;
@@ -101,6 +102,7 @@ impl VsrAppState {
     /// Selecting a visible tab follows it. Other tabs replace the focused pane.
     pub(crate) fn select_tab(&mut self, id: u64) {
         if self.active_tab != Some(id) {
+            self.mru.visit(id);
             if self.split_editor && self.secondary_tab == Some(id) {
                 self.secondary_tab = self.active_tab;
                 self.right_pane_active = !self.right_pane_active;

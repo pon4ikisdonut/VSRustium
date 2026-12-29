@@ -17,6 +17,7 @@ use crate::ui::{activity_bar, editor_area, overlays, panel, sidebar, status_bar,
 
 mod autosave;
 mod input_queue;
+pub(crate) mod mru;
 
 const KEY_CHORD_TIMEOUT: Duration = Duration::from_secs(2);
 
@@ -154,12 +155,15 @@ impl VsrApp {
     }
 
     fn handle_global_shortcuts(&mut self, ctx: &Context) {
+        self.input.restore_tab(ctx);
         let preview_release = self.input.unpaired_preview_release(ctx);
         if modal_input_active(&self.state, ctx) || crate::keybindings::capture(&self.state, ctx) {
+            self.state.mru.cancel();
             self.pending_chords.clear();
             self.pending_chord_since = None;
             return;
         }
+        self.begin_switch(ctx);
         // Cancel the drag before Escape reaches a keybinding or an open find field.
         if self.state.dragged_tab_id.is_some()
             && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, Key::Escape))
@@ -257,10 +261,19 @@ impl VsrApp {
                 Dispatch::Command(command) => {
                     self.pending_chords.clear();
                     self.pending_chord_since = None;
-                    execute_command(&mut self.state, ctx, &command);
+                    if mru::is_tab(event) && mru::command(&command) {
+                        if self.input.tab_owned_by_widget || !self.can_switch(ctx) {
+                            continue;
+                        }
+                        mru::step(&mut self.state, &command);
+                    } else {
+                        self.state.mru.cancel();
+                        execute_command(&mut self.state, ctx, &command);
+                    }
                     mark_consumed(&events, &mut consumed, index);
                 }
                 Dispatch::Prefix(sequence) => {
+                    self.state.mru.cancel();
                     self.pending_chords = sequence;
                     self.pending_chord_since = Some(Instant::now());
                     mark_consumed(&events, &mut consumed, index);
@@ -272,6 +285,7 @@ impl VsrApp {
             ctx.input_mut(|input| retain_unconsumed_events(&mut input.events, &consumed));
         }
 
+        self.finish_switch(ctx);
         // Escape closes floating find bar when no modal overlay is active
         if self.state.find_bar.open
             && matches!(self.state.overlay, Overlay::None)
@@ -307,6 +321,14 @@ fn find_dispatch(
     for candidate in candidates {
         let sequence = chord_sequence(pending, candidate);
         if let Some(command) = matched_command(matcher, &sequence, context) {
+            // An existing user chord beginning with Ctrl+Tab predates these defaults.
+            if pending.is_empty()
+                && candidate.key == "tab"
+                && mru::command(&command)
+                && matcher.has_prefix_with_context(&sequence, context)
+            {
+                return Some(Dispatch::Prefix(sequence));
+            }
             return Some(Dispatch::Command(command));
         }
     }
@@ -377,16 +399,19 @@ fn key_event_specs(key: Key, modifiers: egui::Modifiers) -> Vec<KeyEventSpec> {
     if modifiers.mac_cmd && !modifiers.ctrl {
         // On macOS Cmd is both egui's `command` and `mac_cmd`. Existing defaults use
         // Ctrl, whereas custom bindings may explicitly use Cmd/meta; try both without
-        // inventing a Ctrl+Cmd chord that the user did not press.
-        specs.push(KeyEventSpec::new(
-            KeybindingModifiers {
-                ctrl: true,
-                shift: modifiers.shift,
-                alt: modifiers.alt,
-                meta: false,
-            },
-            key_name.clone(),
-        ));
+        // inventing a Ctrl+Cmd chord that the user did not press. Ctrl+Tab
+        // uses physical Control and must not shadow a user's Cmd+Tab.
+        if key != Key::Tab {
+            specs.push(KeyEventSpec::new(
+                KeybindingModifiers {
+                    ctrl: true,
+                    shift: modifiers.shift,
+                    alt: modifiers.alt,
+                    meta: false,
+                },
+                key_name.clone(),
+            ));
+        }
         specs.push(KeyEventSpec::new(
             KeybindingModifiers {
                 ctrl: false,
@@ -644,8 +669,16 @@ fn retain_unconsumed_events(events: &mut Vec<Event>, consumed: &[bool]) {
 }
 
 impl eframe::App for VsrApp {
-    fn raw_input_hook(&mut self, _ctx: &Context, input: &mut egui::RawInput) {
+    fn raw_input_hook(&mut self, ctx: &Context, input: &mut egui::RawInput) {
         self.input.prepare(input, &self.state.keybindings);
+        if input.events.iter().any(mru::is_tab) {
+            // TextEdit may surrender focus as egui processes Tab. Preserve
+            // ownership from before the focus change as well as after it.
+            self.input.tab_owned_by_widget = self.widget_owns_tab(ctx);
+            if !self.input.tab_owned_by_widget {
+                self.input.park_tab(input);
+            }
+        }
     }
 
     fn update(&mut self, ctx: &Context, _frame: &mut eframe::Frame) {
@@ -731,6 +764,7 @@ impl eframe::App for VsrApp {
             self.updates.update(&mut self.state, ctx);
         }
         overlays::show(&mut self.state, ctx);
+        mru::show(&self.state, ctx);
         if cfg!(any(target_os = "windows", target_os = "linux")) {
             resize_window_at_edge(ctx);
         }

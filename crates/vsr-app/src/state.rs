@@ -748,6 +748,7 @@ pub struct VsrAppState {
     pub snippet_session: Option<SnippetSession>,
     pub tabs: Vec<EditorTab>,
     pinned_tabs: BTreeSet<u64>,
+    pub(crate) mru: crate::app::mru::History,
     closed_files: Vec<(PathBuf, Position, bool)>,
     pub active_tab: Option<u64>,
     /// The tab in the unfocused pane. Mirrors share an ID, buffer and undo history.
@@ -983,6 +984,7 @@ impl VsrAppState {
             snippet_session: None,
             tabs: Vec::new(),
             pinned_tabs: BTreeSet::new(),
+            mru: Default::default(),
             closed_files: Vec::new(),
             active_tab: None,
             secondary_tab: None,
@@ -1225,6 +1227,7 @@ impl VsrAppState {
         if self.workspace_root.as_deref() != Some(&canonical) {
             self.debug.launch = crate::launch::LaunchProfiles::default();
         }
+        self.mru.cancel();
         self.file_ranking.clear();
         self.file_index = Arc::default();
         if self.workspace_file != file {
@@ -2065,6 +2068,7 @@ impl VsrAppState {
             return;
         };
         let removed = self.tabs.remove(pos);
+        self.mru.closed(tab_id);
         if self.markdown_side.as_ref().is_some_and(|side| side.tab == tab_id) {
             crate::preview::side::close(self);
         }
