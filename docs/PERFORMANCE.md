@@ -102,6 +102,19 @@ With recovery enabled, [the X11 input test](#text-on-screen) ran three launches 
 
 Startup on this WSL2 installation was slower. With warm executable pages on ext4, a fresh empty window took 1,505 ms median and a project took 2,579 ms. Median resident memory was 114.3 and 118.4 MiB respectively. The virtual disk resided on an external drive. In a separate alternating comparison using memory-backed executable copies and fresh ext4 profiles, the public 0.2.3 Linux build took 1,490 ms for an empty window and the development build took 1,477 ms. Each median covers four launches. A system call trace of the development build found 639 file checks just for six undiscovered developer tools on the inherited 71-entry search path. Four language registrations searched for the same TypeScript server.
 
+### Background tool discovery
+
+The desktop now defers the first language server and debug adapter scan to a worker. It shares a lookup for repeated commands within that scan. The Debug view can still accept a manual choice. An adapter rescan checks the current environment again. Resolving a tool for launch and approving a folder are separate operations.
+
+The comparison used two optimized Linux builds with the same application source except for tool discovery. The SHA-256 prefixes were `ddf958dc210bd7fb` before and `b961d8381e75ec6b` after. Both ran from memory-backed storage under Xvfb with the inherited 71-entry search path. Each process opened an empty window with a fresh profile, the update check off and Hot Exit off. Four pairs ran per profile location, reversing the build order for the middle two pairs. The timer ended at the first visible X11 window. The poll loop waited 10 ms between queries.
+
+| Profile location | Before, median | After, median | After, range |
+| --- | ---: | ---: | ---: |
+| ext4 on the WSL2 virtual disk | 1,553.54 ms | 221.57 ms | 201.10–229.21 ms |
+| tmpfs | 1,508.23 ms | 217.29 ms | 205.07–911.66 ms |
+
+A separate system call trace found no searches for those six missing commands on the main thread after this change. The worker checked the TypeScript server once per directory. The profile on tmpfs had one slower launch. This comparison measures the delay to a visible window on one unusually long search path. The file, first painted text and completion of the background scan can arrive later. The measurements do not predict a similar improvement on a short local search path.
+
 ## Editor operations
 
 The [benchmark](../crates/vsr-app/examples/workbench_bench.rs) runs on a warm filesystem cache and discards one initial iteration. It records the median and nearest-rank 95th percentile. The Windows measurements bracket [the file loading and position changes](https://github.com/pon4ikisdonut/VSRustium/commit/9b4268e). The [initial harness](https://github.com/pon4ikisdonut/VSRustium/commit/ab43232) and the optimized run used the same inputs.

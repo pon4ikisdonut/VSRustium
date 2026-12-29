@@ -112,7 +112,21 @@ The [development branch](https://github.com/pon4ikisdonut/VSRustium/tree/dev) st
 
 Run `vsr-app -g src/main.rs:42:7` or `vsr-app --profile Work --goto "C:\My Project\notes.txt:12"`. Lines and UTF-16 columns start at one. Omit the column for the start of a line. The editor restores an existing draft before positioning the caret. Use `-g -- -notes.txt:3` for a leading dash. The command accepts one existing file. Extra colons in filenames are unsupported. `vsr-app --help` prints the full syntax without opening a window.
 
+#### Sort lines and remove duplicates
+
+Select one or more blocks and run **Sort Lines Ascending**, **Sort Lines Descending** or **Delete Duplicate Lines** from the Command Palette. With a single caret and no selection the command covers the document. Each separate block is processed independently. A selection ending at the start of the next row leaves that row alone.
+
+Sorting compares Unicode code points. Case and whitespace matter. Removing duplicates keeps the first copy. One Undo restores the previous rows, selections and breakpoints. The combined selection limit is 16 MiB or 500,000 rows.
+
+#### Preview a Markdown draft
+
+Run **Markdown: Open Preview** or press `Ctrl+Shift+V`. The read-only preview supports task lists, inline code, fenced blocks and tables with up to 12 columns. Use `\|` for a literal pipe in a table cell. The same renderer handles Markdown notebook cells. It accepts up to 128 KiB and never fetches images or runs embedded HTML. If the clipboard is empty and the shortcut does nothing, release V before the modifiers or use the palette.
+
+![Native Markdown preview with a checklist, an escaped pipe and a nested code fence](docs/markdown-preview.png)
+
 #### Read code with a language server
+
+The window opens while VSRustium checks for local language servers and debug adapters in the background. The Debug view shows **Checking…** during discovery. You can still select an adapter manually. Launching a server still requires folder approval.
 
 On a symbol, press `Alt+F12` for **Peek Definition**. The preview highlights the target and shows unsaved workspace text when available. Choose a result, press Enter to open it or Esc to keep your current location. `F12` jumps directly to a single definition. The preview is read-only and limited to workspace files up to 2 MiB.
 
@@ -146,6 +160,7 @@ With the terminal focused, `Ctrl+Shift+C` copies a selection. On Windows, `Ctrl+
 
 #### Review and run tests
 
+- Enter `@failed` in **Filter tests** to see failures. Combine a status and a name with `@failed login`. Use `@failed @skipped` for either outcome or `!@skipped` to hide skipped tests. Other filters include `@passed`, `@ready`, `@missing` and, for live adapters, `@queued` and `@running`. Escape a literal name with `\@failed`. The filter changes the tree only. **Run All** and **Rerun Failed** include hidden tests.
 - Select **Python · pytest** or **Python · unittest** in Testing. **Python definitions** lists matching definitions from saved files without importing modules. Open a row to inspect the source. When ready, approve the folder and use **Discover** for runtime IDs, parameterized tests and runner-specific rules.
 - For an extension adapter in a multi-root workspace, first open a file from the intended folder. Under **Extension adapter**, verify the full path and choose **Installed extensions…** or **Load Folder Adapter…**. Review the package before **Trust and Load**. Test support is detected after loading. Select a controller, approve the folder and adapter, then use **Discover**. Choose a Run or Coverage profile to filter by test tag. In-progress status is provisional until the final report arrives.
 - The multi-root test process receives one folder and no editor text. Changing folders stops it and requires new approval. Node runs with your operating-system permissions. Only approve code you trust. For a contributed tree, go to **Extensions → Open Tree…**, review the extension and choose **Trust and Open View**. This opens a native tree without dispatching a command on an item.

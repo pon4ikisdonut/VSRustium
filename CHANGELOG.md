@@ -8,6 +8,9 @@ The [20-workflow estimate](docs/PARITY.md) remains **67.5%**. The changes below 
 
 ### Added
 
+- Sort selected rows or the full document in either direction and delete exact duplicate lines. Undo restores the previous text and markers.
+- Filter Test Explorer by status, combine statuses with a name and exclude a result with `!@failed`. Rerunning failures still includes hidden tests.
+- Preview task lists, fenced code and tables with escaped pipes in Markdown files and notebook cells.
 - Pin an editor to keep it through bulk close, workspace changes and session recovery. Open a file at a line and optional UTF-16 column with `vsr-app -g path:line:column`.
 - Peek at a definition with `Alt+F12`. The read-only preview includes unsaved changes in open workspace files.
 - Select a local or cached remote branch from Source Control or the status bar. Review both commits before creating a local tracking branch.
@@ -25,6 +28,9 @@ The [20-workflow estimate](docs/PARITY.md) remains **67.5%**. The changes below 
 
 ### Improved and fixed
 
+- Keep the Test Explorer filter, results and output visible together when discovery finishes. Recognize the Markdown preview shortcut when the desktop delivers only the modified V release.
+- Convert between editor rows and UTF-16 language server positions for mixed line endings. Send a full snapshot for a change inside a CRLF pair and resume incremental updates on the next ordinary edit.
+- Distinguish same-name drafts and display hidden directional controls explicitly when closing editors or switching folders.
 - Restore one copy of each live draft when revisiting an unchanged workspace checkpoint. Keep edits from a different window available. Protect tabs pinned during a pending bulk close.
 - Use `Alt+R` in Find without opening the Run menu. Keep menu mnemonics out of active inputs and dialogs. Display control characters and text direction overrides explicitly during review.
 - Keep syntax positions and breakpoints consistent through changes to CRLF, standalone carriage returns and Unicode line separators. Restore the viewport after Undo and Redo.
@@ -40,6 +46,8 @@ The [20-workflow estimate](docs/PARITY.md) remains **67.5%**. The changes below 
 - Keep runtime tests and debug controls in place when a Python source preview arrives. The preview has its own cancel button.
 
 ### Performance
+
+The desktop now looks for language servers and debug adapters in the background and shares repeated lookups within one scan. On a WSL2 installation with a 71-entry search path, the median time to the first visible empty window fell from 1,554 ms to 222 ms. See [the startup comparison](docs/PERFORMANCE.md#background-tool-discovery).
 
 Quick Open keeps the best 100 matches and ranks large searches off the UI thread. For a fixed 100,000-path list, median ranking time for `rs` fell from 69.5 to 32.7 ms on Windows GNU and from 59.7 to 23.3 ms on Debian under WSL2. [Reproduction steps](docs/PERFORMANCE.md#quick-open-ranking) include the scope of the measurement.
 

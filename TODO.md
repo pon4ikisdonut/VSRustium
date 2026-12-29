@@ -117,11 +117,14 @@ The goal is a fast native Rust editor for everyday use with familiar VS Code wor
 - [x] **Editor** — add Sticky Scroll for the editor and Explorer and reduce the cost of Unicode input and file loading.
 - [x] **Editor** — drag to split or swap two editors. Check Escape and Undo with dirty buffers. Support keyboard breadcrumb search and file path visibility settings.
 - [x] **Editor** — pin tabs, revisit a workspace during a background checkpoint and preserve newer edits from a second window. Open a file at a UTF-16 location with `--goto`.
+- [x] **Editor** — sort and deduplicate selected rows. Check a repeated command after reducing a selection to one line, disjoint ranges, BOM, CRLF, breakpoints and Undo.
+- [x] **Test Explorer** — filter completed and live results, keep failures outside the visible subset eligible for rerun and verify the dialog at multiple window sizes.
 - [x] **Terminals** — copy or interrupt once per desktop key event. Kill a Unix terminal with pending input and verify that no command is submitted.
 - [ ] **Editor** — arbitrary groups, drag between windows, large-file responsiveness, Unicode and IME behavior. Compare screenshots and keyboard navigation at multiple scales.
 - [x] **Language tools** — full semantic foreground tokens with stale response guards, refresh, Unicode and a live rust-analyzer regression.
 - [x] **Language tools** — apply semantic token deltas and request ranges on range-only servers. Check stale results and full refresh after invalid edits. Verify type and parameter hints with rust-analyzer.
 - [x] **Language tools** — peek at unsaved definitions, cancel without navigating and open a target. Add and remove hint providers without showing results from an old registration.
+- [x] **Language tools** — replay incremental and full changes on one server through a CRLF split. Check ranges, semantic tokens and hints with Unicode separators.
 - [ ] **Language tools** — broaden real-server checks for actions, rename, hints and references across languages. Extend hint selectors and add inline placement that preserves cursor geometry.
 - [x] **Merges** — aligned Current, Incoming and diff3 Base comparisons, per-conflict drafts, keyboard navigation and safe save.
 - [x] **Git stashes** — review and save literal paths with optional untracked files, apply by object ID with the index, handle conflicts and retain the entry.
@@ -140,6 +143,7 @@ The goal is a fast native Rust editor for everyday use with familiar VS Code wor
 - [x] **Settings** — exchange compatible shortcuts through a separate sync file. Preserve conflicts and reject shortcuts that intercept clipboard actions.
 - [x] **Notebooks** — review and run multiple code cells in order. Stop after an exception. Apply or clear outputs, keep metadata and undo one batch.
 - [x] **Workbench** — expand numbered Emmet lists with implicit elements and verify Undo on CRLF source.
+- [x] **Workbench** — render Markdown lists with checkboxes, tables with literal pipes and nested code fences in native previews. Test both populated and empty clipboard paths.
 - [ ] **Settings** — profile management and optional account sync with reviewed conflict resolution.
 - [x] **Notebook interpreter** — choose a local Python executable, review the first launch, detect a changed target and preserve unapplied work on cancellation.
 - [x] **Notebook cells** — edit structure, preview Markdown, move with the keyboard, cancel Python launch and apply an output exactly once. Undo restores the original JSON.
@@ -148,6 +152,7 @@ The goal is a fast native Rust editor for everyday use with familiar VS Code wor
 - [x] **CSS Emmet** — expand common CSS shorthands through the command, preserve semicolons and support one-step undo.
 - [ ] **Workbench** — Markdown fidelity, broader Emmet syntax, icon themes, keyboard-only navigation, accessibility and localization.
 - [x] **Performance** — reproducible [startup, memory and editor measurements](docs/PERFORMANCE.md) with a controlled executable page cache on Linux.
+- [x] **Performance** — move developer tool discovery off the desktop thread, keep manual adapter choices and compare release builds on the same long search path.
 - [x] **Input latency** — measure the first settled text and the delay to an updated line in Xvfb. Test 4 KiB and 8 MiB files with and without recovery. Move periodic recovery writes off the UI thread.
 - [ ] **Performance** — repeat on native Linux storage and with large real repositories. Check Windows input latency, breakpoint metadata and exit stalls.
 - [x] **Distribution** — build on Debian 12 and check clean native package and AppImage launches on Debian, Ubuntu, Arch and Artix.
