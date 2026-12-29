@@ -1,6 +1,7 @@
 //! Per-workspace hot exit. Clean files always come from disk. Only unsaved
 //! documents need a text backup, kept in the user's private data directory.
 mod checkpoint;
+mod storage;
 pub(crate) use checkpoint::{start as start_checkpoint, Owner, Progress};
 
 use std::fs;
@@ -71,6 +72,7 @@ fn acquire(state: &VsrAppState) -> Result<Owner> {
     }
     builder.recursive(true).create(path.parent().expect("session directory"))?;
 
+    storage::directory(&path)?;
     match FileLockGuard::try_lock_exclusive(&path.with_extension("owner")) {
         Ok(lock) => Ok(Owner::new(lock)),
         Err(WorkspaceError::FileLocked(_)) => {
@@ -122,7 +124,8 @@ impl Preference {
             self.paused = state
                 .session_lock
                 .as_ref()
-                .and_then(|_| FileSnapshot::capture(&session_path(state)).ok());
+                .and_then(|_| storage::read(&session_path(state)).ok().flatten())
+                .map(|bytes| FileSnapshot::from_bytes(&bytes, 0));
             state.session_lock = None;
         }
         true
@@ -133,19 +136,14 @@ impl Preference {
 // its drafts intact if they have not been restored in this window.
 fn protect_other_drafts(state: &mut VsrAppState, paused: Option<FileSnapshot>) -> Result<()> {
     let path = session_path(state);
-    if !path.try_exists()? {
-        return Ok(());
-    }
-    let (bytes, snapshot) = FileSnapshot::read(&path)?;
-    if Some(snapshot) == paused {
+    let Some(bytes) = storage::read(&path)? else { return Ok(()) };
+    if paused.is_some_and(|snapshot| snapshot == FileSnapshot::from_bytes(&bytes, 0)) {
         return Ok(());
     }
     let previous: Session = serde_json::from_slice(&bytes)?;
     ensure!(previous.workspace.as_ref() == state.workspace_id(), "Session workspace mismatch");
     if previous.tabs.iter().any(|(_, tab)| matches!(tab, Tab::Editor { backup: Some(_), .. })) {
-        let stamp = chrono::Utc::now().timestamp_micros();
-        let copy = path.with_extension(format!("{stamp}.previous"));
-        fs::hard_link(&path, &copy)?;
+        let copy = storage::preserve(&path, &bytes, ".previous")?;
         state.toast(
             NotificationLevel::Warning,
             format!("Earlier unsaved drafts were preserved separately in {}", copy.display()),
@@ -251,6 +249,8 @@ impl Serialize for Captured {
 impl Session<Captured> {
     fn write(&self, path: &std::path::Path) -> Result<()> {
         let bytes = serde_json::to_vec(self)?;
+        ensure!(bytes.len() as u64 <= storage::MAX_SESSION_BYTES, "Session exceeds 64 MiB");
+        storage::validate(path)?;
         atomic_write(path, &bytes)?;
         Ok(())
     }
@@ -301,17 +301,12 @@ fn capture(state: &VsrAppState, keep_edits: bool) -> Session<Captured> {
 /// Returns the number of tabs restored.
 pub fn restore(state: &mut VsrAppState) -> Result<usize> {
     let path = session_path(state);
-    let bytes = match fs::read(&path) {
-        Ok(bytes) => bytes,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(0),
-        Err(e) => return Err(e.into()),
-    };
+    let Some(bytes) = storage::read(&path)? else { return Ok(0) };
     let session: Session = match serde_json::from_slice(&bytes) {
         Ok(session) => session,
         Err(error) => {
             // Preserve a damaged backup before a subsequent checkpoint replaces it.
-            let stamp = chrono::Utc::now().timestamp_micros();
-            fs::hard_link(&path, path.with_extension(format!("{stamp}.invalid")))?;
+            storage::preserve(&path, &bytes, ".invalid")?;
             return Err(error.into());
         }
     };
@@ -561,6 +556,51 @@ mod tests {
         reopened.session_lock = Some(acquire(&reopened)?);
         discard(&reopened)?;
         assert!(!fs::read_to_string(session_path(&reopened))?.contains("draft"));
+        Ok(())
+    }
+
+    #[test]
+    fn oversized_checkpoint_is_never_loaded_or_replaced() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let mut state = window(dir.path())?;
+        begin(&mut state);
+        save(&state)?;
+        let path = session_path(&state);
+        fs::OpenOptions::new().write(true).open(&path)?.set_len(storage::MAX_SESSION_BYTES + 1)?;
+        assert!(restore(&mut state).is_err());
+        assert!(protect_other_drafts(&mut state, None).is_err());
+        assert!(save(&state).is_err());
+        assert_eq!(path.metadata()?.len(), storage::MAX_SESSION_BYTES + 1);
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn reject_redirected_or_shared_recovery_files_and_directories() -> Result<()> {
+        use std::os::unix::fs::{symlink, PermissionsExt};
+        let dir = tempfile::tempdir()?;
+        let mut state = window(dir.path())?;
+        begin(&mut state);
+        save(&state)?;
+        let path = session_path(&state);
+        let sessions = path.parent().unwrap();
+        let copy = dir.path().join("extra");
+        fs::hard_link(&path, &copy)?;
+        assert!(restore(&mut state).is_err());
+        fs::remove_file(&copy)?;
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o644))?;
+        assert!(restore(&mut state).is_err());
+        fs::rename(&path, &copy)?;
+        symlink(&copy, &path)?;
+        assert!(protect_other_drafts(&mut state, None).is_err());
+        assert!(save(&state).is_err());
+        state.session_lock = None;
+        fs::set_permissions(sessions, fs::Permissions::from_mode(0o755))?;
+        assert!(acquire(&state).is_err());
+        fs::rename(sessions, dir.path().join("moved"))?;
+        symlink(dir.path(), sessions)?;
+        assert!(acquire(&state).is_err());
+        assert!(restore(&mut state).is_err());
         Ok(())
     }
 
