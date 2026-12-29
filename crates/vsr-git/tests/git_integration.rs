@@ -26,6 +26,188 @@ fn init_temp_repo() -> TempDir {
     dir
 }
 
+mod local_checkout {
+    use super::*;
+
+    fn git(root: &Path, args: &[&str]) -> String {
+        let out = Command::new("git")
+            .current_dir(root)
+            .env("GIT_ALLOW_PROTOCOL", "")
+            .args([
+                "-c",
+                "core.hooksPath=/dev/null",
+                "-c",
+                "core.autocrlf=false",
+                "-c",
+                "commit.gpgSign=false",
+                "-c",
+                "user.name=VSR Test",
+                "-c",
+                "user.email=test@vsrustium.dev",
+            ])
+            .args(args)
+            .output()
+            .expect("run local git");
+        assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
+        String::from_utf8(out.stdout).unwrap().trim_end().to_owned()
+    }
+
+    fn record(root: &Path, text: &str) {
+        fs::write(root.join("tracked.txt"), text).unwrap();
+        git(root, &["add", "--", "tracked.txt"]);
+        git(root, &["commit", "-m", "fixture"]);
+    }
+
+    #[tokio::test]
+    async fn refuses_remote_guess_tags_symrefs_revision_syntax_and_name_normalization() {
+        let repo = init_temp_repo();
+        let root = repo.path();
+        record(root, "first");
+        git(root, &["switch", "-c", "topic"]);
+        git(root, &["switch", "main"]);
+        git(root, &["branch", "feature/nested"]);
+        git(root, &["tag", "tag-only"]);
+        git(root, &["symbolic-ref", "refs/heads/alias", "refs/heads/topic"]);
+        git(root, &["remote", "add", "origin", "."]);
+        git(root, &["update-ref", "refs/remotes/origin/absent", "HEAD"]);
+        git(root, &["config", "checkout.defaultRemote", "origin"]);
+        let oid = git(root, &["rev-parse", "HEAD"]);
+        let refs = git(root, &["show-ref"]);
+        fs::write(root.join("tracked.txt"), "keep").unwrap();
+        for name in [
+            "absent",
+            "origin/absent",
+            "tag-only",
+            "alias",
+            "feature",
+            "feature/*",
+            "topic ",
+            " topic",
+            "topic\u{a0}",
+            "TOPIC",
+            "refs/heads/topic",
+            "heads/topic",
+            "refs/tags/tag-only",
+            "-",
+            "--detach",
+            "@",
+            "@{-1}",
+            "HEAD",
+            "topic^0",
+            &oid,
+        ] {
+            assert!(checkout_branch(root, name).await.is_err(), "{name:?}");
+        }
+        assert_eq!(git(root, &["symbolic-ref", "HEAD"]), "refs/heads/main");
+        assert_eq!(git(root, &["show-ref"]), refs);
+        assert_eq!(fs::read_to_string(root.join("tracked.txt")).unwrap(), "keep");
+        // Never climb from a stale workspace root into its parent repository.
+        fs::create_dir(root.join("child")).unwrap();
+        assert!(checkout_branch(root.join("child"), "topic").await.is_err());
+        assert_eq!(git(root, &["symbolic-ref", "HEAD"]), "refs/heads/main");
+    }
+
+    #[tokio::test]
+    async fn exact_picker_name_beats_a_tag_and_preserves_compatible_edits_without_hooks() {
+        let repo = init_temp_repo();
+        let root = repo.path();
+        let name = "feature/бета";
+        fs::write(root.join("work.txt"), "base").unwrap();
+        git(root, &["add", "--", "work.txt"]);
+        record(root, "branch");
+        let branch = git(root, &["rev-parse", "HEAD"]);
+        git(root, &["branch", name]);
+        record(root, "main");
+        git(root, &["tag", name]);
+        let list = branches(root).await.unwrap();
+        let item = list
+            .iter()
+            .find(|row| row.last_commit_hash.as_deref() == Some(branch.as_str()))
+            .unwrap();
+        assert_eq!(item.name, name);
+
+        fs::write(root.join("work.txt"), "index").unwrap();
+        git(root, &["add", "--", "work.txt"]);
+        fs::write(root.join("work.txt"), "working tree").unwrap();
+        let hooks = root.join(".git/test-hooks");
+        fs::create_dir(&hooks).unwrap();
+        let hook = hooks.join("post-checkout");
+        fs::write(&hook, "#!/bin/sh\necho ran >hook-ran\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&hook, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        git(root, &["config", "core.hooksPath", ".git/test-hooks"]);
+        checkout_branch(root, &item.name).await.unwrap();
+        assert_eq!(git(root, &["symbolic-ref", "HEAD"]), format!("refs/heads/{name}"));
+        assert_eq!(git(root, &["rev-parse", "HEAD"]), branch);
+        assert_eq!(fs::read_to_string(root.join("tracked.txt")).unwrap(), "branch");
+        assert_eq!(git(root, &["show", ":work.txt"]), "index");
+        assert_eq!(fs::read_to_string(root.join("work.txt")).unwrap(), "working tree");
+        assert!(!root.join("hook-ran").exists());
+    }
+
+    #[tokio::test]
+    async fn ignored_file_and_conflicting_edits_each_block_a_switch() {
+        let repo = init_temp_repo();
+        let root = repo.path();
+        let local = root.join("local.cache");
+        fs::write(&local, "branch").unwrap();
+        git(root, &["add", "-f", "--", "local.cache"]);
+        record(root, "branch");
+        git(root, &["branch", "target"]);
+        git(root, &["rm", "--", "local.cache"]);
+        fs::write(root.join(".gitignore"), "local.cache\n").unwrap();
+        git(root, &["add", "--", ".gitignore"]);
+        record(root, "main");
+        fs::write(&local, "ignored draft").unwrap();
+        assert!(checkout_branch(root, "target").await.is_err());
+        assert_eq!(fs::read_to_string(&local).unwrap(), "ignored draft");
+        fs::remove_file(local).unwrap();
+        for staged in [false, true] {
+            fs::write(root.join("tracked.txt"), "conflict").unwrap();
+            if staged {
+                git(root, &["add", "--", "tracked.txt"]);
+            }
+            assert!(checkout_branch(root, "target").await.is_err());
+            assert_eq!(git(root, &["symbolic-ref", "HEAD"]), "refs/heads/main");
+            assert_eq!(
+                git(root, &["show", ":tracked.txt"]),
+                if staged { "conflict" } else { "main" }
+            );
+            assert_eq!(fs::read_to_string(root.join("tracked.txt")).unwrap(), "conflict");
+            assert!(!root.join("local.cache").exists());
+        }
+    }
+
+    #[tokio::test]
+    async fn explicit_no_recursion_keeps_the_submodule_worktree_on_its_branch() {
+        let repo = init_temp_repo();
+        let root = repo.path();
+        let child = root.join("child");
+        git(root, &["init", "-b", "main", "child"]);
+        record(&child, "old");
+        fs::write(
+            root.join(".gitmodules"),
+            "[submodule \"child\"]\n path = child\n url = ./child\n",
+        )
+        .unwrap();
+        git(root, &["add", "--", ".gitmodules", "child"]);
+        record(root, "old gitlink");
+        git(root, &["branch", "previous"]);
+        record(&child, "new");
+        git(root, &["add", "--", "child"]);
+        record(root, "new gitlink");
+        git(root, &["config", "submodule.child.active", "true"]);
+        git(root, &["config", "submodule.recurse", "true"]);
+        checkout_branch(root, "previous").await.unwrap();
+        assert_eq!(git(root, &["symbolic-ref", "HEAD"]), "refs/heads/previous");
+        assert_eq!(git(&child, &["symbolic-ref", "HEAD"]), "refs/heads/main");
+        assert_eq!(fs::read_to_string(child.join("tracked.txt")).unwrap(), "new");
+    }
+}
+
 #[test]
 fn remote_branch_picker_uses_literal_utf8_names_and_skips_symbolic_refs() {
     let rows = parse_branches_output(

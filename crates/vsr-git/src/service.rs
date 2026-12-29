@@ -395,10 +395,12 @@ impl GitService {
 
     /// List local and remote branches with current-branch and tracking info.
     pub async fn branches(&self, repo_root: &Path) -> Result<Vec<BranchInfo>> {
+        // A same-named tag can turn refname:short into "heads/topic". Strip
+        // exactly refs/heads/ or refs/remotes/ so the picker keeps the real name.
         let args = [
             OsStr::new("for-each-ref"),
             OsStr::new(
-                "--format=%(refname)\x1f%(refname:short)\x1f%(HEAD)\x1f%(upstream:short)\x1f%(upstream:track)\x1f%(objectname)\x1f%(symref)",
+                "--format=%(refname)\x1f%(refname:lstrip=2)\x1f%(HEAD)\x1f%(upstream:short)\x1f%(upstream:track)\x1f%(objectname)\x1f%(symref)",
             ),
             OsStr::new("refs/heads"),
             OsStr::new("refs/remotes"),
@@ -431,12 +433,64 @@ impl GitService {
         Ok(String::from_utf8_lossy(&output.stdout).into_owned())
     }
 
-    /// Switch the working tree to an existing branch `name`.
+    /// Switch to a literal local branch, preserving compatible uncommitted work.
     pub async fn checkout_branch(&self, repo_root: &Path, name: &str) -> Result<()> {
-        let name = name.trim();
         validate_ref_name(name, "branch name")?;
-        let args = [OsStr::new("checkout"), OsStr::new(name), OsStr::new("--")];
+        if name != name.trim()
+            || name.contains(char::is_control)
+            || name.contains(['*', '?', '[', '\\', ':', '^', '~'])
+            || name.contains("@{")
+            || name == "@"
+            || name.eq_ignore_ascii_case("HEAD")
+            || name.to_ascii_uppercase().ends_with("_HEAD")
+            || name.split_once('/').is_some_and(|(prefix, _)| {
+                ["refs", "heads", "tags", "remotes"].iter().any(|s| prefix.eq_ignore_ascii_case(s))
+            })
+            || (matches!(name.len(), 40 | 64) && name.bytes().all(|b| b.is_ascii_hexdigit()))
+        {
+            return Err(GitError::InvalidPath("Expected a literal local branch name.".into()));
+        }
+
+        // for-each-ref also matches descendants. Compare the full spelling,
+        // require a commit and an empty symref, and retain the exact object ID.
+        let target = format!("refs/heads/{name}");
+        let check = [
+            "--git-dir=.git",
+            "--work-tree=.",
+            "for-each-ref",
+            "--count=1",
+            "--format=%(HEAD)%(refname)%00%(objecttype)%00%(symref)%00%(objectname)",
+            &target,
+        ]
+        .map(OsStr::new);
+        let mut expected = self.run_raw(repo_root, &check, &[]).await?.stdout;
+        let prefix = format!("{target}\0commit\0\0");
+        if !expected.get(1..).is_some_and(|row| row.starts_with(prefix.as_bytes())) {
+            return Err(GitError::InvalidPath(
+                "Expected an existing, non-symbolic local branch. Refresh the branch list.".into(),
+            ));
+        }
+        expected[0] = b'*';
+        // Even if the branch disappears after inspection, never create a
+        // tracking branch, detach, or treat the argument as a checkout path.
+        let args = [
+            "--git-dir=.git",
+            "--work-tree=.",
+            "-c",
+            "core.hooksPath=/dev/null",
+            "switch",
+            "--no-guess",
+            "--no-overwrite-ignore",
+            "--no-recurse-submodules",
+            name,
+        ]
+        .map(OsStr::new);
         self.run_raw(repo_root, &args, &[]).await?;
+        if self.run_raw(repo_root, &check, &[]).await?.stdout != expected {
+            return Err(GitError::InvalidOutput(
+                "Switch completed but HEAD or the branch changed. Check Git status.".into(),
+            ));
+        }
         Ok(())
     }
 
