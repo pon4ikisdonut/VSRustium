@@ -91,6 +91,8 @@ impl ContextKeys {
     }
 }
 
+const MAX_WHEN_DEPTH: usize = 64;
+
 /// Evaluates a VS Code `when`-clause expression against [`ContextKeys`].
 ///
 /// Supported syntax: `!`, `&&`, `||`, parentheses `(...)`, equality `==`, inequality `!=`,
@@ -101,6 +103,9 @@ impl ContextKeys {
 /// Malformed expressions safely return `false`.
 #[must_use]
 pub fn eval_when(expr: &str, ctx: &ContextKeys) -> bool {
+    if expr.len() > 4096 {
+        return false;
+    }
     let trimmed = expr.trim();
     if trimmed.is_empty() {
         return true;
@@ -109,7 +114,7 @@ pub fn eval_when(expr: &str, ctx: &ContextKeys) -> bool {
         return false;
     };
     let mut parser = Parser { tokens, pos: 0, ctx };
-    let result = parser.parse_or();
+    let result = parser.parse_or(MAX_WHEN_DEPTH);
     if parser.pos != parser.tokens.len() {
         return false;
     }
@@ -141,7 +146,7 @@ pub fn portable_when(expr: &str, allowed: impl Fn(&str) -> bool) -> bool {
     }
     let ctx = ContextKeys::default();
     let mut parser = Parser { tokens, pos: 0, ctx: &ctx };
-    parser.parse_or().is_some() && parser.pos == parser.tokens.len()
+    parser.parse_or(MAX_WHEN_DEPTH).is_some() && parser.pos == parser.tokens.len()
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -165,6 +170,9 @@ fn tokenize(input: &str) -> Option<Vec<Token>> {
         if ch.is_whitespace() {
             let _ = chars.next();
             continue;
+        }
+        if tokens.len() >= 256 {
+            return None;
         }
         match ch {
             '(' => {
@@ -263,38 +271,38 @@ impl Parser<'_> {
         Some(tok)
     }
 
-    fn parse_or(&mut self) -> Option<bool> {
-        let mut lhs = self.parse_and()?;
+    fn parse_or(&mut self, remaining: usize) -> Option<bool> {
+        let mut lhs = self.parse_and(remaining)?;
         while self.peek() == Some(&Token::Or) {
             let _ = self.bump();
-            let rhs = self.parse_and()?;
+            let rhs = self.parse_and(remaining)?;
             lhs = lhs || rhs;
         }
         Some(lhs)
     }
 
-    fn parse_and(&mut self) -> Option<bool> {
-        let mut lhs = self.parse_not()?;
+    fn parse_and(&mut self, remaining: usize) -> Option<bool> {
+        let mut lhs = self.parse_not(remaining)?;
         while self.peek() == Some(&Token::And) {
             let _ = self.bump();
-            let rhs = self.parse_not()?;
+            let rhs = self.parse_not(remaining)?;
             lhs = lhs && rhs;
         }
         Some(lhs)
     }
 
-    fn parse_not(&mut self) -> Option<bool> {
+    fn parse_not(&mut self, remaining: usize) -> Option<bool> {
         if self.peek() == Some(&Token::Not) {
             let _ = self.bump();
-            return Some(!self.parse_not()?);
+            return Some(!self.parse_not(remaining.checked_sub(1)?)?);
         }
-        self.parse_primary()
+        self.parse_primary(remaining)
     }
 
-    fn parse_primary(&mut self) -> Option<bool> {
+    fn parse_primary(&mut self, remaining: usize) -> Option<bool> {
         if self.peek() == Some(&Token::LParen) {
             let _ = self.bump();
-            let val = self.parse_or()?;
+            let val = self.parse_or(remaining.checked_sub(1)?)?;
             if self.bump() != Some(Token::RParen) {
                 return None;
             }
@@ -339,4 +347,16 @@ impl Parser<'_> {
             _ => String::new(),
         }
     }
+}
+
+#[test]
+fn when_limits_fail_closed() {
+    let ctx = ContextKeys::new();
+    for n in [64, 66, 10_000] {
+        assert_eq!(eval_when(&format!("{}true", "!".repeat(n)), &ctx), n == 64);
+        assert_eq!(eval_when(&format!("{}true{}", "(".repeat(n), ")".repeat(n)), &ctx), n == 64);
+    }
+    assert!(!eval_when(&format!("{}(true)", "!".repeat(64)), &ctx));
+    assert!(!eval_when(&format!("{}true", "true || ".repeat(128)), &ctx));
+    assert!(!eval_when(&format!("true{}", " ".repeat(4096)), &ctx));
 }
