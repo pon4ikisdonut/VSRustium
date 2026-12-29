@@ -154,6 +154,10 @@ impl View {
     pub fn fold_end(&self, line: usize) -> Option<usize> {
         fold_at(self.folds.as_deref()?, line)
     }
+
+    pub fn folds_pending(&self, doc: &EditorDocument) -> bool {
+        !doc.folded_lines.is_empty() && self.folds.is_none()
+    }
 }
 
 fn fold_at(folds: &[FoldRange], line: usize) -> Option<usize> {

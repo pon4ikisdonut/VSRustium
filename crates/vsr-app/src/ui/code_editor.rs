@@ -4,6 +4,7 @@
 
 mod bracket;
 mod clipboard;
+mod column;
 pub(crate) mod commands;
 mod folding;
 pub(crate) use clipboard::forget_line_copy;
@@ -355,7 +356,8 @@ pub fn show(state: &mut VsrAppState, ui: &mut Ui, tab_idx: usize, is_primary: bo
             && (response.is_pointer_button_down_on()
                 || response.clicked()
                 || response.dragged()
-                || drag_end)
+                || drag_end
+                || column::interrupted(ui))
     {
         let TabContent::Editor(doc) = &mut state.tabs[tab_idx].content else { return };
         // Input precedes edits. Resolve the hit against that geometry, then
@@ -1622,6 +1624,15 @@ fn handle_pointer_interaction(
     let double_clicked =
         ui.input(|i| i.pointer.button_double_clicked(egui::PointerButton::Primary));
     let shift = ui.input(|i| i.modifiers.shift);
+    let column = column::interact(ui, doc, geometry, view);
+    if column != Ok(false) {
+        ui.data_mut(|d| d.remove::<egui::Id>(egui::Id::new("vsr-last-editor-click")));
+        state.cursor_blink_epoch = std::time::Instant::now();
+        if let Err(message) = column {
+            state.toast(vsr_core::NotificationLevel::Info, message);
+        }
+        return;
+    }
     let Some(pos) = ui.input(|i| i.pointer.interact_pos()) else {
         return;
     };
@@ -1834,6 +1845,15 @@ fn handle_keyboard_input(
                         }
                     } else {
                         match key {
+                            Key::Escape
+                                if !navigating_snippet
+                                    && (doc.cursors.len() > 1
+                                        || column::single_selection(ui, doc)) =>
+                            {
+                                let head = doc.primary_cursor().head;
+                                doc.cursors = vec![Cursor::collapsed(head)];
+                                doc.history.break_coalesce();
+                            }
                             Key::Enter => {
                                 doc.insert_newline();
                             }
@@ -2242,6 +2262,8 @@ mod tests {
 #[cfg(test)]
 mod input_tests {
     use super::*;
+
+    mod column;
 
     fn key(key: Key, modifiers: Modifiers) -> Event {
         Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers }
