@@ -3,6 +3,8 @@ use std::fs;
 use vsr_config::{ContextKeys, KeyEventSpec, Modifiers as Keys};
 use vsr_workspace::EditorWrite;
 
+mod duplicate;
+
 const ALL: Parts = Parts { editor: true, appearance: true, shortcuts: true };
 
 fn base(dir: &Path) -> Result<AppPaths> {
@@ -12,7 +14,7 @@ fn base(dir: &Path) -> Result<AppPaths> {
 }
 
 fn request(name: &str, parts: Parts) -> Request {
-    Request { name: name.into(), create: true, workspace: None, parts }
+    Request { name: name.into(), create: true, workspace: None, parts, duplicate: None }
 }
 
 #[test]
@@ -264,7 +266,7 @@ fn review_distinguishes_selected_and_skipped_shortcuts() -> Result<()> {
     let review = Review::load(&paths, request("Teal Desk", parts))?;
     let out = Context::default().run(RawInput::default(), |ctx| {
         egui::CentralPanel::default().show(ctx, |ui| {
-            review.draw(ui, true);
+            review.draw(ui, true, &mut BTreeSet::new());
         });
     });
     let labels: Vec<_> = out

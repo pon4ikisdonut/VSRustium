@@ -6,6 +6,7 @@ pub(crate) use template::shortcuts::collect as portable_shortcuts;
 use crate::{state::Overlay, VsrAppState};
 use anyhow::{ensure, Result};
 use egui::{Context, Ui};
+use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use template::{Parts, Review};
@@ -38,6 +39,7 @@ struct Request {
     create: bool,
     workspace: Option<PathBuf>,
     parts: Parts,
+    duplicate: Option<String>,
 }
 
 impl Request {
@@ -53,11 +55,12 @@ impl Request {
     }
 
     fn prepare(&self, paths: &AppPaths, review: Option<&Review>) -> Result<AppPaths> {
+        ensure!(self.duplicate.is_none(), "Duplicating a profile cannot open a window.");
         if let Some(path) = &self.workspace {
             ensure!(path.is_dir() || path.is_file(), "The saved workspace is no longer available");
         }
         if let Some(review) = review {
-            return review.create(paths, self);
+            return review.create(paths, self, &BTreeSet::new());
         }
         ensure!(!self.parts.any(), "Review the selected preferences before creating a profile.");
         if self.create {
@@ -86,6 +89,7 @@ impl Request {
 enum Outcome {
     Loaded(Vec<String>),
     Reviewed(Arc<Review>),
+    Created(String),
     Launched(String),
 }
 
@@ -93,9 +97,11 @@ enum Outcome {
 enum Action {
     None,
     Refresh,
+    ChooseDuplicate,
     Review(Request),
     Back,
     Open(Request),
+    Duplicate(Request),
     Cancel,
 }
 
@@ -106,6 +112,9 @@ struct Dialog {
     selected: String,
     draft: String,
     parts: Parts,
+    duplicate: Option<String>,
+    excluded: BTreeSet<usize>,
+    focus_name: bool,
     review: Option<Arc<Review>>,
     reopen: bool,
     error: Option<String>,
@@ -119,13 +128,27 @@ impl Dialog {
             return;
         }
         self.error = None;
+        if matches!(action, Action::ChooseDuplicate) {
+            if self.draft.is_empty() && self.selection(Workspace::Empty).is_ok() {
+                self.duplicate = Some(self.selected.clone());
+                self.parts = Parts { editor: true, appearance: true, shortcuts: false };
+                self.focus_name = true;
+            }
+            return;
+        }
+        if matches!(action, Action::Back) && self.review.is_none() {
+            self.duplicate = None;
+            self.draft.clear();
+            self.parts = Parts::default();
+        }
         if matches!(action, Action::Back | Action::Refresh) {
             self.review = None;
+            self.excluded.clear();
         }
         if matches!(action, Action::None | Action::Cancel | Action::Back) {
             return;
         }
-        if let Action::Open(request) = &action {
+        if let Action::Open(request) | Action::Duplicate(request) = &action {
             if let Some(review) = &self.review {
                 if self.selection(Workspace::current(state)).as_ref().ok() != Some(request) {
                     self.error = Some("The workspace or selection changed. Review again.".into());
@@ -138,8 +161,9 @@ impl Dialog {
                 }
             }
         }
-        self.opening = matches!(action, Action::Open(_));
+        self.opening = matches!(action, Action::Open(_) | Action::Duplicate(_));
         let review = self.review.clone();
+        let excluded = self.excluded.clone();
         let paths = state.paths.clone();
         let ctx = ctx.clone();
         let (tx, rx) = oneshot::channel();
@@ -147,6 +171,11 @@ impl Dialog {
         state.runtime.spawn_blocking(move || {
             let result = match action {
                 Action::Open(request) => request.launch(&paths, review.as_deref()),
+                Action::Duplicate(request) => review
+                    .filter(|_| request.duplicate.is_some())
+                    .ok_or_else(|| anyhow::anyhow!("Review the duplicate profile first."))
+                    .and_then(|r| r.create(&paths, &request, &excluded))
+                    .map(|_| Outcome::Created(request.name)),
                 Action::Review(request) => {
                     Review::load(&paths, request).map(|r| Outcome::Reviewed(Arc::new(r)))
                 }
@@ -176,8 +205,14 @@ impl Dialog {
                     self.selected = AppPaths::DEFAULT_PROFILE.into();
                 }
             }
-            Ok(Outcome::Reviewed(review)) => self.review = Some(review),
-            Ok(Outcome::Launched(name)) => return Some(name),
+            Ok(Outcome::Reviewed(review)) => {
+                self.excluded.clear();
+                self.review = Some(review);
+            }
+            Ok(Outcome::Launched(name)) => return Some(format!("Started a window for {name}")),
+            Ok(Outcome::Created(name)) => {
+                return Some(format!("Created “{name}”. Open it from Profiles."))
+            }
             Err(err) => {
                 self.review = None;
                 self.error = Some(err.to_string());
@@ -192,10 +227,19 @@ impl Dialog {
     }
 
     fn selection(&self, workspace: Workspace<'_>) -> Result<Request> {
-        let create = !self.draft.is_empty();
+        let create = !self.draft.is_empty() || self.duplicate.is_some();
         let name = if create { &self.draft } else { &self.selected };
         AppPaths::validate_profile_name(name)?;
         if create {
+            if let Some(source) = &self.duplicate {
+                ensure!(
+                    self.selected == *source
+                        && self.names.contains(source)
+                        && self.matches_filter(source),
+                    "Select an existing profile to duplicate."
+                );
+                ensure!(self.parts.any(), "Choose at least one category.");
+            }
             ensure!(
                 !name.eq_ignore_ascii_case(AppPaths::DEFAULT_PROFILE) && !self.names.contains(name),
                 "This profile already exists. Select it from the list."
@@ -209,9 +253,12 @@ impl Dialog {
         Ok(Request {
             name: name.clone(),
             create,
+            duplicate: self.duplicate.clone(),
             parts: if create { self.parts } else { Parts::default() },
             workspace: match workspace {
-                Workspace::Local(path) if self.reopen => Some(path.to_owned()),
+                Workspace::Local(path) if self.reopen && self.duplicate.is_none() => {
+                    Some(path.to_owned())
+                }
                 _ => None,
             },
         })
@@ -224,7 +271,7 @@ impl Dialog {
         // grow past that initial estimate before resorting to scrolling.
         ui.set_max_height((screen.height() - 52.).max(120.));
         egui::ScrollArea::vertical()
-            .id_salt(("profiles-body", self.review.is_some()))
+            .id_salt(("profiles-body", self.review.is_some(), self.duplicate.is_some()))
             .auto_shrink([false, true])
             .show(ui, |ui| self.contents(ui, current, workspace))
             .inner
@@ -237,7 +284,54 @@ impl Dialog {
         let mut action = Action::None;
         let idle = self.worker.is_none();
         if let Some(review) = &self.review {
-            return review.draw(ui, idle);
+            return review.draw(ui, idle, &mut self.excluded);
+        }
+        if let Some(source) = &self.duplicate {
+            ui.label(egui::RichText::new(format!("Duplicate “{source}”")).strong().size(18.));
+            ui.label("Choose saved User preferences to review. The new profile stays closed.");
+            let field = ui.add_enabled(
+                idle,
+                egui::TextEdit::singleline(&mut self.draft)
+                    .hint_text("New profile name")
+                    .desired_width(ui.available_width()),
+            );
+            if std::mem::take(&mut self.focus_name) {
+                field.request_focus();
+            }
+            if field.changed() {
+                self.error = None;
+            }
+            self.categories(ui, idle);
+            ui.label("Only supported settings and non-conflicting navigation and view shortcuts can be copied.");
+            let selection = self.selection(Workspace::Empty);
+            if let Some(error) = &self.error {
+                ui.colored_label(ui.visuals().error_fg_color, error);
+            } else if let Err(error) = &selection {
+                if !self.draft.is_empty() {
+                    ui.colored_label(ui.visuals().error_fg_color, error.to_string());
+                }
+            }
+            ui.horizontal_wrapped(|ui| {
+                if ui
+                    .add_enabled(idle && selection.is_ok(), egui::Button::new("Review Duplicate…"))
+                    .clicked()
+                    || (idle && field.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)))
+                {
+                    if let Ok(request) = selection {
+                        action = Action::Review(request);
+                    }
+                }
+                if ui.add_enabled(idle, egui::Button::new("Back")).clicked() {
+                    action = Action::Back;
+                }
+                if ui.button("Cancel").clicked() {
+                    action = Action::Cancel;
+                }
+                if !idle {
+                    ui.spinner();
+                }
+            });
+            return action;
         }
         ui.horizontal(|ui| {
             ui.label(egui::RichText::new("Profiles").strong().size(18.));
@@ -247,6 +341,19 @@ impl Dialog {
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if ui.add_enabled(idle, egui::Button::new("Refresh").frame(false)).clicked() {
                     action = Action::Refresh;
+                }
+                if self.draft.is_empty()
+                    && ui
+                        .add_enabled(
+                            idle && self.selection(Workspace::Empty).is_ok(),
+                            egui::Button::new("Duplicate…").frame(false),
+                        )
+                        .on_hover_text(
+                            "Create a profile from the selected profile’s saved preferences",
+                        )
+                        .clicked()
+                {
+                    action = Action::ChooseDuplicate;
                 }
             });
         });
@@ -327,21 +434,7 @@ impl Dialog {
             }
         }
         if !self.draft.is_empty() {
-            let previous = self.parts;
-            ui.add_enabled_ui(idle, |ui| {
-                ui.horizontal_wrapped(|ui| {
-                    ui.checkbox(&mut self.parts.editor, "Editor")
-                        .on_hover_text("Settings Sync editor preferences, including hints and semantic highlighting");
-                    ui.checkbox(&mut self.parts.appearance, "Appearance")
-                        .on_hover_text("Built-in color and file icon themes, window zoom and Explorer Sticky Scroll");
-                    ui.checkbox(&mut self.parts.shortcuts, "Keyboard Shortcuts").on_hover_text(
-                        "User shortcuts for built-in commands with supported keys and conditions",
-                    );
-                })
-            });
-            if previous != self.parts {
-                self.error = None;
-            }
+            self.categories(ui, idle);
         }
         match workspace {
             Workspace::Local(path) => {
@@ -397,6 +490,26 @@ impl Dialog {
         });
         action
     }
+
+    fn categories(&mut self, ui: &mut Ui, idle: bool) {
+        let previous = self.parts;
+        ui.add_enabled_ui(idle, |ui| {
+            ui.horizontal_wrapped(|ui| {
+                ui.checkbox(&mut self.parts.editor, "Editor").on_hover_text(
+                    "Settings Sync editor preferences, including hints and semantic highlighting",
+                );
+                ui.checkbox(&mut self.parts.appearance, "Appearance").on_hover_text(
+                    "Built-in color and file icon themes, window zoom and Explorer Sticky Scroll",
+                );
+                ui.checkbox(&mut self.parts.shortcuts, "Keyboard Shortcuts").on_hover_text(
+                    "User shortcuts for built-in commands with supported keys and conditions",
+                );
+            })
+        });
+        if previous != self.parts {
+            self.error = None;
+        }
+    }
 }
 
 pub(crate) fn show(state: &mut VsrAppState, ctx: &Context) {
@@ -409,8 +522,8 @@ pub(crate) fn show(state: &mut VsrAppState, ctx: &Context) {
         model.reopen = true;
         model.start(state, ctx, Action::Refresh);
     }
-    if let Some(name) = model.poll() {
-        state.toast(NotificationLevel::Info, format!("Started a window for {name}"));
+    if let Some(message) = model.poll() {
+        state.toast(NotificationLevel::Info, message);
     } else {
         let modal = egui::Modal::new(id)
             .frame(egui::Frame::popup(&ctx.style()).inner_margin(16))

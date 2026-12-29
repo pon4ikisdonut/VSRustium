@@ -197,6 +197,54 @@ fn compare(source: Vec<Keybinding>, destination: &[CompiledKeybinding]) -> Resul
     Ok(rows.into())
 }
 
+fn active_shortcuts(original: &str, matcher: &KeybindingMatcher) -> Result<Vec<Keybinding>> {
+    let (mut local, _) = crate::profiles::portable_shortcuts(original.as_bytes())
+        .context("Check your shortcut keys and duplicate fields before syncing.")?;
+    // Never re-enable a rule cancelled later in the same profile.
+    local.retain(|rule| permitted(rule) && compiled(rule).is_ok_and(|c| active_rule(&c, matcher)));
+    Ok(local)
+}
+
+fn occupied_keys(
+    matcher: &KeybindingMatcher,
+    removals: Vec<CompiledKeybinding>,
+) -> Result<Vec<CompiledKeybinding>> {
+    let mut occupied = matcher.rules().to_vec();
+    // Respect explicit opt-outs even when the matcher has already
+    // removed the corresponding active rule.
+    occupied.extend(removals);
+    for &(key, command) in crate::app::LEGACY_FALLBACK_SHORTCUTS {
+        let chord = KeyChord::parse(key)?;
+        if !matcher.fallback_removed(&chord, command)
+            && !occupied.iter().any(|r| r.chords.first() == Some(&chord))
+        {
+            occupied.push(CompiledKeybinding {
+                chords: vec![chord],
+                command: command.into(),
+                when: None,
+            });
+        }
+    }
+    Ok(occupied)
+}
+
+// A duplicate starts with the application's default bindings. Only offer
+// independent additions, so unchecking another row cannot change a rule.
+pub(crate) fn duplicate_shortcuts(bytes: &[u8]) -> Result<(Vec<Keybinding>, usize)> {
+    let original = std::str::from_utf8(bytes)?;
+    let users: Vec<Keybinding> = vsr_config::parse_jsonc(original)?;
+    ensure!(users.len() <= MAX_LOCAL, "Too many shortcut entries.");
+    let defaults = KeybindingMatcher::with_defaults();
+    let occupied = occupied_keys(&defaults, Vec::new())?;
+    let mut matcher = defaults;
+    matcher.extend_from_jsonc(original)?;
+    let rows = compare(active_shortcuts(original, &matcher)?, &occupied)?;
+    let bindings: Vec<_> =
+        rows.iter().filter(|row| row.status == Status::Add).map(|row| row.rule.clone()).collect();
+    let skipped = users.len() - bindings.len();
+    Ok((bindings, skipped))
+}
+
 #[derive(Clone)]
 pub(super) struct Review {
     profile: Snapshot,
@@ -271,30 +319,10 @@ impl Review {
             matcher == state.keybindings,
             "Shortcuts changed on disk. Reload Keyboard Shortcuts first."
         );
-        let (mut local, _) = crate::profiles::portable_shortcuts(original.as_bytes())
-            .context("Check your shortcut keys and duplicate fields before syncing.")?;
-        // Never re-enable a rule cancelled later in the same profile.
-        local.retain(|rule| {
-            permitted(rule) && compiled(rule).is_ok_and(|c| active_rule(&c, &matcher))
-        });
+        let local = active_shortcuts(&original, &matcher)?;
         let skipped = count - local.len();
         let shared = shared.as_deref().map(decode).transpose()?.unwrap_or_default();
-        let mut occupied = matcher.rules().to_vec();
-        // Respect explicit opt-outs even when the matcher has already
-        // removed the corresponding active rule.
-        occupied.extend(removals);
-        for &(key, command) in crate::app::LEGACY_FALLBACK_SHORTCUTS {
-            let chord = KeyChord::parse(key)?;
-            if !matcher.fallback_removed(&chord, command)
-                && !occupied.iter().any(|r| r.chords.first() == Some(&chord))
-            {
-                occupied.push(CompiledKeybinding {
-                    chords: vec![chord],
-                    command: command.into(),
-                    when: None,
-                });
-            }
-        }
+        let occupied = occupied_keys(&matcher, removals)?;
         let export = compare(local, &shared.iter().map(compiled).collect::<Result<Vec<_>>>()?)?;
         let import = compare(shared, &occupied)?;
         Ok((

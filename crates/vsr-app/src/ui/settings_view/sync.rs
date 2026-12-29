@@ -13,6 +13,7 @@ use anyhow::{ensure, Context, Result};
 pub(crate) use files::Snapshot;
 use serde::Deserialize;
 use serde_json::{Map, Value};
+pub(crate) use shortcuts::duplicate_shortcuts;
 use std::collections::BTreeSet;
 use std::path::PathBuf;
 use vsr_config::SettingsPatch;

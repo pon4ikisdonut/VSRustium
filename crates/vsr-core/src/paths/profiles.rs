@@ -131,6 +131,32 @@ impl AppPaths {
         Self::from_root_dirs(config, data, cache)
     }
 
+    fn named_paths(&self, id: &str) -> Self {
+        let [config, data, cache] = self.profile_roots().map(|p| p.join(PROFILES).join(id));
+        Self::from_root_dirs(config, data, cache)
+    }
+
+    /// Resolve an existing local configuration for a read-only preview.
+    /// Unlike a CLI open, never initialize a missing profile or User directory.
+    pub fn profile_source(&self, name: &str) -> Result<Self> {
+        Self::validate_profile_name(name)?;
+        let base = self.base_paths();
+        if !base.config_dir.is_absolute() || !exists(&base.config_dir)? {
+            return Err(VsrError::Config("Missing local profile directory".into()));
+        }
+        if name == Self::DEFAULT_PROFILE {
+            return Ok(base);
+        }
+        let paths = base.named_paths(&key(name));
+        if name.eq_ignore_ascii_case(Self::DEFAULT_PROFILE)
+            || !exists(&base.config_dir.join(PROFILES))?
+            || !exists(&paths.config_dir)?
+        {
+            return Err(VsrError::Config("Source profile no longer exists".into()));
+        }
+        Ok(paths)
+    }
+
     /// Open an existing profile or initialize a missing one, as requested by the CLI.
     pub fn open_profile(&self, name: &str) -> Result<Self> {
         let paths = self.profile_target(name, false)?;
@@ -193,8 +219,7 @@ impl AppPaths {
             return Ok(base);
         }
         let id = key(name);
-        let [config, data, cache] = base.profile_roots().map(|p| p.join(PROFILES).join(&id));
-        let paths = Self::from_root_dirs(config, data, cache);
+        let paths = base.named_paths(&id);
         // Preflight every root before reserving the config directory. In particular,
         // refuse to reattach orphaned data when the user requested an empty profile.
         for root in base.profile_roots() {
