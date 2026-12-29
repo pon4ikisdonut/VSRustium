@@ -215,6 +215,9 @@ impl Run {
             Action::Discover => return None,
             Action::All => ("Run All", None),
             Action::Selected(ids) => ("Run Selected", Some(ids)),
+            Action::File(plan) if plan.cursor.is_some() => {
+                ("Run at Cursor", Some(&plan.selection.ids))
+            }
             Action::File(plan) => ("Run File", Some(&plan.selection.ids)),
             Action::Coverage(selection) => ("Coverage", Some(&selection.ids)),
         };

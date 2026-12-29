@@ -4,7 +4,7 @@ mod auto;
 mod cargo;
 mod coverage;
 mod current;
-pub(crate) use current::run_current_file;
+pub(crate) use current::{run_at_cursor, run_current_file};
 mod debug;
 mod history;
 mod runner;
@@ -403,6 +403,7 @@ impl Explorer {
         let (tx, result) = oneshot::channel();
         self.status = match action {
             Action::Discover => "Discovering…",
+            Action::File(ref plan) if plan.cursor.is_some() => "Running test at cursor…",
             Action::File(_) => "Running current file…",
             Action::Coverage(_) => "Running with coverage…",
             _ => "Running…",

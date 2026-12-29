@@ -316,6 +316,7 @@ pub fn builtin_commands() -> Vec<CommandDescriptor> {
         cmd!("editor.action.revealDefinition", "Go to Definition", Some("Go"), Some("F12")),
         cmd!("editor.action.peekDefinition", "Peek Definition", Some("Go"), Some("Alt+F12")),
         cmd!("testing.runCurrentFile", "Run Tests in Current File", Some("Testing"), None),
+        cmd!("testing.runAtCursor", "Run Test at Cursor", Some("Testing"), None),
         cmd!("workbench.action.tasks.runTask", "Run Task...", Some("Tasks"), None),
         cmd!("workbench.action.tasks.build", "Run Build Task", Some("Tasks"), Some("Ctrl+Shift+B")),
         cmd!("workbench.action.tasks.reRunTask", "Rerun Last Task...", Some("Tasks"), None),

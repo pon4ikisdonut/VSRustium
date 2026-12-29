@@ -10,7 +10,8 @@ if action == "debug" and (len(ids) != 1 or not ids[0].strip() or ids[0].lstrip()
 requested = set(ids)
 root = Path.cwd().resolve()
 measuring = action == "coverage"
-file_run = action == "file"
+at_cursor = action == "cursor"
+file_run = action == "file" or at_cursor
 protocol = None
 
 
@@ -51,6 +52,11 @@ def verify_file():
 
 
 if file_run:
+    if at_cursor:
+        line = int(ids.pop())
+        requested = {name for name, location in expected.items() if location[1] == line}
+        if line <= 0 or not requested or (provider == "unittest" and len(requested) != 1):
+            sys.exit("No discovered test at this location.")
     relative, revision = ids
     entry = root / relative
     if (not entry.is_relative_to(root) or entry.suffix != ".py"
@@ -70,14 +76,14 @@ def source(filename, line):
             pass
 
 
-def exact_selection(items):
+def exact_selection(items, names=requested):
     found = set()
     for name, filename, line in items:
         location = source(filename, line)
         if not location or name in found or expected.get(name) != [str(Path(location["path"])), line]:
             return False
         found.add(name)
-    return found == requested
+    return found == names
 
 
 def emit(name, status, filename=None, line=None, failure=None):
@@ -129,7 +135,13 @@ def run_unittest():
             report(case, "ready")
         return 0
     if requested:
-        suite = unittest.TestSuite(case for case in cases(suite) if file_run or case.id() in requested)
+        if at_cursor:
+            collected = list(cases(suite))
+            if not exact_selection(((case.id(), *location(case)) for case in collected), expected.keys()):
+                sys.exit("Test file selection changed or is ambiguous. Discover again.")
+            suite = unittest.TestSuite(case for case in collected if case.id() in requested)
+        else:
+            suite = unittest.TestSuite(case for case in cases(suite) if file_run or case.id() in requested)
         if not suite.countTestCases():
             sys.exit("Test not found. Discover again.")
         if action == "debug" and suite.countTestCases() != 1:
@@ -199,19 +211,28 @@ def run_pytest():
 
         @pytest.hookimpl(trylast=True)
         def pytest_collection_modifyitems(self, config, items):
-            if requested and not file_run:
+            if at_cursor:
+                # Check all IDs and locations first, including newly added parameters.
+                if any(Path(item.path).resolve() != entry for item in items) or not exact_selection(
+                    ((item.nodeid, *self.location(config, item)) for item in items), expected.keys()
+                ):
+                    pytest.exit("Test file selection changed or is ambiguous. Discover again.", returncode=4)
+            if requested and (not file_run or at_cursor):
                 # Match complete node IDs even when parameters contain brackets or '::'.
                 others = [item for item in items if item.nodeid not in requested]
                 config.hook.pytest_deselected(items=others)
                 items[:] = [item for item in items if item.nodeid in requested]
+
+        def location(self, config, item):
+            file, line, _ = item.location
+            return (config.rootpath / file, None if line is None else line + 1)
 
         @pytest.hookimpl(trylast=True)
         def pytest_collection_finish(self, session):
             if action == "debug" and (len(session.items) != 1 or session.items[0].nodeid not in requested):
                 pytest.exit("Expected one matching test. Discover again.", returncode=4)
             for item in session.items:
-                file, line, _ = item.location
-                source = (session.config.rootpath / file, None if line is None else line + 1)
+                source = self.location(session.config, item)
                 self.locations[item.nodeid] = source
                 if action == "list":
                     emit(item.nodeid, "ready", *source)
@@ -223,6 +244,26 @@ def run_pytest():
                 (item.nodeid, *self.locations[item.nodeid]) for item in session.items
             ):
                 pytest.exit("Test selection changed or is ambiguous. Discover again.", returncode=4)
+            if at_cursor:
+                # Plugins can edit session.items even after collection_finish.
+                # Keep the actual objects as well as their reviewed IDs.
+                self.remaining = {item.nodeid: item for item in session.items}
+
+        @pytest.hookimpl(tryfirst=True)
+        def pytest_runtest_protocol(self, item):
+            if not at_cursor:
+                return
+            if len(self.remaining) == len(requested):
+                verify_file()
+                items = item.session.items
+                if (len(items) != len(requested)
+                        or {i.nodeid for i in items} != requested
+                        or any(self.remaining.get(i.nodeid) is not i for i in items)):
+                    pytest.exit("Test selection changed after collection. Discover again.", returncode=4)
+            if (self.remaining.pop(item.nodeid, None) is not item
+                    or Path(item.path).resolve() != entry
+                    or self.location(item.config, item) != self.locations[item.nodeid]):
+                pytest.exit("Test selection changed during the run. Discover again.", returncode=4)
 
         def pytest_runtest_logreport(self, report):
             name = report.nodeid

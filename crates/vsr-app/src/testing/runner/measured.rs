@@ -147,7 +147,22 @@ fn python(
     {
         return Err(io::Error::other("Select discovered Python tests first."));
     }
-    let input = serde_json::to_vec(&selection.locations)?;
+    let cursor = plan.and_then(|plan| plan.cursor.as_ref());
+    let locations = cursor.map_or(&selection.locations, |run| &run.catalog.locations);
+    if let Some(run) = cursor {
+        // The driver receives the full catalog and a line. That line must
+        // select exactly the same IDs and locations as the reviewed plan.
+        if run.line == 0
+            || locations.len() > MAX_CASES
+            || !locations
+                .iter()
+                .filter(|(_, (_, line))| *line == run.line)
+                .eq(selection.locations.iter())
+        {
+            return Err(io::Error::other(current::CHANGED));
+        }
+    }
+    let input = serde_json::to_vec(locations)?;
     if input.len() > RESULT_BUDGET {
         return Err(io::Error::other("Test selection exceeds 4 MiB. Select a smaller group."));
     }
@@ -157,16 +172,19 @@ fn python(
     cmd.args(["-I", "-B", "-u", "-X", "utf8"]);
     if let Some(plan) = plan {
         let rel = plan.path.strip_prefix(&runner.root).map_err(io::Error::other)?;
-        if selection.locations.values().any(|(path, _)| path != rel) {
+        if locations.values().any(|(path, _)| path != rel) {
             return Err(io::Error::other(current::CHANGED));
         }
         let temp = command_path(temporary).map_err(io::Error::other)?;
         let digest = format!("{:x}", sha2::digest::Output::<sha2::Sha256>::from(plan.revision));
         cmd.arg("-X")
             .arg(format!("pycache_prefix={temp}"))
-            .args(["-c", PYTHON, provider, "file"])
+            .args(["-c", PYTHON, provider, if cursor.is_some() { "cursor" } else { "file" }])
             .arg(rel)
             .arg(digest);
+        if let Some(run) = cursor {
+            cmd.arg(run.line.to_string());
+        }
     } else {
         cmd.args(["-c", PYTHON, provider, "coverage"]);
     }

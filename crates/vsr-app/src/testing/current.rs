@@ -1,4 +1,6 @@
 //! A file run is a closed set of discovered IDs. Never fall back to Run All.
+mod cursor;
+
 use super::{coverage, Action, Cases, Explorer, Overlay, Provider, Status, Target, VsrAppState};
 use egui::Context;
 use sha2::{Digest, Sha256};
@@ -50,10 +52,17 @@ pub(super) fn eligible(model: &Explorer, state: &VsrAppState) -> Result<(), &'st
 
 pub(super) struct Plan {
     pub selection: Arc<coverage::Selection>,
+    // At Cursor still checks the entire collected file before narrowing to one definition.
+    pub cursor: Option<CursorRun>,
     pub path: PathBuf,
     pub revision: [u8; 32],
     doc: DocumentId,
     version: u64,
+}
+
+pub(super) struct CursorRun {
+    pub catalog: Arc<coverage::Selection>,
+    pub line: usize,
 }
 
 impl Plan {
@@ -97,7 +106,14 @@ impl Plan {
             return Err(CHANGED);
         }
         let selection = Arc::new(coverage::Selection::from_ids(model, ids)?);
-        Ok(Self { selection, path: path.clone(), revision, doc: doc.id, version: doc.version })
+        Ok(Self {
+            selection,
+            cursor: None,
+            path: path.clone(),
+            revision,
+            doc: doc.id,
+            version: doc.version,
+        })
     }
 
     pub fn current(&self, model: &Explorer, state: &VsrAppState) -> bool {
@@ -163,6 +179,18 @@ pub(super) fn pin(root: &Path, tests: &mut Cases) {
 }
 
 pub(crate) fn run_current_file(state: &mut VsrAppState, ctx: &Context) {
+    run(state, ctx, Plan::capture);
+}
+
+pub(crate) fn run_at_cursor(state: &mut VsrAppState, ctx: &Context) {
+    run(state, ctx, Plan::at_cursor);
+}
+
+fn run(
+    state: &mut VsrAppState,
+    ctx: &Context,
+    capture: fn(&Explorer, &VsrAppState) -> Result<Plan, &'static str>,
+) {
     let id = egui::Id::new("test-explorer");
     let stored = ctx.data_mut(|d| d.get_temp_mut_or_default::<Arc<Mutex<Explorer>>>(id).clone());
     state.test_watch.observe(&stored);
@@ -170,7 +198,7 @@ pub(crate) fn run_current_file(state: &mut VsrAppState, ctx: &Context) {
     model.poll(state);
     model.history.hide();
     crate::actions::open_overlay(state, Overlay::Testing);
-    match Plan::capture(&model, state) {
+    match capture(&model, state) {
         Ok(plan) => model.start(state, ctx, Action::File(Arc::new(plan))),
         Err(reason) => {
             if model.pending.is_none() {
