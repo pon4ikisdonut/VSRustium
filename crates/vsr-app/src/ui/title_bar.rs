@@ -396,7 +396,7 @@ pub fn show(state: &mut VsrAppState, ui: &mut Ui) {
     }
     menus.store(&ctx, ui.id());
 
-    if matches!(state.overlay, crate::state::Overlay::None) {
+    if shortcuts_enabled(state, &ctx) {
         for (key, action) in [(Key::ArrowLeft, Action::Back), (Key::ArrowRight, Action::Forward)] {
             if ctx.input_mut(|i| i.consume_key(Modifiers::ALT, key)) {
                 pending = Some(action);
@@ -551,6 +551,13 @@ fn workspace_title_survives_reordering_and_preserves_a_dotted_stem() {
     }
 }
 
+fn shortcuts_enabled(state: &VsrAppState, ctx: &egui::Context) -> bool {
+    // Find can claim focus later this frame, before its TextEdit exists.
+    !(crate::app::modal_input_active(state, ctx)
+        || (state.find_bar.open && state.find_bar.request_focus)
+        || crate::app::editing_text_field(ctx))
+}
+
 fn menu_bar(
     ui: &Ui,
     state: &VsrAppState,
@@ -583,9 +590,10 @@ fn menu_bar(
         }
     }
     let mut x = start.x;
+    let shortcuts = shortcuts_enabled(state, ui.ctx());
     for (index, &(name, key, items)) in MENUS.iter().enumerate() {
         let visible = index < count;
-        let shortcut = ui.ctx().input_mut(|i| i.consume_key(Modifiers::ALT, key));
+        let shortcut = shortcuts && ui.ctx().input_mut(|i| i.consume_key(Modifiers::ALT, key));
         let id = ui.id().with(name);
         if !visible && !shortcut && !menus.as_ref().is_some_and(|root| root.id == id) {
             continue;
@@ -750,6 +758,126 @@ fn show_items(
         if response.clicked() {
             *pending = Some(action);
             ui.close_menu();
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::state::Overlay;
+    use egui::{Context, Event, RawInput};
+
+    fn setup() -> (Context, VsrAppState) {
+        let ctx = Context::default();
+        crate::fonts::install_fonts(&ctx, None);
+        let mut state = VsrAppState::new(None, crate::LogBuffer::default()).unwrap();
+        state.new_untitled_tab();
+        (ctx, state)
+    }
+
+    fn alt(key: Key) -> Event {
+        Event::Key {
+            key,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: Modifiers::ALT,
+        }
+    }
+
+    fn frame(
+        ctx: &Context,
+        state: &mut VsrAppState,
+        width: f32,
+        events: Vec<Event>,
+    ) -> Option<&'static str> {
+        let input = RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(width, 550.))),
+            events,
+            ..Default::default()
+        };
+        let mut menu = None;
+        let _ = ctx.run(input, |ctx| {
+            egui::TopBottomPanel::top("title").exact_height(HEIGHT).show(ctx, |ui| {
+                show(state, ui);
+                let menus = egui::menu::BarState::load(ctx, ui.id());
+                menu = menus.as_ref().and_then(|root| {
+                    MENUS
+                        .iter()
+                        .find_map(|&(name, _, _)| (ui.id().with(name) == root.id).then_some(name))
+                });
+            });
+            if state.find_bar.open {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    crate::ui::code_editor::show(state, ui, 0, true);
+                });
+            }
+        });
+        menu
+    }
+
+    #[test]
+    fn alt_r_reaches_find_and_replace_before_the_run_menu() {
+        for replace in [false, true] {
+            let (ctx, mut state) = setup();
+            state.find_bar.open = true;
+            state.find_bar.show_replace = replace;
+            state.find_bar.query = "abc".into();
+            state.find_bar.request_focus = true;
+            assert!(!shortcuts_enabled(&state, &ctx));
+            for _ in 0..2 {
+                frame(&ctx, &mut state, 900., vec![]);
+            }
+            assert!(crate::app::editing_text_field(&ctx));
+            assert_eq!(frame(&ctx, &mut state, 900., vec![alt(Key::R)]), None);
+            assert!(state.find_bar.use_regex);
+            state.overlay = Overlay::CommandPalette;
+            assert_eq!(frame(&ctx, &mut state, 900., vec![alt(Key::R)]), None);
+            assert!(state.find_bar.use_regex);
+        }
+    }
+
+    #[test]
+    fn title_shortcuts_leave_text_fields_overlays_and_modals_in_control() {
+        let (ctx, mut state) = setup();
+        let check = |ui: &mut Ui, state: &mut VsrAppState| {
+            ui.input_mut(|i| i.events.extend([alt(Key::F), alt(Key::ArrowLeft)]));
+            show(state, ui);
+            assert!(egui::menu::BarState::load(ui.ctx(), ui.id()).is_none());
+            assert!(ui.input(|i| i.key_pressed(Key::F) && i.key_pressed(Key::ArrowLeft)));
+        };
+        let _ = ctx.run(Default::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                let field = ui.text_edit_singleline(&mut String::new());
+                field.request_focus();
+                check(ui, &mut state);
+                field.surrender_focus();
+            });
+            egui::Modal::new("dialog".into()).show(ctx, |ui| {
+                ui.label("Confirm");
+            });
+        });
+        let _ = ctx.run(Default::default(), |ctx| {
+            assert!(ctx.memory(|m| m.top_modal_layer().is_some()));
+            egui::CentralPanel::default().show(ctx, |ui| check(ui, &mut state));
+        });
+        state.overlay = Overlay::QuickOpen;
+        assert_eq!(frame(&ctx, &mut state, 900., vec![alt(Key::F)]), None);
+    }
+
+    #[test]
+    fn title_shortcuts_open_visible_and_overflow_menus_and_navigate_tabs() {
+        for width in [400., 1200.] {
+            let (ctx, mut state) = setup();
+            let first = state.active_tab;
+            frame(&ctx, &mut state, width, vec![]);
+            let second = state.new_untitled_tab();
+            frame(&ctx, &mut state, width, vec![alt(Key::ArrowLeft)]);
+            assert_eq!(state.active_tab, first);
+            frame(&ctx, &mut state, width, vec![alt(Key::ArrowRight)]);
+            assert_eq!(state.active_tab, Some(second));
+            assert_eq!(frame(&ctx, &mut state, width, vec![alt(Key::R)]), Some("Run"));
         }
     }
 }

@@ -154,11 +154,7 @@ impl VsrApp {
     }
 
     fn handle_global_shortcuts(&mut self, ctx: &Context) {
-        if self.state.overlay != Overlay::None
-            || self.state.lsp_picker_open()
-            || ctx.memory(|memory| memory.top_modal_layer().is_some())
-            || crate::keybindings::capture(&self.state, ctx)
-        {
+        if modal_input_active(&self.state, ctx) || crate::keybindings::capture(&self.state, ctx) {
             self.pending_chords.clear();
             self.pending_chord_since = None;
             return;
@@ -420,6 +416,13 @@ pub(crate) fn keybinding_key(key: Key) -> String {
         _ => return key.name().to_ascii_lowercase(),
     };
     name.to_owned()
+}
+
+/// The title bar and editor render before dialogs, which own the same input queue.
+pub(crate) fn modal_input_active(state: &VsrAppState, ctx: &Context) -> bool {
+    state.overlay != Overlay::None
+        || state.lsp_picker_open()
+        || ctx.memory(|memory| memory.top_modal_layer().is_some())
 }
 
 /// A sidebar or popup field may have claimed focus since the last editor click.

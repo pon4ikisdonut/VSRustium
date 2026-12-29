@@ -32,14 +32,15 @@ pub(super) fn show_find_bar(
     primary: bool,
 ) -> Option<Results> {
     let font_size = state.tab_options(tab_idx).editor_font_size;
+    let accepts_input = !crate::app::modal_input_active(state, ui.ctx());
     let TabContent::Editor(doc) = &mut state.tabs.get_mut(tab_idx)?.content else {
         return None;
     };
     let bar = &mut state.find_bar;
     let mut action = None;
-    let focus = bar.request_focus;
+    let focus = accepts_input && bar.request_focus;
     if primary {
-        action = widget(ui, bounds, bar, &state.palette);
+        action = widget(ui, bounds, bar, &state.palette, accepts_input);
         if !bar.open {
             state.editor_focused = true;
             state.debug_console_focused = false;
@@ -170,7 +171,13 @@ fn keyboard(ui: &Ui, bar: &mut FindBarState, replace: bool) -> Option<Action> {
     })
 }
 
-fn widget(ui: &Ui, bounds: Rect, bar: &mut FindBarState, p: &ThemePalette) -> Option<Action> {
+fn widget(
+    ui: &Ui,
+    bounds: Rect,
+    bar: &mut FindBarState,
+    p: &ThemePalette,
+    accepts_input: bool,
+) -> Option<Action> {
     let id = ui.id().with("editor_find_bar");
     let query = id.with("query");
     let replace = id.with("replace");
@@ -185,14 +192,16 @@ fn widget(ui: &Ui, bounds: Rect, bar: &mut FindBarState, p: &ThemePalette) -> Op
         .fade_in(false)
         .constrain(false)
         .show(ui.ctx(), |ui| {
-            if bar.request_focus && !ui.is_sizing_pass() {
+            if !accepts_input {
+                ui.disable();
+            } else if bar.request_focus && !ui.is_sizing_pass() {
                 let target =
                     if bar.show_replace && !bar.query.is_empty() { replace } else { query };
                 let value = if target == query { &bar.query } else { &bar.replace_text };
                 focus_field(ui, target, value);
                 bar.request_focus = false;
             }
-            if let Some(focused) = ui.memory(|m| m.focused()) {
+            if let Some(focused) = ui.memory(|m| m.focused()).filter(|_| accepts_input) {
                 if focused == query || focused == replace {
                     action = keyboard(ui, bar, focused == replace);
                 }
