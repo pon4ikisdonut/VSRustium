@@ -95,6 +95,90 @@ fn semver_comparison_and_fixed_release_page() {
     assert!(matches!(linux.outcome, Outcome::Offered(ref o) if o.size == Some(54321)));
 }
 
+#[cfg(target_os = "linux")]
+#[test]
+fn linux_system_offers_use_package_sizes_and_refresh_legacy_cache() -> Result<()> {
+    use super::policy::{linux::Package, Download};
+    let (_dir, p) = profile();
+    let mut fake = Fake::default();
+    let mut asset = release("v0.2.3");
+    asset["assets"].as_array_mut().unwrap().extend([
+        json!({"name":"vsrustium_0.2.3_amd64.deb","size":34567,"state":"uploaded"}),
+        json!({"name":"vsrustium-0.2.3-1-x86_64.pkg.tar.zst","size":76543,"state":"uploaded"}),
+        json!({"name":"vsrustium-0.2.3-x86_64.AppImage","size":98765,"state":"uploaded"}),
+        json!({"name":"vsrustium_0.2.2_amd64.deb","size":11,"state":"uploaded"}),
+        json!({"name":"vsrustium-0.2.3-2-x86_64.pkg.tar.zst","size":22,"state":"uploaded"}),
+    ]);
+    fake.send(&asset);
+    for (package, size) in [
+        (Package::Deb, Some(34567)),
+        (Package::Arch, Some(76543)),
+        (Package::Image, Some(98765)),
+        (Package::Unknown, None),
+    ] {
+        let target = Download::System(package);
+        let report = check(&p, Request::Manual, NOW, INSTALLED, target, &mut fake)?;
+        let Outcome::Offered(o) = report.outcome else { panic!("no Linux offer") };
+        assert_eq!(o.download, target);
+        assert_eq!(o.size, size);
+        assert!(!o.pending);
+        fake.reply = Some(Response::Unchanged);
+    }
+    assert_eq!(
+        fake.requests,
+        [
+            None,
+            Some("\"version-1\"".into()),
+            Some("\"version-1\"".into()),
+            Some("\"version-1\"".into())
+        ]
+    );
+    run(&p, Request::Skip("0.2.3".into()), NOW, &mut fake);
+    let path = p.data_dir.join("updates-v1/history.json");
+    let mut history: Value = serde_json::from_slice(&fs::read(&path)?)?;
+    history["cached"].as_object_mut().unwrap().remove("packages");
+    fs::write(&path, history.to_string())?;
+    fake.send(&asset);
+    let report =
+        check(&p, Request::Manual, NOW, INSTALLED, Download::System(Package::Arch), &mut fake)?;
+    assert_eq!(fake.requests.last(), Some(&None));
+    assert!(matches!(report.outcome, Outcome::Offered(o) if o.skipped && o.size == Some(76543)));
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn linux_system_offers_never_substitute_a_binary_for_a_missing_package() -> Result<()> {
+    use super::policy::{linux::Package, Download};
+    let (_dir, p) = profile();
+    let mut fake = Fake::default();
+    for (package, name) in [
+        (Package::Deb, "vsrustium_0.2.3_amd64.deb"),
+        (Package::Arch, "vsrustium-0.2.3-1-x86_64.pkg.tar.zst"),
+        (Package::Image, "vsrustium-0.2.3-x86_64.AppImage"),
+    ] {
+        let target = Download::System(package);
+        let valid = json!({"name":name,"state":"uploaded","size":10});
+        for entries in [
+            json!([]),
+            json!([valid, valid]),
+            json!([{"name":name,"state":"new","size":10}]),
+            json!([{"name":name,"state":"uploaded","size":0}]),
+        ] {
+            let mut r = release("v0.2.3");
+            r["assets"].as_array_mut().unwrap().extend(entries.as_array().unwrap().clone());
+            fake.send(&r);
+            let manual = check(&p, Request::Manual, NOW, INSTALLED, target, &mut fake)?;
+            assert!(matches!(manual.outcome, Outcome::Offered(o) if o.pending && o.size.is_none()));
+            fake.reply = Some(Response::Unchanged);
+            let auto = check(&p, Request::Automatic, NOW + 900, INSTALLED, target, &mut fake)?;
+            assert!(matches!(auto.outcome, Outcome::Quiet));
+            assert_eq!(auto.wait, 900);
+        }
+    }
+    Ok(())
+}
+
 #[test]
 fn mac_offers_match_the_build_architecture_even_after_a_304() -> Result<()> {
     let (_dir, p) = profile();
@@ -112,7 +196,7 @@ fn mac_offers_match_the_build_architecture_even_after_a_304() -> Result<()> {
     ] {
         let report = check(&p, Request::Manual, NOW, INSTALLED, platform, &mut fake)?;
         let Outcome::Offered(o) = report.outcome else { panic!("missing Mac offer") };
-        assert_eq!(o.platform.label(), label);
+        assert_eq!(o.download.label(), label);
         assert_eq!(o.size, Some(size));
         assert!(!o.pending);
         fake.reply = Some(Response::Unchanged);

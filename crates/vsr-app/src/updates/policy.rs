@@ -1,4 +1,6 @@
 //! Per-profile release checks. No value from a workspace participates in this policy.
+#[cfg(target_os = "linux")]
+pub(super) mod linux;
 use super::transport::{valid_etag, Response, Transport};
 use anyhow::{bail, ensure, Context, Result};
 use semver::Version;
@@ -35,6 +37,7 @@ pub(super) struct Summary {
     pub notes: String,
     windows: Option<u64>,
     linux: Option<u64>,
+    packages: Option<LinuxDownloads>,
     // Absent from older caches. An empty pair means we actually checked both names.
     macos: Option<MacDownloads>,
 }
@@ -43,6 +46,13 @@ pub(super) struct Summary {
 struct MacDownloads {
     arm64: Option<u64>,
     x86_64: Option<u64>,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+struct LinuxDownloads {
+    deb: Option<u64>,
+    arch: Option<u64>,
+    image: Option<u64>,
 }
 
 fn stable(tag: &str) -> Result<Version> {
@@ -82,6 +92,11 @@ impl Summary {
             tag: r.tag_name,
             windows: size(&format!("vsrustium-{v}-windows-x86_64.zip")),
             linux: size("vsr-app"),
+            packages: Some(LinuxDownloads {
+                deb: size(&format!("vsrustium_{v}_amd64.deb")),
+                arch: size(&format!("vsrustium-{v}-1-x86_64.pkg.tar.zst")),
+                image: size(&format!("vsrustium-{v}-x86_64.AppImage")),
+            }),
             macos: Some(MacDownloads {
                 arm64: size(&format!("vsrustium-{v}-macos-arm64.zip")),
                 x86_64: size(&format!("vsrustium-{v}-macos-x86_64.zip")),
@@ -139,6 +154,75 @@ impl Platform {
     }
 }
 
+// An advisory choice for release notifications. Never pass it to the
+// verifier or an installer as evidence of ownership or authorization.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(super) enum Download {
+    Build(Platform),
+    #[cfg(target_os = "linux")]
+    System(linux::Package),
+}
+
+impl From<Platform> for Download {
+    fn from(platform: Platform) -> Self {
+        Self::Build(platform)
+    }
+}
+
+impl Download {
+    pub(super) fn for_host() -> Self {
+        let platform = Platform::current();
+        #[cfg(target_os = "linux")]
+        if platform == Platform::Linux {
+            if let Some(package) = linux::detect() {
+                return Self::System(package);
+            }
+        }
+        Self::Build(platform)
+    }
+
+    pub(super) fn label(self) -> &'static str {
+        match self {
+            Self::Build(platform) => platform.label(),
+            #[cfg(target_os = "linux")]
+            Self::System(package) => package.label(),
+        }
+    }
+
+    fn accepts_cache(self, cached: &Summary) -> bool {
+        match self {
+            Self::Build(Platform::MacArm | Platform::MacIntel) => cached.macos.is_some(),
+            #[cfg(target_os = "linux")]
+            Self::System(linux::Package::Deb | linux::Package::Arch | linux::Package::Image) => {
+                cached.packages.is_some()
+            }
+            _ => true,
+        }
+    }
+
+    fn size(self, release: &Summary) -> Option<u64> {
+        match self {
+            Self::Build(platform) => platform.size(release),
+            #[cfg(target_os = "linux")]
+            Self::System(linux::Package::Deb) => release.packages.as_ref()?.deb,
+            #[cfg(target_os = "linux")]
+            Self::System(linux::Package::Arch) => release.packages.as_ref()?.arch,
+            #[cfg(target_os = "linux")]
+            Self::System(linux::Package::Image) => release.packages.as_ref()?.image,
+            #[cfg(target_os = "linux")]
+            Self::System(linux::Package::Unknown) => None,
+        }
+    }
+
+    fn needs_asset(self) -> bool {
+        #[cfg(target_os = "linux")]
+        if self == Self::System(linux::Package::Unknown) {
+            return false;
+        }
+        self != Self::Build(Platform::Source)
+    }
+}
+
 #[derive(Serialize, Deserialize, Default)]
 #[serde(default)]
 struct History {
@@ -175,7 +259,7 @@ pub(super) struct Offer {
     pub release: Summary,
     pub version: String,
     pub skipped: bool,
-    pub platform: Platform,
+    pub download: Download,
     pub size: Option<u64>,
     pub pending: bool,
     // Keep ownership across frames, without holding the HTTP check lock.
@@ -191,7 +275,7 @@ pub(super) enum Outcome {
     Unavailable,
     RateLimited,
     Failed(String),
-    Offered(Offer),
+    Offered(Box<Offer>),
     Saved,
 }
 
@@ -237,7 +321,7 @@ pub(super) fn check(
     request: Request,
     now: u64,
     installed: &str,
-    platform: Platform,
+    download: impl Into<Download>,
     transport: &mut impl Transport,
 ) -> Result<Report> {
     let manual = matches!(request, Request::Manual);
@@ -284,10 +368,9 @@ pub(super) fn check(
         }
     }
     history.limited_until = 0;
-    // A 304 cannot supply architecture data missing from a pre-macOS cache.
-    let reusable = history.cached.as_ref().is_some_and(|cached| {
-        !matches!(platform, Platform::MacArm | Platform::MacIntel) || cached.macos.is_some()
-    });
+    // A 304 cannot supply architecture or package data missing in an older cache.
+    let download = download.into();
+    let reusable = history.cached.as_ref().is_some_and(|cached| download.accepts_cache(cached));
     let etag = history.etag.as_deref().filter(|s| reusable && valid_etag(s));
     let response = transport.get(etag, now);
     history.last_check = now;
@@ -334,8 +417,8 @@ pub(super) fn check(
         }
     };
     let newer = version.cmp_precedence(&Version::parse(installed)?).is_gt();
-    let size = platform.size(release);
-    let pending = newer && platform != Platform::Source && size.is_none();
+    let size = download.size(release);
+    let pending = newer && download.needs_asset() && size.is_none();
     let wait = if pending { RETRY } else { DAY };
     history.next_check = now.saturating_add(wait);
     history.save(&path)?;
@@ -354,15 +437,15 @@ pub(super) fn check(
         Err(err) => return Err(err.into()),
     };
     Ok(Report::new(
-        Outcome::Offered(Offer {
+        Outcome::Offered(Box::new(Offer {
             release: history.cached.context("Missing release metadata")?,
             version,
             skipped,
-            platform,
+            download,
             size,
             pending,
             _lock: lock,
-        }),
+        })),
         wait,
     ))
 }

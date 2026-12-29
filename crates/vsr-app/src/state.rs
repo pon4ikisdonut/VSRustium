@@ -4182,10 +4182,13 @@ impl VsrAppState {
         state.close_tab(tab_id);
         state.terminal_manager.close_all();
 
-        Ok(format!(
+        let report = format!(
             "OK (themes={theme_count}, commands={cmd_count}, lsp_specs={lsp_count}, extensions={})",
             state.extensions.extensions().len()
-        ))
+        );
+        #[cfg(target_os = "linux")]
+        let report = format!("{report}\nUpdate offer: {}", crate::updates::package_label());
+        Ok(report)
     }
 }
 

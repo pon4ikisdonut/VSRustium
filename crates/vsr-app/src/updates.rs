@@ -7,13 +7,18 @@ mod transport;
 
 use crate::{state::Overlay, VsrAppState};
 use egui::{Align2, Context, Id, RichText, Stroke};
-use policy::{Offer, Outcome, Platform, Report, Request};
+use policy::{Download, Offer, Outcome, Report, Request};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::sync::oneshot;
 use vsr_core::NotificationLevel;
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 const START_DELAY: Duration = Duration::from_secs(5);
+
+#[cfg(target_os = "linux")]
+pub(crate) fn package_label() -> &'static str {
+    Download::for_host().label()
+}
 
 fn repaint_at_deadline(ctx: &Context, remaining: Duration) {
     // egui subtracts a predicted frame from delayed repaints. Without this
@@ -43,7 +48,7 @@ struct Job {
 pub(crate) struct Controller {
     due: Option<Instant>,
     job: Option<Job>,
-    offer: Option<Offer>,
+    offer: Option<Box<Offer>>,
     show_notes: bool,
     queued_manual: bool,
 }
@@ -67,7 +72,7 @@ impl Controller {
                 request,
                 now,
                 VERSION,
-                Platform::current(),
+                Download::for_host(),
                 &mut transport::Github { runtime, cancel },
             );
             if tx.send(result).is_ok() {
@@ -230,12 +235,12 @@ fn notification(
                     });
                     ui.label(format!("Installed {VERSION}    →    Latest {}", offer.version));
                     if offer.pending {
-                        ui.label(format!("{} is not available yet.", offer.platform.label()));
+                        ui.label(format!("{} is not available yet.", offer.download.label()));
                     } else if let Some(size) = offer.size {
-                        let kind = offer.platform.label();
+                        let kind = offer.download.label();
                         ui.weak(format!("{kind}  ·  {:.1} MiB", size as f64 / 1048576.));
                     } else {
-                        ui.weak("See the release page for source and build instructions.");
+                        ui.weak("See the release page for packages and build instructions.");
                     }
                     if offer.skipped {
                         ui.label("You skipped this version.");
