@@ -28,6 +28,57 @@ fn blank() -> Notebook {
 }
 
 #[test]
+fn copy_cell_shortcuts_require_clean_cells_menu_and_never_request_execution() {
+    let mut book = blank();
+    let mock = book.mock();
+    let copy = Modifiers::ALT | Modifiers::SHIFT;
+    let original = book.state.active_doc().unwrap().buffer.text();
+    press(&mut book, copy, Key::ArrowDown);
+    assert_eq!(book.state.active_doc().unwrap().buffer.text(), original);
+    book.click("Cells");
+    book.frame(vec![Event::Paste("mixed".into()), key(Key::ArrowDown, copy, true)]);
+    book.frame(vec![key(Key::ArrowDown, copy, false)]);
+    assert!(book.draft().menu.is_some());
+    assert_eq!(book.state.active_doc().unwrap().buffer.text(), original);
+    press(&mut book, copy, Key::ArrowDown);
+    assert_eq!(book.draft().index, 1);
+    assert!(book.draft().menu.is_none());
+    let once = book.state.active_doc().unwrap().buffer.text();
+    assert_eq!(parse(&once).unwrap()["cells"].as_array().unwrap().len(), 4);
+    book.click("Cells");
+    book.click("Delete Cell…");
+    press(&mut book, copy, Key::ArrowUp);
+    assert_eq!(book.state.active_doc().unwrap().buffer.text(), once);
+    book.escape();
+    book.click("Cells");
+    press(&mut book, copy, Key::ArrowUp);
+    assert_eq!(book.draft().index, 1);
+    let twice = book.state.active_doc().unwrap().buffer.text();
+    assert_eq!(parse(&twice).unwrap()["cells"].as_array().unwrap().len(), 5);
+    book.frame(vec![]);
+    book.frame(vec![Event::Paste("draft".into())]);
+    book.click("Cells");
+    assert!(book.draft().menu.is_none());
+    press(&mut book, copy, Key::ArrowDown);
+    assert_eq!(book.draft().edited.as_deref(), Some("draft"));
+    book.click("Revert Cell");
+    book.click("Cells");
+    let mut draft = book.draft();
+    draft.exec.reply = Some(Arc::new(json!({"outputs":[],"execution_count":1})));
+    book.ctx.data_mut(|d| d.insert_temp(slot(), draft));
+    press(&mut book, copy, Key::ArrowDown);
+    assert!(book.draft().menu.is_none() && book.draft().exec.reply.is_some());
+    assert_eq!(book.state.active_doc().unwrap().buffer.text(), twice);
+    assert!(mock.commands.try_recv().is_err());
+    book.click("Revert Cell");
+    book.click("Cells");
+    assert!(book.state.active_doc_mut().unwrap().undo());
+    press(&mut book, copy, Key::ArrowDown);
+    assert!(book.draft().menu.is_none());
+    assert_eq!(book.state.active_doc().unwrap().buffer.text(), once);
+}
+
+#[test]
 fn keyboard_run_stays_put_then_apply_next_commits_source_and_matching_reply_once() {
     let mut book = blank();
     let mock = book.mock();

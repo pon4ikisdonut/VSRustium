@@ -1,6 +1,6 @@
 //! Structural edits touch only the selected cells and their delimiter.
 //! Keep raw JSON spelling, including unknown MIME data and mixed line endings.
-use super::{clear, member_range, MAX_FILE};
+use super::{clear, keys::Action, member_range, multiline, top_level_tokens, MAX_CELL, MAX_FILE};
 use crate::jsonc::array_layout;
 use anyhow::{ensure, Context, Result};
 use serde_json::{json, Value};
@@ -12,6 +12,8 @@ use vsr_editor::{Cursor, EditGroup, EditOp, EditorDocument};
 pub(super) enum Change {
     Code,
     Markdown,
+    CopyUp,
+    CopyDown,
     Up,
     Down,
     Delete,
@@ -59,6 +61,7 @@ pub(super) fn menu(
     index: usize,
     cells: &[Value],
     doc: &EditorDocument,
+    shortcut: Option<Action>,
 ) -> Option<Command> {
     let count = cells.len();
     let mut action = None;
@@ -67,7 +70,7 @@ pub(super) fn menu(
             if count == 0 {
                 ui.label("Add the first cell");
             } else {
-                ui.label(format!("Insert after cell {} of {count}", index + 1));
+                ui.label(format!("Cell {} of {count} · Add inserts below", index + 1));
             }
             ui.horizontal_wrapped(|ui| {
                 if ui.button("Add Code").clicked() {
@@ -79,16 +82,31 @@ pub(super) fn menu(
             });
             if count > 0 {
                 ui.horizontal_wrapped(|ui| {
+                    let enabled = cells.get(index).is_some_and(copyable);
+                    for (title, hint, change, key) in [
+                        ("Copy Cell Up", "Alt+Shift+↑", Change::CopyUp, Action::CopyUp),
+                        ("Copy Cell Down", "Alt+Shift+↓", Change::CopyDown, Action::CopyDown),
+                    ] {
+                        if ui.add_enabled(enabled, egui::Button::new(title))
+                            .on_hover_text(format!("{hint} in this menu. Copy without running code or keeping old results."))
+                            .on_disabled_hover_text("Select a code, Markdown or raw cell with source up to 128 KiB.")
+                            .clicked() || (enabled && shortcut == Some(key))
+                        {
+                            action = Some(Command::Structure(change));
+                        }
+                    }
+                });
+                ui.horizontal_wrapped(|ui| {
                     if ui.add_enabled(index > 0, egui::Button::new("Move Up")).clicked() {
                         action = Some(Command::Structure(Change::Up));
                     }
                     if ui.add_enabled(index + 1 < count, egui::Button::new("Move Down")).clicked() {
                         action = Some(Command::Structure(Change::Down));
                     }
+                    if ui.button("Delete Cell…").clicked() {
+                        *page = Some(Menu::ConfirmDelete);
+                    }
                 });
-                if ui.button("Delete Cell…").clicked() {
-                    *page = Some(Menu::ConfirmDelete);
-                }
                 let code = cells.get(index).is_some_and(|cell| cell["cell_type"] == "code");
                 let scope =
                     if ui.add_enabled(code, egui::Button::new("Clear Cell Outputs…")).clicked() {
@@ -119,7 +137,7 @@ pub(super) fn menu(
         Menu::Error => {
             ui.colored_label(
                 ui.visuals().error_fg_color,
-                "Cannot change cells. Check duplicate fields, cell IDs and the 4 MiB limit.",
+                "Cannot change cells. Check metadata, duplicate fields, cell IDs and the 4 MiB limit.",
             );
         }
         Menu::ConfirmClear(plan) => {
@@ -145,17 +163,19 @@ pub(super) fn menu(
     action
 }
 
-fn new_cell(
-    book: &Value,
-    array: &str,
-    layout: &crate::jsonc::ArrayLayout,
-    code: bool,
-) -> Result<String> {
+fn new_cell(code: bool, id: Option<String>) -> String {
     let mut cell = if code {
         json!({"cell_type":"code","execution_count":null,"metadata":{},"outputs":[],"source":[]})
     } else {
         json!({"cell_type":"markdown","metadata":{},"source":[]})
     };
+    if let Some(id) = id {
+        cell["id"] = Value::String(id);
+    }
+    cell.to_string()
+}
+
+fn new_id(book: &Value, array: &str, layout: &crate::jsonc::ArrayLayout) -> Result<Option<String>> {
     let minor = book
         .get("nbformat_minor")
         .map(|v| v.as_u64().context("Invalid notebook minor version"))
@@ -174,9 +194,72 @@ fn new_cell(
             .map(|n| format!("vsr-{n}"))
             .find(|id| !ids.contains(id.as_str()))
             .context("No free cell ID")?;
-        cell["id"] = Value::String(id);
+        return Ok(Some(id));
     }
-    Ok(cell.to_string())
+    Ok(None)
+}
+
+fn copyable(cell: &Value) -> bool {
+    matches!(cell["cell_type"].as_str(), Some("code" | "markdown" | "raw"))
+        && multiline(&cell["source"], "").is_some_and(|s| s.len() <= MAX_CELL)
+}
+
+// Keep source arrays, attachment payloads and unknown numeric values in
+// their original spelling. The enclosing document has passed strict JSON parsing.
+fn retained_members<'a>(object: &'a str, omit: &[&str]) -> Result<Vec<&'a str>> {
+    let mut tokens = top_level_tokens(object);
+    let open = tokens.next().context("Missing object")?;
+    ensure!(&object[open] == "{", "Expected object");
+    let mut kept = Vec::new();
+    let mut seen = HashSet::new();
+    while let Some(name) = tokens.next() {
+        if &object[name.clone()] == "}" {
+            break;
+        }
+        let key = serde_json::from_str::<String>(&object[name.clone()])?;
+        let value = tokens.nth(1).context("Missing field value")?;
+        if !omit.contains(&key.as_str()) {
+            kept.push(&object[name.start..value.end]);
+        }
+        ensure!(seen.insert(key), "Duplicate cell or metadata field");
+        let separator = tokens.next().context("Missing separator")?;
+        if &object[separator] == "}" {
+            break;
+        }
+    }
+    Ok(kept)
+}
+
+fn copy_cell(object: &str, cell: &Value, id: Option<String>) -> Result<String> {
+    ensure!(copyable(cell), "Unsupported cell source");
+    let mut body =
+        retained_members(object, &["id", "metadata", "outputs", "execution_count"])?.join(",");
+    let code = cell["cell_type"] == "code";
+    let metadata = member_range(object, "metadata")?.map_or("{}", |span| &object[span]);
+    // Notebook cell names are expected to be unique. Never transfer trust
+    // or timestamps and identifiers belonging to an earlier execution.
+    let omit: &[&str] = if code {
+        &[
+            "name",
+            "trusted",
+            "execution",
+            "execution_count",
+            "ExecuteTime",
+            "executionInfo",
+            "outputId",
+        ]
+    } else {
+        &["name", "trusted"]
+    };
+    let metadata = retained_members(metadata, omit)?.join(",");
+    body.push_str(&format!(r#","metadata":{{{metadata}}}"#));
+    if code {
+        body.push_str(r#","outputs":[],"execution_count":null"#);
+    }
+    if let Some(id) = id {
+        body.push_str(&format!(r#","id":"{id}""#));
+    }
+    Ok(format!("{{{body}}}"))
 }
 
 pub(super) fn edit(
@@ -197,8 +280,14 @@ pub(super) fn edit(
     ensure!(cells.len() == count && cells.iter().all(Value::is_object), "Invalid cells");
     ensure!(index < count || (index == 0 && count == 0), "Invalid cell index");
     let (range, value, selected) = match action {
-        Change::Code | Change::Markdown => {
-            let body = new_cell(book, array, &layout, matches!(action, Change::Code))?;
+        Change::Code | Change::Markdown | Change::CopyUp | Change::CopyDown => {
+            let id = new_id(book, array, &layout)?;
+            let body = if matches!(action, Change::CopyUp | Change::CopyDown) {
+                let item = items.get(index).context("Empty notebook")?;
+                copy_cell(&array[item.value.clone()], &cells[index], id)?
+            } else {
+                new_cell(matches!(action, Change::Code), id)
+            };
             if count == 0 {
                 let at = layout.open + 1;
                 let space = &array[at..layout.close];
@@ -206,17 +295,23 @@ pub(super) fn edit(
                     if space.contains('\n') { format!("{space}  ") } else { String::new() };
                 (at..at, format!("{prefix}{body}"), 0)
             } else {
-                let at = items[index].value.end;
+                let before = matches!(action, Change::CopyUp);
                 // Match the following object's indentation, or the current
                 // object's indentation if appending at the end.
-                let sample = (index + 1).min(count - 1);
+                let sample = if before { index } else { (index + 1).min(count - 1) };
                 let from = if sample == 0 {
                     layout.open + 1
                 } else {
                     items[sample - 1].comma.context("Missing comma")? + 1
                 };
                 let space = &array[from..items[sample].value.start];
-                (at..at, format!(",{space}{body}"), index + 1)
+                if before {
+                    let at = items[index].value.start;
+                    (at..at, format!("{body},{space}"), index)
+                } else {
+                    let at = items[index].value.end;
+                    (at..at, format!(",{space}{body}"), index + 1)
+                }
             }
         }
         Change::Up | Change::Down => {

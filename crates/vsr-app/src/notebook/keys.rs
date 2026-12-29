@@ -7,12 +7,15 @@ pub(super) enum Action {
     ApplyNext,
     Previous,
     Next,
+    CopyUp,
+    CopyDown,
 }
 
-pub(super) fn take(ui: &Ui, ready: bool) -> Option<Action> {
+pub(super) fn take(ui: &Ui, ready: bool, cell_actions: bool) -> Option<Action> {
     ui.input_mut(|input| {
         let mut action = None;
-        let mut blocked = !ready || !input.focused || input.viewport().close_requested();
+        let mut blocked =
+            !(ready || cell_actions) || !input.focused || input.viewport().close_requested();
         input.events.retain(|event| {
             let Event::Key { key, pressed: true, repeat, modifiers: m, .. } = event else {
                 // Never race a draft mutation, pointer action or IME commit
@@ -33,6 +36,9 @@ pub(super) fn take(ui: &Ui, ready: bool) -> Option<Action> {
                 Key::Enter if m.shift && !m.alt && !primary => Action::ApplyNext,
                 Key::ArrowUp if m.alt && !primary && !m.shift => Action::Previous,
                 Key::ArrowDown if m.alt && !primary && !m.shift => Action::Next,
+                // Alt+Shift+arrows remain available to the source editor.
+                Key::ArrowUp if cell_actions && m.alt && !primary && m.shift => Action::CopyUp,
+                Key::ArrowDown if cell_actions && m.alt && !primary && m.shift => Action::CopyDown,
                 _ => {
                     blocked = true;
                     // A modified Enter must not activate a focused trust button.

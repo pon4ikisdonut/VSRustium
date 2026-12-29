@@ -191,7 +191,8 @@ pub(crate) fn show(state: &mut VsrAppState, ctx: &egui::Context) {
             None
         } else {
             escape = prompting && ui.input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::Escape));
-            keys::take(ui, draft.binding.is_some() && !prompting && !running)
+            let ready = draft.binding.is_some() && !running;
+            keys::take(ui, ready && !prompting, ready && matches!(draft.menu, Some(cells::Menu::Actions)))
         };
         ui.set_width((ctx.screen_rect().width() - 60.).clamp(240., 960.));
         // A modal remembers the small loading frame. Allow it to grow when
@@ -241,7 +242,7 @@ pub(crate) fn show(state: &mut VsrAppState, ctx: &egui::Context) {
                     .id_salt("notebook-cell-actions")
                     .max_height(ui.available_height())
                     .show(ui, |ui| {
-                        structure = cells::menu(ui, &mut draft.menu, draft.index, items, doc);
+                        structure = cells::menu(ui, &mut draft.menu, draft.index, items, doc, shortcut);
                     });
             }
             return false;
@@ -287,21 +288,20 @@ pub(crate) fn show(state: &mut VsrAppState, ctx: &egui::Context) {
         let close = ui
             .horizontal_wrapped(|ui| {
                 let close = ui.button("Close").clicked();
+                // The source editor processes input below these controls.
+                // A menu or review must not consume a same-frame draft change.
+                let ready = !dirty && !running && !ui.input(|i| i.events.iter().any(|e| matches!(e,
+                    egui::Event::Text(_) | egui::Event::Paste(_) | egui::Event::Cut | egui::Event::Ime(_)
+                )));
                 if ui
-                    .add_enabled(!dirty, egui::Button::new("Cells"))
-                    .on_hover_text("Add, move or delete cells, or clear outputs")
+                    .add_enabled(ready, egui::Button::new("Cells"))
+                    .on_hover_text("Add, copy, move or delete cells, or clear outputs. In Cells, Alt+Shift+↑/↓ copies a cell.")
                     .on_disabled_hover_text("Finish execution and apply or revert the cell first.")
                     .clicked()
                 {
                     draft.menu = Some(cells::Menu::Actions);
                 }
-                // The source editor processes input below these controls.
-                // Never open a review on the same frame as a draft change.
-                let ready = !dirty && !running && draft.exec.kernel.is_none() &&
-                    !ui.input(|i| i.events.iter().any(|e| matches!(e,
-                        egui::Event::Text(_) | egui::Event::Paste(_) | egui::Event::Cut | egui::Event::Ime(_)
-                    )));
-                if let Some(scope) = run_all::buttons(ui, index, cells.len(), ready) {
+                if let Some(scope) = run_all::buttons(ui, index, cells.len(), ready && draft.exec.kernel.is_none()) {
                     draft.batch_error = None;
                     match run_all::Batch::prepare(doc.buffer.text(), book, workspace, scope) {
                         Ok(batch) => {
