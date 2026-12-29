@@ -6,18 +6,90 @@ use super::{
 };
 use anyhow::{ensure, Context, Result};
 use serde_json::Value;
-use std::{ops::Range, sync::Arc};
+use std::{
+    ops::Range,
+    sync::{Arc, Weak},
+};
 use vsr_editor::EditorDocument;
 
 const MAX_STEPS: usize = 32;
 
-pub(super) fn workspace(state: &VsrAppState) -> egui::Id {
-    egui::Id::new((
+#[derive(Clone)]
+pub(super) struct Workspace {
+    key: egui::Id,
+    session: Weak<()>,
+}
+
+pub(super) fn workspace(state: &VsrAppState) -> Workspace {
+    let key = egui::Id::new((
         &state.workspace_root,
         &state.workspace_file,
         &state.folders,
         state.remote.is_mounted(),
-    ))
+    ));
+    Workspace { key, session: state.git.session() }
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum Scope {
+    All,
+    Above(usize),
+    From(usize),
+}
+
+impl Scope {
+    fn title(self) -> &'static str {
+        match self {
+            Self::All => "Run All",
+            Self::Above(_) => "Run Above",
+            Self::From(_) => "Run Cell and Below",
+        }
+    }
+
+    fn confirm(self) -> &'static str {
+        match self {
+            Self::All => "Trust and Run All Locally",
+            Self::Above(_) => "Trust and Run Above Locally",
+            Self::From(_) => "Trust and Run From Here Locally",
+        }
+    }
+
+    // The boundary is a physical cell index, before skipping markdown,
+    // empty code or other non-runnable cells.
+    fn range(self, count: usize) -> Result<Range<usize>> {
+        match self {
+            Self::All => Ok(0..count),
+            Self::Above(i) if i < count => Ok(0..i),
+            Self::From(i) if i < count => Ok(i..count),
+            _ => anyhow::bail!("Current cell changed. Review again."),
+        }
+    }
+}
+
+pub(super) fn buttons(ui: &mut egui::Ui, index: usize, count: usize, ready: bool) -> Option<Scope> {
+    let mut choice = None;
+    let compact = ui.max_rect().width() < 340.;
+    for (scope, hint) in [
+        (Scope::All, "Review all non-empty code cells."),
+        (Scope::Above(index), "Review code before the current cell, excluding this cell."),
+        (Scope::From(index), "Review code from this cell to the end, including this cell."),
+    ] {
+        let enabled = ready && index < count && !matches!(scope, Scope::Above(0));
+        let button = egui::Button::new(format!("{}…", scope.title()));
+        if ui
+            .add_enabled(enabled, if compact { button.small() } else { button })
+            .on_hover_text(format!("{hint} Start a fresh local Python kernel only after approval."))
+            .on_disabled_hover_text(if !ready {
+                "Apply or revert the cell and shut down the current kernel first."
+            } else {
+                "There are no cells in this range."
+            })
+            .clicked()
+        {
+            choice = Some(scope);
+        }
+    }
+    choice
 }
 
 struct Step {
@@ -32,11 +104,14 @@ enum Phase {
     Running,
     Stopping,
     Finished(&'static str),
+    Revoked,
 }
 
 #[derive(Clone)]
 pub(super) struct Batch {
-    workspace: egui::Id,
+    workspace: Workspace,
+    scope: Scope,
+    range: Range<usize>,
     original: Arc<str>,
     steps: Arc<[Step]>,
     phase: Phase,
@@ -59,16 +134,17 @@ pub(super) enum Intent {
 impl Batch {
     // Notebook approval belongs only to this run and workspace. Never
     // inherit permission from language servers, tasks or an existing kernel.
-    pub(super) fn check_workspace(&mut self, workspace: egui::Id, exec: &mut Execution) {
-        if self.workspace != workspace {
+    pub(super) fn check_workspace(&mut self, workspace: &Workspace, exec: &mut Execution) {
+        if self.phase != Phase::Revoked
+            && (self.workspace.key != workspace.key
+                || !self.workspace.session.ptr_eq(&workspace.session))
+        {
             exec.cancel_prompt();
             if exec.kernel.is_some() {
                 exec.shutdown();
             }
             exec.reply = None;
-            self.workspace = workspace;
-            self.phase =
-                Phase::Finished("Workspace changed. Run All stopped and its approval was revoked.");
+            self.phase = Phase::Revoked;
         }
     }
 
@@ -78,7 +154,12 @@ impl Batch {
         exec.request_run(&self.steps[0].code);
     }
 
-    pub(super) fn prepare(text: String, book: &Value, workspace: egui::Id) -> Result<Self> {
+    pub(super) fn prepare(
+        text: String,
+        book: &Value,
+        workspace: Workspace,
+        scope: Scope,
+    ) -> Result<Self> {
         ensure!(text.len() <= MAX_FILE, "Notebook exceeds 4 MiB.");
         member_range(&text, "nbformat")?.context("Missing nbformat")?;
         let _ = member_range(&text, "metadata")?;
@@ -89,14 +170,14 @@ impl Batch {
             ensure!(
                 language.is_null()
                     || language.as_str().is_some_and(|s| s.eq_ignore_ascii_case("python")),
-                "Run All supports Python notebooks only."
+                "Batch execution supports Python notebooks only."
             );
         }
         let span = member_range(&text, "cells")?.context("Missing cells")?;
         let array = &text[span.clone()];
         let items = top_level_tokens(array).skip(1).step_by(2);
         let cells = book["cells"].as_array().context("Missing cells")?;
-        ensure!(!cells.is_empty(), "No non-empty code cells to run.");
+        let range = scope.range(cells.len())?;
         let mut seen = 0;
         let mut steps = Vec::new();
         let mut total = 0;
@@ -109,7 +190,7 @@ impl Batch {
                 cell["cell_type"] == serde_json::from_str::<String>(&object[kind])?,
                 "Cell type changed."
             );
-            if cell["cell_type"] != "code" {
+            if !range.contains(&index) || cell["cell_type"] != "code" {
                 continue;
             }
             // Read the exact bytes behind the review, even if a cached cell
@@ -131,14 +212,16 @@ impl Batch {
             total += code.len();
             ensure!(
                 steps.len() < MAX_STEPS && total <= MAX_CELL,
-                "Run All supports up to 32 non-empty code cells and 128 KiB of code."
+                "Select at most 32 non-empty code cells and 128 KiB of code."
             );
             steps.push(Step { index, span: span.start + item.start..span.start + item.end, code });
         }
         ensure!(seen == cells.len(), "Missing cells");
-        ensure!(!steps.is_empty(), "No non-empty code cells to run.");
+        ensure!(!steps.is_empty(), "No non-empty code cells in this range.");
         Ok(Self {
             workspace,
+            scope,
+            range,
             edits: Arc::new(Edits::new(&text)),
             original: text.into(),
             steps: steps.into(),
@@ -157,11 +240,24 @@ impl Batch {
     ) -> Intent {
         let total = self.steps.len();
         let done = self.replies.len();
+        let title = self.scope.title();
         match self.phase {
+            Phase::Revoked => {
+                ui.strong("Workspace changed. Approval and results were revoked.");
+                return if ui.button("Back").clicked() { Intent::Discard } else { Intent::Wait };
+            }
             Phase::Review => {
                 let cwd = doc.path.as_deref().and_then(|p| p.parent());
-                return exec.prompt_all(ui, cwd, |ui| {
-                    ui.strong(format!("Run All · {total} non-empty code cells"));
+                // Keep the approved boundary on screen while the user
+                // scrolls through the code and interpreter details.
+                let first = self.range.start + 1;
+                let last = self.range.end;
+                if first == last {
+                    ui.strong(format!("{title} · Cell {first}"));
+                } else {
+                    ui.strong(format!("{title} · Cells {first}–{last} · {total} to run"));
+                }
+                return exec.prompt_batch(ui, cwd, self.scope.confirm(), |ui| {
                     ui.label("Use a fresh local Python kernel. Run in order and stop on error. Review the results before replacing outputs.");
                     for step in self.steps.iter() {
                         ui.separator();
@@ -172,7 +268,7 @@ impl Batch {
             }
             Phase::Running | Phase::Stopping => {
                 ui.strong(format!(
-                    "Run All · {}/{} · Cell {}",
+                    "{title} · {}/{} · Cell {}",
                     done + 1,
                     total,
                     self.steps[done].index + 1
@@ -189,7 +285,7 @@ impl Batch {
                 }
             }
             Phase::Finished(message) => {
-                ui.strong(message);
+                ui.strong(format!("{title} · {message}"));
                 ui.label(format!(
                     "{done} of {total} results ready. Unrun cells keep their existing outputs."
                 ));
@@ -244,10 +340,11 @@ impl Batch {
                 exec.cancel_prompt();
                 return Ok(false);
             }
-            Intent::Shutdown => {
+            Intent::Cancel if self.phase == Phase::Revoked => return Ok(false),
+            Intent::Shutdown if matches!(self.phase, Phase::Running | Phase::Stopping) => {
                 exec.shutdown();
                 exec.reply = None;
-                self.phase = Phase::Finished("Kernel shut down. Run All stopped.");
+                self.phase = Phase::Finished("Kernel shut down.");
             }
             Intent::Start(python) if self.phase == Phase::Review => {
                 ensure!(
@@ -262,6 +359,10 @@ impl Batch {
             }
             Intent::Discard => return Ok(false),
             Intent::Apply => {
+                ensure!(
+                    matches!(self.phase, Phase::Finished(_)) && !self.replies.is_empty(),
+                    "No completed results to apply."
+                );
                 self.edits.apply(&self.original, doc)?;
                 return Ok(false);
             }
@@ -275,12 +376,12 @@ impl Batch {
         }
         if self.phase == Phase::Stopping || exec.reply.is_none() || exec.kernel.is_none() {
             exec.reply = None;
-            self.phase = Phase::Finished("Run All stopped. Earlier side effects may remain.");
+            self.phase = Phase::Finished("Stopped. Earlier side effects may remain.");
             return Ok(true);
         }
         if self.original.as_ref() != doc.buffer.text() {
             exec.shutdown();
-            anyhow::bail!("Notebook changed. Run All stopped.");
+            anyhow::bail!("Notebook changed. Execution stopped.");
         }
         let reply = exec.reply.take().unwrap();
         let step = &self.steps[self.replies.len()];
@@ -296,11 +397,11 @@ impl Batch {
         self.selected = self.replies.len();
         self.replies.push(reply);
         if !success {
-            self.phase = Phase::Finished("Run All stopped at an error.");
+            self.phase = Phase::Finished("Stopped at an error.");
         } else if let Some(next) = self.steps.get(self.replies.len()) {
             exec.request_run(&next.code);
         } else {
-            self.phase = Phase::Finished("Run All completed.");
+            self.phase = Phase::Finished("Completed.");
         }
         Ok(true)
     }

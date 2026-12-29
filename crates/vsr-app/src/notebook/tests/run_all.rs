@@ -1,5 +1,7 @@
 use super::*;
-use crate::notebook::run_all::{workspace, Batch};
+use crate::notebook::run_all::{workspace, Batch, Scope};
+
+mod ranges;
 
 const BOOK: &str = concat!(
     "{\r\n \"nbformat\":4,\"nbformat_minor\":5,\"metadata\":{\"exact\":1e-2},\"cells\":[\r\n",
@@ -24,7 +26,8 @@ fn running_with(text: &str) -> (Notebook, Mock) {
     let mock = book.mock();
     let mut draft = book.draft();
     let mut batch =
-        Batch::prepare(text.into(), &parse(text).unwrap(), workspace(&book.state)).unwrap();
+        Batch::prepare(text.into(), &parse(text).unwrap(), workspace(&book.state), Scope::All)
+            .unwrap();
     batch.start(&mut draft.exec);
     draft.batch = Some(batch);
     book.ctx.data_mut(|d| d.insert_temp(slot(), draft));
@@ -305,10 +308,13 @@ fn native_close_pauses_queue_and_replacing_document_revokes_pending_execution() 
 #[test]
 fn rejects_ambiguous_code_and_bounds_the_whole_run_before_starting() {
     let stale = parse(BOOK).unwrap();
-    assert!(Batch::prepare(BOOK.replace("never()", "changed()"), &stale, egui::Id::NULL).is_err());
+    let book = Notebook::new(json!([]));
+    let key = workspace(&book.state);
+    assert!(Batch::prepare(BOOK.replace("never()", "changed()"), &stale, key.clone(), Scope::All)
+        .is_err());
     let invalid = |text: String| {
         let book = parse(&text).unwrap();
-        assert!(Batch::prepare(text, &book, egui::Id::NULL).is_err());
+        assert!(Batch::prepare(text, &book, key.clone(), Scope::All).is_err());
     };
     invalid(BOOK.replace(r#""source":"never()""#, r#""source":"x","sour\u0063e":"y""#));
     invalid(BOOK.replace("never()", &"x".repeat(MAX_CELL)));

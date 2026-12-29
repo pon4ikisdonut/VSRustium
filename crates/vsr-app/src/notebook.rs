@@ -165,7 +165,7 @@ pub(crate) fn show(state: &mut VsrAppState, ctx: &egui::Context) {
         .unwrap_or_default();
     let workspace = run_all::workspace(state);
     if let Some(batch) = &mut draft.batch {
-        batch.check_workspace(workspace, &mut draft.exec);
+        batch.check_workspace(&workspace, &mut draft.exec);
     }
     let running = draft.exec.busy();
     draft.exec.poll(ctx);
@@ -295,17 +295,18 @@ pub(crate) fn show(state: &mut VsrAppState, ctx: &egui::Context) {
                 {
                     draft.menu = Some(cells::Menu::Actions);
                 }
-                if ui.add_enabled(!dirty && !running && draft.exec.kernel.is_none(),
-                    egui::Button::new("Run All…"))
-                    .on_hover_text("Review all non-empty code cells before starting a fresh local Python kernel.")
-                    .on_disabled_hover_text("Apply or revert the cell and shut down the current kernel first.")
-                    .clicked()
-                {
+                // The source editor processes input below these controls.
+                // Never open a review on the same frame as a draft change.
+                let ready = !dirty && !running && draft.exec.kernel.is_none() &&
+                    !ui.input(|i| i.events.iter().any(|e| matches!(e,
+                        egui::Event::Text(_) | egui::Event::Paste(_) | egui::Event::Cut | egui::Event::Ime(_)
+                    )));
+                if let Some(scope) = run_all::buttons(ui, index, cells.len(), ready) {
                     draft.batch_error = None;
-                    match run_all::Batch::prepare(doc.buffer.text(), book, workspace) {
+                    match run_all::Batch::prepare(doc.buffer.text(), book, workspace, scope) {
                         Ok(batch) => {
                             draft.batch = Some(batch);
-                            draft.exec.review_all();
+                            draft.exec.review_batch();
                         }
                         Err(error) => draft.batch_error = Some(error.to_string()),
                     }
@@ -360,6 +361,7 @@ pub(crate) fn show(state: &mut VsrAppState, ctx: &egui::Context) {
             ));
         });
         if index != draft.index {
+            draft.batch_error = None;
             draft.exec.leave_cell();
             draft.preview.clear();
             draft.edited = None;
@@ -409,6 +411,7 @@ pub(crate) fn show(state: &mut VsrAppState, ctx: &egui::Context) {
                         .char_limit(MAX_CELL),
                 );
                 if editor.changed() {
+                    draft.batch_error = None;
                     draft.exec.leave_cell();
                     draft.apply_error = false;
                 }
@@ -448,6 +451,7 @@ pub(crate) fn show(state: &mut VsrAppState, ctx: &egui::Context) {
             }
             if advance && has_next && (applied || !protect) {
                 draft.index += 1;
+                draft.batch_error = None;
                 draft.exec.leave_cell();
                 draft.preview.clear();
                 draft.edited = None;

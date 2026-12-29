@@ -241,17 +241,18 @@ impl Execution {
         })
     }
 
-    pub(super) fn review_all(&mut self) {
+    pub(super) fn review_batch(&mut self) {
         self.selection.review();
     }
 
-    pub(super) fn prompt_all(
+    pub(super) fn prompt_batch(
         &mut self,
         ui: &mut egui::Ui,
         cwd: Option<&Path>,
+        confirm: &str,
         preview: impl FnOnce(&mut egui::Ui),
     ) -> Option<Interpreter> {
-        self.selection.show(ui, cwd, "Trust and Run All Locally", preview)
+        self.selection.show(ui, cwd, confirm, preview)
     }
 
     pub(super) fn shutdown(&mut self) {
