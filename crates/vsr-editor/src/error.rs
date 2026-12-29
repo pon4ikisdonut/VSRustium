@@ -34,6 +34,10 @@ pub enum EditorError {
     #[error("position out of bounds: {0}")]
     OutOfBounds(String),
 
+    /// Applying a line operation would exceed the editor budget or merge line breaks.
+    #[error("{0}")]
+    LineAction(&'static str),
+
     /// An undo or redo operation could not proceed.
     #[error("history error: {0}")]
     History(String),

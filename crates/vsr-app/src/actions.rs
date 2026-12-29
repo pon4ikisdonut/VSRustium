@@ -322,6 +322,21 @@ pub fn execute_command(state: &mut VsrAppState, ctx: &Context, command_id: &str)
                 doc.join_lines();
             }
         }
+        "editor.action.sortLinesAscending"
+        | "editor.action.sortLinesDescending"
+        | "editor.action.removeDuplicateLines" => {
+            use vsr_editor::document::LineAction;
+            let action = match command_id {
+                "editor.action.sortLinesAscending" => LineAction::SortAscending,
+                "editor.action.sortLinesDescending" => LineAction::SortDescending,
+                _ => LineAction::RemoveDuplicates,
+            };
+            if let Some(doc) = state.active_doc_mut() {
+                if let Err(error) = doc.transform_lines(action) {
+                    state.toast(NotificationLevel::Warning, error.to_string());
+                }
+            }
+        }
         "editor.action.transformToUppercase" => {
             if let Some(doc) = state.active_doc_mut() {
                 doc.transform_case(vsr_editor::CaseTransform::Upper);
@@ -679,4 +694,60 @@ pub fn copy_to_clipboard(ctx: &Context, text: &str) {
 /// Reads text from the OS clipboard via `arboard`.
 pub fn read_from_clipboard() -> Option<String> {
     arboard::Clipboard::new().ok()?.get_text().ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use vsr_config::{ContextKeys, KeyEventSpec, Modifiers};
+
+    #[test]
+    fn line_actions_dispatch_user_shortcuts_to_the_active_draft_only() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let base = dir.path();
+        let paths = vsr_core::AppPaths::from_root_dirs(
+            base.join("config"),
+            base.join("data"),
+            base.join("cache"),
+        );
+        let mut state = VsrAppState::new_with_paths(None, crate::LogBuffer::default(), paths)?;
+        let ctx = Context::default();
+        let other = state.new_untitled_tab();
+        state.active_doc_mut().expect("draft").insert_text("unsaved");
+        let file = base.join("lines.txt");
+        let original = "β\r\nα\r\nβ";
+        std::fs::write(&file, original)?;
+        state.open_file(&file).expect("open editor");
+        let keys = ContextKeys::new().with_bool("editorTextFocus", true);
+        let key = KeyEventSpec::new(Modifiers { ctrl: true, ..Default::default() }, "q");
+        for (command, result) in [
+            ("editor.action.sortLinesAscending", "α\r\nβ\r\nβ"),
+            ("editor.action.sortLinesDescending", "β\r\nβ\r\nα"),
+            ("editor.action.removeDuplicateLines", "β\r\nα"),
+        ] {
+            assert!(!state.keybindings.rules().iter().any(|rule| rule.command.as_str() == command));
+            state.keybindings.extend_from_jsonc(&format!(
+                r#"[{{"key":"ctrl+q","command":"{command}","when":"editorTextFocus"}}]"#
+            ))?;
+            let id = state
+                .keybindings
+                .match_chords_with_context(std::slice::from_ref(&key), &keys)
+                .expect("custom keybinding")
+                .clone();
+            assert_eq!(id.as_str(), command);
+            execute_command(&mut state, &ctx, id.as_str());
+            assert_eq!(state.active_doc().expect("editor").buffer.text(), result);
+            assert_eq!(std::fs::read_to_string(&file)?, original);
+        }
+        let doc = state.active_doc_mut().expect("editor");
+        assert_eq!(doc.history.undo_len(), 3);
+        for _ in 0..3 {
+            assert!(doc.undo());
+        }
+        assert_eq!(doc.buffer.text(), original);
+        assert!(!doc.is_dirty());
+        state.select_tab(other);
+        assert_eq!(state.active_doc().expect("draft").buffer.text(), "unsaved");
+        Ok(())
+    }
 }

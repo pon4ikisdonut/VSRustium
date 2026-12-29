@@ -174,6 +174,19 @@ fn command_registry_contains_core_vscode_ids() {
 }
 
 #[test]
+fn line_actions_have_palette_labels_and_no_default_shortcuts() {
+    for (id, label) in [
+        ("editor.action.sortLinesAscending", "Sort Lines Ascending"),
+        ("editor.action.sortLinesDescending", "Sort Lines Descending"),
+        ("editor.action.removeDuplicateLines", "Delete Duplicate Lines"),
+    ] {
+        let command = find_command(id).expect("line action");
+        assert_eq!(command.label(), label);
+        assert!(command.keybinding_hint.is_none());
+    }
+}
+
+#[test]
 fn app_paths_ensure_dirs_and_error_formatting() {
     let tmp = tempfile::tempdir().expect("create tempdir");
     let paths = AppPaths::from_root_dirs(

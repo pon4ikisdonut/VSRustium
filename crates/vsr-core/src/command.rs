@@ -253,6 +253,9 @@ pub fn builtin_commands() -> Vec<CommandDescriptor> {
         cmd!("editor.action.insertLineAfter", "Insert Line Below", None, Some("Ctrl+Enter")),
         cmd!("editor.action.insertLineBefore", "Insert Line Above", None, Some("Ctrl+Shift+Enter")),
         cmd!("editor.action.joinLines", "Join Lines", None, None),
+        cmd!("editor.action.sortLinesAscending", "Sort Lines Ascending", None, None),
+        cmd!("editor.action.sortLinesDescending", "Sort Lines Descending", None, None),
+        cmd!("editor.action.removeDuplicateLines", "Delete Duplicate Lines", None, None),
         cmd!(
             "editor.action.selectLine",
             "Expand Line Selection",

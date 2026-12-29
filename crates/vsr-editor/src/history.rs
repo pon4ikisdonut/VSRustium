@@ -363,7 +363,7 @@ impl UndoHistory {
                 match change {
                     RowChange::Shift { hidden, .. } => hidden.clear(),
                     RowChange::Recovery { points, .. } => points.clear(),
-                    RowChange::Rotate { .. } => {}
+                    RowChange::Rotate { .. } | RowChange::Reorder { .. } => {}
                 }
             }
         }
@@ -380,7 +380,7 @@ impl UndoHistory {
                         }
                     }
                     RowChange::Recovery { points, .. } => points.require_review(),
-                    RowChange::Rotate { .. } => {}
+                    RowChange::Rotate { .. } | RowChange::Reorder { .. } => {}
                 }
             }
         }

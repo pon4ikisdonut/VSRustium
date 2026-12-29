@@ -1,5 +1,6 @@
 //! Source markers follow document lines. A text transaction records only its
 //! structural edits and any markers that lost their line, not entire snapshots.
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::num::NonZeroU32;
 use std::sync::Arc;
@@ -110,7 +111,21 @@ impl<'a> IntoIterator for &'a Breakpoints {
 pub(crate) enum RowChange {
     Shift { at: usize, count: usize, insert: bool, hidden: Vec<(usize, Breakpoint)> },
     Rotate { first: usize, last: usize, up: bool },
+    Reorder { first: usize, sources: Arc<[usize]> },
     Recovery { points: Breakpoints, links: Arc<[(usize, usize)]> },
+}
+
+// Each output row stores its original offset in this block. Only construct
+// the inverse when projecting live markers forward through the permutation.
+fn permutation(sources: &[usize], reverse: bool) -> Cow<'_, [usize]> {
+    if reverse {
+        return Cow::Borrowed(sources);
+    }
+    let mut targets = vec![0; sources.len()];
+    for (to, &from) in sources.iter().enumerate() {
+        targets[from] = to;
+    }
+    Cow::Owned(targets)
 }
 
 fn rotate(line: usize, first: usize, last: usize, up: bool) -> usize {
@@ -178,6 +193,14 @@ impl RowChange {
                     }
                 }
             }
+            Self::Reorder { first, sources } => {
+                let targets = permutation(sources, reverse);
+                for (_, line) in rows {
+                    if (*first..*first + targets.len()).contains(line) {
+                        *line = *first + targets[*line - *first];
+                    }
+                }
+            }
             Self::Recovery { links, .. } => {
                 let map: BTreeMap<_, _> = destinations(links, reverse).collect();
                 rows.retain_mut(|(_, line)| {
@@ -234,6 +257,20 @@ impl RowChange {
                 for (line, point) in block {
                     let dest = rotate(line, first, last, *up != reverse);
                     rows.insert(dest, point);
+                }
+            }
+            Self::Reorder { first, sources } => {
+                let first = *first;
+                let end = first + sources.len();
+                if markers.0.range(first..end).next().is_none() {
+                    return;
+                }
+                let targets = permutation(sources, reverse);
+                let rows = Arc::make_mut(&mut markers.0);
+                let mut block = rows.split_off(&first);
+                rows.append(&mut block.split_off(&end));
+                for (line, point) in block {
+                    rows.insert(first + targets[line - first], point);
                 }
             }
         }

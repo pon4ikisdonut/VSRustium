@@ -2,8 +2,10 @@
 //! diagnostics, git diff markers, folding, breakpoints, and scroll state.
 
 pub(crate) mod breakpoints;
+mod line_actions;
 use breakpoints::RowChange;
 pub use breakpoints::{Breakpoint, Breakpoints};
+pub use line_actions::LineAction;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
