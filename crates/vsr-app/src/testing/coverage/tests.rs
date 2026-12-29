@@ -275,8 +275,10 @@ fn narrow_sidebar_opens_specific_missed_line_without_trusting_or_running_code() 
         assert!(model.coverage.report.is_some(), "{:?}", model.coverage.error);
         assert!(!model.trusted && model.pending.is_none() && model.history.is_empty());
     }
+    click(&mut app, "Lowest %");
+    assert_eq!(stored.lock().unwrap().coverage.order, FileOrder::LowestRate);
     click(&mut app, "Path");
-    assert!(stored.lock().unwrap().coverage.by_path);
+    assert_eq!(stored.lock().unwrap().coverage.order, FileOrder::Path);
     click(&mut app, "Line 4");
     let doc = app.active_doc().unwrap();
     assert_eq!(doc.path.as_ref(), Some(&root.join("a.txt")));
@@ -302,5 +304,19 @@ fn checked_sources_and_reports_reject_links_and_pipes_after_validation() -> Resu
         rustix::fs::mkfifoat(rustix::fs::CWD, &path, rustix::fs::Mode::RUSR)?;
         assert!(open_checked(&checked).is_err());
     }
+    Ok(())
+}
+
+#[test]
+fn lowest_coverage_orders_by_fraction_then_path_not_absolute_count() -> Result<()> {
+    let data = BTreeMap::from([
+        ("a".into(), BTreeMap::from([(1, false), (2, true)])),
+        ("b".into(), BTreeMap::from([(1, false), (2, false), (3, true), (4, true)])),
+        ("c".into(), BTreeMap::from([(1, false)])),
+        ("d".into(), BTreeMap::from([(1, true)])),
+    ]);
+    let report = assemble("fixture".into(), data)?;
+    assert_eq!(report.by_missed, [1, 0, 2, 3]);
+    assert_eq!(report.by_rate, [2, 0, 1, 3]);
     Ok(())
 }

@@ -31,6 +31,7 @@ pub(super) struct Report {
     name: PathBuf,
     files: Vec<FileCoverage>,
     by_missed: Vec<usize>,
+    by_rate: Vec<usize>,
     total: usize,
     missed: usize,
     complete: usize,
@@ -226,6 +227,13 @@ pub(super) fn assemble(
     // Keep path order and precompute the alternative order off the UI thread.
     let mut by_missed: Vec<_> = (0..files.len()).collect();
     by_missed.sort_by_key(|&i| Reverse(files[i].missed.len()));
+    // Compare exact missed fractions before rounding for display. Equal rates
+    // keep path order, even if one file has many more executable lines.
+    let mut by_rate: Vec<_> = (0..files.len()).collect();
+    by_rate.sort_by(|&a, &b| {
+        let (a, b) = (&files[a], &files[b]);
+        (b.missed.len() as u64 * a.total as u64).cmp(&(a.missed.len() as u64 * b.total as u64))
+    });
     Ok(Report {
         name,
         total: files.iter().map(|file| file.total).sum(),
@@ -233,8 +241,17 @@ pub(super) fn assemble(
         complete: files.iter().filter(|file| file.missed.is_empty()).count(),
         files,
         by_missed,
+        by_rate,
         unmeasured,
     })
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, Hash, PartialEq)]
+enum FileOrder {
+    #[default]
+    MostMissed,
+    LowestRate,
+    Path,
 }
 
 #[derive(Default)]
@@ -242,7 +259,7 @@ pub(super) struct Panel {
     pending: Option<oneshot::Receiver<Result<Report>>>,
     report: Option<Report>,
     error: Option<String>,
-    by_path: bool,
+    order: FileOrder,
     selected: usize,
     generated: bool,
     reveal: bool,
@@ -370,7 +387,7 @@ impl Panel {
                 ui.colored_label(state.palette.error_fg, error);
             }
             if let Some(report) = &self.report {
-                if let Some(source) = report.show(ui, root, &mut self.by_path, &mut self.selected) {
+                if let Some(source) = report.show(ui, root, &mut self.order, &mut self.selected) {
                     match local_file(root, &source.path) {
                         Ok(path) if path == source.path => open = Some(source),
                         _ => self.error = Some("Source changed. Import coverage again.".into()),
@@ -395,7 +412,7 @@ impl Report {
         &self,
         ui: &mut Ui,
         root: &Path,
-        by_path: &mut bool,
+        order: &mut FileOrder,
         selected: &mut usize,
     ) -> Option<Source> {
         let mut open = None;
@@ -412,17 +429,23 @@ impl Report {
             ui.weak(format!("Files without line data · {}", self.unmeasured));
         }
         ui.horizontal_wrapped(|ui| {
-            ui.selectable_value(by_path, false, "Most missed");
-            ui.selectable_value(by_path, true, "Path");
+            ui.selectable_value(order, FileOrder::MostMissed, "Most missed");
+            ui.selectable_value(order, FileOrder::LowestRate, "Lowest %")
+                .on_hover_text("Show files with the lowest line coverage first");
+            ui.selectable_value(order, FileOrder::Path, "Path");
         });
 
         let height = ui.spacing().interact_size.y.max(20.);
         ScrollArea::vertical()
-            .id_salt(("coverage-files", root, *by_path))
+            .id_salt(("coverage-files", root, *order))
             .max_height(6. * height)
             .show_rows(ui, height, self.files.len(), |ui, range| {
                 for index in range {
-                    let i = if *by_path { index } else { self.by_missed[index] };
+                    let i = match *order {
+                        FileOrder::MostMissed => self.by_missed[index],
+                        FileOrder::LowestRate => self.by_rate[index],
+                        FileOrder::Path => index,
+                    };
                     let file = &self.files[i];
                     let name = file.relative.display();
                     let label = format!("{} · {name}", percent(file.total, file.missed.len()));
