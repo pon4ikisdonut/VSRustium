@@ -18,11 +18,15 @@ type SavedFolders = Vec<(PathBuf, Value)>;
 pub(crate) enum FolderMove {
     Up,
     Down,
+    First,
+    Last,
 }
 
 impl FolderMove {
     pub(crate) fn destination(self, index: usize, count: usize) -> Option<usize> {
         match self {
+            Self::First => (index > 0).then_some(0),
+            Self::Last => count.checked_sub(1).filter(|&last| index < last),
             Self::Up => index.checked_sub(1),
             Self::Down => index.checked_add(1).filter(|&next| next < count),
         }
@@ -187,11 +191,12 @@ impl VsrAppState {
             !self.task_runner.busy(),
             "Wait for the running task to finish or stop it before moving folders."
         );
-        let upper = index.min(next);
-        let first = &self.folders[upper].0;
-        let second = &self.folders[upper + 1].0;
         ensure!(
-            self.file_tree.as_mut().is_some_and(|tree| tree.swap_workspace_folders(first, second)),
+            self.file_tree.as_mut().is_some_and(|tree| tree.move_workspace_folder(
+                &self.folders,
+                index,
+                next
+            )),
             "The Explorer folder list changed. Try again."
         );
         // Membership is unchanged. Keep open editors, watchers,
@@ -199,7 +204,8 @@ impl VsrAppState {
         if self.workspace_file.is_none() && self.untitled_origin.is_none() {
             self.untitled_origin.clone_from(&self.workspace_root);
         }
-        self.folders.swap(index, next);
+        let moved = self.folders.remove(index);
+        self.folders.insert(next, moved);
         let root = self.folders[0].0.clone();
         self.workspace_root = Some(root.clone());
         self.git.update_labels(&self.folders);

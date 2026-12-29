@@ -133,19 +133,23 @@ impl FileTree {
         true
     }
 
-    /// Swap adjacent workspace rows without reloading the directories. Require
-    /// both paths in the expected order, even when the labels are identical.
-    pub fn swap_workspace_folders(&mut self, upper: &Path, lower: &Path) -> bool {
-        if !self.root.path.as_os_str().is_empty() {
+    /// Reorder existing rows without discarding expanded descendants.
+    pub fn move_workspace_folder(
+        &mut self,
+        expected: &[(PathBuf, String)],
+        from: usize,
+        to: usize,
+    ) -> bool {
+        let rows = &mut self.root.children;
+        if !self.root.path.as_os_str().is_empty()
+            || from >= rows.len()
+            || to >= rows.len()
+            || !rows.iter().map(|row| &row.path).eq(expected.iter().map(|(path, _)| path))
+        {
             return false;
         }
-        let rows = &mut self.root.children;
-        let Some(index) =
-            rows.windows(2).position(|pair| pair[0].path == upper && pair[1].path == lower)
-        else {
-            return false;
-        };
-        rows.swap(index, index + 1);
+        let moved = rows.remove(from);
+        rows.insert(to, moved);
         true
     }
 

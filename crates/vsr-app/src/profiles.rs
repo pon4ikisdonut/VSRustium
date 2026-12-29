@@ -101,6 +101,7 @@ enum Action {
 #[derive(Default)]
 struct Dialog {
     names: Vec<String>,
+    filter: String,
     selected: String,
     draft: String,
     parts: Parts,
@@ -184,6 +185,11 @@ impl Dialog {
         None
     }
 
+    fn matches_filter(&self, name: &str) -> bool {
+        self.filter.trim().is_empty()
+            || name.to_lowercase().contains(&self.filter.trim().to_lowercase())
+    }
+
     fn selection(&self, workspace: Workspace<'_>) -> Result<Request> {
         let create = !self.draft.is_empty();
         let name = if create { &self.draft } else { &self.selected };
@@ -194,7 +200,10 @@ impl Dialog {
                 "This profile already exists. Select it from the list."
             );
         } else {
-            ensure!(self.names.contains(name), "Select an existing profile");
+            ensure!(
+                self.names.contains(name) && self.matches_filter(name),
+                "Select a visible profile"
+            );
         }
         Ok(Request {
             name: name.clone(),
@@ -247,15 +256,30 @@ impl Dialog {
                 "Leave all boxes unchecked to start empty, or copy preferences from {current}."
             ));
         }
+        if self.names.len() > 4 || !self.filter.is_empty() {
+            let field = ui.add_enabled(
+                idle,
+                egui::TextEdit::singleline(&mut self.filter)
+                    .hint_text("Filter profiles")
+                    .desired_width(ui.available_width()),
+            );
+            if field.changed() {
+                self.error = None;
+            }
+        }
+        let visible: Vec<_> = self.names.iter().filter(|name| self.matches_filter(name)).collect();
+        if visible.is_empty() && !self.filter.is_empty() {
+            ui.weak("No matching profiles");
+        }
         let height = (ui.ctx().screen_rect().height() - 325.).clamp(56., 168.);
         let row_height = ui.spacing().interact_size.y.max(25.);
         egui::ScrollArea::vertical().id_salt("profile-list").max_height(height).show_rows(
             ui,
             row_height,
-            self.names.len(),
+            visible.len(),
             |ui, range| {
                 ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Truncate);
-                for name in &self.names[range] {
+                for &name in &visible[range] {
                     let active = self.draft.is_empty() && *name == self.selected;
                     let label =
                         if name == current { format!("{name}  (current)") } else { name.clone() };

@@ -154,3 +154,25 @@ fn order_keeps_the_selected_launch_source_but_invalidates_approval() -> Result<(
     assert!(state.terminal_manager.is_empty());
     Ok(())
 }
+
+#[test]
+fn move_to_edges_preserves_middle_order_and_round_trips() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let base = temp.path().canonicalize()?;
+    for name in ["a", "b", "c", "d"] {
+        fs::create_dir(base.join(name))?;
+    }
+    let file = base.join("edges.code-workspace");
+    fs::write(&file, r#"{"folders":[{"path":"a"},{"path":"b"},{"path":"c"},{"path":"d"}]}"#)?;
+    let mut state = isolated(&base)?;
+    assert!(state.open_workspace(&file));
+    state.move_workspace_folder(&base.join("d"), FolderMove::First)?;
+    assert_eq!(
+        state.folders.iter().map(|(_, name)| name.as_str()).collect::<Vec<_>>(),
+        ["d", "a", "b", "c"]
+    );
+    state.move_workspace_folder(&base.join("d"), FolderMove::Last)?;
+    assert!(!state.workspace_folders_changed());
+    assert_eq!(state.folders, read(&file)?.0);
+    Ok(())
+}

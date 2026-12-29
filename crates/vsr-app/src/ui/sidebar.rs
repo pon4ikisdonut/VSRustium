@@ -619,6 +619,8 @@ fn explorer_tree(
                         for (title, direction) in [
                             ("Move Folder Up", FolderMove::Up),
                             ("Move Folder Down", FolderMove::Down),
+                            ("Move Folder to Top", FolderMove::First),
+                            ("Move Folder to Bottom", FolderMove::Last),
                         ] {
                             let enabled = index
                                 .and_then(|i| direction.destination(i, state.folders.len()))

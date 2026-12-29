@@ -210,3 +210,15 @@ fn narrow_dialog_selects_existing_profile_and_can_omit_the_workspace() {
     assert_eq!(request.name, "Frontend");
     assert!(matches!(click(&ctx, &mut dialog, "Cancel"), Action::Cancel));
 }
+
+#[test]
+fn filtering_profiles_prevents_opening_a_hidden_selection() {
+    let mut dialog = picker();
+    dialog.names.push("Команда".into());
+    dialog.filter = " МАНД ".into();
+    assert!(dialog.selection(Workspace::Empty).is_err());
+    dialog.selected = "Команда".into();
+    assert_eq!(dialog.selection(Workspace::Empty).unwrap().name, "Команда");
+    dialog.filter.clear();
+    assert!(dialog.matches_filter("Default"));
+}
