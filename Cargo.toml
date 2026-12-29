@@ -58,7 +58,7 @@ fs2 = "0.4"
 # Integrated terminal
 filedescriptor = "0.8"
 portable-pty = "0.9"
-vt100 = "0.15"
+vt100 = "0.18.1"
 
 # Native GUI & desktop integration
 eframe = "0.31"

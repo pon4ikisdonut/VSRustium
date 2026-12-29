@@ -54,6 +54,102 @@ fn editing_app(root: &Path) -> anyhow::Result<(VsrApp, Context)> {
     Ok((app, ctx))
 }
 
+#[cfg(unix)]
+#[test]
+fn terminal_find_batch_keeps_query_and_control_keys_out_of_a_live_pty() -> anyhow::Result<()> {
+    use std::sync::{Arc, Mutex};
+    use std::time::{Duration, Instant};
+    let root = tempfile::tempdir()?;
+    let (mut app, ctx) = editing_app(root.path())?;
+    app.state.new_untitled_tab();
+    app.state.find_bar.open = true;
+    let received = Arc::new(Mutex::new(Vec::new()));
+    let tap = received.clone();
+    let mut opts = vsr_terminal::TerminalSpawnOptions::default()
+        .with_shell("/bin/sh")
+        .with_args(["-c", "stty raw -echo && printf READY && exec /bin/cat"]);
+    opts.output_tap = Some(Arc::new(move |chunk| {
+        if let Some(chunk) = chunk {
+            tap.lock().unwrap().extend_from_slice(chunk);
+        }
+    }));
+    let id = app.state.try_start_terminal(opts, None, true).unwrap();
+    let wait = |ready: &dyn Fn() -> bool| {
+        let deadline = Instant::now() + Duration::from_secs(8);
+        while !ready() {
+            assert!(Instant::now() < deadline, "PTY output {:?}", received.lock().unwrap());
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    };
+    wait(&|| app.state.terminal_manager.get(id).unwrap().session.plain_text().contains("READY"));
+    let batch = |app: &mut VsrApp, mut events: Vec<Event>| {
+        for _ in 0..16 {
+            let mut raw = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(600., 260.),
+                )),
+                events: std::mem::take(&mut events),
+                ..Default::default()
+            };
+            eframe::App::raw_input_hook(app, &ctx, &mut raw);
+            if raw.events.is_empty() {
+                return;
+            }
+            let _ = ctx.run(raw, |ctx| {
+                app.handle_global_shortcuts(ctx);
+                egui::CentralPanel::default()
+                    .show(ctx, |ui| crate::ui::panel::show(&mut app.state, ui));
+                app.input.finish(ctx, &mut app.state);
+            });
+        }
+        panic!("terminal input queue did not drain");
+    };
+    let mut find = shortcut(Key::F);
+    if let Event::Key { modifiers, .. } = &mut find {
+        modifiers.mac_cmd = cfg!(target_os = "macos");
+        modifiers.ctrl = !modifiers.mac_cmd;
+    }
+    let mut previous = key_event(Key::Enter, true);
+    if let Event::Key { modifiers, .. } = &mut previous {
+        modifiers.shift = true;
+    }
+    batch(
+        &mut app,
+        vec![
+            find.clone(),
+            Event::Text("Re".into()),
+            Event::Paste("ady".into()),
+            key_event(Key::Enter, true),
+            key_event(Key::Enter, false),
+            previous,
+            Event::Copy,
+            key_event(Key::C, false),
+        ],
+    );
+    assert!(app.state.terminal_find.is_some() && crate::app::editing_text_field(&ctx));
+    batch(&mut app, vec![key_event(Key::Escape, true), Event::Text("sent".into())]);
+    wait(&|| received.lock().unwrap().ends_with(b"sent"));
+    assert_eq!(&*received.lock().unwrap(), b"READYsent");
+    assert!(app.state.terminal_find.is_none() && app.state.terminal_focused);
+    assert!(app.state.find_bar.open && !app.state.editor_focused);
+    assert!(!crate::app::editing_text_field(&ctx));
+    let alt = "\x1b[?1049h";
+    batch(&mut app, vec![Event::Text(alt.into())]);
+    wait(&|| app.state.terminal_manager.get(id).unwrap().session.alternate_screen());
+    batch(&mut app, vec![find.clone(), Event::Text("\x1b[?1049l".into())]);
+    wait(&|| !app.state.terminal_manager.get(id).unwrap().session.alternate_screen());
+    let key = if cfg!(target_os = "macos") { "cmd+f" } else { "ctrl+f" };
+    app.state.keybindings.extend_from_jsonc(&format!(
+        r#"[{{"key":"{key}","command":"-workbench.action.terminal.focusFind"}}]"#
+    ))?;
+    batch(&mut app, vec![find, Event::Text("done".into())]);
+    wait(&|| received.lock().unwrap().ends_with(b"done"));
+    assert_eq!(&*received.lock().unwrap(), b"READYsent\x1b[?1049h\x06\x1b[?1049l\x06done");
+    app.state.terminal_manager.close_all();
+    Ok(())
+}
+
 // Inspect the events left for widgets without accessing the system clipboard.
 fn dispatch_frame(
     app: &mut VsrApp,

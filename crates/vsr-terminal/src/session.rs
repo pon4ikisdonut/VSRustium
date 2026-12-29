@@ -1,5 +1,6 @@
 use std::fmt;
 use std::io::Read;
+use std::num::NonZeroU16;
 #[cfg(unix)]
 use std::path::Path;
 use std::path::PathBuf;
@@ -17,7 +18,9 @@ use crate::error::TerminalError;
 
 #[cfg(windows)]
 mod conpty;
+mod find;
 mod input;
+pub use find::TerminalFind;
 
 const DEFAULT_ROWS: u16 = 24;
 const DEFAULT_COLS: u16 = 80;
@@ -312,10 +315,51 @@ struct PtyHandles {
     reader_thread: Option<JoinHandle<()>>,
 }
 
+#[derive(Default)]
+struct TerminalEvents {
+    title: String,
+    bells: usize,
+}
+
+// Keep terminal metadata local. Never act on clipboard or resize
+// requests embedded in process output.
+impl vt100::Callbacks for TerminalEvents {
+    fn audible_bell(&mut self, _: &mut vt100::Screen) {
+        self.bells = self.bells.saturating_add(1);
+    }
+
+    fn set_window_title(&mut self, _: &mut vt100::Screen, title: &[u8]) {
+        if let Ok(value) = std::str::from_utf8(title) {
+            self.title = value.chars().take(1024).collect();
+        }
+    }
+}
+
+fn dimension(size: u16) -> NonZeroU16 {
+    NonZeroU16::new(size).unwrap_or(NonZeroU16::MIN)
+}
+
+struct Screen {
+    parser: vt100::Parser<TerminalEvents>,
+    revision: u64,
+}
+
+impl Screen {
+    fn new(rows: u16, cols: u16, history: usize) -> Self {
+        let parser = vt100::Parser::new_with_callbacks(
+            dimension(rows),
+            dimension(cols),
+            history,
+            TerminalEvents::default(),
+        );
+        Self { parser, revision: 0 }
+    }
+}
+
 /// An active integrated terminal session backed by a real PTY and a `vt100` parser.
 pub struct TerminalSession {
     shell: String,
-    parser: Arc<Mutex<vt100::Parser>>,
+    parser: Arc<Mutex<Screen>>,
     handles: Mutex<PtyHandles>,
     input: Arc<input::Queue>,
     size: Mutex<(u16, u16)>,
@@ -389,7 +433,7 @@ impl TerminalSession {
         let (input, _) = input::Queue::spawn(writer)?;
         let reader_input = Arc::clone(&input);
 
-        let parser = Arc::new(Mutex::new(vt100::Parser::new(rows, cols, scrollback)));
+        let parser = Arc::new(Mutex::new(Screen::new(rows, cols, scrollback)));
         let alive = Arc::new(AtomicBool::new(true));
         let stop_reader = Arc::new(AtomicBool::new(false));
         let exit_status = Arc::new(Mutex::new(None));
@@ -424,7 +468,8 @@ impl TerminalSession {
                             }
                             {
                                 let mut guard = lock_unpoisoned(&reader_parser);
-                                guard.process(&buf[..n]);
+                                guard.parser.process(&buf[..n]);
+                                guard.revision = guard.revision.wrapping_add(1);
                             }
                             reader_notify.notify_waiters();
                             if let Some(cb) = &reader_cb {
@@ -545,8 +590,9 @@ impl TerminalSession {
         }
 
         {
-            let mut parser = lock_unpoisoned(&self.parser);
-            parser.set_size(rows, cols);
+            let mut guard = lock_unpoisoned(&self.parser);
+            guard.parser.set_size(dimension(rows), dimension(cols));
+            guard.revision = guard.revision.wrapping_add(1);
         }
         *lock_unpoisoned(&self.size) = (rows, cols);
         self.notify.notify_waiters();
@@ -555,23 +601,38 @@ impl TerminalSession {
 
     /// Adjusts the scrollback viewport offset (0 = live bottom).
     pub fn set_scrollback(&self, offset: usize) {
-        let mut parser = lock_unpoisoned(&self.parser);
-        parser.set_scrollback(offset);
+        lock_unpoisoned(&self.parser).parser.screen_mut().set_scrollback(offset);
     }
 
     /// Returns the active scrollback viewport offset.
     #[must_use]
     pub fn scrollback(&self) -> usize {
-        let parser = lock_unpoisoned(&self.parser);
-        parser.screen().scrollback()
+        lock_unpoisoned(&self.parser).parser.screen().scrollback()
+    }
+
+    /// Full-screen applications normally own terminal control keys.
+    #[must_use]
+    pub fn alternate_screen(&self) -> bool {
+        lock_unpoisoned(&self.parser).parser.screen().alternate_screen()
     }
 
     /// Captures a styled grid snapshot without blocking on PTY reads.
     #[must_use]
     pub fn snapshot(&self) -> TerminalSnapshot {
-        let parser = lock_unpoisoned(&self.parser);
-        let screen = parser.screen();
+        self.snapshot_with_find(None)
+    }
+
+    /// Scan a bounded part of the history and capture the matching viewport
+    /// under the same lock, so incoming output cannot move the highlights.
+    #[must_use]
+    pub fn snapshot_with_find(&self, find: Option<&mut TerminalFind>) -> TerminalSnapshot {
+        let mut guard = lock_unpoisoned(&self.parser);
+        if let Some(find) = find {
+            find.update(&mut guard);
+        }
+        let screen = guard.parser.screen();
         let (rows, cols) = screen.size();
+        let (rows, cols) = (rows.get(), cols.get());
         let total = usize::from(rows) * usize::from(cols);
         let mut cells = Vec::with_capacity(total);
 
@@ -605,30 +666,30 @@ impl TerminalSession {
             cursor_visible: !screen.hide_cursor(),
             scrollback_offset: screen.scrollback(),
             alternate_screen: screen.alternate_screen(),
-            title: screen.title().to_string(),
+            title: guard.parser.callbacks().title.clone(),
             alive: self.is_alive(),
             bracketed_paste: screen.bracketed_paste(),
             application_cursor: screen.application_cursor(),
-            bell_count: screen.audible_bell_count(),
+            bell_count: guard.parser.callbacks().bells,
         }
     }
 
     /// Returns `true` when bracketed paste mode (`CSI ? 2004 h`) is currently active.
     #[must_use]
     pub fn bracketed_paste(&self) -> bool {
-        lock_unpoisoned(&self.parser).screen().bracketed_paste()
+        lock_unpoisoned(&self.parser).parser.screen().bracketed_paste()
     }
 
     /// Returns `true` when application cursor key mode (`DECCKM`, `CSI ? 1 h`) is active.
     #[must_use]
     pub fn application_cursor(&self) -> bool {
-        lock_unpoisoned(&self.parser).screen().application_cursor()
+        lock_unpoisoned(&self.parser).parser.screen().application_cursor()
     }
 
     /// Returns the current cumulative audible bell count.
     #[must_use]
     pub fn bell_count(&self) -> usize {
-        lock_unpoisoned(&self.parser).screen().audible_bell_count()
+        lock_unpoisoned(&self.parser).parser.callbacks().bells
     }
 
     /// Returns the current screen text as newline-delimited lines.

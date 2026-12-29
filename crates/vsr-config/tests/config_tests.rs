@@ -1074,8 +1074,10 @@ fn terminal_focus_does_not_match_editor_only_default_chords() {
     );
     assert_eq!(
         matcher.match_chords_with_context(std::slice::from_ref(&ctrl_f), &term_ctx),
-        None,
-        "ctrl+f should not match when terminalFocus is true"
+        (!cfg!(target_os = "macos"))
+            .then(|| CommandId::from_static("workbench.action.terminal.focusFind"))
+            .as_ref(),
+        "only terminal Find may claim Ctrl+F on non-Mac terminals"
     );
     assert_eq!(
         matcher.match_chords_with_context(std::slice::from_ref(&ctrl_h), &term_ctx),
@@ -1111,6 +1113,35 @@ fn terminal_focus_does_not_match_editor_only_default_chords() {
     assert_eq!(
         matcher.match_chords_with_context(std::slice::from_ref(&ctrl_h), &editor_ctx),
         Some(&CommandId::from_static("editor.action.startFindReplaceAction"))
+    );
+}
+
+#[test]
+fn terminal_find_respects_alternate_screen_and_user_bindings() {
+    let mut matcher = KeybindingMatcher::with_defaults();
+    let mac = cfg!(target_os = "macos");
+    let keys = [KeyEventSpec::new(Modifiers { ctrl: !mac, meta: mac, ..Modifiers::none() }, "f")];
+    let shortcut = if mac { "cmd+f" } else { "ctrl+f" };
+    let terminal = vsr_config::ContextKeys::new().with_bool("terminalFocus", true);
+    let find = "workbench.action.terminal.focusFind";
+    assert_eq!(
+        matcher.match_chords_with_context(&keys, &terminal),
+        Some(&CommandId::from_static(find))
+    );
+    let alternate = terminal.clone().with_bool("terminalAltBuffer", true);
+    assert_eq!(matcher.match_chords_with_context(&keys, &alternate), None);
+    matcher
+        .extend_from_jsonc(&format!(r#"[{{"key":"{shortcut}", "command":"-{find}"}}]"#))
+        .unwrap();
+    assert_eq!(matcher.match_chords_with_context(&keys, &terminal), None);
+    matcher
+        .extend_from_jsonc(&format!(
+            r#"[{{"key":"{shortcut}","command":"mine","when":"terminalFocus"}}]"#
+        ))
+        .unwrap();
+    assert_eq!(
+        matcher.match_chords_with_context(&keys, &terminal),
+        Some(&CommandId::from_static("mine"))
     );
 }
 

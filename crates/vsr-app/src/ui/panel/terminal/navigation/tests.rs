@@ -63,6 +63,44 @@ fn key(key: Key) -> Event {
     Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers: Modifiers::NONE }
 }
 
+#[test]
+fn terminal_find_follows_only_the_opened_tab_and_releases_focus() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut state, ctx) = app(&dir);
+    let find = "workbench.action.terminal.focusFind";
+    assert_eq!(vsr_core::find_command(find).unwrap().category, Some("Terminal"));
+    state.hide_panel();
+    execute_command(&mut state, &ctx, find);
+    assert!(!state.panel_visible && state.terminal_manager.is_empty());
+    let first = stopped(&mut state, None);
+    let second = stopped(&mut state, None);
+    frame(&mut state, &ctx, 650., vec![]);
+    let size = state.terminal_last_size;
+    state.hide_panel();
+    execute_command(&mut state, &ctx, find);
+    frame(&mut state, &ctx, 650., vec![Event::Text("secret".into())]);
+    assert!(state.panel_visible && crate::app::editing_text_field(&ctx));
+    assert_eq!(state.terminal_last_size, size);
+    assert_eq!(state.terminal_find.as_ref().unwrap().terminal, second);
+    execute_command(&mut state, &ctx, NEXT);
+    frame(&mut state, &ctx, 650., vec![key(Key::Enter)]);
+    assert_eq!(state.terminal_manager.active_id(), Some(first));
+    assert!(state.terminal_find.is_none() && !crate::app::editing_text_field(&ctx));
+    execute_command(&mut state, &ctx, find);
+    frame(&mut state, &ctx, 240., vec![Event::Paste("界".repeat(10_000))]);
+    let output = frame(&mut state, &ctx, 240., vec![]);
+    assert!(output.shapes.iter().any(|s| matches!(&s.shape, egui::Shape::Text(t)
+        if t.galley.text() == "界".repeat(256))));
+    state.terminal_manager.close(first);
+    frame(&mut state, &ctx, 240., vec![Event::Text("pending".into())]);
+    assert!(state.terminal_find.is_none() && !crate::app::editing_text_field(&ctx));
+    execute_command(&mut state, &ctx, find);
+    frame(&mut state, &ctx, 240., vec![]);
+    state.hide_panel();
+    assert!(state.terminal_find.is_none());
+    state.terminal_manager.close_all();
+}
+
 fn click(state: &mut VsrAppState, ctx: &Context, width: f32, target: &str, button: PointerButton) {
     let _ = frame(state, ctx, width, vec![]);
     let output = frame(state, ctx, width, vec![]);

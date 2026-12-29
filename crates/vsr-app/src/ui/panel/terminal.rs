@@ -1,4 +1,5 @@
 mod copy;
+pub(crate) mod find;
 pub(crate) mod navigation;
 
 use egui::{
@@ -14,6 +15,7 @@ use crate::ui::icons;
 
 pub(super) enum Command {
     New,
+    Find,
     Profile(super::profiles::Profile),
     DefaultProfile(Box<super::profiles::Change>),
     Kill(TerminalId),
@@ -89,6 +91,9 @@ pub(super) fn list(state: &VsrAppState, ui: &mut Ui) -> Option<Command> {
 pub(super) fn menu(state: &VsrAppState, ui: &mut Ui) -> Option<Command> {
     let mut command = list(state, ui);
     if let Some(id) = state.terminal_manager.active_id() {
+        if ui.button("Find in Terminal…").clicked() {
+            command = Some(Command::Find);
+        }
         if ui.button("Rename Terminal…").clicked() {
             command = Some(Command::Rename(id));
         }
@@ -110,6 +115,7 @@ pub(super) fn execute(state: &mut VsrAppState, options: &mut PanelOptions, comma
         Command::Profile(profile) => return super::profiles::launch(state, profile),
         Command::DefaultProfile(change) => return change.apply(state),
         Command::New => state.spawn_terminal_tab(),
+        Command::Find => return find::open(state),
         Command::Rename(id) => return navigation::rename(state, Some(id)),
         Command::Switch(id) => {
             state.terminal_manager.switch(id);
@@ -141,7 +147,12 @@ pub(super) fn execute(state: &mut VsrAppState, options: &mut PanelOptions, comma
     state.editor_focused = !state.terminal_focused && state.active_doc().is_some();
 }
 
-pub(super) fn show(state: &mut VsrAppState, ui: &mut Ui, options: &mut PanelOptions) {
+pub(super) fn show(
+    state: &mut VsrAppState,
+    ui: &mut Ui,
+    options: &mut PanelOptions,
+    finding: bool,
+) {
     let mut rect = ui.max_rect();
     if state.terminal_manager.is_empty() {
         let p = &state.palette;
@@ -201,7 +212,8 @@ pub(super) fn show(state: &mut VsrAppState, ui: &mut Ui, options: &mut PanelOpti
             state.terminal_selecting = false;
             options.selected_terminal = state.terminal_manager.active_id();
         }
-        grid(state, ui, area, *id);
+        let block_input = finding || state.terminal_find.is_some();
+        grid(state, ui, area, *id, block_input);
         if index != 0 {
             ui.painter().vline(
                 left + 0.5,
@@ -287,7 +299,7 @@ fn tabs(
     command
 }
 
-fn grid(state: &mut VsrAppState, ui: &Ui, grid_rect: Rect, id: TerminalId) {
+fn grid(state: &mut VsrAppState, ui: &Ui, grid_rect: Rect, id: TerminalId, finding: bool) {
     let p = &state.palette;
     let active = state.terminal_manager.active_id() == Some(id);
     let resp = ui.interact(grid_rect, ui.id().with(id), Sense::click_and_drag());
@@ -349,7 +361,21 @@ fn grid(state: &mut VsrAppState, ui: &Ui, grid_rect: Rect, id: TerminalId) {
             state.terminal_selection = None;
         }
 
-        let snap = tab.session.snapshot();
+        let search = state
+            .terminal_find
+            .as_mut()
+            .filter(|bar| active && bar.terminal == id)
+            .map(|bar| &mut bar.search);
+        let snap = if let Some(search) = search {
+            let before = search.progress();
+            let snap = tab.session.snapshot_with_find(Some(search));
+            if before.is_none() || before != search.progress() {
+                ui.ctx().request_repaint();
+            }
+            snap
+        } else {
+            tab.session.snapshot()
+        };
         let default_fg = color32_to_rgb(p.terminal_fg);
         let default_bg = color32_to_rgb(p.terminal_bg);
         let sel_opt = state.terminal_selection.filter(|_| active);
@@ -414,7 +440,7 @@ fn grid(state: &mut VsrAppState, ui: &Ui, grid_rect: Rect, id: TerminalId) {
         }
 
         // Scrollback indicator pill when scrolled up
-        if snap.scrollback_offset > 0 {
+        if snap.scrollback_offset > 0 && !finding {
             let badge = Rect::from_min_size(
                 pos2(grid_rect.right() - 104.0, grid_rect.top() + 6.0),
                 vec2(96.0, 18.0),
@@ -430,7 +456,7 @@ fn grid(state: &mut VsrAppState, ui: &Ui, grid_rect: Rect, id: TerminalId) {
         }
 
         // Cursor block (only when viewing live bottom)
-        if snap.cursor_visible && snap.alive && snap.scrollback_offset == 0 {
+        if snap.cursor_visible && snap.alive && snap.scrollback_offset == 0 && !finding {
             let (cr, cc) = snap.cursor;
             let cx = origin.x + (cc as f32) * cell_w;
             let cy = origin.y + (cr as f32) * cell_h;
@@ -451,8 +477,13 @@ fn grid(state: &mut VsrAppState, ui: &Ui, grid_rect: Rect, id: TerminalId) {
             }
         }
 
+        if let Some(bar) = state.terminal_find.as_ref().filter(|bar| active && bar.terminal == id) {
+            bar.paint(&painter, &snap, origin, vec2(cell_w, cell_h), p);
+        }
+
         // A stopped terminal can still provide a selection for copying.
         if active
+            && !finding
             && state.terminal_focused
             && ui.input(|i| i.focused)
             && !ui.memory(|m| m.any_popup_open())

@@ -2,6 +2,7 @@
 
 mod profiles;
 mod terminal;
+pub(crate) use terminal::find as terminal_find;
 pub(crate) use terminal::navigation as terminal_actions;
 mod views;
 
@@ -52,14 +53,21 @@ pub fn show(state: &mut VsrAppState, ui: &mut Ui) {
     }
     if rect.height() > HEADER && rect.width() > 0.0 {
         let header = Rect::from_min_size(rect.min, vec2(rect.width(), HEADER));
-        toolbar(state, ui, header, &mut options);
+        // Keep the grid size unchanged. Even the pass dismissing Find belongs
+        // to the field, so its Escape or paste cannot reach any PTY.
+        let finding = state.terminal_find.is_some();
+        if finding {
+            terminal_find::show(state, ui, header);
+        } else {
+            toolbar(state, ui, header, &mut options);
+        }
         let body = Rect::from_min_max(header.left_bottom(), rect.max);
         let mut content = ui.new_child(UiBuilder::new().max_rect(body).id_salt("panel_body"));
         content.set_clip_rect(body.intersect(ui.clip_rect()));
         content.spacing_mut().item_spacing = egui::Vec2::ZERO;
         if state.panel_visible {
             match state.active_panel_tab {
-                PanelTab::Terminal => terminal::show(state, &mut content, &mut options),
+                PanelTab::Terminal => terminal::show(state, &mut content, &mut options, finding),
                 PanelTab::Problems => views::problems(state, &mut content, &mut options.problems),
                 PanelTab::Output => views::output(state, &mut content, &options),
                 PanelTab::DebugConsole => views::debug_console(state, &mut content, &options),

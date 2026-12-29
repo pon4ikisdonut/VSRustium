@@ -290,6 +290,7 @@ impl VsrApp {
         self.finish_switch(ctx);
         // Escape closes floating find bar when no modal overlay is active
         if self.state.find_bar.open
+            && self.state.terminal_find.is_none()
             && matches!(self.state.overlay, Overlay::None)
             && ctx.input(|i| i.key_pressed(Key::Escape))
         {
@@ -323,13 +324,17 @@ fn find_dispatch(
     for candidate in candidates {
         let sequence = chord_sequence(pending, candidate);
         if let Some(command) = matched_command(matcher, &sequence, context) {
-            // An existing user chord beginning with Ctrl+Tab predates these defaults.
+            // Existing user chords can predate these single-key defaults.
+            // On macOS a Cmd+F event may start a binding spelled Ctrl+F.
             if pending.is_empty()
-                && candidate.key == "tab"
-                && mru::command(&command)
-                && matcher.has_prefix_with_context(&sequence, context)
+                && ((candidate.key == "tab" && mru::command(&command))
+                    || (candidate.key == "f" && command == "workbench.action.terminal.focusFind"))
             {
-                return Some(Dispatch::Prefix(sequence));
+                if let Some(prefix) = candidates.iter().find(|&key| {
+                    matcher.has_prefix_with_context(std::slice::from_ref(key), context)
+                }) {
+                    return Some(Dispatch::Prefix(vec![prefix.clone()]));
+                }
             }
             return Some(Dispatch::Command(command));
         }
@@ -536,8 +541,16 @@ fn context_keys(state: &VsrAppState) -> ContextKeys {
         .with_bool("parameterHintsVisible", state.signature_help.as_ref().is_some_and(|s| s.open))
         .with_bool("editorTextFocus", editor_focus)
         .with_bool("terminalFocus", terminal_focus)
+        .with_bool(
+            "terminalAltBuffer",
+            terminal_focus
+                && state
+                    .terminal_manager
+                    .active()
+                    .is_some_and(|tab| tab.session.alternate_screen()),
+        )
         .with_bool("debugConsoleFocus", debug_console_focus)
-        .with_bool("findWidgetVisible", state.find_bar.open)
+        .with_bool("findWidgetVisible", state.find_bar.open && state.terminal_find.is_none())
         .with_bool("inQuickOpen", in_quick_open)
         .with_bool("inCommandsPicker", matches!(state.overlay, Overlay::CommandPalette))
         .with_bool("overlayVisible", overlay_open)
@@ -1068,6 +1081,29 @@ mod tests {
         let specs = key_event_specs(Key::P, modifiers);
         assert!(specs.iter().any(|spec| spec.modifiers.ctrl && !spec.modifiers.meta));
         assert!(specs.iter().any(|spec| !spec.modifiers.ctrl && spec.modifiers.meta));
+    }
+
+    #[test]
+    fn terminal_find_yields_to_user_prefixes_without_changing_editor_find() {
+        let mut matcher = KeybindingMatcher::with_defaults();
+        let mac = cfg!(target_os = "macos");
+        let candidates = key_event_specs(
+            Key::F,
+            egui::Modifiers { command: true, ctrl: !mac, mac_cmd: mac, ..Default::default() },
+        );
+        let terminal = ContextKeys::new().with_bool("terminalFocus", true);
+        let editor = ContextKeys::new().with_bool("editorTextFocus", true);
+        matcher
+            .extend_from_jsonc(r#"[{"key":"ctrl+f x","command":"mine","when":"terminalFocus"}]"#)
+            .expect("valid custom binding");
+        assert_eq!(
+            find_dispatch(&matcher, &[], &candidates, &terminal),
+            Some(Dispatch::Prefix(vec![ctrl_key("f")]))
+        );
+        assert_eq!(
+            find_dispatch(&matcher, &[], &candidates, &editor),
+            Some(Dispatch::Command("actions.find".to_owned()))
+        );
     }
 
     #[test]

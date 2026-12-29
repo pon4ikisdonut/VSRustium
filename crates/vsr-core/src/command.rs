@@ -190,6 +190,12 @@ pub fn builtin_commands() -> Vec<CommandDescriptor> {
             Some("Terminal"),
             Some("Ctrl+Shift+`")
         ),
+        cmd!(
+            "workbench.action.terminal.focusFind",
+            "Find",
+            Some("Terminal"),
+            Some(if cfg!(target_os = "macos") { "Cmd+F" } else { "Ctrl+F" })
+        ),
         cmd!("workbench.action.terminal.focusNext", "Focus Next Terminal", Some("Terminal"), None),
         cmd!(
             "workbench.action.terminal.focusPrevious",

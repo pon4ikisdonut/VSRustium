@@ -183,6 +183,7 @@ pub fn execute_command(state: &mut VsrAppState, ctx: &Context, command_id: &str)
         "workbench.action.terminal.new" => {
             state.spawn_terminal_tab();
         }
+        "workbench.action.terminal.focusFind" => crate::ui::panel::terminal_find::open(state),
         "workbench.action.terminal.focusNext" => {
             crate::ui::panel::terminal_actions::focus(state, ctx, true)
         }

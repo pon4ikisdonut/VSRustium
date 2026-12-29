@@ -229,6 +229,11 @@ impl KeybindingMatcher {
             ),
             ("ctrl+j", "workbench.action.togglePanel", None),
             ("ctrl+`", "workbench.action.terminal.toggleTerminal", None),
+            (
+                if cfg!(target_os = "macos") { "cmd+f" } else { "ctrl+f" },
+                "workbench.action.terminal.focusFind",
+                Some("terminalFocus && !terminalAltBuffer"),
+            ),
             ("ctrl+,", "workbench.action.openSettings", None),
             ("ctrl+shift+e", "workbench.view.explorer", None),
             ("ctrl+shift+f", "workbench.view.search", None),

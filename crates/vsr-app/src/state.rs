@@ -809,6 +809,7 @@ pub struct VsrAppState {
     pub terminal_manager: TerminalManager,
     pub(crate) task_runner: crate::tasks::Runner,
     pub terminal_focused: bool,
+    pub(crate) terminal_find: Option<crate::ui::panel::terminal_find::FindBar>,
     /// Egui Id of the Debug Console REPL input while it is visible. Used to
     /// derive actual REPL keyboard focus each frame (see `debug_console_focused`).
     pub debug_console_repl_id: Option<egui::Id>,
@@ -1035,6 +1036,7 @@ impl VsrAppState {
             terminal_manager: TerminalManager::new(),
             task_runner: Default::default(),
             terminal_focused: false,
+            terminal_find: None,
             debug_console_repl_id: None,
             debug_console_focused: false,
             terminal_last_size: (24, 80),
@@ -1841,6 +1843,7 @@ impl VsrAppState {
     }
 
     pub(crate) fn hide_panel(&mut self) {
+        self.terminal_find = None;
         self.panel_visible = false;
         self.terminal_focused = false;
         self.debug_console_focused = false;
