@@ -120,6 +120,8 @@ async fn command(
         "GIT_GLOB_PATHSPECS",
         "GIT_NOGLOB_PATHSPECS",
         "GIT_ICASE_PATHSPECS",
+        "GIT_ATTR_SOURCE",
+        "GIT_EXTERNAL_DIFF",
     ] {
         cmd.env_remove(name);
     }
@@ -239,7 +241,7 @@ pub(crate) async fn filter_attributes(
     inspect(root, args, private, Some(paths)).await
 }
 
-async fn inspect(
+pub(crate) async fn inspect(
     root: &Path,
     args: &[&str],
     private: Option<&tempfile::TempDir>,
@@ -249,7 +251,8 @@ async fn inspect(
         tokio::time::timeout(Duration::from_secs(30), command(root, args, true, private, paths))
             .await
             .context("Git inspection timed out")??;
-    if !output.status.success() {
+    let different = args.starts_with(&["diff", "--no-index"]) && output.status.code() == Some(1);
+    if !output.status.success() && !different {
         bail!("Git inspection failed. {}", visible(&output.stderr, 512));
     }
     ensure!(!output.truncated, "Git inspection exceeded 4 MiB. Review a smaller change set.");
@@ -363,7 +366,7 @@ impl Worktree {
         Ok(Self { root: root.to_owned(), head: head.to_owned(), git_dir, common, identities })
     }
 
-    pub(super) fn check_identity(&self) -> Result<()> {
+    pub(crate) fn check_identity(&self) -> Result<()> {
         let current = [identity(&self.root)?, identity(&self.git_dir)?, identity(&self.common)?];
         ensure!(current == self.identities, "Repository was replaced. Review again.");
         Ok(())

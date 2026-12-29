@@ -678,6 +678,15 @@ pub fn spawn_git_op(state: &VsrAppState, op: GitOp) {
 
 /// Fetches a file diff asynchronously and opens it in a Diff preview tab.
 pub fn spawn_git_diff(state: &VsrAppState, rel_path: String, staged: bool) {
+    request_diff(state, rel_path, staged, None);
+}
+
+pub(crate) fn request_diff(
+    state: &VsrAppState,
+    rel_path: String,
+    staged: bool,
+    replace: Option<std::sync::Weak<crate::git_roots::hunk::Preview>>,
+) {
     let Some(repo) = state.git.current.root.clone() else {
         return;
     };
@@ -686,8 +695,18 @@ pub fn spawn_git_diff(state: &VsrAppState, rel_path: String, staged: bool) {
     let tx = state.async_tx.clone();
     let repaint = state.repaint_cb.clone();
     state.runtime.spawn(async move {
-        let result = vsr_git::file_diff(&repo, &rel_path, staged).await.map_err(|e| e.to_string());
-        let _ = tx.send(AsyncMessage::GitDiffReady { session, path, rel_path, staged, result });
+        let result = crate::git_roots::hunk::load(&repo, &rel_path, staged, session.clone())
+            .await
+            .map(Box::new)
+            .map_err(|e| e.to_string());
+        let _ = tx.send(AsyncMessage::GitDiffReady {
+            session,
+            path,
+            rel_path,
+            staged,
+            replace,
+            result,
+        });
         if let Some(cb) = &repaint {
             cb();
         }

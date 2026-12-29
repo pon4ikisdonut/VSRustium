@@ -1,14 +1,16 @@
 //! Editor group area: tab bar, split pane, breadcrumbs, Welcome screen, Diff viewer, Settings.
 
 use std::path::Path;
+use std::sync::Arc;
 
 use egui::{
     pos2, vec2, Align, Align2, Color32, FontId, Layout, Rect, RichText, ScrollArea, Sense, Stroke,
     Ui,
 };
-use vsr_git::{DiffLineKind, FileDiff};
+use vsr_git::DiffLineKind;
 
 use crate::actions::execute_command;
+use crate::git_roots::hunk::{self, Preview};
 use crate::state::quick_open::{tab_root, FolderScope};
 use crate::state::{EditorTab, TabContent, VsrAppState};
 use crate::theme::ThemePalette;
@@ -689,14 +691,12 @@ fn show_active_content(
 
     enum KindTag {
         Editor,
-        Diff(FileDiff, String, bool),
+        Diff(Arc<Preview>),
         Settings,
     }
     let tag = match &state.tabs[tab_idx].content {
         TabContent::Editor(_) => KindTag::Editor,
-        TabContent::Diff { diff, rel_path, staged, .. } => {
-            KindTag::Diff(diff.clone(), rel_path.clone(), *staged)
-        }
+        TabContent::Diff { diff, .. } => KindTag::Diff(diff.clone()),
         TabContent::Settings => KindTag::Settings,
         TabContent::Shortcuts => return crate::keybindings::show(state, ui, tab_id, is_primary),
         TabContent::Welcome => return show_welcome(state, ui),
@@ -706,8 +706,8 @@ fn show_active_content(
         KindTag::Editor => {
             code_editor::show(state, ui, tab_idx, is_primary);
         }
-        KindTag::Diff(diff, rel_path, staged) => {
-            show_diff_view(&p, ui, &diff, &rel_path, staged, &mut state.diff_side_by_side);
+        KindTag::Diff(diff) => {
+            show_diff_view(state, ui, tab_id, &diff);
         }
         KindTag::Settings => {
             settings_view::show(state, ui);
@@ -715,14 +715,20 @@ fn show_active_content(
     }
 }
 
-fn show_diff_view(
-    p: &crate::theme::ThemePalette,
-    ui: &mut Ui,
-    diff: &FileDiff,
-    rel_path: &str,
-    staged: bool,
-    side_by_side: &mut bool,
-) {
+fn show_diff_view(state: &mut VsrAppState, ui: &mut Ui, tab: u64, diff: &Arc<Preview>) {
+    let p = &state.palette;
+    let rel_path = &diff.path;
+    let staged = diff.staged;
+    let selected = state.active_tab == Some(tab)
+        && state.git.current.root.as_ref().is_some_and(|root| {
+            state
+                .tabs
+                .iter()
+                .any(|t| t.id == tab && t.file_path() == Some(root.join(rel_path).as_path()))
+        });
+    let busy = state.git.current.mutation.try_lock().is_err();
+    let mut clicked = None;
+    let mut side_by_side = state.diff_side_by_side;
     let added_bg =
         Color32::from_rgba_unmultiplied(0x2E, 0xA0, 0x43, if p.is_dark { 55 } else { 40 });
     let deleted_bg =
@@ -738,12 +744,30 @@ fn show_diff_view(
                     .color(p.foreground),
             );
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                let label = if *side_by_side { "Switch to Inline" } else { "Side-by-Side" };
+                let label = if side_by_side { "Switch to Inline" } else { "Side-by-Side" };
                 if ui.small_button(label).clicked() {
-                    *side_by_side = !*side_by_side;
+                    side_by_side = !side_by_side;
+                }
+                if ui.add_enabled(selected && !busy, egui::Button::new("Refresh").small()).clicked()
+                {
+                    crate::actions::request_diff(
+                        state,
+                        rel_path.clone(),
+                        staged,
+                        Some(Arc::downgrade(diff)),
+                    );
                 }
             });
         });
+        if !selected {
+            ui.weak(
+                "Select this repository in Source Control and focus the diff to stage changes.",
+            );
+        } else if let Some(reason) = diff.problem() {
+            ui.weak(reason);
+        } else if busy {
+            ui.weak("Git operation in progress…");
+        }
         ui.add_space(6.0);
         ScrollArea::both().auto_shrink([false, false]).show(ui, |ui| {
             if diff.hunks.is_empty() {
@@ -754,9 +778,24 @@ fn show_diff_view(
                 );
                 return;
             }
-            for hunk in &diff.hunks {
-                ui.label(RichText::new(&hunk.header).monospace().size(12.0).color(p.accent));
-                if *side_by_side {
+            for (n, hunk) in diff.hunks.iter().enumerate() {
+                ui.push_id((tab, Arc::as_ptr(diff), n), |ui| {
+                    ui.horizontal(|ui| {
+                        if diff.problem().is_none() {
+                            let label = if staged { "Unstage Hunk" } else { "Stage Hunk" };
+                            if ui
+                                .add_enabled(selected && !busy, egui::Button::new(label).small())
+                                .clicked()
+                            {
+                                clicked = Some(n);
+                            }
+                        }
+                        ui.label(
+                            RichText::new(&hunk.header).monospace().size(12.0).color(p.accent),
+                        );
+                    });
+                });
+                if side_by_side {
                     // Pair deletions and additions side-by-side inside each hunk
                     let mut dels: Vec<&vsr_git::DiffLine> = Vec::new();
                     let mut adds: Vec<&vsr_git::DiffLine> = Vec::new();
@@ -871,6 +910,10 @@ fn show_diff_view(
             }
         });
     });
+    state.diff_side_by_side = side_by_side;
+    if let Some(n) = clicked {
+        hunk::start(state, ui.ctx(), tab, diff.clone(), n);
+    }
 }
 
 fn link_color(p: &ThemePalette) -> Color32 {

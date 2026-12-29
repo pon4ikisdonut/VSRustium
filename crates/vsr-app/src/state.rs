@@ -13,7 +13,7 @@ use vsr_core::{
     Range, TextEdit,
 };
 use vsr_editor::{EditorDocument, FindOptions, GitDiffMarker, TextBuffer};
-use vsr_git::{FileDiff, GutterMark, GutterMarkKind};
+use vsr_git::{GutterMark, GutterMarkKind};
 use vsr_lsp::{
     DapLaunchConfig, DapScope, DapStackFrame, DapState, DapThread, DapVariable, DiscoveredServer,
     ExtensionRegistry, LspCodeAction, LspDocumentSymbol, LspLocation, LspSignatureHelp,
@@ -28,6 +28,7 @@ use vsr_workspace::{
     DEFAULT_MAX_RECENT_WORKSPACES,
 };
 
+use crate::git_roots::hunk::Preview as GitPreview;
 use crate::log_buffer::LogBuffer;
 use crate::snippets::{
     apply_expansion, cycle_snippet_tabstop, find_snippet_match, SnippetCycleResult, SnippetSession,
@@ -156,7 +157,7 @@ impl TerminalSelection {
 #[derive(Debug, Clone)]
 pub enum TabContent {
     Editor(Box<EditorDocument>),
-    Diff { path: PathBuf, rel_path: String, staged: bool, diff: FileDiff },
+    Diff { path: PathBuf, rel_path: String, staged: bool, diff: Arc<GitPreview> },
     Settings,
     Shortcuts,
     Welcome,
@@ -349,8 +350,10 @@ pub enum AsyncMessage {
         path: PathBuf,
         rel_path: String,
         staged: bool,
-        result: Result<FileDiff, String>,
+        replace: Option<Weak<GitPreview>>,
+        result: Result<Box<GitPreview>, String>,
     },
+    GitHunk(Box<crate::git_roots::hunk::Reply>),
     GitGutterReady {
         session: Weak<()>,
         path: PathBuf,
@@ -1990,7 +1993,14 @@ impl VsrAppState {
     }
 
     /// Opens or focuses a Git diff tab.
-    pub fn open_diff_tab(&mut self, path: PathBuf, rel_path: String, staged: bool, diff: FileDiff) {
+    pub fn open_diff_tab(
+        &mut self,
+        path: PathBuf,
+        rel_path: String,
+        staged: bool,
+        diff: impl Into<GitPreview>,
+    ) {
+        let diff = Arc::new(diff.into());
         if let Some(existing) = self.tabs.iter_mut().find(|t| {
             matches!(&t.content, TabContent::Diff { path: p, staged: s, .. } if p == &path && *s == staged)
         }) {
@@ -3148,12 +3158,34 @@ impl VsrAppState {
                     }
                     self.git_blame_cache.insert(path, lines);
                 }
-                AsyncMessage::GitDiffReady { session, path, rel_path, staged, result } => {
-                    if !self.git.valid(&session) {
+                AsyncMessage::GitHunk(reply) => crate::git_roots::hunk::deliver(self, *reply),
+                AsyncMessage::GitDiffReady { session, path, rel_path, staged, replace, result } => {
+                    if !self.git.valid(&session)
+                        || !self
+                            .git
+                            .current
+                            .root
+                            .as_ref()
+                            .is_some_and(|root| root.join(&rel_path) == path)
+                    {
                         continue;
                     }
                     match result {
-                        Ok(diff) => self.open_diff_tab(path, rel_path, staged, diff),
+                        Ok(diff) => {
+                            if let Some(old) = replace {
+                                for tab in &mut self.tabs {
+                                    if let TabContent::Diff { diff: current, .. } = &mut tab.content
+                                    {
+                                        if old.ptr_eq(&Arc::downgrade(current)) {
+                                            *current = Arc::from(diff);
+                                            break;
+                                        }
+                                    }
+                                }
+                            } else {
+                                self.open_diff_tab(path, rel_path, staged, *diff);
+                            }
+                        }
                         Err(err) => {
                             self.toast(NotificationLevel::Error, format!("Diff error: {err}"))
                         }

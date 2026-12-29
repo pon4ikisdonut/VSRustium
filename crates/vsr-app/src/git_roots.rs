@@ -9,6 +9,7 @@ use tokio::sync::Semaphore;
 use vsr_git::{BranchInfo, GitFileState, GitStatus};
 
 pub mod branch;
+pub mod hunk;
 pub mod stash;
 
 #[cfg(test)]
