@@ -315,6 +315,11 @@ mode = sys.argv[1]
 count = 0
 while True:
     msg = read()
+    if mode.startswith('inlay') and 'method' not in msg:
+        # Echo the response to a server-initiated capability request. didOpen
+        # and hint requests may arrive before the client's reply.
+        send(id=msg['id'], result=msg)
+        continue
     method = msg['method']
     if method == 'initialize':
         caps = msg['params']['capabilities']
@@ -326,8 +331,11 @@ while True:
             assert caps['general']['staleRequestSupport'] == dict(
                 cancel=False, retryOnContentModified=['textDocument/inlayHint'])
             assert caps['workspace']['inlayHint']['refreshSupport']
-            assert caps['textDocument']['inlayHint'] == dict(dynamicRegistration=False)
-            send(id=msg['id'], result=dict(capabilities=dict(inlayHintProvider={}, textDocumentSync=1)))
+            assert caps['textDocument']['inlayHint'] == dict(dynamicRegistration=True)
+            provider = dict(textDocumentSync=1)
+            if mode != 'inlay-dynamic': provider['inlayHintProvider'] = {}
+            if mode == 'inlay-utf8': provider['positionEncoding'] = 'utf-8'
+            send(id=msg['id'], result=dict(capabilities=provider))
             continue
         legend = dict(tokenTypes=['type','variable'], tokenModifiers=['unsafe','readonly'])
         provider = dict(legend=legend)
@@ -367,6 +375,8 @@ while True:
                 dict(position=dict(line=0,character=2), kind=2, label='crlf'),
                 dict(position=dict(line=1,character=4), kind=2, label='width:'),
             ])
+    elif method == 'test/inlayCapability':
+        send(id=msg['id'], **msg['params'])
     elif method == 'test/inlayRelease':
         send(id=delayed, result=[dict(position=dict(line=0,character=5), kind=1, label=': Old')])
         send(id=msg['id'], result=count)

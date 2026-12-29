@@ -1,0 +1,282 @@
+//! A registration belongs to one initialized server. Only local file
+//! documents already routed to this server can request hints.
+use serde::{Deserialize, Deserializer};
+use serde_json::{value::RawValue, Value};
+use std::{collections::BTreeMap, sync::RwLock};
+use tokio::sync::watch;
+
+const MAX_BYTES: usize = 16 * 1024;
+const MAX_PROVIDERS: usize = 32;
+const MAX_FILTERS: usize = 16;
+const METHOD: &str = "textDocument/inlayHint";
+
+// Require objects, since serde also accepts positional arrays for structs.
+fn object<'a, T: Deserialize<'a>>(raw: &'a str) -> Option<T> {
+    if !raw.starts_with('{') {
+        return None;
+    }
+    serde_json::from_str(raw).ok()
+}
+
+fn present<'de, D: Deserializer<'de>, T: Deserialize<'de>>(d: D) -> Result<Option<T>, D::Error> {
+    T::deserialize(d).map(Some)
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Filter {
+    #[serde(default, deserialize_with = "present")]
+    language: Option<String>,
+    #[serde(default, deserialize_with = "present")]
+    scheme: Option<String>,
+}
+
+#[derive(Default)]
+struct Selector {
+    // An empty list means all files in this client's document scope.
+    languages: Vec<String>,
+}
+
+impl Selector {
+    fn parse(raw: &str) -> Option<Self> {
+        if raw == "null" {
+            return Some(Self::default());
+        }
+        let filters: Vec<&RawValue> = serde_json::from_str(raw).ok()?;
+        Self::collect(filters.into_iter().map(|filter| object(filter.get())))
+    }
+
+    fn collect(filters: impl ExactSizeIterator<Item = Option<Filter>>) -> Option<Self> {
+        if !(1..=MAX_FILTERS).contains(&filters.len()) {
+            return None;
+        }
+        let mut languages = Vec::new();
+        let mut all = false;
+        for filter in filters {
+            let Filter { language, scheme } = filter?;
+            if scheme.as_deref().is_some_and(|s| s != "file") {
+                return None;
+            }
+            match language {
+                Some(id) => {
+                    if !(1..=64).contains(&id.len())
+                        || !id.bytes().all(|b| b.is_ascii_alphanumeric() || b"-_.+".contains(&b))
+                    {
+                        return None;
+                    }
+                    languages.push(id);
+                }
+                None if scheme.is_some() => all = true,
+                _ => return None,
+            }
+        }
+        if all {
+            languages.clear();
+        }
+        Some(Self { languages })
+    }
+
+    fn matches(&self, language: Option<&str>) -> bool {
+        self.languages.is_empty() || self.languages.iter().any(|id| Some(id.as_str()) == language)
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Registration<'a> {
+    id: String,
+    method: String,
+    #[serde(borrow, rename = "registerOptions", default, deserialize_with = "present")]
+    options: Option<&'a RawValue>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Options<'a> {
+    #[serde(borrow, rename = "documentSelector")]
+    selector: &'a RawValue,
+    #[serde(default, rename = "resolveProvider")]
+    _resolve: bool,
+    #[serde(default, rename = "workDoneProgress")]
+    _progress: bool,
+}
+
+type Registry = BTreeMap<String, Selector>;
+
+fn batch(add: bool, raw: &str) -> Option<Registry> {
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Add<'a> {
+        #[serde(borrow)]
+        registrations: Vec<&'a RawValue>,
+    }
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Remove<'a> {
+        // The misspelling is part of the LSP wire format.
+        #[serde(borrow, alias = "unregistrations")]
+        unregisterations: Vec<&'a RawValue>,
+    }
+    if raw.len() > MAX_BYTES {
+        return None;
+    }
+    let entries = if add {
+        object::<Add>(raw)?.registrations
+    } else {
+        object::<Remove>(raw)?.unregisterations
+    };
+    if !(1..=MAX_PROVIDERS).contains(&entries.len()) {
+        return None;
+    }
+    let mut changes = Registry::new();
+    for entry in entries {
+        let Registration { id, method, options } = object(entry.get())?;
+        if method != METHOD || !(1..=256).contains(&id.len()) || options.is_some() != add {
+            return None;
+        }
+        let selector = match options {
+            Some(raw) => Selector::parse(object::<Options>(raw.get())?.selector.get())?,
+            None => Selector::default(),
+        };
+        if changes.insert(id, selector).is_some() {
+            return None;
+        }
+    }
+    Some(changes)
+}
+
+#[derive(Default)]
+pub(in crate::client) struct Providers {
+    fixed: Option<Selector>,
+    dynamic: RwLock<Registry>,
+}
+
+impl Providers {
+    pub(in crate::client) fn new(result: &Value) -> Self {
+        let provider = &result["capabilities"]["inlayHintProvider"];
+        let fixed = if super::supported(result) {
+            match provider.get("documentSelector") {
+                None | Some(Value::Null) => Some(Selector::default()),
+                Some(Value::Array(filters))
+                    if filters.len() <= MAX_FILTERS && filters.iter().all(Value::is_object) =>
+                {
+                    Selector::collect(filters.iter().map(|f| Filter::deserialize(f).ok()))
+                }
+                _ => None,
+            }
+        } else {
+            None
+        };
+        Self { fixed, ..Self::default() }
+    }
+
+    pub(super) fn matches(&self, language: Option<&str>) -> bool {
+        self.fixed.as_ref().is_some_and(|s| s.matches(language))
+            || self.dynamic.read().is_ok_and(|map| map.values().any(|s| s.matches(language)))
+    }
+
+    pub(in crate::client) fn update(
+        &self,
+        method: &str,
+        params: Option<&RawValue>,
+        refresh: &watch::Sender<u64>,
+    ) -> bool {
+        let add = method == "client/registerCapability";
+        let Some(changes) = params.and_then(|raw| batch(add, raw.get())) else { return false };
+        // Validate the entire batch before changing any ID. Publish the new
+        // revision with the registry change, including removal of the last ID.
+        refresh.send_if_modified(|revision| {
+            let Ok(mut current) = self.dynamic.write() else { return false };
+            if (add && current.len() + changes.len() > MAX_PROVIDERS)
+                || changes.keys().any(|id| current.contains_key(id) == add)
+            {
+                return false;
+            }
+            if add {
+                current.extend(changes);
+            } else {
+                current.retain(|id, _| !changes.contains_key(id));
+            }
+            *revision = revision.wrapping_add(1);
+            true
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::{json, value::to_raw_value};
+
+    fn add(id: &str, selector: Value) -> Value {
+        json!({"method":METHOD,"id":id,"registerOptions":{"documentSelector":selector}})
+    }
+
+    #[test]
+    fn inlay_selectors_never_drop_an_unsupported_constraint() {
+        for raw in [
+            "[]",
+            "[{}]",
+            r#"[["rust","file"]]"#,
+            r#"[{"scheme":"file","language":null}]"#,
+            r#"[{"language":"rust","language":"plaintext"}]"#,
+            r#"[{"scheme":"file"},{"language":"rust","pattern":"**/a.rs"}]"#,
+            r#"[{"language":"rust","notebook":"jupyter"}]"#,
+            r#"[{"language":"*"}]"#,
+            r#"[{"scheme":"untitled"}]"#,
+        ] {
+            assert!(Selector::parse(raw).is_none(), "{raw}");
+        }
+        let all = Selector::parse(r#"[{"scheme":"file"}]"#).expect("all files");
+        assert!(all.matches(Some("rust")) && all.matches(None));
+        let fixed = Providers::new(&json!({"capabilities":{"inlayHintProvider":{
+            "documentSelector":[{"language":"typescriptreact"},{"language":"rust","scheme":"file"}]
+        }}}));
+        assert!(fixed.matches(Some("typescriptreact")) && fixed.matches(Some("rust")));
+        assert!(!fixed.matches(None) && !fixed.matches(Some("typescript")));
+        let many = vec![json!({"language":"rust"}); MAX_FILTERS + 1];
+        assert!(Selector::parse(&json!(many).to_string()).is_none());
+    }
+
+    #[test]
+    fn inlay_registration_batches_are_bounded_and_atomic() {
+        let providers = Providers::default();
+        let (refresh, revision) = watch::channel(0);
+        let update = |method, value: Value| {
+            let raw = to_raw_value(&value).expect("test request");
+            providers.update(method, Some(&raw), &refresh)
+        };
+        let register =
+            |entries| update("client/registerCapability", json!({"registrations":entries}));
+        let one = add("first", json!([{"language":"rust"}]));
+        let next = add("second", Value::Null);
+        assert!(register(json!([one])));
+        for invalid in [
+            json!([next, one]),
+            json!([next, next]),
+            json!([next, {"method":"textDocument/hover","id":"hover","registerOptions":{}}]),
+            json!([next, {"method":METHOD,"id":"bad","registerOptions":{}}]),
+            json!([next, add(&"x".repeat(257), Value::Null)]),
+            json!([]),
+        ] {
+            assert!(!register(invalid));
+        }
+        assert!(!update(
+            "client/unregisterCapability",
+            json!({"unregisterations":[
+                {"id":"first","method":METHOD},{"id":"missing","method":METHOD}
+            ]})
+        ));
+        assert_eq!(*revision.borrow(), 1);
+        assert!(providers.matches(Some("rust")) && !providers.matches(Some("plaintext")));
+        let rest: Vec<_> = (1..MAX_PROVIDERS).map(|i| add(&i.to_string(), Value::Null)).collect();
+        assert!(register(json!(rest)));
+        assert!(providers.matches(Some("plaintext")));
+        assert!(!register(json!([next])));
+        assert_eq!(*revision.borrow(), 2);
+        let valid = json!({"registrations":[next]}).to_string();
+        assert!(batch(true, &valid).is_some());
+        let oversized = valid.replacen('{', &format!("{{{}", " ".repeat(MAX_BYTES)), 1);
+        assert!(batch(true, &oversized).is_none());
+    }
+}

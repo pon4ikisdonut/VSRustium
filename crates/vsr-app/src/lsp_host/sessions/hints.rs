@@ -20,6 +20,116 @@ fn wait_until(mut check: impl FnMut() -> bool) {
     }
 }
 
+fn registration(language: &str) -> serde_json::Value {
+    json!({"method":"client/registerCapability","params":{"registrations":[{
+        "id":language,"method":"textDocument/inlayHint","registerOptions":{
+            "documentSelector":[{"scheme":"file","language":language}]
+        }
+    }]}})
+}
+
+#[test]
+fn inlay_dynamic_registration_filters_files_and_discards_late_results_after_id_reuse() {
+    let (_temp, mut state, a, _) = workspace();
+    let client = attach_mock_server(&mut state, &a, "inlay-dynamic");
+    let runtime = Arc::clone(&state.runtime);
+    let ctx = egui::Context::default();
+    let call = |method, params| {
+        runtime.block_on(client.request(method, params, Duration::from_secs(3))).unwrap()
+    };
+    let update = |params| {
+        let response = call("test/inlayCapability", params);
+        assert_eq!(response.get("result"), Some(&serde_json::Value::Null), "{response}");
+    };
+    let unregister = || {
+        json!({"method":"client/unregisterCapability","params":{
+            "unregisterations":[{"id":"plaintext","method":"textDocument/inlayHint"}]
+        }})
+    };
+    let mut refresh = client.inlay_refresh_receiver();
+    assert!(!client.supports_inlay_hints_for_file(LanguageId::PlainText));
+    update(registration("rust"));
+    assert!(client.supports_inlay_hints_for_file(LanguageId::Rust));
+    assert!(!client.supports_inlay_hints_for_file(LanguageId::PlainText));
+    assert!(poll(&mut state, &ctx, 0..1, true).at(0).is_none());
+    assert_eq!(call("test/count", json!({})), json!(0));
+    assert_eq!(*refresh.borrow_and_update(), 1);
+
+    update(registration("plaintext"));
+    assert!(client.supports_inlay_hints_for_file(LanguageId::PlainText));
+    let range = vsr_lsp::LspRange {
+        start: vsr_lsp::LspPosition { line: 0, character: 0 },
+        end: vsr_lsp::LspPosition { line: 0, character: 5 },
+    };
+    for (uri, language) in
+        [("untitled:test.txt", LanguageId::PlainText), ("file:///test.txt", LanguageId::Python)]
+    {
+        assert!(matches!(
+            runtime.block_on(client.inlay_hints_for_file(uri, language, range)),
+            Err(vsr_lsp::LspError::Protocol(_))
+        ));
+    }
+    wait_until(|| {
+        assert!(poll(&mut state, &ctx, 0..1, true).at(0).is_none());
+        call("test/count", json!({})) == json!(1)
+    });
+    update(unregister());
+    assert!(!client.supports_inlay_hints_for_file(LanguageId::PlainText));
+    assert!(client.supports_inlay_hints_for_file(LanguageId::Rust));
+    // No intervening frame. The old request still has the same document
+    // version, server, registration ID and viewport when its response arrives.
+    update(registration("plaintext"));
+    assert_eq!(*refresh.borrow_and_update(), 4);
+    assert_eq!(call("test/inlayRelease", json!({})), json!(1));
+    wait_until(|| {
+        let hints = poll(&mut state, &ctx, 0..1, true);
+        let Some(row) = hints.at(0) else { return false };
+        assert_eq!(row.text, "hello: New");
+        true
+    });
+    update(unregister());
+    assert!(refresh.has_changed().unwrap());
+    assert!(poll(&mut state, &ctx, 0..1, true).at(0).is_none());
+    assert_eq!(call("test/count", json!({})), json!(2));
+    assert_eq!(client.semantic_revision(), 0);
+    assert_eq!(state.active_doc().unwrap().buffer.text(), "hello");
+    state.lsp_host.shutdown_all();
+}
+
+#[test]
+fn inlay_dynamic_capabilities_cannot_override_encoding_or_a_static_provider() {
+    for mode in ["inlay", "inlay-utf8"] {
+        let (_temp, mut state, a, _) = workspace();
+        let client = attach_mock_server(&mut state, &a, mode);
+        let update = |params| {
+            state
+                .runtime
+                .block_on(client.request("test/inlayCapability", params, Duration::from_secs(3)))
+                .unwrap()
+        };
+        let mut invalid = registration("plaintext");
+        invalid["params"]["registrations"][0]["registerOptions"]["documentSelector"] =
+            json!([{"language":"plaintext","pattern":"**/test.txt"}]);
+        assert_eq!(update(invalid)["error"]["code"], -32602);
+        assert_eq!(client.inlay_revision(), 0);
+        let response = update(registration("plaintext"));
+        if mode == "inlay-utf8" {
+            assert_eq!(response["error"]["code"], -32602);
+            assert!(!client.supports_inlay_hints_for_file(LanguageId::PlainText));
+            assert_eq!(client.inlay_revision(), 0);
+        } else {
+            assert_eq!(response.get("result"), Some(&serde_json::Value::Null));
+            let response = update(json!({"method":"client/unregisterCapability","params":{
+                "unregistrations":[{"id":"plaintext","method":"textDocument/inlayHint"}]
+            }}));
+            assert_eq!(response.get("result"), Some(&serde_json::Value::Null));
+            assert!(client.supports_inlay_hints_for_file(LanguageId::PlainText));
+            assert_eq!(client.inlay_revision(), 2);
+        }
+        state.lsp_host.shutdown_all();
+    }
+}
+
 #[test]
 fn inlay_retries_index_changes_without_an_edit_but_never_polls_permanent_errors() {
     for (mode, expected, ready) in
@@ -192,9 +302,13 @@ fn live_rust_analyzer_inlay_type_and_parameter_hints() {
     assert!(poll(&mut state, &ctx, 0..5, true).at(2).is_none());
     assert!(state.lsp_host.sessions.is_empty());
     crate::lsp_host::trust::approve(&mut state);
-    wait_for(&mut state, |app| app.lsp_host.document_client(&file, LanguageId::Rust).is_some());
+    wait_for(&mut state, |app| {
+        app.lsp_host
+            .document_client(&file, LanguageId::Rust)
+            .is_some_and(|client| client.supports_inlay_hints_for_file(LanguageId::Rust))
+    });
     let client = state.lsp_host.document_client(&file, LanguageId::Rust).unwrap();
-    assert!(client.supports_inlay_hints());
+    assert!(client.supports_inlay_hints_for_file(LanguageId::Rust));
     let deadline = Instant::now() + Duration::from_secs(30);
     loop {
         let hints = poll(&mut state, &ctx, 0..5, true);

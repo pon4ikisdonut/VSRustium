@@ -1,5 +1,8 @@
 //! Read-only inlay hints. Keep only plain text, kind and UTF-16 position.
-use super::{json, watch, Duration, LspClient, LspError, LspPosition, LspRange, Value};
+use super::{json, watch, Duration, LanguageId, LspClient, LspError, LspPosition, LspRange, Value};
+
+mod providers;
+pub(super) use providers::Providers;
 
 const MAX_HINTS: usize = 1024;
 const MAX_LABEL: usize = 256;
@@ -90,9 +93,16 @@ fn decode(value: &Value, range: LspRange) -> Result<Vec<Hint>, LspError> {
 }
 
 impl LspClient {
+    /// True for file providers that require no explicit language match.
     #[must_use]
     pub fn supports_inlay_hints(&self) -> bool {
-        self.inlay_provider.get() == Some(&true)
+        self.inlay_providers.get().is_some_and(|p| p.matches(None))
+    }
+
+    /// Use the same language as didOpen, not a guess from the filename.
+    #[must_use]
+    pub fn supports_inlay_hints_for_file(&self, language: LanguageId) -> bool {
+        self.inlay_providers.get().is_some_and(|p| p.matches(Some(language.as_str())))
     }
 
     #[must_use]
@@ -106,7 +116,29 @@ impl LspClient {
     }
 
     pub async fn inlay_hints(&self, uri: &str, range: LspRange) -> Result<Vec<Hint>, LspError> {
-        if !self.supports_inlay_hints() || position(range.start) >= position(range.end) {
+        self.scoped_hints(uri, None, range).await
+    }
+
+    pub async fn inlay_hints_for_file(
+        &self,
+        uri: &str,
+        language: LanguageId,
+        range: LspRange,
+    ) -> Result<Vec<Hint>, LspError> {
+        self.scoped_hints(uri, Some(language.as_str()), range).await
+    }
+
+    async fn scoped_hints(
+        &self,
+        uri: &str,
+        language: Option<&str>,
+        range: LspRange,
+    ) -> Result<Vec<Hint>, LspError> {
+        let revision = self.inlay_revision();
+        if !uri.starts_with("file:")
+            || !self.inlay_providers.get().is_some_and(|p| p.matches(language))
+            || position(range.start) >= position(range.end)
+        {
             return Err(LspError::Protocol(
                 "Invalid or unsupported UTF-16 inlay hint range".into(),
             ));
@@ -118,6 +150,9 @@ impl LspClient {
                 Duration::from_secs(4),
             )
             .await?;
+        if self.inlay_revision() != revision {
+            return Err(LspError::Protocol("Inlay hint provider changed".into()));
+        }
         decode(&result, range)
     }
 }

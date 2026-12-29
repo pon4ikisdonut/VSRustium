@@ -193,9 +193,7 @@ impl LspHost {
         };
         let (Some(client), Some(session)) = (
             self.document_client(path, doc.language).filter(|c| {
-                c.status() == LspStatus::Ready
-                    && c.supports_inlay_hints()
-                    && c.sync_kind() != TextDocumentSyncKind::None
+                c.status() == LspStatus::Ready && c.sync_kind() != TextDocumentSyncKind::None
             }),
             self.document_session(path, doc.language),
         ) else {
@@ -203,6 +201,11 @@ impl LspHost {
             return empty;
         };
         let refresh = client.inlay_revision();
+        let language = doc.language;
+        if !client.supports_inlay_hints_for_file(language) {
+            self.inlay.clear();
+            return empty;
+        }
         let now = Instant::now();
         self.inlay.current.take_if(|e| {
             e.id != doc.id
@@ -286,7 +289,7 @@ impl LspHost {
             if stale() {
                 return None;
             }
-            let result = client.inlay_hints(&uri, range).await;
+            let result = client.inlay_hints_for_file(&uri, language, range).await;
             if stale() {
                 return None;
             }

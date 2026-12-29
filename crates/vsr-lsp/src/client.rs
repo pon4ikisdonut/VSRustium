@@ -47,6 +47,7 @@ type PendingMap = Arc<Mutex<HashMap<i64, oneshot::Sender<Result<Value, LspError>
 struct Refresh {
     semantic: watch::Sender<u64>,
     inlay: watch::Sender<u64>,
+    providers: Arc<OnceLock<inlay::Providers>>,
 }
 
 const STATUS_STARTING: u8 = 0;
@@ -97,7 +98,7 @@ pub struct LspClient {
     utf16_positions: OnceLock<bool>,
     semantic_legend: OnceLock<semantic::Legend>,
     semantic_refresh: watch::Receiver<u64>,
-    inlay_provider: OnceLock<bool>,
+    inlay_providers: Arc<OnceLock<inlay::Providers>>,
     inlay_refresh: watch::Receiver<u64>,
     writer_tx: Mutex<Option<mpsc::Sender<WriterCmd>>>,
     pending: PendingMap,
@@ -193,7 +194,8 @@ impl LspClient {
         let (diagnostics_tx, diagnostics_rx) = watch::channel(DiagnosticsMap::new());
         let (semantic, semantic_refresh) = watch::channel(0);
         let (inlay, inlay_refresh) = watch::channel(0);
-        let refresh_tx = Refresh { semantic, inlay };
+        let inlay_providers = Arc::new(OnceLock::new());
+        let refresh_tx = Refresh { semantic, inlay, providers: Arc::clone(&inlay_providers) };
         let (writer_tx, mut writer_rx) = mpsc::channel::<WriterCmd>(WRITER_QUEUE_DEPTH);
 
         let (replies, mut reply_rx) = mpsc::channel::<Vec<u8>>(WRITER_QUEUE_DEPTH);
@@ -320,7 +322,7 @@ impl LspClient {
             utf16_positions: OnceLock::new(),
             semantic_legend: OnceLock::new(),
             semantic_refresh,
-            inlay_provider: OnceLock::new(),
+            inlay_providers,
             inlay_refresh,
             writer_tx: Mutex::new(Some(writer_tx)),
             pending,
@@ -430,7 +432,7 @@ impl LspClient {
                 },
                 "textDocument": {
                     "semanticTokens": semantic::capabilities(),
-                    "inlayHint": { "dynamicRegistration": false },
+                    "inlayHint": { "dynamicRegistration": true },
                     "definition": { "linkSupport": true },
                     "synchronization": {
                         "didSave": true,
@@ -458,7 +460,9 @@ impl LspClient {
         let _ = self
             .utf16_positions
             .set(caps["capabilities"].get("positionEncoding").is_none_or(|v| v == "utf-16"));
-        let _ = self.inlay_provider.set(inlay::supported(&caps));
+        if self.utf16_positions.get() == Some(&true) {
+            let _ = self.inlay_providers.set(inlay::Providers::new(&caps));
+        }
         if let Some(legend) = semantic::Legend::from_initialize_result(&caps) {
             let _ = self.semantic_legend.set(legend);
         }
@@ -1082,6 +1086,18 @@ async fn handle_incoming_message(
             "workspace/inlayHint/refresh" => {
                 refresh_tx.inlay.send_modify(|revision| *revision = revision.wrapping_add(1));
                 json!({"jsonrpc":"2.0", "id":id, "result":null})
+            }
+            "client/registerCapability" | "client/unregisterCapability" => {
+                let accepted = refresh_tx.providers.get().is_some_and(|providers| {
+                    providers.update(method, msg.params, &refresh_tx.inlay)
+                });
+                if accepted {
+                    json!({"jsonrpc":"2.0", "id":id, "result":null})
+                } else {
+                    json!({"jsonrpc":"2.0", "id":id, "error":{
+                        "code":-32602, "message":"Invalid or unsupported capability registration"
+                    }})
+                }
             }
             "workspace/workspaceFolders" => {
                 json!({"jsonrpc":"2.0", "id":id, "result":folders})
