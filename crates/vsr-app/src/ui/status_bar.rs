@@ -235,7 +235,20 @@ pub fn show(state: &mut VsrAppState, ui: &mut Ui) {
             _ => None,
         };
         if let Some(tip) = tooltip {
-            if item(&mut left, Some('\u{eba2}'), "", fg).on_hover_text(tip).clicked() {
+            let busy = matches!(server, LspServerState::Running { .. })
+                && state
+                    .active_doc()
+                    .and_then(|d| state.lsp_host.document_client(d.path.as_deref()?, d.language))
+                    .is_some_and(|client| client.has_background_work());
+            let label = if busy && left.available_width() > 425. { "Working…" } else { "" };
+            if item(&mut left, Some('\u{eba2}'), label, fg)
+                .on_hover_ui(|ui| {
+                    ui.label(tip);
+                    if busy {
+                        ui.label("The language server is loading the project. Results may be incomplete.");
+                    }
+                })
+                .clicked() {
                 state.panel_visible = true;
                 state.active_panel_tab = PanelTab::Output;
             }

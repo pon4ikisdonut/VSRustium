@@ -307,6 +307,59 @@ fn inlay_retries_index_changes_without_an_edit_but_never_polls_permanent_errors(
 }
 
 #[test]
+fn inlay_empty_during_indexing_refreshes_once_when_the_server_becomes_idle() {
+    let (_temp, mut state, a, _) = workspace();
+    let ctx = egui::Context::default();
+    let client = attach_mock_server(&mut state, &a, "inlay-status");
+    let runtime = Arc::clone(&state.runtime);
+    let notify = |params| {
+        runtime
+            .block_on(client.request("test/serverStatus", params, Duration::from_secs(3)))
+            .unwrap()
+    };
+    let busy = json!({"health":"ok","quiescent":false});
+    let ready = json!({"health":"ok","quiescent":true,"message":null});
+    assert_eq!(notify(busy.clone()), json!(0));
+    assert!(client.has_background_work());
+    wait_until(|| {
+        assert!(poll(&mut state, &ctx, 0..1, true).at(0).is_none());
+        notify(busy.clone()) == json!(1)
+    });
+    // Let the response reach the viewport cache. Idle editors must never
+    // poll a server merely because an answer had no annotations.
+    for _ in 0..12 {
+        assert!(poll(&mut state, &ctx, 0..1, true).at(0).is_none());
+        std::thread::sleep(Duration::from_millis(40));
+    }
+    for invalid in [
+        json!({"quiescent":true}),
+        json!({"health":"invalid","quiescent":true}),
+        json!({"health":"ok","quiescent":"false"}),
+        json!(["ok", true]),
+    ] {
+        assert_eq!(notify(invalid), json!(1));
+        assert_eq!(client.inlay_revision(), 0);
+    }
+    assert_eq!(notify(ready.clone()), json!(1));
+    assert!(!client.has_background_work());
+    assert_eq!(client.inlay_revision(), 1);
+    assert_eq!(notify(ready.clone()), json!(1));
+    assert_eq!(client.inlay_revision(), 1);
+    wait_until(|| {
+        poll(&mut state, &ctx, 0..1, true).at(0).is_some_and(|row| row.text == "hello: New")
+    });
+    assert_eq!(notify(ready), json!(2));
+    assert_eq!(client.inlay_revision(), 1);
+    assert_eq!(notify(busy), json!(2));
+    assert!(client.has_background_work());
+    assert_eq!(notify(json!({"health":"error","quiescent":true})), json!(2));
+    assert!(!client.has_background_work());
+    assert_eq!(client.inlay_revision(), 1);
+    assert_eq!(state.active_doc().unwrap().buffer.text(), "hello");
+    state.lsp_host.shutdown_all();
+}
+
+#[test]
 fn inlay_cold_server_ignores_late_reply_and_refreshes_without_an_edit() {
     check_cold_start("inlay-cold", 2);
 }
@@ -465,9 +518,13 @@ fn live_rust_analyzer_inlay_type_and_parameter_hints() {
     });
     let client = state.lsp_host.document_client(&file, LanguageId::Rust).unwrap();
     assert!(client.supports_inlay_hints_for_file(LanguageId::Rust));
-    let deadline = Instant::now() + Duration::from_secs(30);
+    // Loading a cold Rust sysroot can outlast the first inlay request by
+    // many seconds. Grant extra time only for observed background work.
+    let started = Instant::now();
+    let mut loading = false;
     loop {
         let hints = poll(&mut state, &ctx, 0..5, true);
+        loading |= client.has_background_work();
         if hints
             .at(2)
             .is_some_and(|row| row.text.contains("count: i32") && row.text.contains("width: 42"))
@@ -475,10 +532,11 @@ fn live_rust_analyzer_inlay_type_and_parameter_hints() {
             break;
         }
         assert!(
-            Instant::now() < deadline,
-            "rust-analyzer hints: {hints:?}, status: {:?}, revision: {}",
+            started.elapsed() < Duration::from_secs(if loading { 90 } else { 30 }),
+            "rust-analyzer hints: {hints:?}, status: {:?}, revision: {}, busy: {}, saw loading: {loading}",
             client.status(),
-            client.inlay_revision()
+            client.inlay_revision(),
+            client.has_background_work()
         );
         std::thread::sleep(Duration::from_millis(20));
     }

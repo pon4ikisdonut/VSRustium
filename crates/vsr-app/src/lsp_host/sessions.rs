@@ -332,6 +332,8 @@ while True:
             send(id=msg['id'], result=dict(capabilities=dict(textDocumentSync=2)))
             continue
         if mode.startswith('inlay'):
+            if mode == 'inlay-status':
+                assert caps['experimental']['serverStatusNotification'] is True
             assert caps['general']['staleRequestSupport'] == dict(
                 cancel=False, retryOnContentModified=['textDocument/inlayHint'])
             assert caps['workspace']['inlayHint']['refreshSupport']
@@ -375,7 +377,7 @@ while True:
             send(id=msg['id'], result=[dict(position=end, kind=1, label=': Late')])
         elif mode == 'inlay-busy' or (mode in ('inlay-reload', 'inlay-mixed') and count <= 3):
             send(id=msg['id'], error=dict(code=-32801, message='content modified'))
-        elif mode == 'inlay-empty':
+        elif mode == 'inlay-empty' or (mode == 'inlay-status' and count == 1):
             send(id=msg['id'], result=[])
         elif mode == 'inlay-invalid':
             send(id=msg['id'], error=dict(code=-32602, message='invalid parameters'))
@@ -390,6 +392,9 @@ while True:
                 dict(position=dict(line=0,character=2), kind=2, label='crlf'),
                 dict(position=dict(line=1,character=4), kind=2, label='width:'),
             ])
+    elif method == 'test/serverStatus':
+        send(method='experimental/serverStatus', params=msg['params'])
+        send(id=msg['id'], result=count)
     elif method == 'test/inlayCapability':
         send(id=msg['id'], **msg['params'])
     elif method == 'test/inlayRelease':

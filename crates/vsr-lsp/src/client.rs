@@ -48,6 +48,39 @@ struct Refresh {
     semantic: watch::Sender<u64>,
     inlay: watch::Sender<u64>,
     providers: Arc<OnceLock<inlay::Providers>>,
+    busy: watch::Sender<bool>,
+}
+
+impl Refresh {
+    // rust-analyzer may return an empty first result while loading the
+    // project. A busy -> idle transition is a reason to check again even
+    // if the server doesn't issue an explicit inlayHint/refresh request.
+    fn server_status(&self, params: Option<&serde_json::value::RawValue>) {
+        #[derive(serde::Deserialize)]
+        struct Status<'a> {
+            health: &'a str,
+            quiescent: bool,
+        }
+        let Some(raw) = params.map(|v| v.get()).filter(|v| v.len() <= 32768 && v.starts_with('{'))
+        else {
+            return;
+        };
+        let Ok(status) = serde_json::from_str::<Status<'_>>(raw) else { return };
+        if !matches!(status.health, "ok" | "warning" | "error") {
+            return;
+        }
+        let working = !status.quiescent;
+        let changed = self.busy.send_if_modified(|busy| {
+            if *busy == working {
+                return false;
+            }
+            *busy = working;
+            true
+        });
+        if changed && status.quiescent && status.health != "error" {
+            self.inlay.send_modify(|revision| *revision = revision.wrapping_add(1));
+        }
+    }
 }
 
 const STATUS_STARTING: u8 = 0;
@@ -100,6 +133,7 @@ pub struct LspClient {
     semantic_refresh: watch::Receiver<u64>,
     inlay_providers: Arc<OnceLock<inlay::Providers>>,
     inlay_refresh: watch::Receiver<u64>,
+    background_work: watch::Receiver<bool>,
     writer_tx: Mutex<Option<mpsc::Sender<WriterCmd>>>,
     pending: PendingMap,
     diagnostics_rx: watch::Receiver<DiagnosticsMap>,
@@ -195,7 +229,8 @@ impl LspClient {
         let (semantic, semantic_refresh) = watch::channel(0);
         let (inlay, inlay_refresh) = watch::channel(0);
         let inlay_providers = Arc::new(OnceLock::new());
-        let refresh_tx = Refresh { semantic, inlay, providers: Arc::clone(&inlay_providers) };
+        let (busy, background_work) = watch::channel(false);
+        let refresh_tx = Refresh { semantic, inlay, providers: Arc::clone(&inlay_providers), busy };
         let (writer_tx, mut writer_rx) = mpsc::channel::<WriterCmd>(WRITER_QUEUE_DEPTH);
 
         let (replies, mut reply_rx) = mpsc::channel::<Vec<u8>>(WRITER_QUEUE_DEPTH);
@@ -324,6 +359,7 @@ impl LspClient {
             semantic_refresh,
             inlay_providers,
             inlay_refresh,
+            background_work,
             writer_tx: Mutex::new(Some(writer_tx)),
             pending,
             diagnostics_rx,
@@ -356,6 +392,17 @@ impl LspClient {
     #[must_use]
     pub fn status(&self) -> LspStatus {
         decode_status(self.status.load(Ordering::Acquire))
+    }
+
+    /// Background work reported by the server, independent of transport readiness.
+    #[must_use]
+    pub fn background_work_receiver(&self) -> watch::Receiver<bool> {
+        self.background_work.clone()
+    }
+
+    #[must_use]
+    pub fn has_background_work(&self) -> bool {
+        self.status() == LspStatus::Ready && *self.background_work.borrow()
     }
 
     /// True only when the initialized server explicitly supports multiple roots.
@@ -417,6 +464,7 @@ impl LspClient {
             "processId": std::process::id(),
             "rootUri": self.root_uri,
             "capabilities": {
+                "experimental": { "serverStatusNotification": true },
                 "general": {
                     "positionEncodings": ["utf-16"],
                     "staleRequestSupport": {
@@ -440,7 +488,6 @@ impl LspClient {
                     },
                     "hover": { "contentFormat": ["markdown", "plaintext"] },
                     "completion": { "completionItem": { "snippetSupport": false } },
-                    "definition": { "linkSupport": true },
                     "publishDiagnostics": { "relatedInformation": false }
                 }
             }
@@ -1111,7 +1158,9 @@ async fn handle_incoming_message(
         return Ok(());
     }
 
-    if method == "textDocument/publishDiagnostics" {
+    if method == "experimental/serverStatus" {
+        refresh_tx.server_status(msg.params);
+    } else if method == "textDocument/publishDiagnostics" {
         if let Some(params_val) = msg.params {
             match serde_json::from_str::<PublishDiagnosticsParams>(params_val.get()) {
                 Ok(params) => {

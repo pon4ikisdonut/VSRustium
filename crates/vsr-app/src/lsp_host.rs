@@ -350,6 +350,7 @@ impl LspHost {
             let mut diagnostics = client.diagnostics_receiver();
             let mut refresh = client.semantic_refresh_receiver();
             let mut inlay_refresh = client.inlay_refresh_receiver();
+            let mut work = client.background_work_receiver();
             send(AsyncMessage::LspClientReady { session: session.clone(), server_name, client });
             loop {
                 tokio::select! {
@@ -357,6 +358,12 @@ impl LspHost {
                         if changed.is_err() { break; }
                     }
                     changed = refresh.changed() => {
+                        if changed.is_err() { break; }
+                        if session.token.strong_count() == 0 { return; }
+                        if let Some(cb) = repaint.get() { cb(); }
+                        continue;
+                    }
+                    changed = work.changed() => {
                         if changed.is_err() { break; }
                         if session.token.strong_count() == 0 { return; }
                         if let Some(cb) = repaint.get() { cb(); }
