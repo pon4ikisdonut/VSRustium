@@ -29,6 +29,87 @@ fn registration(language: &str) -> serde_json::Value {
 }
 
 #[test]
+fn inlay_pattern_registration_for_an_inactive_document_never_leaks_across_tabs() {
+    let (_temp, mut state, a, _) = workspace();
+    let client = attach_mock_server(&mut state, &a, "inlay-dynamic");
+    let runtime = Arc::clone(&state.runtime);
+    let ctx = egui::Context::default();
+    let first = a.join("test.txt");
+    let second = a.join("pick 日.txt");
+    fs::write(&second, "hello").unwrap();
+    let first_tab = state.open_file(&first).unwrap();
+    let second_tab = state.open_file(&second).unwrap();
+    state.select_tab(first_tab);
+    let call = |method, params| {
+        runtime.block_on(client.request(method, params, Duration::from_secs(3))).unwrap()
+    };
+    let update = |params| {
+        let response = call("test/inlayCapability", params);
+        assert_eq!(response.get("result"), Some(&serde_json::Value::Null), "{response}");
+    };
+    let register = |pattern: &str| {
+        let mut request = registration("plaintext");
+        request["params"]["registrations"][0]["registerOptions"]["documentSelector"] = json!([
+            {"language":"rust","pattern":"**/test.txt"},
+            {"language":"plaintext","scheme":"file","pattern":pattern}
+        ]);
+        update(request);
+    };
+    let remove = || {
+        update(json!({"method":"client/unregisterCapability","params":{
+            "unregisterations":[{"id":"plaintext","method":"textDocument/inlayHint"}]
+        }}))
+    };
+    let active = |path: &Path| {
+        client.supports_inlay_hints_for_uri(&path_to_file_uri(path), LanguageId::PlainText)
+    };
+    register("**/pick ?.txt");
+    assert!(!active(&first) && active(&second));
+    assert!(!client.supports_inlay_hints_for_file(LanguageId::PlainText));
+    let range = vsr_lsp::LspRange {
+        start: vsr_lsp::LspPosition { line: 0, character: 0 },
+        end: vsr_lsp::LspPosition { line: 0, character: 5 },
+    };
+    for uri in [
+        path_to_file_uri(&first),
+        "file://host/pick%20a.txt".into(),
+        "untitled:pick%20a.txt".into(),
+    ] {
+        assert!(matches!(
+            runtime.block_on(client.inlay_hints_for_file(&uri, LanguageId::PlainText, range)),
+            Err(vsr_lsp::LspError::Protocol(_))
+        ));
+    }
+    assert!(poll(&mut state, &ctx, 0..1, true).at(0).is_none());
+    std::thread::sleep(Duration::from_millis(320));
+    assert!(poll(&mut state, &ctx, 0..1, true).at(0).is_none());
+    assert_eq!(call("test/count", json!({})), json!(0));
+    state.select_tab(second_tab);
+    wait_until(|| {
+        assert!(poll(&mut state, &ctx, 0..1, true).at(0).is_none());
+        call("test/count", json!({})) == json!(1)
+    });
+    remove();
+    register("**/test.txt");
+    assert!(active(&first) && !active(&second));
+    assert_eq!(call("test/inlayRelease", json!({})), json!(1));
+    assert!(poll(&mut state, &ctx, 0..1, true).at(0).is_none());
+    remove();
+    register("**/pick *.{txt,log}");
+    wait_until(|| {
+        let hints = poll(&mut state, &ctx, 0..1, true);
+        let Some(row) = hints.at(0) else { return false };
+        assert_eq!(row.text, "hello: New");
+        true
+    });
+    remove();
+    assert!(poll(&mut state, &ctx, 0..1, true).at(0).is_none());
+    assert_eq!(call("test/count", json!({})), json!(2));
+    assert_eq!(client.inlay_revision(), 6);
+    state.lsp_host.shutdown_all();
+}
+
+#[test]
 fn inlay_dynamic_registration_filters_files_and_discards_late_results_after_id_reuse() {
     let (_temp, mut state, a, _) = workspace();
     let client = attach_mock_server(&mut state, &a, "inlay-dynamic");
@@ -172,7 +253,7 @@ fn inlay_dynamic_capabilities_cannot_override_encoding_or_a_static_provider() {
         };
         let mut invalid = registration("plaintext");
         invalid["params"]["registrations"][0]["registerOptions"]["documentSelector"] =
-            json!([{"language":"plaintext","pattern":"**/test.txt"}]);
+            json!([{"language":"plaintext","pattern":"**/../test.txt"}]);
         assert_eq!(update(invalid)["error"]["code"], -32602);
         assert_eq!(client.inlay_revision(), 0);
         let response = update(registration("plaintext"));

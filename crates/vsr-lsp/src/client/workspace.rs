@@ -27,7 +27,7 @@ fn plain_path(path: &str) -> bool {
 
 /// Decode exactly once. Encoded path separators, malformed escapes, lossy
 /// UTF-8 and authorities must not change the meaning of a file reference.
-fn decode(uri: &str) -> Option<PathBuf> {
+pub(super) fn decode_file_path(uri: &str) -> Option<String> {
     let raw = uri.strip_prefix("file://")?;
     if !raw.starts_with('/') || raw.contains(['?', '#']) {
         return None;
@@ -47,7 +47,11 @@ fn decode(uri: &str) -> Option<PathBuf> {
         }
         out.push(decoded);
     }
-    let path = String::from_utf8(out).ok()?;
+    String::from_utf8(out).ok()
+}
+
+fn decode(uri: &str) -> Option<PathBuf> {
+    let path = decode_file_path(uri)?;
     plain_path(&path).then(|| PathBuf::from(path))
 }
 

@@ -1,6 +1,7 @@
 //! Read-only inlay hints. Keep only plain text, kind and UTF-16 position.
 use super::{json, watch, Duration, LanguageId, LspClient, LspError, LspPosition, LspRange, Value};
 
+mod pattern;
 mod providers;
 pub(super) use providers::Providers;
 
@@ -93,16 +94,31 @@ fn decode(value: &Value, range: LspRange) -> Result<Vec<Hint>, LspError> {
 }
 
 impl LspClient {
-    /// True for file providers that require no explicit language match.
+    /// True for providers requiring neither a language nor a path match.
     #[must_use]
     pub fn supports_inlay_hints(&self) -> bool {
         self.inlay_providers.get().is_some_and(|p| p.matches(None))
     }
 
-    /// Use the same language as didOpen, not a guess from the filename.
+    /// Language-only check. Path-restricted providers need a concrete URI.
     #[must_use]
     pub fn supports_inlay_hints_for_file(&self, language: LanguageId) -> bool {
         self.inlay_providers.get().is_some_and(|p| p.matches(Some(language.as_str())))
+    }
+
+    /// Check the exact file and language sent by didOpen. Matching is
+    /// lexical and never probes the path or expands a server-supplied glob.
+    #[must_use]
+    pub fn supports_inlay_hints_for_uri(&self, uri: &str, language: LanguageId) -> bool {
+        self.matches_inlay_document(uri, Some(language.as_str()))
+    }
+
+    fn matches_inlay_document(&self, uri: &str, language: Option<&str>) -> bool {
+        let Some(providers) = self.inlay_providers.get() else { return false };
+        let Some(path) = pattern::local_path(uri) else { return false };
+        // A mapped server receives a translated path. Never match its
+        // pattern against a host path that the server does not see.
+        providers.matches_file(language, self.workspace.is_none().then_some(path.as_str()))
     }
 
     #[must_use]
@@ -135,8 +151,7 @@ impl LspClient {
         range: LspRange,
     ) -> Result<Vec<Hint>, LspError> {
         let revision = self.inlay_revision();
-        if !uri.starts_with("file:")
-            || !self.inlay_providers.get().is_some_and(|p| p.matches(language))
+        if !self.matches_inlay_document(uri, language)
             || position(range.start) >= position(range.end)
         {
             return Err(LspError::Protocol(

@@ -250,10 +250,6 @@ impl LspHost {
         };
         let refresh = client.inlay_revision();
         let language = doc.language;
-        if !client.supports_inlay_hints_for_file(language) {
-            self.inlay.clear();
-            return empty;
-        }
         let now = Instant::now();
         self.inlay.current.take_if(|e| {
             e.id != doc.id
@@ -267,6 +263,11 @@ impl LspHost {
         });
         if self.inlay.current.is_none() {
             let Some(lines) = window(&doc.buffer, visible) else { return empty };
+            // Remember a negative selector match too. Register, unregister
+            // and refresh all advance the revision in the cache key.
+            let supported = path.is_absolute()
+                && path.to_str().is_some_and(|s| cfg!(windows) || !s.contains('\\'))
+                && client.supports_inlay_hints_for_uri(&path_to_file_uri(path), language);
             self.inlay.current = Some(Entry {
                 id: doc.id,
                 version: doc.version,
@@ -276,7 +277,11 @@ impl LspHost {
                 refresh,
                 lines,
                 retries: Retries::default(),
-                phase: Phase::Waiting(now + DEBOUNCE),
+                phase: if supported {
+                    Phase::Waiting(now + DEBOUNCE)
+                } else {
+                    Phase::Done(Hints::default())
+                },
             });
         }
         let Some(entry) = &mut self.inlay.current else { return empty };

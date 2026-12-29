@@ -1,5 +1,6 @@
 //! A registration belongs to one initialized server. Only local file
 //! documents already routed to this server can request hints.
+use super::pattern::Pattern;
 use serde::{Deserialize, Deserializer};
 use serde_json::{value::RawValue, Value};
 use std::{collections::BTreeMap, sync::RwLock};
@@ -29,12 +30,19 @@ struct Filter {
     language: Option<String>,
     #[serde(default, deserialize_with = "present")]
     scheme: Option<String>,
+    #[serde(default, deserialize_with = "present")]
+    pattern: Option<String>,
+}
+
+struct FileFilter {
+    language: Option<String>,
+    pattern: Option<Pattern>,
 }
 
 #[derive(Default)]
 struct Selector {
     // An empty list means all files in this client's document scope.
-    languages: Vec<String>,
+    files: Vec<FileFilter>,
 }
 
 impl Selector {
@@ -50,34 +58,46 @@ impl Selector {
         if !(1..=MAX_FILTERS).contains(&filters.len()) {
             return None;
         }
-        let mut languages = Vec::new();
-        let mut all = false;
+        let mut files = Vec::new();
         for filter in filters {
-            let Filter { language, scheme } = filter?;
-            if scheme.as_deref().is_some_and(|s| s != "file") {
+            let Filter { language, scheme, pattern } = filter?;
+            if language.is_none() && scheme.is_none() && pattern.is_none() {
                 return None;
             }
-            match language {
-                Some(id) => {
-                    if !(1..=64).contains(&id.len())
-                        || !id.bytes().all(|b| b.is_ascii_alphanumeric() || b"-_.+".contains(&b))
-                    {
-                        return None;
-                    }
-                    languages.push(id);
-                }
-                None if scheme.is_some() => all = true,
-                _ => return None,
+            if language.as_ref().is_some_and(|id| {
+                !(1..=64).contains(&id.len())
+                    || !id.bytes().all(|b| b.is_ascii_alphanumeric() || b"-_.+".contains(&b))
+            }) {
+                return None;
             }
+            let pattern = match pattern {
+                Some(text) => Some(Pattern::parse(&text)?),
+                None => None,
+            };
+            if let Some(s) = scheme {
+                if !(1..=64).contains(&s.len())
+                    || !s.as_bytes()[0].is_ascii_alphabetic()
+                    || !s.bytes().all(|b| b.is_ascii_alphanumeric() || b"+.-".contains(&b))
+                {
+                    return None;
+                }
+                // Other schemes cannot match any local file. They must not
+                // turn into unconstrained alternatives in a mixed selector.
+                if s != "file" {
+                    continue;
+                }
+            }
+            files.push(FileFilter { language, pattern });
         }
-        if all {
-            languages.clear();
-        }
-        Some(Self { languages })
+        (!files.is_empty()).then_some(Self { files })
     }
 
-    fn matches(&self, language: Option<&str>) -> bool {
-        self.languages.is_empty() || self.languages.iter().any(|id| Some(id.as_str()) == language)
+    fn matches(&self, language: Option<&str>, path: Option<&str>, budget: &mut usize) -> bool {
+        self.files.is_empty()
+            || self.files.iter().any(|f| {
+                f.language.as_deref().is_none_or(|id| Some(id) == language)
+                    && f.pattern.as_ref().is_none_or(|p| path.is_some_and(|s| p.matches(s, budget)))
+            })
     }
 }
 
@@ -192,8 +212,14 @@ impl Providers {
     }
 
     pub(super) fn matches(&self, language: Option<&str>) -> bool {
-        self.anonymous.as_ref().is_some_and(|s| s.matches(language))
-            || self.named.read().is_ok_and(|map| map.values().any(|s| s.matches(language)))
+        self.matches_file(language, None)
+    }
+
+    pub(super) fn matches_file(&self, language: Option<&str>, path: Option<&str>) -> bool {
+        let mut budget = 128 * 1024;
+        let mut matches = |s: &Selector| s.matches(language, path, &mut budget);
+        self.anonymous.as_ref().is_some_and(&mut matches)
+            || self.named.read().is_ok_and(|map| map.values().any(matches))
     }
 
     pub(in crate::client) fn update(
@@ -241,7 +267,11 @@ mod tests {
             r#"[["rust","file"]]"#,
             r#"[{"scheme":"file","language":null}]"#,
             r#"[{"language":"rust","language":"plaintext"}]"#,
-            r#"[{"scheme":"file"},{"language":"rust","pattern":"**/a.rs"}]"#,
+            r#"[{"scheme":"file"},{"language":"rust","pattern":"**/a[.rs"}]"#,
+            r#"[{"language":"rust","pattern":null}]"#,
+            r#"[{"language":"rust","pattern":{"baseUri":"file:///a","pattern":"**"}}]"#,
+            r#"[{"scheme":"file","pattern":"**","pattern":"**/a.rs"}]"#,
+            r#"[{"scheme":"file"},{"scheme":"*"}]"#,
             r#"[{"language":"rust","notebook":"jupyter"}]"#,
             r#"[{"language":"*"}]"#,
             r#"[{"scheme":"untitled"}]"#,
@@ -249,7 +279,7 @@ mod tests {
             assert!(Selector::parse(raw).is_none(), "{raw}");
         }
         let all = Selector::parse(r#"[{"scheme":"file"}]"#).expect("all files");
-        assert!(all.matches(Some("rust")) && all.matches(None));
+        assert!(all.matches(Some("rust"), None, &mut 0) && all.matches(None, None, &mut 0));
         let fixed = Providers::new(&json!({"capabilities":{"inlayHintProvider":{
             "documentSelector":[{"language":"typescriptreact"},{"language":"rust","scheme":"file"}]
         }}}));
@@ -257,6 +287,47 @@ mod tests {
         assert!(!fixed.matches(None) && !fixed.matches(Some("typescript")));
         let many = vec![json!({"language":"rust"}); MAX_FILTERS + 1];
         assert!(Selector::parse(&json!(many).to_string()).is_none());
+    }
+
+    #[test]
+    fn inlay_static_and_dynamic_filters_match_whole_alternatives() {
+        let selector = json!([
+            {"language":"rust","scheme":"file","pattern":"**/src/**/*.rs"},
+            {"language":"python","pattern":"**/*.py"},
+            {"scheme":"untitled","language":"rust"},
+            {"pattern":"**/special.txt"}
+        ]);
+        let fixed = Providers::new(&json!({"capabilities":{"inlayHintProvider":{
+            "documentSelector":selector
+        }}}));
+        let dynamic = Providers::default();
+        let (refresh, revision) = watch::channel(0);
+        let register = |items: Value| {
+            let raw = to_raw_value(&json!({"registrations":items})).unwrap();
+            dynamic.update("client/registerCapability", Some(&raw), &refresh)
+        };
+        assert!(!register(json!([
+            add("ok", selector.clone()),
+            add(
+                "bad",
+                json!([
+                    {"scheme":"file"}, {"pattern":"**/a[bc]"}
+                ])
+            )
+        ])));
+        assert_eq!(*revision.borrow(), 0);
+        assert!(register(json!([add("ok", selector)])));
+        for p in [&fixed, &dynamic] {
+            assert!(!p.matches(Some("rust")) && !p.matches(None));
+            let permit = |lang, path| p.matches_file(lang, Some(path));
+            assert!(permit(Some("rust"), "/work/src/a.rs"));
+            assert!(!permit(Some("rust"), "/work/test/a.rs"));
+            assert!(!permit(Some("rust"), "/work/src/a.py"));
+            assert!(!permit(Some("python"), "/work/src/a.rs"));
+            assert!(permit(Some("python"), "/work/src/a.py"));
+            assert!(permit(None, "/work/special.txt"));
+            assert!(!permit(None, "/work/src/a.rs"));
+        }
     }
 
     #[test]
