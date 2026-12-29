@@ -3,7 +3,7 @@
 mod package;
 use anyhow::{ensure, Context, Result};
 use ed25519_dalek::{Signature, VerifyingKey};
-pub use package::{verify_update_asset, VerifiedPackage};
+pub use package::{verify_update_asset, UpdateTarget, VerifiedPackage};
 use semver::Version;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};

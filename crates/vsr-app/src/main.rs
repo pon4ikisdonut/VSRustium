@@ -14,6 +14,7 @@ use cli::{Goto, HELP};
 enum Verification {
     Release(PathBuf),
     Asset(PathBuf),
+    Package(PathBuf, vsr_app::UpdateTarget),
 }
 
 #[derive(Debug, Default)]
@@ -66,6 +67,26 @@ impl Options {
                         ensure!(!value.as_encoded_bytes().starts_with(b"-"), Goto::USAGE);
                     }
                     options.goto = Some(Goto::parse(&value)?);
+                }
+                Some("--verify-update-package") => {
+                    const USAGE: &str =
+                        "Use --verify-update-package DIRECTORY CHANNEL RUNTIME on its own";
+                    let path = args.next().context(USAGE)?;
+                    let channel = args.next().context(USAGE)?;
+                    let runtime = args.next().context(USAGE)?;
+                    ensure!(
+                        first
+                            && !path.is_empty()
+                            && !path.as_encoded_bytes().starts_with(b"-")
+                            && args.next().is_none(),
+                        USAGE
+                    );
+                    let target = vsr_app::UpdateTarget::parse(
+                        channel.to_str().context(USAGE)?,
+                        runtime.to_str().context(USAGE)?,
+                    )?;
+                    options.verify_update = Some(Verification::Package(path.into(), target));
+                    return Ok(options);
                 }
                 Some(flag @ ("--verify-update" | "--verify-update-asset")) => {
                     let path = args.next().with_context(|| format!("{flag} requires a path"))?;
@@ -138,12 +159,21 @@ fn main() -> anyhow::Result<()> {
             }
             Verification::Asset(path) => {
                 let p = vsr_app::verify_update_asset(&path)?;
-                println!(
-                    "Verified {} ({} bytes) for VSRustium {} at commit {}.",
-                    p.name, p.size, p.version, p.commit
-                );
-                println!("SHA-256 {}", p.sha256);
+                print_package(&p);
                 println!("Package {} requires {}. Check runtime and package manager compatibility separately. No files installed.", p.kind, p.runtime);
+            }
+            Verification::Package(dir, target) => {
+                let p = target.verify_package(&dir)?;
+                print_package(&p);
+                println!(
+                    "Channel {} for {} {}. Declared {} meets the signed minimum {}.",
+                    p.kind,
+                    std::env::consts::OS,
+                    std::env::consts::ARCH,
+                    target.declared_runtime(),
+                    p.runtime
+                );
+                println!("Host libraries, dependencies and installation ownership were not checked. No files installed.");
             }
         }
         return Ok(());
@@ -232,6 +262,14 @@ fn main() -> anyhow::Result<()> {
     .map_err(|err| anyhow::anyhow!("eframe error: {err}"))
 }
 
+fn print_package(p: &vsr_app::VerifiedPackage) {
+    println!(
+        "Verified {} ({} bytes) for VSRustium {} at commit {}.",
+        p.name, p.size, p.version, p.commit
+    );
+    println!("SHA-256 {}", p.sha256);
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -246,6 +284,7 @@ mod tests {
         for flag in [
             "--verify-update DIRECTORY",
             "--verify-update-asset FILE",
+            "--verify-update-package DIRECTORY CHANNEL RUNTIME",
             "--goto",
             "--profile",
             "--smoke-test",
@@ -291,6 +330,39 @@ mod tests {
         ] {
             assert!(parse(args).is_err(), "{args:?}");
         }
+    }
+
+    #[test]
+    fn update_package_requires_an_explicit_channel_and_runtime_only() -> anyhow::Result<()> {
+        let flag = "--verify-update-package";
+        let path = "Downloads/Release Ω";
+        let options = parse(&[flag, path, "deb", "glibc-2.36"])?;
+        assert_eq!(
+            options.verify_update,
+            Some(Verification::Package(
+                path.into(),
+                vsr_app::UpdateTarget::parse("deb", "glibc-2.36")?
+            ))
+        );
+        assert!(options.profile.is_none() && options.initial_path.is_none());
+        for args in [
+            &[flag][..],
+            &[flag, path],
+            &[flag, path, "deb"],
+            &[flag, path, "deb", "macos-11.0"],
+            &[flag, path, "--version", "glibc-2.36"],
+            &[flag, path, "deb", "--help"],
+            &[flag, "--profile", "deb", "glibc-2.36"],
+            &[flag, "", "deb", "glibc-2.36"],
+            &[flag, path, "deb", "glibc-2.36", "--"],
+            &[flag, path, "deb", "glibc-2.36", "--verify-update", path],
+            &["--profile=Work", flag, path, "deb", "glibc-2.36"],
+            &["--smoke-test", flag, path, "deb", "glibc-2.36"],
+        ] {
+            assert!(parse(args).is_err(), "{args:?}");
+        }
+        assert_eq!(parse(&["--", flag])?.initial_path, Some(flag.into()));
+        Ok(())
     }
 
     #[test]

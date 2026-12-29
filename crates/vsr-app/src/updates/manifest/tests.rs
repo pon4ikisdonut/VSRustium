@@ -1,4 +1,5 @@
 use super::*;
+use crate::updates::policy::Platform;
 
 #[test]
 fn key_must_be_independent_and_well_formed() {
@@ -18,8 +19,7 @@ fn canonical(value: &Manifest) -> Vec<u8> {
     bytes
 }
 
-#[test]
-fn schema_requires_exact_targets_and_a_new_stable_version() -> Result<()> {
+fn legacy_catalog() -> Result<Vec<u8>> {
     let mut bytes = serde_json::to_vec(&serde_json::json!({
         "assets": [
             {"arch":"x86_64","kind":"portable-zip","name":"vsrustium-0.2.0-windows-x86_64.zip","platform":"windows","runtime":"windows-10","sha256":"1".repeat(64),"size":123},
@@ -31,6 +31,24 @@ fn schema_requires_exact_targets_and_a_new_stable_version() -> Result<()> {
         "checksums_sha256":"a".repeat(64),"commit":"b".repeat(40),"schema":1,"version":"0.2.0"
     }))?;
     bytes.push(b'\n');
+    Ok(bytes)
+}
+
+fn mac_asset(arch: &str) -> Asset {
+    Asset {
+        arch: arch.into(),
+        kind: "app-zip".into(),
+        name: format!("vsrustium-0.2.3-macos-{arch}.zip"),
+        platform: "macos".into(),
+        runtime: "macos-11.0".into(),
+        sha256: "6".repeat(64),
+        size: 345,
+    }
+}
+
+#[test]
+fn schema_requires_exact_targets_and_a_new_stable_version() -> Result<()> {
+    let bytes = legacy_catalog()?;
     let installed = "0.1.6";
     let expected = parse(&bytes, installed)?;
     assert_eq!(canonical(&expected), bytes);
@@ -63,15 +81,7 @@ fn schema_requires_exact_targets_and_a_new_stable_version() -> Result<()> {
     m.schema = 2;
     for arch in ["arm64", "x86_64"] {
         assert!(parse(&canonical(&m), installed).is_err());
-        m.assets.push(Asset {
-            arch: arch.into(),
-            kind: "app-zip".into(),
-            name: format!("vsrustium-0.2.3-macos-{arch}.zip"),
-            platform: "macos".into(),
-            runtime: "macos-11.0".into(),
-            sha256: "6".repeat(64),
-            size: 345,
-        });
+        m.assets.push(mac_asset(arch));
     }
     let complete = canonical(&m);
     parse(&complete, installed)?;
@@ -91,6 +101,70 @@ fn schema_requires_exact_targets_and_a_new_stable_version() -> Result<()> {
         assert!(parse(&canonical(&m), installed).is_err());
     }
     Ok(())
+}
+
+#[test]
+fn update_channel_selects_one_build_and_compares_runtime_numerically() -> Result<()> {
+    let legacy = legacy_catalog()?;
+    let catalog = || parse(&legacy, "0.1.6").map(|m| m.assets);
+    for channel in ["standalone", "deb", "arch", "appimage"] {
+        for version in ["glibc-2.36", "glibc-2.37", "glibc-2.100"] {
+            let target = UpdateTarget::parse(channel, version)?;
+            assert_eq!(target.select(catalog()?, Platform::Linux)?.kind, channel);
+            assert!(target.select(catalog()?, Platform::Windows).is_err());
+            assert!(target.select(catalog()?, Platform::Source).is_err());
+        }
+        for version in ["glibc-2.9", "glibc-2.35", "glibc-1.99"] {
+            assert!(UpdateTarget::parse(channel, version)?
+                .select(catalog()?, Platform::Linux)
+                .is_err());
+        }
+    }
+    let windows = |version| {
+        UpdateTarget::parse("portable-zip", version)?.select(catalog()?, Platform::Windows)
+    };
+    assert!(windows("windows-9").is_err());
+    assert_eq!(windows("windows-10")?.kind, "portable-zip");
+    assert_eq!(windows("windows-11")?.runtime, "windows-10");
+
+    let apple = UpdateTarget::parse("app-zip", "macos-11.0")?;
+    assert!(apple.select(catalog()?, Platform::MacArm).is_err());
+    let both = || vec![mac_asset("arm64"), mac_asset("x86_64")];
+    assert_eq!(apple.select(both(), Platform::MacArm)?.arch, "arm64");
+    assert_eq!(apple.select(both(), Platform::MacIntel)?.arch, "x86_64");
+    assert!(apple.select(vec![mac_asset("arm64")], Platform::MacIntel).is_err());
+    assert!(apple.select(vec![mac_asset("arm64"), mac_asset("arm64")], Platform::MacArm).is_err());
+    assert!(UpdateTarget::parse("app-zip", "macos-10.15")?
+        .select(both(), Platform::MacIntel)
+        .is_err());
+    assert_eq!(
+        UpdateTarget::parse("app-zip", "macos-15.1")?.select(both(), Platform::MacArm)?.arch,
+        "arm64"
+    );
+    Ok(())
+}
+
+#[test]
+fn update_channel_rejects_unknown_and_ambiguous_runtime_claims() {
+    for (channel, runtime) in [
+        ("auto", "glibc-2.36"),
+        ("deb ", "glibc-2.36"),
+        ("../deb", "glibc-2.36"),
+        ("deb", "musl-2.36"),
+        ("arch", "linux-6.1"),
+        ("app-zip", "macos-11"),
+        ("app-zip", "windows-11"),
+        ("portable-zip", "windows-10.0"),
+        ("portable-zip", "windows-11\n"),
+        ("deb", "glibc-2.036"),
+        ("deb", "glibc-2.36.1"),
+        ("deb", "glibc-+2.36"),
+        ("deb", "glibc-2.65536"),
+        ("deb", "glibc-2."),
+        ("deb", "glibc-2.36-rc1"),
+    ] {
+        assert!(UpdateTarget::parse(channel, runtime).is_err(), "{channel} {runtime:?}");
+    }
 }
 
 // CI prepares a fresh, inert fixture with OpenSSL. A test key is never compiled
@@ -157,19 +231,19 @@ fn single_download_never_uses_an_adjacent_public_key() -> Result<()> {
     let dir = tempfile::tempdir()?;
     fs::write(dir.path().join("release-key.hex"), "0".repeat(64))?;
     fs::write(dir.path().join("vsr-app"), b"inert")?;
-    let error = package::verify(
-        &dir.path().join("vsr-app"),
-        "",
-        "0.1.6",
-        crate::updates::policy::Platform::Linux,
-    )
-    .unwrap_err();
+    let error =
+        package::verify(&dir.path().join("vsr-app"), "", "0.1.6", Platform::Linux).unwrap_err();
     assert!(error.to_string().contains("no enrolled"));
+    let target = UpdateTarget::parse("standalone", "glibc-2.36")?;
+    let error = target.verify_with(dir.path(), "", "0.1.6", Platform::Linux).unwrap_err();
+    assert!(error.to_string().contains("no enrolled"));
+    if PIN.trim().is_empty() {
+        assert!(target.verify_package(dir.path()).unwrap_err().to_string().contains("no enrolled"));
+    }
     Ok(())
 }
 
 fn check_single_download(source: &Path, pin: &str, installed: &str) -> Result<()> {
-    use crate::updates::policy::Platform;
     let manifest = authenticate(source, pin, installed)?;
     for item in &manifest.assets {
         let scratch = tempfile::tempdir()?;
@@ -187,6 +261,19 @@ fn check_single_download(source: &Path, pin: &str, installed: &str) -> Result<()
             _ => panic!("unrecognized test target"),
         };
         let report = package::verify(&path, pin, installed, target)?;
+        let channel = UpdateTarget::parse(&item.kind, &item.runtime)?;
+        let selected = channel.verify_with(&root, pin, installed, target)?;
+        assert_eq!(selected.name, item.name);
+        assert_eq!(selected.sha256, item.sha256);
+        assert!(channel.verify_with(&root, pin, &report.version, target).is_err());
+        assert!(channel.verify_package(&root).is_err());
+        if item.kind == "standalone" {
+            let deb = UpdateTarget::parse("deb", "glibc-2.36")?;
+            assert!(deb.verify_with(&root, pin, installed, target).is_err());
+            assert_eq!(deb.verify_with(source, pin, installed, target)?.kind, "deb");
+            let old = UpdateTarget::parse("standalone", "glibc-2.35")?;
+            assert!(old.verify_with(&root, pin, installed, target).is_err());
+        }
         assert_eq!(report.name, item.name);
         assert_eq!(report.version, manifest.version);
         assert_eq!(report.commit, manifest.commit);
@@ -206,6 +293,7 @@ fn check_single_download(source: &Path, pin: &str, installed: &str) -> Result<()
         ] {
             if platform != target {
                 assert!(package::verify(&path, pin, installed, platform).is_err());
+                assert!(channel.verify_with(&root, pin, installed, platform).is_err());
             }
         }
         let renamed = root.join("renamed");
@@ -219,10 +307,12 @@ fn check_single_download(source: &Path, pin: &str, installed: &str) -> Result<()
             changed[0] ^= 1;
             fs::write(root.join(name), changed)?;
             assert!(package::verify(&path, pin, installed, target).is_err());
+            assert!(channel.verify_with(&root, pin, installed, target).is_err());
             fs::write(root.join(name), &original[1..])?;
             assert!(package::verify(&path, pin, installed, target).is_err());
             fs::remove_file(root.join(name))?;
             assert!(package::verify(&path, pin, installed, target).is_err());
+            assert!(channel.verify_with(&root, pin, installed, target).is_err());
             fs::write(root.join(name), original)?;
         }
         #[cfg(unix)]
@@ -230,9 +320,11 @@ fn check_single_download(source: &Path, pin: &str, installed: &str) -> Result<()
             fs::remove_file(&path)?;
             std::os::unix::fs::symlink(&renamed, &path)?;
             assert!(package::verify(&path, pin, installed, target).is_err());
+            assert!(channel.verify_with(&root, pin, installed, target).is_err());
             fs::remove_file(&path)?;
             fs::hard_link(&renamed, &path)?;
             assert!(package::verify(&path, pin, installed, target).is_err());
+            assert!(channel.verify_with(&root, pin, installed, target).is_err());
         }
     }
     Ok(())

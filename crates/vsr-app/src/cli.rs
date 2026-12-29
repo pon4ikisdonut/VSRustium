@@ -13,6 +13,7 @@ Usage:
   vsr-app [--profile NAME] --smoke-test
   vsr-app --verify-update DIRECTORY
   vsr-app --verify-update-asset FILE
+  vsr-app --verify-update-package DIRECTORY CHANNEL RUNTIME
 
 Editor options:
   -g, --goto FILE:LINE[:COLUMN]  Open one existing file after session recovery.
@@ -28,11 +29,18 @@ Without a GUI:
       --verify-update DIRECTORY Verify a local release without installing it.
       --verify-update-asset FILE
                                 Verify one local release asset without installing it.
+      --verify-update-package DIRECTORY CHANNEL RUNTIME
+                                Verify one local package from the signed manifest for
+                                this build OS and architecture. No host probe or install.
+                                Windows: portable-zip with windows-MAJOR
+                                Linux: standalone, deb, arch or appimage with glibc-MAJOR.MINOR
+                                macOS: app-zip with macos-MAJOR.MINOR
 
 Examples:
   vsr-app -g src/main.rs:42:7
   vsr-app --profile Work --goto \"C:\\My Project\\notes.txt:12\"
   vsr-app -g -- -notes.txt:3
+  vsr-app --verify-update-package Downloads deb glibc-2.36
 ";
 
 #[derive(Debug)]

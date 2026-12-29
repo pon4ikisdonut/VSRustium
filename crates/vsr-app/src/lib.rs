@@ -38,7 +38,7 @@ mod updates;
 pub use app::VsrApp;
 pub use log_buffer::{LogBuffer, LogEntry, LogLevel, OutputLogLayer};
 pub use state::VsrAppState;
-pub use updates::manifest::{verify_update, verify_update_asset, VerifiedPackage};
+pub use updates::manifest::{verify_update, verify_update_asset, UpdateTarget, VerifiedPackage};
 
 /// Executes the headless smoke test verifying all wired subsystems without a display server.
 pub fn run_smoke_test() -> anyhow::Result<String> {
