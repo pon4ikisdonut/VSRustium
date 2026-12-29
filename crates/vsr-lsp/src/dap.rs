@@ -21,11 +21,14 @@ use crate::servers::find_in_path;
 
 const DEFAULT_DAP_TIMEOUT: Duration = Duration::from_secs(10);
 
+/// Time allowed for the first DAP request, including a cold adapter start.
+pub const INITIALIZE_TIMEOUT: Duration = Duration::from_secs(30);
+
 // The first request includes interpreter startup and cold module imports.
 // Never retry it. All later requests keep the interactive deadline.
 fn request_timeout(command: &str) -> Duration {
     match command {
-        "initialize" => Duration::from_secs(30),
+        "initialize" => INITIALIZE_TIMEOUT,
         _ => DEFAULT_DAP_TIMEOUT,
     }
 }

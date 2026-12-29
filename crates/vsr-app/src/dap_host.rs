@@ -826,8 +826,9 @@ respond(read('disconnect'))
             let mut stopped = false;
             let mut configured = false;
             let mut launched = false;
-            // Allow the interactive request timeout to report a failing command.
-            tokio::time::timeout(std::time::Duration::from_secs(15), async {
+            // Let the protocol report a cold-start failure before this outer guard fires.
+            let deadline = vsr_lsp::dap::INITIALIZE_TIMEOUT + std::time::Duration::from_secs(15);
+            tokio::time::timeout(deadline, async {
                 while let Some(message) = rx.recv().await {
                     match message {
                         DapHostMessage::BreakpointsSet { breakpoints, .. } => {

@@ -83,6 +83,19 @@ fn start(app: &mut VsrAppState, dir: &Path, mode: &str) -> Arc<DapSession> {
     session
 }
 
+fn wait_for_start(app: &mut VsrAppState, until: impl Fn(&VsrAppState) -> bool) {
+    // Keep draining UI messages during a cold interpreter start. If initialize fails,
+    // report the actual launch error immediately instead of a later fixture timeout.
+    wait(app, vsr_lsp::dap::INITIALIZE_TIMEOUT.as_secs() + 2, |app| {
+        assert!(
+            app.dap_host.has_session(),
+            "Adapter startup failed: {:?}",
+            app.debug.console_lines
+        );
+        until(app)
+    });
+}
+
 fn wait(app: &mut VsrAppState, seconds: u64, until: impl Fn(&VsrAppState) -> bool) {
     let end = Instant::now() + Duration::from_secs(seconds);
     loop {
@@ -107,9 +120,8 @@ fn slow_adapter_gets_one_notice_and_one_initialize_then_graceful_stop() -> anyho
     let dir = tmp.path().join("slow");
     let mut app = app(tmp.path());
     let session = start(&mut app, &dir, "slow");
-    wait(&mut app, 15, |app| {
-        app.debug.status_message.contains("Shift+F5") && dir.join("requests").is_file()
-    });
+    wait(&mut app, 15, |app| app.debug.status_message.contains("Shift+F5"));
+    wait_for_start(&mut app, |_| dir.join("requests").is_file());
     assert_eq!(app.debug.dap_state, Some(DapState::Initializing));
     fs::write(dir.join("ready"), "")?;
     wait(&mut app, 10, |app| app.debug.dap_state == Some(DapState::Running));
@@ -129,7 +141,7 @@ fn stop_before_initialize_reaps_only_the_old_adapter_tree() -> anyhow::Result<()
     let dir = tmp.path().join("frozen");
     let mut app = app(tmp.path());
     let frozen = start(&mut app, &dir, "freeze");
-    wait(&mut app, 15, |_| dir.join("helper-ready").is_file());
+    wait_for_start(&mut app, |_| dir.join("helper-ready").is_file());
     let generation = app.dap_host.generation();
     stop(&mut app);
     let next = tmp.path().join("next");
@@ -137,7 +149,7 @@ fn stop_before_initialize_reaps_only_the_old_adapter_tree() -> anyhow::Result<()
     fs::write(next.join("ready"), "")?;
     wait(&mut app, 5, |app| app.runtime.block_on(frozen.state()) == DapState::Terminated);
     fs::write(dir.join("probe"), "")?;
-    wait(&mut app, 10, |app| app.debug.dap_state == Some(DapState::Running));
+    wait_for_start(&mut app, |app| app.debug.dap_state == Some(DapState::Running));
     assert!(app.dap_host.generation() > generation);
     std::thread::sleep(Duration::from_millis(250));
     app.drain_dap_messages();

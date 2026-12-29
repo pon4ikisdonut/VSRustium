@@ -96,7 +96,8 @@ respond(read('disconnect'))
         assert!(std::path::Path::new(session.adapter_cmd()).is_absolute());
         let mut replies = 0;
         let mut resumed = false;
-        tokio::time::timeout(Duration::from_secs(20), async {
+        let deadline = vsr_lsp::dap::INITIALIZE_TIMEOUT + Duration::from_secs(20);
+        tokio::time::timeout(deadline, async {
             while let Some(msg) = rx.recv().await {
                 match msg {
                     DapHostMessage::StateChanged { .. } => {
