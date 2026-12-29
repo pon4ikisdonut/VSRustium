@@ -52,6 +52,9 @@ respond(launch)
 points([{'line':2, 'condition':'n == 1'}])
 points([])
 respond(read('continue'))
+refused = read('setBreakpoints')
+assert refused['arguments']['breakpoints'] == []
+send(type='response', success=False, request_seq=refused['seq'], message='clear refused')
 points([])
 respond(read('disconnect'))
 "#;
@@ -96,6 +99,7 @@ respond(read('disconnect'))
         assert!(std::path::Path::new(session.adapter_cmd()).is_absolute());
         let mut replies = 0;
         let mut resumed = false;
+        let mut refused = false;
         let deadline = vsr_lsp::dap::INITIALIZE_TIMEOUT + Duration::from_secs(20);
         tokio::time::timeout(deadline, async {
             while let Some(msg) = rx.recv().await {
@@ -107,9 +111,16 @@ respond(read('disconnect'))
                         );
                         host.set_breakpoints_spec(&path, std::slice::from_ref(&log));
                         host.continue_exec(7);
-                        host.set_breakpoints(&path, &[]);
+                        assert!(host.replace_breakpoints(&path, vec![], 41));
                     }
-                    DapHostMessage::BreakpointsSet { breakpoints, .. } => {
+                    DapHostMessage::BreakpointsFailed { revision, source_path, .. } => {
+                        assert_eq!(revision, 41);
+                        assert_eq!(source_path, path);
+                        assert!(resumed && !refused);
+                        refused = true;
+                        assert!(host.replace_breakpoints(&path, vec![], 42));
+                    }
+                    DapHostMessage::BreakpointsSet { breakpoints, revision, .. } => {
                         replies += 1;
                         match replies {
                             1 => {
@@ -125,7 +136,8 @@ respond(read('disconnect'))
                             2 => assert!(breakpoints[0].verified),
                             3 => assert!(!breakpoints[0].verified),
                             4 => {
-                                assert!(breakpoints.is_empty() && resumed);
+                                assert!(breakpoints.is_empty() && resumed && refused);
+                                assert_eq!(revision, 42);
                                 break;
                             }
                             _ => panic!("unexpected replacement"),

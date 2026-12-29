@@ -3733,6 +3733,7 @@ impl VsrAppState {
                 | crate::dap_host::DapHostMessage::StateChanged { generation, .. }
                 | crate::dap_host::DapHostMessage::Event { generation, .. }
                 | crate::dap_host::DapHostMessage::BreakpointsSet { generation, .. }
+                | crate::dap_host::DapHostMessage::BreakpointsFailed { generation, .. }
                 | crate::dap_host::DapHostMessage::ThreadsReady { generation, .. }
                 | crate::dap_host::DapHostMessage::StackTraceReady { generation, .. }
                 | crate::dap_host::DapHostMessage::ScopesReady { generation, .. }
@@ -3821,9 +3822,18 @@ impl VsrAppState {
                     source_path,
                     requested,
                     breakpoints,
+                    revision,
                     ..
                 } => {
-                    self.record_breakpoints(source_path, requested, breakpoints);
+                    self.record_breakpoints(source_path, revision, requested, breakpoints);
+                }
+                crate::dap_host::DapHostMessage::BreakpointsFailed {
+                    source_path,
+                    revision,
+                    message,
+                    ..
+                } => {
+                    self.breakpoint_failure(source_path, revision, message);
                 }
                 crate::dap_host::DapHostMessage::ThreadsReady { threads, .. } => {
                     self.debug.threads = threads;

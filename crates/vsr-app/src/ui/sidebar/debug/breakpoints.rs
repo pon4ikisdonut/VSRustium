@@ -109,6 +109,27 @@ pub(super) fn list(state: &mut VsrAppState, ui: &mut Ui, p: &ThemePalette) {
     if !open {
         return;
     }
+    let off = state.debug.breakpoints.deactivated;
+    let label = if off { "Activate Breakpoints" } else { "Deactivate Breakpoints" };
+    if ui.button(label)
+        .on_hover_text("Temporarily switch all breakpoints and logpoints in this window. Saved expressions still require individual review.")
+        .clicked() {
+        state.toggle_breakpoints_active();
+    }
+    if let Some((path, message)) = state.debug.breakpoints.failed.first_key_value() {
+        ui.colored_label(
+            p.warning_fg,
+            "Some updates failed. Previous breakpoints may still be active.",
+        )
+        .on_hover_text(format!(
+            "{}\n{}",
+            review_text(&path.to_string_lossy()),
+            review_text(message)
+        ));
+        if ui.button("Retry Breakpoint Updates").clicked() {
+            state.retry_breakpoints();
+        }
+    }
     if let Some(warning) = state.debug.breakpoints.catalog.warning {
         ui.colored_label(p.warning_fg, warning);
     }
@@ -166,6 +187,8 @@ pub(super) fn list(state: &mut VsrAppState, ui: &mut Ui, p: &ThemePalette) {
             let source = path.map(|p| p.display().to_string()).unwrap_or_else(|| name.to_owned());
             let color = if changed || issue.is_some() || point.needs_review() {
                 p.warning_fg
+            } else if state.debug.breakpoints.deactivated {
+                p.muted_fg
             } else {
                 p.side_bar_fg
             };
@@ -348,6 +371,11 @@ mod tests {
         click(&mut state, "Apply");
         let expected = Breakpoint::Condition("i == 2".into());
         assert_eq!(state.active_doc().unwrap().breakpoints.get(0), Some(&expected));
+        click(&mut state, "Deactivate Breakpoints");
+        assert!(state.debug.breakpoints.deactivated);
+        assert_eq!(state.active_doc().unwrap().breakpoints.get(0), Some(&expected));
+        click(&mut state, "Activate Breakpoints");
+        assert!(!state.debug.breakpoints.deactivated && !state.dap_host.has_session());
         click(&mut state, "Edit");
         frame(&mut state, Vec::new());
         frame(&mut state, vec![Event::Text(" + 1".into())]);

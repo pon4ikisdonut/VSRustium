@@ -507,6 +507,12 @@ pub fn builtin_commands() -> Vec<CommandDescriptor> {
         cmd!("workbench.action.debug.continue", "Continue", Some("Debug"), Some("F5")),
         cmd!("workbench.action.debug.stop", "Stop", Some("Debug"), Some("Shift+F5")),
         cmd!(
+            "workbench.debug.viewlet.action.toggleBreakpointsActivatedAction",
+            "Toggle Activate Breakpoints",
+            Some("Debug"),
+            None
+        ),
+        cmd!(
             "editor.debug.action.toggleBreakpoint",
             "Toggle Breakpoint",
             Some("Debug"),

@@ -13,12 +13,12 @@ mod tests;
 type Sources = BTreeMap<PathBuf, Vec<DapBreakpointSpec>>;
 
 pub(super) enum Request {
-    Replace(PathBuf, Vec<DapBreakpointSpec>),
+    Replace(PathBuf, Vec<DapBreakpointSpec>, u64),
     Control(&'static str, i64, u64),
 }
 
 pub(super) struct Requests {
-    initial: Sources,
+    initial: BTreeMap<PathBuf, (Vec<DapBreakpointSpec>, u64)>,
     rx: mpsc::UnboundedReceiver<Request>,
     deferred: Option<Request>,
 }
@@ -26,6 +26,7 @@ pub(super) struct Requests {
 impl Requests {
     pub fn new(initial: Sources) -> (mpsc::UnboundedSender<Request>, Self) {
         let (tx, rx) = mpsc::unbounded_channel();
+        let initial = initial.into_iter().map(|(path, specs)| (path, (specs, 0))).collect();
         (tx, Self { initial, rx, deferred: None })
     }
 
@@ -34,8 +35,8 @@ impl Requests {
         if self.deferred.is_none() {
             while let Ok(request) = self.rx.try_recv() {
                 match request {
-                    Request::Replace(path, specs) => {
-                        self.initial.insert(path, specs);
+                    Request::Replace(path, specs, revision) => {
+                        self.initial.insert(path, (specs, revision));
                     }
                     other => {
                         self.deferred = Some(other);
@@ -47,7 +48,7 @@ impl Requests {
         !self.initial.is_empty()
     }
 
-    pub fn next_source(&mut self) -> Option<(PathBuf, Vec<DapBreakpointSpec>)> {
+    pub fn next_source(&mut self) -> Option<(PathBuf, (Vec<DapBreakpointSpec>, u64))> {
         self.merge_pending();
         self.initial.pop_first()
     }
@@ -79,6 +80,7 @@ pub(super) async fn install(
     capabilities: &Value,
     source_path: PathBuf,
     requested: Vec<DapBreakpointSpec>,
+    revision: u64,
 ) -> Result<DapHostMessage, String> {
     let path = adapter_path(session, &source_path)?;
     let supported: Vec<_> = requested
@@ -93,6 +95,9 @@ pub(super) async fn install(
         .await
         .map_err(|err| format!("setBreakpoints failed for {}: {err}", path.display()))?
         .into_iter();
+    if supported.is_empty() && !reply.as_slice().is_empty() {
+        return Err(format!("Adapter reported breakpoints after clearing {}", path.display()));
+    }
     let breakpoints = requested
         .iter()
         .map(|spec| {
@@ -112,7 +117,7 @@ pub(super) async fn install(
             }
         })
         .collect();
-    Ok(DapHostMessage::BreakpointsSet { generation, source_path, requested, breakpoints })
+    Ok(DapHostMessage::BreakpointsSet { generation, revision, source_path, requested, breakpoints })
 }
 
 impl Request {
@@ -123,9 +128,16 @@ impl Request {
         capabilities: &Value,
     ) -> DapHostMessage {
         match self {
-            Self::Replace(path, specs) => install(session, generation, capabilities, path, specs)
-                .await
-                .unwrap_or_else(|message| DapHostMessage::Error { generation, message }),
+            Self::Replace(path, specs, revision) => {
+                install(session, generation, capabilities, path.clone(), specs, revision)
+                    .await
+                    .unwrap_or_else(|message| DapHostMessage::BreakpointsFailed {
+                        generation,
+                        revision,
+                        source_path: path,
+                        message,
+                    })
+            }
             Self::Control(command, thread, revision) => {
                 let result = match command {
                     "continue" => session.continue_exec(thread).await,

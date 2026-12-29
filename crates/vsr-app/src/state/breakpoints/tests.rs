@@ -57,6 +57,7 @@ fn edits_stay_with_one_document_and_stale_forms_and_replies_do_not_reapply() {
     assert_eq!(state.debug_breakpoints(), original);
     state.record_breakpoints(
         paths[0].clone(),
+        0,
         original[&paths[0]].clone(),
         vec![DapBreakpoint {
             id: None,
@@ -66,7 +67,7 @@ fn edits_stay_with_one_document_and_stale_forms_and_replies_do_not_reapply() {
             source_path: None,
         }],
     );
-    state.record_breakpoints(paths[0].clone(), original[&paths[1]].clone(), vec![]);
+    state.record_breakpoints(paths[0].clone(), 0, original[&paths[1]].clone(), vec![]);
     assert_eq!(state.debug.breakpoints.issues[&paths[0]][&1], "unsupported");
     assert!(!state.debug.breakpoints.issues.contains_key(&paths[1]));
     state.edit_breakpoint(1, 0);
@@ -97,6 +98,53 @@ fn wait(state: &mut VsrAppState, done: impl Fn(&VsrAppState) -> bool) {
         );
         std::thread::sleep(Duration::from_millis(10));
     }
+}
+
+#[test]
+fn reactivation_of_standalone_file_requires_review_after_a_source_replacement() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().canonicalize().unwrap();
+    let path = root.join("sample.py");
+    fs::write(&path, "x = 0\ny = 1\n").unwrap();
+    let mut state = app(&root);
+    state.open_file(&path).unwrap();
+    let doc = state.active_doc_mut().unwrap();
+    doc.breakpoints.set(0, Breakpoint::Condition("x == 0".into()));
+    doc.breakpoints.set(1, Breakpoint::Log("{y}".into()));
+    assert_eq!(state.debug_breakpoints()[&path].len(), 2);
+    state.toggle_breakpoints_active();
+    fs::write(&path, "x = 1\ny = 0\n").unwrap();
+    state.toggle_breakpoints_active();
+    assert!(state.debug_breakpoints().is_empty());
+    let points = &state.active_doc().unwrap().breakpoints;
+    assert_eq!(points.get(0), Some(&Breakpoint::PendingCondition("x == 0".into())));
+    assert_eq!(points.get(1), Some(&Breakpoint::PendingLog("{y}".into())));
+}
+
+#[test]
+fn only_the_latest_breakpoint_replacement_can_report_success_or_failure() {
+    let temp = tempfile::tempdir().unwrap();
+    let mut state = app(temp.path());
+    let path = temp.path().join("sample.py");
+    let spec = DapBreakpointSpec::new(1);
+    let mut points = Breakpoints::default();
+    points.insert(0);
+    let bp = &mut state.debug.breakpoints;
+    bp.sent.insert(path.clone(), points);
+    // Same specs were sent before and after toggling. The old reply is stale.
+    bp.pending.insert(path.clone(), 3);
+    state.record_breakpoints(path.clone(), 1, vec![spec.clone()], vec![]);
+    state.breakpoint_failure(path.clone(), 2, "stale clear".into());
+    assert!(state.debug.breakpoints.syncing());
+    assert!(state.debug.breakpoints.failed.is_empty());
+    state.breakpoint_failure(path.clone(), 3, "refused".into());
+    assert!(!state.debug.breakpoints.syncing());
+    assert_eq!(state.debug.breakpoints.failed[&path], "refused");
+    state.record_breakpoints(path.clone(), 3, vec![spec], vec![]);
+    assert_eq!(state.debug.breakpoints.failed[&path], "refused");
+    state.debug.reset_session();
+    state.breakpoint_failure(path, 3, "expired".into());
+    assert!(state.debug.breakpoints.failed.is_empty());
 }
 
 #[test]
@@ -144,11 +192,17 @@ Path("done").touch()
     wait(&mut state, |state| stopped(state, 4) || !state.dap_host.has_session());
     assert!(stopped(&state, 4), "{}", state.debug.console_lines.join("\n"));
     assert_eq!(fs::read_to_string(root.join("first")).unwrap(), "1");
+    state.toggle_breakpoints_active();
+    wait(&mut state, |s| !s.debug.breakpoints.syncing());
+    assert!(state.debug.breakpoints.sent.is_empty() && state.debug.breakpoints.failed.is_empty());
     let doc = state.active_doc_mut().unwrap();
     doc.clear_breakpoints();
     doc.breakpoints.set(5, Mode::HitCount.validate("3").unwrap());
     doc.breakpoints.insert(6);
     state.sync_breakpoints_for_file(&source);
+    assert!(state.debug.breakpoints.sent.is_empty());
+    state.toggle_breakpoints_active();
+    assert!(state.debug.breakpoints.syncing());
     state.debug_control("continue");
     wait(&mut state, |state| stopped(state, 6) || !state.dap_host.has_session());
     assert!(stopped(&state, 6), "{}", state.debug.console_lines.join("\n"));

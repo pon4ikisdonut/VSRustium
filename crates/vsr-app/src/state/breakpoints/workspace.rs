@@ -1,5 +1,7 @@
 use super::{
-    catalog::Catalog, storage::Scope, Breakpoints, EditorDocument, TabContent, VsrAppState,
+    catalog::{Catalog, Entry},
+    storage::Scope,
+    Breakpoint, Breakpoints, EditorDocument, TabContent, VsrAppState,
 };
 use std::path::{Path, PathBuf};
 use vsr_core::NotificationLevel;
@@ -68,11 +70,20 @@ impl VsrAppState {
         // to an already running adapter would cross a workspace boundary.
         state.detached = self.dap_host.has_session();
         if state.detached {
-            for path in state.sent.keys() {
+            let paths = state
+                .sent
+                .keys()
+                .chain(state.failed.keys())
+                .chain(state.pending.keys())
+                .collect::<std::collections::BTreeSet<_>>();
+            for path in paths {
                 self.dap_host.set_breakpoints_spec(path, &[]);
             }
         }
         state.sent.clear();
+        state.deactivated = false;
+        state.pending.clear();
+        state.failed.clear();
         state.issues.clear();
         state.draft = None;
         let previous = std::mem::take(&mut state.catalog);
@@ -153,6 +164,30 @@ impl VsrAppState {
         let mut budget = READ_BUDGET;
         for path in changed {
             catalog.validate(&path, &mut budget);
+        }
+        // Standalone editors may not be in a workspace catalog. Do not
+        // reactivate expressions against a replaced or unverifiable source.
+        if paths.is_empty() {
+            for tab in &mut self.tabs {
+                let TabContent::Editor(doc) = &mut tab.content else { continue };
+                let Some(path) = &doc.path else { continue };
+                if catalog.files.contains_key(path)
+                    || !doc.breakpoints.entries().any(|(_, point)| {
+                        matches!(point, Breakpoint::Condition(_) | Breakpoint::Log(_))
+                    })
+                {
+                    continue;
+                }
+                let valid = self.file_snapshots.get(path).is_some_and(|snapshot| {
+                    Entry::loaded(*snapshot, Breakpoints::default())
+                        .check_source(path, &mut budget)
+                        .is_some()
+                });
+                if !valid {
+                    doc.breakpoints.require_review();
+                    doc.history.review_hidden_breakpoints();
+                }
+            }
         }
     }
 

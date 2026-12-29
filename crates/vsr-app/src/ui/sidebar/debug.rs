@@ -26,6 +26,16 @@ pub(super) fn show_debug(state: &mut VsrAppState, ui: &mut Ui) {
         }
     });
     ui.add_space(5.0);
+    if !state.debug.breakpoints.failed.is_empty() {
+        ui.colored_label(p.warning_fg, "Breakpoint update failed · see Breakpoints");
+    } else if state.debug.breakpoints.deactivated {
+        let label = if state.debug.breakpoints.syncing() {
+            "Deactivating breakpoints…"
+        } else {
+            "Breakpoints and logpoints off"
+        };
+        ui.colored_label(p.warning_fg, label);
+    }
     if state.debug.breakpoints.draft.is_some() {
         ScrollArea::vertical()
             .id_salt("breakpoint-form")

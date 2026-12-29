@@ -3,7 +3,7 @@ use super::{ActivityView, TabContent, VsrAppState};
 use std::collections::BTreeMap;
 use std::num::NonZeroU32;
 use std::path::{Path, PathBuf};
-use vsr_core::DocumentId;
+use vsr_core::{DocumentId, NotificationLevel};
 use vsr_editor::document::{Breakpoint, Breakpoints, EditorDocument};
 use vsr_lsp::{DapBreakpoint, DapBreakpointSpec};
 
@@ -18,6 +18,11 @@ pub(crate) struct State {
     pub draft: Option<Draft>,
     pub catalog: catalog::Catalog,
     pub detached: bool,
+    /// Window-local preference, independent of stored markers and their approvals.
+    pub deactivated: bool,
+    serial: u64,
+    pending: BTreeMap<PathBuf, u64>,
+    pub failed: BTreeMap<PathBuf, String>,
     sent: BTreeMap<PathBuf, Breakpoints>,
     pub issues: BTreeMap<PathBuf, BTreeMap<usize, String>>,
 }
@@ -26,8 +31,14 @@ impl State {
     pub(super) fn reset_session(&mut self) {
         // The editor can remain open while a short-lived program exits.
         self.sent.clear();
+        self.pending.clear();
+        self.failed.clear();
         self.issues.clear();
         self.detached = false;
+    }
+
+    pub fn syncing(&self) -> bool {
+        !self.pending.is_empty()
     }
 }
 
@@ -220,12 +231,20 @@ impl VsrAppState {
 
     pub(super) fn debug_breakpoints(&mut self) -> BTreeMap<PathBuf, Vec<DapBreakpointSpec>> {
         self.checkpoint_breakpoints(self.hot_exit_enabled);
+        if self.debug.breakpoints.deactivated {
+            self.debug.breakpoints.sent.clear();
+            self.debug.breakpoints.pending.clear();
+            return BTreeMap::new();
+        }
         self.verify_breakpoint_sources(&[]);
         let sent = self
             .active_breakpoints()
             .map(|(path, points)| (path.clone(), points.clone()))
             .collect();
         self.debug.breakpoints.sent = sent;
+        // Revision zero is reserved for the adapter's initial configuration.
+        self.debug.breakpoints.pending =
+            self.debug.breakpoints.sent.keys().cloned().map(|p| (p, 0)).collect();
         self.debug
             .breakpoints
             .sent
@@ -260,6 +279,14 @@ impl VsrAppState {
         if !self.dap_host.has_session() || self.debug.breakpoints.detached {
             return;
         }
+        if self.debug.breakpoints.deactivated {
+            if !self.debug.breakpoints.sent.is_empty() {
+                for path in std::mem::take(&mut self.debug.breakpoints.sent).into_keys() {
+                    self.replace_breakpoints(path, Breakpoints::default());
+                }
+            }
+            return;
+        }
         let sent = &self.debug.breakpoints.sent;
         let mut changed = Vec::new();
         let mut seen = 0;
@@ -278,25 +305,100 @@ impl VsrAppState {
             }
         }
         for (path, points) in changed {
-            self.debug.breakpoints.issues.remove(&path);
-            self.dap_host.set_breakpoints_spec(&path, &specs(&points));
-            if points.is_empty() {
-                self.debug.breakpoints.sent.remove(&path);
-            } else {
-                self.debug.breakpoints.sent.insert(path, points);
-            }
+            self.replace_breakpoints(path, points);
         }
+    }
+
+    fn replace_breakpoints(&mut self, path: PathBuf, points: Breakpoints) {
+        let state = &mut self.debug.breakpoints;
+        state.issues.remove(&path);
+        state.failed.remove(&path);
+        state.serial = state.serial.wrapping_add(1).max(1);
+        let revision = state.serial;
+        state.pending.insert(path.clone(), revision);
+        let queued = self.dap_host.replace_breakpoints(&path, specs(&points), revision);
+        if points.is_empty() {
+            state.sent.remove(&path);
+        } else {
+            state.sent.insert(path.clone(), points);
+        }
+        if !queued {
+            self.breakpoint_failure(path, revision, "Breakpoint queue closed.".into());
+        }
+    }
+
+    pub(crate) fn toggle_breakpoints_active(&mut self) {
+        let off = !self.debug.breakpoints.deactivated;
+        self.debug.breakpoints.deactivated = off;
+        if !off && self.dap_host.has_session() && !self.debug.breakpoints.detached {
+            self.verify_breakpoint_sources(&[]);
+        }
+        self.sync_all_breakpoints();
+        let message = if off {
+            "Breakpoints and logpoints deactivated for this workspace."
+        } else {
+            "Breakpoints activated. Saved expressions still require review."
+        };
+        if self.debug.breakpoints.failed.is_empty() {
+            self.toast(
+                NotificationLevel::Info,
+                if self.dap_host.has_session() && self.debug.breakpoints.syncing() {
+                    "Updating breakpoints in the debugger…"
+                } else {
+                    message
+                },
+            );
+        }
+    }
+
+    pub(crate) fn retry_breakpoints(&mut self) {
+        if !self.dap_host.has_session() || self.debug.breakpoints.detached {
+            return;
+        }
+        if !self.debug.breakpoints.deactivated {
+            self.verify_breakpoint_sources(&[]);
+        }
+        self.sync_all_breakpoints();
+        // Use the current desired set. An earlier failed request may contain
+        // expressions that have since been removed or returned to review.
+        for path in std::mem::take(&mut self.debug.breakpoints.failed).into_keys() {
+            let points = self.debug.breakpoints.sent.get(&path).cloned().unwrap_or_default();
+            self.replace_breakpoints(path, points);
+        }
+    }
+
+    pub(super) fn breakpoint_failure(&mut self, path: PathBuf, revision: u64, message: String) {
+        let state = &mut self.debug.breakpoints;
+        if state.detached && revision == 0 {
+            self.toast(
+                NotificationLevel::Warning,
+                "The debugger could not clear previous workspace breakpoints. Restart debugging.",
+            );
+            return;
+        }
+        if state.pending.get(&path) != Some(&revision) {
+            return;
+        }
+        state.pending.remove(&path);
+        self.debug.console_lines.push(format!("[error] {message}"));
+        state.failed.insert(path, message);
+        self.toast(NotificationLevel::Warning, "The debugger rejected a breakpoint update. Previous stops may still be active. See Run and Debug.");
     }
 
     pub(super) fn record_breakpoints(
         &mut self,
         path: PathBuf,
+        revision: u64,
         requested: Vec<DapBreakpointSpec>,
         reply: Vec<DapBreakpoint>,
     ) {
-        if self.debug.breakpoints.sent.get(&path).map(specs).unwrap_or_default() != requested {
+        if self.debug.breakpoints.pending.get(&path) != Some(&revision)
+            || self.debug.breakpoints.sent.get(&path).map(specs).unwrap_or_default() != requested
+        {
             return;
         }
+        self.debug.breakpoints.pending.remove(&path);
+        self.debug.breakpoints.failed.remove(&path);
         let mut issues = BTreeMap::new();
         self.debug.console_lines.push(format!(
             "Breakpoints set in {}: {} verified",

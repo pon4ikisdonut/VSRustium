@@ -36,6 +36,54 @@ fn review(state: &mut VsrAppState, line: usize) {
 }
 
 #[test]
+fn deactivate_breakpoints_preserves_open_closed_and_unreviewed_markers_in_this_window() {
+    let temp = tempfile::tempdir().unwrap();
+    let base = temp.path().canonicalize().unwrap();
+    let mut state = project(&base);
+    let a = source(&base, "a.txt");
+    let b = source(&base, "b.txt");
+    let id = set_point(&mut state, &a, 1, Breakpoint::Condition("x > 0".into()));
+    state.close_tab(id);
+    set_point(&mut state, &b, 0, Breakpoint::Line);
+    let doc = state.active_doc_mut().unwrap();
+    doc.breakpoints.set(1, Breakpoint::PendingCondition("side_effect()".into()));
+    doc.breakpoints.set(2, Breakpoint::PendingLog("{f()}".into()));
+    let enabled = state.debug_breakpoints();
+    assert_eq!(enabled[&a], [DapBreakpointSpec::new(2).with_condition("x > 0")]);
+    assert_eq!(enabled[&b], [DapBreakpointSpec::new(1)]);
+    let saved = fs::read(store(&state)).unwrap();
+    let ctx = egui::Context::default();
+    let command = "workbench.debug.viewlet.action.toggleBreakpointsActivatedAction";
+    crate::actions::execute_command(&mut state, &ctx, command);
+    assert!(state.debug.breakpoints.deactivated);
+    state.debug.reset_session();
+    assert!(state.debug_breakpoints().is_empty());
+    assert_eq!(fs::read(store(&state)).unwrap(), saved);
+    assert!(!project(&base).debug.breakpoints.deactivated);
+    state.active_doc_mut().unwrap().breakpoints.set(3, Mode::HitCount.validate("2").unwrap());
+    assert!(state.debug_breakpoints().is_empty());
+    crate::actions::execute_command(&mut state, &ctx, command);
+    let restored = state.debug_breakpoints();
+    assert_eq!(restored[&a], enabled[&a]);
+    assert_eq!(
+        restored[&b],
+        [DapBreakpointSpec::new(1), DapBreakpointSpec::new(4).with_hit_condition("2")]
+    );
+    assert!(state.active_doc().unwrap().breakpoints.get(2).unwrap().needs_review());
+    assert!(!state.dap_host.has_session());
+    state.toggle_breakpoints_active();
+    fs::write(&a, "replaced").unwrap();
+    state.toggle_breakpoints_active();
+    assert!(!state.debug_breakpoints().contains_key(&a));
+    state.toggle_breakpoints_active();
+    let other = base.join("other");
+    fs::create_dir(&other).unwrap();
+    state.workspace_root = Some(other);
+    state.switch_breakpoint_workspace(false);
+    assert!(!state.debug.breakpoints.deactivated);
+}
+
+#[test]
 fn closed_files_survive_restart_and_expressions_stay_disabled_until_reviewed() {
     let temp = tempfile::tempdir().unwrap();
     let base = temp.path().canonicalize().unwrap();

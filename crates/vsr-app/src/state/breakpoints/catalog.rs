@@ -81,7 +81,7 @@ impl Entry {
         self.snapshot.size == snapshot.size && self.snapshot.fnv1a_hash == snapshot.fnv1a_hash
     }
 
-    fn check_source(&self, path: &Path, budget: &mut u64) -> Option<()> {
+    pub(super) fn check_source(&self, path: &Path, budget: &mut u64) -> Option<()> {
         let meta = fs::symlink_metadata(path).ok()?;
         if !regular(&meta, false)
             || meta.len() != self.snapshot.size

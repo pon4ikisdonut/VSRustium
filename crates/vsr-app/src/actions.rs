@@ -297,6 +297,9 @@ pub fn execute_command(state: &mut VsrAppState, ctx: &Context, command_id: &str)
                 state.toast(NotificationLevel::Info, "Pause the debugger first");
             }
         }
+        "workbench.debug.viewlet.action.toggleBreakpointsActivatedAction" => {
+            state.toggle_breakpoints_active()
+        }
         "editor.debug.action.toggleBreakpoint" => {
             if let Some(doc) = state.active_doc_mut() {
                 doc.toggle_breakpoint(doc.cursor_position().line);

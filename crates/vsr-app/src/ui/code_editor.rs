@@ -676,13 +676,24 @@ pub fn show(state: &mut VsrAppState, ui: &mut Ui, tab_idx: usize, is_primary: bo
                         .as_ref()
                         .and_then(|path| state.debug.breakpoints.issues.get(path))
                         .and_then(|issues| issues.get(&line_idx));
-                    paint_breakpoint(&painter, center, point, issue.is_some(), &p);
+                    let off = state.debug.breakpoints.deactivated;
+                    let failed = doc
+                        .path
+                        .as_ref()
+                        .is_some_and(|path| state.debug.breakpoints.failed.contains_key(path));
+                    paint_breakpoint(&painter, center, point, issue.is_some() || failed, off, &p);
                     let hit = Rect::from_center_size(center, egui::vec2(15., line_height));
                     if pointer_pos.is_some_and(|pos| hit.contains(pos)) {
                         let tip = crate::state::breakpoints::description(point);
                         response.clone().on_hover_text(format!(
                             "{tip}\n{}",
-                            issue.map(String::as_str).unwrap_or("Right-click to edit")
+                            if failed {
+                                "Adapter update failed. See Run and Debug."
+                            } else if off {
+                                "All breakpoints are deactivated. Right-click to edit."
+                            } else {
+                                issue.map(String::as_str).unwrap_or("Right-click to edit")
+                            }
                         ));
                     }
                 }
@@ -1593,11 +1604,17 @@ fn paint_breakpoint(
     center: egui::Pos2,
     point: &vsr_editor::document::Breakpoint,
     unverified: bool,
+    off: bool,
     p: &ThemePalette,
 ) {
     use vsr_editor::document::Breakpoint;
     let red = Color32::from_rgb(0xE5, 0x14, 0x00);
-    if unverified || point.needs_review() {
+    if off {
+        let color = if unverified || point.needs_review() { p.warning_fg } else { p.muted_fg };
+        painter.circle_stroke(center, 4.5, Stroke::new(1.5_f32, color));
+        let slash = egui::vec2(4.5, -4.5);
+        painter.line_segment([center - slash, center + slash], Stroke::new(1.5_f32, color));
+    } else if unverified || point.needs_review() {
         painter.circle_stroke(center, 4.5, Stroke::new(1.75_f32, p.warning_fg));
     } else if matches!(point, Breakpoint::Log(_)) {
         let vertices =

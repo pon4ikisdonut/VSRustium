@@ -35,24 +35,55 @@ pub(crate) struct PythonCode {
 #[derive(Debug)]
 pub enum DapHostMessage {
     /// Progress from startup or an explicit Stop. Never changes the session.
-    Status { generation: u64, message: &'static str },
+    Status {
+        generation: u64,
+        message: &'static str,
+    },
     /// Session lifecycle state changed.
-    StateChanged { generation: u64, state: DapState },
+    StateChanged {
+        generation: u64,
+        state: DapState,
+    },
     /// A debug adapter event was received (e.g. `stopped`, `continued`).
-    Event { generation: u64, revision: u64, event: DapEvent },
+    Event {
+        generation: u64,
+        revision: u64,
+        event: DapEvent,
+    },
     /// Result of `setBreakpoints`.
     BreakpointsSet {
         generation: u64,
+        revision: u64,
         source_path: PathBuf,
         requested: Vec<DapBreakpointSpec>,
         breakpoints: Vec<DapBreakpoint>,
     },
+    BreakpointsFailed {
+        generation: u64,
+        revision: u64,
+        source_path: PathBuf,
+        message: String,
+    },
     /// Result of `threads`.
-    ThreadsReady { generation: u64, revision: u64, threads: Vec<DapThread> },
+    ThreadsReady {
+        generation: u64,
+        revision: u64,
+        threads: Vec<DapThread>,
+    },
     /// Result of `stackTrace`.
-    StackTraceReady { generation: u64, revision: u64, thread_id: i64, frames: Vec<DapStackFrame> },
+    StackTraceReady {
+        generation: u64,
+        revision: u64,
+        thread_id: i64,
+        frames: Vec<DapStackFrame>,
+    },
     /// Result of `scopes`.
-    ScopesReady { generation: u64, revision: u64, frame_id: i64, scopes: Vec<DapScope> },
+    ScopesReady {
+        generation: u64,
+        revision: u64,
+        frame_id: i64,
+        scopes: Vec<DapScope>,
+    },
     /// Result of `variables`.
     VariablesReady {
         generation: u64,
@@ -61,7 +92,11 @@ pub enum DapHostMessage {
         variables: Vec<DapVariable>,
     },
     /// Result of `evaluate` (Debug Console REPL).
-    EvaluateReady { generation: u64, expression: String, result: DapEvaluateResult },
+    EvaluateReady {
+        generation: u64,
+        expression: String,
+        result: DapEvaluateResult,
+    },
     /// One watch row owns the ticket, even for errors. Never echo it to the REPL.
     WatchReady {
         generation: u64,
@@ -70,13 +105,26 @@ pub enum DapHostMessage {
         result: Result<DapEvaluateResult, String>,
     },
     /// Result of a control request (`continue`, `stepOver`, `stepIn`, `stepOut`, `pause`).
-    ControlResult { generation: u64, revision: u64, command: String, result: Result<(), String> },
+    ControlResult {
+        generation: u64,
+        revision: u64,
+        command: String,
+        result: Result<(), String>,
+    },
     /// An error occurred during session setup or a request.
-    Error { generation: u64, message: String },
+    Error {
+        generation: u64,
+        message: String,
+    },
     /// Startup failed and the adapter must be released.
-    LaunchFailed { generation: u64, message: String },
+    LaunchFailed {
+        generation: u64,
+        message: String,
+    },
     /// The session terminated (adapter exited or was shut down).
-    Terminated { generation: u64 },
+    Terminated {
+        generation: u64,
+    },
 }
 
 /// App-owned DAP host managing a single active debug adapter session.
@@ -409,7 +457,18 @@ impl DapHost {
 
     /// Sets breakpoints with full specs (conditions, hit conditions, logpoints).
     pub fn set_breakpoints_spec(&self, source_path: &Path, specs: &[DapBreakpointSpec]) {
-        self.enqueue(Request::Replace(source_path.to_owned(), specs.to_vec()));
+        self.enqueue(Request::Replace(source_path.to_owned(), specs.to_vec(), 0));
+    }
+
+    pub(crate) fn replace_breakpoints(
+        &self,
+        path: &Path,
+        specs: Vec<DapBreakpointSpec>,
+        revision: u64,
+    ) -> bool {
+        self.requests
+            .as_ref()
+            .is_some_and(|tx| tx.send(Request::Replace(path.to_owned(), specs, revision)).is_ok())
     }
 
     fn enqueue(&self, request: Request) {
@@ -743,9 +802,10 @@ async fn configure_session(
             .await
             .map_err(|_| "Timed out waiting for the adapter's initialized event".to_owned())?
             .map_err(|_| "Adapter disconnected during initialization".to_owned())?;
-        while let Some((path, specs)) = requests.next_source() {
+        while let Some((path, (specs, revision))) = requests.next_source() {
             let result =
-                breakpoints::install(session, generation, &capabilities, path, specs).await?;
+                breakpoints::install(session, generation, &capabilities, path, specs, revision)
+                    .await?;
             let _ = tx.send(result);
         }
         if supports_done {
