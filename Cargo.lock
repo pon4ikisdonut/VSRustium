@@ -4198,6 +4198,7 @@ version = "0.2.3"
 dependencies = [
  "filedescriptor",
  "portable-pty",
+ "regex",
  "serde",
  "tempfile",
  "thiserror 2.0.24",

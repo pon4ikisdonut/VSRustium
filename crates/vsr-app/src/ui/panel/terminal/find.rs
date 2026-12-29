@@ -1,6 +1,7 @@
 //! Terminal-local Find. The field replaces the header, never a row of the PTY.
 use crate::state::{Overlay, PanelTab, VsrAppState};
 use crate::theme::ThemePalette;
+use crate::ui::icons;
 use egui::{vec2, Align2, FontId, Id, Key, Modifiers, Painter, Pos2, Rect, Stroke, Ui, Vec2};
 use vsr_core::NotificationLevel;
 use vsr_terminal::{session::TerminalFind, TerminalId, TerminalSnapshot};
@@ -9,7 +10,39 @@ pub(crate) struct FindBar {
     pub(super) terminal: TerminalId,
     pub(super) search: TerminalFind,
     query: String,
+    whole_word: bool,
+    use_regex: bool,
     opening: bool,
+}
+
+// On its sizing pass an egui tooltip can cover the adjacent button, consuming
+// the next press. Resolve its measured bounds before the next input frame.
+fn hint(response: egui::Response, text: &str) -> egui::Response {
+    response.on_hover_ui(|ui| {
+        if ui.is_sizing_pass() {
+            ui.ctx().request_discard("Measure Terminal Find tooltip");
+        }
+        ui.label(text);
+    })
+}
+
+fn action(
+    ui: &Ui,
+    p: &ThemePalette,
+    right: &mut f32,
+    y: f32,
+    glyph: char,
+    tip: &str,
+) -> egui::Response {
+    let step = super::super::ACTION;
+    *right -= step;
+    let rect = Rect::from_center_size(egui::pos2(*right + step / 2., y), vec2(22., 22.));
+    let button = ui.interact(rect, Id::new(("terminal-find", glyph)), egui::Sense::click());
+    if button.hovered() {
+        ui.painter().rect_filled(rect, 5, p.list_hover_bg);
+    }
+    icons::codicon(ui.painter(), rect.center(), glyph, 16., p.foreground);
+    hint(button, tip)
 }
 
 pub(crate) fn open(state: &mut VsrAppState) {
@@ -24,6 +57,8 @@ pub(crate) fn open(state: &mut VsrAppState) {
         terminal,
         search: TerminalFind::default(),
         query: String::new(),
+        whole_word: false,
+        use_regex: false,
         opening: true,
     });
     state.panel_visible = true;
@@ -65,42 +100,35 @@ pub(in crate::ui::panel) fn show(state: &mut VsrAppState, ui: &mut Ui, header: R
     let p = &state.palette;
     let y = header.center().y;
     let mut right = header.right() - 6.;
-    if super::super::action(ui, p, &mut right, y, '\u{ea76}', "Close Find (Escape)").clicked() {
+    if action(ui, p, &mut right, y, '\u{ea76}', "Close Find (Escape)").clicked() {
         ui.memory_mut(|m| m.surrender_focus(id));
         ui.ctx().request_repaint();
         return;
     }
     let mut previous = ui.input_mut(|i| i.consume_key(Modifiers::SHIFT, Key::Enter));
     let mut next = ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Enter));
-    if header.width() >= 230. {
-        next |=
-            super::super::action(ui, p, &mut right, y, '\u{ea9a}', "Next Match (Enter)").clicked();
+    if header.width() >= 305. {
+        next |= action(ui, p, &mut right, y, '\u{ea9a}', "Next Match (Enter)").clicked();
         previous |=
-            super::super::action(ui, p, &mut right, y, '\u{eaa1}', "Previous Match (Shift+Enter)")
-                .clicked();
+            action(ui, p, &mut right, y, '\u{eaa1}', "Previous Match (Shift+Enter)").clicked();
     }
-    if header.width() >= 180. {
-        let label = match bar.search.progress() {
-            _ if bar.query.is_empty() => "Terminal".to_owned(),
-            None => "Searching…".to_owned(),
-            Some((_, 0, _)) => "No results".to_owned(),
-            Some((i, total, limited)) => format!("{i}/{total}{}", if limited { "+" } else { "" }),
-        };
-        ui.painter().text(
-            egui::pos2(right - 6., y),
-            Align2::RIGHT_CENTER,
-            label,
-            FontId::proportional(12.),
-            p.foreground,
-        );
-        right -= 92.;
-    }
+    let status = (header.width() >= 185.).then(|| {
+        let width = (header.width() - 132.).min(118.);
+        right -= width;
+        Rect::from_min_size(egui::pos2(right, y - 11.), vec2(width - 4., 22.))
+    });
+    let modes = header.width() >= 125.;
+    let field_right = if modes { right - 2. * super::super::ACTION } else { right };
     let left = header.left() + 8.;
     let rect = Rect::from_min_size(
         egui::pos2(left, y - 11.),
-        vec2((right - left - 4.).clamp(1., 420.), 22.),
+        vec2((field_right - left - 4.).clamp(1., 420.), 22.),
     );
     ui.painter().rect(rect, 4, p.input_bg, Stroke::new(1_f32, p.accent), egui::StrokeKind::Inside);
+    // TextEdit may allocate more than its requested width. Confine its
+    // click/drag area to the field and register the two buttons above it.
+    let mut input = ui.new_child(egui::UiBuilder::new().max_rect(rect));
+    input.set_clip_rect(rect.intersect(ui.clip_rect()));
     let field = egui::TextEdit::singleline(&mut bar.query)
         .id(id)
         .frame(false)
@@ -110,19 +138,88 @@ pub(in crate::ui::panel) fn show(state: &mut VsrAppState, ui: &mut Ui, header: R
         .text_color(p.input_fg)
         .char_limit(TerminalFind::QUERY_LIMIT)
         .hint_text("Find in Terminal");
-    let response = ui.put(rect, field)
-        .on_hover_text("Search this terminal’s screen and scrollback. Enter for next, Shift+Enter for previous, Escape to close. Up to 256 characters and the latest 10,000 matches.");
-    if response.changed() {
-        bar.search = TerminalFind::new(&bar.query);
+    let response = input.put(rect, field);
+    let mut changed = response.changed();
+    if modes {
+        for (value, glyph, hint) in [
+            (
+                &mut bar.use_regex,
+                '\u{eb38}',
+                "Use Regular Expression (Rust syntax). Empty matches are skipped.",
+            ),
+            (&mut bar.whole_word, '\u{eb7e}', "Match Whole Word (Unicode word boundaries)"),
+        ] {
+            let button = action(ui, p, &mut right, y, glyph, hint);
+            if button.clicked() {
+                *value = !*value;
+                changed = true;
+            }
+            if *value {
+                ui.painter().rect_stroke(
+                    button.rect,
+                    4,
+                    Stroke::new(1.5_f32, p.accent),
+                    egui::StrokeKind::Inside,
+                );
+            }
+        }
+    }
+    if changed {
+        bar.search.set_query(&bar.query, bar.whole_word, bar.use_regex);
     }
     if previous || next {
         bar.search.step(previous);
     }
-    response.request_focus();
+    let error = bar.search.error();
+    let skipped = bar.search.skipped_lines();
+    let color = if error.is_some() || skipped { p.error_fg } else { p.foreground };
+    if error.is_some() || skipped {
+        ui.painter().rect_stroke(rect, 4, Stroke::new(1.5_f32, color), egui::StrokeKind::Inside);
+    }
+    if let Some(area) = status {
+        let compact = area.width() < 86.;
+        let mut label = match (error, bar.search.progress()) {
+            (Some(msg), _) => if compact { "Error" } else { msg }.to_owned(),
+            _ if bar.query.is_empty() => if compact { "" } else { "Terminal" }.to_owned(),
+            (_, None) => if compact { "…" } else { "Searching…" }.to_owned(),
+            (_, Some((_, 0, _))) if compact => "0".to_owned(),
+            (_, Some((_, 0, _))) if skipped => "Lines skipped".to_owned(),
+            (_, Some((_, 0, _))) => "No results".to_owned(),
+            (_, Some((i, total, limited))) => {
+                let suffix = if limited { "+" } else { "" };
+                if compact {
+                    format!("{total}{suffix}")
+                } else {
+                    format!("{i}/{total}{suffix}")
+                }
+            }
+        };
+        if skipped && error.is_none() {
+            label.push('!');
+        }
+        ui.painter_at(area).text(
+            area.right_center(),
+            Align2::RIGHT_CENTER,
+            label,
+            FontId::proportional(12.),
+            color,
+        );
+    }
+    hint(response, match error {
+        Some("Invalid regex") => "Invalid regex or pattern too complex. Use Rust syntax without lookaround or backreferences.",
+        Some(message) => message,
+        None if skipped => "Partial results. Whole Word and Regex skip logical lines over 8 KiB. Turn both off to search longer lines.",
+        None => "Search this terminal’s screen and scrollback, ignoring case. Enter for next, Shift+Enter for previous, Escape to close. Up to 256 characters and the latest 10,000 matches. Whole Word and Regex join soft wraps and skip lines over 8 KiB.",
+    }).request_focus();
     state.terminal_find = Some(bar);
 }
 
 impl FindBar {
+    #[cfg(test)]
+    pub(super) fn modes(&self) -> (&str, bool, bool) {
+        (&self.query, self.whole_word, self.use_regex)
+    }
+
     pub(super) fn paint(
         &self,
         painter: &Painter,

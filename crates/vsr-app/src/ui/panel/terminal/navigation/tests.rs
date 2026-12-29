@@ -116,6 +116,13 @@ fn click(state: &mut VsrAppState, ctx: &Context, width: f32, target: &str, butto
             _ => None,
         })
         .unwrap_or_else(|| panic!("missing {target}"));
+    let mode = matches!(target, "\u{eb38}" | "\u{eb7e}")
+        .then(|| egui::Id::new(("terminal-find", target.chars().next().unwrap())));
+    if let Some(id) = mode {
+        let field = ctx.read_response(egui::Id::new("terminal-find")).unwrap();
+        assert!(!field.interact_rect.contains(pos), "{target} at {pos:?} overlaps {field:?}");
+        assert!(ctx.read_response(id).unwrap().interact_rect.contains(pos));
+    }
     let _ = frame(state, ctx, width, vec![Event::PointerMoved(pos)]);
     for pressed in [true, false] {
         let _ = frame(
@@ -124,6 +131,22 @@ fn click(state: &mut VsrAppState, ctx: &Context, width: f32, target: &str, butto
             width,
             vec![Event::PointerButton { pos, button, pressed, modifiers: Modifiers::NONE }],
         );
+        if let Some(id) = mode {
+            let response = ctx.read_response(id).expect("Find mode disappeared");
+            assert!(response.interact_rect.contains(pos), "button moved to {response:?}");
+            let received =
+                if pressed { response.is_pointer_button_down_on() } else { response.clicked() };
+            assert!(
+                received,
+                "{target} at {pos:?}, down {pressed}, {response:?}, hit {:?}, layer {:?}",
+                ctx.interaction_snapshot(|s| (
+                    s.clicked,
+                    s.hovered.clone(),
+                    s.contains_pointer.clone()
+                )),
+                ctx.layer_id_at(pos)
+            );
+        }
     }
 }
 
@@ -171,6 +194,93 @@ fn terminal_navigation_wraps_reveals_and_never_creates_a_shell() {
     let task = state.terminal_manager.get(second).unwrap();
     assert_eq!(super::super::name(task), "Task: a\\u{202e}b");
     assert_eq!(task.title, "Task: a\u{202e}b");
+    state.terminal_manager.close_all();
+}
+
+#[test]
+fn terminal_find_mode_buttons_preserve_focus_and_keep_input_out_of_the_live_pty() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut state, ctx) = app(&dir);
+    #[cfg(unix)]
+    let opts = TerminalSpawnOptions::default().with_shell("/bin/sh").with_args([
+        "-c",
+        r#"printf 'test1 xtest2 TEST3 test4_\n'; read -r line && printf 'received:[%s]\n' "$line""#,
+    ]);
+    #[cfg(windows)]
+    let opts = TerminalSpawnOptions::default()
+        .with_shell(
+            std::path::PathBuf::from(std::env::var_os("SystemRoot").unwrap())
+                .join("System32/cmd.exe")
+                .to_string_lossy(),
+        )
+        .with_cwd(dir.path())
+        .with_args([
+            "/d",
+            "/q",
+            "/v:on",
+            "/c",
+            "echo test1 xtest2 TEST3 test4_& set /p line= & echo received:[!line!]",
+        ]);
+    let id = state.try_start_terminal(opts, None, true).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(8);
+    while !state.terminal_manager.get(id).unwrap().session.plain_text().contains("test4_") {
+        assert!(Instant::now() < deadline, "terminal fixture did not start");
+        std::thread::sleep(Duration::from_millis(15));
+    }
+    execute_command(&mut state, &ctx, "workbench.action.terminal.focusFind");
+    frame(&mut state, &ctx, 650., vec![]);
+    let size = state.terminal_last_size;
+    frame(&mut state, &ctx, 650., vec![Event::Paste("test[0-9]".into())]);
+    let wait = |state: &mut VsrAppState, label: &str| {
+        let deadline = Instant::now() + Duration::from_secs(8);
+        loop {
+            let output = frame(state, &ctx, 650., vec![]);
+            if output.shapes.iter().any(|s| matches!(&s.shape, egui::Shape::Text(t)
+                if t.galley.text() == label && s.clip_rect.contains(t.visual_bounding_rect().center())))
+            {
+                break;
+            }
+            let bar = state.terminal_find.as_ref().expect("Find bar closed unexpectedly");
+            assert!(
+                Instant::now() < deadline,
+                "missing {label}, modes {:?}, progress {:?}, error {:?}, screen {:?}",
+                bar.modes(),
+                bar.search.progress(),
+                bar.search.error(),
+                state.terminal_manager.get(id).unwrap().session.plain_text()
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(state.terminal_last_size, size);
+        assert!(crate::app::editing_text_field(&ctx));
+    };
+    wait(&mut state, "No results");
+    click(&mut state, &ctx, 650., "\u{eb38}", PointerButton::Primary);
+    assert_eq!(state.terminal_find.as_ref().unwrap().modes(), ("test[0-9]", false, true));
+    wait(&mut state, "4/4");
+    click(&mut state, &ctx, 650., "\u{eb7e}", PointerButton::Primary);
+    assert_eq!(state.terminal_find.as_ref().unwrap().modes(), ("test[0-9]", true, true));
+    wait(&mut state, "2/2");
+    frame(&mut state, &ctx, 650., vec![key(Key::Enter)]);
+    wait(&mut state, "1/2");
+    frame(&mut state, &ctx, 650., vec![Event::Paste("[".into())]);
+    wait(&mut state, "Invalid regex");
+    click(&mut state, &ctx, 240., "\u{eb38}", PointerButton::Primary);
+    wait(&mut state, "No results");
+    frame(&mut state, &ctx, 650., vec![key(Key::Escape)]);
+    assert!(state.terminal_find.is_none() && state.terminal_focused);
+    let tab = state.terminal_manager.get(id).unwrap();
+    tab.session.write_bytes(b"probe\r").unwrap();
+    let deadline = Instant::now() + Duration::from_secs(8);
+    loop {
+        let text = tab.session.plain_text();
+        assert!(!text.contains("test[0-9]"), "{text}");
+        if text.contains("received:[probe]") {
+            break;
+        }
+        assert!(Instant::now() < deadline, "{text}");
+        std::thread::sleep(Duration::from_millis(15));
+    }
     state.terminal_manager.close_all();
 }
 

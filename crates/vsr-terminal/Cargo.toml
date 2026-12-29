@@ -13,6 +13,7 @@ workspace = true
 [dependencies]
 vsr-core = { workspace = true }
 portable-pty = { workspace = true }
+regex = { workspace = true }
 vt100 = { workspace = true }
 serde = { workspace = true }
 thiserror = { workspace = true }

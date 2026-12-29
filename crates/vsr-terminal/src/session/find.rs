@@ -5,6 +5,7 @@ use super::Screen;
 use std::collections::VecDeque;
 use std::ops::Range;
 
+mod pattern;
 #[cfg(test)]
 mod tests;
 
@@ -17,10 +18,14 @@ struct Point {
     col: u16,
 }
 
-/// Bounded, case-insensitive literal search. Use one instance per terminal
-/// and query. Only positions are retained, never a copy of the output.
+/// Bounded, case-insensitive search. Use one instance per terminal Find bar.
+/// Plain literals stream through KMP. Word/regex modes buffer bounded batches
+/// of complete logical lines until the background matcher returns positions.
 #[derive(Default)]
 pub struct TerminalFind {
+    pattern: Option<Box<pattern::Pattern>>,
+    worker: pattern::Worker,
+    error: Option<&'static str>,
     needle: Vec<char>,
     prefix: Vec<usize>,
     matched: usize,
@@ -59,6 +64,35 @@ impl TerminalFind {
         Self { needle, prefix, reveal: true, ..Self::default() }
     }
 
+    /// Reset navigation and invalidate work in flight, reusing the same worker.
+    pub fn set_query(&mut self, query: &str, whole_word: bool, use_regex: bool) {
+        let worker = std::mem::take(&mut self.worker);
+        *self = if query.is_empty() || !(whole_word || use_regex) {
+            Self::new(query)
+        } else if query.chars().nth(Self::QUERY_LIMIT).is_some() {
+            Self { error: Some("Query too long"), ..Self::default() }
+        } else {
+            Self {
+                pattern: Some(Box::new(pattern::Pattern::new(query, whole_word, use_regex))),
+                reveal: true,
+                ..Self::default()
+            }
+        };
+        self.worker = worker;
+    }
+
+    #[must_use]
+    pub fn error(&self) -> Option<&'static str> {
+        self.error
+    }
+
+    /// Word/regex searches skip whole lines over 8 KiB, never a suffix or
+    /// prefix that could produce a false boundary or anchor match.
+    #[must_use]
+    pub fn skipped_lines(&self) -> bool {
+        self.pattern.as_ref().is_some_and(|p| p.skipped)
+    }
+
     /// Navigation is queued while the first pass is incomplete.
     pub fn step(&mut self, previous: bool) {
         self.movement = self.movement.saturating_add(if previous { -1 } else { 1 });
@@ -93,7 +127,7 @@ impl TerminalFind {
     }
 
     pub(super) fn update(&mut self, screen: &mut Screen) {
-        if self.needle.is_empty() {
+        if self.error.is_some() || (self.needle.is_empty() && self.pattern.is_none()) {
             self.done = true;
             return;
         }
@@ -110,7 +144,7 @@ impl TerminalFind {
                     self.resized_selection = self.hits.get(self.current).map(|hit| hit.0);
                 }
             }
-            self.revision = Some(screen.revision);
+            let changed = self.revision.replace(screen.revision).is_some();
             self.hits.clear();
             self.recent.clear();
             self.matched = 0;
@@ -118,24 +152,26 @@ impl TerminalFind {
             self.limited = false;
             self.done = false;
             self.history = grid.scrollback_len();
-        }
-        if !self.done {
-            let stop = (self.next + (CELLS_PER_PASS / usize::from(cols)).max(1))
-                .min(self.history + height);
-            while self.next < stop {
-                grid.set_scrollback(self.history.saturating_sub(self.next));
-                let first = self.next.saturating_sub(self.history) as u16;
-                for row in first..rows {
-                    self.line(grid, row, cols);
-                    self.next += 1;
-                    if self.next >= stop {
-                        break;
-                    }
+            if let Some(pattern) = &mut self.pattern {
+                pattern.reset();
+                // While output streams in, do not keep copying the first
+                // batch just to discard it on every successive frame.
+                if changed {
+                    return;
                 }
             }
+        }
+        if !self.done {
+            let result = self.scan(grid, rows, cols);
             grid.set_scrollback(saved);
-            if self.next < self.history + height {
-                return;
+            match result {
+                Ok(false) => return,
+                Err(error) => {
+                    self.error = Some(error);
+                    self.hits.clear();
+                    self.limited = false;
+                }
+                Ok(true) => {}
             }
             self.done = true;
             self.current = self
@@ -158,6 +194,45 @@ impl TerminalFind {
         self.movement = 0;
     }
 
+    fn scan(
+        &mut self,
+        grid: &mut vt100::Screen,
+        rows: u16,
+        cols: u16,
+    ) -> Result<bool, &'static str> {
+        if let Some(pattern) = &mut self.pattern {
+            let Some(hits) = pattern.receive()? else { return Ok(false) };
+            for (start, end) in hits {
+                self.record(start, end);
+            }
+        }
+        let total = self.history + usize::from(rows);
+        let stop = (self.next + (CELLS_PER_PASS / usize::from(cols)).max(1)).min(total);
+        'scan: while self.next < stop {
+            grid.set_scrollback(self.history.saturating_sub(self.next));
+            let first = self.next.saturating_sub(self.history) as u16;
+            for row in first..rows {
+                if self.pattern.as_ref().is_some_and(|p| p.full()) {
+                    break 'scan;
+                }
+                self.line(grid, row, cols);
+                self.next += 1;
+                if self.next >= stop {
+                    break;
+                }
+            }
+        }
+        if let Some(pattern) = &mut self.pattern {
+            if self.next == total {
+                pattern.end_line();
+            }
+            if pattern.submit(&mut self.worker)? {
+                return Ok(false);
+            }
+        }
+        Ok(self.next == total)
+    }
+
     fn line(&mut self, screen: &vt100::Screen, row: u16, cols: u16) {
         let mut filled = 0;
         for col in 0..cols {
@@ -170,17 +245,30 @@ impl TerminalFind {
                 self.feed(' ', gap, gap + 1);
             }
             filled = col.saturating_add(if cell.is_wide() { 2 } else { 1 }).min(cols);
-            for ch in cell.contents().chars().flat_map(char::to_lowercase) {
+            for ch in cell.contents().chars() {
                 self.feed(ch, col, filled);
             }
         }
         if !screen.row_wrapped(row) {
+            if let Some(pattern) = &mut self.pattern {
+                pattern.end_line();
+            }
             self.matched = 0;
             self.recent.clear();
         }
     }
 
     fn feed(&mut self, ch: char, col: u16, end: u16) {
+        if let Some(pattern) = &mut self.pattern {
+            pattern.push(ch, self.next, col, end);
+            return;
+        }
+        for ch in ch.to_lowercase() {
+            self.literal(ch, col, end);
+        }
+    }
+
+    fn literal(&mut self, ch: char, col: u16, end: u16) {
         if self.recent.len() == self.needle.len() {
             self.recent.pop_front();
         }
@@ -190,12 +278,16 @@ impl TerminalFind {
         }
         self.matched += usize::from(ch == self.needle[self.matched]);
         if self.matched == self.needle.len() {
-            if self.hits.len() == MAX_HITS {
-                self.hits.pop_front();
-                self.limited = true;
-            }
-            self.hits.push_back((self.recent[0], Point { line: self.next, col: end }));
+            self.record(self.recent[0], Point { line: self.next, col: end });
             self.matched = 0;
         }
+    }
+
+    fn record(&mut self, start: Point, end: Point) {
+        if self.hits.len() == MAX_HITS {
+            self.hits.pop_front();
+            self.limited = true;
+        }
+        self.hits.push_back((start, end));
     }
 }
