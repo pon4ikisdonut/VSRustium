@@ -1051,15 +1051,7 @@ async fn handle_incoming_message(
             Some("workspace/workspaceFolders") => {
                 json!({"jsonrpc":"2.0", "id":id, "result":folders})
             }
-            Some("workspace/configuration") => match msg["params"]["items"].as_array() {
-                // No per-section settings yet. Null asks the server to use its defaults.
-                Some(items) => {
-                    json!({"jsonrpc":"2.0", "id":id, "result":vec![Value::Null; items.len()]})
-                }
-                None => {
-                    json!({"jsonrpc":"2.0", "id":id, "error":{"code":-32602, "message":"Expected configuration items"}})
-                }
-            },
+            Some("workspace/configuration") => configuration_reply(id, &msg["params"]["items"]),
             _ => {
                 json!({"jsonrpc":"2.0", "id":id, "error":{"code":-32601, "message":"Method not found"}})
             }
@@ -1107,9 +1099,38 @@ async fn fail_all_pending(pending: &PendingMap) {
     }
 }
 
+const MAX_CONFIG_ITEMS: usize = 4096;
+
+fn configuration_reply(id: &Value, items: &Value) -> Value {
+    // Bound the reply before allocating one JSON null per requested section.
+    match items.as_array() {
+        Some(items) if items.len() <= MAX_CONFIG_ITEMS => {
+            json!({"jsonrpc":"2.0", "id":id, "result":vec![Value::Null; items.len()]})
+        }
+        _ => json!({"jsonrpc":"2.0", "id":id, "error":{"code":-32602,
+            "message":"Expected a bounded array of configuration items"}}),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn configuration_reply_limits_and_preserves_request_id() {
+        let id = json!("request");
+        for n in [0, 1, MAX_CONFIG_ITEMS] {
+            let reply = configuration_reply(&id, &Value::Array(vec![Value::Null; n]));
+            assert_eq!(reply["result"], Value::Array(vec![Value::Null; n]));
+            assert_eq!(reply["id"], id);
+        }
+        for bad in [Value::Null, json!({}), Value::Array(vec![Value::Null; MAX_CONFIG_ITEMS + 1])] {
+            let reply = configuration_reply(&id, &bad);
+            assert_eq!(reply["error"]["code"], -32602);
+            assert_eq!(reply["id"], id);
+            assert!(reply.get("result").is_none());
+        }
+    }
 
     #[test]
     fn path_to_file_uri_unix_absolute_path() {
