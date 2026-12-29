@@ -113,41 +113,34 @@ impl Scope {
     }
 }
 
-fn check_file(meta: &fs::Metadata) -> Result<()> {
-    ensure!(meta.is_file() && meta.len() <= MAX_BYTES, "Invalid {FILE}");
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::MetadataExt;
-        ensure!(meta.file_attributes() & 0x400 == 0, "Unexpected reparse point for {FILE}");
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt;
-        ensure!(meta.nlink() == 1, "Unexpected link for {FILE}");
-    }
-    Ok(())
+fn private_data(data: &Path) -> Result<()> {
+    regular_dir(data)?;
+    crate::file_access::private(&data.symlink_metadata()?).with_context(|| {
+        format!("Expected private extension settings directory {}", data.display())
+    })
 }
 
 fn read(data: &Path) -> Result<Exclusions> {
     ensure!(data.is_absolute(), "Extension settings require an absolute profile directory");
     regular_dir(data)?;
     let path = data.join(FILE);
-    let meta = match path.symlink_metadata() {
-        Ok(meta) => meta,
-        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(Exclusions::new()),
-        Err(err) => return Err(err.into()),
-    };
-    check_file(&meta)?;
-    let input = match fs::File::open(path) {
+    // Older profiles may have a shared-readable data directory but no workspace
+    // settings. Never create or consume exclusions there until it is private.
+    if matches!(path.symlink_metadata(), Err(err) if err.kind() == io::ErrorKind::NotFound) {
+        return Ok(Exclusions::new());
+    }
+    private_data(data)?;
+    let input = match crate::file_access::open_regular(&path) {
         Ok(file) => file,
-        // A concurrent writer may have just cleared the last exclusion.
         Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(Exclusions::new()),
         Err(err) => return Err(err.into()),
     };
-    check_file(&input.metadata()?)?;
+    let meta = input.metadata()?;
+    crate::file_access::private(&meta)?;
+    ensure!(meta.len() <= MAX_BYTES, "Invalid {FILE}");
     let mut bytes = Vec::new();
     input.take(MAX_BYTES + 1).read_to_end(&mut bytes)?;
-    ensure!(bytes.len() as u64 <= MAX_BYTES, "{FILE} exceeds 1 MiB");
+    ensure!(bytes.len() as u64 == meta.len(), "{FILE} changed while reading");
     let entries: Exclusions = serde_json::from_slice(&bytes).context(FILE)?;
     ensure!(
         entries.iter().all(|(key, id)| {
@@ -162,6 +155,7 @@ fn read(data: &Path) -> Result<Exclusions> {
 }
 
 fn edit(data: &Path, change: impl FnOnce(&mut Exclusions) -> Result<bool>) -> Result<()> {
+    private_data(data)?;
     let path = data.join(FILE);
     // Serialize writers across IDs and windows. Always merge with the current disk copy.
     let writer =

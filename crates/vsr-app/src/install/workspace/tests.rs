@@ -143,7 +143,7 @@ fn saved_workspace_key_ignores_folder_order_and_labels_and_rejects_unnamed_multi
 fn workspace_and_profile_changes_merge_preserve_updates_and_clear_only_uninstalled_ids(
 ) -> Result<()> {
     let temp = tempfile::tempdir()?;
-    let data = temp.path();
+    let data = &temp.path().join("data");
     let a = Scope("a".repeat(64));
     let b = Scope("b".repeat(64));
     let old = package(data, "Tools", "1.0.0", None)?;
@@ -177,7 +177,7 @@ fn workspace_and_profile_changes_merge_preserve_updates_and_clear_only_uninstall
 #[test]
 fn conflicts_and_invalid_workspace_settings_do_not_erase_packages_or_other_records() -> Result<()> {
     let temp = tempfile::tempdir()?;
-    let data = temp.path();
+    let data = &temp.path().join("data");
     let path = data.join(FILE);
     let scope = Scope("a".repeat(64));
     let ext = package(data, "Tools", "1.0.0", None)?;
@@ -213,5 +213,27 @@ fn conflicts_and_invalid_workspace_settings_do_not_erase_packages_or_other_recor
         assert_eq!(fs::read(&target)?, before);
         assert!(path.is_symlink());
     }
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn workspace_exclusions_require_private_directory_and_regular_private_file() -> Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir()?;
+    let data = dir.path().join("data");
+    crate::install::create_profile_dir(&data)?;
+    let path = data.join(FILE);
+    fs::write(&path, "[]")?;
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o600))?;
+    assert!(read(&data)?.is_empty());
+    fs::set_permissions(&data, fs::Permissions::from_mode(0o755))?;
+    assert!(read(&data).is_err());
+    fs::set_permissions(&data, fs::Permissions::from_mode(0o700))?;
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o644))?;
+    assert!(read(&data).is_err());
+    fs::remove_file(&path)?;
+    rustix::fs::mkfifoat(rustix::fs::CWD, &path, rustix::fs::Mode::RUSR)?;
+    assert!(read(&data).is_err());
     Ok(())
 }

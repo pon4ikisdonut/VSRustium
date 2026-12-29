@@ -27,6 +27,18 @@ pub(crate) fn pick(state: &mut VsrAppState, ctx: &egui::Context) {
     crate::marketplace::review_folder(state, ctx, folder);
 }
 
+pub(crate) fn create_profile_dir(path: &Path) -> Result<()> {
+    let mut builder = fs::DirBuilder::new();
+    builder.recursive(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        builder.mode(0o700);
+    }
+    builder.create(path)?;
+    regular_dir(path)
+}
+
 fn regular_dir(folder: &Path) -> Result<()> {
     ensure!(
         crate::file_access::regular(&folder.symlink_metadata()?, true),
@@ -79,9 +91,8 @@ pub(crate) fn read_manifest(folder: &Path) -> Result<ExtensionManifest> {
 }
 
 pub(crate) fn read_vsix(path: &Path) -> Result<(ExtensionManifest, Vec<u8>)> {
-    ensure!(path.symlink_metadata()?.is_file(), "Choose a regular VSIX file");
     let mut bytes = Vec::new();
-    fs::File::open(path)?.take(MAX_PACKAGE + 1).read_to_end(&mut bytes)?;
+    open_regular(path)?.take(MAX_PACKAGE + 1).read_to_end(&mut bytes)?;
     let manifest = {
         let mut archive = archive(&bytes)?;
         let entry =
@@ -245,7 +256,7 @@ pub(crate) fn install_reviewed_folder(
 ) -> Result<Change> {
     regular_dir(folder)?;
     let source = folder.canonicalize()?;
-    fs::create_dir_all(data)?;
+    create_profile_dir(data)?;
     let root = data.canonicalize()?;
     ensure!(
         !root.starts_with(&source) && !source.starts_with(root.join("extensions")),
@@ -265,8 +276,7 @@ fn stage_install(
     unpack: impl FnOnce(&Path) -> Result<()>,
 ) -> Result<Change> {
     let registry = data.join("extensions");
-    fs::create_dir_all(&registry)?;
-    regular_dir(&registry)?;
+    create_profile_dir(&registry)?;
     let stage = data.join(format!(
         ".extension-stage-{}-{}",
         std::process::id(),
@@ -416,6 +426,22 @@ mod tests {
         assert_eq!(vsix(&bytes, root, Some(("demo.bundle", "1.0.0"))).unwrap(), "demo.bundle");
         assert!(root.join("extensions/demo.bundle/package.json").is_file());
         assert_eq!(fs::read_dir(root.join("extensions")).unwrap().count(), 1);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn vsix_input_must_be_a_regular_file() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let input = dir.path().join("input.vsix");
+        let archive = dir.path().join("real.vsix");
+        fs::write(&archive, node_vsix(None))?;
+        read_vsix(&archive)?;
+        std::os::unix::fs::symlink(&archive, &input)?;
+        assert!(read_vsix(&input).is_err());
+        fs::remove_file(&input)?;
+        rustix::fs::mkfifoat(rustix::fs::CWD, &input, rustix::fs::Mode::RUSR)?;
+        assert!(read_vsix(&input).is_err());
+        Ok(())
     }
 
     #[test]

@@ -43,18 +43,50 @@ pub(crate) fn newer(candidate: &str, current: &str) -> bool {
 fn lock_file(data: &Path, id: &str, scope: Option<&Scope>) -> Result<File> {
     ensure!(valid_id(id), "Invalid package identifier");
     let locks = data.join(".extension-locks");
-    fs::create_dir_all(&locks)?;
-    regular_dir(&locks)?;
-    let path = locks.join(match scope {
+    super::create_profile_dir(&locks)?;
+    let name = match scope {
         Some(scope) => scope.lock_name(id),
         None => format!("{}.lock", id.to_ascii_lowercase()),
-    });
+    };
+    let path = locks.join(&name);
+    let check = |meta: &fs::Metadata| -> Result<()> {
+        ensure!(crate::file_access::regular(meta, false), "Invalid extension lock");
+        crate::file_access::private(meta)?;
+        Ok(())
+    };
     match path.symlink_metadata() {
-        Ok(meta) => ensure!(meta.is_file(), "Invalid extension lock"),
+        Ok(meta) => check(&meta)?,
         Err(err) if err.kind() == io::ErrorKind::NotFound => (),
         Err(err) => return Err(err.into()),
     }
-    Ok(File::options().read(true).write(true).create(true).truncate(false).open(path)?)
+    #[cfg(unix)]
+    let file = {
+        use rustix::fs::{open, openat, Mode, OFlags};
+        let flags = OFlags::CLOEXEC | OFlags::NOFOLLOW | OFlags::NONBLOCK;
+        let dir =
+            File::from(open(&locks, OFlags::RDONLY | OFlags::DIRECTORY | flags, Mode::empty())?);
+        crate::file_access::private(&dir.metadata()?)
+            .with_context(|| format!("Expected private lock directory {}", locks.display()))?;
+        File::from(openat(
+            &dir,
+            name.as_str(),
+            flags | OFlags::RDWR | OFlags::CREATE,
+            Mode::RUSR | Mode::WUSR,
+        )?)
+    };
+    #[cfg(not(unix))]
+    let file = {
+        let mut options = File::options();
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+            options.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+        }
+        options.read(true).write(true).create(true).truncate(false).open(path)?
+    };
+    check(&file.metadata()?)?;
+    Ok(file)
 }
 
 /// Closing a file descriptor may leave a Unix lock alive while another thread
@@ -151,7 +183,10 @@ pub(super) fn selected(
     let actual = read_manifest(&current.path)?;
     let enabled = match current.path.join(DISABLED_MARKER).symlink_metadata() {
         Ok(meta) => {
-            ensure!(meta.is_file() && meta.len() == 0, "Invalid disabled marker");
+            ensure!(
+                crate::file_access::regular(&meta, false) && meta.len() == 0,
+                "Invalid disabled marker"
+            );
             false
         }
         Err(err) if err.kind() == io::ErrorKind::NotFound => true,
@@ -263,6 +298,16 @@ pub(super) fn commit(
                 && existing.local(&id).is_none(),
             "{id} already exists. Refresh Extensions to check for updates."
         );
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        {
+            use rustix::fs::{open, renameat_with, Mode, OFlags, RenameFlags};
+            let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+            let source = open(data, flags, Mode::empty())?;
+            let target = open(&registry, flags, Mode::empty())?;
+            let name = stage.file_name().context("Invalid extension stage")?;
+            renameat_with(&source, name, &target, id.as_str(), RenameFlags::NOREPLACE)?;
+        }
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
         fs::rename(stage, &dest)?;
         (dest, true, format!("Installed {id} {}", manifest.version), None)
     };
@@ -283,6 +328,31 @@ pub(super) fn commit(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn extension_lock_requires_private_directory_and_single_regular_file() -> Result<()> {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        let data = tempfile::tempdir()?;
+        let open = || lock_file(data.path(), "demo.node", None);
+        let locks = data.path().join(".extension-locks");
+        let path = locks.join("demo.node.lock");
+        assert_eq!(open()?.metadata()?.mode() & 0o777, 0o600);
+        assert_eq!(locks.metadata()?.mode() & 0o777, 0o700);
+        fs::set_permissions(&locks, fs::Permissions::from_mode(0o755))?;
+        assert!(open().is_err());
+        fs::set_permissions(&locks, fs::Permissions::from_mode(0o700))?;
+        let other = locks.join("other");
+        fs::hard_link(&path, &other)?;
+        assert!(open().is_err());
+        fs::remove_file(&path)?;
+        std::os::unix::fs::symlink(other, &path)?;
+        assert!(open().is_err());
+        fs::remove_file(&path)?;
+        rustix::fs::mkfifoat(rustix::fs::CWD, &path, rustix::fs::Mode::RUSR)?;
+        assert!(open().is_err());
+        Ok(())
+    }
 
     #[test]
     fn shared_and_exclusive_guards_unlock_even_with_duplicated_handles() {

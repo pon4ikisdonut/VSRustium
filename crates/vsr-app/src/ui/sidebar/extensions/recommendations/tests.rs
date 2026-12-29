@@ -1,4 +1,5 @@
 use super::*;
+use std::fs;
 use vsr_lsp::{ExtensionRegistry, ExtensionSource};
 
 fn folder(root: &Path, name: &str, text: &str) -> (PathBuf, String) {
@@ -112,4 +113,21 @@ fn do_not_follow_redirected_project_files_or_directories() {
     let list = List::collect(None, vec![(first, "a".into()), (second, "b".into())], || false);
     assert!(list.entries.is_empty());
     assert_eq!(list.warnings.len(), 2);
+}
+
+#[cfg(unix)]
+#[test]
+fn workspace_recommendations_reject_link_and_pipe() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("test.code-workspace");
+    let target = dir.path().join("other");
+    fs::write(&target, r#"{"extensions":{"recommendations":["test.a"]}}"#)?;
+    std::os::unix::fs::symlink(target, &path)?;
+    let mut budget = MAX_FILE;
+    assert!(read(&path, true, &mut budget).is_err());
+    fs::remove_file(&path)?;
+    rustix::fs::mkfifoat(rustix::fs::CWD, &path, rustix::fs::Mode::RUSR)?;
+    assert!(read(&path, true, &mut budget).is_err());
+    assert_eq!(budget, MAX_FILE);
+    Ok(())
 }

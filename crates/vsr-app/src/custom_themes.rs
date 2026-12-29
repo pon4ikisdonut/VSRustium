@@ -1,5 +1,9 @@
 //! Persist a standalone VS Code color theme as a local declarative extension.
-use std::{fs, io::Read, path::Path};
+use std::{
+    fs,
+    io::{Read, Write},
+    path::Path,
+};
 
 use anyhow::{ensure, Context, Result};
 use serde_json::{json, Value};
@@ -29,9 +33,8 @@ pub(crate) fn pick(state: &mut VsrAppState) -> Option<String> {
 }
 
 fn import(source: &Path, data: &Path, existing: &ExtensionRegistry) -> Result<String> {
-    ensure!(source.symlink_metadata()?.is_file(), "Choose a regular file");
     let mut buffer = String::new();
-    fs::File::open(source)?.take(MAX_BYTES + 1).read_to_string(&mut buffer)?;
+    crate::file_access::open_regular(source)?.take(MAX_BYTES + 1).read_to_string(&mut buffer)?;
     ensure!(buffer.len() <= MAX_BYTES as usize, "Theme exceeds 4 MiB");
     let text = buffer.trim_start_matches('\u{feff}');
     let value = parse_jsonc_value(text)?;
@@ -87,15 +90,15 @@ fn import(source: &Path, data: &Path, existing: &ExtensionRegistry) -> Result<St
     });
 
     let extensions = data.join("extensions");
-    fs::create_dir_all(&extensions)?;
-    ensure!(extensions.symlink_metadata()?.is_dir(), "Invalid extensions directory");
+    crate::install::create_profile_dir(&extensions)?;
+    crate::file_access::private(&extensions.symlink_metadata()?)?;
     let destination = extensions.join(format!("local.{name}"));
     fs::create_dir(&destination).context("Theme already installed or destination unavailable")?;
     // The registry only discovers a folder once package.json exists.
     let result = (|| -> Result<()> {
-        fs::write(destination.join("theme.json"), text)?;
+        fs::File::create_new(destination.join("theme.json"))?.write_all(text.as_bytes())?;
         let temporary = destination.join("package.tmp");
-        fs::write(&temporary, serde_json::to_vec_pretty(&manifest)?)?;
+        fs::File::create_new(&temporary)?.write_all(&serde_json::to_vec_pretty(&manifest)?)?;
         fs::rename(temporary, destination.join("package.json"))?;
         Ok(())
     })();
@@ -110,6 +113,25 @@ fn import(source: &Path, data: &Path, existing: &ExtensionRegistry) -> Result<St
 mod tests {
     use super::*;
     use vsr_lsp::ExtensionSource;
+
+    #[cfg(unix)]
+    #[test]
+    fn theme_import_requires_a_regular_source_and_private_registry() -> Result<()> {
+        use std::os::unix::fs::PermissionsExt;
+        let root = tempfile::tempdir()?;
+        let source = root.path().join("example.json");
+        let registry = ExtensionRegistry::new();
+        rustix::fs::mkfifoat(rustix::fs::CWD, &source, rustix::fs::Mode::RUSR)?;
+        assert!(import(&source, root.path(), &registry).is_err());
+        fs::remove_file(&source)?;
+        fs::write(&source, r##"{"colors":{"editor.background":"#ffffff"}}"##)?;
+        let extensions = root.path().join("extensions");
+        fs::create_dir(&extensions)?;
+        fs::set_permissions(&extensions, fs::Permissions::from_mode(0o755))?;
+        assert!(import(&source, root.path(), &registry).is_err());
+        assert_eq!(fs::read_dir(&extensions)?.count(), 0);
+        Ok(())
+    }
 
     #[test]
     fn standalone_theme_survives_source_removal_and_rescan() {

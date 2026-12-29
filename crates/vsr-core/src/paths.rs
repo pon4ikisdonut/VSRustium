@@ -13,6 +13,17 @@ pub struct AppPaths {
     pub cache_dir: PathBuf,
 }
 
+fn create_profile_tree(path: &Path) -> Result<()> {
+    let mut builder = std::fs::DirBuilder::new();
+    builder.recursive(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        builder.mode(0o700);
+    }
+    builder.create(path).map_err(|source| VsrError::io_path(path, source))
+}
+
 impl AppPaths {
     /// Discovers platform-appropriate directories using XDG / OS conventions.
     #[must_use]
@@ -83,7 +94,7 @@ impl AppPaths {
             self.extensions_dir(),
             self.cache_dir.clone(),
         ] {
-            std::fs::create_dir_all(&dir).map_err(|source| VsrError::io_path(dir, source))?;
+            create_profile_tree(&dir)?;
         }
         Ok(())
     }

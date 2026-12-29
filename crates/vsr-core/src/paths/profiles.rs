@@ -201,7 +201,7 @@ impl AppPaths {
             if !root.is_absolute() {
                 return Err(VsrError::Config("Profiles require absolute application paths".into()));
             }
-            fs::create_dir_all(root).map_err(|e| VsrError::io_path(root, e))?;
+            super::create_profile_tree(root)?;
             let parent = root.join(PROFILES);
             make_dir(&parent, false)?;
             if exists(&parent.join(&id))? && fresh {

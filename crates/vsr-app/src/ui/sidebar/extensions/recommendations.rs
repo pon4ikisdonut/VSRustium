@@ -6,7 +6,6 @@ use egui::Id;
 use serde_json::Value;
 use std::{
     collections::{BTreeMap, BTreeSet},
-    fs,
     io::{ErrorKind, Read},
     path::{Path, PathBuf},
     sync::{Arc, OnceLock},
@@ -34,42 +33,30 @@ struct List {
     warnings: Vec<String>,
 }
 
-fn regular(path: &Path, directory: bool) -> Result<bool> {
-    let metadata = match path.symlink_metadata() {
-        Ok(meta) => meta,
-        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(false),
+fn read(path: &Path, workspace: bool, budget: &mut u64) -> Result<Option<Value>> {
+    if !workspace {
+        let parent = path.parent().ok_or_else(|| anyhow::anyhow!("Missing settings directory"))?;
+        match parent.symlink_metadata() {
+            Ok(meta) => {
+                ensure!(crate::file_access::regular(&meta, true), "Invalid settings directory")
+            }
+            Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(e.into()),
+        }
+    }
+    let input = match crate::file_access::open_regular(path) {
+        Ok(file) => file,
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
         Err(e) => return Err(e.into()),
     };
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::MetadataExt;
-        ensure!(metadata.file_attributes() & 0x400 == 0, "Skipping a reparse point");
-    }
-    ensure!(
-        if directory { metadata.is_dir() } else { metadata.is_file() },
-        "Expected a regular file or directory"
-    );
-    Ok(true)
-}
-
-fn read(path: &Path, workspace: bool, budget: &mut u64) -> Result<Option<Value>> {
-    if !workspace
-        && !regular(
-            path.parent().ok_or_else(|| anyhow::anyhow!("Missing settings directory"))?,
-            true,
-        )?
-    {
-        return Ok(None);
-    }
-    if !regular(path, false)? {
-        return Ok(None);
-    }
     let limit = MAX_FILE.min(*budget);
+    let expected = input.metadata()?.len();
+    ensure!(expected <= limit, "Recommendation file exceeds the read limit");
     let mut buffer = Vec::new();
-    fs::File::open(path)?.take(limit + 1).read_to_end(&mut buffer)?;
+    input.take(limit + 1).read_to_end(&mut buffer)?;
     let len = buffer.len() as u64;
     *budget = budget.saturating_sub(len);
-    ensure!(len <= limit, "Recommendation file exceeds the read limit");
+    ensure!(len == expected, "Recommendation file changed while reading");
     let mut config = vsr_config::parse_jsonc_value(std::str::from_utf8(&buffer)?)?;
     ensure!(config.is_object(), "Expected an object");
     if workspace {
