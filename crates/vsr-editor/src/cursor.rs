@@ -506,86 +506,83 @@ pub fn build_toggle_comment_ops(
     cursors: &[Cursor],
     prefix: &str,
 ) -> (Vec<EditOp>, Vec<Cursor>) {
-    let line_ranges = selected_line_ranges(buffer, cursors);
-    let mut lines: Vec<usize> = Vec::new();
-    for (s, e) in line_ranges {
-        for l in s..=e {
-            lines.push(l);
-        }
+    build_line_comment_ops(buffer, cursors, prefix, LineComment::Toggle)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum LineComment {
+    Toggle,
+    Add,
+    Remove,
+}
+
+pub(crate) fn build_line_comment_ops(
+    buffer: &TextBuffer,
+    cursors: &[Cursor],
+    prefix: &str,
+    action: LineComment,
+) -> (Vec<EditOp>, Vec<Cursor>) {
+    if prefix.is_empty() {
+        return (Vec::new(), cursors.to_vec());
     }
-    lines.sort_unstable();
-    lines.dedup();
-
-    let non_empty_lines: Vec<usize> =
-        lines.iter().copied().filter(|&l| !buffer.line_content(l).trim().is_empty()).collect();
-    let target_lines = if non_empty_lines.is_empty() { lines } else { non_empty_lines };
-
-    let all_commented = !target_lines.is_empty()
-        && target_lines
-            .iter()
-            .all(|&l| buffer.line_content(l).trim_start_matches([' ', '\t']).starts_with(prefix));
-
-    let prefix_with_space = format!("{prefix} ");
-    let prefix_len = prefix.chars().count();
-    let prefix_space_len = prefix_with_space.chars().count();
-
-    // Per-line edit descriptor: (line, col_char, old_len, old_text, new_text).
-    let mut edits: Vec<(usize, usize, String, String)> = Vec::new();
-    if all_commented {
-        for &line in &target_lines {
-            let content = buffer.line_content(line);
-            let leading_chars = content.chars().take_while(|c| *c == ' ' || *c == '\t').count();
-            let rest: String = content.chars().skip(leading_chars).collect();
-            let remove_str = if rest.starts_with(&prefix_with_space) {
-                prefix_with_space.clone()
-            } else {
-                prefix.to_string()
-            };
-            edits.push((line, leading_chars, remove_str, String::new()));
-        }
-    } else {
-        let min_indent = target_lines
-            .iter()
-            .map(|&l| {
-                buffer.line_content(l).chars().take_while(|c| *c == ' ' || *c == '\t').count()
-            })
-            .min()
-            .unwrap_or(0);
-        for &line in &target_lines {
-            let line_len = buffer.line_len_chars(line);
-            let col = min_indent.min(line_len);
-            edits.push((line, col, String::new(), prefix_with_space.clone()));
-        }
-    }
-
-    let mut ops = Vec::with_capacity(edits.len());
-    for &(line, col, ref old_t, ref new_t) in edits.iter().rev() {
-        let start = buffer.line_to_char(line) + col;
-        ops.push(EditOp::new(start, old_t.clone(), new_t.clone()));
-    }
-
-    let shift_pos = |char_idx: usize| -> usize {
-        let pos = buffer.char_to_pos(char_idx);
-        let mut signed_delta: isize = 0;
-        for &(line, col, ref old_t, ref new_t) in &edits {
-            let old_l = old_t.chars().count() as isize;
-            let new_l = new_t.chars().count() as isize;
-            let diff = new_l - old_l;
-            if line < pos.line {
-                signed_delta += diff;
-            } else if line == pos.line && pos.character >= col {
-                if diff < 0 {
-                    let remove = (-diff).min((pos.character - col) as isize);
-                    signed_delta -= remove;
+    let spaced = format!("{prefix} ");
+    // Merged intervals visit each line once, in source order. Only spaces
+    // and tabs count as indentation, so the byte count is also a char count.
+    let mut lines = Vec::new();
+    for (first, last) in selected_line_ranges(buffer, cursors) {
+        for line in first..=last {
+            let text = buffer.line_content(line);
+            let rest = text.trim_start_matches([' ', '\t']);
+            let indent = text.len() - rest.len();
+            let marker = rest.strip_prefix(prefix).map(|body| {
+                if body.starts_with(' ') {
+                    spaced.as_str()
                 } else {
-                    signed_delta += diff;
+                    prefix
                 }
-            }
+            });
+            lines.push((line, indent, rest.trim().is_empty(), marker));
         }
-        let _ = (prefix_len, prefix_space_len);
-        (char_idx as isize + signed_delta).max(0) as usize
+    }
+    // Preserve Toggle's blank-line behavior, including a lone empty line.
+    if lines.iter().any(|&(_, _, blank, _)| !blank) {
+        lines.retain(|&(_, _, blank, _)| !blank);
+    }
+    let remove = match action {
+        LineComment::Remove => true,
+        LineComment::Add => false,
+        LineComment::Toggle => lines.iter().all(|line| line.3.is_some()),
     };
+    let column = lines.iter().map(|line| line.1).min().unwrap_or_default();
+    let mut ops = Vec::new();
+    let mut shifts = Vec::new();
+    let mut total = 0;
+    for (line, indent, _, marker) in lines {
+        let start = buffer.line_to_char(line);
+        if remove {
+            let Some(marker) = marker else { continue };
+            ops.push(EditOp::delete(start + indent, marker));
+            total += marker.chars().count();
+        } else {
+            ops.push(EditOp::insert(start + column, spaced.as_str()));
+            total += spaced.chars().count();
+        }
+        shifts.push(total);
+    }
 
+    // Map both endpoints without rescanning all selected lines per cursor.
+    // Positions inside a removed marker collapse to its former start.
+    let shift_pos = |pos: usize| {
+        let count = ops.partition_point(|op| op.start_char <= pos);
+        if count == 0 {
+            pos
+        } else if remove {
+            let before = if count == 1 { 0 } else { shifts[count - 2] };
+            pos.saturating_sub(shifts[count - 1]).max(ops[count - 1].start_char - before)
+        } else {
+            pos + shifts[count - 1]
+        }
+    };
     let new_cursors = cursors
         .iter()
         .map(|c| Cursor {
@@ -594,6 +591,7 @@ pub fn build_toggle_comment_ops(
             preferred_col: None,
         })
         .collect();
+    ops.reverse();
 
     (ops, new_cursors)
 }

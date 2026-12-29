@@ -18,11 +18,11 @@ use crate::brackets::{find_matching_bracket, BracketMatch};
 use crate::buffer::{append_normalized, normalize_line_endings, TextBuffer};
 use crate::cursor::{
     auto_close_pair, build_dedent_ops, build_delete_lines_ops, build_duplicate_lines_down_ops,
-    build_indent_ops, build_join_lines_ops, build_move_lines_down_ops, build_move_lines_up_ops,
-    build_toggle_block_comment_ops, build_toggle_comment_ops, build_transform_case_ops,
+    build_indent_ops, build_join_lines_ops, build_line_comment_ops, build_move_lines_down_ops,
+    build_move_lines_up_ops, build_toggle_block_comment_ops, build_transform_case_ops,
     comment_prefix_for_language, is_closing_delim, line_leading_indent, next_word_boundary,
     normalize_cursors, prev_word_boundary, selected_line_ranges, word_range_at, CaseTransform,
-    Cursor,
+    Cursor, LineComment,
 };
 use crate::error::Result;
 use crate::find::{FindEngine, FindMatch, FindOptions};
@@ -756,13 +756,29 @@ impl EditorDocument {
 
     /// Toggles line comments using the document's language comment prefix.
     pub fn toggle_line_comment(&mut self) -> bool {
+        self.line_comment(LineComment::Toggle)
+    }
+
+    /// Add one layer to the entire selection, including commented lines.
+    pub fn add_line_comment(&mut self) -> bool {
+        self.line_comment(LineComment::Add)
+    }
+
+    /// Remove one layer where present. Plain lines are left untouched.
+    pub fn remove_line_comment(&mut self) -> bool {
+        self.line_comment(LineComment::Remove)
+    }
+
+    fn line_comment(&mut self, action: LineComment) -> bool {
         let Some(prefix) = comment_prefix_for_language(self.language) else {
             return false;
         };
-        let (ops, new_cursors) = build_toggle_comment_ops(&self.buffer, &self.cursors, prefix);
-        if !ops.is_empty() {
-            self.apply_ops(ops, new_cursors, EditGroup::Command);
+        let (ops, new_cursors) =
+            build_line_comment_ops(&self.buffer, &self.cursors, prefix, action);
+        if ops.is_empty() {
+            return false;
         }
+        self.apply_ops(ops, new_cursors, EditGroup::Command);
         true
     }
 

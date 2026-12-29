@@ -6,6 +6,8 @@ use super::{has_rule_or_prefix, key_event_specs, KeybindingMatcher, VsrAppState}
 use egui::{Context, Event, Key, Modifiers, RawInput, ViewportCommand};
 use std::collections::VecDeque;
 
+mod chord_copy;
+
 #[cfg(test)]
 mod tests;
 
@@ -16,6 +18,7 @@ pub(super) struct OrderedInput {
     pub(super) tab_owned_by_widget: bool,
     deferred_close: bool,
     saw_v_press: bool,
+    chord_copy: Option<chord_copy::Candidate>,
 }
 
 impl OrderedInput {

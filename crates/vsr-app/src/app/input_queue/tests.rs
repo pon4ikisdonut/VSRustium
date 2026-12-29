@@ -331,6 +331,139 @@ fn native_shift_cut_opens_extensions_once_and_respects_user_rules() -> anyhow::R
 }
 
 #[test]
+fn line_comment_chords_accept_key_and_native_copy_without_stealing_ctrl_c() -> anyhow::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let (mut app, ctx) = editing_app(dir.path())?;
+    let path = dir.path().join("sample.rs");
+    let original = "\u{feff}let π = 3;\r\n// old\r\n";
+    std::fs::write(&path, original)?;
+    app.state.open_file(&path).unwrap();
+    let doc = app.state.active_doc_mut().unwrap();
+    doc.toggle_breakpoint(1);
+    doc.select_all();
+    let plain = egui::Modifiers { shift: false, ..shifted_command() };
+    assert_eq!(dispatch_frame(&mut app, &ctx, plain, vec![Event::Copy]), [Event::Copy]);
+    let prefix = |app: &mut VsrApp| {
+        assert!(dispatch_frame(app, &ctx, plain, vec![shortcut(Key::K)]).is_empty());
+    };
+    prefix(&mut app);
+    assert!(dispatch_frame(&mut app, &ctx, plain, vec![Event::Copy]).is_empty());
+    assert!(!app.state.active_doc().unwrap().is_dirty());
+    dispatch_frame(&mut app, &ctx, egui::Modifiers::NONE, vec![key_event(Key::C, false)]);
+    let added = "// let π = 3;\r\n// // old\r\n";
+    assert_eq!(app.state.active_doc().unwrap().buffer.text(), added);
+    run_batch(&mut app, &ctx, vec![shortcut(Key::K), shortcut(Key::U)]);
+    assert_eq!(app.state.active_doc().unwrap().to_save_bytes(), original.as_bytes());
+    run_batch(&mut app, &ctx, vec![shortcut(Key::K), shortcut(Key::C)]);
+    assert_eq!(app.state.active_doc().unwrap().buffer.text(), added);
+    run_batch(&mut app, &ctx, vec![shortcut(Key::Z)]);
+    assert_eq!(app.state.active_doc().unwrap().to_save_bytes(), original.as_bytes());
+    // Both releases may arrive in the same OS batch after Ctrl went up.
+    run_batch(
+        &mut app,
+        &ctx,
+        vec![shortcut(Key::K), key_event(Key::K, false), Event::Copy, key_event(Key::C, false)],
+    );
+    let doc = app.state.active_doc().unwrap();
+    assert_eq!(doc.buffer.text(), added);
+    assert!(doc.breakpoints.contains(&1));
+    assert_eq!(std::fs::read(&path)?, original.as_bytes());
+    Ok(())
+}
+
+#[test]
+fn line_comment_copy_checks_alternates_focus_and_user_rules() -> anyhow::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let (mut app, ctx) = editing_app(dir.path())?;
+    let source = app.state.new_untitled_tab();
+    app.state.active_doc_mut().unwrap().language = vsr_core::LanguageId::Rust;
+    let plain = egui::Modifiers { shift: false, ..shifted_command() };
+    let prefix = |app: &mut VsrApp| {
+        dispatch_frame(app, &ctx, plain, vec![shortcut(Key::K)]);
+    };
+    let copy = |app: &mut VsrApp| dispatch_frame(app, &ctx, plain, vec![Event::Copy]);
+    let release = |app: &mut VsrApp, key| {
+        dispatch_frame(app, &ctx, egui::Modifiers::NONE, vec![key_event(key, false)])
+    };
+    for other in [Key::Insert, Key::Copy] {
+        prefix(&mut app);
+        assert!(copy(&mut app).is_empty());
+        assert_eq!(release(&mut app, other), [Event::Copy, key_event(other, false)]);
+        release(&mut app, Key::C);
+    }
+    prefix(&mut app);
+    assert_eq!(
+        dispatch_frame(&mut app, &ctx, egui::Modifiers::NONE, vec![Event::Copy]),
+        [Event::Copy]
+    );
+    prefix(&mut app);
+    assert!(copy(&mut app).is_empty());
+    app.state.new_untitled_tab();
+    app.state.active_doc_mut().unwrap().language = vsr_core::LanguageId::Rust;
+    release(&mut app, Key::C);
+    assert!(!app.state.has_dirty_tabs());
+    app.state.select_tab(source);
+    prefix(&mut app);
+    app.state.find_bar.open = true;
+    assert_eq!(copy(&mut app), [Event::Copy]);
+    app.state.find_bar.open = false;
+    prefix(&mut app);
+    app.state.terminal_focused = true;
+    assert_eq!(copy(&mut app), [Event::Copy]);
+    app.state.terminal_focused = false;
+    prefix(&mut app);
+    let _ = ctx.run(Default::default(), |ctx| {
+        egui::CentralPanel::default().show(ctx, |ui| {
+            ui.text_edit_singleline(&mut String::new()).request_focus();
+        });
+    });
+    assert_eq!(copy(&mut app), [Event::Copy]);
+    ctx.memory_mut(|m| m.stop_text_input());
+    prefix(&mut app);
+    app.state.overlay = Overlay::CommandPalette;
+    assert_eq!(copy(&mut app), [Event::Copy]);
+    app.state.overlay = Overlay::None;
+    app.state.keybindings.extend_from_jsonc(
+        r#"[{"key":"ctrl+k ctrl+c","command":"-editor.action.addCommentLine"}]"#,
+    )?;
+    prefix(&mut app);
+    assert_eq!(copy(&mut app), [Event::Copy]);
+    app.state.keybindings.extend_from_jsonc(
+        r#"[{"key":"ctrl+k ctrl+c","command":"workbench.action.toggleSidebarVisibility"}]"#,
+    )?;
+    let before = app.state.sidebar_visible;
+    prefix(&mut app);
+    assert!(copy(&mut app).is_empty());
+    release(&mut app, Key::C);
+    assert_ne!(app.state.sidebar_visible, before);
+    assert!(!app.state.has_dirty_tabs());
+    Ok(())
+}
+
+#[test]
+fn line_comment_block_alias_consumes_only_its_paired_character() -> anyhow::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let (mut app, ctx) = editing_app(dir.path())?;
+    app.state.new_untitled_tab();
+    let doc = app.state.active_doc_mut().unwrap();
+    doc.language = vsr_core::LanguageId::Rust;
+    doc.insert_text("body");
+    let press = |mods| Event::Key {
+        key: Key::A,
+        physical_key: None,
+        pressed: true,
+        repeat: false,
+        modifiers: mods,
+    };
+    let alias = egui::Modifiers::ALT | egui::Modifiers::SHIFT;
+    run_batch(&mut app, &ctx, vec![press(alias), Event::Text("A".into())]);
+    assert_eq!(app.state.active_doc().unwrap().buffer.text(), "/* body */");
+    run_batch(&mut app, &ctx, vec![press(shifted_command())]);
+    assert_eq!(app.state.active_doc().unwrap().buffer.text(), "body");
+    Ok(())
+}
+
+#[test]
 fn clipboard_dispatch_keeps_widget_payloads_and_markdown_context() -> anyhow::Result<()> {
     let dir = tempfile::tempdir()?;
     let (mut app, ctx) = editing_app(dir.path())?;

@@ -940,6 +940,105 @@ fn joining_and_changing_case_preserve_unedited_cursors() {
 }
 
 #[test]
+fn line_comment_add_round_trips_mixed_reversed_selection_bom_and_markers() {
+    use vsr_editor::document::Breakpoint;
+    let original = "\u{feff}\t// старое 😀\r\n    let n = 1;\r\n\r\n// outside\r\n";
+    let mut doc =
+        EditorDocument::from_bytes(DocumentId::new(1), Some("main.rs".into()), original.as_bytes());
+    doc.set_selection(Position::new(3, 0), Position::new(0, 0));
+    doc.breakpoints.set(0, Breakpoint::PendingCondition("n > 0".into()));
+    doc.breakpoints.set(1, Breakpoint::Log("line {n}".into()));
+    let points = doc.breakpoints.clone();
+    let before = doc.cursors.clone();
+    assert!(doc.add_line_comment());
+    let layered = "\u{feff}\t// // старое 😀\r\n //    let n = 1;\r\n\r\n// outside\r\n";
+    assert_eq!(doc.to_save_bytes(), layered.as_bytes());
+    assert!(doc.primary_cursor().is_reversed());
+    assert_eq!(doc.primary_cursor().anchor, doc.buffer.line_to_char(3));
+    assert_eq!(doc.breakpoints, points);
+    assert!(doc.remove_line_comment());
+    assert_eq!(doc.to_save_bytes(), original.as_bytes());
+    assert_eq!(doc.cursors, before);
+    assert!(doc.undo());
+    assert_eq!(doc.to_save_bytes(), layered.as_bytes());
+    assert!(doc.undo());
+    assert_eq!(doc.cursors, before);
+    assert_eq!(doc.to_save_bytes(), original.as_bytes());
+    assert!(!doc.is_dirty());
+    assert!(doc.redo());
+    assert!(doc.redo());
+    assert_eq!(doc.breakpoints, points);
+    assert_eq!(doc.to_save_bytes(), original.as_bytes());
+}
+
+#[test]
+fn line_comment_remove_skips_plain_lines_and_preserves_noop_history() {
+    let mut doc = EditorDocument::from_text(
+        DocumentId::new(1),
+        None,
+        LanguageId::Sql,
+        "-- α😀\nplain\n\t--x\n\u{a0}-- y",
+    );
+    doc.cursors = vec![
+        Cursor::collapsed(1),
+        Cursor::collapsed(5),
+        Cursor::collapsed(8),
+        Cursor::selection(doc.buffer.len_chars(), doc.buffer.line_to_char(2)),
+    ];
+    let original = doc.cursors.clone();
+    assert!(doc.remove_line_comment());
+    assert_eq!(doc.buffer.text(), "α😀\nplain\n\tx\n\u{a0}-- y");
+    assert_eq!(
+        doc.cursors,
+        [
+            Cursor::collapsed(0),
+            Cursor::collapsed(2),
+            Cursor::collapsed(5),
+            Cursor::selection(doc.buffer.len_chars(), doc.buffer.line_to_char(2))
+        ]
+    );
+    let version = doc.version;
+    let _ = doc.take_journal();
+    let after = doc.cursors.clone();
+    assert!(!doc.remove_line_comment());
+    assert_eq!(doc.version, version);
+    assert_eq!(doc.cursors, after);
+    assert!(doc.take_journal().is_empty());
+    assert!(doc.undo());
+    assert_eq!(doc.cursors, original);
+    assert!(!doc.is_dirty());
+    assert!(doc.redo());
+    assert_eq!(doc.cursors, after);
+}
+
+#[test]
+fn line_comment_force_add_and_toggle_use_one_mode_across_all_carets() {
+    let mut doc = EditorDocument::from_text(
+        DocumentId::new(1),
+        None,
+        LanguageId::Python,
+        "# first\nskip\nlast",
+    );
+    doc.cursors = vec![Cursor::collapsed(0), Cursor::collapsed(4), Cursor::collapsed(14)];
+    assert!(doc.toggle_line_comment());
+    assert_eq!(doc.buffer.text(), "# # first\nskip\n# last");
+    assert!(doc.add_line_comment());
+    assert_eq!(doc.buffer.text(), "# # # first\nskip\n# # last");
+    assert!(doc.remove_line_comment());
+    assert!(doc.toggle_line_comment());
+    assert_eq!(doc.buffer.text(), "# first\nskip\nlast");
+    assert_eq!(doc.cursors, [Cursor::collapsed(0), Cursor::collapsed(4), Cursor::collapsed(14)]);
+    let mut empty = EditorDocument::from_text(DocumentId::new(2), None, LanguageId::Python, "");
+    assert!(empty.add_line_comment());
+    assert_eq!(empty.buffer.text(), "# ");
+    assert!(empty.remove_line_comment());
+    assert_eq!(empty.buffer.text(), "");
+    empty.language = LanguageId::Json;
+    assert!(!empty.add_line_comment());
+    assert!(!empty.remove_line_comment());
+}
+
+#[test]
 fn line_comment_respects_unicode_whitespace_without_deleting_any_of_it() {
     let mut doc =
         EditorDocument::from_text(DocumentId::new(1), None, LanguageId::Rust, "\u{a0}// foo");

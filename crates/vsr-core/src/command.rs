@@ -269,6 +269,8 @@ pub fn builtin_commands() -> Vec<CommandDescriptor> {
         // Editor Actions
         cmd!("editor.action.formatDocument", "Format Document", None, Some("Shift+Alt+F")),
         cmd!("editor.action.commentLine", "Toggle Line Comment", None, Some("Ctrl+/")),
+        cmd!("editor.action.addCommentLine", "Add Line Comment", None, Some("Ctrl+K Ctrl+C")),
+        cmd!("editor.action.removeCommentLine", "Remove Line Comment", None, Some("Ctrl+K Ctrl+U")),
         cmd!("editor.action.blockComment", "Toggle Block Comment", None, Some("Ctrl+Shift+A")),
         cmd!("editor.action.deleteLines", "Delete Line", None, Some("Ctrl+Shift+K")),
         cmd!("editor.action.insertLineAfter", "Insert Line Below", None, Some("Ctrl+Enter")),

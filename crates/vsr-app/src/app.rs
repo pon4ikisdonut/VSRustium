@@ -174,6 +174,7 @@ impl VsrApp {
             self.pending_chords.clear();
             self.pending_chord_since = None;
         }
+        self.resolve_chord_copy(ctx);
 
         let (events, frame_modifiers) = ctx.input(|input| (input.events.clone(), input.modifiers));
         let mut consumed = vec![false; events.len()];
@@ -274,6 +275,7 @@ impl VsrApp {
                 }
                 Dispatch::Prefix(sequence) => {
                     self.state.mru.cancel();
+                    self.input.begin_chord(&self.state, &sequence, &context);
                     self.pending_chords = sequence;
                     self.pending_chord_since = Some(Instant::now());
                     mark_consumed(&events, &mut consumed, index);

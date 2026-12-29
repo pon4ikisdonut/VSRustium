@@ -314,6 +314,16 @@ pub fn execute_command(state: &mut VsrAppState, ctx: &Context, command_id: &str)
                 doc.toggle_line_comment();
             }
         }
+        "editor.action.addCommentLine" => {
+            if let Some(doc) = state.active_doc_mut() {
+                doc.add_line_comment();
+            }
+        }
+        "editor.action.removeCommentLine" => {
+            if let Some(doc) = state.active_doc_mut() {
+                doc.remove_line_comment();
+            }
+        }
         "editor.action.blockComment" => {
             if let Some(doc) = state.active_doc_mut() {
                 doc.toggle_block_comment();

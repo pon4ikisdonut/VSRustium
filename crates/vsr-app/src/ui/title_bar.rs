@@ -153,6 +153,8 @@ const MENUS: &[(&str, Key, &[Item])] = &[
             Command("Find in Files", "workbench.view.search", "Ctrl+Shift+F"),
             Separator,
             Command("Toggle Line Comment", "editor.action.commentLine", "Ctrl+/"),
+            Command("Add Line Comment", "editor.action.addCommentLine", "Ctrl+K Ctrl+C"),
+            Command("Remove Line Comment", "editor.action.removeCommentLine", "Ctrl+K Ctrl+U"),
             Command("Toggle Block Comment", "editor.action.blockComment", "Ctrl+Shift+A"),
             Command("Format Document", "editor.action.formatDocument", "Shift+Alt+F"),
         ],
