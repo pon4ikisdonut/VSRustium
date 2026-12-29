@@ -450,3 +450,38 @@ fn local_kernel_when_configured() {
     kernel.input.send(Request::Interrupt { id: 7 }).unwrap();
     assert_eq!(plain(&run(8, "x + 1")).trim(), "42");
 }
+
+#[test]
+fn background_reload_preserves_active_notebook_draft_kernel_and_file_conflict() {
+    let mut notebook = Notebook::new(json!([]));
+    let other = notebook._profile.path().join("other.txt");
+    let file = notebook._profile.path().join("draft.ipynb");
+    let book = notebook.state.active_doc().unwrap().buffer.text();
+    std::fs::write(&file, &book).unwrap();
+    std::fs::write(&other, "old").unwrap();
+    notebook.state.open_file(&other);
+    notebook.state.open_file(&file);
+    notebook.state.overlay = Overlay::Notebook;
+    let mock = notebook.mock();
+    let mut draft = notebook.draft();
+    draft.edited = Some("x = 42".into());
+    notebook.ctx.data_mut(|d| d.insert_temp(slot(), draft));
+    notebook.click("Run Cell");
+    let request = mock.commands.try_recv().unwrap();
+    assert_eq!(request, Request::Run { id: 1, source: "x = 42".into() });
+    std::fs::write(&file, book.replace("41", "43")).unwrap();
+    std::fs::write(&other, "new").unwrap();
+    assert!(notebook.state.reload_clean_buffer(&other));
+    assert!(!notebook.state.reload_clean_buffer(&file));
+    notebook.frame(vec![]);
+    assert!(notebook.draft().exec.busy());
+    assert_eq!(notebook.draft().edited.as_deref(), Some("x = 42"));
+    mock.replies.send(Ok(json!({"id":1,"execution_count":1,"outputs":[]}))).unwrap();
+    notebook.frame(vec![]);
+    assert!(notebook.draft().exec.reply.is_some());
+    assert_eq!(notebook.state.active_doc().unwrap().buffer.text(), book);
+    let canonical = std::fs::canonicalize(&file).unwrap();
+    assert!(notebook.state.check_file_conflict(&canonical));
+    notebook.state.overlay = Overlay::None;
+    assert!(notebook.state.reload_clean_buffer(&file));
+}

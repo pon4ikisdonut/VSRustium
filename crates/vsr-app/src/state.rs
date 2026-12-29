@@ -1701,8 +1701,12 @@ impl VsrAppState {
         }) else {
             return false;
         };
-        // Never reload dirty buffers
-        if self.tabs[tab_idx].is_dirty() {
+        // The notebook modal keeps unapplied cells, results and its kernel
+        // outside the document, keyed by version. Preserve the old snapshot
+        // too, so Save still detects a concurrent change on disk.
+        if self.tabs[tab_idx].is_dirty()
+            || (self.overlay == Overlay::Notebook && self.active_tab == Some(self.tabs[tab_idx].id))
+        {
             return false;
         }
         let Ok((bytes, snapshot)) = FileSnapshot::read(path) else {
