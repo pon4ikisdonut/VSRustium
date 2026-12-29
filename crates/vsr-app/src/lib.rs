@@ -2,6 +2,7 @@
 
 pub mod actions;
 pub mod app;
+mod compare_saved;
 mod containers;
 mod custom_themes;
 pub mod dap_host;
@@ -16,6 +17,7 @@ mod install;
 mod jsonc;
 mod keybindings;
 mod launch;
+mod line_diff;
 pub mod log_buffer;
 pub mod lsp_host;
 mod marketplace;

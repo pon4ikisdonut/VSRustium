@@ -25,6 +25,9 @@ pub fn show(state: &mut VsrAppState, ctx: &Context) {
     if state.overlay != Overlay::Notebook {
         crate::notebook::dismiss(ctx);
     }
+    if !matches!(state.overlay, Overlay::CompareSaved { .. }) {
+        crate::compare_saved::dismiss(ctx);
+    }
     if state.overlay != Overlay::ThemePicker {
         cancel_theme_preview(state);
     }
@@ -71,6 +74,7 @@ pub fn show(state: &mut VsrAppState, ctx: &Context) {
             | Overlay::RemoteSsh
             | Overlay::Tasks
             | Overlay::MergeEditor
+            | Overlay::CompareSaved { .. }
             | Overlay::CreateBranch
             | Overlay::RenameTerminal(_)
     ) && ctx.input(|i| i.key_pressed(Key::Escape))
@@ -100,6 +104,7 @@ pub fn show(state: &mut VsrAppState, ctx: &Context) {
         Overlay::CreateBranch => crate::git_roots::branch::show(state, ctx),
         Overlay::RenameTerminal(id) => super::panel::terminal_actions::show_rename(state, ctx, id),
         Overlay::LocalHistory => crate::history::show(state, ctx),
+        Overlay::CompareSaved { tab_id } => crate::compare_saved::show(state, ctx, tab_id),
         Overlay::Tasks => {
             crate::tasks::show(state, ctx);
             if !crate::tasks::is_open(ctx) {

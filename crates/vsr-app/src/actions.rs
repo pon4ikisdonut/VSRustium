@@ -30,6 +30,7 @@ pub fn execute_command(state: &mut VsrAppState, ctx: &Context, command_id: &str)
         "jupyter.openNotebook" => open_overlay(state, Overlay::Notebook),
         "remote.ssh.terminal" | "remote.ssh.folder" => open_overlay(state, Overlay::RemoteSsh),
         "git.openMergeEditor" => open_overlay(state, Overlay::MergeEditor),
+        "workbench.files.action.compareWithSaved" => crate::compare_saved::open(state, ctx),
         "editor.emmet.action.expandAbbreviation" => crate::emmet::expand(state),
         "workbench.action.localHistory.restoreViaPicker" => {
             open_overlay(state, Overlay::LocalHistory)

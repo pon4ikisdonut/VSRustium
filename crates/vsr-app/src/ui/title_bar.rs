@@ -118,6 +118,11 @@ const MENUS: &[(&str, Key, &[Item])] = &[
             Command("Save", "workbench.action.files.save", "Ctrl+S"),
             Command("Save As...", "workbench.action.files.saveAs", "Ctrl+Shift+S"),
             Command("Save All", "workbench.action.files.saveAll", "Ctrl+K S"),
+            Command(
+                "Compare Active File with Saved",
+                "workbench.files.action.compareWithSaved",
+                "",
+            ),
             Separator,
             Submenu(
                 "Preferences",
@@ -733,6 +738,9 @@ fn show_items(
                     | SPLIT => !state.tabs.is_empty(),
                     "workbench.action.joinAllGroups" => state.split_editor,
                     "workbench.action.files.saveAll" => state.has_dirty_tabs(),
+                    "workbench.files.action.compareWithSaved" => {
+                        crate::compare_saved::eligible(state).is_ok()
+                    }
                     _ => true,
                 };
                 let checked = match id {

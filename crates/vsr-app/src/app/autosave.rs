@@ -37,7 +37,17 @@ impl Tracker {
         let (workspace, user) = state.auto_save_options();
         let blurred = self.window_focused && !window_focused;
         self.window_focused = window_focused;
-        let active = state.active_tab.filter(|_| editor_focused);
+        // The palette takes keyboard focus before the user can choose
+        // Compare Active File with Saved. Keep the editor's focus identity
+        // until that choice is made. Other tabs keep their usual timers.
+        let reviewing = match state.overlay {
+            Overlay::CommandPalette => state.active_tab,
+            Overlay::CompareSaved { tab_id } => Some(tab_id),
+            _ => None,
+        };
+        let active = state.active_tab.filter(|id| {
+            editor_focused || (Some(*id) == reviewing && reviewing == self.focused_tab)
+        });
         let previous = std::mem::replace(&mut self.focused_tab, active);
         if workspace.mode != AutoSave::AfterDelay && user.mode != AutoSave::AfterDelay {
             self.pending.clear();
@@ -63,6 +73,7 @@ impl Tracker {
             let TabContent::Editor(doc) = &tab.content else { continue };
             let Some(path) = doc.path.as_ref() else { continue };
             if Some(tab.id) == self.protected_tab
+                || Some(tab.id) == reviewing
                 || !doc.is_dirty()
                 || !state.file_snapshots.contains_key(path)
                 || state.conflict_states.contains_key(path)
@@ -296,6 +307,36 @@ mod tests {
         tracker.update(&mut state, false, false, now + Duration::from_secs(2));
         assert_eq!(fs::read_to_string(&file)?, "original");
         assert!(state.active_doc().unwrap().is_dirty());
+        Ok(())
+    }
+
+    #[test]
+    fn compare_saved_protects_the_dirty_file_from_palette_to_close() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("compare.txt");
+        fs::write(&path, "disk")?;
+        let mut state = test_state(dir.path(), "{}")?;
+        let tab_id = state.open_file(&path).unwrap();
+        state.active_doc_mut().unwrap().insert_text("draft ");
+        state.settings.extra.insert("files.autoSaveDelay".into(), 50.into());
+        let now = Instant::now();
+        let later = now + Duration::from_secs(2);
+        for mode in [AutoSave::OnFocusChange, AutoSave::OnWindowChange, AutoSave::AfterDelay] {
+            let mut tracker = Tracker::default();
+            state.settings.files_auto_save = mode;
+            tracker.update(&mut state, true, true, now);
+            state.overlay = Overlay::CommandPalette;
+            tracker.update(&mut state, true, false, later);
+            state.overlay = Overlay::CompareSaved { tab_id };
+            tracker.update(&mut state, false, false, later);
+            state.overlay = Overlay::None;
+            let wait = tracker.update(&mut state, true, true, later);
+            if mode == AutoSave::AfterDelay {
+                assert_eq!(wait, Some(Duration::from_millis(50)));
+            }
+            assert!(state.active_doc().unwrap().is_dirty());
+            assert_eq!(fs::read_to_string(&path)?, "disk");
+        }
         Ok(())
     }
 

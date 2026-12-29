@@ -98,6 +98,9 @@ pub enum Overlay {
     ExtensionQuickPick,
     MergeEditor,
     LocalHistory,
+    CompareSaved {
+        tab_id: u64,
+    },
     GoToLine,
     About,
     CreateEntry {
@@ -293,7 +296,7 @@ pub struct WorkspaceSearchState {
 }
 
 /// Non-destructive conflict state for a file that was modified/deleted externally.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ConflictState {
     /// File was modified externally; carries the fresh snapshot from disk.
     Modified(FileSnapshot),
