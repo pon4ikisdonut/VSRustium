@@ -14,7 +14,7 @@ use workspace::Workspace;
 
 use crate::state::{Overlay, VsrAppState};
 
-fn ssh_options(destination: &str) -> Option<TerminalSpawnOptions> {
+fn destination_parts(destination: &str) -> Option<(&str, &str)> {
     let (user, host) = destination.split_once('@')?;
     let valid_name = |s: &str| {
         !s.is_empty()
@@ -30,7 +30,19 @@ fn ssh_options(destination: &str) -> Option<TerminalSpawnOptions> {
     {
         return None;
     }
-    Some(TerminalSpawnOptions::default().with_shell("ssh").with_args(["--", destination]))
+    Some((user, host))
+}
+
+fn ssh_options(destination: &str, program: &Path) -> Option<TerminalSpawnOptions> {
+    destination_parts(destination)?;
+    if !program.is_absolute() {
+        return None;
+    }
+    Some(
+        TerminalSpawnOptions::default()
+            .with_shell(program.to_str()?)
+            .with_args(["--", destination]),
+    )
 }
 
 pub(crate) fn show(state: &mut VsrAppState, ctx: &Context) {
@@ -48,15 +60,15 @@ pub(crate) fn show(state: &mut VsrAppState, ctx: &Context) {
         if std::mem::take(&mut state.overlay_focus_requested) {
             input.request_focus();
         }
-        let options = ssh_options(&state.overlay_query);
-        if options.is_none() && !state.overlay_query.is_empty() {
+        let valid = destination_parts(&state.overlay_query).is_some();
+        if !valid && !state.overlay_query.is_empty() {
             ui.colored_label(ui.visuals().error_fg_color, "Enter user@host without SSH options.");
         }
         ui.label("Use an OpenSSH host alias for custom ports or identity files.");
         let buttons=ui.horizontal(|ui| {
-            let connect = ui.add_enabled(options.is_some(), egui::Button::new("Open Terminal")).clicked()
+            let connect = ui.add_enabled(valid, egui::Button::new("Open Terminal")).clicked()
                 || (input.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)));
-            (options.filter(|_| connect), ui.button("Cancel").clicked())
+            (valid && connect, ui.button("Cancel").clicked())
         })
         .inner;
         if cfg!(target_os="linux") {
@@ -86,7 +98,7 @@ pub(crate) fn show(state: &mut VsrAppState, ctx: &Context) {
         buttons
     });
     let close = modal.should_close();
-    let (options, cancel) = modal.inner;
+    let (connect, cancel) = modal.inner;
     if !close && !cancel && detach {
         if let Err(err) = disconnect(state) {
             state.toast(NotificationLevel::Error, err);
@@ -103,13 +115,20 @@ pub(crate) fn show(state: &mut VsrAppState, ctx: &Context) {
             ctx.request_repaint();
         }
     }
-    if close || cancel || options.is_some() || mounting || detach {
+    if close || cancel || connect || mounting || detach {
         ctx.memory_mut(|m| m.stop_text_input());
         state.overlay = Overlay::None;
         let destination = std::mem::take(&mut state.overlay_query);
-        if !close && !cancel {
-            if let Some(options) = options {
+        if connect && !close && !cancel {
+            if let Some(options) =
+                vsr_lsp::find_in_path("ssh").and_then(|path| ssh_options(&destination, &path))
+            {
                 state.start_terminal(options, Some(format!("SSH: {destination}")));
+            } else {
+                state.toast(
+                    NotificationLevel::Error,
+                    "Cannot find ssh in an absolute PATH directory.",
+                );
             }
         }
     }
@@ -123,11 +142,10 @@ pub(crate) struct Session {
 }
 
 fn source(dest: &str, path: &str) -> Option<String> {
-    ssh_options(dest)?;
     if !path.starts_with('/') || path.chars().any(char::is_control) {
         return None;
     }
-    let (u, h) = dest.split_once('@')?;
+    let (u, h) = destination_parts(dest)?;
     if h.contains(':') {
         Some(format!("{u}@[{h}]:{path}"))
     } else {
@@ -273,8 +291,10 @@ mod tests {
     #[test]
     fn ssh_uses_one_literal_destination_argument() {
         for target in ["alice@dev-box", "john.doe@host.example", "a@127.0.0.1", "u@::1"] {
-            let options = ssh_options(target).unwrap();
-            assert_eq!(options.shell.as_deref(), Some("ssh"));
+            let path = std::env::current_exe().unwrap();
+            assert!(ssh_options(target, Path::new("ssh")).is_none());
+            let options = ssh_options(target, &path).unwrap();
+            assert_eq!(options.shell.as_deref(), path.to_str());
             assert_eq!(options.args, ["--", target]);
         }
     }
@@ -285,7 +305,7 @@ mod tests {
             "", "host", "@host", "a@", "a@b@c", "-o@host", "a@-v", "a@b:22", "a@b ls", "a@b\n",
             "a@b;echo", "a@$(cmd)", "a@b\0",
         ] {
-            assert!(ssh_options(target).is_none(), "{target:?}");
+            assert!(destination_parts(target).is_none(), "{target:?}");
         }
     }
 }

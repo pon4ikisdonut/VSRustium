@@ -9,6 +9,7 @@ pub(super) struct Mount {
     id: Option<u64>,
 }
 
+const OCCUPIED: &str = "The SSHFS mount point is occupied by another filesystem.";
 const LOST: &str =
     "SSHFS is no longer mounted here. Save a copy outside the remote folder before disconnecting.";
 
@@ -45,7 +46,7 @@ fn find_mount(entries: &[u8], path: &Path) -> Result<Option<u64>, String> {
             || !fields.any(|field| field == b"-")
             || fields.next() != Some(b"fuse.sshfs")
         {
-            return Err("The SSHFS mount point is occupied by another filesystem.".into());
+            return Err(OCCUPIED.into());
         }
         let id = id
             .and_then(|value| std::str::from_utf8(value).ok())
@@ -76,6 +77,24 @@ pub(super) fn unmount_command(local: &Path) -> Result<Command, String> {
     let mut command = Command::new(helper("fusermount3")?);
     command.args(["-u", "--"]).arg(local);
     Ok(command)
+}
+
+// Only use this rollback immediately after sshfs reported success for a
+// freshly created directory. Never detach a known overlay or another mount.
+fn confirm_mount(
+    result: Result<Option<u64>, String>,
+    cleanup: impl FnOnce() -> Result<(), String>,
+) -> Result<u64, String> {
+    let reason = match result {
+        Ok(Some(id)) => return Ok(id),
+        Err(err) if err == OCCUPIED => return Err(err),
+        Err(err) => err,
+        Ok(None) => LOST.to_owned(),
+    };
+    match cleanup() {
+        Ok(()) => Err(reason),
+        Err(err) => Err(format!("{reason} SSHFS cleanup failed: {err}")),
+    }
 }
 
 impl Mount {
@@ -113,7 +132,18 @@ impl Mount {
                 String::from_utf8_lossy(&output.stderr)
             ));
         }
-        mount.id = Some(mount_id(&mount.local)?.ok_or(LOST)?);
+        mount.id = Some(confirm_mount(mount_id(&mount.local), || {
+            let output = unmount_command(&mount.local)?.output().map_err(|e| e.to_string())?;
+            if output.status.success() {
+                Ok(())
+            } else {
+                Err(format!(
+                    "{}: {}",
+                    mount.local.display(),
+                    String::from_utf8_lossy(&output.stderr)
+                ))
+            }
+        })?);
         // This descriptor still refers to the hidden *local* directory. If
         // someone unmounts outside the editor, ordinary writes cannot fill it.
         // Never chmod the mounted path: that would change remote permissions.
@@ -177,6 +207,23 @@ impl Drop for Mount {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn newly_mounted_session_rolls_back_only_unverified_mounts() {
+        for result in [Ok(None), Err("read failed".into())] {
+            let mut cleaned = false;
+            assert!(confirm_mount(result, || {
+                cleaned = true;
+                Ok(())
+            })
+            .is_err());
+            assert!(cleaned);
+        }
+        assert_eq!(confirm_mount(Ok(Some(42)), || panic!()), Ok(42));
+        assert_eq!(confirm_mount(Err(OCCUPIED.into()), || panic!()), Err(OCCUPIED.into()));
+        let err = confirm_mount(Ok(None), || Err("busy".into())).unwrap_err();
+        assert!(err.contains("busy") && err.contains(LOST));
+    }
 
     #[test]
     fn sshfs_uses_resolved_program_and_contains_remote_symlinks() {
