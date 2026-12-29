@@ -211,6 +211,11 @@ impl KeybindingMatcher {
                 "workbench.action.focusSecondEditorGroup",
                 Some("!terminalFocus && !overlayVisible"),
             ),
+            (
+                if cfg!(target_os = "macos") { "cmd+alt+0" } else { "shift+alt+0" },
+                "workbench.action.toggleEditorGroupLayout",
+                Some("editorTextFocus"),
+            ),
             ("ctrl+k ctrl+w", "workbench.action.closeAllEditors", Some("!terminalFocus")),
             ("ctrl+k u", "workbench.action.closeSavedEditors", Some("!terminalFocus")),
             ("ctrl+n", "workbench.action.files.newUntitledFile", None),

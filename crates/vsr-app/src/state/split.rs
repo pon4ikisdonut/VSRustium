@@ -3,6 +3,20 @@
 
 use super::{TabContent, VsrAppState};
 
+/// Physical layout is independent of which group currently owns the keyboard.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
+pub(crate) struct Layout {
+    pub stacked: bool,
+    /// Share of the available axis assigned to the first group in thousandths.
+    pub first: u16,
+}
+
+impl Default for Layout {
+    fn default() -> Self {
+        Self { stacked: false, first: 500 }
+    }
+}
+
 impl VsrAppState {
     /// Resolve by stable IDs, without selecting a tab during the drag. Moving a
     /// visible editor across the divider swaps the pair. A hidden tab replaces
@@ -53,8 +67,22 @@ impl VsrAppState {
         }
     }
 
+    /// At the two-group limit rotate the existing pair without evicting either tab.
+    pub(crate) fn split_towards(&mut self, stacked: bool) {
+        if !self.split_editor {
+            self.toggle_split();
+        }
+        if self.split_editor {
+            self.dragged_tab_id = None;
+            self.split_layout.stacked = stacked;
+            self.request_repaint();
+        }
+    }
+
     pub(crate) fn join_editors(&mut self) {
         self.mru.cancel();
+        self.dragged_tab_id = None;
+        self.split_layout = Layout::default();
         self.secondary_tab = None;
         self.right_pane_active = false;
         self.split_editor = false;

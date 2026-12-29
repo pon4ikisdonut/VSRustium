@@ -17,6 +17,7 @@ use vsr_core::{LanguageId, LineEnding, NotificationLevel};
 use vsr_editor::{normalize_cursors, Cursor, EditGroup, EditOp, EncodingInfo, ScrollState};
 use vsr_workspace::{atomic_write, FileLockGuard, FileSnapshot, WorkspaceError};
 
+use crate::state::split::Layout;
 use crate::state::{TabContent, VsrAppState};
 
 /// The editor retains tabs when changing folders in the same window. Track
@@ -55,9 +56,17 @@ struct Session<T = String> {
     // Older checkpoints always put the active tab on the left.
     #[serde(default)]
     right_pane_active: bool,
+    #[serde(default, deserialize_with = "restore_layout", skip_serializing_if = "Option::is_none")]
+    split_layout: Option<Layout>,
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     pinned: BTreeSet<u64>,
     tabs: Vec<(u64, Tab<T>)>,
+}
+
+// A damaged layout preference must not prevent recovery of unsaved text.
+fn restore_layout<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<Layout>, D::Error> {
+    let value = serde_json::Value::deserialize(d)?;
+    Ok(serde_json::from_value::<Layout>(value).ok().filter(|l| (100..=900).contains(&l.first)))
 }
 
 #[derive(Serialize, Deserialize)]
@@ -220,6 +229,7 @@ pub(crate) fn fingerprint(state: &VsrAppState) -> u64 {
     state.secondary_tab.hash(&mut hash);
     state.split_editor.hash(&mut hash);
     state.right_pane_active.hash(&mut hash);
+    state.split_layout.hash(&mut hash);
     for tab in &state.tabs {
         tab.id.hash(&mut hash);
         state.tab_pinned(tab.id).hash(&mut hash);
@@ -328,6 +338,7 @@ fn capture(state: &VsrAppState, keep_edits: bool) -> Session<Captured> {
         active: state.active_tab,
         secondary: state.secondary_tab.filter(|_| state.split_editor),
         right_pane_active: state.split_editor && state.right_pane_active,
+        split_layout: state.split_editor.then_some(state.split_layout),
         pinned: tabs.iter().map(|(id, _)| *id).filter(|id| state.tab_pinned(*id)).collect(),
         tabs,
     }
@@ -447,6 +458,7 @@ pub fn restore(state: &mut VsrAppState) -> Result<usize> {
     state.secondary_tab = secondary.filter(|_| active.is_some());
     state.split_editor = state.secondary_tab.is_some();
     state.right_pane_active = state.split_editor && session.right_pane_active;
+    state.split_layout = session.split_layout.filter(|_| state.split_editor).unwrap_or_default();
     if let Some(id) = explicit {
         state.select_tab(id);
     }
@@ -621,6 +633,47 @@ mod tests {
     }
 
     #[test]
+    fn split_layout_restores_size_and_ignores_invalid_metadata_without_losing_the_draft(
+    ) -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let mut state = window(dir.path())?;
+        state.new_untitled_tab();
+        state.active_doc_mut().unwrap().insert_text("unsaved");
+        state.toggle_split();
+        let horizontal = fingerprint(&state);
+        state.split_towards(true);
+        let stacked = fingerprint(&state);
+        assert_ne!(horizontal, stacked);
+        state.split_layout.first = 318;
+        assert_ne!(stacked, fingerprint(&state));
+        state.focus_other_pane();
+        let path = session_path(&state);
+        state.session_lock = Some(acquire(&state)?);
+        save(&state)?;
+
+        let mut restored = window(dir.path())?;
+        assert_eq!(restore(&mut restored)?, 1);
+        assert_eq!(restored.split_layout, state.split_layout);
+        assert!(restored.right_pane_active);
+        let mut json: serde_json::Value = serde_json::from_slice(&fs::read(&path)?)?;
+        for invalid in [
+            serde_json::json!({"first":999, "stacked":true}),
+            serde_json::json!({"first":-20, "stacked":true}),
+            serde_json::json!({"first":500, "stacked":"yes"}),
+            serde_json::json!(null),
+        ] {
+            json["split_layout"] = invalid;
+            fs::write(&path, serde_json::to_vec(&json)?)?;
+            let mut other = window(dir.path())?;
+            assert_eq!(restore(&mut other)?, 1);
+            assert_eq!(other.split_layout, Layout::default());
+            assert!(other.split_editor && other.right_pane_active);
+            assert_eq!(other.active_doc().unwrap().buffer.text(), "unsaved");
+        }
+        Ok(())
+    }
+
+    #[test]
     fn restores_split_side_and_reads_legacy_checkpoints_with_explicit_file() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let left = dir.path().join("left.txt");
@@ -643,10 +696,12 @@ mod tests {
 
         let mut legacy: serde_json::Value = serde_json::from_slice(&fs::read(&path)?)?;
         legacy.as_object_mut().unwrap().remove("right_pane_active");
+        legacy.as_object_mut().unwrap().remove("split_layout");
         fs::write(&path, serde_json::to_vec(&legacy)?)?;
         let mut old = window(dir.path())?;
         assert_eq!(restore(&mut old)?, 2);
         assert!(!old.right_pane_active);
+        assert_eq!(old.split_layout, Layout::default());
         assert_eq!(old.split_tabs(), Some([old.tabs[0].id, old.tabs[1].id]));
         let mut explicit = window(dir.path())?;
         let chosen = explicit.open_file(&left).unwrap();

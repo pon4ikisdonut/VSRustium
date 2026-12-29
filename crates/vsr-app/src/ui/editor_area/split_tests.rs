@@ -1,9 +1,12 @@
 use super::*;
+use crate::state::split::Layout as SplitLayout;
 use crate::state::Overlay;
 use egui::{Context, Event, Modifiers, PointerButton, Pos2, RawInput};
 use std::fs;
 use vsr_config::{ContextKeys, KeyEventSpec};
 use vsr_core::AppPaths;
+
+mod stacked;
 
 fn window(dir: &Path) -> anyhow::Result<(Context, VsrAppState)> {
     let paths = AppPaths::from_root_dirs(dir.join("config"), dir.join("data"), dir.join("cache"));
@@ -231,20 +234,33 @@ fn markdown_side_keeps_split_and_hot_exit_drafts_until_actual_source_close() -> 
 
 #[test]
 fn drop_targets_match_the_panes_and_leave_the_center_and_separator_clear() {
+    use groups::drop_target;
     let area = Rect::from_min_max(pos2(20., 45.), pos2(921., 590.));
-    let [left, right] = pane_rects(area).unwrap();
-    assert_eq!(left.right(), 470.);
-    assert_eq!(right.left(), 471.);
-    assert_eq!(drop_target(area, pos2(24., 60.), false), Some((false, left)));
-    assert_eq!(drop_target(area, pos2(900., 60.), false), Some((true, right)));
-    assert_eq!(drop_target(area, pos2(410., 60.), false), None);
-    assert_eq!(drop_target(area, pos2(410., 60.), true), Some((false, left)));
-    assert_eq!(drop_target(area, pos2(500., 60.), true), Some((true, right)));
+    let layout = SplitLayout::default();
+    let left = area.with_max_x(468.);
+    let right = area.with_min_x(473.);
+    assert_eq!(drop_target(area, pos2(24., 60.), None), Some((false, left, layout)));
+    assert_eq!(drop_target(area, pos2(900., 60.), None), Some((true, right, layout)));
+    assert_eq!(drop_target(area, pos2(410., 310.), None), None);
+    assert_eq!(drop_target(area, pos2(410., 60.), Some(layout)), Some((false, left, layout)));
+    assert_eq!(drop_target(area, pos2(500., 60.), Some(layout)), Some((true, right, layout)));
     for pos in [pos2(19., 90.), pos2(80., 30.), pos2(470.5, 90.), pos2(700., 591.)] {
-        assert_eq!(drop_target(area, pos, true), None);
+        assert_eq!(drop_target(area, pos, Some(layout)), None);
     }
     let narrow = Rect::from_min_size(Pos2::ZERO, vec2(319., 600.));
-    assert_eq!(drop_target(narrow, pos2(15., 30.), true), None);
+    assert_eq!(drop_target(narrow, pos2(15., 30.), Some(layout)), None);
+    let stacked = SplitLayout { stacked: true, first: 500 };
+    assert_eq!(
+        drop_target(area, pos2(410., 60.), None),
+        Some((false, area.with_max_y(315.), stacked))
+    );
+    assert_eq!(
+        drop_target(area, pos2(450., 545.), None),
+        Some((true, area.with_min_y(320.), stacked))
+    );
+    assert_eq!(drop_target(area, pos2(80., 317.), Some(stacked)), None);
+    assert!(drop_target(narrow, pos2(185., 95.), Some(stacked)).is_some());
+    assert!(drop_target(narrow.with_max_y(199.), pos2(185., 95.), Some(stacked)).is_none());
 }
 
 #[test]
@@ -293,7 +309,8 @@ fn drag_first_tab(ctx: &Context, state: &mut VsrAppState, to: Pos2) -> Option<Re
         egui::Shape::Rect(r) if r.fill == fill => Some(r.rect),
         _ => None,
     });
-    assert_eq!(painted, drop_target(area, to, state.split_editor).map(|(_, rect)| rect));
+    let layout = state.split_editor.then_some(state.split_layout);
+    assert_eq!(painted, groups::drop_target(area, to, layout).map(|(_, rect, _)| rect));
     painted
 }
 

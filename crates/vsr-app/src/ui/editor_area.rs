@@ -18,6 +18,7 @@ use crate::theme::ThemePalette;
 use crate::ui::{code_editor, icons, settings_view};
 
 mod conflict;
+mod groups;
 #[cfg(test)]
 mod split_tests;
 mod welcome;
@@ -77,32 +78,6 @@ fn shrink_tab_widths(fit: Vec<f32>, available_width: f32) -> Vec<f32> {
         .collect()
 }
 
-fn pane_rects(area: Rect) -> Option<[Rect; 2]> {
-    if !area.is_positive() || area.width() < 320.0 {
-        return None;
-    }
-    let middle = area.center().x.floor();
-    let mut left = area;
-    left.max.x = middle;
-    let mut right = area;
-    right.min.x = middle + 1.0;
-    Some([left, right])
-}
-
-// Before a split, only the outer quarters start a new group. Once both
-// groups are visible, their actual rectangles are the drop targets.
-fn drop_target(area: Rect, pos: egui::Pos2, split: bool) -> Option<(bool, Rect)> {
-    let [left, right] = pane_rects(area)?;
-    let edge = area.width() * 0.25;
-    if left.contains(pos) && (split || pos.x <= area.left() + edge) {
-        Some((false, left))
-    } else if right.contains(pos) && (split || pos.x >= area.right() - edge) {
-        Some((true, right))
-    } else {
-        None
-    }
-}
-
 fn tab_drag_allowed(state: &VsrAppState, ui: &Ui) -> bool {
     matches!(state.overlay, crate::state::Overlay::None)
         && !state.lsp_picker_open()
@@ -117,22 +92,44 @@ fn tab_drag_allowed(state: &VsrAppState, ui: &Ui) -> bool {
         })
 }
 
-fn tab_drop_preview(state: &mut VsrAppState, ui: &Ui, area: Rect) -> Option<Rect> {
+fn tab_drop_preview(
+    state: &mut VsrAppState,
+    ui: &Ui,
+    source: &mut Rect,
+    markdown: &mut Option<Rect>,
+) -> Option<Rect> {
     let id = state.dragged_tab_id?;
     let released = ui.input(|i| i.pointer.primary_released());
     // A release ends the gesture even outside the viewport or on the tab strip.
     if released {
         state.dragged_tab_id = None;
     }
-    if !tab_drag_allowed(state, ui) || !ui.rect_contains_pointer(area) {
+    if !tab_drag_allowed(state, ui) || !ui.rect_contains_pointer(*source) {
         return None;
     }
     let pos = ui.input(|i| i.pointer.interact_pos())?;
-    let (right, rect) = drop_target(area, pos, state.split_editor)?;
+    let layout = state.split_editor.then_some(state.split_layout);
+    let (right, mut rect, target) = groups::drop_target(*source, pos, layout)?;
     state.tab_drop_peer(id, right)?;
+    // Making two columns can move the Markdown preview below the editors
+    // or change its width. Reject a drop that would hide the second group or
+    // put the pointer over a different group, preview or divider.
+    if layout.is_none() && !target.stacked && markdown.is_some() {
+        let (editor, preview) = side::layout(ui.available_rect_before_wrap(), true);
+        let (second, projected, _) = groups::drop_target(editor, pos, Some(target))?;
+        if second != right {
+            return None;
+        }
+        rect = projected;
+        if released {
+            *source = editor;
+            *markdown = Some(preview);
+        }
+    }
     if released {
         ui.memory_mut(|m| m.stop_text_input());
         state.place_tab(id, right);
+        state.split_layout = target;
         ui.ctx().request_repaint();
         return None;
     }
@@ -151,8 +148,8 @@ pub fn show(state: &mut VsrAppState, ui: &mut Ui) {
     if !state.tabs.is_empty() {
         show_tab_bar(state, ui, can_drag);
     }
-    let (area, markdown) = side::prepare(state, ui, ui.available_rect_before_wrap());
-    let preview = tab_drop_preview(state, ui, area);
+    let (mut area, mut markdown) = side::prepare(state, ui, ui.available_rect_before_wrap());
+    let preview = tab_drop_preview(state, ui, &mut area, &mut markdown);
     if !area.is_positive() {
         return;
     }
@@ -161,33 +158,32 @@ pub fn show(state: &mut VsrAppState, ui: &mut Ui) {
         return;
     }
 
-    if let (Some([left_id, right_id]), Some([left, right])) = (state.split_tabs(), pane_rects(area))
+    if let Some(([first_id, second_id], [first, second])) = state
+        .split_tabs()
+        .and_then(|tabs| groups::resize(state, ui, area).map(|rects| (tabs, rects)))
     {
         // Resolve focus before either editor consumes input. Switch only on press,
         // so a selection dragged across the divider stays with its source.
-        let other = if state.right_pane_active { left } else { right };
+        let other = if state.right_pane_active { first } else { second };
         if ui.input(|i| i.pointer.primary_pressed())
             && ui.rect_contains_pointer(other)
-            && matches!(state.overlay, crate::state::Overlay::None)
-            && !state.lsp_picker_open()
+            && !crate::app::modal_input_active(state, ui.ctx())
             && !ui.memory(|m| m.any_popup_open())
         {
             ui.memory_mut(|m| m.stop_text_input());
             state.focus_other_pane();
         }
-        let right_focused = state.right_pane_active;
-        for (rect, id, on_right) in [(left, left_id, false), (right, right_id, true)] {
+        let second_focused = state.right_pane_active;
+        for (rect, id, is_second) in [(first, first_id, false), (second, second_id, true)] {
             let mut child = ui.new_child(
                 egui::UiBuilder::new()
-                    .id_salt(("editor_pane", on_right))
+                    .id_salt(("editor_pane", is_second))
                     .max_rect(rect)
                     .layout(Layout::top_down(Align::LEFT)),
             );
             child.shrink_clip_rect(rect);
-            show_active_content(state, &mut child, Some(id), right_focused == on_right);
+            show_active_content(state, &mut child, Some(id), second_focused == is_second);
         }
-        let separator = Rect::from_min_max(left.right_top(), right.left_bottom());
-        ui.painter().rect_filled(separator, 0, state.palette.border);
     } else if markdown.is_some() {
         let mut child = ui.new_child(egui::UiBuilder::new().id_salt("source").max_rect(area));
         child.shrink_clip_rect(area);

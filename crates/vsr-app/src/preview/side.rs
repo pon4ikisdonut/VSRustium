@@ -102,7 +102,7 @@ pub(crate) fn close(state: &mut VsrAppState) {
     state.request_repaint();
 }
 
-fn layout(area: Rect, split: bool) -> (Rect, Rect) {
+pub(crate) fn layout(area: Rect, split: bool) -> (Rect, Rect) {
     if area.width() >= if split { 760. } else { 560. } {
         let fraction = if split { 0.34 } else { 0.46 };
         let edge = (area.right() - (area.width() * fraction).min(620.)).floor();
@@ -135,7 +135,9 @@ pub(crate) fn prepare(state: &mut VsrAppState, ui: &Ui, area: Rect) -> (Rect, Op
     if !area.is_positive() || area.height() < 4. {
         return (area, None);
     }
-    let (editor, preview) = layout(area, state.split_editor);
+    // A stacked pair needs the width of one editor. Prefer a preview on
+    // the right so both editors keep their usable height.
+    let (editor, preview) = layout(area, state.split_editor && !state.split_layout.stacked);
     if !had_focus {
         side.focused = false;
     }

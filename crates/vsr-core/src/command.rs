@@ -224,7 +224,15 @@ pub fn builtin_commands() -> Vec<CommandDescriptor> {
             Some("View"),
             Some(if cfg!(target_os = "macos") { "Cmd+K Z" } else { "Ctrl+K Z" })
         ),
-        cmd!("workbench.action.splitEditor", "Split Editor Right", Some("View"), Some("Ctrl+\\")),
+        cmd!("workbench.action.splitEditor", "Split Editor", Some("View"), Some("Ctrl+\\")),
+        cmd!("workbench.action.splitEditorRight", "Split Editor Right", Some("View"), None),
+        cmd!("workbench.action.splitEditorDown", "Split Editor Down", Some("View"), None),
+        cmd!(
+            "workbench.action.toggleEditorGroupLayout",
+            "Toggle Editor Group Layout",
+            Some("View"),
+            Some(if cfg!(target_os = "macos") { "Cmd+Alt+0" } else { "Shift+Alt+0" })
+        ),
         cmd!(
             "workbench.action.focusFirstEditorGroup",
             "Focus First Editor Group",

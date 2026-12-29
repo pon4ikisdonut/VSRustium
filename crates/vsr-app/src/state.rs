@@ -42,7 +42,7 @@ pub(crate) mod quick_open;
 pub use debug_console::DebugConsole;
 mod rename;
 mod saving;
-mod split;
+pub(crate) mod split;
 mod tool_discovery;
 pub(crate) mod watches;
 
@@ -760,8 +760,10 @@ pub struct VsrAppState {
     /// The tab in the unfocused pane. Mirrors share an ID, buffer and undo history.
     pub secondary_tab: Option<u64>,
     pub split_editor: bool,
+    pub(crate) split_layout: split::Layout,
     /// A read-only view of an open tab, separate from editor groups and Hot Exit.
     pub(crate) markdown_side: Option<crate::preview::side::Side>,
+    /// The second group is on the right, or below when stacked.
     pub(crate) right_pane_active: bool,
     pub diff_side_by_side: bool,
     pub dragged_tab_id: Option<u64>,
@@ -1000,6 +1002,7 @@ impl VsrAppState {
             active_tab: None,
             secondary_tab: None,
             split_editor: false,
+            split_layout: Default::default(),
             markdown_side: None,
             right_pane_active: false,
             diff_side_by_side: false,

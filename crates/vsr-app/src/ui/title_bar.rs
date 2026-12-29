@@ -20,6 +20,10 @@ const CONTROLS_WIDTH: f32 = 3.0 * 46.0;
 const SIDEBAR: &str = "workbench.action.toggleSidebarVisibility";
 const PANEL: &str = "workbench.action.togglePanel";
 const SPLIT: &str = "workbench.action.splitEditor";
+const RIGHT: &str = "workbench.action.splitEditorRight";
+const DOWN: &str = "workbench.action.splitEditorDown";
+const TOGGLE_LAYOUT: &str = "workbench.action.toggleEditorGroupLayout";
+const LAYOUT_KEY: &str = if cfg!(target_os = "macos") { "Cmd+Alt+0" } else { "Shift+Alt+0" };
 
 type Pending = Option<&'static str>;
 
@@ -147,7 +151,10 @@ const MENUS: &[(&str, Key, &[Item])] = &[
             Submenu(
                 "Editor Layout",
                 &[
-                    Command("Split Right", SPLIT, "Ctrl+\\"),
+                    Command("Split Right", RIGHT, ""),
+                    Command("Split Down", DOWN, ""),
+                    Command("Toggle Editor Group Layout", TOGGLE_LAYOUT, LAYOUT_KEY),
+                    Separator,
                     Command(
                         "Focus First Editor Group",
                         "workbench.action.focusFirstEditorGroup",
@@ -377,7 +384,16 @@ pub fn show(state: &mut VsrAppState, ui: &mut Ui) {
                 PANEL,
                 "Toggle Panel (Ctrl+J)",
             ),
-            (89.0, '\u{eb56}', SPLIT, "Split Editor Right (Ctrl+\\)"),
+            (
+                89.0,
+                '\u{eb56}',
+                SPLIT,
+                if state.split_editor {
+                    "Join Editors (Ctrl+\\)"
+                } else {
+                    "Split Editor Right (Ctrl+\\)"
+                },
+            ),
         ] {
             let enabled = command != SPLIT || !state.tabs.is_empty();
             if icon_button(
@@ -405,7 +421,13 @@ pub fn show(state: &mut VsrAppState, ui: &mut Ui) {
             show_items(
                 ui,
                 state,
-                &[Separator, Command("Split Editor Right", SPLIT, "Ctrl+\\")],
+                &[
+                    Separator,
+                    Command("Split Editor Right", RIGHT, ""),
+                    Command("Split Editor Down", DOWN, ""),
+                    Command("Toggle Editor Group Layout", TOGGLE_LAYOUT, LAYOUT_KEY),
+                    Command("Join All Editor Groups", "workbench.action.joinAllGroups", ""),
+                ],
                 &mut pending,
             );
         })
@@ -727,8 +749,9 @@ fn show_items(ui: &mut Ui, state: &VsrAppState, items: &[Item], pending: &mut Pe
                     | "workbench.action.closeAllEditors"
                     | "workbench.action.focusFirstEditorGroup"
                     | "workbench.action.focusSecondEditorGroup"
-                    | SPLIT => !state.tabs.is_empty(),
-                    "workbench.action.joinAllGroups" => state.split_editor,
+                    | RIGHT
+                    | DOWN => !state.tabs.is_empty(),
+                    TOGGLE_LAYOUT | "workbench.action.joinAllGroups" => state.split_editor,
                     "workbench.action.files.saveAll" => state.has_dirty_tabs(),
                     "workbench.files.action.compareWithSaved" => {
                         crate::compare_saved::eligible(state).is_ok()
@@ -738,7 +761,8 @@ fn show_items(ui: &mut Ui, state: &VsrAppState, items: &[Item], pending: &mut Pe
                 let checked = match id {
                     SIDEBAR => state.sidebar_visible,
                     PANEL => state.panel_visible,
-                    SPLIT => state.split_editor,
+                    RIGHT => state.split_editor && !state.split_layout.stacked,
+                    DOWN => state.split_editor && state.split_layout.stacked,
                     "workbench.action.toggleFullScreen" => state.full_screen,
                     "editor.action.toggleMinimap" => state.settings.editor_minimap_enabled,
                     "editor.action.toggleWordWrap" => {
