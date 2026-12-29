@@ -70,6 +70,81 @@ fn visible(output: &egui::FullOutput, text: &str) -> Option<Pos2> {
 }
 
 #[test]
+fn conflict_banner_wraps_actions_and_opens_a_read_only_comparison() -> anyhow::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let (ctx, mut state) = window(dir.path())?;
+    let file = dir.path().canonicalize()?.join("experiment.txt");
+    fs::write(&file, "old")?;
+    let id = state.open_file(&file).unwrap();
+    state.active_doc_mut().unwrap().insert_text("unsaved ");
+    let original = state.file_snapshots[&file];
+    fs::write(&file, "new")?;
+    assert!(state.check_file_conflict(&file));
+    for width in [1100., 330., 202.] {
+        let output = render(&ctx, &mut state, width, vec![]);
+        for action in ["Compare", "Dismiss", "Overwrite anyway"] {
+            let at = visible(&output, action).unwrap_or_else(|| panic!("{action} at {width}"));
+            assert!(at.x < width && at.y < 240., "{action} at {at:?}");
+        }
+        assert!(visible(&output, "Reload").is_none());
+    }
+
+    // A watcher update between down and up must invalidate the old button.
+    let view = render(&ctx, &mut state, 330., vec![]);
+    let overwrite = visible(&view, "Overwrite anyway").unwrap();
+    frame(&ctx, &mut state, 330., vec![Event::PointerMoved(overwrite)]);
+    frame(&ctx, &mut state, 330., vec![press(overwrite, true)]);
+    fs::write(&file, "even newer")?;
+    assert!(state.check_file_conflict(&file));
+    frame(&ctx, &mut state, 330., vec![press(overwrite, false)]);
+    assert!(state.conflict_state(&file).is_some());
+    assert_eq!(state.file_snapshots[&file], original);
+
+    let view = render(&ctx, &mut state, 330., vec![]);
+    let compare = visible(&view, "Compare").unwrap();
+    frame(&ctx, &mut state, 330., vec![Event::PointerMoved(compare)]);
+    for down in [true, false] {
+        frame(&ctx, &mut state, 330., vec![press(compare, down)]);
+    }
+    assert_eq!(state.overlay, Overlay::CompareSaved { tab_id: id });
+    assert_eq!(fs::read_to_string(&file)?, "even newer");
+    assert_eq!(state.active_doc().unwrap().buffer.text(), "unsaved old");
+    assert_eq!(state.file_snapshots[&file], original);
+    assert!(state.conflict_state(&file).is_some());
+    crate::compare_saved::dismiss(&ctx);
+    Ok(())
+}
+
+#[test]
+fn conflict_banner_only_offers_reload_for_a_changed_clean_document() -> anyhow::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let (ctx, mut state) = window(dir.path())?;
+    let file = dir.path().canonicalize()?.join("sample.txt");
+    fs::write(&file, "old")?;
+    state.open_file(&file).unwrap();
+    fs::write(&file, "fresh")?;
+    assert!(state.check_file_conflict(&file));
+    let output = render(&ctx, &mut state, 256., vec![]);
+    assert!(visible(&output, "Compare").is_none());
+    assert!(visible(&output, "Overwrite anyway").is_none());
+    let reload = visible(&output, "Reload").unwrap();
+    frame(&ctx, &mut state, 256., vec![Event::PointerMoved(reload)]);
+    for down in [true, false] {
+        frame(&ctx, &mut state, 256., vec![press(reload, down)]);
+    }
+    assert_eq!(state.active_doc().unwrap().buffer.text(), "fresh");
+    assert!(state.conflict_state(&file).is_none());
+    fs::remove_file(&file)?;
+    assert!(state.check_file_conflict(&file));
+    let output = render(&ctx, &mut state, 256., vec![]);
+    assert!(visible(&output, "Dismiss").is_some());
+    for action in ["Compare", "Reload", "Overwrite anyway"] {
+        assert!(visible(&output, action).is_none());
+    }
+    Ok(())
+}
+
+#[test]
 fn markdown_side_toolbar_live_edits_undo_and_narrow_close() -> anyhow::Result<()> {
     let dir = tempfile::tempdir()?;
     let (ctx, mut state) = window(dir.path())?;

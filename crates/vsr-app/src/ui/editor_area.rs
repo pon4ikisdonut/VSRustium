@@ -17,6 +17,7 @@ use crate::state::{EditorTab, TabContent, VsrAppState};
 use crate::theme::ThemePalette;
 use crate::ui::{code_editor, icons, settings_view};
 
+mod conflict;
 #[cfg(test)]
 mod split_tests;
 
@@ -628,83 +629,9 @@ fn show_active_content(
     if ui.available_height() <= 0.0 {
         return;
     }
-    let p = state.palette.clone();
-
-    // External modification conflict banner
-    if let Some(path) = state.tabs[tab_idx].file_path().map(std::path::Path::to_path_buf) {
-        if let Some(conflict) = state.conflict_state(&path).cloned() {
-            let is_dirty = state.tabs[tab_idx].is_dirty();
-            let (msg, color) = match &conflict {
-                crate::state::ConflictState::Modified(_) => {
-                    if is_dirty {
-                        (
-                            "File was modified externally. Your buffer has unsaved changes. \
-                             Use 'Overwrite anyway' to save over the external changes, \
-                             or 'Dismiss' to keep your changes and re-check on next save."
-                                .to_owned(),
-                            p.git_modified,
-                        )
-                    } else {
-                        (
-                            "File was modified externally. Reload to discard your changes, \
-                             or save to overwrite."
-                                .to_owned(),
-                            p.git_modified,
-                        )
-                    }
-                }
-                crate::state::ConflictState::Deleted => (
-                    "File was deleted externally. Reload is unavailable; saving will fail."
-                        .to_owned(),
-                    p.error_fg,
-                ),
-                crate::state::ConflictState::Error(e) => {
-                    (format!("Conflict check failed: {e}"), p.error_fg)
-                }
-            };
-            egui::Frame::new()
-                .fill(if p.is_dark {
-                    egui::Color32::from_rgba_unmultiplied(0x9E, 0x6A, 0x03, 40)
-                } else {
-                    egui::Color32::from_rgba_unmultiplied(0xFF, 0xF0, 0xC0, 255)
-                })
-                .inner_margin(egui::Margin::symmetric(10, 4))
-                .show(ui, |ui| {
-                    ui.horizontal(|ui| {
-                        ui.label(RichText::new(msg).size(11.5).color(color));
-                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            if ui.small_button("Dismiss").clicked() {
-                                state.clear_conflict(&path);
-                            }
-                            if is_dirty {
-                                // For dirty buffers, offer an explicit overwrite action
-                                // that refreshes the snapshot and permits save.
-                                if matches!(
-                                    conflict,
-                                    crate::state::ConflictState::Modified(_)
-                                ) && ui
-                                    .small_button("Overwrite anyway")
-                                    .on_hover_text(
-                                        "Refresh snapshot and allow saving over external changes"
-                                    )
-                                    .clicked()
-                                {
-                                    state.overwrite_conflict_anyway(&path);
-                                }
-                            } else {
-                                // Reload is only available for clean buffers
-                                if ui
-                                    .small_button("Reload")
-                                    .on_hover_text("Reload from disk")
-                                    .clicked()
-                                {
-                                    state.reload_clean_buffer(&path);
-                                }
-                            }
-                        });
-                    });
-                });
-        }
+    conflict::show(state, ui, tab_idx);
+    if ui.available_height() <= 0. {
+        return;
     }
 
     enum KindTag {
