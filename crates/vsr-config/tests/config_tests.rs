@@ -1237,3 +1237,45 @@ fn extension_theme_limits_total_bytes_and_include_depth() -> std::io::Result<()>
     assert!(load_extension_theme(root, Path::new("1.json")).is_ok());
     Ok(())
 }
+
+#[test]
+fn loaders_bound_file_sizes_and_preserve_missing_defaults() -> std::io::Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let path = tmp.path().join("input.json");
+    assert!(Settings::load_from_file(&path).is_ok());
+    assert!(matches!(Settings::default().merge_from_file(&path), Ok(false)));
+    assert!(vsr_config::load_keybindings(&path).is_ok());
+    let mut text = " ".repeat(vsr_config::MAX_CONFIG_BYTES as usize - 2);
+    text.push_str("{}");
+    std::fs::write(&path, &text)?;
+    assert!(Settings::load_from_file(&path).is_ok());
+    text.push(' ');
+    std::fs::write(&path, &text)?;
+    assert!(Settings::load_from_file(&path).is_err());
+    assert!(Settings::default().merge_from_file(&path).is_err());
+    std::fs::write(&path, text.replace("{}", "[]"))?;
+    assert!(vsr_config::load_keybindings(&path).is_err());
+    std::fs::write(&path, format!("{}{{}}", " ".repeat(4 * 1024 * 1024)))?;
+    assert!(load_snippets_dir(tmp.path()).is_err());
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn loaders_refuse_linked_files_and_theme_includes() -> std::io::Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let path = tmp.path().join("linked.json");
+    let target = tmp.path().join("target");
+    std::fs::write(&target, "{}")?;
+    std::os::unix::fs::symlink(&target, &path)?;
+    assert!(Settings::load_from_file(&path).is_err());
+    assert!(Settings::default().merge_from_file(&path).is_err());
+    assert!(load_snippets_dir(tmp.path()).is_err());
+    assert!(load_theme_from_file(&path).is_err());
+    let child = tmp.path().join("child.json");
+    std::fs::write(&child, r#"{"include":"linked.json"}"#)?;
+    assert!(load_theme_from_file(&child).is_err());
+    std::fs::write(&target, "[]")?;
+    assert!(vsr_config::load_keybindings(&path).is_err());
+    Ok(())
+}

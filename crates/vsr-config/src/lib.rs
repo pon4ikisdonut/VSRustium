@@ -5,6 +5,7 @@
 #![warn(clippy::unwrap_used)]
 
 pub mod context;
+mod files;
 pub mod jsonc;
 pub mod keybindings;
 pub mod settings;
@@ -12,6 +13,7 @@ pub mod snippets;
 pub mod theme;
 
 pub use context::{eval_when, ContextKeys, ContextValue};
+pub use files::{read_config, MAX_CONFIG_BYTES};
 pub use jsonc::{parse_jsonc, parse_jsonc_value, strip_jsonc};
 pub use keybindings::{
     load_keybindings, save_keybindings, CompiledKeybinding, KeyChord, KeyEventSpec, Keybinding,

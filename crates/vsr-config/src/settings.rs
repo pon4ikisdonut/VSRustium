@@ -546,10 +546,9 @@ impl Settings {
 
     /// Loads settings from a JSONC file, returning defaults if the file does not exist.
     pub fn load_from_file(path: &Path) -> Result<Self> {
-        if !path.exists() {
+        let Some(raw) = crate::files::optional(path)? else {
             return Ok(Self::default());
-        }
-        let raw = std::fs::read_to_string(path).map_err(|e| VsrError::io_path(path, e))?;
+        };
         Self::from_jsonc(&raw)
     }
 
@@ -623,10 +622,9 @@ impl Settings {
 
     /// Overlays a JSONC file onto `self` using partial-update semantics (if the file exists).
     pub fn merge_from_file(&mut self, path: &Path) -> Result<bool> {
-        if !path.is_file() {
+        let Some(raw) = crate::files::optional(path)? else {
             return Ok(false);
-        }
-        let raw = std::fs::read_to_string(path).map_err(|e| VsrError::io_path(path, e))?;
+        };
         let patch = SettingsPatch::from_jsonc(&raw)?;
         self.apply_patch(patch)?;
         Ok(true)

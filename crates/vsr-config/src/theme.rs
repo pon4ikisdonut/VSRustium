@@ -1306,8 +1306,7 @@ const MAX_THEME_FILES: usize = 16;
 
 /// Loads a user-selected theme JSON/JSONC file from disk.
 pub fn load_theme_from_file(path: &Path) -> Result<ColorTheme> {
-    let path = path.canonicalize().map_err(|e| VsrError::io_path(path, e))?;
-    load_theme_chain(path, None)
+    load_theme_chain(path.to_owned(), None)
 }
 
 /// Resolve both the manifest entry and its includes inside the same extension.
@@ -1365,18 +1364,15 @@ fn extension_theme_path(root: &Path, parent: &Path, relative: &Path) -> Result<P
 fn read_theme_file(path: &Path, remaining: &mut u64) -> Result<RawVsCodeTheme> {
     use std::io::Read;
 
-    let meta = path.symlink_metadata().map_err(|e| VsrError::io_path(path, e))?;
-    if !meta.is_file() {
-        return Err(VsrError::Config(format!("Expected a regular theme file: {}", path.display())));
-    }
+    let file = vsr_workspace::snapshot::open_regular_nofollow(path)
+        .map_err(|e| VsrError::io_path(path, e))?;
+    let meta = file.metadata().map_err(|e| VsrError::io_path(path, e))?;
     let too_large = || VsrError::Config("Theme and includes exceed 4 MiB".into());
     if meta.len() > *remaining {
         return Err(too_large());
     }
     let mut text = String::new();
-    std::fs::File::open(path)
-        .and_then(|file| file.take(*remaining + 1).read_to_string(&mut text))
-        .map_err(|e| VsrError::io_path(path, e))?;
+    file.take(*remaining + 1).read_to_string(&mut text).map_err(|e| VsrError::io_path(path, e))?;
     *remaining = remaining.checked_sub(text.len() as u64).ok_or_else(too_large)?;
     parse_jsonc(&text)
 }
@@ -1396,7 +1392,14 @@ fn load_theme_chain(mut path: PathBuf, root: Option<&Path>) -> Result<ColorTheme
         if paths.len() >= MAX_THEME_FILES {
             return Err(VsrError::Config("Theme include chain exceeds 16 files".into()));
         }
-        let raw = read_theme_file(&path, &mut remaining)?;
+        let raw = read_theme_file(&path, &mut remaining).map_err(|err| match paths.last() {
+            Some(from) => VsrError::Config(format!(
+                "Unable to load theme include '{}' from '{}': {err}",
+                path.display(),
+                from.display()
+            )),
+            None => err,
+        })?;
         let Some(include) = raw.include.as_deref() else {
             let mut theme = builtin_theme_for_kind(theme_kind_from_type(raw.theme_type.as_deref()));
             apply_raw_theme(&mut theme, raw);
@@ -1413,7 +1416,7 @@ fn load_theme_chain(mut path: PathBuf, root: Option<&Path>) -> Result<ColorTheme
             path.parent().ok_or_else(|| VsrError::Config("Missing theme folder".into()))?;
         let next = match root {
             Some(root) => extension_theme_path(root, parent, Path::new(include)),
-            None => parent.join(include).canonicalize().map_err(|e| VsrError::io_path(&path, e)),
+            None => Ok(parent.join(include)),
         }
         .map_err(|e| {
             VsrError::Config(format!(

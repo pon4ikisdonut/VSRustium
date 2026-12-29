@@ -407,8 +407,7 @@ impl KeybindingMatcher {
 /// Loads keybindings from a JSONC file, returning defaults if the file does not exist.
 pub fn load_keybindings(path: &Path) -> Result<KeybindingMatcher> {
     let mut matcher = KeybindingMatcher::with_defaults();
-    if path.exists() {
-        let raw = std::fs::read_to_string(path).map_err(|e| VsrError::io_path(path, e))?;
+    if let Some(raw) = crate::files::optional(path)? {
         let _ = matcher.extend_from_jsonc(&raw)?;
     }
     Ok(matcher)

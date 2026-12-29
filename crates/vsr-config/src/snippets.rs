@@ -423,10 +423,11 @@ pub fn load_snippets_dir(dir: &Path) -> Result<BTreeMap<String, Snippet>> {
             .extension()
             .and_then(|e| e.to_str())
             .is_some_and(|ext| matches!(ext, "json" | "code-snippets"));
-        if !is_snippet_file || !path.is_file() {
+        if !is_snippet_file || path.symlink_metadata().is_ok_and(|meta| meta.is_dir()) {
             continue;
         }
-        let raw = std::fs::read_to_string(&path).map_err(|e| VsrError::io_path(&path, e))?;
+        let raw = crate::files::read_limited(&path, 4 * 1024 * 1024)
+            .map_err(|e| VsrError::io_path(&path, e))?;
         let map = load_snippets_from_json(&raw)?;
         all.extend(map);
     }
