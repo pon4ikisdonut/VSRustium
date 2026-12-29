@@ -211,6 +211,7 @@ fn strip(ui: &mut Ui, height: f32) -> Rect {
 #[derive(Clone, Copy)]
 enum TabAction {
     Select(u64),
+    Pin(u64, bool),
     Close(u64),
     CloseOthers(u64),
     Reorder(u64, u64),
@@ -219,6 +220,12 @@ enum TabAction {
 
 fn tab_menu(ui: &mut Ui, state: &VsrAppState, tab: &EditorTab, action: &mut Option<TabAction>) {
     ui.set_min_width(180.0);
+    let pinned = state.tab_pinned(tab.id);
+    if ui.button(if pinned { "Unpin Editor" } else { "Pin Editor" }).clicked() {
+        *action = Some(TabAction::Pin(tab.id, !pinned));
+        ui.close_menu();
+    }
+    ui.separator();
     for (name, event) in [
         ("Close", TabAction::Close(tab.id)),
         ("Close Others", TabAction::CloseOthers(tab.id)),
@@ -273,13 +280,17 @@ fn show_tab_bar(state: &mut VsrAppState, ui: &mut Ui, can_drag: bool) {
     );
     let total: f32 = widths.iter().sum();
     let scroll_id = ui.id().with("editor_tabs_scroll");
+    // Pinning can move the selected tab without changing the selection.
+    let active_position = state
+        .active_tab
+        .and_then(|id| state.tabs.iter().position(|tab| tab.id == id).map(|idx| (id, idx)));
     let (mut offset, last_active, last_width) =
-        ui.data(|d| d.get_temp::<(f32, Option<u64>, f32)>(scroll_id).unwrap_or_default());
+        ui.data(|d| d.get_temp::<(f32, Option<(u64, usize)>, f32)>(scroll_id).unwrap_or_default());
     let (pointer, released) =
         ui.input(|i| (i.pointer.interact_pos(), i.pointer.primary_released()));
     if strip.width() > 0.0 && total > strip.width() {
-        if state.active_tab != last_active || last_width != strip.width() {
-            if let Some(idx) = state.tabs.iter().position(|tab| Some(tab.id) == state.active_tab) {
+        if active_position != last_active || last_width != strip.width() {
+            if let Some((_, idx)) = active_position {
                 let left: f32 = widths[..idx].iter().sum();
                 offset = offset.max(left + widths[idx] - strip.width()).min(left);
             }
@@ -290,7 +301,7 @@ fn show_tab_bar(state: &mut VsrAppState, ui: &mut Ui, can_drag: bool) {
         }
     }
     offset = offset.clamp(0.0, (total - strip.width()).max(0.0));
-    ui.data_mut(|d| d.insert_temp(scroll_id, (offset, state.active_tab, strip.width())));
+    ui.data_mut(|d| d.insert_temp(scroll_id, (offset, active_position, strip.width())));
 
     let mut x = strip.left() - offset.round();
     let painter = painter.with_clip_rect(strip);
@@ -310,6 +321,7 @@ fn show_tab_bar(state: &mut VsrAppState, ui: &mut Ui, can_drag: bool) {
         let close = Rect::from_center_size(pos2(rect.right() - 15.0, y), vec2(20.0, 20.0));
         let close_resp = ui.interact(close.intersect(strip), id.with("close"), Sense::click());
         let active = state.active_tab == Some(tab.id);
+        let pinned = state.tab_pinned(tab.id);
         let hovered = resp.hovered() || close_resp.hovered();
         let bg = if active {
             p.tab_active_bg
@@ -339,6 +351,7 @@ fn show_tab_bar(state: &mut VsrAppState, ui: &mut Ui, can_drag: bool) {
         }
         let icon = pos2(rect.left() + 18.0, y);
         match tab.content {
+            _ if pinned => icons::codicon(&painter, icon, '\u{eba0}', 16.0, fg),
             TabContent::Welcome => icons::codicon(&painter, icon, '\u{ec29}', 16.0, p.info_fg),
             TabContent::Shortcuts => icons::codicon(&painter, icon, '\u{ea65}', 16.0, fg),
             TabContent::Settings => icons::codicon(&painter, icon, '\u{eb51}', 16.0, fg),
@@ -364,7 +377,9 @@ fn show_tab_bar(state: &mut VsrAppState, ui: &mut Ui, can_drag: bool) {
         } else if active || hovered {
             icons::codicon(&painter, close.center(), '\u{ea76}', 16.0, p.foreground);
         }
-        if close_resp.clicked() || close_resp.middle_clicked() || resp.middle_clicked() {
+        if close_resp.clicked()
+            || (!pinned && (close_resp.middle_clicked() || resp.middle_clicked()))
+        {
             action = Some(TabAction::Close(tab.id));
         } else if resp.clicked() {
             action = Some(TabAction::Select(tab.id));
@@ -375,7 +390,10 @@ fn show_tab_bar(state: &mut VsrAppState, ui: &mut Ui, can_drag: bool) {
             state.dragged_tab_id = Some(tab.id);
         }
         if let Some(dragged) = state.dragged_tab_id {
-            if dragged != tab.id && pointer.is_some_and(|pos| visible.contains(pos)) {
+            if dragged != tab.id
+                && state.tab_pinned(dragged) == pinned
+                && pointer.is_some_and(|pos| visible.contains(pos))
+            {
                 let edge =
                     if state.tabs.iter().take_while(|t| t.id != tab.id).any(|t| t.id == dragged) {
                         rect.right_top() - vec2(2.0, 0.0)
@@ -391,9 +409,16 @@ fn show_tab_bar(state: &mut VsrAppState, ui: &mut Ui, can_drag: bool) {
                     action = Some(TabAction::Reorder(dragged, tab.id));
                 }
             }
-        } else if let Some(path) = tab.file_path() {
+        } else if pinned || tab.file_path().is_some() {
             resp.on_hover_ui(|ui| {
-                ui.label(path.to_string_lossy());
+                if pinned {
+                    ui.strong("Pinned Editor");
+                }
+                if let Some(path) = tab.file_path() {
+                    ui.label(path.to_string_lossy());
+                } else {
+                    ui.label(tab.title());
+                }
             });
         }
     }
@@ -422,8 +447,12 @@ fn show_tab_bar(state: &mut VsrAppState, ui: &mut Ui, can_drag: bool) {
         if total > strip.width() {
             ScrollArea::vertical().max_height(240.0).show(ui, |ui| {
                 for tab in &state.tabs {
-                    if ui.selectable_label(Some(tab.id) == state.active_tab, tab.title()).clicked()
-                    {
+                    let title = if state.tab_pinned(tab.id) {
+                        format!("{}  (Pinned)", tab.title())
+                    } else {
+                        tab.title()
+                    };
+                    if ui.selectable_label(Some(tab.id) == state.active_tab, title).clicked() {
                         action = Some(TabAction::Select(tab.id));
                     }
                 }
@@ -440,6 +469,7 @@ fn show_tab_bar(state: &mut VsrAppState, ui: &mut Ui, can_drag: bool) {
             ui.memory_mut(|m| m.stop_text_input());
             state.select_tab(id);
         }
+        Some(TabAction::Pin(id, pinned)) => state.set_tab_pinned(id, pinned),
         Some(TabAction::Close(id)) => state.request_close_tab(id),
         Some(TabAction::CloseOthers(id)) => state.close_other_tabs(id),
         Some(TabAction::Reorder(from, to)) => state.reorder_tab(from, to),

@@ -93,6 +93,11 @@ pub fn execute_command(state: &mut VsrAppState, ctx: &Context, command_id: &str)
         "workbench.action.files.saveAll" => {
             crate::ui::overlays::save_all(state);
         }
+        "workbench.action.pinEditor" | "workbench.action.unpinEditor" => {
+            if let Some(id) = state.active_tab {
+                state.set_tab_pinned(id, command_id == "workbench.action.pinEditor");
+            }
+        }
         "workbench.action.closeActiveEditor" => {
             if let Some(id) = state.active_tab {
                 state.request_close_tab(id);
@@ -106,10 +111,7 @@ pub fn execute_command(state: &mut VsrAppState, ctx: &Context, command_id: &str)
         "workbench.action.closeSavedEditors" => {
             state.close_saved_tabs();
         }
-        "workbench.action.closeAllEditors" => {
-            let ids = state.tabs.iter().rev().map(|t| t.id).collect();
-            state.request_close_tabs(ids);
-        }
+        "workbench.action.closeAllEditors" => state.close_unpinned_tabs(),
         "workbench.action.showWelcomePage" => state.open_welcome_tab(),
         "workbench.action.showCommands" => {
             open_overlay(state, Overlay::CommandPalette);

@@ -1,6 +1,6 @@
 //! Headless-constructible application state shared by the GUI loop and `--smoke-test`.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock, Weak};
@@ -735,7 +735,8 @@ pub struct VsrAppState {
     pub snippets: BTreeMap<String, Snippet>,
     pub snippet_session: Option<SnippetSession>,
     pub tabs: Vec<EditorTab>,
-    closed_files: Vec<(PathBuf, Position)>,
+    pinned_tabs: BTreeSet<u64>,
+    closed_files: Vec<(PathBuf, Position, bool)>,
     pub active_tab: Option<u64>,
     /// The tab in the unfocused pane. Mirrors share an ID, buffer and undo history.
     pub secondary_tab: Option<u64>,
@@ -970,6 +971,7 @@ impl VsrAppState {
             snippets,
             snippet_session: None,
             tabs: Vec::new(),
+            pinned_tabs: BTreeSet::new(),
             closed_files: Vec::new(),
             active_tab: None,
             secondary_tab: None,
@@ -1997,6 +1999,32 @@ impl VsrAppState {
         self.select_tab(id);
     }
 
+    pub(crate) fn tab_pinned(&self, id: u64) -> bool {
+        self.pinned_tabs.contains(&id)
+    }
+
+    /// Both panes share the strip. Only move the requested tab across the
+    /// boundary so the order of its neighbors and physical pane IDs stay put.
+    pub(crate) fn set_tab_pinned(&mut self, id: u64, pinned: bool) {
+        let Some(from) = self.tabs.iter().position(|tab| tab.id == id) else { return };
+        if pinned == self.tab_pinned(id) {
+            return;
+        }
+        let to = if pinned {
+            let boundary = self.pinned_tabs.len();
+            self.pinned_tabs.insert(id);
+            boundary
+        } else {
+            self.pinned_tabs.remove(&id);
+            self.pinned_tabs.len()
+        };
+        if from != to {
+            let tab = self.tabs.remove(from);
+            self.tabs.insert(to, tab);
+        }
+        self.request_repaint();
+    }
+
     /// Closes a tab immediately, updating active and secondary pane selections.
     pub fn close_tab(&mut self, tab_id: u64) {
         if self.active_tab == Some(tab_id) || self.secondary_tab == Some(tab_id) {
@@ -2006,17 +2034,18 @@ impl VsrAppState {
             return;
         };
         let removed = self.tabs.remove(pos);
+        let pinned = self.pinned_tabs.remove(&tab_id);
         if let TabContent::Editor(doc) = removed.content {
             if self.debug.breakpoints.draft.as_ref().is_some_and(|draft| draft.id == doc.id) {
                 self.debug.breakpoints.draft = None;
             }
             if let Some(path) = &doc.path {
                 self.close_breakpoint_editor(&doc);
-                self.closed_files.retain(|(file, _)| file != path);
+                self.closed_files.retain(|(file, ..)| file != path);
                 if self.closed_files.len() >= 32 {
                     self.closed_files.remove(0);
                 }
-                self.closed_files.push((path.clone(), doc.cursor_position()));
+                self.closed_files.push((path.clone(), doc.cursor_position(), pinned));
                 self.lsp_host.did_close(path, doc.language);
                 self.pending_lsp_requests.retain(|_, request| request.path != *path);
                 self.remove_file_snapshot(path);
@@ -2043,7 +2072,7 @@ impl VsrAppState {
 
     /// Restore the last closed file from disk, skipping stale history entries.
     pub fn reopen_closed_file(&mut self) {
-        while let Some((path, pos)) = self.closed_files.pop() {
+        while let Some((path, pos, pinned)) = self.closed_files.pop() {
             if self
                 .tabs
                 .iter()
@@ -2052,7 +2081,12 @@ impl VsrAppState {
             {
                 continue;
             }
-            self.open_file_at(&path, pos.line + 1, pos.character + 1);
+            if let Some(id) = self.open_file(&path) {
+                if pinned {
+                    self.set_tab_pinned(id, true);
+                }
+                self.navigate_to(pos);
+            }
             return;
         }
         self.toast(NotificationLevel::Info, "No recently closed files to reopen");
@@ -2080,17 +2114,35 @@ impl VsrAppState {
         }
     }
 
-    /// Closes all tabs except `keep_id`, confirming unsaved edits individually.
+    /// Close commands protect pins. Explicit Close, shutdown and workspace
+    /// changes use their existing confirmation paths for every dirty buffer.
+    pub(crate) fn close_unpinned_tabs(&mut self) {
+        let ids = self.tabs.iter().rev().filter(|t| !self.tab_pinned(t.id)).map(|t| t.id).collect();
+        self.request_close_tabs(ids);
+    }
+
+    /// Closes unpinned tabs except `keep_id`, confirming unsaved edits individually.
     pub fn close_other_tabs(&mut self, keep_id: u64) {
         self.invalidate_snippet_session();
-        let ids = self.tabs.iter().rev().filter(|t| t.id != keep_id).map(|t| t.id).collect();
+        let ids = self
+            .tabs
+            .iter()
+            .rev()
+            .filter(|t| t.id != keep_id && !self.tab_pinned(t.id))
+            .map(|t| t.id)
+            .collect();
         self.select_tab(keep_id);
         self.request_close_tabs(ids);
     }
 
-    /// Closes all saved (non-dirty) tabs.
+    /// Closes all unpinned, saved (non-dirty) tabs.
     pub fn close_saved_tabs(&mut self) {
-        let ids: Vec<u64> = self.tabs.iter().filter(|t| !t.is_dirty()).map(|t| t.id).collect();
+        let ids: Vec<u64> = self
+            .tabs
+            .iter()
+            .filter(|t| !t.is_dirty() && !self.tab_pinned(t.id))
+            .map(|t| t.id)
+            .collect();
         for id in ids {
             self.close_tab(id);
         }
@@ -2098,7 +2150,7 @@ impl VsrAppState {
 
     /// Moves tab `drag_id` to the position currently occupied by `target_id`.
     pub fn reorder_tab(&mut self, drag_id: u64, target_id: u64) {
-        if drag_id == target_id {
+        if drag_id == target_id || self.tab_pinned(drag_id) != self.tab_pinned(target_id) {
             return;
         }
         let Some(from) = self.tabs.iter().position(|t| t.id == drag_id) else {

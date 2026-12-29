@@ -101,6 +101,8 @@ pub fn builtin_commands() -> Vec<CommandDescriptor> {
         cmd!("workbench.action.files.save", "Save", Some("File"), Some("Ctrl+S")),
         cmd!("workbench.action.files.saveAs", "Save As...", Some("File"), Some("Ctrl+Shift+S")),
         cmd!("workbench.action.files.saveAll", "Save All", Some("File"), Some("Ctrl+K S")),
+        cmd!("workbench.action.pinEditor", "Pin Editor", Some("View"), None),
+        cmd!("workbench.action.unpinEditor", "Unpin Editor", Some("View"), None),
         cmd!("workbench.action.closeActiveEditor", "Close Editor", Some("View"), Some("Ctrl+W")),
         cmd!(
             "workbench.action.closeAllEditors",

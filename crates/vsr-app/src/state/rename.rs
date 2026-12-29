@@ -255,7 +255,7 @@ impl VsrAppState {
         if self.signature_help.as_ref().is_some_and(|p| affected(&p.path)) {
             self.signature_help = None;
         }
-        for (path, _) in &mut self.closed_files {
+        for (path, ..) in &mut self.closed_files {
             if let Some(new) = remap(path, from, to) {
                 *path = new;
             }

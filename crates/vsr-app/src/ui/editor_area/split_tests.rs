@@ -121,6 +121,105 @@ fn drag_first_tab(ctx: &Context, state: &mut VsrAppState, to: Pos2) -> Option<Re
 }
 
 #[test]
+fn pinned_editors_survive_bulk_close_but_explicit_close_confirms_dirty_text() -> anyhow::Result<()>
+{
+    let dir = tempfile::tempdir()?;
+    let (ctx, mut state) = window(dir.path())?;
+    let saved = state.new_untitled_tab();
+    let dirty = state.new_untitled_tab();
+    state.active_doc_mut().unwrap().insert_text("draft 🌍");
+    for command in ["workbench.action.pinEditor", "workbench.action.unpinEditor"] {
+        assert!(vsr_core::find_command(command).is_some());
+    }
+    execute_command(&mut state, &ctx, "workbench.action.pinEditor");
+    state.set_tab_pinned(saved, true);
+    state.set_tab_pinned(u64::MAX, true);
+    let ids = |s: &VsrAppState| s.tabs.iter().map(|t| t.id).collect::<Vec<_>>();
+    assert_eq!(ids(&state), [dirty, saved]);
+    assert_eq!(state.active_tab, Some(dirty));
+    let other = state.new_untitled_tab();
+    state.active_doc_mut().unwrap().insert_text("other");
+    let clean = state.new_untitled_tab();
+    state.reorder_tab(dirty, saved);
+    state.reorder_tab(other, dirty);
+    state.reorder_tab(saved, clean);
+    assert_eq!(ids(&state), [saved, dirty, other, clean]);
+    execute_command(&mut state, &ctx, "workbench.action.closeSavedEditors");
+    assert_eq!(ids(&state), [saved, dirty, other]);
+    state.new_untitled_tab();
+    state.select_tab(other);
+    execute_command(&mut state, &ctx, "workbench.action.closeOtherEditors");
+    assert_eq!(ids(&state), [saved, dirty, other]);
+    assert_eq!(state.overlay, Overlay::None);
+    execute_command(&mut state, &ctx, "workbench.action.closeAllEditors");
+    assert_eq!(state.overlay, Overlay::ConfirmCloseTab { tab_id: other, remaining: vec![] });
+    state.overlay = Overlay::None;
+    state.close_tab(other);
+    execute_command(&mut state, &ctx, "workbench.action.closeAllEditors");
+    assert_eq!(ids(&state), [saved, dirty]);
+    assert!(state.has_dirty_tabs());
+    assert_eq!(state.active_doc().unwrap().buffer.text(), "draft 🌍");
+    execute_command(&mut state, &ctx, "workbench.action.closeActiveEditor");
+    assert_eq!(state.overlay, Overlay::ConfirmCloseTab { tab_id: dirty, remaining: vec![] });
+    state.overlay = Overlay::None;
+    state.select_tab(saved);
+    execute_command(&mut state, &ctx, "workbench.action.unpinEditor");
+    assert_eq!(ids(&state), [dirty, saved]);
+    execute_command(&mut state, &ctx, "workbench.action.closeSavedEditors");
+    assert_eq!(ids(&state), [dirty]);
+    Ok(())
+}
+
+#[test]
+fn pinned_tab_ignores_middle_click_and_reopens_under_its_new_id() -> anyhow::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let (ctx, mut state) = window(dir.path())?;
+    let path = dir.path().join("notes.txt");
+    fs::write(&path, "雪🌍text")?;
+    for _ in 0..6 {
+        state.new_untitled_tab();
+    }
+    let id = state.open_file(&path).unwrap();
+    let pos = vsr_core::Position::new(0, 2);
+    state.active_doc_mut().unwrap().set_cursor_position(pos);
+    frame(&ctx, &mut state, 340., vec![]);
+    execute_command(&mut state, &ctx, "workbench.action.pinEditor");
+    let middle_click = |state: &mut VsrAppState| {
+        let pos = pos2(35., 24.);
+        frame(&ctx, state, 340., vec![Event::PointerMoved(pos)]);
+        for pressed in [true, false] {
+            frame(
+                &ctx,
+                state,
+                340.,
+                vec![Event::PointerButton {
+                    pos,
+                    button: PointerButton::Middle,
+                    pressed,
+                    modifiers: Modifiers::NONE,
+                }],
+            );
+        }
+    };
+    middle_click(&mut state);
+    assert_eq!(state.tabs.len(), 7);
+    assert_eq!(state.tabs[0].id, id);
+    assert!(state.tab_pinned(id));
+    state.request_close_tab(id);
+    assert!(!state.tab_pinned(id));
+    execute_command(&mut state, &ctx, "workbench.action.reopenClosedEditor");
+    let new = state.active_tab.unwrap();
+    assert_ne!(id, new);
+    assert!(state.tab_pinned(new));
+    assert_eq!(state.active_doc().unwrap().cursor_position(), pos);
+    state.set_tab_pinned(new, false);
+    middle_click(&mut state);
+    assert_eq!(state.tabs.len(), 6);
+    assert!(!state.tabs.iter().any(|t| t.id == new));
+    Ok(())
+}
+
+#[test]
 fn tab_drag_preserves_dirty_selection_save_and_undo_across_a_swap() -> anyhow::Result<()> {
     let dir = tempfile::tempdir()?;
     let (ctx, mut state) = window(dir.path())?;
@@ -134,6 +233,7 @@ fn tab_drag_preserves_dirty_selection_save_and_undo_across_a_swap() -> anyhow::R
     doc.insert_text("draft🚀");
     doc.cursors = vec![selection];
     let b = state.open_file(&second).unwrap();
+    state.set_tab_pinned(a, true);
     let end = pos2(890., 180.);
     assert!(drag_first_tab(&ctx, &mut state, end).is_some());
     assert_eq!(state.active_tab, Some(b));
@@ -142,6 +242,11 @@ fn tab_drag_preserves_dirty_selection_save_and_undo_across_a_swap() -> anyhow::R
     assert_eq!(state.split_tabs(), Some([b, a]));
     assert_eq!(state.dragged_tab_id, None);
     assert!(state.right_pane_active && state.editor_focused);
+    assert!(state.tab_pinned(a));
+    execute_command(&mut state, &ctx, "workbench.action.unpinEditor");
+    execute_command(&mut state, &ctx, "workbench.action.pinEditor");
+    assert_eq!(state.split_tabs(), Some([b, a]));
+    assert!(state.tab_pinned(a));
     assert_eq!(state.active_doc().unwrap().primary_cursor(), selection);
     assert!(state.active_doc().unwrap().is_dirty());
     ctrl_s(&ctx, &mut state);
@@ -158,6 +263,7 @@ fn tab_drag_preserves_dirty_selection_save_and_undo_across_a_swap() -> anyhow::R
     assert!(doc.undo());
     assert_eq!(doc.buffer.text(), "draft🚀one");
     assert!(!doc.is_dirty());
+    assert!(state.tab_pinned(a));
     Ok(())
 }
 

@@ -4,6 +4,7 @@ mod checkpoint;
 mod storage;
 pub(crate) use checkpoint::{start as start_checkpoint, Owner, Progress};
 
+use std::collections::BTreeSet;
 use std::fs;
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::path::PathBuf;
@@ -24,6 +25,8 @@ struct Session<T = String> {
     // Older checkpoints always put the active tab on the left.
     #[serde(default)]
     right_pane_active: bool,
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pinned: BTreeSet<u64>,
     tabs: Vec<(u64, Tab<T>)>,
 }
 
@@ -189,6 +192,7 @@ pub(crate) fn fingerprint(state: &VsrAppState) -> u64 {
     state.right_pane_active.hash(&mut hash);
     for tab in &state.tabs {
         tab.id.hash(&mut hash);
+        state.tab_pinned(tab.id).hash(&mut hash);
         if let TabContent::Editor(doc) = &tab.content {
             doc.path.hash(&mut hash);
             doc.version.hash(&mut hash);
@@ -293,6 +297,7 @@ fn capture(state: &VsrAppState, keep_edits: bool) -> Session<Captured> {
         active: state.active_tab,
         secondary: state.secondary_tab.filter(|_| state.split_editor),
         right_pane_active: state.split_editor && state.right_pane_active,
+        pinned: tabs.iter().map(|(id, _)| *id).filter(|id| state.tab_pinned(*id)).collect(),
         tabs,
     }
 }
@@ -385,6 +390,13 @@ pub fn restore(state: &mut VsrAppState) -> Result<usize> {
             }
         }
         restored += 1;
+        // IDs belong to a window. An explicit startup tab, a skipped file or a
+        // recovered draft may all have shifted the newly allocated IDs.
+        if session.pinned.contains(&old_id) {
+            if let Some(id) = state.active_tab {
+                state.set_tab_pinned(id, true);
+            }
+        }
         if session.active == Some(old_id) {
             active = state.active_tab;
         }
@@ -459,6 +471,41 @@ mod tests {
         assert!(doc.undo());
         assert_eq!(doc.buffer.text(), "disk");
         assert_eq!(fs::read_to_string(path)?, "disk");
+        Ok(())
+    }
+
+    #[test]
+    fn pinned_editors_remap_ids_when_restoring_an_explicit_startup_file() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let a = dir.path().join("a.txt");
+        let b = dir.path().join("b.txt");
+        fs::write(&a, "one")?;
+        fs::write(&b, "two")?;
+        let mut state = window(dir.path())?;
+        let pin = state.open_file(&a).unwrap();
+        let before = fingerprint(&state);
+        state.set_tab_pinned(pin, true);
+        assert_ne!(before, fingerprint(&state));
+        state.active_doc_mut().unwrap().insert_text("draft ");
+        state.toggle_split();
+        state.open_file(&b).unwrap();
+        state.session_lock = Some(acquire(&state)?);
+        save(&state)?;
+
+        let mut restored = window(dir.path())?;
+        let explicit = restored.open_file(&b).unwrap();
+        assert_eq!(restore(&mut restored)?, 2);
+        let fresh = restored.tabs[0].id;
+        assert_ne!(fresh, pin);
+        assert!(restored.tab_pinned(fresh));
+        assert!(!restored.tab_pinned(explicit));
+        assert_eq!(restored.split_tabs(), Some([explicit, fresh]));
+        assert_eq!(restored.active_tab, Some(explicit));
+        restored.close_unpinned_tabs();
+        assert_eq!(restored.tabs.len(), 1);
+        assert_eq!(restored.active_doc().unwrap().buffer.text(), "draft one");
+        assert!(restored.has_dirty_tabs());
+        assert_eq!(fs::read_to_string(a)?, "one");
         Ok(())
     }
 
