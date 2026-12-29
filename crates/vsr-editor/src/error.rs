@@ -30,6 +30,10 @@ pub enum EditorError {
     #[error("invalid regular expression: {0}")]
     InvalidRegex(#[from] regex::Error),
 
+    /// Building the entire replacement would exceed the editor's undo or expansion limits.
+    #[error("Replacement too large ({0}). No changes made.")]
+    ReplacementLimit(&'static str),
+
     /// A requested line or character offset was out of range.
     #[error("position out of bounds: {0}")]
     OutOfBounds(String),

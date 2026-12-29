@@ -9,6 +9,7 @@ use crate::error::Result;
 use crate::history::EditOp;
 
 mod index;
+mod replacement;
 pub use index::FindIndex;
 
 /// Options controlling find and replace behavior.
@@ -169,20 +170,18 @@ impl FindEngine {
         {
             return Ok(None);
         }
-        let old_text = hit.as_str();
-        let new_text = if options.use_regex {
-            let mut expanded = String::new();
-            caps.expand(replacement, &mut expanded);
-            expanded
-        } else {
-            replacement.to_string()
-        };
-        Ok(Some(EditOp::new(found_match.char_start, old_text, new_text)))
+        let template = replacement::Template::new(&re, options.use_regex, replacement)?;
+        let mut budget = replacement::Budget::default();
+        let mut output = String::new();
+        let new_text = template.expand(&caps, &mut output, &mut budget)?;
+        budget.charge(hit.as_str().len())?;
+        Ok(Some(EditOp::new(found_match.char_start, hit.as_str(), new_text)))
     }
 
-    /// Builds reverse-ordered edit ops replacing every match as one undoable transaction.
+    /// Builds all changes before editing, in reverse order for a single Undo.
     ///
-    /// Returns `(ops, match_count)`.
+    /// Nearby matches may share an edit. The count always refers to
+    /// matched occurrences. No partial edits are returned on a budget error.
     pub fn build_replace_all_ops(
         buffer: &TextBuffer,
         options: &FindOptions,
@@ -191,31 +190,7 @@ impl FindEngine {
         let Some(re) = Self::compile(options)? else {
             return Ok((Vec::new(), 0));
         };
-        let text = buffer.text();
-        let mut raw_ops: Vec<(usize, String, String)> = Vec::new();
-        for caps in re.captures_iter(&text) {
-            let Some(m) = caps.get(0) else {
-                continue;
-            };
-            let char_start = buffer.byte_to_char(m.start());
-            let old_text = m.as_str().to_string();
-            let new_text = if options.use_regex {
-                let mut expanded = String::new();
-                caps.expand(replacement, &mut expanded);
-                expanded
-            } else {
-                replacement.to_string()
-            };
-            raw_ops.push((char_start, old_text, new_text));
-        }
-
-        let count = raw_ops.len();
-        // Reverse order so applying sequentially keeps earlier offsets valid.
-        let ops = raw_ops
-            .into_iter()
-            .rev()
-            .map(|(start, old_text, new_text)| EditOp::new(start, old_text, new_text))
-            .collect();
-        Ok((ops, count))
+        let template = replacement::Template::new(&re, options.use_regex, replacement)?;
+        template.plan(&re, &buffer.text())
     }
 }
