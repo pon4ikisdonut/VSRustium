@@ -88,6 +88,7 @@ The goal is a fast native Rust editor for everyday use with familiar VS Code wor
 | Testing | [x] Keep the last result visible when a tree filter hides the test | Run one passing test with `@failed` active. Check its group, open the run and clear the filter without rerunning. |
 | Testing | [x] Review and debug the test at the caret | Hide that Python case under another test's name. Move the caret to cancel review, retry, stop in the correct case and verify its neighbor never ran. |
 | Testing | [x] Run reviewed Python cases on manual Save | Change one local file twice. Verify the exact unittest or pytest IDs. Check unchanged saves, Auto Save, Save All, cancellation and changed test locations. |
+| Testing | [x] Show line coverage and navigate misses in the editor | Compare LCOV with two missed CRLF lines. Check wrapping, Back, hiding marks, a stale report, a draft and a conflicting save. |
 | Testing | [ ] More adapter workflows | Support concurrent folder sessions, continuous runs for extension adapters and remote adapters with explicit review. |
 | Testing | [x] Run discovered local tests in the current file | Use two modules with the same test name. Include hidden cases, leave the neighbor untouched and reject changed sources. Check pytest, unittest and node:test. |
 | Testing | [x] Run the unittest or pytest case at the cursor | Include decorated and parameterized cases. Repeat the original choice after moving the cursor and reject late collection changes. |
@@ -105,6 +106,7 @@ The goal is a fast native Rust editor for everyday use with familiar VS Code wor
 | Extensions | [x] Explicit and implicit `onView` activation | Open a managed extension tree without an item command. Check cancellation, ambiguous IDs, missing providers and changed packages. |
 | Extensions | [x] Review a literal `workspaceContains` match in a single folder | Activate an installed package only after review. Replace the matched file, a parent or the package between preview and confirmation and require a fresh review. |
 | Extensions | [x] Word and range functions for the active text document | Check a line ending, mixed Unicode, regex flags and bounds, then change three words from a reviewed command. One Undo must restore all carets. |
+| Extensions | [x] Reveal a range in the active local text editor | Check an unsaved CRLF buffer with non-BMP text. Capture the selection, edit it and undo. Refuse another URI, a split surrogate and a changed editor. |
 | Extensions | [ ] More activation events, multiple hosts and more APIs | Run a documented fixture set with independent activation, crash recovery and explicit trust. |
 | Extensions | [x] Check multiple Quick Pick rows in a reviewed Node command | Preserve hidden checks while filtering and distinguish an empty list from cancellation. Validate object identity for duplicate labels. |
 | Extensions | [x] Native single-choice input during a reviewed Node command | Filter duplicate labels, preserve the original choice object, cancel and change the editor while waiting. |
@@ -168,6 +170,7 @@ The goal is a fast native Rust editor for everyday use with familiar VS Code wor
 - [x] **Terminals** — copy or interrupt once per desktop key event. Kill a Unix terminal with pending input and verify that no command is submitted.
 - [x] **Editor** — expand and retrace selections, including reverse and merged selections, using the current syntax tree or local text.
 - [x] **Editor** — step through diagnostics across files or in one editor, recheck task sources and skip unavailable files on the next press.
+- [x] **Editor** — follow enclosing declarations in the breadcrumb bar. Open the picker at an unsaved symbol and go back. Verify all three modes without new language requests.
 - [ ] **Editor** — arbitrary groups, drag between windows, large-file responsiveness, Unicode and IME behavior. Compare screenshots and keyboard navigation at multiple scales.
 - [x] **Language tools** — full semantic foreground tokens with stale response guards, refresh, Unicode and a live rust-analyzer regression.
 - [x] **Language tools** — apply semantic token deltas and request ranges on range-only servers. Check stale results and full refresh after invalid edits. Verify type and parameter hints with rust-analyzer.
@@ -182,6 +185,7 @@ The goal is a fast native Rust editor for everyday use with familiar VS Code wor
 - [x] **Git and merges** — review local branch creation against HEAD in the selected worktree. Check labeled custom marker widths, literal separators and the correct index base.
 - [x] **Git** — select a cached tracking branch from the status bar or Source Control. Check for local drafts, changed commits, conflicting names and worktree changes.
 - [x] **Git** — compare a Timeline commit with a draft, including a previous name traced through Git history.
+- [x] **Git stashes** — compare the saved working copy, index and untracked versions from the selected repository. Review with a dirty file. Invalidate the selection if the stash list changes.
 - [ ] **Git and merges** — expand branch workflows, handle non-text conflicts and improve explicit staging across repositories.
 - [x] **Task diagnostics** — match GCC and TypeScript output, navigate from Problems and preserve unrelated diagnostics. Verify colored stderr and a clean rebuild with GCC.
 - [x] **Tasks** — same-source sequential dependencies with reviewed host and container commands, cancellation and rerun.

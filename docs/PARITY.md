@@ -51,6 +51,11 @@ Use an isolated profile and disposable projects for these checks. [HANDOFF.md](.
 
 ## Checks added after 0.2.3
 
+- Load a local LCOV report with two missed lines. Verify each mark and navigate both ways. Edit the file, check that the marks disappear and confirm that navigation cannot use the old report.
+- Rename a nested function in a draft. Click its enclosing symbol in the breadcrumb bar, choose a declaration and press Back. Hide the file path and check `breadcrumbs.symbolPath` separately.
+- Review a stash with different staged and working versions of a file and an untracked addition. Keep an unsaved local edit open. Change the stash list and check that the previous review no longer applies.
+- From an approved local command reveal a range containing a non-BMP character and edit it. Check the returned editor identity, actual selection and Undo. Refuse a different document.
+
 - Run a build with a warning and an error in different files. Step with F8, Alt+F8 and Shift+F8, verify both columns and cancel a pending read. Edit the reported file and check that stale positions disappear.
 - Start from a reverse selection in a Unicode word. Expand twice, shrink twice and replace the original selection. Confirm one Undo restores the original text.
 - Compare a dirty file in the second root with a commit before a rename. Copy the full ID and verify both source and index. In the debugger, deactivate two breakpoints at the first stop and continue past the second.

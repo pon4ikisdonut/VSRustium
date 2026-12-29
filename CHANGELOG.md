@@ -8,6 +8,10 @@ The [20-workflow estimate](docs/PARITY.md) remains **67.5%**. The changes below 
 
 ### Added
 
+- See which lines tests covered in the editor and jump to a missed line in either direction. A draft hides the marks until the file and report match again.
+- Click a function or enclosing symbol in the breadcrumbs. Choose a full path, the last symbol or no symbols independently of the file path.
+- Inspect the working copy, staged changes and untracked files in a Git stash without applying it.
+- Let a trusted Node command reveal and select text in its active local editor with `showTextDocument`.
 - Press F8 or Shift+F8 to visit problems across files. Hold Alt as well to stay in this editor. Step through results, see the message and return with Back.
 - Expand a selection from a word to an expression or enclosing block. Shrink restores the earlier selections without changing text history.
 - Compare a Timeline commit with the current draft, even when Git recorded the file under another name.
