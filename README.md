@@ -108,6 +108,16 @@ The [development branch](https://github.com/pon4ikisdonut/VSRustium/tree/dev) st
 4. Select a repository in Source Control. Click its branch in the sidebar or status bar to search local and cached branches. For **Create New Branch…**, check the directory and starting commit before **Create and Switch**. For **Track origin/name…**, review both commits and choose **Track and Switch**. This creates a local branch from the cached commit without fetching. Tracking requires a clean local worktree, a conventional fetch mapping and a free local name. Save drafts in that repository before switching branches.
 5. The merge editor recognizes labeled Git conflict markers from 3 to 128 characters wide. Review any partial block before accepting a merge.
 
+#### Stage part of a file
+
+Save the file and open it under **Changes** in Source Control. Select **Stage Hunk** beside a group of changed lines. The other groups stay in the working tree. Open the file under **Staged Changes** and use **Unstage Hunk** to put just that group back. Both inline and side-by-side comparisons refresh after the operation.
+
+The buttons require the active repository and a saved, tracked text file. They support ordinary non-executable files up to 512 KiB per version, with a final newline and consistent line endings. A stale comparison, custom filters, renames, conflicts or an unsupported index layout can disable the action. Refresh and check the new diff before trying again.
+
+#### Choose file icons
+
+Run **Preferences: File Icon Theme** and choose **Seti (Visual Studio Code)**, **Minimal (Monochrome)** or **None**. Press Escape to cancel. The command writes `workbench.iconTheme` in the current User profile. The corresponding values are `"vs-seti"`, `"vsrustium-minimal"` and `null`. A workspace value can override the profile.
+
 #### Open a file at a location
 
 Run `vsr-app -g src/main.rs:42:7` or `vsr-app --profile Work --goto "C:\My Project\notes.txt:12"`. Lines and UTF-16 columns start at one. Omit the column for the start of a line. The editor restores an existing draft before positioning the caret. Use `-g -- -notes.txt:3` for a leading dash. The command accepts one existing file. Extra colons in filenames are unsupported. `vsr-app --help` prints the full syntax without opening a window.
@@ -120,9 +130,11 @@ Sorting compares Unicode code points. Case and whitespace matter. Removing dupli
 
 #### Preview a Markdown draft
 
-Run **Markdown: Open Preview** or press `Ctrl+Shift+V`. The read-only preview supports task lists, inline code, fenced blocks and tables with up to 12 columns. Use `\|` for a literal pipe in a table cell. The same renderer handles Markdown notebook cells. It accepts up to 128 KiB and never fetches images or runs embedded HTML. If the clipboard is empty and the shortcut does nothing, release V before the modifiers or use the palette.
+Press `Ctrl+K`, then `V`, or run **Markdown: Open Preview to the Side**. The panel follows edits, Undo and Redo in the source tab. On narrow windows it moves below the text. Use **×** or focus the preview and press `Ctrl+W` to close just the preview. The editor keeps the source and any other split open.
 
-![Native Markdown preview with a checklist, an escaped pipe and a nested code fence](docs/markdown-preview.png)
+![An unsaved Markdown checklist and its live preview side by side](docs/markdown-side.png)
+
+Run **Markdown: Open Preview** or press `Ctrl+Shift+V`. The read-only preview supports task lists, inline code, fenced blocks and tables with up to 12 columns. Use `\|` for a literal pipe in a table cell. The same renderer handles Markdown notebook cells. It accepts up to 128 KiB and never fetches images or runs embedded HTML. If the clipboard is empty and the shortcut does nothing, release V before the modifiers or use the palette.
 
 #### Read code with a language server
 
@@ -137,6 +149,8 @@ When an approved UTF-16 language server offers inlay hints, the active editor sh
 ![Type and parameter hints for Rust code computing a moving average](docs/inlay-hints.png)
 
 #### Choose a terminal
+
+Run **Terminal: Focus Next Terminal** or **Terminal: Focus Previous Terminal** to cycle through open sessions. Right-click a terminal tab to rename it or restore its original name with **Reset Name**. **Terminal: Rename…** opens the same input from the palette. The name belongs to the running session and never goes to the shell.
 
 Use the arrow beside **+** to start a named shell. **Set default** changes the User setting for new and split terminals. Existing terminals keep running. **Reset** returns to the configured legacy shell or the system default. A missing named profile produces a message. The editor keeps the selected container route for a container terminal.
 

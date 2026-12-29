@@ -144,13 +144,17 @@ The goal is a fast native Rust editor for everyday use with familiar VS Code wor
 - [x] **Notebooks** — review and run multiple code cells in order. Stop after an exception. Apply or clear outputs, keep metadata and undo one batch.
 - [x] **Workbench** — expand numbered Emmet lists with implicit elements and verify Undo on CRLF source.
 - [x] **Workbench** — render Markdown lists with checkboxes, tables with literal pipes and nested code fences in native previews. Test both populated and empty clipboard paths.
+- [x] **Workbench** — open a live Markdown preview beside unsaved text, move it below a narrow editor and close just the preview. Preserve the other editor group and check focus-change autosave.
+- [x] **Themes** — select a built-in icon style for the current profile. Restore the picker height after filtering and test a workspace override.
+- [x] **Terminals** — rename, reset and cycle through open sessions. Check the target process receives only the intended shell input.
+- [x] **Git** — stage and unstage a reviewed text hunk, preserving a second staged file and the exact working bytes. Check stale comparisons, CRLF conversion and both diff layouts.
 - [ ] **Settings** — profile management and optional account sync with reviewed conflict resolution.
 - [x] **Notebook interpreter** — choose a local Python executable, review the first launch, detect a changed target and preserve unapplied work on cancellation.
 - [x] **Notebook cells** — edit structure, preview Markdown, move with the keyboard, cancel Python launch and apply an output exactly once. Undo restores the original JSON.
 - [x] **Terminal profiles** — select a local named shell, set or reset the default for new and split sessions, preserve User JSONC and refuse stale changes.
 - [ ] **Notebooks and remote** — interactive output, non-Python kernels, SSH reconnect, port forwarding and WSL.
 - [x] **CSS Emmet** — expand common CSS shorthands through the command, preserve semicolons and support one-step undo.
-- [ ] **Workbench** — Markdown fidelity, broader Emmet syntax, icon themes, keyboard-only navigation, accessibility and localization.
+- [ ] **Workbench** — Markdown fidelity, broader Emmet syntax, external icon packs, keyboard-only navigation, accessibility and localization.
 - [x] **Performance** — reproducible [startup, memory and editor measurements](docs/PERFORMANCE.md) with a controlled executable page cache on Linux.
 - [x] **Performance** — move developer tool discovery off the desktop thread, keep manual adapter choices and compare release builds on the same long search path.
 - [x] **Input latency** — measure the first settled text and the delay to an updated line in Xvfb. Test 4 KiB and 8 MiB files with and without recovery. Move periodic recovery writes off the UI thread.

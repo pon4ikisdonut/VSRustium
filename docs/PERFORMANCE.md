@@ -115,6 +115,33 @@ The comparison used two optimized Linux builds with the same application source 
 
 A separate system call trace found no searches for those six missing commands on the main thread after this change. The worker checked the TypeScript server once per directory. The profile on tmpfs had one slower launch. This comparison measures the delay to a visible window on one unusually long search path. The file, first painted text and completion of the background scan can arrive later. The measurements do not predict a similar improvement on a short local search path.
 
+### Desktop checks on bfbaa11
+
+The [development build](https://github.com/pon4ikisdonut/VSRustium/commit/bfbaa11) also ran the normal desktop benchmarks. Each Linux row covers three Xvfb processes on WSL2. The executable SHA-256 starts with `5a3d31b8d88b6d7d`. The project contains 1,024 files totaling 4 MiB. Only the executable cache was controlled. Times stop at the first visible window. The cold project launches included one run above a second.
+
+| Window | Executable cache | Median | Observed range | Median mean RSS | Median idle CPU |
+| --- | --- | ---: | ---: | ---: | ---: |
+| Empty | Cold | 382.14 ms | 374.36–392.54 ms | 113.93 MiB | 0.000% |
+| Empty | Warm | 237.03 ms | 222.32–240.19 ms | 114.55 MiB | 0.000% |
+| Project | Cold | 542.03 ms | 520.16–1,250.74 ms | 118.52 MiB | 0.124% |
+| Project | Warm | 344.76 ms | 337.79–359.53 ms | 118.67 MiB | 0.124% |
+
+With recovery enabled, the input benchmark measured three launches and 20 insert/backspace pairs per launch at each size. The last two columns measure the time until the line visibly changed. They report the median and p95 of 60 operations each.
+
+| File | First settled text, median | Insert | Backspace |
+| --- | ---: | ---: | ---: |
+| 4 KiB | 270.35 ms | 8.98 / 9.61 ms | 8.86 / 9.86 ms |
+| 8 MiB | 286.66 ms | 9.25 / 9.78 ms | 9.27 / 9.96 ms |
+
+The Windows GNU comparison used an isolated Win32 desktop, a fresh profile for each process, Hot Exit and update checks off, and an empty 1024×768 window. Four pairs ran after a pilot. The order reversed for the middle two pairs. The harness waited four seconds and sampled the working set and CPU for five seconds. Close time starts with a close message to that process's window and ends at process exit. Each column gives the median of four runs.
+
+| Source | Executable SHA-256 prefix | First visible window | Close time | Working set | Idle CPU |
+| --- | --- | ---: | ---: | ---: | ---: |
+| `f50b40b` | `77b018fcea6c8933` | 484.31 ms | 267.92 ms | 89.09 MiB | 0.00% |
+| `bfbaa11` | `c10c8a16acd37092` | 420.17 ms | 104.26 ms | 89.20 MiB | 0.00% |
+
+The Windows comparison includes every change between those revisions. It cannot isolate the effect of background discovery. Idle CPU is measured against one logical core. A zero reading means no increase at the sampling resolution.
+
 ## Editor operations
 
 The [benchmark](../crates/vsr-app/examples/workbench_bench.rs) runs on a warm filesystem cache and discards one initial iteration. It records the median and nearest-rank 95th percentile. The Windows measurements bracket [the file loading and position changes](https://github.com/pon4ikisdonut/VSRustium/commit/9b4268e). The [initial harness](https://github.com/pon4ikisdonut/VSRustium/commit/ab43232) and the optimized run used the same inputs.

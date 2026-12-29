@@ -8,6 +8,10 @@ The [20-workflow estimate](docs/PARITY.md) remains **67.5%**. The changes below 
 
 ### Added
 
+- Stage or unstage a group of changes from the inline or side-by-side Git diff. Both open comparisons update without rewriting the file.
+- Press `Ctrl+K V` to preview unsaved Markdown beside the editor. On narrow windows the live preview moves below the text.
+- Switch between Seti, monochrome and hidden file icons in the active profile. A short search no longer clips the next list of results in Quick Input.
+- Rename a running terminal and switch to the next or previous session from the Command Palette.
 - Sort selected rows or the full document in either direction and delete exact duplicate lines. Undo restores the previous text and markers.
 - Filter Test Explorer by status, combine statuses with a name and exclude a result with `!@failed`. Rerunning failures still includes hidden tests.
 - Preview task lists, fenced code and tables with escaped pipes in Markdown files and notebook cells.
@@ -42,7 +46,8 @@ The [20-workflow estimate](docs/PARITY.md) remains **67.5%**. The changes below 
 - Handle custom Git conflict marker widths from 3 to 128 characters. Keep literal separators and reject ambiguous input.
 - Accept semantic token deltas and bounded range responses. Recover from an invalid delta with a fresh full request. Give slow language servers and debug adapters a separate initialization timeout and stop abandoned launches.
 - Protect unapplied notebook drafts on close. Handle two windows creating the same profile lock on macOS and preserve the losing writer's edits.
-- Refresh visible hints when a server changes its snapshot during indexing or misses its first deadline. Switching files or disabling hints cancels the pending refresh.
+- Refresh visible hints when a server alternates between invalidating its snapshot during indexing and missing a deadline. Switching files or disabling hints cancels the pending refresh.
+- Ignore a repeat click on a hunk button when the next group slides into the same position after a refresh.
 - Keep runtime tests and debug controls in place when a Python source preview arrives. The preview has its own cancel button.
 
 ### Performance
