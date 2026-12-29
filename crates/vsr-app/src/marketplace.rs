@@ -1,6 +1,7 @@
 //! Open VSX and local package management. Code activation is always a separate action.
 pub(crate) mod dependency;
 mod registry;
+mod versions;
 
 use crate::{
     install::{
@@ -23,6 +24,7 @@ use vsr_lsp::{ExtensionManifest, ExtensionRegistry, ExtensionSource, InstalledEx
 #[derive(Clone)]
 enum Source {
     Registry(Item),
+    Version(Arc<registry::versions::Checked>),
     Folder(PathBuf, Arc<install::FolderIdentity>),
     Archive(PathBuf, Arc<Vec<u8>>),
 }
@@ -65,6 +67,9 @@ impl Candidate {
             Source::Registry(item) => {
                 install::install_vsix(&item.download()?, data, expected, current)
             }
+            Source::Version(checked) => {
+                install::install_vsix(&checked.download()?, data, expected, current)
+            }
         }
     }
 }
@@ -83,8 +88,8 @@ impl Review {
         }
     }
 
-    fn show(&self, ui: &mut egui::Ui, registry: &ExtensionRegistry) -> bool {
-        let verb = match self {
+    fn describe(&self, ui: &mut egui::Ui, registry: &ExtensionRegistry) -> &'static str {
+        match self {
             Self::Install(candidate, current) => {
                 let verb = if current.is_some() { "Update" } else { "Install" };
                 ui.heading(format!("{verb} {}?", candidate.id));
@@ -98,8 +103,17 @@ impl Review {
                     ui.label(format!("Version {}", candidate.version));
                 }
                 match &candidate.source {
-                    Source::Registry(_) => {
+                    Source::Registry(_) | Source::Version(_) => {
                         ui.label("Open VSX · SHA-256 checked before extraction");
+                        if let Source::Version(checked) = &candidate.source {
+                            ui.label(format!("Stable · {}", checked.release.platform));
+                            ui.add(
+                                egui::Label::new(
+                                    egui::RichText::new(&checked.digest).monospace().small(),
+                                )
+                                .wrap(),
+                            );
+                        }
                         ui.weak("Only this package will be installed. Check its dependencies in Extensions after installation.");
                     }
                     Source::Archive(path, _) | Source::Folder(path, _) => {
@@ -134,7 +148,20 @@ impl Review {
                 ui.label(current.path.display().to_string());
                 "Uninstall"
             }
-        };
+        }
+    }
+
+    fn show(&self, ui: &mut egui::Ui, registry: &ExtensionRegistry) -> bool {
+        let verb =
+            if let Self::Install(Candidate { source: Source::Version(checked), .. }, _) = self {
+                egui::ScrollArea::vertical()
+                    .id_salt(("review-version", &checked.digest))
+                    .max_height((ui.ctx().screen_rect().height() - 150.).max(80.))
+                    .show(ui, |ui| self.describe(ui, registry))
+                    .inner
+            } else {
+                self.describe(ui, registry)
+            };
         ui.add_space(8.);
         ui.button(verb).clicked()
     }
@@ -142,6 +169,8 @@ impl Review {
 
 enum Outcome {
     Found(Vec<Item>),
+    Versions(registry::versions::Page),
+    Checked(registry::versions::Checked),
     Local(Candidate),
     Changed(Box<install::Change>),
     Workspace { scope: Scope, id: String, message: String },
@@ -153,6 +182,7 @@ struct Browser {
     query: String,
     entries: Vec<Item>,
     dependency: Option<Arc<dependency::Link>>,
+    versions: Option<versions::Picker>,
     task: Option<Task>,
     review: Option<Review>,
     message: String,
@@ -244,7 +274,13 @@ impl Browser {
         let install::Change { id, package, message, cleanup_warning } = change;
         let active_theme = contributes_active_theme(state, &id);
         let link = self.dependency.take();
-        if link.as_ref().is_some_and(|link| state.paths != link.paths) {
+        let versions = self.versions.take();
+        if versions.is_some() {
+            self.entries.clear();
+        }
+        if versions.is_some_and(|v| v.paths != state.paths)
+            || link.as_ref().is_some_and(|link| state.paths != link.paths)
+        {
             self.query.clear();
             self.entries.clear();
             self.error("Installation completed in the previous profile.");
@@ -289,16 +325,24 @@ impl Browser {
     fn poll(&mut self, state: &mut VsrAppState, ctx: &egui::Context) {
         let Some(task) = &self.task else { return };
         let result = task.lock().unwrap_or_else(|e| e.into_inner()).try_recv();
+        if !matches!(&result, Err(mpsc::TryRecvError::Empty)) && self.discard_versions(state, ctx) {
+            self.task = None;
+            return;
+        }
         match result {
             Err(mpsc::TryRecvError::Empty) => {
                 ctx.request_repaint_after(std::time::Duration::from_millis(100));
                 return;
             }
             Err(_) => {
+                self.versions = None;
                 self.clear_dependency();
                 self.error("Operation interrupted");
             }
             Ok(Err(err)) => {
+                if self.versions.as_ref().is_some_and(|v| v.applying) {
+                    self.versions = None;
+                }
                 self.clear_dependency();
                 self.error(format!("{err:#}"));
             }
@@ -308,6 +352,8 @@ impl Browser {
                     self.entries = entries;
                 }
             }
+            Ok(Ok(Outcome::Versions(page))) => self.version_page(page),
+            Ok(Ok(Outcome::Checked(checked))) => self.version_review(state, checked),
             Ok(Ok(Outcome::Local(candidate))) => self.review(state, candidate),
             Ok(Ok(Outcome::Changed(change))) => self.finish(state, ctx, *change),
             Ok(Ok(Outcome::Workspace { scope, id, message })) => {
@@ -356,6 +402,7 @@ fn available(state: &mut VsrAppState, ctx: &egui::Context) -> Option<Browser> {
         return None;
     }
     browser.clear_dependency();
+    browser.versions = None;
     Some(browser)
 }
 
@@ -458,6 +505,10 @@ fn result_row(ui: &mut egui::Ui, state: &VsrAppState, item: &Item) -> bool {
 }
 
 fn browse(ui: &mut egui::Ui, state: &VsrAppState, browser: &mut Browser) {
+    if browser.versions.is_some() {
+        browser.show_versions(state, ui);
+        return;
+    }
     ui.heading("Extensions · Open VSX");
     ui.weak("Search sends your query to open-vsx.org. Installation never starts extension code.");
     ui.horizontal_wrapped(|ui| {
@@ -470,6 +521,7 @@ fn browse(ui: &mut egui::Ui, state: &VsrAppState, browser: &mut Browser) {
         let entered = field.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
         if field.changed() {
             browser.clear_dependency();
+            browser.entries.clear();
         }
         if ui.button("Search").clicked() || entered {
             browser.search();
@@ -486,7 +538,14 @@ fn browse(ui: &mut egui::Ui, state: &VsrAppState, browser: &mut Browser) {
             }
         }
     });
+    if let Some(exact) = browser.query.trim().strip_prefix("@id:").map(str::trim) {
+        if install::valid_id(exact) && versions::button(ui, exact) {
+            browser.load_versions(state, ui.ctx(), exact.to_owned());
+            return;
+        }
+    }
     let mut selected = None;
+    let mut versions = None;
     egui::ScrollArea::vertical()
         .max_height((ui.ctx().screen_rect().height() - 270.).max(70.))
         .show(ui, |ui| {
@@ -495,10 +554,15 @@ fn browse(ui: &mut egui::Ui, state: &VsrAppState, browser: &mut Browser) {
                 if result_row(ui, state, item) {
                     selected = Some(item.clone());
                 }
+                if !browser.query.trim().starts_with("@id:") && versions::button(ui, &item.id) {
+                    versions = Some(item.id.clone());
+                }
                 ui.label(&item.description);
             }
         });
-    if let Some(item) = selected.filter(|_| !browser.discard_stale(state, ui.ctx())) {
+    if let Some(id) = versions {
+        browser.load_versions(state, ui.ctx(), id);
+    } else if let Some(item) = selected.filter(|_| !browser.discard_stale(state, ui.ctx())) {
         browser.review(
             state,
             Candidate {
@@ -513,6 +577,9 @@ fn browse(ui: &mut egui::Ui, state: &VsrAppState, browser: &mut Browser) {
 
 pub(crate) fn show(state: &mut VsrAppState, ctx: &egui::Context) {
     let mut browser = Browser::take(state, ctx);
+    if browser.task.is_none() {
+        browser.discard_versions(state, ctx);
+    }
     if browser.task.is_none()
         && browser.dependency.as_ref().is_some_and(|link| !link.selected(state, ctx))
     {
@@ -522,8 +589,11 @@ pub(crate) fn show(state: &mut VsrAppState, ctx: &egui::Context) {
         ui.set_width((ctx.screen_rect().width() - 72.).clamp(240., 680.));
         if let Some(review) = browser.review.take() {
             if review.show(ui, &state.extensions) {
-                if browser.discard_stale(state, ctx) {
+                if browser.discard_versions(state, ctx) || browser.discard_stale(state, ctx) {
                     return false;
+                }
+                if let Some(v) = &mut browser.versions {
+                    v.applying = true;
                 }
                 let data = state.paths.data_dir.clone();
                 let link = browser.dependency.clone();
@@ -534,7 +604,8 @@ pub(crate) fn show(state: &mut VsrAppState, ctx: &egui::Context) {
                     review.apply(&data)
                 });
             } else if ui.button("Cancel").clicked() {
-                return true;
+                browser.message.clear();
+                return browser.versions.is_none();
             } else {
                 browser.review = Some(review);
             }
@@ -553,9 +624,18 @@ pub(crate) fn show(state: &mut VsrAppState, ctx: &egui::Context) {
             };
             ui.colored_label(color, &browser.message);
         }
-        ui.button(if browser.task.is_some() { "Continue in Background" } else { "Close" }).clicked()
+        let reading = browser.versions.as_ref().is_some_and(|v| !v.applying);
+        ui.button(if browser.task.is_none() {
+            "Close"
+        } else if reading {
+            "Cancel"
+        } else {
+            "Continue in Background"
+        })
+        .clicked()
     });
     if dialog.inner || dialog.should_close() {
+        browser.cancel_versions();
         if browser.review.take().is_some() || dialog.inner && browser.task.is_none() {
             browser.message.clear();
         }

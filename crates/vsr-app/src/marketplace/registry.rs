@@ -10,6 +10,12 @@ use std::{
 
 const API: &str = "https://open-vsx.org/api/";
 const MAX_METADATA: u64 = 2 * 1024 * 1024;
+pub(super) mod versions;
+
+enum Query<'a> {
+    Search(&'a str),
+    Versions(&'a str, usize),
+}
 
 fn registry_url(url: &str) -> bool {
     url.starts_with(API)
@@ -19,7 +25,7 @@ fn registry_url(url: &str) -> bool {
         && !url.split('/').any(|p| matches!(p, "." | ".."))
 }
 
-fn fetch(url: &str, query: Option<&str>, limit: u64) -> Result<Vec<u8>> {
+fn fetch(url: &str, query: Option<Query<'_>>, limit: u64) -> Result<Vec<u8>> {
     ensure!(registry_url(url), "Invalid registry URL");
     let mut command = Command::new(crate::system_curl::curl_path()?);
     #[cfg(windows)]
@@ -47,8 +53,25 @@ fn fetch(url: &str, query: Option<&str>, limit: u64) -> Result<Vec<u8>> {
             "--max-filesize",
         ])
         .arg(limit.to_string());
-    if let Some(q) = query {
-        command.args(["--get", "--data-urlencode", &format!("query={q}"), "--data", "size=24"]);
+    match query {
+        Some(Query::Search(q)) => {
+            command.args(["--get", "--data-urlencode", &format!("query={q}"), "--data", "size=24"]);
+        }
+        Some(Query::Versions(id, offset)) => {
+            ensure!(valid_id(id), "Invalid extension ID");
+            command.args([
+                "--get",
+                "--data-urlencode",
+                &format!("extensionId={id}"),
+                "--data",
+                "includeAllVersions=true",
+                "--data",
+                &format!("size={}", versions::SIZE),
+                "--data",
+                &format!("offset={offset}"),
+            ]);
+        }
+        None => {}
     }
     let mut child = command
         .arg("--url")
@@ -129,16 +152,21 @@ impl Item {
 }
 
 fn verify_checksum(bytes: &[u8], checksum: &[u8]) -> Result<()> {
-    let digest = std::str::from_utf8(checksum)?.trim();
-    ensure!(
-        digest.len() == 64 && digest.bytes().all(|c| c.is_ascii_hexdigit()),
-        "Invalid Open VSX SHA-256 checksum"
-    );
+    let digest = parse_digest(checksum)?;
     ensure!(
         digest.eq_ignore_ascii_case(&format!("{:x}", Sha256::digest(bytes))),
         "Open VSX SHA-256 mismatch. Package discarded."
     );
     Ok(())
+}
+
+fn parse_digest(checksum: &[u8]) -> Result<&str> {
+    let digest = std::str::from_utf8(checksum)?.trim();
+    ensure!(
+        digest.len() == 64 && digest.bytes().all(|c| c.is_ascii_hexdigit()),
+        "Invalid Open VSX SHA-256 checksum"
+    );
+    Ok(digest)
 }
 
 fn parse_results(data: &[u8]) -> Result<Vec<Item>> {
@@ -160,7 +188,11 @@ pub(super) fn search(query: &str) -> Result<Vec<Item>> {
             .context("Open VSX did not return the selected extension")?;
         return Ok(vec![item]);
     }
-    parse_results(&fetch("https://open-vsx.org/api/-/search", Some(query), MAX_METADATA)?)
+    parse_results(&fetch(
+        "https://open-vsx.org/api/-/search",
+        Some(Query::Search(query)),
+        MAX_METADATA,
+    )?)
 }
 
 #[cfg(test)]

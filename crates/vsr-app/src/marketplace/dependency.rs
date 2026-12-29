@@ -228,6 +228,7 @@ impl Browser {
         if self.dependency.take().is_some() {
             self.entries.clear();
             self.review = None;
+            self.versions = None;
         }
     }
 
