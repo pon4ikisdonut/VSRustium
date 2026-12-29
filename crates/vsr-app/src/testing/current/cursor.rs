@@ -1,4 +1,4 @@
-//! Match a saved Python definition to the local collector's exact IDs. A
+//! Match a saved definition to the local collector's exact IDs. A
 //! source preview, indentation or the nearest preceding test is not evidence.
 use super::{coverage, Arc, CursorRun, Explorer, Plan, Provider, VsrAppState, CHANGED};
 use std::path::Path;
@@ -84,8 +84,11 @@ impl Plan {
         model: &Explorer,
         state: &VsrAppState,
     ) -> Result<Self, &'static str> {
+        if model.provider == Provider::Node {
+            return Self::node_at_cursor(model, state);
+        }
         if !model.provider.uses_python() {
-            return Err("Run Test at Cursor requires local unittest or pytest discovery.");
+            return Err("Choose unittest, pytest or node:test and Discover tests.");
         }
         let mut plan = Self::capture(model, state)?;
         let doc = state.active_doc().ok_or(CHANGED)?;
@@ -130,6 +133,45 @@ impl Plan {
         }
         let (line, _) = matched.ok_or(PLACE)?;
         let selected = Arc::new(coverage::Selection::from_ids(model, ids)?);
+        let catalog = std::mem::replace(&mut plan.selection, selected);
+        plan.cursor = Some(CursorRun { catalog, line });
+        Ok(plan)
+    }
+
+    fn node_at_cursor(model: &Explorer, state: &VsrAppState) -> Result<Self, &'static str> {
+        const CARET: &str = "Place one caret inside a discovered node:test or it call.";
+        const STATIC: &str = "Cannot isolate this Node test. Discover direct, uniquely named tests with literal names.";
+        let mut plan = Self::capture(model, state)?;
+        let doc = state.active_doc().ok_or(CHANGED)?;
+        let [cursor] = doc.cursors.as_slice() else { return Err(CARET) };
+        if !cursor.is_collapsed() {
+            return Err(CARET);
+        }
+        // Discovery indexes the bytes on disk. Save can normalize CRLF
+        // without changing the rope; count physical newlines, not Ropey rows.
+        let line = doc.buffer.char_to_lsp(cursor.head).ok_or(CARET)?.line;
+        let prefix = doc.buffer.rope().slice(..cursor.head);
+        let breaks =
+            prefix.chunks().flat_map(str::bytes).filter(|&b| matches!(b, b'\r' | b'\n')).count();
+        let bom = if doc.encoding == vsr_editor::EncodingInfo::Utf8Bom { 3 } else { 0 };
+        let byte = bom + prefix.len_bytes() - breaks + line * doc.line_ending().as_str().len();
+        let node = plan.selection.node.as_ref().ok_or(CHANGED)?;
+        let mut matched = None;
+        for id in &plan.selection.ids {
+            let call = model.tests.get(id).and_then(|case| case.node_call).ok_or(STATIC)?;
+            let line = call.line as usize;
+            if call.count as usize != plan.selection.ids.len() || node.lines.get(id) != Some(&line)
+            {
+                return Err(CHANGED);
+            }
+            if (call.start as usize..=call.end as usize).contains(&byte)
+                && matched.replace((id.clone(), line)).is_some()
+            {
+                return Err(STATIC);
+            }
+        }
+        let (id, line) = matched.ok_or(CARET)?;
+        let selected = Arc::new(coverage::Selection::from_ids(model, vec![id])?);
         let catalog = std::mem::replace(&mut plan.selection, selected);
         plan.cursor = Some(CursorRun { catalog, line });
         Ok(plan)

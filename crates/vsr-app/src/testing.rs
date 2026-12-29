@@ -138,6 +138,9 @@ struct Case {
     // Only the local reader may associate results with scanned source bytes.
     #[serde(skip)]
     node_revision: Option<Arc<[u8; 32]>>,
+    // Only a complete, unambiguous static entry may supply a cursor target.
+    #[serde(skip)]
+    node_call: Option<runner::node::discovery::Call>,
     #[serde(skip)]
     python_revision: Option<Arc<[u8; 32]>>,
     // At least two runtime results share this exact file, suite and name.
@@ -558,6 +561,9 @@ impl Explorer {
                 }
                 if let Some(old) = self.tests.get(id).filter(|old| old.source == case.source) {
                     case.python_revision.clone_from(&old.python_revision);
+                    if old.node_revision == case.node_revision {
+                        case.node_call = old.node_call;
+                    }
                 }
                 self.tests.insert(id.clone(), case);
             }

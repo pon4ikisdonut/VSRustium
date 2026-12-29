@@ -1,5 +1,7 @@
 use super::*;
 
+mod node_cursor;
+
 const NODE: &str = r#"const { test } = require('node:test');
 test('one', () => require('node:fs').writeFileSync('ran-0', 'ok'));
 test('two', () => require('node:fs').writeFileSync('ran-1', 'ok'));

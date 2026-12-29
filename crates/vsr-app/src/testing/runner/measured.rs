@@ -223,8 +223,15 @@ pub(super) async fn run(
         plan.verify()?;
     }
     let (cmd, input) = if runner.provider == Provider::Node {
-        node::measured::prepare(runner, selection, &cwd, directory.path(), plan.is_some(), cancel)
-            .await?
+        node::measured::prepare(
+            runner,
+            selection,
+            &cwd,
+            directory.path(),
+            plan.map(AsRef::as_ref),
+            cancel,
+        )
+        .await?
     } else {
         python(runner, selection, &cwd, plan.map(AsRef::as_ref), directory.path())?
     };

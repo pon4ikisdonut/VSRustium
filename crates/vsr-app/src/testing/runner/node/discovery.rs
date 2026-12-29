@@ -1,5 +1,6 @@
 //! Static discovery never imports project modules. Scan only test-like files
 //! with an explicit node:test import and keep the work off the UI thread.
+mod cursor;
 use super::{Case, Cases, Target, TestId, MAX_CASES, RESULT_BUDGET};
 use crate::testing::{Source, Status};
 use sha2::{Digest, Sha256};
@@ -14,6 +15,15 @@ use vsr_core::LanguageId;
 const FILE_LIMIT: usize = 50_000;
 const SOURCE_LIMIT: u64 = 1024 * 1024;
 const TOTAL_LIMIT: u64 = 16 * SOURCE_LIMIT;
+
+#[derive(Clone, Copy, Debug)]
+pub(in crate::testing) struct Call {
+    // UTF-8 byte offsets within the original, size-limited source.
+    pub start: u32,
+    pub end: u32,
+    pub line: u32,
+    pub count: u32,
+}
 
 #[derive(Default)]
 pub(in crate::testing) struct Inventory {
@@ -206,6 +216,7 @@ fn scan_file(
         return Ok(());
     };
     let mut found = false;
+    let mut static_file = cursor::Check::new(tree.root_node(), bytes);
     let mut cases = Vec::new();
     let mut cursor = tree.walk();
     loop {
@@ -213,8 +224,15 @@ fn scan_file(
             return Err(super::cancelled());
         }
         let node = cursor.node();
-        found |= imported(node, bytes);
-        if declaration(node, bytes) == Some(false) {
+        let import = imported(node, bytes);
+        found |= import;
+        let kind = declaration(node, bytes);
+        if let Some(check) = &mut static_file {
+            if !check.accept(node, bytes, import, kind) {
+                static_file = None;
+            }
+        }
+        if kind == Some(false) {
             if let Some(id) = identity(&file, node, bytes) {
                 let Target::Node { suite, .. } = &id.target else { unreachable!() };
                 let size = identity_bytes(&file, suite, &id.name);
@@ -226,7 +244,18 @@ fn scan_file(
                 }
                 let source =
                     Source { path: file.as_ref().into(), line: node.start_position().row + 1 };
-                cases.push((id, Case { source: Some(source), ..Case::default() }));
+                let call = Call {
+                    start: node.start_byte() as u32,
+                    end: node.end_byte() as u32,
+                    line: source.line as u32,
+                    count: 0,
+                };
+                cases.push((
+                    id,
+                    Case { source: Some(source), node_call: Some(call), ..Case::default() },
+                ));
+            } else {
+                static_file = None;
             }
         }
         if cursor.goto_first_child() {
@@ -236,8 +265,16 @@ fn scan_file(
             if !cursor.goto_parent() {
                 if found {
                     let revision = Arc::new(Sha256::digest(bytes).into());
+                    let count = cases.len() as u32;
+                    let complete = static_file.is_some_and(|check| check.complete());
                     for (_, case) in &mut cases {
                         case.node_revision = Some(Arc::clone(&revision));
+                        if let Some(call) = &mut case.node_call {
+                            call.count = count;
+                        }
+                        if !complete {
+                            case.node_call = None;
+                        }
                     }
                     index.files.insert(file, revision);
                     for (id, case) in cases {

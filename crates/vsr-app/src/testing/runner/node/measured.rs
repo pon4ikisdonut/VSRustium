@@ -2,7 +2,7 @@
 //! The app supplies the driver on stdin and receives only its protocol on stdout.
 use super::{parse, patterns, scan, validate_patterns, Report, Runner, ARGV_BUDGET, MAX_CASES};
 use crate::tasks::variables::command_path;
-use crate::testing::{coverage, debug, Status, Target};
+use crate::testing::{coverage, current, debug, Status, Target};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeSet;
 use std::io::{self, Read};
@@ -27,10 +27,11 @@ pub(in crate::testing::runner) async fn prepare(
     selection: &coverage::Selection,
     cwd: &Path,
     temporary: &Path,
-    file_run: bool,
+    file_plan: Option<&current::Plan>,
     cancel: &mut oneshot::Receiver<()>,
 ) -> io::Result<(Command, Vec<u8>)> {
     let node = selection.node.as_ref().ok_or_else(|| io::Error::other(CHANGED))?;
+    let file_run = file_plan.is_some();
     let ids = &selection.ids;
     if ids.is_empty()
         || ids.len() > MAX_CASES
@@ -57,6 +58,24 @@ pub(in crate::testing::runner) async fn prepare(
     let index = scan(&runner.root, BTreeSet::from([node.file.clone()]), cancel).await?;
     if index.files.get(&node.file) != Some(&node.revision) {
         return Err(io::Error::other(CHANGED));
+    }
+    if let Some(run) = file_plan.and_then(|plan| plan.cursor.as_ref()) {
+        // Reconfirm the full static catalog and the single selected call
+        // before passing a nonempty exact name pattern to the file driver.
+        let catalog = run.catalog.node.as_ref().ok_or_else(|| io::Error::other(CHANGED))?;
+        if ids.len() != 1
+            || node.lines.get(&ids[0]) != Some(&run.line)
+            || catalog.file != node.file
+            || catalog.revision != node.revision
+            || catalog.lines.len() != index.tests.len()
+            || !index.duplicates.is_empty()
+            || index.tests.iter().any(|(id, case)| {
+                case.node_call
+                    .is_none_or(|call| catalog.lines.get(id) != Some(&(call.line as usize)))
+            })
+        {
+            return Err(io::Error::other(CHANGED));
+        }
     }
     validate_patterns(ids, &plan, &index.tests)?;
     for id in ids {
