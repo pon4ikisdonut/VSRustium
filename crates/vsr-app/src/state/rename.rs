@@ -121,12 +121,16 @@ impl VsrAppState {
             !self.roots().iter().any(|root| root.starts_with(path)),
             "Remove the open folder from the workspace before deleting it or a parent"
         );
-        // A file confirmation must never become recursive directory removal.
         ensure!(
-            vsr_workspace::snapshot::regular_metadata(&path.symlink_metadata()?, is_dir),
-            "The entry changed or is a link. Refresh Explorer"
+            !self.workspace_file.as_ref().is_some_and(|p| overlaps(p, path)),
+            "Close the active workspace before deleting its workspace file or parent"
         );
-        vsr_workspace::delete_entry(path, vsr_workspace::DeleteConfirmation::Confirmed)?;
+        ensure!(!self.search.replace_apply_running, "Wait for Replace All to finish");
+        vsr_workspace::lock::delete_entry_kind(
+            path,
+            is_dir,
+            vsr_workspace::DeleteConfirmation::Confirmed,
+        )?;
         self.refresh_explorer_parent(parent);
         Ok(())
     }

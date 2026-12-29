@@ -251,3 +251,21 @@ fn explorer_rejects_redirected_parent() -> Result<()> {
     assert!(!other.join("new").exists());
     Ok(())
 }
+
+#[test]
+fn explorer_delete_respects_workspace_file_and_editor_writers() -> Result<()> {
+    let (_dir, root, mut state) = project()?;
+    let folder = state.create_explorer_entry(&root, "nested", true)?;
+    let path = state.create_explorer_entry(&folder, "work.code-workspace", false)?;
+    state.workspace_file = Some(path.clone());
+    assert!(state.delete_explorer_entry(&path, false).is_err());
+    assert!(state.delete_explorer_entry(&folder, true).is_err());
+    state.workspace_file = None;
+    let writer = EditorWrite::try_begin(&path)?;
+    assert!(state.delete_explorer_entry(&path, false).is_err());
+    assert!(path.is_file());
+    drop(writer);
+    state.delete_explorer_entry(&folder, true)?;
+    assert!(!folder.exists());
+    Ok(())
+}

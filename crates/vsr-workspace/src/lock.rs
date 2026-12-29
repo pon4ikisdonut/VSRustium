@@ -484,13 +484,89 @@ pub fn delete_entry(path: &Path, confirmation: DeleteConfirmation) -> Result<()>
         }
     })?;
 
-    if meta.is_dir() && !meta.file_type().is_symlink() {
-        fs::remove_dir_all(path)
-            .map_err(|source| WorkspaceError::IoPath { path: path.to_path_buf(), source })
-    } else {
-        fs::remove_file(path)
-            .map_err(|source| WorkspaceError::IoPath { path: path.to_path_buf(), source })
+    delete_entry_kind(path, meta.is_dir(), confirmation)
+}
+
+/// A confirmation for a file can never authorize a recursive operation.
+pub fn delete_entry_kind(
+    path: &Path,
+    directory: bool,
+    confirmation: DeleteConfirmation,
+) -> Result<()> {
+    if confirmation != DeleteConfirmation::Confirmed {
+        return Err(WorkspaceError::DeleteNotConfirmed(path.to_owned()));
     }
+    let _guard = EditorWrite::try_begin(path)?;
+    let remove = || -> io::Result<()> {
+        let meta = path.symlink_metadata()?;
+        if !crate::snapshot::regular_metadata(&meta, directory) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "Entry changed. Refresh Explorer",
+            ));
+        }
+        #[cfg(unix)]
+        {
+            use rustix::fs::{open, Mode, OFlags};
+            let parent =
+                path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
+            let dir = open(
+                parent,
+                OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC | OFlags::RDONLY,
+                Mode::empty(),
+            )?;
+            let leaf = path.file_name().ok_or(io::ErrorKind::InvalidInput)?;
+            remove_at(&dir, leaf, directory, 0)
+        }
+        #[cfg(not(unix))]
+        if directory {
+            fs::remove_dir_all(path)
+        } else {
+            fs::remove_file(path)
+        }
+    };
+    remove().map_err(|source| WorkspaceError::IoPath { path: path.to_owned(), source })
+}
+
+#[cfg(unix)]
+fn remove_at(
+    parent: &rustix::fd::OwnedFd,
+    name: &std::ffi::OsStr,
+    directory: bool,
+    depth: usize,
+) -> io::Result<()> {
+    use rustix::fs::{openat, statat, unlinkat, AtFlags, Dir, FileType, Mode, OFlags};
+    use std::os::unix::ffi::OsStrExt;
+    if !directory {
+        unlinkat(parent, name, AtFlags::empty())?;
+        return Ok(());
+    }
+    if depth > 256 {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "Directory nesting too deep"));
+    }
+    let dir = openat(
+        parent,
+        name,
+        OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC | OFlags::RDONLY,
+        Mode::empty(),
+    )?;
+    for entry in Dir::read_from(&dir)? {
+        let entry = entry?;
+        let leaf = entry.file_name().to_bytes();
+        if matches!(leaf, b"." | b"..") {
+            continue;
+        }
+        let leaf = std::ffi::OsStr::from_bytes(leaf);
+        let stat = statat(&dir, leaf, AtFlags::SYMLINK_NOFOLLOW)?;
+        remove_at(
+            &dir,
+            leaf,
+            FileType::from_raw_mode(stat.st_mode) == FileType::Directory,
+            depth + 1,
+        )?;
+    }
+    unlinkat(parent, name, AtFlags::REMOVEDIR)?;
+    Ok(())
 }
 
 #[cfg(all(test, unix))]
