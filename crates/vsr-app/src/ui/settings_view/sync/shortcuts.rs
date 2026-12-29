@@ -9,7 +9,7 @@ use super::{Direction, Document, Scope, Snapshot, VsrAppState, PROFILE_LIMIT};
 use anyhow::{ensure, Context, Result};
 use serde::Deserialize;
 use serde_json::Value;
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::Arc;
 use vsr_config::{CompiledKeybinding, KeyChord, Keybinding, KeybindingMatcher};
@@ -114,14 +114,15 @@ fn encode(rules: &[Keybinding]) -> Result<Vec<u8>> {
 
 // Cmd can dispatch a Ctrl rule on macOS. Treat either spelling as a
 // potential collision even when the file is prepared on another platform.
+fn normalized(chord: &KeyChord) -> (vsr_config::Modifiers, &str) {
+    let mut m = chord.modifiers;
+    m.ctrl |= m.meta;
+    m.meta = false;
+    (m, &chord.key)
+}
+
 fn overlap(a: &[KeyChord], b: &[KeyChord]) -> bool {
-    let normalized = |ch: &KeyChord| {
-        let mut m = ch.modifiers;
-        m.ctrl |= m.meta;
-        m.meta = false;
-        m
-    };
-    a.iter().zip(b).all(|(x, y)| x.key == y.key && normalized(x) == normalized(y))
+    a.iter().zip(b).all(|(x, y)| normalized(x) == normalized(y))
 }
 
 fn compiled(rule: &Keybinding) -> Result<CompiledKeybinding> {
@@ -132,16 +133,13 @@ fn compiled(rule: &Keybinding) -> Result<CompiledKeybinding> {
     })
 }
 
-// Removed and shadowed shortcuts must not become live merely because their
-// later, non-portable override is excluded from a file.
-fn active_rule(rule: &CompiledKeybinding, matcher: &KeybindingMatcher) -> bool {
-    let Some(index) = matcher.rules().iter().rposition(|r| r == rule) else { return false };
-    !matcher.rules().iter().enumerate().any(|(i, other)| {
-        (other.when.is_none() || other.when == rule.when)
-            && ((i > index && other.chords == rule.chords)
-                || (other.chords.len() < rule.chords.len()
-                    && rule.chords.starts_with(&other.chords)))
-    })
+// context_keys never gives editor and terminal simultaneous focus.
+fn independent(a: &CompiledKeybinding, b: &CompiledKeybinding) -> bool {
+    let (Some(a), Some(b)) = (a.when.as_deref(), b.when.as_deref()) else { return false };
+    matches!(
+        (a.trim(), b.trim()),
+        ("editorTextFocus", "terminalFocus") | ("terminalFocus", "editorTextFocus")
+    ) || vsr_config::context::disjoint_when(a, b)
 }
 
 #[derive(Clone, PartialEq, Eq, Debug)]
@@ -175,19 +173,49 @@ fn reserved_alt(first: &KeyChord) -> Option<String> {
 
 fn compare(source: Vec<Keybinding>, destination: &[CompiledKeybinding]) -> Result<Arc<[Row]>> {
     let rules = source.iter().map(compiled).collect::<Result<Vec<_>>>()?;
+    // Both sources have passed portable_keys (one or two chords). Keep the
+    // first distinct pair per sequence and the first longer binding per
+    // prefix, preserving the original conflict order without a pairwise scan.
+    let mut sequences = HashMap::new();
+    let mut prefixes = HashMap::new();
+    let keys: Vec<_> = rules
+        .iter()
+        .map(|r| {
+            debug_assert!((1..=2).contains(&r.chords.len()));
+            (normalized(&r.chords[0]), r.chords.get(1).map(normalized))
+        })
+        .collect();
+    for (i, &key) in keys.iter().enumerate() {
+        if key.1.is_some() {
+            prefixes.entry(key.0).or_insert(i);
+        }
+        let (first, distinct) = sequences.entry(key).or_insert((i, None));
+        if rules[*first] != rules[i] {
+            distinct.get_or_insert(i);
+        }
+    }
     let mut rows = Vec::new();
     for (i, rule) in source.into_iter().enumerate() {
         let current = &rules[i];
+        let key = keys[i];
+        let (first, distinct) = sequences[&key];
+        let exact = if rules[first] == *current { distinct } else { Some(first) };
+        let prefix = if key.1.is_some() {
+            sequences.get(&(key.0, None)).map(|entry| entry.0)
+        } else {
+            prefixes.get(&key.0).copied()
+        };
+        let local = exact.into_iter().chain(prefix).min();
         let other = destination
             .iter()
             .rev()
-            .chain(rules.iter().enumerate().filter_map(|(j, r)| (i != j).then_some(r)))
-            .find(|other| *other != current && overlap(&current.chords, &other.chords));
+            .find(|other| *other != current && overlap(&current.chords, &other.chords))
+            .or_else(|| local.map(|index| &rules[index]));
         let status = if let Some(other) = other {
             let key = crate::keybindings::format_sequence(&other.chords);
             let description = format!("{key} → {}", other.command);
             Status::Conflict(description.chars().filter(|c| !c.is_control()).take(100).collect())
-        } else if destination.contains(current) || rules[..i].contains(current) {
+        } else if destination.contains(current) || first < i {
             Status::Present
         } else {
             reserved_alt(&current.chords[0]).map_or(Status::Add, Status::Conflict)
@@ -200,8 +228,44 @@ fn compare(source: Vec<Keybinding>, destination: &[CompiledKeybinding]) -> Resul
 fn active_shortcuts(original: &str, matcher: &KeybindingMatcher) -> Result<Vec<Keybinding>> {
     let (mut local, _) = crate::profiles::portable_shortcuts(original.as_bytes())
         .context("Check your shortcut keys and duplicate fields before syncing.")?;
-    // Never re-enable a rule cancelled later in the same profile.
-    local.retain(|rule| permitted(rule) && compiled(rule).is_ok_and(|c| active_rule(&c, matcher)));
+    // Keep the matcher's precedence after unbindings, including non-portable
+    // overrides. Limit distinct alternatives per sequence to bound the work
+    // even for a whole file of rules on the same key.
+    const MAX_ALTERNATIVES: usize = 32;
+    let mut groups = HashMap::<_, Vec<_>>::new();
+    let mut seen = HashSet::new();
+    for rule in matcher.rules().iter().rev() {
+        if rule.chords.len() <= 2 && seen.insert((&rule.chords, rule.command.as_str(), &rule.when))
+        {
+            groups.entry(rule.chords.as_slice()).or_default().push(rule);
+        }
+    }
+    local.retain(|rule| {
+        if !permitted(rule) {
+            return false;
+        }
+        let Ok(current) = compiled(rule) else { return false };
+        // A single key can consume the first chord before the second arrives.
+        if current.chords.len() > 1 {
+            if let Some(prefix) = groups.get(&current.chords[..1]) {
+                if prefix.len() > MAX_ALTERNATIVES
+                    || !prefix.iter().all(|r| independent(&current, r))
+                {
+                    return false;
+                }
+            }
+        }
+        let Some(group) = groups.get(current.chords.as_slice()) else { return false };
+        for &other in group.iter().take(MAX_ALTERNATIVES) {
+            if other == &current {
+                return true;
+            }
+            if !independent(&current, other) {
+                break;
+            }
+        }
+        false
+    });
     Ok(local)
 }
 

@@ -235,6 +235,121 @@ fn shortcut_sync_never_overrides_user_default_fallback_or_prefix_conflicts() -> 
 }
 
 #[test]
+fn shortcut_sync_and_duplicate_never_revive_a_filtered_override() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let profile = paths(temp.path())?;
+    let file = temp.path().join(format!("active{SUFFIX}"));
+    let source = r#"[
+        {"key":"ctrl+alt+j","command":"actions.find","when":"editorTextFocus && !terminalFocus"},
+        {"key":"ctrl+alt+j","command":"workbench.action.files.save","when":"editorTextFocus"}
+    ]"#;
+    fs::write(profile.keybindings_path(), source)?;
+    let (state, doc) = load(profile.clone())?;
+    let chord = KeyChord::parse("ctrl+alt+j")?;
+    let key = KeyEventSpec::new(chord.modifiers, chord.key);
+    let ctx = ContextKeys::new().with_bool("editorTextFocus", true);
+    assert_eq!(
+        state.keybindings.match_chords_with_context(&[key], &ctx).unwrap().as_str(),
+        "workbench.action.files.save"
+    );
+    assert_eq!(duplicate_shortcuts(source.as_bytes())?, (vec![], 2));
+    let mut empty = Review::open(&state, &doc, file.clone(), true)?;
+    assert_eq!(empty.skipped, 2);
+    assert!(empty.rows().is_empty());
+    assert!(empty.apply(&state, &doc).is_err());
+    empty.selected.insert(0);
+    assert!(empty.apply(&state, &doc).is_err());
+    assert!(!file.exists());
+
+    let mut source: Vec<Value> = serde_json::from_str(source)?;
+    source.push(json!({"key":"ctrl+alt+p","command":"actions.find"}));
+    let bytes = serde_json::to_vec(&source)?;
+    fs::write(profile.keybindings_path(), &bytes)?;
+    let (state, doc) = load(profile.clone())?;
+    let (copy, skipped) = duplicate_shortcuts(&bytes)?;
+    assert_eq!(skipped, 2);
+    assert_eq!(copy.len(), 1);
+    assert_eq!(copy[0].key, "ctrl+alt+p");
+    let mut export = Review::open(&state, &doc, file.clone(), true)?;
+    assert_eq!(export.rows().len(), 1);
+    export.selected.insert(0);
+    fs::write(profile.keybindings_path(), b"[]")?;
+    assert!(export.apply(&state, &doc).is_err());
+    assert!(!file.exists());
+    fs::write(profile.keybindings_path(), &bytes)?;
+    let mut export = Review::open(&state, &doc, file.clone(), true)?;
+    export.selected.insert(0);
+    export.apply(&state, &doc)?;
+    assert_eq!(decode(&fs::read(&file)?)?, copy);
+    assert_eq!(fs::read(profile.keybindings_path())?, bytes);
+    Ok(())
+}
+
+#[test]
+fn shortcut_sync_index_preserves_first_conflict_order_and_duplicate_status() -> Result<()> {
+    let mut source: Vec<Keybinding> = serde_json::from_value(json!([
+        {"key":"ctrl+k ctrl+q","command":"actions.find"},
+        {"key":"ctrl+k ctrl+q","command":"actions.find"},
+        {"key":"ctrl+k ctrl+s","command":"actions.find"},
+        {"key":"cmd+k ctrl+q","command":"workbench.action.quickOpen"},
+        {"key":"ctrl+k","command":"workbench.action.gotoLine"},
+        {"key":"ctrl+alt+j","command":"actions.find"},
+        {"key":"ctrl+alt+j","command":"actions.find"},
+        {"key":"ctrl+alt+p","command":"actions.find"},
+        {"key":"ctrl+alt+p","command":"actions.find","when":"editorTextFocus"}
+    ]))?;
+    for _ in 0..source.len() {
+        let rows = compare(source.clone(), &[])?;
+        let compiled = source.iter().map(compiled).collect::<Result<Vec<_>>>()?;
+        for (i, rule) in compiled.iter().enumerate() {
+            let first = compiled.iter().find(|r| *r != rule && overlap(&r.chords, &rule.chords));
+            let expected = if let Some(other) = first {
+                let key = crate::keybindings::format_sequence(&other.chords);
+                Status::Conflict(format!("{key} → {}", other.command))
+            } else if compiled[..i].contains(rule) {
+                Status::Present
+            } else {
+                Status::Add
+            };
+            assert_eq!(rows[i].status, expected);
+        }
+        source.rotate_left(1);
+    }
+    Ok(())
+}
+
+#[test]
+fn duplicate_shortcuts_preserves_independent_contexts_and_checks_prefixes() -> Result<()> {
+    let source = br#"[
+        {"key":"ctrl+alt+j","command":"actions.find","when":"editorTextFocus"},
+        {"key":"ctrl+alt+j","command":"private.extension","when":"terminalFocus"},
+        {"key":"ctrl+alt+p","command":"actions.find","when":"editorLangId == 'rust'"},
+        {"key":"ctrl+alt+p","command":"private.extension","when":"editorLangId == 'python'"},
+        {"key":"ctrl+alt+b ctrl+q","command":"actions.find","when":"editorTextFocus"},
+        {"key":"ctrl+alt+b","command":"private.extension","when":"!editorTextFocus"},
+        {"key":"ctrl+alt+y ctrl+j","command":"actions.find","when":"editorTextFocus && !terminalFocus"},
+        {"key":"ctrl+alt+y","command":"private.extension","when":"editorTextFocus"},
+        {"key":"ctrl+alt+n","command":"actions.find"},
+        {"key":"ctrl+alt+n","command":"private.extension"},
+        {"key":"ctrl+alt+n","command":"-private.extension"}
+    ]"#;
+    let (copy, skipped) = duplicate_shortcuts(source)?;
+    assert_eq!(skipped, 7);
+    assert_eq!(
+        copy.iter().map(|r| r.key.as_str()).collect::<Vec<_>>(),
+        ["ctrl+alt+j", "ctrl+alt+p", "ctrl+alt+b ctrl+q", "ctrl+alt+n"]
+    );
+    let same = json!({"key":"ctrl+alt+j","command":"actions.find"});
+    let mut many = vec![same.clone(); MAX_LOCAL];
+    let (copy, skipped) = duplicate_shortcuts(&serde_json::to_vec(&many)?)?;
+    assert_eq!(skipped, MAX_LOCAL - 1);
+    assert_eq!(serde_json::to_value(copy)?, json!([same]));
+    many.push(same);
+    assert!(duplicate_shortcuts(&serde_json::to_vec(&many)?).is_err());
+    Ok(())
+}
+
+#[test]
 fn shortcut_sync_rechecks_both_snapshots_locks_and_open_tabs() -> Result<()> {
     let temp = tempfile::tempdir()?;
     let profile = paths(temp.path())?;

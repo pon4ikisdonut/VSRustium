@@ -149,6 +149,34 @@ pub fn portable_when(expr: &str, allowed: impl Fn(&str) -> bool) -> bool {
     parser.parse_or(MAX_WHEN_DEPTH).is_some() && parser.pos == parser.tokens.len()
 }
 
+/// Prove that two simple conjunctions cannot both match. Used when copying a
+/// shortcut without its overrides. Unknown expressions may overlap. In
+/// particular, unquoted comparison operands may resolve to other context keys.
+#[must_use]
+pub fn disjoint_when(a: &str, b: &str) -> bool {
+    use Token::{And, Eq, Ident, Neq, Not, Str};
+    let terms = |expr: &str| {
+        if expr.len() > 256 {
+            return None;
+        }
+        let tokens = tokenize(expr)?;
+        (tokens.len() <= 64
+            && !tokens.iter().any(|t| matches!(t, Token::Or | Token::LParen | Token::RParen)))
+        .then_some(tokens)
+    };
+    let (Some(a), Some(b)) = (terms(a), terms(b)) else { return false };
+    a.split(|t| *t == And).any(|x| {
+        b.split(|t| *t == And).any(|y| match (x, y) {
+            ([Ident(k)], [Not, Ident(l)]) | ([Not, Ident(k)], [Ident(l)]) => k == l,
+            ([Ident(k), Eq, Str(v)], [Ident(l), Eq, Str(w)]) => k == l && v != w,
+            ([Ident(k), Eq, v], [Ident(l), Neq, w]) | ([Ident(k), Neq, v], [Ident(l), Eq, w]) => {
+                k == l && v == w
+            }
+            _ => false,
+        })
+    })
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Token {
     And,
@@ -346,6 +374,26 @@ impl Parser<'_> {
             Token::Ident(s) => self.ctx.as_comparable(s).unwrap_or_else(|| s.clone()),
             _ => String::new(),
         }
+    }
+}
+
+#[test]
+fn disjoint_when_only_accepts_proven_contradictions() {
+    for (a, b) in [
+        ("editorTextFocus && !terminalFocus", "terminalFocus"),
+        ("editorLangId == 'rust'", "editorTextFocus && editorLangId == 'python'"),
+        ("resourceScheme == file", "resourceScheme != file"),
+    ] {
+        assert!(disjoint_when(a, b) && disjoint_when(b, a));
+    }
+    for b in [
+        "editorTextFocus",
+        "editorLangId == rust",
+        "!editorTextFocus || terminalFocus",
+        "editorLangId != 'python'",
+        "editorLangId == 'rust'",
+    ] {
+        assert!(!disjoint_when("editorTextFocus && editorLangId == 'rust'", b));
     }
 }
 
