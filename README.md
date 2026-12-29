@@ -123,6 +123,16 @@ Run **Preferences: File Icon Theme** and choose **Seti (Visual Studio Code)**, *
 
 Run `vsr-app -g src/main.rs:42:7` or `vsr-app --profile Work --goto "C:\My Project\notes.txt:12"`. Lines and UTF-16 columns start at one. Omit the column for the start of a line. The editor restores an existing draft before positioning the caret. Use `-g -- -notes.txt:3` for a leading dash. The command accepts one existing file. Extra colons in filenames are unsupported. `vsr-app --help` prints the full syntax without opening a window.
 
+#### Search across files
+
+Select one line of text in the editor and press `Ctrl+Shift+F`. VSRustium uses up to 256 characters from a single nonblank selection. In regular expression mode it escapes punctuation so the selected text matches literally. Press the shortcut again to select the query for editing. Use the Search icon to hide the sidebar.
+
+`Ctrl+Shift+H` opens **Replace in Files**. If the search is empty, type the query first. Otherwise you can type the replacement immediately. Changing the query discards an old preview and keeps the filters and replacement text. Review the new preview before applying it.
+
+#### Copy a whole line
+
+With one cursor and no selection, press `Ctrl+C` or `Ctrl+X`. Paste in the same window with no selection to insert the line above the current one. The editor keeps the cursor column and uses the destination line ending. Switching away from the window or copying other text ends this special paste behavior. To disable it, turn off **Editor: Empty Selection Clipboard** in User settings.
+
 #### Sort lines and remove duplicates
 
 Select one or more blocks and run **Sort Lines Ascending**, **Sort Lines Descending** or **Delete Duplicate Lines** from the Command Palette. With a single caret and no selection the command covers the document. Each separate block is processed independently. A selection ending at the start of the next row leaves that row alone.
@@ -188,7 +198,9 @@ Press `Ctrl+F` (`Cmd+F` on macOS) or run **Terminal: Find**. Type a literal stri
 
 Search ignores case and spans soft wraps. It covers the active screen and retained history, 1,000 scrollback rows by default. Queries accept 256 characters and results keep the most recent 10,000 non-overlapping matches. On a busy terminal the count may settle only after output pauses.
 
-#### Run a build
+#### Run a build or test task
+
+Use **Terminal → Run Test Task** or **Tasks: Run Test Task** in the palette to review a local task from the active folder. Set `"group": "test"` in `.vscode/tasks.json`. To nominate a default, use `"group": { "kind": "test", "isDefault": true }`. If the folder has several test tasks and no unique default, select one before confirming. This runs the configured command independently of Test Explorer discovery.
 
 - To start independent local prerequisites together, list two to four labels in `dependsOn` and set `"dependsOrder": "parallel"` in the same `tasks.json`. Review all commands before running. The final command waits for all prerequisites to succeed. **Tasks: Terminate Task** cancels the group. Use sequential steps for nested dependencies, problem matchers on child tasks or a pre-launch build.
 - For a named launch in a folder's `.vscode/launch.json`, `"preLaunchTask": "${defaultBuildTask}"` selects the single default build task in that folder. Review the resolved commands and debug target before approval.
@@ -235,6 +247,8 @@ Use one to six patterns. Capture the file, line and message once each across the
 Select **Extensions → More Actions → Review Workspace Recommendations** or enter `@recommended:workspace` in the Extensions search box. Expand **CONFLICTS** and select an extension ID to see which workspace file or folders requested it and which excluded it. Hover over a path to read it in full. An exclusion takes priority. The review uses local files only.
 
 A trusted Node command can ask you to choose one item with `vscode.window.showQuickPick`. Check the extension and command at the top. Filter the list, use the arrow keys and press Enter, or click a row. **Cancel** or Escape returns no selection. **Stop Extension** ends the host. This subset accepts arrays of strings or labeled objects with descriptions and details. It supports up to 128 choices, four prompts per command and five minutes per visible prompt.
+
+The same trusted command can ask for plain text with `vscode.window.showInputBox`. Check the package and command before sending. Press Enter or **Send** to return the exact text, including spaces or an empty string. Escape cancels the prompt and blocks editor changes from that command. Input is visible, limited to 256 characters and unsuitable for secrets. Passwords and validation callbacks are unsupported. The four-prompt limit counts both lists and text boxes.
 
 #### Check published container ports
 
@@ -398,7 +412,7 @@ Set `"update.mode": "manual"` in **User** settings for on-demand checks or `"non
 
 ![Profiles window with a saved workspace and the option to open a separate window](docs/profiles.png)
 
-**Manual settings sync** — In **Settings → User → Sync…**, choose **New Sync File…** to export to a new `*.vsrustium-settings.json` file in a folder you synchronize yourself. In another profile choose **Open Sync File…**, review differences, select individual preferences and choose **File → User** or **User → File**. A changed file requires a fresh preview. This transfers up to 13 editor preferences such as font size, indentation, wrapping and the minimap. Paths, commands, extensions, secrets and workspace settings are excluded. On dev, [keyboard shortcuts use a separate file](#share-shortcuts-between-profiles). There is no integrated cloud account or background transfer.
+**Manual settings sync** — In **Settings → User → Sync…**, choose **New Sync File…** to export to a new `*.vsrustium-settings.json` file in a folder you synchronize yourself. In another profile choose **Open Sync File…**, review differences, select individual preferences and choose **File → User** or **User → File**. A changed file requires a fresh preview. This transfers up to 16 editor preferences on dev. Inlay hints, parameter hints and semantic highlighting join the original 13. When you create a file the three additions start selected only if explicitly set. Older clients reject files containing any of these additions. Leave those options unchecked when exporting to an older version. Importing an older file keeps the missing settings unchanged. Paths, commands, extensions, secrets and workspace settings are excluded. On dev, [keyboard shortcuts use a separate file](#share-shortcuts-between-profiles). There is no integrated cloud account or background transfer.
 
 **Sticky Scroll** — Click a pinned scope to return to its declaration. The editor shows up to five lines using cached syntax information or a bounded indentation scan. Above 512 KiB it parses short excerpts for the viewport and each pinned declaration. Complex multiline constructs can lose context at the edges of an excerpt. Set `"editor.stickyScroll.enabled": false` for a specific folder. Use **Explorer → … → Sticky Scroll** or `"workbench.tree.enableStickyScroll": false` to control the parent folders shown at the top of the tree.
 
@@ -641,6 +655,8 @@ Place `.json` or `.code-snippets` files in the snippets directory before startin
 | Toggle split view | `Ctrl+\` |
 | Focus the first / second editor group | `Ctrl+1` / `Ctrl+2` |
 | Find / replace in editor | `Ctrl+F` / `Ctrl+H` |
+| Find / replace in files on dev | `Ctrl+Shift+F` / `Ctrl+Shift+H` |
+| Copy / cut current line without a selection on dev | `Ctrl+C` / `Ctrl+X` |
 | Toggle line / block comment | `Ctrl+/` / `Shift+Alt+A` or `Ctrl+Shift+A` |
 | Add / remove line comment on dev | `Ctrl+K Ctrl+C` / `Ctrl+K Ctrl+U` |
 | Go to the beginning or end of the document | `Ctrl+Home` / `Ctrl+End`, add `Shift` to select |

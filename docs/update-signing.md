@@ -89,7 +89,11 @@ Use `vsr-app --verify-update-package DIRECTORY CHANNEL RUNTIME` to check which p
 | Linux x86_64 | `vsr-app --verify-update-package Downloads deb glibc-2.36` |
 | macOS Intel or Apple Silicon | `vsr-app --verify-update-package Downloads app-zip macos-11.0` |
 
-Linux also accepts `standalone`, `arch` and `appimage`. Supply a glibc version, independent of the kernel or distribution version. Version components use decimal digits without leading zeros. These checks do not detect the host runtime, a package manager or installation ownership. No verification command extracts, executes or installs a file. The current build rejects all three commands until the maintainer enrolls a reviewed project key.
+Linux also accepts `standalone`, `arch` and `appimage`. Supply a glibc version, independent of the kernel or distribution version. Version components use decimal digits without leading zeros.
+
+On dev, `vsr-app --verify-update-host DIRECTORY CHANNEL` performs the same package check and measures the local runtime. The channel is still an explicit argument. Examples include `vsr-app --verify-update-host Downloads deb` on Linux x86_64 GNU and `vsr-app --verify-update-host Downloads app-zip` on macOS. After authenticating the manifest and package, the verifier uses `/usr/bin/getconf GNU_LIBC_VERSION` or `/usr/bin/sw_vers -productVersion`. An absent, untrusted or unrecognized tool fails the check. For Windows use the explicit runtime form above.
+
+The check covers the minimum runtime declared in the manifest. Installation ownership, package manager selection and additional library dependencies remain separate questions. None of these commands extracts, executes or installs the downloaded application. Until the maintainer enrolls a reviewed project key, all four reject the request before probing the host.
 
 ## Rotation, revocation and recovery
 

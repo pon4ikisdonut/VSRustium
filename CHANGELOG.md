@@ -8,6 +8,13 @@ The [20-workflow estimate](docs/PARITY.md) remains **67.5%**. The changes below 
 
 ### Added
 
+- Find or replace a selection across files with `Ctrl+Shift+F` or `Ctrl+Shift+H`. A changed query invalidates the previous replacement preview.
+- Copy or cut the current line without a selection. Paste it above the cursor in the same window, or turn off `editor.emptySelectionClipboard`.
+- Review a local test task from the active folder with **Tasks: Run Test Task**.
+- Transfer inlay hints, parameter hints and semantic highlighting in local profile templates and manual settings sync. Omit those keys when exchanging files with older clients.
+- Enter plain text in a trusted Node extension command. Lists and text inputs share a limit of four prompts per command.
+- Check a signed package against the local glibc or macOS version with `--verify-update-host`. The project still needs a reviewed signing key before any package can pass verification.
+
 - Compare a local draft with the saved file. Navigate changes with `F7` and `Shift+F7` or refresh the disk snapshot. The warning for an external change now wraps actions in narrow panes and offers the same comparison.
 - Search the active terminal's screen and scrollback. Enter and Shift+Enter navigate across wrapped lines. The terminal parser now supports scrolling more than one screen into history in debug builds.
 - Run the discovered unittest method or pytest function under the cursor. A parameterized function runs all its discovered cases.

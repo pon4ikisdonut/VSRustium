@@ -28,7 +28,8 @@ The goal is a fast native Rust editor for everyday use with familiar VS Code wor
 - [ ] Enroll the maintainer's public key through a reviewed change. Rehearse recovery and rotation before using the offline signer for public releases. Publish the manifest and detached signature only after validating the exact final files. Keep private keys out of CI, the repository and the client.
 - [x] Check an individual local package against the signed manifest and the build OS and architecture. Test wrong targets, changed data, renamed files, missing signatures and the empty pin. Retain the strict full-directory verifier for publishers.
 - [x] Verify a local package against the signed catalog, client platform, explicitly chosen channel and declared runtime. Reject an unknown channel, mixed runtime families, old versions and ambiguous targets.
-- [ ] Identify the actual installation channel and check the running system before offering a package. Until then, keep the release link and manual checksums. The empty pin must continue to reject installation.
+- [x] Measure glibc on Linux x86_64 GNU and the system version on macOS for an explicitly selected channel. Check authentication and package integrity before running any fixed system tool. Cover missing keys, mismatched versions and unexpected output.
+- [ ] Identify the actual installation channel and check the running system before offering a package. Add a reliable Windows version check. Until then, keep the release link and manual checksums. The empty pin must continue to reject installation.
 
 ### U3 — Download, verify and stage
 
@@ -101,6 +102,12 @@ The goal is a fast native Rust editor for everyday use with familiar VS Code wor
 | Containers | [x] Inspect published ports of the selected local Docker container | Check IPv4 and IPv6 bindings, changed process identity, expiration and refusal to copy a public binding. |
 
 ## P2 — Daily use and remaining parity
+
+- [x] **Editor** — copy or cut a whole line at one caret. Keep the column on paste, reject stale clipboard evidence and test undo, final empty lines and CRLF.
+- [x] **Search** — seed Find and Replace in Files with a literal selection. Keep the filters, focus and replacement text. Reject stale replies and clear a stale preview.
+- [x] **Settings** — exchange up to 16 typed editor preferences and copy them into local profile templates. Preserve keys absent from older files and explain the compatibility limit.
+- [x] **Tasks** — choose the active root's test group, review the resolved command and require a selection for ambiguous defaults.
+- [x] **Extension prompts** — exercise a text box and a list in one explicit command, preserving spaces and blocking edits after cancellation.
 
 - [x] Offer opt-in HTML and CSS expansion on Tab with explicit completion, snippet, selection and indentation tests.
 - [x] Verify native Wayland rendering and edits under nested Weston with an isolated profile, UTF-8, CRLF and exact saved file checks.
