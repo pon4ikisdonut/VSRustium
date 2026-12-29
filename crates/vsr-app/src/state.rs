@@ -37,6 +37,7 @@ use crate::theme::ThemePalette;
 pub(crate) mod breakpoints;
 mod debug_console;
 pub(crate) mod definition;
+mod local_text;
 pub(crate) mod navigation;
 pub(crate) mod quick_open;
 pub use debug_console::DebugConsole;
