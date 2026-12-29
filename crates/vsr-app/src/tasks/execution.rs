@@ -10,6 +10,7 @@ use std::{
 };
 use vsr_terminal::TerminalId;
 
+mod parallel;
 mod problems;
 
 struct Fixture {

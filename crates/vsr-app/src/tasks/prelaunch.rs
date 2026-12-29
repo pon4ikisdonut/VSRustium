@@ -64,6 +64,12 @@ impl Build {
                 return Err("Launch cancelled.".into());
             }
             let plan = entry.resolve(&workspace, &Destination::Host)?;
+            if plan.parallel != 0 {
+                return Err(
+                    "preLaunchTask requires a sequential plan. Use Run Task for parallel commands."
+                        .into(),
+                );
+            }
             for step in &plan.steps {
                 if let Err(reason) = &step.matcher {
                     return Err(format!(

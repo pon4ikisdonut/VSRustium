@@ -14,12 +14,16 @@ use std::{
 // number of PTYs a single approval can create.
 const MAX_NODES: usize = 64;
 const MAX_PLAN_BYTES: usize = 4 * MAX_BYTES as usize;
+const MAX_PARALLEL: usize = 4;
 
 pub(super) struct Plan {
     pub source: Arc<Source>,
     pub root: PathBuf,
     pub label: String,
     pub steps: Vec<Task>,
+    // Zero for a sequential plan. Otherwise the first N commands are
+    // independent leaves, optionally followed by the root command.
+    pub parallel: usize,
 }
 
 impl Plan {
@@ -37,6 +41,7 @@ impl Plan {
             visiting: HashSet::new(),
             done: HashSet::new(),
             steps: Vec::new(),
+            parallel: 0,
             remaining: MAX_PLAN_BYTES,
         };
         graph.visit(&entry.task)?;
@@ -48,7 +53,51 @@ impl Plan {
             root: root.clone(),
             label: entry.label().to_owned(),
             steps: graph.steps,
+            parallel: graph.parallel,
         }))
+    }
+
+    pub(super) fn check_step(&self, step: usize) -> Result<(), String> {
+        if self.root.canonicalize().map_err(|e| e.to_string())? != self.source.canonical_root {
+            return Err("Task folder moved. Review the task again.".into());
+        }
+        self.steps[step].validate(&self.source)?;
+        if self.parallel != 0 {
+            // Preflight the entire batch before opening the first terminal,
+            // then verify each directory again immediately before its launch.
+            let steps = if step == 0 { &self.steps[..] } else { &self.steps[step..=step] };
+            for task in steps {
+                let path = task.cwd.canonicalize().map_err(|e| format!("{:?}: {e}", task.cwd))?;
+                if !path.starts_with(&self.source.canonical_root)
+                    || Path::new(super::variables::command_path(&path)?.as_ref()) != task.cwd
+                    || !path.is_dir()
+                {
+                    return Err(format!(
+                        "Parallel plans require direct working directories in the task folder: {:?}",
+                        task.cwd
+                    ));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) fn parallel_blocker(&self, state: &super::VsrAppState) -> Option<&'static str> {
+        if self.parallel == 0 {
+            return None;
+        }
+        if state.remote.is_mounted() {
+            return Some("Parallel tasks require a local workspace.");
+        }
+        if state.tabs.iter().any(|tab| {
+            tab.is_dirty()
+                && tab.file_path().is_some_and(|path| {
+                    path == self.source.path || path == self.source.canonical_path
+                })
+        }) {
+            return Some("Save tasks.json and review the parallel plan again.");
+        }
+        None
     }
 }
 
@@ -60,6 +109,7 @@ struct Graph<'a> {
     visiting: HashSet<String>,
     done: HashSet<String>,
     steps: Vec<Task>,
+    parallel: usize,
     remaining: usize,
 }
 
@@ -101,6 +151,33 @@ impl Graph<'_> {
             }
         }
         let deps = dependencies(&config, self.source)?;
+        if config["dependsOrder"] == "parallel" {
+            if self.visiting.len() != 1 || self.parallel != 0 {
+                return Err(
+                    "Parallel dependencies are only supported on the selected root task.".into()
+                );
+            }
+            if self.container.is_some()
+                || self.source.folder.is_none()
+                || self.source.canonical_path
+                    != self.source.canonical_root.join(".vscode").join("tasks.json")
+            {
+                return Err("Parallel tasks require a local .vscode/tasks.json on the host.".into());
+            }
+            if definition[platform]
+                .get("dependsOrder")
+                .or_else(|| definition.get("dependsOrder"))
+                .is_none()
+                || !(2..=MAX_PARALLEL).contains(&deps.len())
+            {
+                return Err(format!(
+                    "Set dependsOrder \"parallel\" on the selected task with 2 to {MAX_PARALLEL} independent commands."
+                ));
+            }
+            self.parallel = deps.len();
+        } else if self.parallel != 0 && !deps.is_empty() {
+            return Err("Parallel commands cannot have dependencies of their own.".into());
+        }
         if config.get("command").is_none() {
             if deps.is_empty() {
                 return Err("Expected a command or a non-empty dependsOn".into());
@@ -130,6 +207,9 @@ impl Graph<'_> {
             &self.workspace.folders,
             self.container.clone(),
         )?;
+        if self.parallel != 0 && self.visiting.len() > 1 && !matches!(task.matcher, Ok(None)) {
+            return Err("Parallel commands require an empty problemMatcher. Set it on the final command instead.".into());
+        }
         task.label = self.source.title(&task.label);
         // Include vector entries: thousands of inherited empty arguments must
         // still consume budget even though their string lengths are zero.
@@ -150,10 +230,8 @@ impl Graph<'_> {
 
 fn dependencies(config: &Value, source: &Source) -> Result<Vec<Arc<Value>>, String> {
     let order = config.get("dependsOrder");
-    if order.is_some_and(|v| v != "sequence") {
-        return Err(
-            "Only dependsOrder \"sequence\" is supported. Parallel tasks cannot run.".into()
-        );
+    if order.is_some_and(|v| v != "sequence" && v != "parallel") {
+        return Err("Expected dependsOrder \"sequence\" or \"parallel\".".into());
     }
     let values = match config.get("dependsOn") {
         None => return Ok(Vec::new()),
@@ -169,7 +247,9 @@ fn dependencies(config: &Value, source: &Source) -> Result<Vec<Arc<Value>>, Stri
         return Err(format!("Too many dependencies (maximum {MAX_NODES})"));
     }
     if values.len() > 1 && order.is_none() {
-        return Err("Specify dependsOrder \"sequence\" for multiple dependencies".into());
+        return Err(
+            "Specify dependsOrder \"sequence\" or \"parallel\" for multiple dependencies".into()
+        );
     }
     let mut seen = HashSet::new();
     values

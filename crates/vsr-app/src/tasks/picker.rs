@@ -65,12 +65,7 @@ pub(super) async fn checked(plan: Arc<Plan>, step: usize) -> Result<Arc<Plan>, S
     let task = plan.steps.get(step).ok_or("Invalid task step")?;
     let validate = || {
         let plan = plan.clone();
-        tokio::task::spawn_blocking(move || {
-            if plan.root.canonicalize().map_err(|e| e.to_string())? != plan.source.canonical_root {
-                return Err("Task folder moved. Review the task again.".into());
-            }
-            plan.steps[step].validate(&plan.source)
-        })
+        tokio::task::spawn_blocking(move || plan.check_step(step))
     };
     if let Some(folder) = &task.container {
         validate().await.map_err(|e| e.to_string())??;
@@ -204,6 +199,12 @@ pub(crate) fn show(state: &mut VsrAppState, ctx: &Context) {
             return ui.button("Cancel").clicked();
         };
         probe = picker.draw(ui, workspace);
+        if let Ok(plan) = &picker.preview {
+            if let Some(message) = plan.parallel_blocker(state) {
+                picker.trusted = false;
+                ui.colored_label(ui.visuals().error_fg_color, message);
+            }
+        }
         ui.horizontal(|ui| {
             let ready = picker.approved();
             if ui.add_enabled(ready.is_some(), egui::Button::new("Run")).clicked() {
@@ -365,7 +366,9 @@ impl Picker {
             self.preview.is_ok(),
             egui::Checkbox::new(
                 &mut self.trusted,
-                if self.target.on_host() {
+                if self.preview.as_ref().is_ok_and(|plan| plan.parallel != 0) {
+                    "I trust these commands to run in parallel on this computer"
+                } else if self.target.on_host() {
                     "I trust every step to run on the host with my permissions"
                 } else {
                     "I trust every step and the configuration for this container"
@@ -380,7 +383,13 @@ pub(super) fn review(ui: &mut Ui, plan: &Plan) {
     ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Wrap);
     ui.weak(format!("Workspace folder  {}", plan.root.display()));
     let count = plan.steps.len();
-    if count > 1 || plan.steps[0].label != plan.source.title(&plan.label) {
+    if plan.parallel != 0 {
+        ui.strong(format!("{} · {} commands in parallel", plan.label, plan.parallel));
+        ui.weak("Each command opens its own terminal. A failure or closing a terminal stops the other running steps. Changes already made cannot be undone.");
+        if count > plan.parallel {
+            ui.weak("The final command runs only after every parallel command succeeds.");
+        }
+    } else if count > 1 || plan.steps[0].label != plan.source.title(&plan.label) {
         let summary =
             if count == 1 { "1 step".to_owned() } else { format!("{count} steps in order") };
         ui.strong(format!("{} · {summary}", plan.label));
@@ -395,7 +404,13 @@ pub(super) fn review(ui: &mut Ui, plan: &Plan) {
     for (index, task) in plan.steps.iter().enumerate() {
         ui.push_id(index, |ui| {
             ui.separator();
-            ui.strong(format!("{}/{count}  {}", index + 1, task.label));
+            if plan.parallel == 0 {
+                ui.strong(format!("{}/{count}  {}", index + 1, task.label));
+            } else if index < plan.parallel {
+                ui.strong(format!("Parallel {}/{}  {}", index + 1, plan.parallel, task.label));
+            } else {
+                ui.strong(format!("After all succeed  {}", task.label));
+            }
             let command = format!("{:?} {:?}", task.executable, task.args);
             ui.add(egui::Label::new(egui::RichText::new(command).monospace()).wrap());
             ui.label(format!("Working directory  {:?}", task.cwd));

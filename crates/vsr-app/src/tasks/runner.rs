@@ -82,6 +82,9 @@ struct Run {
     plan: Arc<Plan>,
     step: usize,
     terminal: TerminalId,
+    // The first dependency uses terminal. The rest are in plan order
+    // until the barrier opens and the optional final command takes over.
+    peers: Vec<TerminalId>,
     checking: Option<Pending<Arc<Plan>>>,
     capture: Option<Capture>,
     report: Report,
@@ -103,11 +106,14 @@ fn launch(
         Some(folder) => format!("Dev Container {:.12} · {}", folder.route.id, task.label),
         None => task.label.clone(),
     };
-    if plan.steps.len() > 1 {
+    if index < plan.parallel {
+        title = format!("Parallel {}/{} · {title}", index + 1, plan.parallel);
+    } else if plan.steps.len() > 1 {
         title = format!("{}/{} · {title}", index + 1, plan.steps.len());
     }
     let reveal = previous.is_none()
-        || (state.overlay == Overlay::None
+        || (index >= plan.parallel
+            && state.overlay == Overlay::None
             && (state.terminal_focused
                 || (prelaunch
                     && state.panel_visible
@@ -140,6 +146,12 @@ pub(super) fn start_plan(
     if state.task_runner.busy() || !workspace.is_current(state) {
         return Err("Task selection changed. Reopen Run Task.".into());
     }
+    if plan.parallel != 0 && build.is_some() {
+        return Err("preLaunchTask requires a sequential plan.".into());
+    }
+    if let Some(message) = plan.parallel_blocker(state) {
+        return Err(message.into());
+    }
     let (terminal, capture) = launch(state, &plan, 0, None, build.is_some())?;
     if plan.steps.iter().any(|step| matches!(step.matcher, Ok(Some(_)))) {
         problems::clear(state, Some(&plan.source.canonical_root));
@@ -150,6 +162,7 @@ pub(super) fn start_plan(
         plan,
         step: 0,
         terminal,
+        peers: Vec::new(),
         checking: None,
         capture,
         report: Report::default(),
@@ -160,13 +173,19 @@ pub(super) fn start_plan(
 
 impl Run {
     fn stop(&self, state: &mut VsrAppState) {
-        if state
-            .terminal_manager
-            .get(self.terminal)
-            .is_some_and(|tab| tab.session.exit_status().is_none())
-        {
-            let active = state.terminal_manager.active_id() == Some(self.terminal);
-            state.terminal_manager.close(self.terminal);
+        for id in self.terminals() {
+            Self::stop_terminal(state, id);
+        }
+    }
+
+    fn terminals(&self) -> impl Iterator<Item = TerminalId> + '_ {
+        std::iter::once(self.terminal).chain(self.peers.iter().copied())
+    }
+
+    fn stop_terminal(state: &mut VsrAppState, id: TerminalId) {
+        if state.terminal_manager.get(id).is_some_and(|tab| tab.session.exit_status().is_none()) {
+            let active = state.terminal_manager.active_id() == Some(id);
+            state.terminal_manager.close(id);
             if active {
                 state.terminal_focused = false;
                 state.terminal_selection = None;
@@ -177,7 +196,23 @@ impl Run {
 
     // Return true once the last process has exited successfully. Merely
     // receiving EOF on a PTY is not evidence of a successful child exit.
-    fn advance(&mut self, state: &mut VsrAppState) -> Result<bool, String> {
+    fn advance(&mut self, state: &mut VsrAppState, closing: bool) -> Result<bool, String> {
+        if closing {
+            // Discard any ready approval. If the user cancels closing, check
+            // the source again before starting another dependency or parent.
+            self.checking = None;
+        }
+        if self.step < self.plan.parallel {
+            let finished = self.inspect_parallel(state)?;
+            let launched = self.peers.len() + 1;
+            if closing || (launched == self.plan.parallel && !finished) {
+                return Ok(false);
+            }
+            return self.next(state, launched);
+        }
+        if closing {
+            return Ok(false);
+        }
         let tab = state
             .terminal_manager
             .get(self.terminal)
@@ -208,7 +243,34 @@ impl Run {
                 self.plan.steps[self.step].label, status.exit_code
             ));
         }
-        let next = self.step + 1;
+        self.next(state, self.step + 1)
+    }
+
+    fn inspect_parallel(&self, state: &VsrAppState) -> Result<bool, String> {
+        // Inspect every child even when the first is still running. Continue
+        // doing so during source checks and while the quit dialog is open.
+        let mut finished = true;
+        for (index, id) in self.terminals().enumerate() {
+            let tab = state
+                .terminal_manager
+                .get(id)
+                .ok_or("Parallel task terminal closed. Remaining steps cancelled.")?;
+            let Some(status) = tab.session.exit_status() else {
+                finished = false;
+                continue;
+            };
+            if !status.success() {
+                let reason = status.signal.unwrap_or_else(|| format!("exit {}", status.exit_code));
+                return Err(format!(
+                    "Parallel task {:?} failed or was interrupted ({reason}). Plan stopped.",
+                    self.plan.steps[index].label
+                ));
+            }
+        }
+        Ok(finished)
+    }
+
+    fn next(&mut self, state: &mut VsrAppState, next: usize) -> Result<bool, String> {
         if next == self.plan.steps.len() {
             return Ok(true);
         }
@@ -217,9 +279,23 @@ impl Run {
                 if let Some(build) = &self.build {
                     build.verify(next)?;
                 }
-                (self.terminal, self.capture) =
-                    launch(state, &self.plan, next, Some(self.terminal), self.build.is_some())?;
-                self.step = next;
+                let previous = state
+                    .terminal_manager
+                    .active_id()
+                    .filter(|active| self.terminals().any(|id| id == *active))
+                    .unwrap_or(self.terminal);
+                let (id, capture) =
+                    launch(state, &self.plan, next, Some(previous), self.build.is_some())
+                        .map_err(|error| format!("{:?}: {error}", self.plan.steps[next].label))?;
+                if next < self.plan.parallel {
+                    debug_assert!(capture.is_none());
+                    self.peers.push(id);
+                } else {
+                    self.peers.clear();
+                    self.terminal = id;
+                    self.capture = capture;
+                    self.step = next;
+                }
                 self.checking = None;
             }
         } else {
@@ -263,12 +339,12 @@ pub(crate) fn poll(state: &mut VsrAppState, ctx: &Context) {
         state.toast(NotificationLevel::Warning, "Workspace or container closed. Task cancelled.");
         return;
     }
-    if closing {
-        run.checking = None;
-        state.task_runner.active = Some(run);
+    if let Some(message) = run.plan.parallel_blocker(state) {
+        run.stop(state);
+        state.toast(NotificationLevel::Warning, message);
         return;
     }
-    match run.advance(state) {
+    match run.advance(state, closing) {
         Ok(false) => {
             state.task_runner.active = Some(run);
             ctx.request_repaint_after(Duration::from_millis(100));
@@ -288,6 +364,9 @@ pub(crate) fn poll(state: &mut VsrAppState, ctx: &Context) {
             )
         }
         Err(error) => {
+            if run.plan.parallel != 0 {
+                run.stop(state);
+            }
             if run.build.is_some() {
                 state.debug.report_error(error.clone());
             }

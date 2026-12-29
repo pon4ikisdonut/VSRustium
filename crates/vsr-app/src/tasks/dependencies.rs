@@ -20,6 +20,96 @@ fn write(root: &Path, document: Value) {
 }
 
 #[test]
+fn parallel_review_preserves_each_command_and_separates_the_final_step() {
+    let (_temp, mut workspace) = project();
+    let root = &workspace.folders[0].0;
+    write(
+        root,
+        json!({"version":"2.0.0","type":"process","tasks":[
+            {"label":"Build","group":"build","dependsOn":["A","B"],"dependsOrder":"parallel",
+             "command":"link","problemMatcher":"$gcc"},
+            {"label":"A","command":"compile","args":["one file",""],"problemMatcher":[]},
+            {"label":"B","command":"compile","args":["two files"],"options":{"env":{"ID":"two"}}}
+        ]}),
+    );
+    let mut picker = Picker::load(&workspace, true, || false).unwrap();
+    assert!(picker.approved().is_none());
+    picker.trusted = true;
+    let plan = picker.approved().unwrap();
+    assert_eq!(plan.parallel, 2);
+    assert_eq!(plan.steps.len(), 3);
+    let ctx = egui::Context::default();
+    let output = ctx.run(Default::default(), |ctx| {
+        egui::CentralPanel::default().show(ctx, |ui| picker::review(ui, &plan));
+    });
+    let labels: Vec<_> = output
+        .shapes
+        .iter()
+        .filter_map(|s| match &s.shape {
+            egui::Shape::Text(t) => Some(t.galley.text()),
+            _ => None,
+        })
+        .collect();
+    for label in [
+        "Build · 2 commands in parallel",
+        "Parallel 1/2  A",
+        "Parallel 2/2  B",
+        "After all succeed  Build",
+        r#""compile" ["one file", ""]"#,
+        r#""compile" ["two files"]"#,
+        r#""ID" = "two""#,
+        r#""link" []"#,
+    ] {
+        assert!(labels.contains(&label), "{labels:?}");
+    }
+
+    let route = crate::containers::fixture_route(root);
+    workspace.route = Some(route.clone());
+    let folder = Arc::new(TaskFolder { route, path: "/project".into() });
+    picker.set_target(&workspace, Destination::Ready(folder));
+    assert!(matches!(&picker.preview, Err(e) if e.contains("host")));
+    assert!(!picker.trusted && picker.approved().is_none());
+}
+
+#[test]
+fn parallel_groups_are_explicit_bounded_and_limited_to_independent_foreground_leaves() {
+    let (_temp, workspace) = project();
+    let root = &workspace.folders[0].0;
+    let valid = json!({"version":"2.0.0","type":"process","tasks":[
+        {"label":"Build","group":"build","dependsOn":["A","B","C","D"],"dependsOrder":"parallel"},
+        {"label":"A","command":"a"}, {"label":"B","command":"b"}, {"label":"C","command":"c"},
+        {"label":"D","command":"d"}, {"label":"E","command":"e"}
+    ]});
+    write(root, valid.clone());
+    let group = Picker::load(&workspace, true, || false).unwrap().preview.unwrap();
+    assert_eq!(group.steps.len(), 4);
+    assert_eq!(group.parallel, 4);
+    for (index, key, value, reason) in [
+        (0, "dependsOn", json!("A"), "2 to 4"),
+        (0, "dependsOn", json!(["A", "B", "C", "D", "E"]), "2 to 4"),
+        (0, "dependsOn", json!(["A", "A"]), "Duplicate"),
+        (0, "dependsOn", json!(["A", "Build"]), "cycle"),
+        (1, "dependsOn", json!("B"), "cannot have dependencies"),
+        (2, "isWatching", json!(true), "Background"),
+        (3, "isBackground", json!(true), "Background"),
+        (4, "problemMatcher", json!("$gcc"), "problemMatcher"),
+    ] {
+        let mut document = valid.clone();
+        document["tasks"][index][key] = value;
+        write(root, document);
+        let picker = Picker::load(&workspace, true, || false).unwrap();
+        let Err(error) = picker.preview else { panic!("Accepted {key}") };
+        assert!(error.contains(reason), "{error}");
+    }
+    let mut inherited = valid;
+    inherited["dependsOrder"] = json!("parallel");
+    inherited["tasks"][0].as_object_mut().unwrap().remove("dependsOrder");
+    write(root, inherited);
+    let picker = Picker::load(&workspace, true, || false).unwrap();
+    assert!(matches!(picker.preview, Err(e) if e.contains("selected task")));
+}
+
+#[test]
 fn build_group_collects_hidden_steps_once_in_the_selected_root_and_reviews_every_argument() {
     let (_temp, mut workspace) = project();
     let first = workspace.folders[0].0.clone();
