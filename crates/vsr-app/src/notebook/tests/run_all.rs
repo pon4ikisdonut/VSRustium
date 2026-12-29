@@ -322,7 +322,10 @@ fn rejects_ambiguous_code_and_bounds_the_whole_run_before_starting() {
 fn real_run_all_when_configured() {
     let Some(python) = std::env::var_os("VSRUSTIUM_TEST_JUPYTER_PYTHON") else { return };
     let mut book = Notebook::new(json!([]));
-    let source = book.state.active_doc().unwrap().buffer.text().replace("print(x)", "print(x+1)");
+    let source = book.state.active_doc().unwrap().buffer.text().replace(
+        "print(x)",
+        r"assert str(get_ipython().history_manager.hist_file) == ':memory:'\nassert In[1]\nprint(x+1)",
+    );
     let path = book._profile.path().join("batch.ipynb");
     std::fs::write(&path, &source).unwrap();
     book.state.open_file(&path).unwrap();

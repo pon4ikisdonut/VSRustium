@@ -198,8 +198,11 @@ def execute(manager, client, command):
 def main():
     from jupyter_client import KernelManager
     manager = KernelManager(kernel_name="python3", autorestart=False)
+    # Concurrent editors must not compete for the user's IPython history DB
+    # or insert history-writer errors into cell output. Keep In[] and the
+    # execution counter available for the lifetime of this kernel.
     manager.kernel_spec.argv = [sys.executable, "-I", "-m", "ipykernel_launcher",
-                                "-f", "{connection_file}"]
+                                "--HistoryManager.hist_file=:memory:", "-f", "{connection_file}"]
     client = None
     try:
         manager.start_kernel(stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,

@@ -30,6 +30,18 @@ class BridgeTests(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, "kernel exited"):
                 bridge["execute"](self.manager, self.client, dict(id=1, source="42"))
 
+    def test_kernel_keeps_history_in_memory_even_with_an_existing_kernel_spec(self):
+        self.manager.kernel_spec.argv = ["python", "--HistoryManager.hist_file=shared.sqlite"]
+        self.manager.start_kernel.side_effect = lambda **kwargs: bridge["closed"].set()
+        fake = Mock()
+        fake.KernelManager.return_value = self.manager
+        with patch.dict(sys.modules, jupyter_client=fake):
+            bridge["main"]()
+        self.assertEqual(self.manager.kernel_spec.argv, [
+            sys.executable, "-I", "-m", "ipykernel_launcher",
+            "--HistoryManager.hist_file=:memory:", "-f", "{connection_file}",
+        ])
+
     def test_eof_during_startup_stops_kernel_without_running_cell(self):
         def wait(timeout):
             self.assertLessEqual(timeout, 0.5)
