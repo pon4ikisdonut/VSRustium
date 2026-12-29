@@ -1,5 +1,6 @@
 mod copy;
 pub(crate) mod find;
+mod links;
 pub(crate) mod navigation;
 
 use egui::{
@@ -153,6 +154,7 @@ pub(super) fn show(
     options: &mut PanelOptions,
     finding: bool,
 ) {
+    crate::state::terminal_link::poll(state, ui.ctx());
     let mut rect = ui.max_rect();
     if state.terminal_manager.is_empty() {
         let p = &state.palette;
@@ -323,6 +325,7 @@ fn grid(state: &mut VsrAppState, ui: &Ui, grid_rect: Rect, id: TerminalId, findi
 
     let mut input_error = None;
     let mut copy_text_out: Option<String> = None;
+    let mut link = None;
 
     {
         // Mouse-wheel scrollback
@@ -439,12 +442,18 @@ fn grid(state: &mut VsrAppState, ui: &Ui, grid_rect: Rect, id: TerminalId, findi
             }
         }
 
+        let badge = Rect::from_min_size(
+            pos2(grid_rect.right() - 104.0, grid_rect.top() + 6.0),
+            vec2(96.0, 18.0),
+        );
+        if !finding && !state.remote.is_mounted() && state.container_shell.is_none() {
+            if let Some(root) = tab.session.link_root() {
+                link = links::interact(ui, &resp, &snap, root, origin, vec2(cell_w, cell_h), badge);
+            }
+        }
+
         // Scrollback indicator pill when scrolled up
         if snap.scrollback_offset > 0 && !finding {
-            let badge = Rect::from_min_size(
-                pos2(grid_rect.right() - 104.0, grid_rect.top() + 6.0),
-                vec2(96.0, 18.0),
-            );
             painter.rect_filled(badge, CornerRadius::same(4), p.accent.linear_multiply(0.85));
             painter.text(
                 badge.center(),
@@ -545,6 +554,9 @@ fn grid(state: &mut VsrAppState, ui: &Ui, grid_rect: Rect, id: TerminalId, findi
     }
     if let Some(text) = copy_text_out {
         crate::actions::copy_to_clipboard(ui.ctx(), &text);
+    }
+    if let Some(target) = link {
+        target.open(state, ui.ctx(), id);
     }
 }
 

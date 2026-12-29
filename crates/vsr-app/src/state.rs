@@ -43,6 +43,7 @@ pub use debug_console::DebugConsole;
 mod rename;
 mod saving;
 pub(crate) mod split;
+pub(crate) mod terminal_link;
 mod tool_discovery;
 pub(crate) mod watches;
 
@@ -813,6 +814,7 @@ pub struct VsrAppState {
 
     // Terminal
     pub terminal_manager: TerminalManager,
+    pub(crate) terminal_link: Option<terminal_link::Pending>,
     pub(crate) task_runner: crate::tasks::Runner,
     pub terminal_focused: bool,
     pub(crate) terminal_find: Option<crate::ui::panel::terminal_find::FindBar>,
@@ -1045,6 +1047,7 @@ impl VsrAppState {
             git_blame_cache: HashMap::new(),
 
             terminal_manager: TerminalManager::new(),
+            terminal_link: None,
             task_runner: Default::default(),
             terminal_focused: false,
             terminal_find: None,

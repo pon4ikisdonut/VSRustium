@@ -180,7 +180,31 @@ fn start(state: &mut VsrAppState, choice: Profile) {
     if let Some(root) = choice.cwd {
         options = options.with_cwd(root);
     }
-    state.start_terminal(options, Some(choice.name));
+    start_shell(state, options, Some(choice.name));
+}
+
+fn start_shell(state: &mut VsrAppState, mut opts: TerminalSpawnOptions, title: Option<String>) {
+    // Neither a terminal's title nor its output establishes a local cwd.
+    // Keep commands, SSH, container routes and arbitrary profile arguments out.
+    if local(state) && opts.cwd.is_some() && opts.args.is_empty() {
+        let shell = opts.shell.get_or_insert_with(vsr_terminal::default_shell);
+        opts.local_file_links =
+            Path::new(shell).file_stem().and_then(|s| s.to_str()).is_some_and(|s| {
+                matches!(
+                    s.to_ascii_lowercase().as_str(),
+                    "sh" | "bash"
+                        | "dash"
+                        | "zsh"
+                        | "ksh"
+                        | "fish"
+                        | "nu"
+                        | "pwsh"
+                        | "powershell"
+                        | "cmd"
+                )
+            });
+    }
+    state.start_terminal(opts, title);
 }
 
 fn preference(state: &VsrAppState) -> Option<&Value> {
@@ -219,7 +243,7 @@ impl VsrAppState {
         if let Some(root) = self.active_root() {
             opts = opts.with_cwd(root.clone());
         }
-        self.start_terminal(opts, None);
+        start_shell(self, opts, None);
     }
 }
 

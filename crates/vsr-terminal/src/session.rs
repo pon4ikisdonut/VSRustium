@@ -1,9 +1,7 @@
 use std::fmt;
 use std::io::Read;
 use std::num::NonZeroU16;
-#[cfg(unix)]
-use std::path::Path;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
@@ -20,6 +18,8 @@ use crate::error::TerminalError;
 mod conpty;
 mod find;
 mod input;
+#[cfg(test)]
+mod links;
 pub use find::TerminalFind;
 
 const DEFAULT_ROWS: u16 = 24;
@@ -68,6 +68,8 @@ pub struct TerminalSpawnOptions {
     pub args: Vec<String>,
     /// Optional initial working directory.
     pub cwd: Option<PathBuf>,
+    /// Only user-created local shells opt into links rooted at the launch cwd.
+    pub local_file_links: bool,
     /// Extra environment variables (merged on top of `TERM=xterm-256color`).
     pub env: Vec<(String, String)>,
     /// Initial terminal row count.
@@ -90,6 +92,7 @@ impl Default for TerminalSpawnOptions {
             shell: None,
             args: Vec::new(),
             cwd: None,
+            local_file_links: false,
             env: Vec::new(),
             rows: DEFAULT_ROWS,
             cols: DEFAULT_COLS,
@@ -207,6 +210,12 @@ pub struct TerminalSnapshot {
     pub cols: u16,
     /// Row-major cell buffer of length `rows * cols`.
     pub cells: Vec<TerminalCell>,
+    /// Changes on output or resize. Scrolling also requires comparing the offset.
+    pub revision: u64,
+    first_continued: bool,
+    // Whether each row wraps, and whether the rendered scalar cells represent
+    // all its text (the renderer currently elides combining marks).
+    link_rows: Vec<(bool, bool)>,
     /// Cursor `(row, col)` zero-based coordinates.
     pub cursor: (u16, u16),
     pub cursor_visible: bool,
@@ -224,6 +233,32 @@ pub struct TerminalSnapshot {
 }
 
 impl TerminalSnapshot {
+    /// The complete visible logical line containing this row. Never expose a
+    /// suffix of a clipped path as a separate link.
+    #[must_use]
+    pub fn logical_rows(&self, row: u16) -> Option<std::ops::Range<u16>> {
+        if self.alternate_screen || row >= self.rows {
+            return None;
+        }
+        let mut start = row;
+        while start > 0 && self.link_rows[usize::from(start - 1)].0 {
+            start -= 1;
+        }
+        if start == 0 && self.first_continued {
+            return None;
+        }
+        for end in start..self.rows {
+            let (wrapped, exact) = self.link_rows[usize::from(end)];
+            if !exact {
+                return None;
+            }
+            if !wrapped {
+                return Some(start..end + 1);
+            }
+        }
+        None
+    }
+
     /// Returns `true` when bracketed paste mode (`CSI ? 2004 h`) is enabled.
     #[must_use]
     pub const fn bracketed_paste(&self) -> bool {
@@ -359,6 +394,7 @@ impl Screen {
 /// An active integrated terminal session backed by a real PTY and a `vt100` parser.
 pub struct TerminalSession {
     shell: String,
+    link_root: Option<PathBuf>,
     parser: Arc<Mutex<Screen>>,
     handles: Mutex<PtyHandles>,
     input: Arc<input::Queue>,
@@ -508,6 +544,7 @@ impl TerminalSession {
 
         Ok(Self {
             shell,
+            link_root: if opts.local_file_links { opts.cwd } else { None },
             parser,
             input,
             handles: Mutex::new(PtyHandles {
@@ -616,6 +653,12 @@ impl TerminalSession {
         lock_unpoisoned(&self.parser).parser.screen().alternate_screen()
     }
 
+    /// The explicitly approved local launch directory, never inferred from output.
+    #[must_use]
+    pub fn link_root(&self) -> Option<&Path> {
+        self.link_root.as_deref()
+    }
+
     /// Captures a styled grid snapshot without blocking on PTY reads.
     #[must_use]
     pub fn snapshot(&self) -> TerminalSnapshot {
@@ -630,17 +673,36 @@ impl TerminalSession {
         if let Some(find) = find {
             find.update(&mut guard);
         }
+        Self::capture(&mut guard, self.is_alive(), self.scrollback_limit)
+    }
+
+    fn capture(guard: &mut Screen, alive: bool, history_limit: usize) -> TerminalSnapshot {
+        let grid = guard.parser.screen_mut();
+        let saved = grid.scrollback();
+        let first_continued = if saved < grid.scrollback_len() {
+            grid.set_scrollback(saved + 1);
+            let continued = grid.row_wrapped(0);
+            grid.set_scrollback(saved);
+            continued
+        } else {
+            // An earlier part of the oldest line may already have expired.
+            saved == history_limit
+        };
         let screen = guard.parser.screen();
         let (rows, cols) = screen.size();
         let (rows, cols) = (rows.get(), cols.get());
         let total = usize::from(rows) * usize::from(cols);
         let mut cells = Vec::with_capacity(total);
+        let mut link_rows = Vec::with_capacity(usize::from(rows));
 
         for row in 0..rows {
+            let mut exact = true;
             for col in 0..cols {
                 if let Some(cell) = screen.cell(row, col) {
                     let contents = cell.contents();
-                    let ch = contents.chars().next().unwrap_or(' ');
+                    let mut chars = contents.chars();
+                    let ch = chars.next().unwrap_or(' ');
+                    exact &= chars.next().is_none();
                     cells.push(TerminalCell {
                         ch,
                         fg: TerminalColor::from(cell.fgcolor()),
@@ -656,18 +718,22 @@ impl TerminalSession {
                     cells.push(TerminalCell::default());
                 }
             }
+            link_rows.push((screen.row_wrapped(row), exact));
         }
 
         TerminalSnapshot {
             rows,
             cols,
             cells,
+            revision: guard.revision,
+            first_continued,
+            link_rows,
             cursor: screen.cursor_position(),
             cursor_visible: !screen.hide_cursor(),
             scrollback_offset: screen.scrollback(),
             alternate_screen: screen.alternate_screen(),
             title: guard.parser.callbacks().title.clone(),
-            alive: self.is_alive(),
+            alive,
             bracketed_paste: screen.bracketed_paste(),
             application_cursor: screen.application_cursor(),
             bell_count: guard.parser.callbacks().bells,
