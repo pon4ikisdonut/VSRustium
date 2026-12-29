@@ -194,6 +194,29 @@ enum Action {
     Stop,
 }
 
+// Two different options can otherwise be rendered as identical boxes when
+// the system has no matching font. The extension still gets the original
+// index and the filter continues to accept the original Unicode string.
+fn show_glyphs(ui: &egui::Ui, line: String, style: egui::TextStyle) -> String {
+    if line.is_ascii() {
+        return line;
+    }
+    let font = style.resolve(ui.style());
+    ui.fonts(|fonts| {
+        let missing = |c: char| !c.is_ascii() && !fonts.has_glyph(&font, c);
+        let Some(start) = line.find(missing) else { return line };
+        let mut visible = line[..start].to_owned();
+        for ch in line[start..].chars() {
+            if missing(ch) {
+                visible.extend(ch.escape_unicode());
+            } else {
+                visible.push(ch);
+            }
+        }
+        visible
+    })
+}
+
 impl Dialog {
     fn draw(&mut self, ctx: &Context) -> Option<Action> {
         let id = self.id;
@@ -216,7 +239,7 @@ impl Dialog {
             let request = &self.request;
             for value in [&request.title, &request.placeholder] {
                 if !value.is_empty() {
-                    let visible = text(value).into_owned();
+                    let visible = show_glyphs(ui, text(value).into_owned(), egui::TextStyle::Body);
                     ui.add(egui::Label::new(&visible).truncate()).on_hover_text(visible);
                 }
             }
@@ -290,13 +313,20 @@ impl Dialog {
                             line.push_str(&text(part));
                         }
                     }
+                    let line = show_glyphs(ui, line, egui::TextStyle::Button);
                     let selected = pos == self.selected;
                     let row = ui
                         .push_id(index, |ui| {
-                            ui.add_sized(
-                                [ui.available_width(), 22.],
-                                egui::SelectableLabel::new(selected, &line),
+                            let layout = egui::Layout::left_to_right(egui::Align::Center)
+                                .with_main_align(egui::Align::Min)
+                                .with_main_justify(true)
+                                .with_cross_justify(true);
+                            ui.allocate_ui_with_layout(
+                                egui::vec2(ui.available_width(), 22.),
+                                layout,
+                                |ui| ui.selectable_label(selected, &line),
                             )
+                            .inner
                         })
                         .inner
                         .on_hover_text(line);

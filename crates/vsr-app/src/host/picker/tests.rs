@@ -88,6 +88,62 @@ fn quick_pick_escapes_text_and_filters_by_original_index_in_narrow_dialog() {
 }
 
 #[test]
+fn quick_pick_disambiguates_unavailable_glyphs_without_changing_the_filter() {
+    let ctx = Context::default();
+    let mut dialog = Dialog {
+        seq: 1,
+        id: Id::new("pick-glyph-test"),
+        opened: None,
+        request: Request {
+            id: 1,
+            title: "Test".into(),
+            placeholder: String::new(),
+            descriptions: false,
+            details: false,
+            items: ["Name \u{10fffe}", "Longer name \u{10ffff}"]
+                .map(|label| Item {
+                    label: label.into(),
+                    description: String::new(),
+                    detail: String::new(),
+                })
+                .into(),
+        },
+        source: "fixture.pick".into(),
+        path: "Trusted folder".into(),
+        query: String::new(),
+        selected: 0,
+        first: true,
+        restore_filter: false,
+    };
+    let mut draw = |events| {
+        let mut action = None;
+        let output = frame(&ctx, events, |ctx| {
+            if action.is_none() {
+                action = dialog.draw(ctx);
+            }
+        });
+        (output, action)
+    };
+    draw(vec![]);
+    let (rendered, _) = draw(vec![]);
+    let rows = rendered
+        .shapes
+        .iter()
+        .filter_map(|s| {
+            let egui::Shape::Text(t) = &s.shape else { return None };
+            let label = t.galley.text();
+            label.contains(r"\u{10fff").then_some((t.pos.x, label))
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(rows.len(), 2, "{rows:?}");
+    assert_eq!(rows[0].0, rows[1].0);
+    assert!(rows[0].1.ends_with(r"\u{10fffe}"));
+    assert!(rows[1].1.ends_with(r"\u{10ffff}"));
+    draw(vec![Event::Text("\u{10ffff}".into())]);
+    assert!(matches!(draw(tap(Key::Enter)).1, Some(Action::Choose(1))));
+}
+
+#[test]
 fn quick_pick_restores_rows_and_keeps_cancel_visible_in_a_narrow_modal() {
     let ctx = Context::default();
     let mut dialog = Dialog {
