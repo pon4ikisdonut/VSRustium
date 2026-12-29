@@ -23,6 +23,38 @@ fn vertical(keycode: Key) -> Event {
 }
 
 #[test]
+fn occurrence_shortcuts_select_before_the_first_character_in_the_same_batch() -> anyhow::Result<()>
+{
+    let tmp = tempfile::tempdir()?;
+    let (mut app, ctx) = editing_app(tmp.path())?;
+    app.state.new_untitled_tab();
+    for (code, shift) in [(Key::L, true), (Key::F2, false)] {
+        let doc = app.state.active_doc_mut().unwrap();
+        let original = "x xx x\r\nx_x X x";
+        *doc = EditorDocument::from_text(doc.id, None, LanguageId::PlainText, original);
+        doc.set_cursor_position(Position::new(0, 5));
+        let mods = Modifiers {
+            command: true,
+            ctrl: !cfg!(target_os = "macos"),
+            mac_cmd: cfg!(target_os = "macos"),
+            shift,
+            ..Modifiers::NONE
+        };
+        run_batch(
+            &mut app,
+            &ctx,
+            vec![key(code, mods), key_event(code, false), Event::Text("🌊".into())],
+        );
+        let doc = app.state.active_doc_mut().unwrap();
+        assert_eq!(doc.buffer.text(), "🌊 xx 🌊\r\nx_x X 🌊");
+        assert!(doc.undo());
+        assert_eq!(doc.buffer.text(), original);
+        assert_eq!(doc.cursors.len(), 3);
+    }
+    Ok(())
+}
+
+#[test]
 fn insert_cursor_shortcuts_apply_before_text_and_undo_each_edit_once() -> anyhow::Result<()> {
     let tmp = tempfile::tempdir()?;
     let (mut app, ctx) = editing_app(tmp.path())?;

@@ -328,56 +328,6 @@ impl EditorDocument {
         self.history.break_coalesce();
     }
 
-    /// Selects the next occurrence of the primary selection (VS Code `Ctrl+D`).
-    pub fn add_next_occurrence(&mut self) -> bool {
-        let Some(last) = self.cursors.last().copied() else {
-            return false;
-        };
-        if last.is_collapsed() {
-            let (s, e) = word_range_at(&self.buffer, last.head);
-            if s < e {
-                let len = self.cursors.len();
-                self.cursors[len - 1] = Cursor::selection(s, e);
-                normalize_cursors(&mut self.cursors, &self.buffer);
-                self.history.break_coalesce();
-                return true;
-            }
-            return false;
-        }
-        let needle = last.selected_text(&self.buffer);
-        if needle.is_empty() {
-            return false;
-        }
-        let options = FindOptions {
-            query: needle,
-            case_sensitive: true,
-            whole_word: false,
-            use_regex: false,
-        };
-        let Ok(hits) = FindEngine::find_all(&self.buffer, &options) else {
-            return false;
-        };
-        // Cursors are sorted after each addition. When wrapping, skip all
-        // matches already covered at the beginning of the document.
-        let split = hits.partition_point(|hit| hit.char_start < last.end());
-        for hit in hits[split..].iter().chain(&hits[..split]) {
-            let candidate = Cursor::selection(hit.char_start, hit.char_end);
-            let i = self.cursors.partition_point(|c| c.end() < hit.char_start);
-            if self.cursors[i..]
-                .iter()
-                .take_while(|c| c.start() <= hit.char_end)
-                .any(|c| c.overlaps(&candidate))
-            {
-                continue;
-            }
-            self.cursors.push(candidate);
-            normalize_cursors(&mut self.cursors, &self.buffer);
-            self.history.break_coalesce();
-            return true;
-        }
-        false
-    }
-
     /// Returns and clears queued byte-range edits for incremental syntax reparsing.
     pub fn take_pending_syntax_edits(&mut self) -> Vec<PendingSyntaxEdit> {
         std::mem::take(&mut self.pending_syntax_edits)

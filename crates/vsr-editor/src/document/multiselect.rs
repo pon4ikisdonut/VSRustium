@@ -2,6 +2,8 @@
 use super::{normalize_cursors, Cursor, EditorDocument, Position, Result};
 use crate::error::EditorError;
 
+mod occurrences;
+
 const LIMIT: usize = 512;
 const TOO_MANY: EditorError = EditorError::LineAction("This command supports up to 512 cursors.");
 

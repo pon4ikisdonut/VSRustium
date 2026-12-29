@@ -296,6 +296,8 @@ impl KeybindingMatcher {
             ("ctrl+enter", "editor.action.insertLineAfter", Some("editorTextFocus")),
             ("ctrl+shift+enter", "editor.action.insertLineBefore", Some("editorTextFocus")),
             ("ctrl+d", "editor.action.addSelectionToNextFindMatch", Some("editorTextFocus")),
+            (selection_keys::ALL, "editor.action.selectHighlights", Some("editorTextFocus")),
+            (selection_keys::CHANGE_ALL, "editor.action.changeAll", Some("editorTextFocus")),
             ("ctrl+space", "editor.action.triggerSuggest", Some("editorTextFocus")),
             ("ctrl+shift+space", "editor.action.triggerSignatureHelp", Some("editorTextFocus")),
             ("ctrl+.", "editor.action.quickFix", Some("editorTextFocus")),

@@ -98,6 +98,8 @@ pub mod selection_keys {
     pub const COPY_DOWN: &str =
         if cfg!(target_os = "linux") { "Ctrl+Shift+Alt+Down" } else { "Shift+Alt+Down" };
     pub const ENDS: &str = "Shift+Alt+I";
+    pub const ALL: &str = if cfg!(target_os = "macos") { "Cmd+Shift+L" } else { "Ctrl+Shift+L" };
+    pub const CHANGE_ALL: &str = if cfg!(target_os = "macos") { "Cmd+F2" } else { "Ctrl+F2" };
 }
 
 /// Returns the built-in VS Code-compatible command registry.
@@ -368,6 +370,18 @@ pub fn builtin_commands() -> Vec<CommandDescriptor> {
             "Add Selection To Next Find Match",
             Some("Selection"),
             Some("Ctrl+D")
+        ),
+        cmd!(
+            "editor.action.selectHighlights",
+            "Select All Occurrences of Find Match",
+            Some("Selection"),
+            Some(selection_keys::ALL)
+        ),
+        cmd!(
+            "editor.action.changeAll",
+            "Change All Occurrences",
+            Some("Selection"),
+            Some(selection_keys::CHANGE_ALL)
         ),
         cmd!("editor.action.transformToUppercase", "Transform to Uppercase", None, None),
         cmd!("editor.action.transformToLowercase", "Transform to Lowercase", None, None),

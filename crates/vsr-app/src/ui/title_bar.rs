@@ -143,6 +143,11 @@ const MENUS: &[(&str, Key, &[Item])] = &[
                 selection_keys::ENDS,
             ),
             Command("Add Next Occurrence", "editor.action.addSelectionToNextFindMatch", "Ctrl+D"),
+            Command(
+                "Select All Occurrences",
+                "editor.action.selectHighlights",
+                selection_keys::ALL,
+            ),
         ],
     ),
     (

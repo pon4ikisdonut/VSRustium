@@ -410,11 +410,6 @@ pub fn execute_command(state: &mut VsrAppState, ctx: &Context, command_id: &str)
                 doc.transform_case(vsr_editor::CaseTransform::Lower);
             }
         }
-        "editor.action.addSelectionToNextFindMatch" => {
-            if let Some(doc) = state.active_doc_mut() {
-                doc.add_next_occurrence();
-            }
-        }
         "editor.action.triggerSuggest" => {
             if let Some(doc) = state.active_doc() {
                 if let Some(path) = &doc.path {
@@ -518,22 +513,31 @@ pub fn execute_command(state: &mut VsrAppState, ctx: &Context, command_id: &str)
                 state.reveal_target = Some((doc.id, doc.version, doc.cursor_position()));
             }
         }
-        "editor.action.insertCursorAbove"
+        "editor.action.addSelectionToNextFindMatch"
+        | "editor.action.selectHighlights"
+        | "editor.action.changeAll"
+        | "editor.action.insertCursorAbove"
         | "editor.action.insertCursorBelow"
         | "editor.action.insertCursorAtEndOfEachLineSelected" => {
             let Some(doc) = state.active_doc_mut() else { return };
             let above = command_id == "editor.action.insertCursorAbove";
-            let result = if command_id == "editor.action.insertCursorAtEndOfEachLineSelected" {
-                doc.add_cursors_to_line_ends()
-            } else {
-                doc.add_vertical_cursors(above)
+            let original = doc.primary_cursor();
+            let result = match command_id {
+                "editor.action.addSelectionToNextFindMatch" => doc.try_add_next_occurrence(),
+                "editor.action.selectHighlights" | "editor.action.changeAll" => {
+                    doc.select_all_occurrences()
+                }
+                "editor.action.insertCursorAtEndOfEachLineSelected" => {
+                    doc.add_cursors_to_line_ends()
+                }
+                _ => doc.add_vertical_cursors(above),
             };
             match result {
                 Ok(true) => {
-                    let cursor = if above {
-                        doc.primary_cursor()
-                    } else {
-                        doc.cursors.last().copied().unwrap_or_default()
+                    let cursor = match command_id {
+                        "editor.action.selectHighlights" | "editor.action.changeAll" => original,
+                        "editor.action.insertCursorAbove" => doc.primary_cursor(),
+                        _ => doc.cursors.last().copied().unwrap_or_default(),
                     };
                     state.reveal_target =
                         Some((doc.id, doc.version, cursor.head_position(&doc.buffer)));
