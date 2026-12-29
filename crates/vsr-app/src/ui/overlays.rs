@@ -7,6 +7,7 @@ use egui::{Align2, Context, CornerRadius, Key, RichText, ScrollArea, Stroke, Ui}
 use vsr_core::NotificationLevel;
 
 use crate::state::{CodeActionOutcome, Overlay, RenamePickerPhase, VsrAppState};
+use crate::ui::review::text as review_text;
 
 pub(crate) fn cancel_theme_preview(state: &mut VsrAppState) {
     if let Some(original) = state.theme_before_preview.take() {
@@ -344,7 +345,7 @@ fn show_confirm_delete(
     palette_window(ctx, &p, "confirm_delete", 400.0, |ui| {
         let kind = if is_dir { "folder" } else { "file" };
         ui.label(RichText::new(format!("Delete {kind}?")).size(13.0).strong());
-        ui.label(RichText::new(path.to_string_lossy()).size(11.5).color(p.muted_fg));
+        ui.label(RichText::new(review_text(&path.to_string_lossy())).size(11.5).color(p.muted_fg));
         ui.add_space(8.0);
         ui.horizontal(|ui| {
             if ui.button("Delete").clicked() {
@@ -795,7 +796,7 @@ fn show_rename_picker(state: &mut VsrAppState, ctx: &Context) {
                     ui.label(
                         RichText::new(format!(
                             "Computing rename preview for '{}'…",
-                            picker.new_name
+                            review_text(&picker.new_name)
                         ))
                         .size(12.0)
                         .color(p.muted_fg),
@@ -804,10 +805,13 @@ fn show_rename_picker(state: &mut VsrAppState, ctx: &Context) {
             }
             RenamePickerPhase::Preview => {
                 ui.label(
-                    RichText::new(format!("Preview rename to '{}':", picker.new_name))
-                        .size(12.0)
-                        .strong()
-                        .color(p.foreground),
+                    RichText::new(format!(
+                        "Preview rename to '{}':",
+                        review_text(&picker.new_name)
+                    ))
+                    .size(12.0)
+                    .strong()
+                    .color(p.foreground),
                 );
                 ui.add_space(4.0);
                 if let Some(edit) = &picker.edit {
@@ -819,7 +823,7 @@ fn show_rename_picker(state: &mut VsrAppState, ctx: &Context) {
                                 .map(|n| n.to_string_lossy().into_owned())
                                 .unwrap_or_else(|| doc.path.display().to_string());
                             ui.label(
-                                RichText::new(format!("  {file_name}:"))
+                                RichText::new(format!("  {}:", review_text(&file_name)))
                                     .size(11.5)
                                     .monospace()
                                     .color(p.accent),
@@ -829,8 +833,8 @@ fn show_rename_picker(state: &mut VsrAppState, ctx: &Context) {
                                     RichText::new(format!(
                                         "    line {}: replace '{}' with '{}'",
                                         edit_item.range.start.line.saturating_add(1),
-                                        old_text,
-                                        edit_item.new_text
+                                        review_text(old_text),
+                                        review_text(&edit_item.new_text)
                                     ))
                                     .size(10.5)
                                     .monospace()
@@ -851,7 +855,7 @@ fn show_rename_picker(state: &mut VsrAppState, ctx: &Context) {
                 });
                 if let Some(err) = &picker.error {
                     ui.add_space(4.0);
-                    ui.colored_label(p.error_fg, err);
+                    ui.colored_label(p.error_fg, review_text(err).into_owned());
                 }
             }
         }
@@ -998,6 +1002,81 @@ mod tests {
     use super::*;
     use vsr_core::{Position, Range};
     use vsr_lsp::LspDocumentSymbol;
+
+    #[test]
+    fn review_escapes_paths_and_lsp_edits_without_changing_the_confirmed_operation() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let paths = vsr_core::AppPaths::from_root_dirs(
+            root.join("config"),
+            root.join("data"),
+            root.join("cache"),
+        );
+        let mut state =
+            VsrAppState::new_with_paths(None, crate::LogBuffer::default(), paths).unwrap();
+        let ctx = egui::Context::default();
+        crate::fonts::install_fonts(&ctx, None);
+        ctx.style_mut(|style| style.animation_time = 0.);
+        let labels = |state: &mut VsrAppState| {
+            let frame = |state: &mut VsrAppState| {
+                ctx.run(egui::RawInput::default(), |ctx| show(state, ctx))
+            };
+            let _ = frame(state);
+            let output = frame(state);
+            output
+                .shapes
+                .iter()
+                .filter_map(|s| match &s.shape {
+                    egui::Shape::Text(t) => Some(t.galley.text()),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
+        let path = root.join("имя\u{202e}.txt");
+        let old = "a\u{2067}b";
+        let new = "с\u{200f}д\n雪";
+        std::fs::write(&path, old).unwrap();
+        state.overlay = Overlay::ConfirmDelete { path: path.clone(), is_dir: false };
+        let shown = labels(&mut state);
+        assert!(shown.contains(r"имя\u{202e}.txt") && !shown.contains('\u{202e}'), "{shown}");
+        assert_eq!(state.overlay, Overlay::ConfirmDelete { path: path.clone(), is_dir: false });
+        state.overlay = Overlay::None;
+
+        state.open_file(&path).unwrap();
+        let doc = state.active_doc().unwrap();
+        let path = doc.path.clone().unwrap();
+        let edit =
+            vsr_core::TextEdit::new(Range::new(Position::new(0, 0), Position::new(0, 3)), new);
+        let changes = [(vsr_lsp::path_to_file_uri(&path), vec![edit])].into();
+        let plan = state
+            .validate_workspace_edit(
+                &vsr_lsp::LspWorkspaceEdit { changes },
+                &[(path.clone(), doc.version)].into(),
+            )
+            .unwrap();
+        let name = "λ\u{061c}new";
+        state.rename_picker = Some(crate::state::RenamePickerState {
+            path: path.clone(),
+            document_version: doc.version,
+            new_name: name.into(),
+            request_id: None,
+            phase: RenamePickerPhase::Preview,
+            edit: Some(plan),
+            error: None,
+        });
+        let shown = labels(&mut state);
+        for expected in [r"λ\u{61c}new", r"имя\u{202e}.txt", r"a\u{2067}b", r"с\u{200f}д\u{a}雪"]
+        {
+            assert!(shown.contains(expected), "{shown}");
+        }
+        assert!(!shown.contains(['\u{061c}', '\u{202e}', '\u{2067}', '\u{200f}']));
+        assert_eq!(state.rename_picker.as_ref().unwrap().new_name, name);
+        assert_eq!(state.active_doc().unwrap().buffer.text(), old);
+        state.apply_rename().unwrap();
+        assert_eq!(state.active_doc().unwrap().buffer.text(), new);
+        assert_eq!(std::fs::read_to_string(path).unwrap(), old);
+    }
 
     #[test]
     fn save_all_handles_mixed_documents_without_closing_or_losing_focus() {

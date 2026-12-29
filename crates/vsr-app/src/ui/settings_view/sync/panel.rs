@@ -1,9 +1,9 @@
 use super::{Direction, Document, Review, VsrAppState, KEYS};
 use crate::tasks::variables::command_path;
+use crate::ui::review::text as review_text;
 use crate::ui::settings_view::catalog::SETTINGS;
 use egui::{Button, Label, RichText, ScrollArea, Ui};
 use serde_json::Value;
-use std::borrow::Cow;
 use std::path::Path;
 
 pub(in crate::ui::settings_view) enum Outcome {
@@ -49,7 +49,7 @@ impl Panel {
             "Choose a file in a folder you sync yourself. VSRustium copies the selected \
              editor preferences only when you confirm. It does not connect to a cloud service.",
         );
-        let profile = state.paths.profile_name();
+        let profile = review_text(&state.paths.profile_name()).into_owned();
         ui.add(Label::new(format!("User · {profile} · {}", path_label(&doc.path))).wrap());
         ui.weak("Workspace and folder overrides stay in effect.");
         ui.horizontal_wrapped(|ui| {
@@ -60,7 +60,7 @@ impl Panel {
             }
         });
         if let Some(error) = &self.error {
-            ui.colored_label(state.palette.error_fg, error);
+            ui.colored_label(state.palette.error_fg, review_text(error).into_owned());
         }
         let Some(review) = &mut self.review else {
             ui.weak(
@@ -170,12 +170,23 @@ impl Review {
 
 fn display(value: Option<&Value>) -> String {
     match value {
-        Some(Value::String(text)) => text.clone(),
-        Some(value) => value.to_string(),
+        Some(Value::String(text)) => review_text(text).into_owned(),
+        Some(value) => review_text(&value.to_string()).into_owned(),
         None => "not set".into(),
     }
 }
 
-fn path_label(path: &Path) -> Cow<'_, str> {
-    command_path(path).unwrap_or_else(|_| path.to_string_lossy())
+fn path_label(path: &Path) -> String {
+    let path = command_path(path).unwrap_or_else(|_| path.to_string_lossy());
+    review_text(&path).into_owned()
+}
+
+#[test]
+fn sync_review_escapes_parent_folders_and_values_for_display_only() {
+    let path = Path::new("Мои\u{202e} файлы/demo.json");
+    let value = Value::String("雪\u{2069}\r\nλ".into());
+    assert_eq!(path_label(path), r"Мои\u{202e} файлы/demo.json");
+    assert_eq!(display(Some(&value)), r"雪\u{2069}\u{d}\u{a}λ");
+    assert_eq!(command_path(path).unwrap(), "Мои\u{202e} файлы/demo.json");
+    assert_eq!(value.as_str(), Some("雪\u{2069}\r\nλ"));
 }

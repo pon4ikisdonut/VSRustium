@@ -1,5 +1,6 @@
 use super::{controls, explorer_button, section, ThemePalette, VsrAppState, ROW};
 use crate::state::{breakpoints::Mode, TabContent};
+use crate::ui::review::text as review_text;
 use egui::{Button, ComboBox, Key, RichText, TextEdit, Ui, UiBuilder};
 use vsr_core::NotificationLevel;
 use vsr_editor::document::{Breakpoint, Breakpoints};
@@ -10,11 +11,11 @@ pub(super) fn editor(state: &mut VsrAppState, ui: &mut Ui, p: &ThemePalette) {
     let mut cancel = false;
     egui::Frame::new().inner_margin(egui::Margin::symmetric(10, 4)).show(ui, |ui| {
         ui.spacing_mut().item_spacing.y = 4.;
-        let title = format!("Line {} · {}", draft.line + 1, draft.name);
+        let title = format!("Line {} · {}", draft.line + 1, review_text(&draft.name));
         let tooltip = draft
             .path
             .as_ref()
-            .map(|path| path.display().to_string())
+            .map(|path| review_text(&path.to_string_lossy()).into_owned())
             .unwrap_or_else(|| "Save the file to send this breakpoint to an adapter.".into());
         ui.add(egui::Label::new(RichText::new(title).strong()).truncate()).on_hover_text(tooltip);
         let previous = draft.mode;
@@ -57,9 +58,9 @@ pub(super) fn editor(state: &mut VsrAppState, ui: &mut Ui, p: &ThemePalette) {
                     .max_height(110.)
                     .show(ui, |ui| {
                         if let Some(path) = &draft.path {
-                            ui.add(egui::Label::new(path.display().to_string()).wrap());
+                            ui.add(egui::Label::new(review_text(&path.to_string_lossy()).into_owned()).wrap());
                         }
-                        ui.add(egui::Label::new(RichText::new(&draft.text).monospace()).wrap());
+                        ui.add(egui::Label::new(RichText::new(review_text(&draft.text)).monospace()).wrap());
                     });
             }
         }
@@ -357,5 +358,17 @@ mod tests {
         click(&mut state, "×");
         assert!(state.debug.breakpoints.draft.is_none());
         assert!(state.active_doc().unwrap().breakpoints.is_empty());
+
+        let expression = "x\u{200f} == 2";
+        let pending = Breakpoint::PendingCondition(expression.into());
+        state.active_doc_mut().unwrap().breakpoints.set(0, pending.clone());
+        click(&mut state, "Edit");
+        let preview = frame(&mut state, Vec::new());
+        assert!(preview.shapes.iter().any(|s| {
+            matches!(&s.shape, egui::Shape::Text(t) if t.galley.text() == r"x\u{200f} == 2")
+        }));
+        assert_eq!(state.debug.breakpoints.draft.as_ref().unwrap().text, expression);
+        click(&mut state, "Cancel");
+        assert_eq!(state.active_doc().unwrap().breakpoints.get(0), Some(&pending));
     }
 }

@@ -12,6 +12,7 @@ use super::{
 use crate::launch::Selection;
 use crate::state::PanelTab;
 use crate::theme::ThemePalette;
+use crate::ui::review::text as review_text;
 
 pub(super) fn show_debug(state: &mut VsrAppState, ui: &mut Ui) {
     let p = state.palette.clone();
@@ -167,10 +168,12 @@ fn launch_review(state: &mut VsrAppState, ui: &mut Ui, p: &ThemePalette) {
             ui.spacing_mut().item_spacing.y = 5.0;
             ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Wrap);
             ui.strong("Review launch");
-            ui.label(RichText::new(&config.name).color(p.side_bar_fg));
-            ui.label(RichText::new(source.display().to_string()).size(12.0).color(p.muted_fg));
+            ui.label(RichText::new(review_text(&config.name)).color(p.side_bar_fg));
+            ui.label(
+                RichText::new(review_text(&source.to_string_lossy())).size(12.0).color(p.muted_fg),
+            );
             for (label, value) in [
-                ("Adapter", adapter.command.to_owned()),
+                ("Adapter", review_text(adapter.command).into_owned()),
                 ("Program", format!("{:?}", config.program)),
                 (
                     "Working directory",

@@ -1,5 +1,6 @@
 //! Stash operations use a pinned worktree, bounded binary records and no shell.
 //! Never select an entry by a moving reflog number when applying it.
+pub(crate) use crate::ui::review::visible;
 use anyhow::{bail, ensure, Context as _, Result};
 use std::path::{Path, PathBuf};
 use std::process::{ExitStatus, Stdio};
@@ -64,21 +65,6 @@ fn identity(path: &Path) -> Result<Identity> {
         let time = meta.created()?.duration_since(std::time::UNIX_EPOCH)?;
         Ok(Identity(time.as_secs(), u64::from(time.subsec_nanos())))
     }
-}
-
-pub(crate) fn visible(s: &str, max: usize) -> String {
-    let mut chars = s.chars();
-    let mut text: String = chars.by_ref().take(max).map(|ch| {
-        if ch.is_control() || matches!(ch, '\u{061c}' | '\u{200e}'..='\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2066}'..='\u{2069}') {
-            '�'
-        } else {
-            ch
-        }
-    }).collect();
-    if chars.next().is_some() {
-        text.push('…');
-    }
-    text
 }
 
 pub(crate) fn oid(value: &str) -> bool {

@@ -39,7 +39,7 @@ pub(in crate::ui) fn confirmation_modal(
     let dialog = egui::Modal::new(id).show(ctx, |ui| {
         ui.set_width((ui.ctx().screen_rect().width() - 70.0).clamp(170.0, 360.0));
         ui.add_space(8.0);
-        ui.label(RichText::new(message).size(14.0).color(p.foreground));
+        ui.label(RichText::new(crate::ui::review::text(message)).size(14.0).color(p.foreground));
         ui.add_space(14.0);
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             if ui.button("Cancel").clicked() {
@@ -219,18 +219,22 @@ mod tests {
         crate::fonts::install_fonts(&ctx, None);
         let mut app = VsrAppState::new(None, crate::LogBuffer::default()).expect("app");
         app.active_view = ActivityView::Search;
-        app.search.query = "before".into();
+        app.search.query = "before\u{202e}".into();
         app.search.replace_text = "after".into();
         app.search.show_replace = true;
         app.search.replace_preview.push(vsr_workspace::ReplacePreview {
             path: "sample.txt".into(),
             line: 1,
-            old_line: "before".into(),
+            old_line: "before\u{202e}".into(),
             new_line: "after".into(),
             replacement_count: 1,
         });
         click(&ctx, &mut app, pos2(146.0, 83.0));
         assert!(ctx.memory(|m| m.top_modal_layer().is_some()));
+        assert!(frame(&ctx, &mut app, vec![]).shapes.iter().any(|s| {
+            matches!(&s.shape, egui::Shape::Text(t) if t.galley.text().contains(r"before\u{202e}"))
+        }));
+        assert_eq!(app.search.query, "before\u{202e}");
         assert!(!app.search.replace_apply_running);
         assert!(app.search.replace_error.is_none());
     }
