@@ -1,37 +1,10 @@
 //! Use the same folder labels and ranking for open editors and the file index.
 use super::{matches, Action, Item, Position, VsrAppState};
-use std::collections::{HashMap, HashSet};
-use std::path::Path;
-
-struct Paths<'a> {
-    root: &'a Path,
-    names: HashMap<&'a Path, &'a str>,
-}
-
-impl<'a> Paths<'a> {
-    fn new(state: &'a VsrAppState) -> Self {
-        let root = state.workspace_root.as_deref().unwrap_or(Path::new(""));
-        let mut names = HashMap::new();
-        if state.folders.len() > 1 {
-            for (dir, label) in &state.folders {
-                names.insert(dir.as_path(), label.as_str());
-            }
-        }
-        Self { root, names }
-    }
-
-    fn display(&self, path: &Path) -> String {
-        if !self.names.is_empty() {
-            for parent in path.ancestors().skip(1) {
-                if let Some(name) = self.names.get(parent) {
-                    let rel = path.strip_prefix(parent).unwrap_or(path);
-                    return format!("{name}/{}", rel.to_string_lossy().replace('\\', "/"));
-                }
-            }
-        }
-        path.strip_prefix(self.root).unwrap_or(path).to_string_lossy().replace('\\', "/")
-    }
-}
+use crate::state::{
+    quick_open::{Paths, Query},
+    Overlay,
+};
+use std::collections::HashSet;
 
 // Stable ordering breaks ties in favour of open editors, as before. An exact
 // basename or folder-qualified path always precedes a fuzzy tab match.
@@ -54,17 +27,26 @@ pub(super) fn items(
     filter: &str,
     location: Option<Position>,
     editors_only: bool,
-) -> Vec<Item> {
+) -> Result<Option<Vec<Item>>, &'static str> {
+    let scope = match &state.overlay {
+        Overlay::QuickOpenFolder(dir) => Some(dir.clone()),
+        _ => None,
+    };
     let paths = Paths::new(state);
     let mut ranked = Vec::new();
     let mut open = HashSet::new();
     let needle = filter.replace('\\', "/");
     for tab in &state.tabs {
+        if let Some(dir) = &scope {
+            if !tab.file_path().is_some_and(|p| p.starts_with(dir)) {
+                continue;
+            }
+        }
         let title = tab.title();
         let display = tab
             .file_path()
             .map(|path| {
-                open.insert(path);
+                open.insert(path.to_owned());
                 paths.display(path)
             })
             .unwrap_or_default();
@@ -88,35 +70,34 @@ pub(super) fn items(
         ranked.push((order, item));
     }
     if !editors_only {
-        let index = if filter.is_empty() {
-            &state.file_index[..state.file_index.len().min(100)]
-        } else {
-            &state.file_index
+        let request = Query { paths, open, scope, needle: needle.clone() };
+        let Some(files) = state.file_ranking.rank(state, request)? else {
+            // Do not let an open fuzzy match take Enter while the exact file
+            // could still be on its way from the worker.
+            return Ok(None);
         };
-        let files =
-            vsr_workspace::search::fuzzy_filter_files_by(index, &needle, 100, |p| paths.display(p));
-        for file in files {
-            if open.contains(file.path.as_path()) {
-                continue;
-            }
+        for file in files.iter() {
             let (folder, name) =
                 file.relative_path.rsplit_once('/').unwrap_or(("", &file.relative_path));
             let order =
                 if filter.is_empty() { 2 } else { rank(&file.relative_path, name, &needle) };
-            let mut item = Item::new(name.to_owned(), Action::File(file.path, location));
+            let mut item = Item::new(name.to_owned(), Action::File(file.path.clone(), location));
             item.detail = folder.to_owned();
             ranked.push((order, item));
         }
     }
     ranked.sort_by_key(|(order, _)| *order);
-    ranked.into_iter().map(|(_, item)| item).collect()
+    Ok(Some(ranked.into_iter().map(|(_, item)| item).collect()))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::state::Overlay;
-    use std::{fs, path::PathBuf};
+    use std::{
+        fs,
+        path::{Path, PathBuf},
+    };
 
     #[test]
     fn exact_names_and_named_roots_take_priority_over_an_open_fuzzy_match() -> anyhow::Result<()> {
@@ -140,7 +121,7 @@ mod tests {
         }
         state.workspace_root = Some(first.clone());
         state.folders = vec![(first, "Local".to_owned()), (second, "Документы".to_owned())];
-        state.file_index = vec![sibling.clone(), fuzzy.clone(), target.clone()];
+        state.file_index = vec![sibling.clone(), fuzzy.clone(), target.clone()].into();
         let open = state.open_file(&fuzzy).unwrap();
         state.overlay = Overlay::QuickOpen;
         let found = super::super::results(&state, "other.txt:2:4");

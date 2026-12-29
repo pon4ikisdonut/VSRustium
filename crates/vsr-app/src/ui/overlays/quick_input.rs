@@ -151,11 +151,39 @@ struct Results<'a> {
     items: Vec<Item>,
     filter: &'a str,
     empty: String,
+    waiting: bool,
+}
+
+fn file_results<'a>(state: &VsrAppState, query: &'a str, editors: bool) -> Results<'a> {
+    let (name, location) = split_location(query);
+    let filter = name.trim();
+    let mut out = Results {
+        items: Vec::new(),
+        filter,
+        empty: if editors { "No matching editors." } else { "No matching files." }.into(),
+        waiting: false,
+    };
+    match files::items(state, filter, location, editors) {
+        Ok(Some(items)) => out.items = items,
+        Ok(None) => {
+            out.waiting = true;
+            out.empty = "Searching files…".into();
+        }
+        Err(message) => out.empty = message.into(),
+    }
+    out
 }
 
 fn results<'a>(state: &VsrAppState, query: &'a str) -> Results<'a> {
-    let mut out =
-        Results { items: Vec::new(), filter: query.trim(), empty: "No matching results.".into() };
+    if matches!(state.overlay, Overlay::QuickOpenFolder(_)) {
+        return file_results(state, query, false);
+    }
+    let mut out = Results {
+        items: Vec::new(),
+        filter: query.trim(),
+        empty: "No matching results.".into(),
+        waiting: false,
+    };
     if state.overlay == Overlay::RecentFolders {
         out.empty = "No matching recent folders.".into();
         for entry in state.recent_workspaces.entries() {
@@ -330,11 +358,7 @@ fn results<'a>(state: &VsrAppState, query: &'a str) -> Results<'a> {
         }
     } else {
         let editors = query.strip_prefix("edt ");
-        let (name, location) = split_location(editors.unwrap_or(query));
-        out.filter = name.trim();
-        out.empty =
-            if editors.is_some() { "No matching editors." } else { "No matching files." }.into();
-        out.items = files::items(state, out.filter, location, editors.is_some());
+        return file_results(state, editors.unwrap_or(query), editors.is_some());
     }
     out
 }
@@ -388,12 +412,16 @@ pub(super) fn show(state: &mut VsrAppState, ctx: &Context) {
     }
     let fresh = first || direct;
     if fresh {
+        state.file_ranking.clear();
         egui::text_edit::TextEditState::default().store(ctx, field_id);
     }
     let screen = ctx.screen_rect();
     let width = (screen.width() - 16.).clamp(36., 600.);
     let top = screen.top() + 36_f32.min(screen.height() * 0.1);
-    let height = (screen.bottom() - top - FIELD - 24.).min(screen.height() * 0.4).max(ROW);
+    let scoped = matches!(state.overlay, Overlay::QuickOpenFolder(_));
+    let scope_height = if scoped { ROW } else { 0. };
+    let height =
+        (screen.bottom() - top - FIELD - 24. - scope_height).min(screen.height() * 0.4).max(ROW);
     let p = state.palette.clone();
     let color = |key: &str, fallback| {
         state.theme.raw_colors.get(key).map_or(fallback, |hex| hex_to_color32(hex, fallback))
@@ -415,7 +443,7 @@ pub(super) fn show(state: &mut VsrAppState, ctx: &Context) {
         .movable(false)
         .fade_in(false)
         .fixed_pos(pos2((screen.center().x - width * 0.5).round(), top))
-        .default_size(vec2(width, height + FIELD + 16.))
+        .default_size(vec2(width, height + FIELD + 16. + scope_height))
         .show(ctx, |ui| {
             ui.set_width(width);
             ui.spacing_mut().item_spacing = egui::Vec2::ZERO;
@@ -432,6 +460,39 @@ pub(super) fn show(state: &mut VsrAppState, ctx: &Context) {
                 .show(ui, |ui| {
                     let inner = width - 12.;
                     ui.set_width(inner);
+                    let mut unscoped = false;
+                    if let Overlay::QuickOpenFolder(dir) = &state.overlay {
+                        let label = crate::state::quick_open::Paths::new(state).display(dir);
+                        let label = if label.is_empty() {
+                            dir.file_name()
+                                .unwrap_or(dir.as_os_str())
+                                .to_string_lossy()
+                                .into_owned()
+                        } else {
+                            label
+                        };
+                        ui.horizontal(|ui| {
+                            ui.set_height(ROW);
+                            ui.spacing_mut().item_spacing.x = 6.;
+                            unscoped = ui
+                                .small_button("All files")
+                                .on_hover_text(
+                                    "Search across the workspace (Backspace in an empty field)",
+                                )
+                                .clicked();
+                            ui.add(
+                                egui::Label::new(egui::RichText::new(label).color(p.muted_fg))
+                                    .truncate(),
+                            )
+                            .on_hover_text(dir.to_string_lossy());
+                        });
+                        unscoped |= state.overlay_query.is_empty()
+                            && ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Backspace));
+                    }
+                    if unscoped {
+                        crate::actions::open_overlay(state, Overlay::QuickOpen);
+                        state.file_ranking.clear();
+                    }
                     let (field, _) = ui.allocate_exact_size(vec2(inner, FIELD), Sense::hover());
                     ui.painter().rect(
                         field,
@@ -446,6 +507,8 @@ pub(super) fn show(state: &mut VsrAppState, ctx: &Context) {
                         "Open Recent Folder"
                     } else if is_branch {
                         "Create or switch to a local branch"
+                    } else if scoped && !unscoped {
+                        "Search in this folder (file:line:column)"
                     } else {
                         "Search files by name (use : for line, @ for symbols, > for commands)"
                     };
@@ -465,7 +528,7 @@ pub(super) fn show(state: &mut VsrAppState, ctx: &Context) {
                             .desired_width(f32::INFINITY)
                             .hint_text(hint),
                     );
-                    if !is_theme && !is_branch && !recent {
+                    if !is_theme && !is_branch && !recent && !scoped {
                         state.overlay = match state.overlay_query.chars().next() {
                             Some('>') => Overlay::CommandPalette,
                             Some(':') => Overlay::GoToLine,
@@ -480,7 +543,8 @@ pub(super) fn show(state: &mut VsrAppState, ctx: &Context) {
                         }
                     }
                     let mut data = results(state, &state.overlay_query);
-                    let reset = fresh || edit.changed();
+                    let reset = fresh || edit.changed() || unscoped;
+                    let enter = state.file_ranking.submit(enter, data.waiting, reset);
                     if reset {
                         state.overlay_selected_idx = if is_theme && data.filter.is_empty() {
                             data.items
@@ -636,6 +700,7 @@ pub(super) fn show(state: &mut VsrAppState, ctx: &Context) {
         }
     }
     if cancel || chosen.is_some() {
+        state.file_ranking.clear();
         super::cancel_theme_preview(state);
         release_focus(ctx);
         state.document_symbol_picker = None;
@@ -820,6 +885,74 @@ mod tests {
         frame(&mut state, vec![Event::Text(">Close All Editors".into())]);
         frame(&mut state, vec![key(Key::Enter)]);
         assert_eq!(state.overlay, Overlay::ConfirmCloseTab { tab_id, remaining: Vec::new() });
+    }
+
+    #[test]
+    fn folder_picker_uses_the_physical_scope_and_never_treats_files_as_commands(
+    ) -> anyhow::Result<()> {
+        let temp = tempfile::tempdir()?;
+        let root = temp.path().canonicalize()?;
+        let ctx = Context::default();
+        crate::fonts::install_fonts(&ctx, None);
+        let mut state = VsrAppState::new_with_paths(
+            None,
+            crate::LogBuffer::default(),
+            vsr_core::AppPaths::from_root_dirs(
+                root.join("config"),
+                root.join("data"),
+                root.join("cache"),
+            ),
+        )?;
+        let a = root.join("one");
+        let b = root.join("two");
+        let scope = b.join("@shared");
+        let other = a.join("@shared").join("@notes.rs");
+        let exact = scope.join("@notes.rs");
+        for path in [&other, &exact] {
+            std::fs::create_dir_all(path.parent().unwrap())?;
+            std::fs::write(path, "one\ntwo\n")?;
+        }
+        state.workspace_root = Some(a.clone());
+        state.folders = vec![(a, "Same".into()), (b, "Same".into())];
+        let old = state.open_file(&other).unwrap();
+        state.active_doc_mut().unwrap().insert_text("unsaved ");
+        state.new_untitled_tab();
+        state.file_index = vec![other.clone(), exact.clone()].into();
+        let frame = |state: &mut VsrAppState, events| {
+            let input = RawInput {
+                screen_rect: Some(Rect::from_min_size(pos2(0., 0.), vec2(260., 210.))),
+                events,
+                ..Default::default()
+            };
+            let _ = ctx.run(input, |ctx| super::super::show(state, ctx));
+        };
+        crate::actions::open_overlay(&mut state, Overlay::QuickOpenFolder(scope.clone()));
+        frame(&mut state, vec![]);
+        assert_eq!(results(&state, "").items.len(), 1);
+        frame(&mut state, vec![Event::Text("@notes.rs:2:2".into())]);
+        assert_eq!(state.overlay, Overlay::QuickOpenFolder(scope.clone()));
+        assert!(state.document_symbol_picker.is_none());
+        let selected = results(&state, &state.overlay_query);
+        assert_eq!(selected.items.len(), 1);
+        assert_eq!(selected.items[0].detail, "Same/@shared");
+        frame(&mut state, vec![key(Key::Enter)]);
+        assert_eq!(state.overlay, Overlay::None);
+        let doc = state.active_doc().unwrap();
+        assert_eq!(doc.path.as_deref(), Some(exact.as_path()));
+        assert_eq!(doc.cursor_position(), Position::new(1, 1));
+        assert!(state.tabs.iter().find(|t| t.id == old).unwrap().is_dirty());
+        crate::actions::open_overlay(&mut state, Overlay::QuickOpenFolder(scope.clone()));
+        frame(&mut state, vec![]);
+        frame(&mut state, vec![Event::Text(">Close All Editors".into()), key(Key::Enter)]);
+        assert_eq!(state.overlay, Overlay::QuickOpenFolder(scope.clone()));
+        frame(&mut state, vec![key(Key::Escape)]);
+        assert_eq!(state.overlay, Overlay::None);
+        crate::actions::open_overlay(&mut state, Overlay::QuickOpenFolder(scope));
+        frame(&mut state, vec![]);
+        frame(&mut state, vec![key(Key::Backspace)]);
+        assert_eq!(state.overlay, Overlay::QuickOpen);
+        assert_eq!(results(&state, "notes.rs").items.len(), 2);
+        Ok(())
     }
 
     #[test]

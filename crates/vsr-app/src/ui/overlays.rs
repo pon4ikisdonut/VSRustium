@@ -17,6 +17,9 @@ pub(crate) fn cancel_theme_preview(state: &mut VsrAppState) {
 
 /// Renders whichever overlay is currently open.
 pub fn show(state: &mut VsrAppState, ctx: &Context) {
+    if !matches!(state.overlay, Overlay::QuickOpen | Overlay::QuickOpenFolder(_)) {
+        state.file_ranking.clear();
+    }
     if state.overlay != Overlay::Notebook {
         crate::notebook::dismiss(ctx);
     }
@@ -66,6 +69,7 @@ pub fn show(state: &mut VsrAppState, ctx: &Context) {
     {
         cancel_theme_preview(state);
         quick_input::release_focus(ctx);
+        state.file_ranking.clear();
         state.overlay = Overlay::None;
         return;
     }
@@ -94,6 +98,7 @@ pub fn show(state: &mut VsrAppState, ctx: &Context) {
         }
         Overlay::CommandPalette
         | Overlay::QuickOpen
+        | Overlay::QuickOpenFolder(_)
         | Overlay::RecentFolders
         | Overlay::ThemePicker
         | Overlay::BranchPicker

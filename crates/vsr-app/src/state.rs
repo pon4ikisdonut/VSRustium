@@ -36,6 +36,7 @@ use crate::theme::ThemePalette;
 
 pub(crate) mod breakpoints;
 mod debug_console;
+pub(crate) mod quick_open;
 pub use debug_console::DebugConsole;
 mod rename;
 mod saving;
@@ -72,6 +73,7 @@ pub enum Overlay {
     None,
     CommandPalette,
     QuickOpen,
+    QuickOpenFolder(PathBuf),
     RecentFolders,
     ThemePicker,
     BranchPicker,
@@ -717,7 +719,8 @@ pub struct VsrAppState {
     pub(crate) saved_folders: Vec<(PathBuf, serde_json::Value)>,
     pub(crate) folders: Vec<(PathBuf, String)>,
     pub file_tree: Option<FileTree>,
-    pub file_index: Vec<PathBuf>,
+    pub file_index: Arc<Vec<PathBuf>>,
+    pub(crate) file_ranking: quick_open::Cache,
     index_cancel: Arc<AtomicBool>,
     pub recent_workspaces: RecentWorkspaces,
     pub watcher: Option<WorkspaceWatcherHandle>,
@@ -949,7 +952,8 @@ impl VsrAppState {
             saved_folders: Vec::new(),
             folders: Vec::new(),
             file_tree: None,
-            file_index: Vec::new(),
+            file_index: Arc::default(),
+            file_ranking: quick_open::Cache::default(),
             index_cancel: Arc::default(),
             recent_workspaces,
             watcher: None,
@@ -1197,7 +1201,8 @@ impl VsrAppState {
         if self.workspace_root.as_deref() != Some(&canonical) {
             self.debug.launch = crate::launch::LaunchProfiles::default();
         }
-        self.file_index.clear();
+        self.file_ranking.clear();
+        self.file_index = Arc::default();
         if self.workspace_file != file {
             self.lsp_host.invalidate_workspace();
             self.saved_folders.clear();
@@ -2312,7 +2317,8 @@ impl VsrAppState {
     }
 
     pub(crate) fn invalidate_folder_results(&mut self) {
-        self.file_index.clear();
+        self.file_ranking.clear();
+        self.file_index = Arc::default();
         // Settings changes (e.g. exclude globs) affect search/replace results,
         // so invalidate any stale replace preview/apply state.
         self.invalidate_replace_preview();
@@ -2962,7 +2968,8 @@ impl VsrAppState {
             match msg {
                 AsyncMessage::FileIndexReady { request, files, filters } => {
                     if request.ptr_eq(&Arc::downgrade(&self.index_cancel)) {
-                        self.file_index = files;
+                        self.file_ranking.clear();
+                        self.file_index = Arc::new(files);
                         self.update_folder_filters(filters);
                     }
                 }
@@ -4123,7 +4130,7 @@ mod tests {
         let previous = Arc::clone(&state.index_cancel);
         let session = Arc::downgrade(&state.watcher_session);
         let old_path = first.path().join("old.txt");
-        state.file_index.push(old_path.clone());
+        Arc::make_mut(&mut state.file_index).push(old_path.clone());
         state.open_folder(second.path());
         assert!(state.file_index.is_empty());
         assert!(previous.load(Ordering::Relaxed));

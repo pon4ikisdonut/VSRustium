@@ -493,6 +493,20 @@ fn icon_button(
     enabled && button.on_hover_text(hint).clicked()
 }
 
+fn workspace_title(state: &VsrAppState) -> String {
+    if let Some(name) = state.workspace_file.as_deref().and_then(|path| path.file_stem()) {
+        return format!("{} (Workspace)", name.to_string_lossy());
+    }
+    if state.folders.len() > 1 {
+        return "Untitled (Workspace)".into();
+    }
+    state
+        .workspace_root
+        .as_deref()
+        .and_then(|path| path.file_name())
+        .map_or_else(|| "VSRustium".into(), |name| name.to_string_lossy().into_owned())
+}
+
 fn command_center(ui: &Ui, state: &VsrAppState, rect: Rect) -> bool {
     let p = &state.palette;
     let button = ui.interact(rect, ui.id().with("quick_open"), Sense::click_and_drag());
@@ -504,13 +518,8 @@ fn command_center(ui: &Ui, state: &VsrAppState, rect: Rect) -> bool {
     let painter = ui.painter_at(rect);
     painter.rect(rect, 6, bg, Stroke::new(1.0_f32, border), StrokeKind::Inside);
 
-    let name = state
-        .workspace_root
-        .as_ref()
-        .and_then(|path| path.file_name())
-        .map_or_else(|| "VSRustium".into(), |name| name.to_string_lossy());
     let mut job = egui::text::LayoutJob::simple_singleline(
-        name.into_owned(),
+        workspace_title(state),
         FontId::proportional(MENU_FONT),
         p.title_bar_fg,
     );
@@ -524,6 +533,21 @@ fn command_center(ui: &Ui, state: &VsrAppState, rect: Rect) -> bool {
         painter.galley(icon + vec2(13.0, -label.size().y / 2.0), label, p.title_bar_fg);
     }
     button.on_hover_text("Search files by name (Ctrl+P)").clicked()
+}
+
+#[test]
+fn workspace_title_survives_reordering_and_preserves_a_dotted_stem() {
+    let mut state = VsrAppState::new(None, crate::LogBuffer::default()).unwrap();
+    state.workspace_root = Some("client".into());
+    assert_eq!(workspace_title(&state), "client");
+    state.folders = vec![("client".into(), "Client".into()), ("server".into(), "Service".into())];
+    assert_eq!(workspace_title(&state), "Untitled (Workspace)");
+    state.workspace_file = Some("Orbit.Δ.code-workspace".into());
+    for primary in ["client", "server"] {
+        state.workspace_root = Some(primary.into());
+        assert_eq!(workspace_title(&state), "Orbit.Δ (Workspace)");
+        state.folders.reverse();
+    }
 }
 
 fn menu_bar(

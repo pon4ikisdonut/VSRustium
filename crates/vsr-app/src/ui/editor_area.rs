@@ -467,19 +467,30 @@ fn breadcrumbs(state: &mut VsrAppState, ui: &mut Ui, index: usize) {
     let workspace = tab_root(state, path);
     let mut parts = Vec::new();
     let mut width = 0.0;
-    for part in path.ancestors().take_while(|part| Some(*part) != workspace) {
-        let Some(name) = part.file_name() else { break };
-        let label = painter.layout_no_wrap(
-            name.to_string_lossy().into_owned(),
-            FontId::proportional(13.0),
-            p.breadcrumb_fg,
-        );
+    for part in path.ancestors() {
+        let is_root = Some(part) == workspace;
+        let name = if is_root {
+            if state.folders.len() < 2 {
+                break;
+            }
+            let Some((_, name)) = state.folders.iter().find(|(root, _)| root == part) else {
+                break;
+            };
+            name.clone()
+        } else {
+            let Some(name) = part.file_name() else { break };
+            name.to_string_lossy().into_owned()
+        };
+        let label = painter.layout_no_wrap(name, FontId::proportional(13.0), p.breadcrumb_fg);
         let w = label.size().x.ceil() + if part == path { 22.0 } else { 16.0 };
         if !parts.is_empty() && width + w > bar.width() - 20.0 {
             break;
         }
         parts.push((part, label, w));
         width += w;
+        if is_root {
+            break;
+        }
     }
     let mut x = bar.left() + 14.0;
     let y = bar.center().y;
@@ -507,13 +518,13 @@ fn breadcrumbs(state: &mut VsrAppState, ui: &mut Ui, index: usize) {
     }
 
     if let Some(dir) = folder {
-        if let Some(rel) = workspace.and_then(|root| dir.strip_prefix(root).ok()) {
-            let mut query = rel.to_string_lossy().replace('\\', "/");
-            if !query.is_empty() {
-                query.push('/');
-            }
-            execute_command(state, ui.ctx(), "workbench.action.quickOpen");
-            state.overlay_query = query;
+        if workspace.is_some_and(|root| dir.starts_with(root)) {
+            // Folder names are not Quick Input provider prefixes or fuzzy
+            // patterns. Keep the actual directory, even with duplicate labels.
+            crate::actions::open_overlay(
+                state,
+                crate::state::Overlay::QuickOpenFolder(dir.to_owned()),
+            );
         } else if let Some(file) = rfd::FileDialog::new().set_directory(dir).pick_file() {
             state.open_file(&file);
         }
@@ -1256,7 +1267,7 @@ mod tests {
                 .any(|s| matches!(&s.shape, egui::Shape::Text(t) if t.galley.text() == name))
         };
         assert!(painted("Copy Relative Path") && painted("src") && painted("example.txt"));
-        assert!(!painted("first-root"));
+        assert!(painted("Same") && !painted("first-root"));
         Ok(())
     }
 

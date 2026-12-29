@@ -445,7 +445,10 @@ fn context_keys(state: &VsrAppState) -> ContextKeys {
         && !state.find_bar.open
         && !overlay_open
         && state.active_doc().is_some();
-    let in_quick_open = matches!(state.overlay, Overlay::QuickOpen | Overlay::CommandPalette);
+    let in_quick_open = matches!(
+        state.overlay,
+        Overlay::QuickOpen | Overlay::QuickOpenFolder(_) | Overlay::CommandPalette
+    );
 
     let mut keys = ContextKeys::new()
         .with_bool("inDebugMode", state.dap_host.has_session() || state.task_runner.prelaunch())
