@@ -23,7 +23,7 @@ pub use lock::{
     atomic_write, coordination_lock_path, create_dir, create_file, delete_entry, read_file_locked,
     read_modify_write_locked, rename_entry, DeleteConfirmation, EditorWrite, FileLockGuard,
 };
-pub use recent::{RecentEntry, RecentWorkspaces, DEFAULT_MAX_RECENT_WORKSPACES};
+pub use recent::{RecentChange, RecentEntry, RecentWorkspaces, DEFAULT_MAX_RECENT_WORKSPACES};
 pub use search::{
     apply_workspace_replacements, apply_workspace_replacements_checked, fuzzy_filter_files,
     index_workspace_files, index_workspace_files_filtered, preview_replacements, search_workspace,

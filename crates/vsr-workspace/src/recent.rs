@@ -1,14 +1,14 @@
 use crate::error::{Result, WorkspaceError};
-use crate::lock::atomic_write;
+use crate::lock::{atomic_write, EditorWrite};
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
-use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 use vsr_core::AppPaths;
 
 /// Default maximum number of unpinned recent workspace entries kept on disk.
 pub const DEFAULT_MAX_RECENT_WORKSPACES: usize = 30;
+const MAX_HISTORY_BYTES: u64 = 4 * 1024 * 1024;
 
 /// A single recent or bookmarked (pinned) workspace folder entry.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -27,10 +27,18 @@ pub struct RecentWorkspaces {
     entries: Vec<RecentEntry>,
 }
 
+/// A menu action holds the entry as displayed, never its position in the list.
+#[derive(Debug)]
+pub enum RecentChange {
+    Opened(PathBuf),
+    TogglePin(RecentEntry),
+    Forget(RecentEntry),
+}
+
 impl RecentWorkspaces {
     /// Load recent workspaces from `path`. Returns an empty list if the file does not exist yet.
     pub fn load(path: &Path) -> Result<Self> {
-        let bytes = match fs::read(path) {
+        let bytes = match crate::snapshot::read_regular(path, MAX_HISTORY_BYTES) {
             Ok(b) => b,
             Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(Self::default()),
             Err(source) => {
@@ -67,6 +75,37 @@ impl RecentWorkspaces {
     /// Atomically persist to `AppPaths::recent_workspaces_path()`.
     pub fn save_to_app_paths(&self, paths: &AppPaths) -> Result<()> {
         self.save(&paths.recent_workspaces_path())
+    }
+
+    /// Apply to the latest history, keeping concurrent changes from other windows.
+    /// A stale menu selection only refreshes this window and returns false. Never
+    /// use load_or_default for a write, as that could replace unreadable history.
+    pub fn apply(&mut self, paths: &AppPaths, change: RecentChange) -> Result<bool> {
+        let path = paths.recent_workspaces_path();
+        let write = EditorWrite::try_begin(&path)?;
+        let mut current = Self::load(&path)?;
+        match change {
+            RecentChange::Opened(path) => current.record_open(path, DEFAULT_MAX_RECENT_WORKSPACES),
+            RecentChange::TogglePin(ref shown) | RecentChange::Forget(ref shown) => {
+                let mut matches = current.entries.iter().filter(|entry| entry.path == shown.path);
+                if matches.next() != Some(shown) || matches.next().is_some() {
+                    *self = current;
+                    return Ok(false);
+                }
+                if matches!(change, RecentChange::TogglePin(_)) {
+                    current.toggle_pin(&shown.path);
+                } else {
+                    current.remove(&shown.path);
+                }
+            }
+        }
+        let json = serde_json::to_vec_pretty(&current)?;
+        if json.len() as u64 > MAX_HISTORY_BYTES {
+            return Err(io::Error::other("Recent workspaces file exceeds 4 MiB").into());
+        }
+        write.commit(&json)?;
+        *self = current;
+        Ok(true)
     }
 
     /// Return entries ordered with pinned bookmarks first, then most recently opened.
@@ -139,5 +178,69 @@ impl RecentWorkspaces {
                 unpinned_seen <= max_unpinned
             }
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+
+    fn profile(root: &Path) -> AppPaths {
+        AppPaths::from_root_dirs(root.join("cfg"), root.join("data"), root.join("cache"))
+    }
+
+    #[test]
+    fn recent_actions_merge_windows_and_never_delete_a_folder_or_workspace_file() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let paths = profile(tmp.path());
+        let folder = tmp.path().join("project");
+        fs::create_dir(&folder)?;
+        let file = folder.join("Orbit.code-workspace");
+        fs::write(&file, b"{\"folders\":[]}")?;
+        let mut a = RecentWorkspaces::default();
+        let mut b = a.clone();
+        assert!(a.apply(&paths, RecentChange::Opened(folder.clone()))?);
+        let original = a.entries()[0].clone();
+        assert!(b.apply(&paths, RecentChange::Opened(file.clone()))?);
+        assert!(a.apply(&paths, RecentChange::TogglePin(original.clone()))?);
+        assert_eq!(a.entries().len(), 2);
+        assert!(a.entries()[0].pinned);
+        let after_pin = fs::read(paths.recent_workspaces_path())?;
+        // The second window still shows the now-pinned row as unpinned.
+        assert!(!b.apply(&paths, RecentChange::Forget(original))?);
+        assert_eq!(a.entries(), b.entries());
+        assert_eq!(fs::read(paths.recent_workspaces_path())?, after_pin);
+        assert!(b.apply(&paths, RecentChange::Forget(b.entries()[1].clone()))?);
+        assert!(a.apply(&paths, RecentChange::TogglePin(a.entries()[0].clone()))?);
+        assert_eq!(a.entries().len(), 1);
+        assert!(!a.entries()[0].pinned);
+        assert!(a.apply(&paths, RecentChange::Forget(a.entries()[0].clone()))?);
+        assert!(RecentWorkspaces::load_from_app_paths(&paths)?.entries().is_empty());
+        assert!(folder.is_dir());
+        assert_eq!(fs::read(file)?, b"{\"folders\":[]}");
+        Ok(())
+    }
+
+    #[test]
+    fn recent_actions_refuse_a_busy_or_corrupt_history_without_mutating_the_list() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let paths = profile(tmp.path());
+        let path = paths.recent_workspaces_path();
+        let mut recent = RecentWorkspaces::default();
+        recent.apply(&paths, RecentChange::Opened(tmp.path().to_owned()))?;
+        let row = recent.entries()[0].clone();
+        let guard = EditorWrite::try_begin(&path)?;
+        assert!(matches!(
+            recent.apply(&paths, RecentChange::Forget(row.clone())),
+            Err(WorkspaceError::FileLocked(_))
+        ));
+        drop(guard);
+        fs::write(&path, "broken")?;
+        assert!(recent.apply(&paths, RecentChange::TogglePin(row.clone())).is_err());
+        assert!(recent.apply(&paths, RecentChange::Opened(tmp.path().join("new"))).is_err());
+        assert_eq!(recent.entries(), &[row]);
+        assert_eq!(fs::read(&path)?, b"broken");
+        Ok(())
     }
 }

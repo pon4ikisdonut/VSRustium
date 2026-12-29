@@ -6,6 +6,7 @@ pub mod editor_area;
 pub mod icons;
 pub mod overlays;
 pub mod panel;
+mod recent;
 pub(crate) mod review;
 pub mod settings_view;
 pub mod sidebar;

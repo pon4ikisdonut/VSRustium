@@ -163,8 +163,11 @@ pub fn show(state: &mut VsrAppState, ui: &mut Ui) {
         let mut open = None;
         for folder in state.recent_workspaces.entries().iter().take(10) {
             if ui
-                .selectable_label(state.workspace_root.as_ref() == Some(&folder.path), &folder.name)
-                .on_hover_text(folder.path.display().to_string())
+                .selectable_label(
+                    state.workspace_id() == Some(&folder.path),
+                    crate::ui::review::text(&folder.name).as_ref(),
+                )
+                .on_hover_text(crate::ui::review::text(&folder.path.to_string_lossy()).into_owned())
                 .clicked()
             {
                 open = Some(folder.path.clone());

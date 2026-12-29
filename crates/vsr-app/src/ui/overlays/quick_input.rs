@@ -39,7 +39,7 @@ fn resolve_theme(
 enum Action {
     Command(String),
     Activate { package: String, command: String },
-    Folder(PathBuf),
+    Folder(vsr_workspace::RecentEntry),
     Checkout(String),
     Track(crate::git_roots::branch::Candidate),
     CreateBranch,
@@ -65,7 +65,7 @@ impl Item {
 
     fn run(self, state: &mut VsrAppState, ctx: &Context) {
         match self.action {
-            Action::Folder(path) => crate::multi::guard::open(state, ctx, path),
+            Action::Folder(entry) => crate::multi::guard::open(state, ctx, entry.path),
             Action::Command(id) => execute_command(state, ctx, &id),
             Action::Activate { package, command } => {
                 crate::host::activate_command(state, &package, &command)
@@ -180,14 +180,21 @@ fn results<'a>(state: &VsrAppState, query: &'a str) -> Results<'a> {
         waiting: false,
     };
     if state.overlay == Overlay::RecentFolders {
-        out.empty = "No matching recent folders.".into();
+        use crate::ui::review::text;
+        out.empty = "No matching recent folders or workspaces.".into();
         for entry in state.recent_workspaces.entries() {
-            let detail = entry.path.display().to_string();
-            if matches(&entry.name, out.filter).is_none() && matches(&detail, out.filter).is_none()
-            {
+            let detail = text(&entry.path.to_string_lossy()).into_owned();
+            let name = text(&entry.name);
+            if matches(&name, out.filter).is_none() && matches(&detail, out.filter).is_none() {
                 continue;
             }
-            let mut item = Item::new(entry.name.clone(), Action::Folder(entry.path.clone()));
+            let mut item = Item::new(name.into_owned(), Action::Folder(entry.clone()));
+            item.icon =
+                Some(if entry.path.extension().is_some_and(|ext| ext == "code-workspace") {
+                    '\u{eb45}'
+                } else {
+                    '\u{eaf7}'
+                });
             item.detail = detail;
             out.items.push(item);
         }
@@ -465,6 +472,7 @@ pub(super) fn show(state: &mut VsrAppState, ctx: &Context) {
         if p.is_dark { Color32::from_rgb(0x2a, 0xaa, 0xff) } else { p.accent },
     );
     let mut chosen = None;
+    let mut recent_change = None;
     let mut preview = None;
     let mut cancel = ctx.input(|i| i.key_pressed(Key::Escape));
     let max_height = height + FIELD + scope_height + 18.; // two frame margins and the gap
@@ -560,7 +568,7 @@ pub(super) fn show(state: &mut VsrAppState, ctx: &Context) {
                     } else if is_theme {
                         "Select Color Theme"
                     } else if recent {
-                        "Open Recent Folder"
+                        "Open Recent Folder or Workspace"
                     } else if is_branch {
                         "Switch branches or track a cached remote branch"
                     } else if scoped && !unscoped {
@@ -649,7 +657,7 @@ pub(super) fn show(state: &mut VsrAppState, ctx: &Context) {
                             for (i, item) in data.items.iter().enumerate() {
                                 let (rect, response) = ui.allocate_exact_size(
                                     vec2(ui.available_width(), ROW),
-                                    Sense::click(),
+                                    if recent { Sense::hover() } else { Sense::click() },
                                 );
                                 if i == index && (reset || old != index) {
                                     response.scroll_to_me_animation(
@@ -662,7 +670,9 @@ pub(super) fn show(state: &mut VsrAppState, ctx: &Context) {
                                 }
                                 if i == index {
                                     ui.painter().rect_filled(rect, 3, selected);
-                                } else if response.hovered() {
+                                } else if response.hovered()
+                                    || (recent && response.contains_pointer())
+                                {
                                     ui.painter().rect_filled(rect, 3, p.list_hover_bg);
                                 }
                                 let fg = if i == index {
@@ -679,7 +689,23 @@ pub(super) fn show(state: &mut VsrAppState, ctx: &Context) {
                                         .and_then(|t| t.file_path()),
                                     _ => None,
                                 };
-                                let mut content = rect;
+                                let response = if let Action::Folder(entry) = &item.action {
+                                    let (link, change) = crate::ui::recent::controls(
+                                        ui,
+                                        rect,
+                                        response.id,
+                                        entry,
+                                        i == index,
+                                        fg,
+                                    );
+                                    if change.is_some() {
+                                        recent_change = change;
+                                    }
+                                    link
+                                } else {
+                                    response
+                                };
+                                let mut content = response.rect;
                                 if matches!(item.action, Action::Command(_)) && rect.width() > 200.
                                 {
                                     content.max.x -= 24.;
@@ -747,6 +773,13 @@ pub(super) fn show(state: &mut VsrAppState, ctx: &Context) {
             i.pointer.any_pressed()
                 && i.pointer.interact_pos().is_some_and(|pos| !area.response.rect.contains(pos))
         });
+    if !cancel {
+        if let Some(change) = recent_change {
+            crate::ui::recent::apply(state, change);
+            ctx.request_repaint();
+            return;
+        }
+    }
     if !cancel && chosen.is_none() {
         if let Some(mut theme) = preview {
             theme.customize(&state.settings.extra);

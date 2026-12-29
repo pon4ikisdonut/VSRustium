@@ -20,6 +20,7 @@ use crate::ui::{code_editor, icons, settings_view};
 mod conflict;
 #[cfg(test)]
 mod split_tests;
+mod welcome;
 
 /// Minimum width of an editor tab in logical pixels (fit/shrink floor).
 pub const MIN_TAB_WIDTH: f32 = 80.0;
@@ -918,16 +919,16 @@ fn welcome_link(
     resp
 }
 
-fn welcome_actions(ui: &mut Ui, state: &mut VsrAppState) {
+fn welcome_actions(ui: &mut Ui, state: &mut VsrAppState, compact: bool) {
     let p = &state.palette;
     let mut command = None;
-    let mut folder = None;
     ui.label(RichText::new("Start").size(18.0).color(p.foreground));
     ui.add_space(8.0);
     for (icon, label, cmd) in [
         ('\u{ea7f}', "New File...", "workbench.action.files.newUntitledFile"),
         ('\u{ea94}', "Open File...", "workbench.action.files.openFile"),
         ('\u{eaf7}', "Open Folder...", "workbench.action.files.openFolder"),
+        ('\u{eb45}', "Open Workspace...", "workbench.action.openWorkspace"),
         ('\u{eb85}', "Show All Commands", "workbench.action.showCommands"),
     ] {
         let row = strip(ui, 26.0);
@@ -936,79 +937,13 @@ fn welcome_actions(ui: &mut Ui, state: &mut VsrAppState) {
         }
     }
 
-    ui.add_space(28.0);
+    ui.add_space(if compact { 14.0 } else { 28.0 });
     ui.label(RichText::new("Recent").size(18.0).color(p.foreground));
     ui.add_space(8.0);
-    let recent = state.recent_workspaces.entries();
-    if recent.is_empty() {
-        let row = strip(ui, 24.0);
-        let text = ui.painter_at(row).text(
-            row.left_center(),
-            Align2::LEFT_CENTER,
-            "No recent folders.",
-            FontId::proportional(14.0),
-            p.foreground,
-        );
-        let mut link = row;
-        link.min.x = text.right() + 5.0;
-        if link.width() < 112.0 {
-            link = strip(ui, 24.0);
-        }
-        if welcome_link(ui, p, link, None, "Open a folder...").clicked() {
-            command = Some("workbench.action.files.openFolder");
-        }
-    } else {
-        let home = dirs::home_dir();
-        for entry in recent.iter().take(5) {
-            let row = strip(ui, 24.0);
-            let name = welcome_link(ui, p, row, None, &entry.name);
-            if let Some(parent) = entry.path.parent() {
-                let display = home
-                    .as_deref()
-                    .and_then(|h| parent.strip_prefix(h).ok())
-                    .map(|rel| Path::new("~").join(rel))
-                    .unwrap_or_else(|| parent.to_owned());
-                ui.painter_at(row).text(
-                    pos2(name.rect.right() + 6.0, row.center().y),
-                    Align2::LEFT_CENTER,
-                    display.to_string_lossy(),
-                    FontId::proportional(13.0),
-                    p.muted_fg,
-                );
-            }
-            if name
-                .on_hover_ui(|ui| {
-                    ui.label(entry.path.to_string_lossy());
-                })
-                .clicked()
-            {
-                folder = Some(entry.path.clone());
-            }
-        }
-        if recent.len() > 5 {
-            let row = strip(ui, 24.0);
-            let more = welcome_link(ui, p, row, None, "More...");
-            let id = more.id.with("recent");
-            if more.clicked() {
-                ui.memory_mut(|m| m.toggle_popup(id));
-            }
-            egui::popup_below_widget(ui, id, &more, egui::PopupCloseBehavior::CloseOnClick, |ui| {
-                ui.set_min_width(240.0);
-                ScrollArea::vertical().max_height(240.0).show(ui, |ui| {
-                    for entry in recent {
-                        if ui.button(entry.path.to_string_lossy()).clicked() {
-                            folder = Some(entry.path.clone());
-                        }
-                    }
-                });
-            });
-        }
-    }
     if let Some(cmd) = command {
         execute_command(state, ui.ctx(), cmd);
-    }
-    if let Some(path) = folder {
-        crate::multi::guard::open(state, ui.ctx(), path);
+    } else {
+        welcome::recent(ui, state);
     }
 }
 
@@ -1124,13 +1059,17 @@ fn startup_checkbox(ui: &mut Ui, state: &mut VsrAppState) {
         state.settings.extra.get(KEY).and_then(|v| v.as_str()),
         Some("none" | "newUntitledFile")
     );
-    let row = strip(ui, 32.0);
-    let label = ui.painter().layout_no_wrap(
+    let row = strip(ui, 42.0);
+    let mut job = egui::text::LayoutJob::simple_singleline(
         "Show welcome page on startup".into(),
         FontId::proportional(13.0),
         p.foreground,
     );
-    let mut bounds = Rect::from_center_size(row.center(), vec2(label.size().x + 23.0, 20.0));
+    job.wrap.max_width = (row.width() - 24.).max(1.);
+    job.wrap.max_rows = 2;
+    let label = ui.painter().layout_job(job);
+    let mut bounds =
+        Rect::from_center_size(row.center(), vec2(label.size().x + 23.0, label.size().y.max(20.0)));
     if bounds.left() < row.left() {
         bounds = bounds.translate(vec2(row.left() - bounds.left(), 0.0));
     }
@@ -1192,15 +1131,16 @@ fn show_welcome(state: &mut VsrAppState, ui: &mut Ui) {
             let scale = (width / 320.0).clamp(0.65, 1.0);
             ui.label(RichText::new("VSRustium").size(40.0 * scale).color(p.foreground));
             ui.label(RichText::new("Editing evolved").size(26.0 * scale).color(p.muted_fg));
-            ui.add_space(31.0);
+            let compact = content.height() < 500.0;
+            ui.add_space(if compact { 15.0 } else { 31.0 });
             if columns {
                 ui.spacing_mut().item_spacing.x = 40.0;
                 ui.columns(2, |cols| {
-                    welcome_actions(&mut cols[0], state);
+                    welcome_actions(&mut cols[0], state, compact);
                     walkthroughs(&mut cols[1], state);
                 });
             } else {
-                welcome_actions(ui, state);
+                welcome_actions(ui, state, compact);
                 ui.add_space(26.0);
                 walkthroughs(ui, state);
             }
