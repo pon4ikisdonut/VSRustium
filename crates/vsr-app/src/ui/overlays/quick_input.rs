@@ -363,6 +363,15 @@ fn results<'a>(state: &VsrAppState, query: &'a str) -> Results<'a> {
             out.empty = "Loading document symbols…".into();
             return out;
         }
+        if let Some((id, language, _)) = picker.breadcrumb {
+            if state.active_doc().is_none_or(|doc| {
+                (doc.id, doc.language, doc.version) != (id, language, picker.document_version)
+                    || doc.path.as_ref() != Some(&picker.path)
+            }) {
+                out.empty = "The editor changed. Select a breadcrumb again.".into();
+                return out;
+            }
+        }
         out.empty = picker.error.clone().unwrap_or_else(|| "No matching editor symbols.".into());
         let mut flat = Vec::new();
         super::flatten_symbols(&picker.symbols, 0, &mut flat);
@@ -370,10 +379,13 @@ fn results<'a>(state: &VsrAppState, query: &'a str) -> Results<'a> {
             if matches(&symbol.name, out.filter).is_none() {
                 continue;
             }
-            let mut item = Item::new(
-                symbol.name.clone(),
-                Action::File(picker.path.clone(), Some(symbol.selection_range.start)),
-            );
+            let pos = symbol.selection_range.start;
+            let action = if picker.breadcrumb.is_some() {
+                Action::Line(pos)
+            } else {
+                Action::File(picker.path.clone(), Some(pos))
+            };
+            let mut item = Item::new(symbol.name.clone(), action);
             item.detail = symbol
                 .detail
                 .clone()
@@ -610,7 +622,13 @@ pub(super) fn show(state: &mut VsrAppState, ctx: &Context) {
                     let reset = fresh || edit.changed() || unscoped || moved;
                     let enter = state.file_ranking.submit(enter, data.waiting, reset);
                     if reset {
-                        state.overlay_selected_idx = if is_theme && data.filter.is_empty() {
+                        state.overlay_selected_idx = if direct && data.filter.is_empty() {
+                            state
+                                .document_symbol_picker
+                                .as_ref()
+                                .and_then(|picker| picker.breadcrumb)
+                                .map_or(0, |(_, _, index)| index)
+                        } else if is_theme && data.filter.is_empty() {
                             data.items
                                 .iter()
                                 .position(|item| item.icon.is_some())

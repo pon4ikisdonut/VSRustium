@@ -903,6 +903,44 @@ fn panel_row(
     resp.on_hover_cursor(egui::CursorIcon::PointingHand)
 }
 
+pub(super) type OutlineRows =
+    std::sync::OnceLock<Result<Vec<(usize, vsr_lsp::LspDocumentSymbol)>, String>>;
+type OutlineCache = (egui::Id, std::sync::Weak<vsr_lsp::LspClient>, std::sync::Weak<OutlineRows>);
+
+fn outline_key(
+    doc: &vsr_editor::EditorDocument,
+    client: &std::sync::Arc<vsr_lsp::LspClient>,
+) -> egui::Id {
+    egui::Id::new((
+        doc.id,
+        doc.version,
+        doc.language,
+        &doc.path,
+        doc.has_journal(),
+        std::sync::Arc::as_ptr(client),
+    ))
+}
+
+// Breadcrumbs can observe an existing Outline. Looking it up cannot start
+// a server, keep a superseded request alive, or send a symbol request.
+pub(super) fn cached_outline(
+    state: &VsrAppState,
+    ui: &Ui,
+    doc: &vsr_editor::EditorDocument,
+) -> Option<std::sync::Arc<OutlineRows>> {
+    let (key, owner, data) =
+        ui.data(|d| d.get_temp::<OutlineCache>(egui::Id::new("cached-outline")))?;
+    let client = state.lsp_host.document_client(doc.path.as_deref()?, doc.language)?;
+    if doc.has_journal()
+        || client.status() != vsr_lsp::LspStatus::Ready
+        || !std::sync::Arc::ptr_eq(&client, &owner.upgrade()?)
+        || key != outline_key(doc, &client)
+    {
+        return None;
+    }
+    data.upgrade()
+}
+
 fn show_outline(state: &mut VsrAppState, ui: &mut Ui) {
     let Some(doc) = state.active_doc() else {
         return panel_message(ui, "Open a file to see its symbols.");
@@ -913,7 +951,8 @@ fn show_outline(state: &mut VsrAppState, ui: &mut Ui) {
     let Some(client) = state.lsp_host.document_client(path, doc.language) else {
         return panel_message(ui, "No symbol provider is available for this file.");
     };
-    let key = egui::Id::new((doc.id, doc.version, path, std::sync::Arc::as_ptr(&client)));
+    let key = outline_key(doc, &client);
+    let owner = std::sync::Arc::downgrade(&client);
     let data = panel_data(state, ui, key, || {
         let uri = vsr_lsp::path_to_file_uri(path);
         async move {
@@ -933,6 +972,12 @@ fn show_outline(state: &mut VsrAppState, ui: &mut Ui) {
             flatten(&mut rows, symbols, 0);
             Ok(rows)
         }
+    });
+    ui.data_mut(|d| {
+        d.insert_temp(
+            egui::Id::new("cached-outline"),
+            (key, owner, std::sync::Arc::downgrade(&data)),
+        )
     });
     let mut jump = None;
     panel_rows(ui, &data, "No symbols found in this file.", |ui, (depth, symbol)| {

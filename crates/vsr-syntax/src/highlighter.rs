@@ -13,6 +13,9 @@ use crate::queries::{compile_grammar, CompiledGrammar};
 use crate::resolver::{resolve_captures, RawCapture};
 use crate::token::{ceil_char_boundary, floor_char_boundary, HighlightSpan};
 
+mod symbols;
+pub use symbols::{Declaration, MAX_DECLARATIONS};
+
 /// Byte-accurate edit descriptor converted directly into [`tree_sitter::InputEdit`]
 /// for incremental AST updates.
 ///

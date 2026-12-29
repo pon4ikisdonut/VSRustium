@@ -6,6 +6,7 @@ use std::fs;
 use vsr_config::{ContextKeys, KeyEventSpec};
 use vsr_core::AppPaths;
 
+mod breadcrumbs;
 mod stacked;
 
 fn window(dir: &Path) -> anyhow::Result<(Context, VsrAppState)> {

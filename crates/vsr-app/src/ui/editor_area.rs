@@ -17,6 +17,7 @@ use crate::state::{EditorTab, TabContent, VsrAppState};
 use crate::theme::ThemePalette;
 use crate::ui::{code_editor, icons, settings_view};
 
+mod breadcrumb_symbols;
 mod conflict;
 mod groups;
 mod marker;
@@ -520,14 +521,51 @@ fn show_tab_bar(state: &mut VsrAppState, ui: &mut Ui, can_drag: bool) {
     }
 }
 
+/// The provisional egui tooltip can cover a whole short pane and intercept
+/// the first press. Finish its measurement before the next input frame.
+fn breadcrumb_hint(response: egui::Response, text: impl FnOnce() -> String, action: Option<&str>) {
+    let response = response.on_hover_cursor(egui::CursorIcon::PointingHand);
+    let screen = response.ctx.screen_rect();
+    let room = (response.rect.top() - screen.top()).max(screen.bottom() - response.rect.bottom());
+    if room < 56. {
+        return;
+    }
+    response.on_hover_ui(|ui| {
+        if ui.is_sizing_pass() {
+            ui.ctx().request_discard("Measure breadcrumb tooltip");
+        }
+        let line = ui.text_style_height(&egui::TextStyle::Body) + ui.spacing().item_spacing.y;
+        let rows = ((room - ui.spacing().menu_margin.sum().y - 10.) / line) as usize;
+        // Bound wrapping as well: a long path must not cover the row again
+        // after the tooltip has its final size.
+        let fg = ui.visuals().text_color();
+        let mut job = egui::text::LayoutJob::simple(
+            text(),
+            egui::TextStyle::Body.resolve(ui.style()),
+            fg,
+            ui.available_width(),
+        );
+        job.wrap.max_rows = rows.saturating_sub(usize::from(action.is_some())).max(1);
+        let label = ui.painter().layout_job(job);
+        let (rect, _) = ui.allocate_exact_size(label.size(), Sense::hover());
+        ui.painter().galley(rect.min, label, fg);
+        if let Some(action) = action.filter(|_| rows > 1) {
+            ui.add(egui::Label::new(RichText::new(action).weak()).truncate());
+        }
+    });
+}
+
 /// Lay out the path from the leaf backwards so narrow panes keep the file visible.
 fn breadcrumbs(state: &mut VsrAppState, ui: &mut Ui, index: usize) {
     let Some(path) = state.tabs[index].file_path() else { return };
     let extra = &state.settings.extra;
     let mode = extra.get("breadcrumbs.filePath").and_then(serde_json::Value::as_str);
-    if extra.get("breadcrumbs.enabled").and_then(serde_json::Value::as_bool) == Some(false)
-        || mode == Some("off")
-    {
+    if extra.get("breadcrumbs.enabled").and_then(serde_json::Value::as_bool) == Some(false) {
+        return;
+    }
+    let show_path = mode != Some("off");
+    let trail = breadcrumb_symbols::layout(state, ui, index, show_path);
+    if !show_path && trail.width == 0. {
         return;
     }
     let icons = state.palette.file_icons.visible()
@@ -538,7 +576,8 @@ fn breadcrumbs(state: &mut VsrAppState, ui: &mut Ui, index: usize) {
     let workspace = tab_root(state, path);
     let mut parts = Vec::new();
     let mut width = 0.0;
-    for part in path.ancestors() {
+    let available = (bar.width() - 20. - trail.width).max(0.);
+    for part in path.ancestors().take_while(|_| show_path) {
         let is_root = Some(part) == workspace;
         let name = if is_root {
             if state.folders.len() < 2 {
@@ -552,16 +591,24 @@ fn breadcrumbs(state: &mut VsrAppState, ui: &mut Ui, index: usize) {
             let Some(name) = part.file_name() else { break };
             name.to_string_lossy().into_owned()
         };
-        let label = painter.layout_no_wrap(name, FontId::proportional(13.0), p.breadcrumb_fg);
-        let w = label.size().x.ceil()
-            + if part != path {
-                16.0
-            } else if icons {
-                22.0
-            } else {
-                2.0
-            };
-        if !parts.is_empty() && width + w > bar.width() - 20.0 {
+        let padding = if part != path {
+            16.0
+        } else if icons {
+            22.0
+        } else {
+            2.0
+        };
+        let mut job = egui::text::LayoutJob::simple_singleline(
+            crate::ui::review::text(&name).into_owned(),
+            FontId::proportional(13.0),
+            p.breadcrumb_fg,
+        );
+        if part == path {
+            job.wrap = egui::text::TextWrapping::truncate_at_width((available - padding).max(1.));
+        }
+        let label = painter.layout_job(job);
+        let w = label.size().x.ceil() + padding;
+        if !parts.is_empty() && width + w > available {
             break;
         }
         parts.push((part, label, w));
@@ -576,7 +623,10 @@ fn breadcrumbs(state: &mut VsrAppState, ui: &mut Ui, index: usize) {
     for (part, label, w) in parts.into_iter().rev() {
         let hit = Rect::from_min_size(pos2(x, bar.top()), vec2(w, bar.height())).intersect(bar);
         let resp = ui.interact(hit, ui.id().with(("breadcrumb", part)), Sense::click());
-        let fg = if resp.hovered() { p.foreground } else { p.breadcrumb_fg };
+        resp.widget_info(|| {
+            egui::WidgetInfo::labeled(egui::WidgetType::Button, true, label.text())
+        });
+        let fg = if resp.hovered() || resp.has_focus() { p.foreground } else { p.breadcrumb_fg };
         let leaf = part == path;
         let text_x = if leaf && icons {
             p.file_icons.paint(&painter, pos2(x + 8.0, y), path, 16.0, fg);
@@ -591,12 +641,11 @@ fn breadcrumbs(state: &mut VsrAppState, ui: &mut Ui, index: usize) {
         if resp.clicked() {
             folder = if leaf { path.parent() } else { Some(part) };
         }
-        resp.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_ui(|ui| {
-            ui.label(part.to_string_lossy());
-            if workspace.is_some() {
-                ui.weak("Search in this folder");
-            }
-        });
+        breadcrumb_hint(
+            resp,
+            || crate::ui::review::text(&part.to_string_lossy()).into_owned(),
+            workspace.is_some().then_some("Search in this folder"),
+        );
         x += w;
     }
 
@@ -608,6 +657,8 @@ fn breadcrumbs(state: &mut VsrAppState, ui: &mut Ui, index: usize) {
         } else if let Some(file) = rfd::FileDialog::new().set_directory(dir).pick_file() {
             state.open_file(&file);
         }
+    } else {
+        trail.show(state, ui, index, bar, x);
     }
 }
 

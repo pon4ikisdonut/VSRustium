@@ -743,7 +743,7 @@ fn control(
                     "update.mode" => "default",
                     "files.hotExit" => "onExit",
                     INLAY_HINTS if value.as_bool() == Some(false) => "off",
-                    "breadcrumbs.filePath" | INLAY_HINTS => "on",
+                    "breadcrumbs.filePath" | "breadcrumbs.symbolPath" | INLAY_HINTS => "on",
                     _ => "welcomePage",
                 })
             };

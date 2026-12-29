@@ -81,7 +81,7 @@ pub(super) const SETTINGS: &[Setting] = &[
     item(
         "breadcrumbs.enabled",
         "Breadcrumbs: Enabled",
-        "Show the path above the editor.",
+        "Show the file path and current symbols above the editor.",
         Check,
         true,
     ),
@@ -93,9 +93,16 @@ pub(super) const SETTINGS: &[Setting] = &[
         false,
     ),
     item(
+        "breadcrumbs.symbolPath",
+        "Breadcrumbs: Symbol Path",
+        "Show enclosing symbols (on), only the current symbol (last), or hide symbols (off).",
+        Choice(&["on", "last", "off"]),
+        false,
+    ),
+    item(
         "breadcrumbs.icons",
         "Breadcrumbs: Icons",
-        "Show the file icon in the breadcrumb bar.",
+        "Show file and symbol icons in the breadcrumb bar.",
         Check,
         false,
     ),
@@ -320,7 +327,8 @@ mod tests {
         assert_eq!(count("minimap", 1), 3);
         assert_eq!(count("minimap", 3), 0);
         assert_eq!(count("@id:workbench.localHistory.enabled", 2), 1);
-        assert_eq!(count("breadcrumbs", 1), 3);
+        assert_eq!(count("breadcrumbs", 1), 4);
+        assert_eq!(count("@id:breadcrumbs.symbolPath", 1), 1);
         assert_eq!(count("@id:editor.inlayHints.enabled", 1), 1);
         assert_eq!(count("@id:editor.semanticHighlighting.enabled", 1), 1);
     }

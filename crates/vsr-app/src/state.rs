@@ -588,6 +588,8 @@ pub enum CodeActionOutcome {
 #[derive(Debug, Clone)]
 pub struct DocumentSymbolPickerState {
     pub request_id: u64,
+    /// Local breadcrumb snapshot and initially selected file symbol. No LSP request.
+    pub(crate) breadcrumb: Option<(DocumentId, LanguageId, usize)>,
     pub path: PathBuf,
     pub document_version: u64,
     pub loading: bool,
@@ -2831,6 +2833,7 @@ impl VsrAppState {
         );
         self.document_symbol_picker = Some(DocumentSymbolPickerState {
             request_id,
+            breadcrumb: None,
             path: context.path,
             document_version: context.version,
             loading: true,
@@ -4889,6 +4892,7 @@ mod tests {
         insert_test_pending(&mut state, 92, LspRequestKind::DocumentSymbol, &path, version);
         state.document_symbol_picker = Some(DocumentSymbolPickerState {
             request_id: 92,
+            breadcrumb: None,
             path: path.clone(),
             document_version: version,
             loading: true,
