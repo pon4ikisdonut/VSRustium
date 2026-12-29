@@ -239,7 +239,11 @@ impl UndoHistory {
         {
             return None;
         }
-        // Only single-operation edits can coalesce into an existing transaction.
+        // A typing burst may contain one operation per caret. Snippet mirrors
+        // must never treat one of those edits as the whole keystroke.
+        if tx.selections_before.len() > 1 || tx.selections_after.len() > 1 {
+            return None;
+        }
         tx.ops.last()
     }
 
@@ -615,21 +619,30 @@ fn can_merge_transactions(
 
     match next_group {
         EditGroup::Typing => {
-            // The first keystroke can replace a selection. Every continuation
-            // must be a single insertion at the same live caret. Checking
-            // just the boundary avoids rescanning a growing run on every key.
-            if prev.selections_before.len() != 1 || prev.selections_after.len() != 1 {
+            // A keystroke may replace several selections with the same
+            // character. Check only the boundary between the last two
+            // batches. After an edit, later columns have shifted, so compare
+            // the new operations with the actual post-edit caret positions.
+            let count = next_ops.len();
+            if prev.selections_before.len() != count
+                || prev.selections_after.len() != count
+                || !prev.ops.len().is_multiple_of(count)
+            {
                 return false;
             }
-            let [next] = next_ops else { return false };
-            let Some(last) = prev.ops.last() else { return false };
-            let caret = prev.selections_after[0];
-            caret.is_collapsed()
-                && caret.head == next.start_char
-                && last.start_char.checked_add(1) == Some(next.start_char)
-                && next.old_text.is_empty()
-                && is_typing_key(&last.new_text)
-                && is_typing_key(&next.new_text)
+            let last = &prev.ops[prev.ops.len() - count..];
+            // The leftmost operation is last in a right-to-left batch and
+            // cannot be shifted by any of the other edits.
+            last[count - 1].start_char.checked_add(1) == Some(next_ops[count - 1].start_char)
+                && is_typing_key(&last[0].new_text)
+                && is_typing_key(&next_ops[0].new_text)
+                && last.iter().all(|op| op.new_text == last[0].new_text)
+                && next_ops.iter().zip(prev.selections_after.iter().rev()).all(|(op, caret)| {
+                    caret.is_collapsed()
+                        && op.start_char == caret.head
+                        && op.old_text.is_empty()
+                        && op.new_text == next_ops[0].new_text
+                })
         }
         EditGroup::Delete => {
             if next_ops.len() != 1 {

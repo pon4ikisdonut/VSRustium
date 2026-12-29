@@ -429,6 +429,65 @@ fn history_typing_over_a_selection_undoes_the_complete_word_and_restores_rows() 
 }
 
 #[test]
+fn history_multi_cursor_typing_restores_column_ranges_rows_and_save_point() {
+    let text = "aαb\r\ncd\r\nR😀st\r\nend";
+    let mut doc = EditorDocument::from_text(DocumentId::new(1), None, LanguageId::PlainText, text);
+    doc.cursors = vec![Cursor::selection(1, 5), Cursor::selection(11, 9), Cursor::collapsed(16)];
+    doc.breakpoints.insert(2);
+    doc.breakpoints.insert(3);
+    let points = doc.breakpoints.clone();
+    let cursors = doc.cursors.clone();
+    let mut previous = doc.history.current_revision();
+    for ch in ["9", "9", "Ж", "😀"] {
+        doc.insert_text(ch);
+        assert!(doc.history.last_single_edit(previous).is_none());
+        previous = doc.history.current_revision();
+    }
+    let result = doc.buffer.text();
+    assert_eq!(result, "a99Ж😀cd\r\n99Ж😀st\r\ne99Ж😀nd");
+    let edited_points = doc.breakpoints.clone();
+    let after = doc.cursors.clone();
+    assert_eq!(doc.history.undo_len(), 1);
+    doc.history.mark_saved();
+    doc.insert_text("x");
+    assert!(doc.undo());
+    assert!(!doc.is_dirty());
+    assert_eq!(doc.buffer.text(), result);
+    assert!(doc.undo());
+    assert!(doc.is_dirty());
+    assert_eq!(doc.buffer.text(), text);
+    assert_eq!(doc.breakpoints, points);
+    assert_eq!(doc.cursors, cursors);
+    assert!(doc.redo());
+    assert_eq!(doc.breakpoints, edited_points);
+    assert_eq!(doc.cursors, after);
+    assert_eq!(doc.buffer.text(), result);
+    assert!(!doc.is_dirty());
+}
+
+#[test]
+fn history_multi_cursor_stops_at_pairs_paste_or_an_unrelated_movement() {
+    let mut doc = EditorDocument::from_text(DocumentId::new(1), None, LanguageId::Rust, "aa\nbb");
+    doc.cursors = vec![Cursor::collapsed(0), Cursor::collapsed(3)];
+    doc.insert_text("(");
+    doc.insert_text("x");
+    doc.insert_text("y");
+    assert!(doc.undo());
+    assert_eq!(doc.buffer.text(), "()aa\n()bb");
+    assert!(doc.redo());
+    doc.paste_text("Q");
+    let pasted = doc.buffer.text();
+    doc.insert_text("h");
+    let typed = doc.buffer.text();
+    doc.cursors[1] = Cursor::collapsed(doc.buffer.len_chars());
+    doc.insert_text("i");
+    assert!(doc.undo());
+    assert_eq!(doc.buffer.text(), typed);
+    assert!(doc.undo());
+    assert_eq!(doc.buffer.text(), pasted);
+}
+
+#[test]
 fn history_keeps_a_new_line_or_caret_set_outside_the_typing_burst() {
     let mut doc = EditorDocument::from_text(DocumentId::new(1), None, LanguageId::PlainText, "abc");
     doc.cursors = vec![Cursor::collapsed(0), Cursor::collapsed(3)];
