@@ -8,7 +8,7 @@ mod column;
 pub(crate) mod commands;
 mod folding;
 pub(crate) use clipboard::forget_line_copy;
-mod find;
+pub(crate) mod find;
 mod inlay;
 mod overview;
 mod rows;

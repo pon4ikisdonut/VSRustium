@@ -104,6 +104,8 @@ pub mod selection_keys {
     pub const ENDS: &str = "Shift+Alt+I";
     pub const ALL: &str = if cfg!(target_os = "macos") { "Cmd+Shift+L" } else { "Ctrl+Shift+L" };
     pub const CHANGE_ALL: &str = if cfg!(target_os = "macos") { "Cmd+F2" } else { "Ctrl+F2" };
+    pub const FIND_IN_SELECTION: &str =
+        if cfg!(target_os = "macos") { "Cmd+Alt+L" } else { "Alt+L" };
 }
 
 /// Returns the built-in VS Code-compatible command registry.
@@ -432,6 +434,12 @@ pub fn builtin_commands() -> Vec<CommandDescriptor> {
         cmd!("editor.action.findReferences", "Go to References", Some("Go"), Some("Shift+F12")),
         cmd!("editor.action.rename", "Rename Symbol", None, Some("F2")),
         cmd!("actions.find", "Find", None, Some("Ctrl+F")),
+        cmd!(
+            "toggleFindInSelection",
+            "Toggle Find in Selection",
+            None,
+            Some(selection_keys::FIND_IN_SELECTION)
+        ),
         cmd!("editor.action.startFindReplaceAction", "Replace", None, Some("Ctrl+H")),
         cmd!("undo", "Undo", Some("Edit"), Some("Ctrl+Z")),
         cmd!("redo", "Redo", Some("Edit"), Some("Ctrl+Y")),

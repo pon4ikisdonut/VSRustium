@@ -260,6 +260,11 @@ impl KeybindingMatcher {
                 Some("editorTextFocus || (findWidgetVisible && !terminalFocus && !overlayVisible)"),
             ),
             (
+                selection_keys::FIND_IN_SELECTION,
+                "toggleFindInSelection",
+                Some("editorTextFocus || (findWidgetVisible && !terminalFocus && !debugConsoleFocus && !overlayVisible)"),
+            ),
+            (
                 "ctrl+h",
                 "editor.action.startFindReplaceAction",
                 Some("editorTextFocus || (findWidgetVisible && !terminalFocus && !overlayVisible)"),

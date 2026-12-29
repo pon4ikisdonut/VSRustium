@@ -235,6 +235,7 @@ impl EditorTab {
 /// State of the in-editor floating Find / Replace widget (`Ctrl+F` / `Ctrl+H`).
 #[derive(Debug, Clone, Default)]
 pub struct FindBarState {
+    pub(crate) selection: crate::ui::code_editor::find::Selection,
     pub open: bool,
     pub show_replace: bool,
     pub query: String,

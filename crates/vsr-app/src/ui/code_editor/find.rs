@@ -14,6 +14,9 @@ use crate::state::{FindBarState, TabContent, VsrAppState};
 use crate::theme::ThemePalette;
 use crate::ui::icons::codicon;
 
+mod scope;
+pub(crate) use scope::{open, Selection};
+
 type Results = Arc<Result<FindIndex, String>>;
 
 /// Seek to the first visible hit and measure each tab or character at most
@@ -130,28 +133,44 @@ pub(super) fn show_find_bar(
     let mut pending = None;
     let focus = accepts_input && bar.request_focus;
     if primary {
+        bar.selection.sync(doc);
         pending = resume_selection(ui).filter(|_| accepts_input && !focus);
-        action = widget(ui, bounds, bar, &state.palette, accepts_input, pending.is_some());
+        let label = bar.selection.label(doc);
+        action = widget(ui, bounds, bar, &state.palette, accepts_input, pending.is_some(), &label);
         if !bar.open {
             state.editor_focused = true;
             state.debug_console_focused = false;
             return None;
         }
     }
+    if bar.selection.active && !primary {
+        return None;
+    }
+    if bar.selection.blocked() {
+        bar.total_matches = 0;
+        bar.current_match = 0;
+        bar.error = None;
+        return None;
+    }
 
     let options = bar.options();
-    let key = scan_key(doc, &options);
+    let range = bar.selection.range();
+    let mut key = scan_key(doc, &options);
+    let mut search = pane.with("search");
+    if let Some(selected) = &range {
+        key = key.with(selected);
+        search = pane.with("search-selection");
+    }
     let results = if options.query.is_empty() {
         None
     } else {
-        super::cached_scan(
-            ui,
-            &state.runtime,
-            pane.with("search"),
-            key,
-            &doc.buffer,
-            move |buffer| FindEngine::index(buffer, &options).map_err(|e| e.to_string()),
-        )
+        super::cached_scan(ui, &state.runtime, search, key, &doc.buffer, move |buffer| {
+            match range {
+                Some(scope) => FindEngine::index_in_selection(buffer, &options, scope),
+                None => FindEngine::index(buffer, &options),
+            }
+            .map_err(|e| e.to_string())
+        })
     };
     if !primary {
         return results;
@@ -192,7 +211,12 @@ pub(super) fn show_find_bar(
         || ui.data(|d| d.get_temp::<Id>(slot)) != Some(key);
     if fresh {
         ui.data_mut(|d| d.insert_temp(slot, key));
-        bar.current_match = first_at(matches, doc.primary_cursor().start());
+        let from = if bar.selection.active {
+            bar.selection.restart.take().unwrap_or_else(|| doc.primary_cursor().start())
+        } else {
+            doc.primary_cursor().start()
+        };
+        bar.current_match = first_at(matches, from);
     }
     if select_all {
         // Validate the entire set before even navigating to its first match.
@@ -218,7 +242,25 @@ pub(super) fn show_find_bar(
     }
     if matches!(action, Some(Action::Replace | Action::ReplaceAll)) {
         let options = bar.options();
-        let result = if action == Some(Action::ReplaceAll) {
+        let result = if let Some(scope) = bar.selection.range() {
+            let current = if action == Some(Action::Replace) {
+                Some(matches.get(&doc.buffer, bar.current_match)?)
+            } else {
+                None
+            };
+            let old_len = doc.buffer.len_chars();
+            doc.replace_in_selection(&options, scope, current.as_ref(), &bar.replace_text).map(
+                |count| {
+                    if count > 0 {
+                        let empty =
+                            current.as_ref().is_some_and(|hit| hit.char_start == hit.char_end);
+                        bar.selection.replaced(doc, old_len, empty);
+                        ui.data_mut(|d| d.remove::<Id>(slot));
+                    }
+                    current.is_none().then_some(count)
+                },
+            )
+        } else if action == Some(Action::ReplaceAll) {
             doc.replace_all(&options, &bar.replace_text).map(Some)
         } else {
             let current = matches.get(&doc.buffer, bar.current_match)?;
@@ -239,6 +281,8 @@ pub(super) fn show_find_bar(
         bar.current_match = navigate(bar.current_match, matches.len(), action);
         let current = matches.get(&doc.buffer, bar.current_match)?;
         select(doc, &current, bounds.height(), font_size);
+        bar.selection.automatic = Some(doc.primary_cursor());
+        super::rows::request_unfold(ui, pane, doc);
         ui.ctx().request_repaint();
     }
     results
@@ -300,6 +344,7 @@ fn widget(
     p: &ThemePalette,
     accepts_input: bool,
     waiting: bool,
+    selection_label: &str,
 ) -> Option<Action> {
     let id = ui.id().with("editor_find_bar");
     let query = id.with("query");
@@ -332,7 +377,7 @@ fn widget(
 
             let expanded = bar.show_replace;
             let height = 34. + if expanded { 28. } else { 0. } + if narrow { 24. } else { 0. };
-            let rect = Rect::from_min_size(origin, vec2(width, height));
+            let rect = Rect::from_min_size(origin, vec2(width, height + 24.));
             ui.set_clip_rect(bounds);
             ui.set_min_size(rect.size());
             let corners = CornerRadius { sw: 4, se: 4, ..Default::default() };
@@ -417,6 +462,15 @@ fn widget(
             } else {
                 response.on_hover_text("Select All Matches (Alt+Enter)");
             }
+            // egui follows widget creation order for Tab and Shift+Tab. Keep
+            // these fields adjacent without trapping focus in the Find bar.
+            let replacement = expanded.then(|| {
+                let mut second = field.translate(vec2(0., height - 34.));
+                second.max.x = second.max.x.min(rect.right() - 54.);
+                input(ui, p, second, replace, &mut bar.replace_text, "Replace", 0.)
+                    .on_hover_text("Select All Matches (Alt+Enter)");
+                second
+            });
             for (i, (glyph, tip, value)) in [
                 ('\u{eab1}', "Match Case (Alt+C)", &mut bar.case_sensitive),
                 ('\u{eb7e}', "Match Whole Word (Alt+W)", &mut bar.whole_word),
@@ -431,12 +485,14 @@ fn widget(
                 }
             }
 
-            let found = bar.total_matches > 0;
+            let found = bar.total_matches > 0 && !bar.selection.blocked();
             if count_width > 0. && !bar.query.is_empty() {
                 let count = if waiting {
                     "Searching…".to_owned()
                 } else if found {
                     format!("{} of {}", bar.current_match + 1, bar.total_matches)
+                } else if bar.selection.blocked() {
+                    "Paused".to_owned()
                 } else if bar.error.is_some() {
                     "Invalid regex".to_owned()
                 } else {
@@ -468,11 +524,7 @@ fn widget(
                     m.surrender_focus(replace);
                 });
             }
-            if expanded {
-                let mut second = field.translate(vec2(0., height - 34.));
-                second.max.x = second.max.x.min(rect.right() - 54.);
-                input(ui, p, second, replace, &mut bar.replace_text, "Replace", 0.)
-                    .on_hover_text("Select All Matches (Alt+Enter)");
+            if let Some(second) = replacement {
                 for (offset, glyph, tip, command) in [
                     (14., '\u{eb3d}', "Replace (Enter)", Action::Replace),
                     (38., '\u{eb3c}', "Replace All (Ctrl+Enter)", Action::ReplaceAll),
@@ -490,6 +542,33 @@ fn widget(
                         ui.memory_mut(|m| m.request_focus(replace));
                     }
                 }
+            }
+            let button = Rect::from_min_size(origin + vec2(5., height), vec2(86., 21.));
+            let mut active = bar.selection.active;
+            let toggle = ui.put(button, egui::Checkbox::new(&mut active, "Selection"));
+            if toggle
+                .on_hover_ui(|ui| {
+                    if ui.is_sizing_pass() {
+                        ui.ctx().request_discard("Measure selection tooltip");
+                    }
+                    ui.label("Toggle Find in Selection");
+                })
+                .changed()
+            {
+                scope::toggle_scope(bar);
+                action = None;
+                ui.memory_mut(|m| m.request_focus(query));
+                ui.ctx().request_repaint();
+            }
+            let label = Rect::from_min_max(origin + vec2(96., height), rect.max - vec2(4., 3.));
+            if label.is_positive() {
+                let color = if bar.selection.blocked() { p.error_fg } else { p.foreground };
+                ui.put(
+                    label,
+                    egui::Label::new(egui::RichText::new(selection_label).color(color).size(12.))
+                        .truncate(),
+                )
+                .on_hover_text(selection_label);
             }
         });
     action

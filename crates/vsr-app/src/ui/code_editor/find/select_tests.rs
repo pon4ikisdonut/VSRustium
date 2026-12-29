@@ -107,6 +107,74 @@ fn alt_enter_rejects_the_whole_set_before_navigation_and_keeps_find_editable() {
 }
 
 #[test]
+fn find_selection_checkbox_scopes_alt_enter_in_a_short_narrow_editor() {
+    let (ctx, mut state) = editor("x x x x", "", true);
+    state.active_doc_mut().unwrap().cursors = vec![Cursor::selection(5, 2)];
+    state.find_bar.query = "x".into();
+    let paint = |state: &mut VsrAppState, events| {
+        let input = RawInput {
+            screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(252., 220.))),
+            events,
+            ..Default::default()
+        };
+        ctx.run(input, |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| super::super::show(state, ui, 0, true));
+        })
+    };
+    paint(&mut state, vec![]);
+    let output = paint(&mut state, vec![]);
+    assert_eq!(state.find_bar.total_matches, 4);
+    let at = output
+        .shapes
+        .iter()
+        .find_map(|s| {
+            let egui::Shape::Text(t) = &s.shape else { return None };
+            let center = t.visual_bounding_rect().center();
+            (t.galley.text() == "Selection" && s.clip_rect.contains(center)).then_some(center)
+        })
+        .expect("visible scope switch");
+    paint(&mut state, vec![Event::PointerMoved(at)]);
+    for pressed in [true, false] {
+        paint(
+            &mut state,
+            vec![Event::PointerButton {
+                pos: at,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: Modifiers::NONE,
+            }],
+        );
+    }
+    assert!(state.find_bar.selection.active);
+    assert_eq!(state.find_bar.total_matches, 2);
+    paint(&mut state, vec![select_all()]);
+    assert!(!state.find_bar.open);
+    assert_eq!(
+        state.active_doc().unwrap().cursors,
+        [Cursor::selection(2, 3), Cursor::selection(4, 5)]
+    );
+}
+
+#[test]
+fn find_selection_empty_result_never_falls_back_to_replace_outside_the_range() {
+    let (ctx, mut state) = editor("x x x", "", true);
+    state.active_doc_mut().unwrap().cursors = vec![Cursor::selection(2, 3)];
+    state.find_bar.query = "x".into();
+    frame(&ctx, &mut state, vec![]);
+    execute_command(&mut state, &ctx, "toggleFindInSelection");
+    execute_command(&mut state, &ctx, "editor.action.startFindReplaceAction");
+    frame(&ctx, &mut state, vec![]);
+    assert_eq!(state.find_bar.total_matches, 1);
+    for _ in 0..2 {
+        frame(&ctx, &mut state, vec![key(Key::Enter, Modifiers::COMMAND)]);
+        frame(&ctx, &mut state, vec![]);
+        assert_eq!(state.find_bar.total_matches, 0);
+        assert!(state.find_bar.selection.blocked());
+        assert_eq!(state.active_doc().unwrap().buffer.text(), "x  x");
+    }
+}
+
+#[test]
 fn alt_enter_waits_only_for_the_same_uninterrupted_search() {
     for change in ["none", "tab", "query", "replace", "reopen", "modal"] {
         let (ctx, mut state) = editor("", "", false);

@@ -10,7 +10,9 @@ use crate::history::EditOp;
 
 mod index;
 mod replacement;
+mod selection;
 pub use index::FindIndex;
+pub use selection::MAX_SELECTION_BYTES;
 
 /// Options controlling find and replace behavior.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -49,16 +51,20 @@ impl FindEngine {
         if options.query.is_empty() {
             return Ok(None);
         }
+        let re = RegexBuilder::new(&Self::pattern(options))
+            .case_insensitive(!options.case_sensitive)
+            .multi_line(true)
+            .build()?;
+        Ok(Some(re))
+    }
+
+    fn pattern(options: &FindOptions) -> String {
         let mut pattern =
             if options.use_regex { options.query.clone() } else { regex::escape(&options.query) };
         if options.whole_word {
             pattern = format!(r"\b(?:{pattern})\b");
         }
-        let re = RegexBuilder::new(&pattern)
-            .case_insensitive(!options.case_sensitive)
-            .multi_line(true)
-            .build()?;
-        Ok(Some(re))
+        pattern
     }
 
     /// Finds all non-overlapping matches in `buffer`.

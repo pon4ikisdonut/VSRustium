@@ -12,7 +12,7 @@ description = "Rope-backed text buffer, multi-cursor engine, undo/redo history, 
 vsr-core.workspace = true
 ropey.workspace = true
 regex.workspace = true
-regex-automata.workspace = true
+regex-automata = { workspace = true, features = ["meta", "syntax", "unicode"] }
 serde.workspace = true
 thiserror.workspace = true
 

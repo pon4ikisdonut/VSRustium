@@ -26,30 +26,39 @@ pub struct FindIndex {
 impl FindEngine {
     /// Build the Find widget's index without allocating a line range for each match.
     pub fn index(buffer: &TextBuffer, options: &FindOptions) -> Result<FindIndex> {
-        let mut result = FindIndex::default();
-        let Some(re) = Self::compile(options)? else { return Ok(result) };
+        let Some(re) = Self::compile(options)? else { return Ok(FindIndex::default()) };
         let text = buffer.text();
+        Ok(FindIndex::from_spans(&text, 0, re.find_iter(&text).map(|m| m.range())))
+    }
+}
+
+impl FindIndex {
+    pub(super) fn from_spans(
+        text: &str,
+        base: usize,
+        spans: impl Iterator<Item = Range<usize>>,
+    ) -> Self {
+        let mut result = Self::default();
         let mut previous_byte = 0;
         let mut previous_end = 0;
-        for m in re.find_iter(&text) {
+        for span in spans {
             if result.count.is_multiple_of(BLOCK) {
                 result.checkpoints.push(Checkpoint { offset: result.spans.len(), previous_end });
             }
             // The regex iterator guarantees disjoint spans at UTF-8 boundaries.
             // Count each scalar once, including gaps after empty matches.
-            let gap = text[previous_byte..m.start()].chars().count();
-            let width = m.as_str().chars().count();
+            let gap = text[previous_byte..span.start].chars().count()
+                + if result.count == 0 { base } else { 0 };
+            let width = text[span.clone()].chars().count();
             encode(&mut result.spans, gap);
             encode(&mut result.spans, width);
             result.count += 1;
-            previous_byte = m.end();
+            previous_byte = span.end;
             previous_end += gap + width;
         }
-        Ok(result)
+        result
     }
-}
 
-impl FindIndex {
     /// Number of matches, including zero-width regex hits.
     pub fn len(&self) -> usize {
         self.count

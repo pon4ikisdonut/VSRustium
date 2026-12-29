@@ -4,7 +4,7 @@
 
 use std::{borrow::Cow, collections::HashMap};
 
-use regex::{Captures, Match, Regex};
+use regex::{Captures, Regex};
 
 use super::{EditOp, Result};
 use crate::EditorError::ReplacementLimit;
@@ -44,21 +44,39 @@ pub(super) struct Template<'a> {
 }
 
 impl<'a> Template<'a> {
+    pub(super) fn needs_groups(&self) -> bool {
+        !self.slots.is_empty()
+    }
+
     pub(super) fn new(re: &Regex, regex: bool, value: &'a str) -> Result<Self> {
+        Self::with_groups(re.capture_names(), regex, value)
+    }
+
+    pub(super) fn with_groups<'n>(
+        groups: impl Iterator<Item = Option<&'n str>>,
+        regex: bool,
+        value: &'a str,
+    ) -> Result<Self> {
         if !regex || !value.contains('$') {
             return Ok(Self { literal: Cow::Borrowed(value), slots: Vec::new() });
         }
         if value.len() > MAX_TEMPLATE {
             return Err(ReplacementLimit("64 KiB for a regex template containing $"));
         }
-        let names: HashMap<_, _> =
-            re.capture_names().enumerate().filter_map(|(i, name)| Some((name?, i))).collect();
+        let mut names = HashMap::new();
+        let mut count = 0;
+        for (i, name) in groups.enumerate() {
+            if let Some(name) = name {
+                names.insert(name, i);
+            }
+            count += 1;
+        }
         let mut literal = String::new();
         let mut slots = Vec::new();
         regex_automata::util::interpolate::string(
             value,
             |i, out| {
-                if i < re.captures_len() {
+                if i < count {
                     slots.push((out.len(), i));
                 }
             },
@@ -74,6 +92,15 @@ impl<'a> Template<'a> {
         out: &'s mut String,
         budget: &mut Budget,
     ) -> Result<&'s str> {
+        self.expand_with(|group| caps.get(group).map(|m| m.as_str()), out, budget)
+    }
+
+    pub(super) fn expand_with<'s, 'h>(
+        &'s self,
+        group_text: impl Fn(usize) -> Option<&'h str>,
+        out: &'s mut String,
+        budget: &mut Budget,
+    ) -> Result<&'s str> {
         budget.charge(self.literal.len())?;
         if self.slots.is_empty() {
             return Ok(&self.literal);
@@ -84,7 +111,7 @@ impl<'a> Template<'a> {
             .ok_or(ReplacementLimit("8,388,608 capture references per command"))?;
         // Check the whole match before allocating even the first large copy.
         for &(_, group) in &self.slots {
-            if let Some(hit) = caps.get(group) {
+            if let Some(hit) = group_text(group) {
                 budget.charge(hit.len())?;
             }
         }
@@ -93,8 +120,8 @@ impl<'a> Template<'a> {
         for &(at, group) in &self.slots {
             out.push_str(&self.literal[cursor..at]);
             cursor = at;
-            if let Some(hit) = caps.get(group) {
-                out.push_str(hit.as_str());
+            if let Some(hit) = group_text(group) {
+                out.push_str(hit);
             }
         }
         out.push_str(&self.literal[cursor..]);
@@ -107,23 +134,22 @@ impl<'a> Template<'a> {
         if self.slots.is_empty() {
             for hit in re.find_iter(text) {
                 budget.charge(self.literal.len())?;
-                batch.push(text, hit, &self.literal, &mut budget)?;
+                batch.push(text, hit.range(), &self.literal, &mut budget)?;
             }
         } else {
             let mut out = String::new();
             for caps in re.captures_iter(text) {
                 let Some(hit) = caps.get(0) else { continue };
                 let replacement = self.expand(&caps, &mut out, &mut budget)?;
-                batch.push(text, hit, replacement, &mut budget)?;
+                batch.push(text, hit.range(), replacement, &mut budget)?;
             }
         }
-        batch.ops.reverse();
-        Ok((batch.ops, batch.count))
+        Ok(batch.finish())
     }
 }
 
 #[derive(Default)]
-struct Batch {
+pub(super) struct Batch {
     ops: Vec<EditOp>,
     count: usize,
     byte_end: usize,
@@ -144,10 +170,25 @@ fn single_row(text: &str) -> bool {
 }
 
 impl Batch {
-    fn push(&mut self, text: &str, hit: Match<'_>, new: &str, budget: &mut Budget) -> Result<()> {
-        let old = hit.as_str();
+    pub(super) fn from_char(char_end: usize) -> Self {
+        Self { char_end, ..Self::default() }
+    }
+
+    pub(super) fn finish(mut self) -> (Vec<EditOp>, usize) {
+        self.ops.reverse();
+        (self.ops, self.count)
+    }
+
+    pub(super) fn push(
+        &mut self,
+        text: &str,
+        hit: std::ops::Range<usize>,
+        new: &str,
+        budget: &mut Budget,
+    ) -> Result<()> {
+        let old = &text[hit.clone()];
         budget.charge(old.len())?;
-        let gap = &text[self.byte_end..hit.start()];
+        let gap = &text[self.byte_end..hit.start];
         let start = self.char_end + gap.chars().count();
         // A nonempty string replaced with nonempty text without line breaks
         // cannot join or split CRLF. Such edits may span several rows as long
@@ -183,7 +224,7 @@ impl Batch {
         }
         self.previous = merge;
         self.count += 1;
-        self.byte_end = hit.end();
+        self.byte_end = hit.end;
         self.char_end = start + old.chars().count();
         Ok(())
     }

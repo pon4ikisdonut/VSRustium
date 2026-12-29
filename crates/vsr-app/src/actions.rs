@@ -482,15 +482,8 @@ pub fn execute_command(state: &mut VsrAppState, ctx: &Context, command_id: &str)
                 }
             }
         }
-        "actions.find" => {
-            state.find_bar.open = true;
-            state.find_bar.show_replace = false;
-            state.find_bar.request_focus = true;
-        }
-        "editor.action.startFindReplaceAction" => {
-            state.find_bar.open = true;
-            state.find_bar.show_replace = true;
-            state.find_bar.request_focus = true;
+        "actions.find" | "editor.action.startFindReplaceAction" | "toggleFindInSelection" => {
+            crate::ui::code_editor::find::open(state, command_id);
         }
         "undo" | "redo" => {
             if let Some(doc) = state.active_doc_mut() {
