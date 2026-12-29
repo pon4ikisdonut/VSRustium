@@ -12,7 +12,7 @@ const message: string = "safe";
 it("second", () => {});
 "#;
 
-fn setup(base: &Path) -> (Context, VsrAppState, Arc<Mutex<Explorer>>) {
+pub(super) fn setup(base: &Path) -> (Context, VsrAppState, Arc<Mutex<Explorer>>) {
     let root = base.join("project");
     fs::create_dir(&root).unwrap();
     let root = root.canonicalize().unwrap();
@@ -31,7 +31,7 @@ fn setup(base: &Path) -> (Context, VsrAppState, Arc<Mutex<Explorer>>) {
     (ctx, app, stored)
 }
 
-fn wait_for(
+pub(super) fn wait_for(
     ctx: &Context,
     app: &mut VsrAppState,
     stored: &Mutex<Explorer>,

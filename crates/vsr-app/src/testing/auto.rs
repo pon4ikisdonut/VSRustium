@@ -1,5 +1,6 @@
-//! File events invalidate the explorer, but only a visible JS/TS view can
-//! schedule work. This path calls the static parser directly, never a runner.
+//! Only visible explorers can schedule a static scan. Python declarations
+//! stay separate from the runnable cases returned by an approved collector.
+mod python;
 #[cfg(test)]
 mod tests;
 
@@ -62,12 +63,12 @@ fn relevant(provider: Provider, path: &Path) -> bool {
     }
 }
 
-struct Scan {
+struct Scan<T = discovery::Inventory> {
     cancel: Arc<AtomicBool>,
-    result: oneshot::Receiver<io::Result<discovery::Inventory>>,
+    result: oneshot::Receiver<io::Result<T>>,
 }
 
-impl Drop for Scan {
+impl<T> Drop for Scan<T> {
     fn drop(&mut self) {
         self.cancel.store(true, Ordering::Relaxed);
     }
@@ -90,6 +91,7 @@ fn scan(root: &Path, cancel: &Arc<AtomicBool>) -> io::Result<discovery::Inventor
 
 pub(super) struct Auto {
     pub enabled: bool,
+    python: python::Preview,
     due: Option<Instant>,
     scan: Option<Scan>,
     notice: Option<String>,
@@ -104,10 +106,18 @@ impl Default for Auto {
 
 impl Auto {
     pub fn new(enabled: bool) -> Self {
-        Self { enabled, due: Some(Instant::now()), scan: None, notice: None, stale: false }
+        Self {
+            enabled,
+            python: python::Preview::default(),
+            due: Some(Instant::now()),
+            scan: None,
+            notice: None,
+            stale: false,
+        }
     }
 
     pub fn pause(&mut self) {
+        self.python.pause();
         if self.scan.take().is_some() {
             self.due = Some(Instant::now());
         }
@@ -126,12 +136,24 @@ impl Auto {
 
 impl Explorer {
     fn files_changed(&mut self, paths: &[PathBuf], now: Instant) {
-        if self.root.as_os_str().is_empty()
-            || (self.provider != Provider::Node && self.tests.is_empty() && self.pending.is_none())
-        {
+        if self.root.as_os_str().is_empty() {
             return;
         }
         let ordinary = command_path(&self.root).ok();
+        if self.provider.uses_python() {
+            let ordinary = ordinary.as_deref().map(Path::new);
+            if paths.iter().any(|path| {
+                path.strip_prefix(&self.root)
+                    .ok()
+                    .or_else(|| path.strip_prefix(ordinary?).ok())
+                    .is_some_and(|path| python::relevant(self.provider, path))
+            }) {
+                self.auto.python.changed(now);
+            }
+        }
+        if self.provider != Provider::Node && self.tests.is_empty() && self.pending.is_none() {
+            return;
+        }
         let measuring =
             matches!(self.pending.as_ref().map(|p| &p.action), Some(Action::Coverage(_)));
         let matched = paths.iter().any(|path| {
@@ -260,6 +282,23 @@ impl Explorer {
     }
 
     pub(super) fn auto_discovery(&mut self, state: &mut VsrAppState, ui: &mut Ui) {
+        if self.provider.uses_python() {
+            if visible(state)
+                && state.active_root() == Some(&self.root)
+                && !state.remote.is_mounted()
+                && self.pending.is_none()
+            {
+                self.auto.python.show(
+                    state,
+                    ui,
+                    self.provider,
+                    &mut self.auto.enabled,
+                    self.tests.is_empty(),
+                );
+            } else {
+                self.auto.python.pause();
+            }
+        }
         if self.provider == Provider::Node {
             if ui
                 .checkbox(&mut self.auto.enabled, "Auto Discover")
