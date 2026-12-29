@@ -80,6 +80,7 @@ pub enum Overlay {
     None,
     CommandPalette,
     QuickOpen,
+    QuickOpenRoots(quick_open::RootPicker),
     QuickOpenFolder(quick_open::FolderScope),
     RecentFolders,
     ThemePicker,

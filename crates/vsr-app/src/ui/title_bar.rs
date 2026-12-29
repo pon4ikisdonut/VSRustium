@@ -224,6 +224,11 @@ const MENUS: &[(&str, Key, &[Item])] = &[
             Command("Forward", FORWARD, "Alt+Right"),
             Separator,
             Command("Go to File...", "workbench.action.quickOpen", "Ctrl+P"),
+            Command(
+                "Quick Open in Workspace Folder...",
+                "workbench.action.quickOpenInWorkspaceFolder",
+                "",
+            ),
             Command("Focus and Select Breadcrumbs", "breadcrumbs.focusAndSelect", "Ctrl+Shift+."),
             Command("Go to Symbol in Editor...", "workbench.action.gotoSymbol", "Ctrl+Shift+O"),
             Command("Go to Symbol in Workspace...", "workbench.action.showAllSymbols", "Ctrl+T"),

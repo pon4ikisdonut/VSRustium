@@ -13,6 +13,7 @@ mod folding;
 mod insert_cursor;
 mod marker;
 mod navigation;
+mod roots;
 mod smart_select;
 mod zen;
 

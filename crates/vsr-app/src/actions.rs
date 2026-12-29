@@ -152,6 +152,10 @@ pub fn execute_command(state: &mut VsrAppState, ctx: &Context, command_id: &str)
         "workbench.action.quickOpen" => {
             open_overlay(state, Overlay::QuickOpen);
         }
+        "workbench.action.quickOpenInWorkspaceFolder" => {
+            let picker = crate::state::quick_open::RootPicker::new(state);
+            open_overlay(state, Overlay::QuickOpenRoots(picker));
+        }
         "breadcrumbs.focusAndSelect" => {
             let scope = state.active_tab_ref().and_then(|tab| {
                 let path = tab.file_path()?;

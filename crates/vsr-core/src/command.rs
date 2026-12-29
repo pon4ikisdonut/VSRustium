@@ -187,6 +187,12 @@ pub fn builtin_commands() -> Vec<CommandDescriptor> {
         cmd!("workbench.action.navigateForward", "Go Forward", Some("Go"), Some("Alt+Right")),
         cmd!("workbench.action.quickOpen", "Go to File...", Some("Go"), Some("Ctrl+P")),
         cmd!(
+            "workbench.action.quickOpenInWorkspaceFolder",
+            "Quick Open in Workspace Folder...",
+            Some("Go"),
+            None
+        ),
+        cmd!(
             "breadcrumbs.focusAndSelect",
             "Focus and Select Breadcrumbs",
             Some("Go"),

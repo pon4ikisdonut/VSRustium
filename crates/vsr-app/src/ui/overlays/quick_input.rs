@@ -15,6 +15,7 @@ use crate::{
 };
 
 mod files;
+mod roots;
 
 const ROW: f32 = 22.;
 const FIELD: f32 = 26.;
@@ -40,6 +41,7 @@ enum Action {
     Command(String),
     Activate { package: String, command: String },
     Folder(vsr_workspace::RecentEntry),
+    Browse(crate::state::quick_open::RootPicker, usize),
     Checkout(String),
     Track(crate::git_roots::branch::Candidate),
     CreateBranch,
@@ -66,6 +68,10 @@ impl Item {
     fn run(self, state: &mut VsrAppState, ctx: &Context) {
         match self.action {
             Action::Folder(entry) => crate::multi::guard::open(state, ctx, entry.path),
+            Action::Browse(picker, index) => {
+                crate::actions::open_overlay(state, Overlay::QuickOpenFolder(picker.scope(index)));
+                ctx.request_repaint();
+            }
             Action::Command(id) => execute_command(state, ctx, &id),
             Action::Activate { package, command } => {
                 crate::host::activate_command(state, &package, &command)
@@ -170,6 +176,9 @@ fn file_results<'a>(state: &VsrAppState, query: &'a str, editors: bool) -> Resul
 }
 
 fn results<'a>(state: &VsrAppState, query: &'a str) -> Results<'a> {
+    if let Overlay::QuickOpenRoots(picker) = &state.overlay {
+        return roots::results(picker, query);
+    }
     if matches!(state.overlay, Overlay::QuickOpenFolder(_)) {
         return file_results(state, query, false);
     }
@@ -449,6 +458,16 @@ pub(super) fn release_focus(ctx: &Context) {
 }
 
 pub(super) fn show(state: &mut VsrAppState, ctx: &Context) {
+    // Keep an invalidated picker modal until dismissed. Otherwise a queued
+    // search keystroke or Enter could land in the editor behind it.
+    let stale =
+        if let Some(picker) = state.overlay.root_picker().filter(|picker| !picker.valid(state)) {
+            state.file_ranking.clear();
+            state.overlay = Overlay::QuickOpenRoots(picker.clone());
+            true
+        } else {
+            false
+        };
     let field_id = Id::new("quick-input-field");
     let is_theme = matches!(state.overlay, Overlay::ThemePicker | Overlay::IconThemePicker);
     let recent = state.overlay == Overlay::RecentFolders;
@@ -477,9 +496,12 @@ pub(super) fn show(state: &mut VsrAppState, ctx: &Context) {
     let width = (screen.width() - 16.).clamp(36., 600.);
     let top = screen.top() + 36_f32.min(screen.height() * 0.1);
     let scoped = matches!(state.overlay, Overlay::QuickOpenFolder(_));
+    let roots = matches!(state.overlay, Overlay::QuickOpenRoots(_));
+    let row_height = if roots { 2. * ROW } else { ROW };
     let scope_height = if scoped { ROW } else { 0. };
-    let height =
-        (screen.bottom() - top - FIELD - 24. - scope_height).min(screen.height() * 0.4).max(ROW);
+    let height = (screen.bottom() - top - FIELD - 24. - scope_height)
+        .min(screen.height() * 0.4)
+        .max(row_height);
     let p = state.palette.clone();
     let color = |key: &str, fallback| {
         state.theme.raw_colors.get(key).map_or(fallback, |hex| hex_to_color32(hex, fallback))
@@ -527,7 +549,7 @@ pub(super) fn show(state: &mut VsrAppState, ctx: &Context) {
                     let mut step = None;
                     if let Overlay::QuickOpenFolder(scope) = &state.overlay {
                         let dir = &scope.dir;
-                        let label = crate::state::quick_open::Paths::new(state).display(dir);
+                        let label = roots::scope_label(state, scope);
                         let label = if label.is_empty() {
                             dir.file_name()
                                 .unwrap_or(dir.as_os_str())
@@ -550,10 +572,10 @@ pub(super) fn show(state: &mut VsrAppState, ctx: &Context) {
                                     .truncate(),
                             )
                             .on_hover_ui(|ui| {
-                                ui.label(dir.to_string_lossy());
-                                ui.weak(
-                                    "Use Left and Right in an empty field to move along the path",
-                                );
+                                ui.label(crate::ui::review::text(&dir.to_string_lossy()).as_ref());
+                                if scope.picker.is_none() {
+                                    ui.weak("Use Left and Right in an empty field to move along the path");
+                                }
                             });
                         });
                         if state.overlay_query.is_empty() {
@@ -593,6 +615,8 @@ pub(super) fn show(state: &mut VsrAppState, ctx: &Context) {
                         "Open Recent Folder or Workspace"
                     } else if is_branch {
                         "Switch branches or track a cached remote branch"
+                    } else if roots {
+                        "Select a workspace folder by name or path"
                     } else if scoped && !unscoped {
                         "Search in this folder (file:line:column)"
                     } else {
@@ -600,7 +624,7 @@ pub(super) fn show(state: &mut VsrAppState, ctx: &Context) {
                     };
                     ui.memory_mut(|mem| mem.request_focus(field_id));
                     let enter = ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Enter));
-                    let navigate = navigation(ctx, (height / ROW).floor() as usize);
+                    let navigate = navigation(ctx, (height / row_height).floor() as usize);
                     let before = state.overlay_query.starts_with('@');
                     let edit = ui.put(
                         field.shrink2(vec2(6., 1.)),
@@ -614,7 +638,7 @@ pub(super) fn show(state: &mut VsrAppState, ctx: &Context) {
                             .desired_width(f32::INFINITY)
                             .hint_text(hint),
                     );
-                    if !is_theme && !is_branch && !recent && !scoped {
+                    if !is_theme && !is_branch && !recent && !scoped && !roots {
                         state.overlay = match state.overlay_query.chars().next() {
                             Some('>') => Overlay::CommandPalette,
                             Some(':') => Overlay::GoToLine,
@@ -628,7 +652,21 @@ pub(super) fn show(state: &mut VsrAppState, ctx: &Context) {
                             state.document_symbol_picker = None;
                         }
                     }
-                    let mut data = results(state, &state.overlay_query);
+                    let mut data = if stale {
+                        const MESSAGE: &str = "Workspace folders changed. Choose a folder again.";
+                        if enter {
+                            cancel = true;
+                            state.toast(NotificationLevel::Warning, MESSAGE);
+                        }
+                        Results {
+                            items: Vec::new(),
+                            filter: "",
+                            empty: format!("{MESSAGE} (Esc to close)"),
+                            waiting: false,
+                        }
+                    } else {
+                        results(state, &state.overlay_query)
+                    };
                     let reset = fresh || edit.changed() || unscoped || moved;
                     let enter = state.file_ranking.submit(enter, data.waiting, reset);
                     if reset {
@@ -676,7 +714,7 @@ pub(super) fn show(state: &mut VsrAppState, ctx: &Context) {
                     } else {
                         let mut scroll = ScrollArea::vertical()
                             .max_height(height)
-                            .min_scrolled_height(ROW)
+                            .min_scrolled_height(row_height)
                             .auto_shrink([false, true]);
                         if reset {
                             scroll = scroll.vertical_scroll_offset(0.);
@@ -684,7 +722,7 @@ pub(super) fn show(state: &mut VsrAppState, ctx: &Context) {
                         scroll.show(ui, |ui| {
                             for (i, item) in data.items.iter().enumerate() {
                                 let (rect, response) = ui.allocate_exact_size(
-                                    vec2(ui.available_width(), ROW),
+                                    vec2(ui.available_width(), row_height),
                                     if recent { Sense::hover() } else { Sense::click() },
                                 );
                                 if i == index && (reset || old != index) {
@@ -787,7 +825,10 @@ pub(super) fn show(state: &mut VsrAppState, ctx: &Context) {
                                 if response.clicked() {
                                     picked = Some(i);
                                 }
-                                response.on_hover_cursor(egui::CursorIcon::PointingHand);
+                                let response = response.on_hover_cursor(egui::CursorIcon::PointingHand);
+                                if roots {
+                                    roots::tooltip(response, item);
+                                }
                             }
                         });
                     }
@@ -877,9 +918,10 @@ fn paint_item(
         .with_clip_rect(Rect::from_min_max(pos2(left, rect.top()), pos2(right, rect.bottom())));
     let ranges = matches(&item.label, filter);
     let detail_filter = if ranges.is_some() { "" } else { filter };
-    for (text, size, color, hits) in [
-        (&item.label, 13., fg, ranges),
-        (&item.detail, 12., muted, matches(&item.detail, detail_filter)),
+    let stacked = matches!(item.action, Action::Browse(..));
+    for (text, size, color, hits, detail) in [
+        (&item.label, 13., fg, ranges, false),
+        (&item.detail, 12., muted, matches(&item.detail, detail_filter), true),
     ] {
         if text.is_empty() || left >= right {
             continue;
@@ -897,11 +939,22 @@ fn paint_item(
             start = range.end;
         }
         job.append(&text[start..], 0., fmt);
-        job.wrap = egui::text::TextWrapping::truncate_at_width(right - left);
+        if !stacked || !detail {
+            job.wrap = egui::text::TextWrapping::truncate_at_width(right - left);
+        }
         let galley = painter.layout_job(job);
         let size = galley.size();
-        painter.galley(pos2(left, y - size.y * 0.5), galley, color);
-        left += size.x + 8.;
+        let mut center = pos2(left, y);
+        if stacked {
+            center.y += if detail { 9. } else { -9. };
+            if detail {
+                // Long workspace paths usually share a prefix. Keep the end visible.
+                center.x = left.min(right - size.x);
+            }
+        } else {
+            left += size.x + 8.;
+        }
+        painter.galley(center - vec2(0., size.y * 0.5), galley, color);
     }
 }
 

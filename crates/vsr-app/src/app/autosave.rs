@@ -45,8 +45,12 @@ impl Tracker {
             Overlay::CompareSaved { tab_id } => Some(tab_id),
             _ => None,
         };
+        // The folder and file pickers are two steps of the same command.
+        // Keep focus until a file is chosen, without suspending timers.
+        let browsing = state.overlay.root_picker().is_some();
         let active = state.active_tab.filter(|id| {
-            editor_focused || (Some(*id) == reviewing && reviewing == self.focused_tab)
+            editor_focused
+                || (Some(*id) == self.focused_tab && (browsing || Some(*id) == reviewing))
         });
         let previous = std::mem::replace(&mut self.focused_tab, active);
         if workspace.mode != AutoSave::AfterDelay && user.mode != AutoSave::AfterDelay {

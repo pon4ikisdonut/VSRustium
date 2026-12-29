@@ -608,7 +608,10 @@ fn context_keys(state: &VsrAppState) -> ContextKeys {
         && state.active_doc().is_some();
     let in_quick_open = matches!(
         state.overlay,
-        Overlay::QuickOpen | Overlay::QuickOpenFolder(_) | Overlay::CommandPalette
+        Overlay::QuickOpen
+            | Overlay::QuickOpenRoots(_)
+            | Overlay::QuickOpenFolder(_)
+            | Overlay::CommandPalette
     );
 
     let mut keys = ContextKeys::new()

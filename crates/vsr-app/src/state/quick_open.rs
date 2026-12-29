@@ -11,12 +11,82 @@ use vsr_workspace::search::{fuzzy_filter_files_iter_by, FuzzyFileMatch};
 const LIMIT: usize = 100;
 const WORKER_THRESHOLD: usize = 4096;
 
+// Keep the ordered paths and labels the user actually saw. A root reorder
+// or rename need not replace the file index or the workspace generation.
+#[derive(Debug)]
+struct Roots {
+    session: Weak<()>,
+    workspace: Option<PathBuf>,
+    folders: Vec<(PathBuf, String)>,
+    fallback: bool,
+}
+
+#[derive(Clone, Debug)]
+pub struct RootPicker(Arc<Roots>);
+
+impl PartialEq for RootPicker {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+}
+
+impl Eq for RootPicker {}
+
+impl super::Overlay {
+    pub(crate) fn root_picker(&self) -> Option<&RootPicker> {
+        match self {
+            Self::QuickOpenRoots(picker) => Some(picker),
+            Self::QuickOpenFolder(scope) => scope.picker.as_ref(),
+            _ => None,
+        }
+    }
+}
+
+impl RootPicker {
+    pub(crate) fn new(state: &VsrAppState) -> Self {
+        let mut folders = state.folders.clone();
+        if folders.is_empty() {
+            if let Some(path) = &state.workspace_root {
+                let name = path.file_name().unwrap_or(path.as_os_str()).to_string_lossy();
+                folders.push((path.clone(), name.into_owned()));
+            }
+        }
+        Self(Arc::new(Roots {
+            session: state.git.session(),
+            workspace: state.workspace_id().cloned(),
+            folders,
+            fallback: state.folders.is_empty(),
+        }))
+    }
+
+    pub(crate) fn valid(&self, state: &VsrAppState) -> bool {
+        state.git.valid(&self.0.session)
+            && self.0.workspace.as_ref() == state.workspace_id()
+            && if self.0.fallback {
+                state.folders.is_empty()
+                    && state.workspace_root.as_ref() == self.0.folders.first().map(|(dir, _)| dir)
+            } else {
+                self.0.folders == state.folders
+            }
+    }
+
+    pub(crate) fn folders(&self) -> &[(PathBuf, String)] {
+        &self.0.folders
+    }
+
+    pub(crate) fn scope(&self, index: usize) -> FolderScope {
+        let dir = self.0.folders[index].0.clone();
+        FolderScope { origin: dir.clone(), dir, picker: Some(self.clone()) }
+    }
+}
+
 /// A split-pane breadcrumb refers to its own file, even if the other pane has focus.
 /// Keep its directory so right-arrow can retrace the same path after stepping up.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FolderScope {
     pub(crate) dir: PathBuf,
     origin: PathBuf,
+    pub(crate) picker: Option<RootPicker>,
 }
 
 pub(crate) fn tab_root<'a>(state: &'a VsrAppState, path: &Path) -> Option<&'a Path> {
@@ -33,8 +103,11 @@ impl FolderScope {
     pub(crate) fn for_file(state: &VsrAppState, file: &Path, dir: &Path) -> Option<Self> {
         let origin = file.parent()?;
         let root = tab_root(state, file)?;
-        (dir.starts_with(root) && origin.starts_with(dir))
-            .then(|| Self { dir: dir.to_owned(), origin: origin.to_owned() })
+        (dir.starts_with(root) && origin.starts_with(dir)).then(|| Self {
+            dir: dir.to_owned(),
+            origin: origin.to_owned(),
+            picker: None,
+        })
     }
 
     pub(crate) fn step(&self, state: &VsrAppState, forward: bool) -> Option<Self> {
@@ -48,7 +121,7 @@ impl FolderScope {
         } else {
             self.dir.parent().filter(|dir| dir.starts_with(root))?.to_owned()
         };
-        Some(Self { dir, origin: self.origin.clone() })
+        Some(Self { dir, ..self.clone() })
     }
 }
 

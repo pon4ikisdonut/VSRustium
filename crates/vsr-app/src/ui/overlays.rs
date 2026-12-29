@@ -135,6 +135,7 @@ pub fn show(state: &mut VsrAppState, ctx: &Context) {
         }
         Overlay::CommandPalette
         | Overlay::QuickOpen
+        | Overlay::QuickOpenRoots(_)
         | Overlay::QuickOpenFolder(_)
         | Overlay::RecentFolders
         | Overlay::ThemePicker
