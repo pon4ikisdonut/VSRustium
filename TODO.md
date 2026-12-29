@@ -88,6 +88,8 @@ The goal is a fast native Rust editor for everyday use with familiar VS Code wor
 | Testing | [x] Run discovered local tests in the current file | Use two modules with the same test name. Include hidden cases, leave the neighbor untouched and reject changed sources. Check pytest, unittest and node:test. |
 | Testing | [x] Run the unittest or pytest case at the cursor | Include decorated and parameterized cases. Repeat the original choice after moving the cursor and reject late collection changes. |
 | Testing | [x] Run a discovered local node:test call at the cursor | Select a multiline test in a nested suite under a filter, repeat with BOM and CRLF, and reject dynamic or stale selections. |
+| Testing | [x] Run a local Cargo test at the cursor or the tests in a source file | Repeat a name across packages, binaries and integration tests. Check hidden cases, expected panics, ignored tests and source changes. |
+| Extensions | [x] Pick an action from a trusted Node message | Check item identity, message levels, mouse and keyboard choice, dismissal and a label changed while waiting. |
 | Extensions | [x] Expose resolved editor preferences during explicit Node commands | Use an active file in each of two roots. Check that the values follow the owner and are unavailable to delayed callbacks and other URIs. |
 | Extensions | [x] On dev, disable, enable, uninstall and update managed extensions with rollback | Keep external installations read-only and preserve the enabled state. Continue testing locked files and concurrent windows. |
 | Extensions | [x] Recommendations, dependency checks and editor snapshot events | Distinguish required packages from packs and reject missing or disabled requirements. Dispose commands on shutdown. |
@@ -150,6 +152,7 @@ The goal is a fast native Rust editor for everyday use with familiar VS Code wor
 - [x] **Language tools** — peek at unsaved definitions, cancel without navigating and open a target. Add and remove hint providers without showing results from an old registration.
 - [x] **Language tools** — replay incremental and full changes on one server through a CRLF split. Check ranges, semantic tokens and hints with Unicode separators.
 - [x] **Language tools** — match local file patterns on static and dynamic inlay providers. Handle an empty result during indexing, refresh once when loading finishes and leave idle editors alone.
+- [x] **Language tools** — search folder symbols with Ctrl+T. Review local Rust implementations in the Peek window and test the same URI with different punctuation escaping and drive-letter casing.
 - [ ] **Language tools** — broaden real-server checks for actions, rename, hints and references across languages. Extend relative and notebook selectors and add inline placement that preserves cursor geometry.
 - [x] **Merges** — aligned Current, Incoming and diff3 Base comparisons, per-conflict drafts, keyboard navigation and safe save.
 - [x] **Git stashes** — review and save literal paths with optional untracked files, apply by object ID with the index, handle conflicts and retain the entry.

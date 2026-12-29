@@ -8,6 +8,10 @@ The [20-workflow estimate](docs/PARITY.md) remains **67.5%**. The changes below 
 
 ### Added
 
+- Find a symbol with `Ctrl+T` in the active file’s language and workspace folder.
+- Preview Rust references and implementations from Code Lens. The preview understands Windows drive-letter case and escaped file names.
+- Run a discovered Cargo test at the cursor or run the tests in its source file. Keep package, target and module identity.
+- Choose actions on information, warning and error messages from an approved Node command.
 - Pin and remove recent folders and workspaces on Welcome or in the searchable `Ctrl+R` list.
 - Fold and unfold one block or the whole file from **View → Folding** and the keyboard.
 - Inspect Code Lens titles from a local language server and go to the corresponding lines.
