@@ -24,6 +24,7 @@ use crate::types::{
 };
 
 pub mod inlay;
+mod rpc;
 pub mod semantic;
 mod startup;
 pub mod workspace;
@@ -1012,7 +1013,11 @@ async fn handle_incoming_message(
     workspace: Option<&WorkspaceMap>,
     folders: Option<&Value>,
 ) -> Result<(), LspError> {
-    let mut msg: Value = match serde_json::from_slice(payload) {
+    // Serde also accepts positional arrays for structs. LSP has no batch mode.
+    if payload.iter().find(|c| !c.is_ascii_whitespace()) != Some(&b'{') {
+        return Ok(());
+    }
+    let msg: rpc::Message<'_> = match serde_json::from_slice(payload) {
         Ok(val) => val,
         Err(err) => {
             tracing::warn!(error = %err, "Failed to parse incoming LSP JSON message");
@@ -1021,61 +1026,54 @@ async fn handle_incoming_message(
     };
 
     // Response to a client request has `id` and no `method`.
-    if msg.get("method").is_none() {
-        if let Some(id) = msg.get("id").and_then(Value::as_i64) {
+    let Some(method) = msg.method.as_deref() else {
+        if let Some(id) = msg.id.and_then(|id| id.get().parse::<i64>().ok()) {
             let sender = pending.lock().await.remove(&id);
             if let Some(tx) = sender {
-                if let Some(err_obj) = msg.get("error") {
-                    let code = err_obj.get("code").and_then(Value::as_i64).unwrap_or(-32603);
-                    let message = err_obj
-                        .get("message")
-                        .and_then(Value::as_str)
-                        .unwrap_or("unknown LSP error")
-                        .to_string();
-                    let _ = tx.send(Err(LspError::Rpc { code, message }));
-                } else {
-                    let result = msg.get_mut("result").map(Value::take).unwrap_or(Value::Null);
-                    let _ = tx.send(Ok(result));
-                }
+                let _ = tx.send(msg.response());
             }
         }
         return Ok(());
-    }
+    };
 
     // Server requests use an independent ID space. A server may wait for
     // this reply before it can finish handling one of our pending requests.
-    if let Some(id) = msg.get("id") {
-        let response = match msg["method"].as_str() {
-            Some("workspace/semanticTokens/refresh") => {
-                refresh_tx.semantic.send_modify(|revision| *revision = revision.wrapping_add(1));
-                json!({"jsonrpc":"2.0", "id":id, "result":null})
-            }
-            Some("workspace/inlayHint/refresh") => {
-                refresh_tx.inlay.send_modify(|revision| *revision = revision.wrapping_add(1));
-                json!({"jsonrpc":"2.0", "id":id, "result":null})
-            }
-            Some("workspace/workspaceFolders") => {
-                json!({"jsonrpc":"2.0", "id":id, "result":folders})
-            }
-            Some("workspace/configuration") => configuration_reply(id, &msg["params"]["items"]),
-            _ => {
-                json!({"jsonrpc":"2.0", "id":id, "error":{"code":-32601, "message":"Method not found"}})
-            }
+    if msg.id.is_some() {
+        let Some(id) = msg.request_id() else {
+            tracing::debug!("Ignoring invalid or oversized LSP request ID");
+            return Ok(());
         };
-        // Never wait for the write pipe on the reader task. If even the
-        // dedicated reply queue fills, fail the session instead of wedging it.
-        replies.try_send(serde_json::to_vec(&response)?).map_err(|err| match err {
+        // The reader must not wait on the writer. Reserve a slot before encoding.
+        let reply = replies.try_reserve().map_err(|err| match err {
             mpsc::error::TrySendError::Full(_) => {
                 LspError::Protocol("LSP reply queue is full".into())
             }
             mpsc::error::TrySendError::Closed(_) => LspError::Closed,
         })?;
+        let response = match method {
+            "workspace/semanticTokens/refresh" => {
+                refresh_tx.semantic.send_modify(|revision| *revision = revision.wrapping_add(1));
+                json!({"jsonrpc":"2.0", "id":id, "result":null})
+            }
+            "workspace/inlayHint/refresh" => {
+                refresh_tx.inlay.send_modify(|revision| *revision = revision.wrapping_add(1));
+                json!({"jsonrpc":"2.0", "id":id, "result":null})
+            }
+            "workspace/workspaceFolders" => {
+                json!({"jsonrpc":"2.0", "id":id, "result":folders})
+            }
+            "workspace/configuration" => msg.configuration_reply(id),
+            _ => {
+                json!({"jsonrpc":"2.0", "id":id, "error":{"code":-32601, "message":"Method not found"}})
+            }
+        };
+        reply.send(serde_json::to_vec(&response)?);
         return Ok(());
     }
 
-    if let Some("textDocument/publishDiagnostics") = msg.get("method").and_then(Value::as_str) {
-        if let Some(params_val) = msg.get("params") {
-            match serde_json::from_value::<PublishDiagnosticsParams>(params_val.clone()) {
+    if method == "textDocument/publishDiagnostics" {
+        if let Some(params_val) = msg.params {
+            match serde_json::from_str::<PublishDiagnosticsParams>(params_val.get()) {
                 Ok(params) => {
                     let converted: Vec<Diagnostic> =
                         params.diagnostics.iter().map(lsp_diagnostic_to_core).collect();
@@ -1107,11 +1105,11 @@ async fn fail_all_pending(pending: &PendingMap) {
 
 const MAX_CONFIG_ITEMS: usize = 4096;
 
-fn configuration_reply(id: &Value, items: &Value) -> Value {
+fn configuration_reply(id: &Value, count: Option<usize>) -> Value {
     // Bound the reply before allocating one JSON null per requested section.
-    match items.as_array() {
-        Some(items) if items.len() <= MAX_CONFIG_ITEMS => {
-            json!({"jsonrpc":"2.0", "id":id, "result":vec![Value::Null; items.len()]})
+    match count {
+        Some(n) if n <= MAX_CONFIG_ITEMS => {
+            json!({"jsonrpc":"2.0", "id":id, "result":vec![(); n]})
         }
         _ => json!({"jsonrpc":"2.0", "id":id, "error":{"code":-32602,
             "message":"Expected a bounded array of configuration items"}}),
@@ -1126,12 +1124,12 @@ mod tests {
     fn configuration_reply_limits_and_preserves_request_id() {
         let id = json!("request");
         for n in [0, 1, MAX_CONFIG_ITEMS] {
-            let reply = configuration_reply(&id, &Value::Array(vec![Value::Null; n]));
+            let reply = configuration_reply(&id, Some(n));
             assert_eq!(reply["result"], Value::Array(vec![Value::Null; n]));
             assert_eq!(reply["id"], id);
         }
-        for bad in [Value::Null, json!({}), Value::Array(vec![Value::Null; MAX_CONFIG_ITEMS + 1])] {
-            let reply = configuration_reply(&id, &bad);
+        for bad in [None, Some(MAX_CONFIG_ITEMS + 1)] {
+            let reply = configuration_reply(&id, bad);
             assert_eq!(reply["error"]["code"], -32602);
             assert_eq!(reply["id"], id);
             assert!(reply.get("result").is_none());

@@ -66,6 +66,12 @@ while True:
         send_msg({'jsonrpc':'2.0','id':msg_id,'result':reply['result']})
     elif method == 'test/reverseRequests':
         # The server's request ID may overlap a client request still in flight.
+        send_msg([msg_id])
+        send_msg({'jsonrpc': '2.0', 'id': msg_id, 'params': {'items': [{}] * 4097},
+                  'method': 'workspace/configuration'})
+        reply = read_msg()
+        assert reply['id'] == msg_id and reply['error']['code'] == -32602
+        assert 'result' not in reply
         send_msg({'jsonrpc': '2.0', 'id': msg_id, 'method': 'workspace/configuration',
                   'params': {'items': [{'section': 'a'}, {'section': 'b'}]}})
         assert read_msg() == {'jsonrpc': '2.0', 'id': msg_id, 'result': [None, None]}
