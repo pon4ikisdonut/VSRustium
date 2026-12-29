@@ -1,0 +1,99 @@
+name: Bug report
+description: Report a reproducible bug or regression in VSRustium
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for reporting a bug! Please search existing issues first and follow the [Issue guidelines](https://github.com/pon4ikisdonut/VSRustium/blob/main/.github/ISSUE_GUIDELINES.md).
+
+        **Security vulnerabilities:** do **not** post live exploits or credentials in public issues. Keep reports defensive or use GitHub Security Advisories for critical flaws.
+
+  - type: input
+    id: version
+    attributes:
+      label: Version / commit
+      description: Release version (e.g. `v0.2.3`) or branch + commit SHA (e.g. `dev @ 1e60f14`).
+      placeholder: v0.2.3
+    validations:
+      required: true
+
+  - type: dropdown
+    id: os
+    attributes:
+      label: Operating system
+      options:
+        - Windows
+        - Linux
+        - macOS
+        - Other
+    validations:
+      required: true
+
+  - type: dropdown
+    id: area
+    attributes:
+      label: Area
+      description: Pick the closest subsystem so the issue can be labeled and triaged quickly.
+      options:
+        - "area: editor"
+        - "area: ui"
+        - "area: lsp-dap"
+        - "area: terminal"
+        - "area: git"
+        - "area: workspace"
+        - "area: config"
+        - "area: extensions"
+        - "area: containers"
+        - "area: notebook"
+        - "area: testing"
+        - "area: remote"
+        - "area: updates"
+        - "area: packaging"
+    validations:
+      required: true
+
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem description
+      description: Clear summary of what went wrong (include file paths / line numbers if known).
+    validations:
+      required: true
+
+  - type: textarea
+    id: repro
+    attributes:
+      label: Steps to reproduce
+      placeholder: |
+        1. Open ...
+        2. Run ...
+        3. Observe ...
+    validations:
+      required: true
+
+  - type: textarea
+    id: expected_actual
+    attributes:
+      label: Expected vs actual behavior
+      placeholder: |
+        - **Expected:** ...
+        - **Actual:** ...
+    validations:
+      required: true
+
+  - type: textarea
+    id: logs
+    attributes:
+      label: Relevant logs, screenshots, or suggested fix
+      description: Optional. Remove any secrets, tokens, or private paths before posting.
+
+  - type: checkboxes
+    id: checks
+    attributes:
+      label: Checklist
+      options:
+        - label: I searched existing open and closed issues for duplicates.
+          required: true
+        - label: I removed any secrets, credentials, or private tokens from logs/snippets.
+          required: true
