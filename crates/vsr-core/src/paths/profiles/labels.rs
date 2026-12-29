@@ -1,7 +1,7 @@
 //! One optional, bounded label per profile. No shared list is rewritten.
 use super::{decode, exists, key, ordinary, AppPaths, Result, VsrError, MAX_BYTES, PROFILES};
 use std::collections::{BTreeMap, BTreeSet};
-use std::fs::{self, File};
+use std::fs::{self, File, TryLockError};
 use std::io::{ErrorKind, Read, Write};
 use std::path::{Path, PathBuf};
 
@@ -45,17 +45,31 @@ fn regular(parent: &Path, name: &str, create_lock: bool) -> Result<File> {
     Ok(file)
 }
 
+pub(super) struct ProfileLock(File);
+
+impl Drop for ProfileLock {
+    fn drop(&mut self) {
+        // A concurrent fork can retain a duplicate until exec, even with
+        // CLOEXEC. Closing only our descriptor would leave flock held.
+        let _ = self.0.unlock();
+    }
+}
+
 // Keep this file stable while a label is atomically replaced. Creation and
 // template publication use the same lock so neither can claim a pending name.
-pub(super) fn lock(base: &AppPaths) -> Result<File> {
+pub(super) fn lock(base: &AppPaths) -> Result<ProfileLock> {
     let parent = base.config_dir.join(PROFILES);
     if !exists(&parent)? {
         return Err(VsrError::Config("Missing profiles folder. Refresh Profiles.".into()));
     }
     let file = regular(&parent, ".names.lock", true)?;
-    file.try_lock()
-        .map_err(|_| VsrError::Config("Profiles are busy. Refresh and retry.".into()))?;
-    Ok(file)
+    file.try_lock().map_err(|err| match err {
+        TryLockError::WouldBlock => {
+            VsrError::Config("Profiles are busy. Refresh and retry.".into())
+        }
+        TryLockError::Error(err) => VsrError::Io(err),
+    })?;
+    Ok(ProfileLock(file))
 }
 
 fn label(dir: &Path, original: &str) -> Result<String> {
@@ -205,4 +219,26 @@ impl AppPaths {
         self.update_label(&list);
         Ok(())
     }
+}
+
+#[test]
+fn profile_lock_releases_even_with_a_live_duplicate_descriptor() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let base = AppPaths::isolated(tmp.path()).expect("absolute temporary root");
+    let first = base.create_profile("First")?;
+    let guard = lock(&base)?;
+    // Keep a duplicate alive across the end of the critical section, as a
+    // child between fork and exec would. Independent opens must still fail
+    // for the entire time that the original guard owns the lock.
+    let inherited = guard.0.try_clone()?;
+    assert!(matches!(
+        base.open_profile("First"),
+        Err(VsrError::Config(message)) if message.contains("Profiles are busy")
+    ));
+    assert!(base.create_profile("Second").is_err());
+    drop(guard);
+    assert_eq!(base.open_profile("First")?, first);
+    base.create_profile("Second")?;
+    drop(inherited);
+    Ok(())
 }

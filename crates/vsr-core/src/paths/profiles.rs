@@ -231,7 +231,7 @@ impl AppPaths {
         Ok(paths)
     }
 
-    fn profile_target(&self, name: &str, fresh: bool) -> Result<(Self, fs::File)> {
+    fn profile_target(&self, name: &str, fresh: bool) -> Result<(Self, labels::ProfileLock)> {
         Self::validate_profile_name(name)?;
         let base = self.base_paths();
         if name.eq_ignore_ascii_case(Self::DEFAULT_PROFILE) {
