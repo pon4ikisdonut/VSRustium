@@ -1,6 +1,13 @@
-use egui::{Context, Id, Key, RichText, ScrollArea};
+use egui::{text::LayoutJob, Context, FontId, Id, Key, RichText, ScrollArea, TextFormat, Ui};
 
 use super::{quick_input, VsrAppState};
+use crate::state::definition::Preview;
+use crate::theme::ThemePalette;
+use crate::ui::{icons, review};
+
+const ROW: f32 = 26.;
+const CODE_LINE: f32 = 21.;
+const FONT: f32 = 14.;
 
 pub(super) fn show(state: &mut VsrAppState, ctx: &Context) {
     if ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, Key::Escape)) {
@@ -11,28 +18,42 @@ pub(super) fn show(state: &mut VsrAppState, ctx: &Context) {
     let Some(picker) = &state.definition_picker else { return };
     let p = &state.palette;
     let screen = ctx.screen_rect();
-    let width = (screen.width() - 48.).clamp(80., 740.);
-    let height = (screen.height() - 122.).clamp(64., 360.);
+    let width = (screen.width() - 48.).clamp(80., 860.);
+    let height = (screen.height() - 128.).clamp(64., 360.);
     let count = picker.targets.len();
-    let list_height = (height * 0.4).min(count as f32 * 26.).max(24.);
+    let list_height = if count > 1 { (height * 0.4).min(count as f32 * ROW) } else { 0. };
     let index =
-        quick_input::navigation(ctx, (list_height / 26.).max(1.) as usize)(picker.selected, count);
+        quick_input::navigation(ctx, (list_height / ROW).max(1.) as usize)(picker.selected, count);
     let mut selected = index;
     let mut close = false;
     let mut open =
         count != 0 && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, Key::Enter));
-    let dialog = egui::Modal::new(Id::new("peek-definition")).show(ctx, |ui| {
+    let frame = egui::Frame::window(&ctx.style())
+        .fill(p.editor_bg)
+        .stroke(egui::Stroke::new(1.0_f32, p.focus_border))
+        .inner_margin(10);
+    let dialog = egui::Modal::new(Id::new("peek-definition")).frame(frame).show(ctx, |ui| {
         ui.set_width(width);
         ui.horizontal(|ui| {
             ui.strong("Peek Definition");
-            if count > 0 {
+            if count > 1 || picker.truncated {
                 let more = if picker.truncated { "+" } else { "" };
                 ui.weak(format!("{} / {count}{more}", index + 1));
             }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                close = ui.button("Close").clicked();
-                if width > 380. {
-                    ui.weak("↑ ↓ Select    Enter Open    Esc Close");
+                close = ui.button("Close").on_hover_text("Escape").clicked();
+                if count > 0 {
+                    open |= ui
+                        .add_enabled(picker.error.is_none(), egui::Button::new("Open"))
+                        .on_hover_text("Enter")
+                        .clicked();
+                }
+                if width > 540. {
+                    ui.weak(if count > 1 {
+                        "↑ ↓ Select     Enter Open     Esc Close"
+                    } else {
+                        "Enter Open     Esc Close"
+                    });
                 }
             });
         });
@@ -44,117 +65,149 @@ pub(super) fn show(state: &mut VsrAppState, ctx: &Context) {
             });
             return;
         }
-        ScrollArea::vertical()
-            .id_salt(("definition-targets", picker.request))
-            .max_height(list_height)
-            .auto_shrink([false, false])
-            .show(ui, |ui| {
-                for (i, target) in picker.targets.iter().enumerate() {
-                    let name = target.path.file_name().unwrap_or_default().to_string_lossy();
-                    let mut text =
-                        format!("{} · {}", name, target.range.start.line.saturating_add(1));
-                    if name != target.label {
-                        text.push_str("    ");
-                        text.push_str(&target.label);
-                    }
-                    let row = ui
-                        .add_sized(
-                            [ui.available_width(), 22.],
-                            egui::Button::new(RichText::new(text).monospace().size(12.))
-                                .frame(false)
-                                .selected(i == index)
-                                .truncate(),
-                        )
-                        .on_hover_text(&target.label);
-                    if index != picker.selected && i == index {
-                        row.scroll_to_me(None);
-                    }
-                    if row.clicked() {
-                        selected = i;
-                    }
-                    if row.double_clicked() {
-                        selected = i;
-                        open = true;
-                    }
-                }
-            });
-        ui.separator();
-        let remaining = (height - list_height).max(38.);
-        ui.allocate_ui(egui::vec2(width, remaining), |ui| {
-            ui.set_min_height(remaining);
-            if selected != picker.selected {
-                ui.spinner();
-            } else if let Some(error) = &picker.error {
-                ui.colored_label(p.error_fg, error);
-            } else if let Some(preview) = &picker.preview {
-                let anchor = Id::new("peek-definition-anchor");
-                let first_view = ui.data_mut(|data| {
-                    let old = data.get_temp::<(u64, usize)>(anchor);
-                    data.insert_temp(anchor, (picker.request, index));
-                    old != Some((picker.request, index))
-                });
-                let suffix = if preview.dirty { "   • Unsaved" } else { "" };
-                ui.add(
-                    egui::Label::new(
-                        RichText::new(format!(
-                            "Ln {}, Col {}{suffix}    {}",
-                            preview.position.line + 1,
-                            preview.position.character + 1,
-                            picker.targets[index].label,
-                        ))
-                        .size(12.)
-                        .color(p.muted_fg),
-                    )
-                    .truncate(),
-                );
-                ScrollArea::both()
-                    .id_salt(("definition-code", picker.request, index))
-                    .max_height((remaining - 22.).max(18.))
-                    .auto_shrink([false, false])
-                    .show(ui, |ui| {
-                        ui.spacing_mut().item_spacing.y = 1.;
-                        for (line, text) in &preview.lines {
-                            let selected = *line == preview.position.line;
-                            let marker = if selected { "›" } else { " " };
-                            let gutter = format!("{marker} {:>4}   ", line + 1);
-                            let mut code = RichText::new(format!("{gutter}{text}"))
-                                .monospace()
-                                .size(13.)
-                                .color(p.foreground);
-                            if selected {
-                                code = code
-                                    .color(p.list_active_selection_fg)
-                                    .background_color(p.list_active_selection_bg)
-                                    .strong();
-                            }
-                            let response =
-                                ui.add(egui::Label::new(code).extend().selectable(false));
-                            if selected && first_view {
-                                // Anchor near the definition, even on a narrow
-                                // screen. Do not recenter on subsequent frames.
-                                let before = ui.painter().layout_no_wrap(
-                                    format!("{gutter}{}", preview.prefix),
-                                    egui::FontId::monospace(13.),
-                                    p.list_active_selection_fg,
-                                );
-                                let x = (response.rect.left() + before.size().x)
-                                    .min(response.rect.right());
-                                let spot = egui::pos2(x, response.rect.center().y);
-                                ui.scroll_to_rect(
-                                    egui::Rect::from_center_size(spot, egui::vec2(12., 18.)),
-                                    Some(egui::Align::Center),
-                                );
-                            }
+        if count > 1 {
+            ScrollArea::vertical()
+                .id_salt(("definition-targets", picker.request))
+                .min_scrolled_height(ROW)
+                .max_height(list_height)
+                .auto_shrink([false, true])
+                .show(ui, |ui| {
+                    for (i, target) in picker.targets.iter().enumerate() {
+                        let label = review::text(&target.label);
+                        let text = format!(
+                            "{}   ·   Ln {}",
+                            label,
+                            target.range.start.line.saturating_add(1)
+                        );
+                        let row = ui
+                            .add_sized(
+                                [ui.available_width(), 22.],
+                                egui::Button::new(RichText::new(text).monospace().size(12.))
+                                    .frame(false)
+                                    .selected(i == index)
+                                    .truncate(),
+                            )
+                            .on_hover_text(label.as_ref());
+                        if index != picker.selected && i == index {
+                            row.scroll_to_me(None);
                         }
-                    });
-            } else {
-                ui.spinner();
+                        if row.clicked() {
+                            selected = i;
+                        }
+                        if row.double_clicked() {
+                            selected = i;
+                            open = true;
+                        }
+                    }
+                });
+            ui.separator();
+        }
+        let target = &picker.targets[index];
+        let preview = picker.preview.as_ref().filter(|_| selected == picker.selected);
+        ui.horizontal(|ui| {
+            let (icon, _) = ui.allocate_exact_size(egui::vec2(18., 20.), egui::Sense::hover());
+            icons::file_icon(ui.painter(), icon.center(), &target.path, 16., p.editor_fg);
+            if let Some(view) = preview {
+                if view.dirty {
+                    ui.colored_label(p.tab_modified_dot, "● Unsaved");
+                }
+                ui.weak(format!(
+                    "Ln {}, Col {}",
+                    view.position.line + 1,
+                    view.position.character + 1
+                ));
             }
+            let label = review::text(&target.label);
+            ui.add(egui::Label::new(RichText::new(label.as_ref()).color(p.editor_fg)).truncate())
+                .on_hover_text(label.as_ref());
         });
+        ui.add_space(3.);
+        let available = (height - list_height).max(CODE_LINE);
+        if let Some(preview) = preview {
+            let anchor = Id::new("peek-definition-anchor");
+            let first_view = ui.data_mut(|data| {
+                let old = data.get_temp::<(u64, usize)>(anchor);
+                data.insert_temp(anchor, (picker.request, index));
+                old != Some((picker.request, index))
+            });
+            ScrollArea::both()
+                .id_salt(("definition-code", picker.request, index))
+                .min_scrolled_height(CODE_LINE)
+                .max_height(available)
+                .auto_shrink([false, true])
+                .show(ui, |ui| code(ui, p, preview, first_view));
+        } else if let Some(error) = &picker.error {
+            ui.colored_label(p.error_fg, review::text(error).as_ref());
+        } else {
+            ui.allocate_ui(egui::vec2(width, available.min(CODE_LINE * 8.)), |ui| {
+                ui.centered_and_justified(|ui| {
+                    ui.spinner();
+                });
+            });
+        }
     });
     if close || dialog.should_close() {
         state.definition_picker = None;
     } else if selected != picker.selected || (open && picker.error.is_none()) {
         state.select_definition(selected, open);
+    }
+}
+
+fn code(ui: &mut Ui, p: &ThemePalette, preview: &Preview, first_view: bool) {
+    let font = FontId::monospace(FONT);
+    ui.spacing_mut().item_spacing.y = 0.;
+    let mut offset = 0;
+    for (line, text) in &preview.lines {
+        let active = *line == preview.position.line;
+        let marker = if active { "›" } else { " " };
+        let gutter = format!("{marker} {:>4}   ", line + 1);
+        let mut job = LayoutJob::default();
+        let number = if active { p.editor_line_number_active_fg } else { p.editor_line_number_fg };
+        job.append(&gutter, 0., TextFormat::simple(font.clone(), number));
+        let end = offset + text.len();
+        let mut cursor = offset;
+        let start = preview.spans.partition_point(|s| s.byte_end <= offset);
+        for span in preview.spans[start..].iter().take_while(|s| s.byte_start < end) {
+            let left = span.byte_start.max(offset);
+            let right = span.byte_end.min(end);
+            if cursor < left {
+                job.append(
+                    &text[cursor - offset..left - offset],
+                    0.,
+                    TextFormat::simple(font.clone(), p.editor_fg),
+                );
+            }
+            let mut style = TextFormat::simple(font.clone(), p.highlight_color(span.kind));
+            if active && (left..right).contains(&(offset + preview.prefix.len())) {
+                style.background = p.editor_selection_bg;
+                style.underline = egui::Stroke::new(1.0_f32, p.focus_border);
+            }
+            job.append(&text[left - offset..right - offset], 0., style);
+            cursor = right;
+        }
+        if cursor < end {
+            job.append(&text[cursor - offset..], 0., TextFormat::simple(font.clone(), p.editor_fg));
+        }
+        offset = end + 1;
+        let galley = ui.fonts(|f| f.layout_job(job));
+        let size = egui::vec2(galley.size().x, CODE_LINE.max(galley.size().y));
+        let (row, _) = ui.allocate_exact_size(size, egui::Sense::hover());
+        if active {
+            let strip = egui::Rect::from_x_y_ranges(ui.clip_rect().x_range(), row.y_range());
+            ui.painter().rect_filled(strip, 0., p.editor_line_highlight_bg);
+            if first_view {
+                // Both the gutter and the code use this very galley. Include
+                // clipped tabs and wide glyphs in the one-shot scroll target.
+                let anchor = gutter.chars().count() + preview.prefix.chars().count();
+                let x = galley.pos_from_ccursor(egui::text::CCursor::new(anchor)).left();
+                let point = egui::pos2(row.left() + x, row.center().y);
+                ui.scroll_to_rect(
+                    egui::Rect::from_center_size(point, egui::vec2(16., CODE_LINE)),
+                    Some(egui::Align::Center),
+                );
+            }
+        }
+        let origin = egui::pos2(row.left(), row.center().y - galley.size().y / 2.);
+        ui.painter().galley(origin, galley, p.editor_fg);
     }
 }

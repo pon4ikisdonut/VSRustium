@@ -171,18 +171,31 @@ impl Target {
                             .slice_chars(base + start, base + position.character)
                             .replace('\t', "    "),
                     );
-                    prefix.clone_from(&text);
+                    prefix = crate::ui::review::text(&text).into_owned();
                     from = position.character;
                 }
                 text.push_str(&buffer.slice_chars(base + from, base + end).replace('\t', "    "));
                 if end < len {
                     text.push('…');
                 }
+                if let std::borrow::Cow::Owned(escaped) = crate::ui::review::text(&text) {
+                    text = escaped;
+                }
                 (line, text)
             })
-            .collect();
+            .collect::<Vec<_>>();
+        // Only parse the clipped, displayed fragment. This worker runs once per
+        // selection, without touching the syntax cache of the open editor.
+        let code = lines.iter().map(|(_, text)| text.as_str()).collect::<Vec<_>>().join("\n");
+        let spans = vsr_syntax::SyntaxHighlighter::new().highlight_range(
+            vsr_core::LanguageId::from_path(&self.path),
+            &code,
+            0,
+            code.len(),
+        );
         Ok(Loaded::Preview(Preview {
             lines,
+            spans,
             prefix,
             position,
             dirty,
@@ -222,6 +235,33 @@ mod tests {
             assert_eq!(preview.lines[1].1.strip_prefix(&preview.prefix), Some("foo() {}"));
             assert_eq!(preview.position.character, before.chars().count());
         }
+    }
+
+    #[test]
+    fn peek_definition_colors_display_bytes_without_shifting_the_source_position() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let before = "\t/* \u{202e}😀 */ fn ";
+        let source = format!("// 虹\r\n{before}compute() -> u32 {{ 1 }}\r\n");
+        let mut item = location(&root.join("science.rs"));
+        item.range = Range::empty_at(Position::new(1, before.encode_utf16().count()));
+        let target = Target::from_location(item, &[(root, "lab".into())], false).unwrap();
+        let buffer = TextBuffer::from_text(&source);
+        let Loaded::Preview(view) = target.load(Some((buffer.clone(), true)), None, false).unwrap()
+        else {
+            panic!("expected preview");
+        };
+        assert!(view.dirty);
+        assert_eq!(view.position, Position::new(1, before.chars().count()));
+        assert_eq!(view.prefix, "    /* \\u{202e}😀 */ fn ");
+        assert!(view.lines[1].1[view.prefix.len()..].starts_with("compute"));
+        let code = view.lines.iter().map(|(_, s)| s.as_str()).collect::<Vec<_>>().join("\n");
+        assert!(!code.contains('\u{202e}'));
+        assert!(view.spans.iter().any(|s| &code[s.byte_start..s.byte_end] == "compute"));
+        let Loaded::Jump(pos, None) = target.load(Some((buffer, true)), None, true).unwrap() else {
+            panic!("expected in-memory jump");
+        };
+        assert_eq!(pos, view.position);
     }
 
     #[test]

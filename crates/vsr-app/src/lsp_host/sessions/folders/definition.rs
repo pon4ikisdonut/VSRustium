@@ -67,6 +67,7 @@ fn peek_definition_stdio_dirty_unicode_targets_escape_and_enter() {
     state.active_doc_mut().unwrap().set_cursor_position(Position::new(0, 1));
     let (session, client) = recorder(&mut state, 0, "multi");
     let ctx = Context::default();
+    crate::fonts::install_fonts(&ctx, None);
     let range = json!({"start":{"line":1,"character":2},"end":{"line":1,"character":7}});
     let one = json!({"uri":path_to_file_uri(&first),"range":range});
     let two = json!({"targetUri":path_to_file_uri(&second),"targetSelectionRange":range,
@@ -131,6 +132,7 @@ fn peek_definition_rejects_late_source_and_target_revisions() {
     state.active_doc_mut().unwrap().set_cursor_position(Position::new(0, 1));
     let (_, client) = recorder(&mut state, 0, "multi");
     let ctx = Context::default();
+    crate::fonts::install_fonts(&ctx, None);
     let location = json!({"uri":path_to_file_uri(&target),"range":{"start":{"line":0,"character":0},"end":{"line":0,"character":5}}});
     configure(&state, &client, &source, json!(vec![location; 64]));
     state.request_definition(false);
@@ -180,6 +182,7 @@ fn live_clangd_peek_definition_previews_the_header_without_opening_it() {
     });
     let client = state.lsp_host.document_client(&source, LanguageId::Cpp).unwrap();
     let ctx = Context::default();
+    crate::fonts::install_fonts(&ctx, None);
     state.request_definition(true);
     wait(&mut state, &ctx, preview);
     let p = state.definition_picker.as_ref().unwrap().preview.as_ref().unwrap();

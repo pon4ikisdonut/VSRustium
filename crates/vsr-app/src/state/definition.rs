@@ -30,6 +30,8 @@ pub(crate) struct Picker {
 
 pub(crate) struct Preview {
     pub(crate) lines: Vec<(usize, String)>,
+    /// UTF-8 byte offsets in the displayed fragment, with one LF between rows.
+    pub(crate) spans: Vec<vsr_syntax::HighlightSpan>,
     // Display text before the target, including clipping and expanded tabs.
     pub(crate) prefix: String,
     pub(crate) position: Position,
