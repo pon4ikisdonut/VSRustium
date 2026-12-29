@@ -7,6 +7,8 @@ use crate::host::{
 use egui::Event;
 use std::{fs, thread};
 
+mod input_box;
+
 fn tap(key: Key) -> Vec<Event> {
     [true, false]
         .map(|pressed| Event::Key {
@@ -33,7 +35,7 @@ fn frame(ctx: &Context, events: Vec<Event>, draw: impl FnMut(&Context)) -> egui:
 #[test]
 fn quick_pick_escapes_text_and_filters_by_original_index_in_narrow_dialog() {
     let ctx = Context::default();
-    let request = Request {
+    let request = Request::Pick(Pick {
         id: 1,
         title: "Title\u{202e}".into(),
         placeholder: "one\ntwo".into(),
@@ -46,7 +48,7 @@ fn quick_pick_escapes_text_and_filters_by_original_index_in_narrow_dialog() {
                 detail: detail.into(),
             })
             .into(),
-    };
+    });
     let mut dialog = Dialog {
         seq: 1,
         id: Id::new("pick-filter-test"),
@@ -58,6 +60,7 @@ fn quick_pick_escapes_text_and_filters_by_original_index_in_narrow_dialog() {
         selected: 0,
         first: true,
         restore_filter: false,
+        input_rejected: false,
     };
     let mut draw = |events| {
         let mut action = None;
@@ -94,7 +97,7 @@ fn quick_pick_disambiguates_unavailable_glyphs_without_changing_the_filter() {
         seq: 1,
         id: Id::new("pick-glyph-test"),
         opened: None,
-        request: Request {
+        request: Request::Pick(Pick {
             id: 1,
             title: "Test".into(),
             placeholder: String::new(),
@@ -107,13 +110,14 @@ fn quick_pick_disambiguates_unavailable_glyphs_without_changing_the_filter() {
                     detail: String::new(),
                 })
                 .into(),
-        },
+        }),
         source: "fixture.pick".into(),
         path: "Trusted folder".into(),
         query: String::new(),
         selected: 0,
         first: true,
         restore_filter: false,
+        input_rejected: false,
     };
     let mut draw = |events| {
         let mut action = None;
@@ -152,11 +156,12 @@ fn quick_pick_restores_rows_and_keeps_cancel_visible_in_a_narrow_modal() {
         opened: None,
         first: true,
         restore_filter: false,
+        input_rejected: false,
         source: "Picker fixture".into(),
         path: "Trusted folder".into(),
         query: String::new(),
         selected: 0,
-        request: Request {
+        request: Request::Pick(Pick {
             id: 1,
             title: "Choose".into(),
             placeholder: "Pick a row".into(),
@@ -169,7 +174,7 @@ fn quick_pick_restores_rows_and_keeps_cancel_visible_in_a_narrow_modal() {
                     detail: String::new(),
                 })
                 .collect(),
-        },
+        }),
     };
     let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(176., 364.));
     let mut draw = |events| {
@@ -217,7 +222,7 @@ fn start(dir: &tempfile::TempDir, ctx: &Context) -> Result<VsrAppState> {
     Launch::prepare(&state.paths.data_dir, folder, None, None)?.start_approved(&mut state)?;
     wait(&mut state, ctx);
     assert_eq!(state.overlay, Overlay::None);
-    assert_eq!(state.host.commands.len(), 2, "{:?}", state.status_toast);
+    assert_eq!(state.host.commands.len(), 3, "{:?}", state.status_toast);
     Ok(state)
 }
 
@@ -321,7 +326,7 @@ fn quick_pick_live_node_loses_authority_on_editor_workspace_or_host_change() -> 
         host::poll(&mut state, &ctx);
         assert_eq!(state.overlay, Overlay::None);
         assert!(state.host.process.is_none() && !waiting(&state));
-        assert!(answer(&mut state, Some(1)).is_err());
+        assert!(answer(&mut state, Action::Choose(1)).is_err());
         assert_eq!(state.active_doc().unwrap().buffer.text(), "draft");
     }
     Ok(())

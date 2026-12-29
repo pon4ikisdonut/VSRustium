@@ -1,5 +1,7 @@
-//! A bounded, single-selection dialog for a running, user-invoked Node command.
-use super::{EditTarget, Host, VsrAppState};
+//! Bounded dialogs for a running, user-invoked Node command.
+mod input;
+
+use super::{process::Answer, EditTarget, Host, VsrAppState};
 use crate::{state::Overlay, ui::review::text};
 use anyhow::{anyhow, ensure, Result};
 use egui::{Context, Id, Key, Modifiers};
@@ -10,8 +12,25 @@ use vsr_core::NotificationLevel;
 const WAIT: Duration = Duration::from_secs(300);
 
 #[derive(Deserialize)]
+#[serde(untagged)]
+pub(super) enum Request {
+    Pick(Pick),
+    Input(Input),
+}
+
+#[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-pub(super) struct Request {
+pub(super) struct Input {
+    id: u8,
+    title: String,
+    prompt: String,
+    placeholder: String,
+    value: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct Pick {
     id: u8,
     title: String,
     placeholder: String,
@@ -29,10 +48,26 @@ struct Item {
 }
 
 impl Request {
+    fn id(&self) -> u8 {
+        match self {
+            Self::Pick(pick) => pick.id,
+            Self::Input(input) => input.id,
+        }
+    }
+
     pub(super) fn validate(&self) -> Result<()> {
+        ensure!((1..=4).contains(&self.id()), "Invalid Quick Pick or Input Box ID");
+        match self {
+            Self::Pick(pick) => pick.validate(),
+            Self::Input(input) => input.validate(),
+        }
+    }
+}
+
+impl Pick {
+    fn validate(&self) -> Result<()> {
         ensure!(
-            (1..=4).contains(&self.id)
-                && (1..=128).contains(&self.items.len())
+            (1..=128).contains(&self.items.len())
                 && self.title.len() <= 256
                 && self.placeholder.len() <= 256
                 && self.items.iter().all(|i| !i.label.trim().is_empty()
@@ -69,6 +104,7 @@ struct Dialog {
     selected: usize,
     first: bool,
     restore_filter: bool,
+    input_rejected: bool,
 }
 
 pub(super) fn waiting(state: &VsrAppState) -> bool {
@@ -98,13 +134,13 @@ pub(super) fn check(state: &mut VsrAppState) -> Result<()> {
         return Ok(());
     };
     if let Some(opened) = dialog.opened {
-        ensure!(opened.elapsed() < WAIT, "Quick Pick timed out");
+        ensure!(opened.elapsed() < WAIT, "Extension dialog timed out");
     } else {
         check_command_time(state)?;
     }
     ensure!(
         state.overlay == Overlay::ExtensionQuickPick && !state.lsp_picker_open() && current(state),
-        "Quick Pick context changed"
+        "Extension dialog context changed"
     );
     Ok(())
 }
@@ -121,21 +157,21 @@ pub(super) fn open(
     state: &mut VsrAppState,
     ctx: &Context,
     seq: u64,
-    request: Request,
+    mut request: Request,
 ) -> Result<()> {
     ensure!(
         current(state)
             && state.overlay == Overlay::None
             && !state.lsp_picker_open()
             && !ctx.memory(|m| m.any_popup_open()),
-        "Quick Pick context changed"
+        "Extension dialog context changed"
     );
     check_command_time(state)?;
     let folder = state.host.source.as_ref().ok_or_else(|| anyhow!("Unknown extension source"))?;
-    let command = state.host.picker.as_mut().ok_or_else(|| anyhow!("Unexpected Quick Pick"))?;
+    let command = state.host.picker.as_mut().ok_or_else(|| anyhow!("Unexpected dialog"))?;
     ensure!(
-        request.id == command.count + 1 && !command.cancelled && command.dialog.is_none(),
-        "Stale Quick Pick request"
+        request.id() == command.count + 1 && !command.cancelled && command.dialog.is_none(),
+        "Stale extension dialog request"
     );
     let name = state
         .host
@@ -145,21 +181,26 @@ pub(super) fn open(
         .unwrap_or("Local extension");
     let source = format!("{} · {}", text(name), text(&command.name));
     let path = text(&folder.to_string_lossy()).into_owned();
-    ensure!(source.len() <= 4096 && path.len() <= 32768, "Quick Pick source too long");
-    command.count = request.id;
+    ensure!(source.len() <= 4096 && path.len() <= 32768, "Extension source too long");
+    command.count = request.id();
+    let query = match &mut request {
+        Request::Pick(_) => String::new(),
+        Request::Input(input) => std::mem::take(&mut input.value),
+    };
     command.dialog = Some(Dialog {
         seq,
         // A replacement process may reuse both sequence numbers. Keep the
         // filter, focus and scroll identity independent of deadline accounting.
-        id: Id::new(("extension-quick-pick", ctx.cumulative_pass_nr(), seq, request.id)),
+        id: Id::new(("extension-quick-pick", ctx.cumulative_pass_nr(), seq, command.count)),
         opened: None,
         request,
         source,
         path,
-        query: String::new(),
+        query,
         selected: 0,
         first: true,
         restore_filter: false,
+        input_rejected: false,
     });
     state.overlay = Overlay::ExtensionQuickPick;
     ctx.memory_mut(|m| m.stop_text_input());
@@ -167,17 +208,26 @@ pub(super) fn open(
     Ok(())
 }
 
-fn answer(state: &mut VsrAppState, index: Option<usize>) -> Result<()> {
+fn answer(state: &mut VsrAppState, action: Action) -> Result<()> {
     check(state)?;
     let command = state.host.picker.as_mut().ok_or_else(|| anyhow!("Missing command"))?;
-    let dialog = command.dialog.take().ok_or_else(|| anyhow!("Missing Quick Pick"))?;
-    ensure!(index.is_none_or(|i| i < dialog.request.items.len()), "Invalid Quick Pick index");
+    let dialog = command.dialog.take().ok_or_else(|| anyhow!("Missing extension dialog"))?;
+    command.cancelled = matches!(action, Action::Cancel);
+    let reply = match (&dialog.request, action) {
+        (Request::Pick(pick), Action::Choose(i)) if i < pick.items.len() => Answer::Index(Some(i)),
+        (Request::Pick(_), Action::Cancel) => Answer::Index(None),
+        (Request::Input(_), Action::Submit) if input::plain(&dialog.query) => {
+            Answer::Value(Some(dialog.query))
+        }
+        (Request::Input(_), Action::Cancel) => Answer::Value(None),
+        (_, Action::Stop) => return Err(anyhow!("Extension dialog stopped")),
+        _ => return Err(anyhow!("Invalid extension dialog answer")),
+    };
     state.host.process.as_ref().ok_or_else(|| anyhow!("Host unavailable"))?.choose(
         dialog.seq,
-        dialog.request.id,
-        index,
+        dialog.request.id(),
+        reply,
     )?;
-    command.cancelled = index.is_none();
     // Exclude only the time the dialog was visible, preserving the original
     // command's CPU/I/O deadline even across several sequential choices.
     if let Some(opened) = dialog.opened {
@@ -190,6 +240,7 @@ fn answer(state: &mut VsrAppState, index: Option<usize>) -> Result<()> {
 
 enum Action {
     Choose(usize),
+    Submit,
     Cancel,
     Stop,
 }
@@ -227,16 +278,23 @@ impl Dialog {
             if !ui.is_sizing_pass() {
                 self.opened.get_or_insert_with(Instant::now);
             }
+            let title = match self.request {
+                Request::Pick(_) => "Quick Pick",
+                Request::Input(_) => "Input Box",
+            };
             if width < 200. {
-                ui.strong("Quick Pick");
+                ui.strong(title);
             } else {
-                ui.heading("Extension Quick Pick");
+                ui.heading(format!("Extension {title}"));
             }
             ui.add(egui::Label::new(&self.source).truncate()).on_hover_text(&self.source);
             ui.add(egui::Label::new(egui::RichText::new(&self.path).small()).truncate())
                 .on_hover_text(&self.path);
             ui.separator();
-            let request = &self.request;
+            let Request::Pick(request) = &self.request else {
+                action = self.draw_input(ui);
+                return;
+            };
             for value in [&request.title, &request.placeholder] {
                 if !value.is_empty() {
                     let visible = show_glyphs(ui, text(value).into_owned(), egui::TextStyle::Body);
@@ -365,13 +423,8 @@ pub(crate) fn show(state: &mut VsrAppState, ctx: &Context) {
         return;
     }
     let Some(dialog) = state.host.picker.as_mut().and_then(|c| c.dialog.as_mut()) else { return };
-    let result = match dialog.draw(ctx) {
-        None => return,
-        Some(Action::Choose(index)) => answer(state, Some(index)),
-        Some(Action::Cancel) => answer(state, None),
-        Some(Action::Stop) => Err(anyhow!("Quick Pick stopped")),
-    };
-    if let Err(error) = result {
+    let Some(action) = dialog.draw(ctx) else { return };
+    if let Err(error) = answer(state, action) {
         stop(state, error);
     }
 }

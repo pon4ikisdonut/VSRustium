@@ -85,6 +85,21 @@ function commandPicker(seq) {
       throw Error('Invalid or oversized Quick Pick field');
     return display(value);
   };
+  const plain = value => typeof value === 'string' && value.length <= 512 &&
+    [...value].length <= 256 &&
+    !/[\x00-\x1f\x7f-\x9f\u00ad\u061c\u200b\u200e\u200f\u2028-\u202e\u2060\u2066-\u2069\ud800-\udfff\ufeff]/u.test(value);
+  function ask(pick, count) {
+    const line = JSON.stringify({seq, pick}) + '\n';
+    if (Buffer.byteLength(line) > 65536) throw Error('Extension dialog exceeds 64 KiB');
+    if (pending || closed || pick.id !== number + 1 || number >= 4)
+      throw Error('Stale or excessive extension dialog');
+    number++;
+    let resolve;
+    const done = new Promise(finish => { resolve = finish; });
+    pending = {resolve, done, count};
+    send(line);
+    return done;
+  }
   return {
     async show(items, options = {}, token) {
       if (closed) return;
@@ -109,25 +124,32 @@ function commandPicker(seq) {
       const pick = {id:number + 1, items:rows, title:field(options?.title ?? '', 256),
         placeholder:field(options?.placeHolder ?? '', 256),
         descriptions:!!options?.matchOnDescription, details:!!options?.matchOnDetail};
-      const line = JSON.stringify({seq, pick}) + '\n';
-      if (Buffer.byteLength(line) > 65536) throw Error('Quick Pick exceeds 64 KiB');
-      if (pending || closed || pick.id !== number + 1) throw Error('Stale Quick Pick');
-      number++;
-      let resolve;
-      const done = new Promise(finish => { resolve = finish; });
-      pending = {resolve, done, count:original.length};
-      send(line);
-      const index = await done;
+      const index = await ask(pick, original.length);
       return index == null ? undefined : original[index];
+    },
+    async input(options = {}, token) {
+      if (closed) return;
+      if (pending) throw Error('Another extension dialog is already open');
+      if (number >= 4) throw Error('Limit of 4 dialogs per command');
+      if (token || !options || typeof options !== 'object' || Array.isArray(options) ||
+          options.password || options.validateInput !== undefined ||
+          Object.keys(options).some(key => !['title','prompt','placeHolder','value','password'].includes(key)))
+        throw Error('Only plain, single-line input is supported. No passwords, callbacks or tokens.');
+      const value = options.value ?? '';
+      if (!plain(value)) throw Error('Expected up to 256 plain characters on one line');
+      const pick = {id:number + 1, title:field(options.title ?? '', 256),
+        prompt:field(options.prompt ?? '', 512), placeholder:field(options.placeHolder ?? '', 256), value};
+      return (await ask(pick, 0)) ?? undefined;
     },
     answer(reply) {
       if (!pending || reply?.seq !== seq || reply.pick !== number) return;
-      const {index} = reply;
-      if (index !== null && (!Number.isInteger(index) || index < 0 || index >= pending.count)) return;
-      if (index === null) closed = true;
+      const result = pending.count ? reply.index : reply.value;
+      if (result === null) closed = true;
+      else if (pending.count ? !Number.isInteger(result) || result < 0 || result >= pending.count
+                             : !plain(result)) return;
       const {resolve} = pending;
       pending = undefined;
-      resolve(index);
+      resolve(result);
     },
     async close() {
       closed = true;
@@ -142,6 +164,9 @@ const api = {
     onDidChangeActiveTextEditor:active.subscribe,
     async showQuickPick(items, options, token) {
       return calls.getStore()?.picker?.show(items, options, token);
+    },
+    async showInputBox(options, token) {
+      return calls.getStore()?.picker?.input(options, token);
     },
     showInformationMessage:notify, showWarningMessage:notify, showErrorMessage:notify
   },

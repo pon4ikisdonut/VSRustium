@@ -34,7 +34,19 @@ const BRIDGE: &str = concat!(
 enum Outbound {
     Request(Value),
     CancelTest,
-    Choice { seq: u64, pick: u8, index: Option<usize> },
+    Choice { seq: u64, pick: u8, answer: Answer },
+}
+
+#[derive(Debug)]
+pub(super) enum Answer {
+    Index(Option<usize>),
+    Value(Option<String>),
+}
+
+impl Answer {
+    fn cancelled(&self) -> bool {
+        matches!(self, Self::Index(None) | Self::Value(None))
+    }
 }
 
 pub(super) struct Process {
@@ -126,9 +138,9 @@ impl Process {
         self.input.try_send(Outbound::CancelTest).map_err(|_| anyhow::anyhow!("Host unavailable"))
     }
 
-    pub(super) fn choose(&self, seq: u64, pick: u8, index: Option<usize>) -> Result<()> {
+    pub(super) fn choose(&self, seq: u64, pick: u8, answer: Answer) -> Result<()> {
         self.input
-            .try_send(Outbound::Choice { seq, pick, index })
+            .try_send(Outbound::Choice { seq, pick, answer })
             .map_err(|_| anyhow::anyhow!("Host unavailable"))
     }
 
@@ -169,10 +181,17 @@ fn write_requests(mut writer: impl Write, requests: Receiver<Outbound>) -> Resul
                 test = false;
                 serde_json::to_writer(&mut writer, &(0, seq))?;
             }
-            Outbound::Choice { seq: target, pick, index } => {
-                ensure!(target == seq && choice == Some(pick), "Stale Quick Pick answer");
-                choice = index.and_then(|_| pick.checked_add(1));
-                let answer = serde_json::json!({"seq":seq,"pick":pick,"index":index});
+            Outbound::Choice { seq: target, pick, answer } => {
+                ensure!(target == seq && choice == Some(pick), "Stale extension dialog answer");
+                choice = (!answer.cancelled() && pick < 4).then_some(pick + 1);
+                let answer = match answer {
+                    Answer::Index(index) => {
+                        serde_json::json!({"seq":seq,"pick":pick,"index":index})
+                    }
+                    Answer::Value(value) => {
+                        serde_json::json!({"seq":seq,"pick":pick,"value":value})
+                    }
+                };
                 serde_json::to_writer(&mut writer, &(0, answer))?;
             }
         }
@@ -311,7 +330,7 @@ mod tests {
     fn quick_pick_control_preserves_command_sequence_and_rejects_replayed_answers() -> Result<()> {
         use serde_json::json;
         let command = json!({"command":"choose"});
-        let choice = || Outbound::Choice { seq: 1, pick: 1, index: Some(0) };
+        let choice = || Outbound::Choice { seq: 1, pick: 1, answer: Answer::Index(Some(0)) };
         let (send, receive) = mpsc::channel();
         send.send(Outbound::Request(command.clone()))?;
         send.send(choice())?;
@@ -336,6 +355,38 @@ mod tests {
             drop(send);
             assert!(write_requests(std::io::sink(), receive).is_err());
         }
+        Ok(())
+    }
+
+    #[test]
+    fn input_box_control_distinguishes_empty_from_cancel_and_closes_the_shared_sequence(
+    ) -> Result<()> {
+        use serde_json::json;
+        let command = json!({"command":"ask"});
+        for cancel in [true, false] {
+            let (send, receive) = mpsc::channel();
+            send.send(Outbound::Request(command.clone()))?;
+            let value = (!cancel).then(String::new);
+            send.send(Outbound::Choice { seq: 1, pick: 1, answer: Answer::Value(value.clone()) })?;
+            send.send(Outbound::Choice { seq: 1, pick: 2, answer: Answer::Index(Some(0)) })?;
+            drop(send);
+            let mut bytes = Vec::new();
+            assert_eq!(write_requests(&mut bytes, receive).is_err(), cancel);
+            let frames = std::str::from_utf8(&bytes)?
+                .lines()
+                .skip(1)
+                .map(serde_json::from_str::<Value>)
+                .collect::<Result<Vec<_>, _>>()?;
+            assert_eq!(frames.len(), if cancel { 2 } else { 3 });
+            assert_eq!(frames[1], json!([0, {"seq":1,"pick":1,"value":value}]));
+        }
+        let (send, receive) = mpsc::channel();
+        send.send(Outbound::Request(command))?;
+        for pick in 1..=5 {
+            send.send(Outbound::Choice { seq: 1, pick, answer: Answer::Value(Some("x".into())) })?;
+        }
+        drop(send);
+        assert!(write_requests(std::io::sink(), receive).is_err());
         Ok(())
     }
 
