@@ -11,6 +11,20 @@ use tracing_subscriber::Layer;
 
 /// Maximum number of log entries retained in memory for the OUTPUT panel.
 const DEFAULT_MAX_LINES: usize = 2_000;
+const MAX_ENTRY_BYTES: usize = 16 * 1024;
+const MAX_BYTES: usize = 2 * 1024 * 1024;
+
+fn limit(value: &mut String, bytes: usize) {
+    if value.len() > bytes {
+        let mut end = bytes - '…'.len_utf8();
+        while !value.is_char_boundary(end) {
+            end -= 1;
+        }
+        value.truncate(end);
+        value.push('…');
+    }
+    value.shrink_to_fit();
+}
 
 /// Severity level recorded in the output buffer.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -57,16 +71,26 @@ pub struct LogEntry {
 }
 
 impl LogEntry {
+    fn bytes(&self) -> usize {
+        self.timestamp.len() + self.target.len() + self.message.len()
+    }
+
     /// Formats the entry as a single line matching VS Code's output channel style.
     pub fn format_line(&self) -> String {
         format!("{} [{}] [{}] {}", self.timestamp, self.level.as_label(), self.target, self.message)
     }
 }
 
+#[derive(Debug, Default)]
+struct History {
+    entries: VecDeque<Arc<LogEntry>>,
+    bytes: usize,
+}
+
 /// Cloneable handle to the shared output ring buffer.
 #[derive(Clone, Debug)]
 pub struct LogBuffer {
-    inner: Arc<Mutex<VecDeque<LogEntry>>>,
+    inner: Arc<Mutex<History>>,
     max_lines: usize,
 }
 
@@ -79,19 +103,22 @@ impl Default for LogBuffer {
 impl LogBuffer {
     /// Creates a new buffer retaining at most `max_lines` entries.
     pub fn new(max_lines: usize) -> Self {
-        Self {
-            inner: Arc::new(Mutex::new(VecDeque::with_capacity(max_lines.min(256)))),
-            max_lines: max_lines.max(16),
-        }
+        Self { inner: Arc::default(), max_lines: max_lines.max(1) }
     }
 
     /// Appends a log entry, evicting the oldest entry if the buffer is full.
-    pub fn push(&self, entry: LogEntry) {
+    pub fn push(&self, mut entry: LogEntry) {
+        limit(&mut entry.timestamp, 64);
+        limit(&mut entry.target, 512);
+        limit(&mut entry.message, MAX_ENTRY_BYTES - entry.timestamp.len() - entry.target.len());
         if let Ok(mut guard) = self.inner.lock() {
-            if guard.len() >= self.max_lines {
-                guard.pop_front();
+            let bytes = entry.bytes();
+            while guard.entries.len() >= self.max_lines || guard.bytes + bytes > MAX_BYTES {
+                let Some(old) = guard.entries.pop_front() else { break };
+                guard.bytes -= old.bytes();
             }
-            guard.push_back(entry);
+            guard.bytes += bytes;
+            guard.entries.push_back(Arc::new(entry));
         }
     }
 
@@ -116,20 +143,21 @@ impl LogBuffer {
     }
 
     /// Returns a snapshot copy of all buffered entries.
-    pub fn snapshot(&self) -> Vec<LogEntry> {
-        self.inner.lock().map(|guard| guard.iter().cloned().collect()).unwrap_or_default()
+    pub fn snapshot(&self) -> Vec<Arc<LogEntry>> {
+        self.inner.lock().map(|guard| guard.entries.iter().cloned().collect()).unwrap_or_default()
     }
 
     /// Clears all buffered entries.
     pub fn clear(&self) {
         if let Ok(mut guard) = self.inner.lock() {
-            guard.clear();
+            guard.entries.clear();
+            guard.bytes = 0;
         }
     }
 
     /// Returns the number of entries currently buffered.
     pub fn len(&self) -> usize {
-        self.inner.lock().map(|guard| guard.len()).unwrap_or(0)
+        self.inner.lock().map(|guard| guard.entries.len()).unwrap_or(0)
     }
 
     /// Returns whether the buffer is empty.
@@ -218,6 +246,21 @@ mod tests {
         assert_eq!(entries.len(), 16);
         assert_eq!(entries[0].message, "msg-9");
         assert_eq!(entries[15].message, "msg-24");
+    }
+
+    #[test]
+    fn bounded_unicode_snapshots_share_entries_and_evict_by_bytes() {
+        let buf = LogBuffer::default();
+        for _ in 0..(MAX_BYTES / MAX_ENTRY_BYTES + 1) {
+            buf.push_info("界".repeat(600), "猫".repeat(MAX_ENTRY_BYTES));
+        }
+        let first = buf.snapshot();
+        assert_eq!(first.len(), MAX_BYTES / MAX_ENTRY_BYTES);
+        assert!(first.iter().all(|e| e.bytes() <= MAX_ENTRY_BYTES && e.message.ends_with('…')));
+        assert!(Arc::ptr_eq(&first[0], &buf.snapshot()[0]));
+        buf.clear();
+        assert_eq!(buf.inner.lock().unwrap().bytes, 0);
+        assert!(!first.is_empty());
     }
 
     #[test]
