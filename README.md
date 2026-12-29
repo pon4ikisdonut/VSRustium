@@ -137,6 +137,8 @@ Place a single cursor on or just after a bracket and press `Ctrl+Shift+\` for **
 
 Press `Ctrl+Shift+E` to focus an open folder’s tree. Up and Down step through visible entries. Right expands a folder or moves to its first child. Left collapses it or moves up a level. Home and End go to the ends of the tree. Enter opens a file or toggles a folder. Escape returns to the editor. Cancelling a top menu with Escape leaves the tree selection in place.
 
+With an entry selected, press `F2` for **Explorer → Rename File or Folder…**. Type over the selected name and press Enter. For `report.january.txt` the selection leaves `.txt` in place. Move the caret to edit the extension too. Escape cancels. An open draft follows the new path and keeps its unsaved text. Renaming a workspace root changes its label. With the editor focused, `F2` still renames a symbol.
+
 #### Two editor groups and Zen Mode
 
 Use **View → Editor Layout → Split Down** for stacked panes or **Split Right** for columns. A new group takes focus. Use `Ctrl+P` to open a second file there. Drag the divider to resize the panes. Double-click it to return to an equal split. With the editor focused, press `Shift+Alt+0` (`Cmd+Alt+0` on Mac) to rotate the pair. If both panes cannot fit, the focused one stays visible until there is room again.
@@ -324,6 +326,8 @@ Use the Command Palette for **Testing: Run All Tests**, **Rerun Last Run**, **Re
 A reviewed CommonJS command can read up to 512 entries in `vscode.window.activeTextEditor.selections` and submit up to 512 changes in a single edit. The first entry is `selection`. Activation receives only the primary selection. Commands see unsaved text, so check the package before choosing **Trust and Run Command**.
 
 Offsets use UTF-16. Overlapping changes, split surrogate pairs and positions inside CRLF reject the batch. The document, replacement text and resulting content each have a 2 MiB limit. Switching documents or changing the selections while a request is pending can invalidate the result. A successful edit is undoable and still needs Save.
+
+Use `document.getWordRangeAtPosition(position)` to find the word at a caret. This uses general word separators. Language configurations do not change them. Lines over 8,192 UTF-16 units return `undefined`. For a custom pattern, use a literal or character class with at most one final `+` or `*`. Patterns over 256 units, groups, alternatives, anchors, backreferences, empty matches and the `v` and `y` flags are unsupported. `validatePosition` and `validateRange` clamp coordinates for reading. Edits still require valid UTF-16 positions.
 
 #### Review extension choices
 
@@ -538,6 +542,8 @@ Set `"update.mode": "manual"` in **User** settings for on-demand checks or `"non
 **Test Explorer** — Use the activity bar or **Terminal → Test Explorer**. Choose Cargo, Python unittest, pytest or Node.js, check the active folder and interpreter, and confirm trust before running project code. Cargo and Python discovery can run project code. Install pytest in the selected Python environment. Cargo package and target names distinguish identically named Rust tests. Expand the tree, filter, run a test or a group, or rerun failures even when hidden by the filter. Double-click to visit a source location. Failures with a location also appear in Problems. The last eight summaries are kept until the folder or provider changes.
 
 For **JS / TS · node:test**, install Node.js 22.18+ with built-in TypeScript support. Discovery uses Tree-sitter to find literal `test` and `it` calls in conventional test files importing `node:test`, including nested `describe` and `suite` groups. **Auto Discover** refreshes the visible tree after saved file changes using the workspace watcher. **Discover** scans saved files on demand even when Auto Discover is off. Neither scan executes project code. **Run Group** includes nested suites. **Run All** can find dynamic cases. Results for locally declared dynamic tests survive a refresh while their source file is unchanged. Rerun after editing dependencies. Files and groups distinguish identical names. Known ambiguous selections are blocked before execution. Identical paths generated at runtime may still run before Node reports a duplicate. After **Run All**, a duplicate blocks individual runs and coverage for that entry until its source changes or a new run reports unique names. Jest, Vitest, custom loaders and TypeScript syntax requiring a compiler transform are unsupported.
+
+**Debug the test under the cursor.** After Discover, place a single caret in a saved local unittest or pytest case and choose **Testing: Debug Test at Cursor**. Review the file, line, test ID and interpreter. Choose **Start Debugging** to launch debugpy. The list filter and selected row can refer to another test. Moving out of the reviewed case cancels the pending launch. Use the tree to choose a specific parameter when one definition has several test IDs. The source must fit in 1 MiB.
 
 **Debug a Python test** — Install `debugpy-adapter` on PATH. Select one discovered local unittest or pytest case, choose **Debug Test**, check the folder, exact test ID, Python executable and adapter, then choose **Start Debugging**. Save the source first. Parameters are part of the selection. Container runs and other providers cannot use this action.
 

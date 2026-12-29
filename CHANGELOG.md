@@ -8,6 +8,10 @@ The [20-workflow estimate](docs/PARITY.md) remains **67.5%**. The changes below 
 
 ### Added
 
+- Press F2 in Explorer to rename the selected entry while keeping an open draft and its Undo history.
+- Review the local Python test at the caret and launch it with debugpy even when the tree filter hides the case.
+- Use word ranges, position comparisons, range arithmetic and coordinate validation in reviewed CommonJS commands.
+- Find now stores compact character spans. It calculates full byte and line ranges on demand and measures the visible part of a dense row in one pass.
 - Select whole words or literal selections across a file with Ctrl+Shift+L or Ctrl+F2. Alt+Enter in Find and Replace turns the current matches into selections, including regex matches. Ctrl+D now searches the rope without storing every match.
 - Focus the Explorer tree with Ctrl+Shift+E. Navigate with the arrows, Home, End and Enter, then return to the editor with Escape.
 - Run all tests, rerun the previous selection or its failures and cancel an active run from the Command Palette.

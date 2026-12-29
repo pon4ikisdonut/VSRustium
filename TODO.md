@@ -86,6 +86,7 @@ The goal is a fast native Rust editor for everyday use with familiar VS Code wor
 | Testing | [x] Tagged profiles and provisional results | Filter groups and coverage by inherited tags, interrupt a run, change a source and verify the next report. |
 | Testing | [x] One approved test folder in a multi-root window | Confirm the specific installed package and active file's folder. Switch roots during a run. Revoke the adapter and require fresh approval. |
 | Testing | [x] Keep the last result visible when a tree filter hides the test | Run one passing test with `@failed` active. Check its group, open the run and clear the filter without rerunning. |
+| Testing | [x] Review and debug the test at the caret | Hide that Python case under another test's name. Move the caret to cancel review, retry, stop in the correct case and verify its neighbor never ran. |
 | Testing | [ ] More adapter workflows | Support concurrent independent folder sessions, continuous runs and remote adapters with explicit review. |
 | Testing | [x] Run discovered local tests in the current file | Use two modules with the same test name. Include hidden cases, leave the neighbor untouched and reject changed sources. Check pytest, unittest and node:test. |
 | Testing | [x] Run the unittest or pytest case at the cursor | Include decorated and parameterized cases. Repeat the original choice after moving the cursor and reject late collection changes. |
@@ -102,6 +103,7 @@ The goal is a fast native Rust editor for everyday use with familiar VS Code wor
 | Extensions | [x] Review extension activation in the workbench | Test approval, cancellation, a changed module, an editor switch and returning to Test Explorer. |
 | Extensions | [x] Explicit and implicit `onView` activation | Open a managed extension tree without an item command. Check cancellation, ambiguous IDs, missing providers and changed packages. |
 | Extensions | [x] Review a literal `workspaceContains` match in a single folder | Activate an installed package only after review. Replace the matched file, a parent or the package between preview and confirmation and require a fresh review. |
+| Extensions | [x] Word and range functions for the active text document | Check a line ending, mixed Unicode, regex flags and bounds, then change three words from a reviewed command. One Undo must restore all carets. |
 | Extensions | [ ] More activation events, multiple hosts and more APIs | Run a documented fixture set with independent activation, crash recovery and explicit trust. |
 | Extensions | [x] Check multiple Quick Pick rows in a reviewed Node command | Preserve hidden checks while filtering and distinguish an empty list from cancellation. Validate object identity for duplicate labels. |
 | Extensions | [x] Native single-choice input during a reviewed Node command | Filter duplicate labels, preserve the original choice object, cancel and change the editor while waiting. |
@@ -114,6 +116,9 @@ The goal is a fast native Rust editor for everyday use with familiar VS Code wor
 | Containers | [x] Inspect published ports of the selected local Docker container | Check IPv4 and IPv6 bindings, changed process identity, expiration and refusal to copy a public binding. |
 
 ## P2 — Daily use and remaining parity
+
+- [x] **Explorer** — rename the focused file with F2, preserve its final extension, cancel, retry and save an existing draft at the new path. Keep symbol rename in the editor.
+- [x] **Find** — compare compact and fully resolved results at block boundaries, on Unicode lines and with empty regex matches. Measure retained capacity and search time using the same input.
 
 - [x] **Find** — select all literal occurrences or the active Find results. Exercise Unicode, zero-width matches, overlaps, CRLF, 512 cursors and a search completing after the query changes.
 - [x] **Explorer** — navigate visible rows, restore focus after a menu closes and refuse a stale selection. Test a short drag and immediate Quick Open in a new editor group.

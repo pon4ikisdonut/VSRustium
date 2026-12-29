@@ -142,6 +142,19 @@ The Windows GNU comparison used an isolated Win32 desktop, a fresh profile for e
 
 The Windows comparison includes every change between those revisions. It cannot isolate the effect of background discovery. Idle CPU is measured against one logical core. A zero reading means no increase at the sampling resolution.
 
+## Finding many short matches
+
+[The editor Find widget](https://github.com/pon4ikisdonut/VSRustium/commit/5c0a1a6) stores match lengths and gaps in characters with a checkpoint every 64 results. It resolves a full byte and line range only when a command needs one.
+
+Run `cargo run --release --locked -p vsr-app --example workbench_bench` and inspect `editor_find`. The benchmark searches 32,768 copies of `aЖ\r\n` (163,840 UTF-8 bytes) for case-sensitive `Ж`. Each implementation must return 32,768 matches. The times below cover 21 samples per implementation in the same process, including regex compilation and reading the buffer. Timing stops before result verification, drawing or dropping the results.
+
+| x86-64 host | Full list median | Full list p95 | Compact index median | Compact index p95 |
+| --- | ---: | ---: | ---: | ---: |
+| Windows GNU | 34.091 ms | 45.071 ms | 0.661 ms | 0.923 ms |
+| Debian 12 on WSL2 | 50.155 ms | 56.531 ms | 0.823 ms | 0.978 ms |
+
+Both hosts retained 2,097,152 bytes for the list and 73,728 bytes for the index, a 96.48% reduction in result storage for this fixture. These figures measure vector capacity. They exclude the input, temporary allocations, allocator overhead and total process memory. Larger gaps and matches use more bytes. A separate regression exercises 262,144 consecutive matches and navigation to the very last one.
+
 ## Grouping a burst of typed characters
 
 Replacing a selection and typing the rest of a word could produce two undo steps. The first replacement was treated differently once the burst reached three keys. Checking each earlier operation on every input also made long uninterrupted runs progressively more expensive. [The fix](https://github.com/pon4ikisdonut/VSRustium/commit/3d583d4) checks the current boundary and cursor snapshots.

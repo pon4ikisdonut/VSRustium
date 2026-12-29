@@ -51,6 +51,10 @@ Use an isolated profile and disposable projects for these checks. [HANDOFF.md](.
 
 ## Checks added after 0.2.3
 
+- Hide a discovered local Python test in Test Explorer. Run Debug Test at Cursor, move the caret to cancel, then approve a fresh request and inspect the frame. Use a single test ID. Select parameterized cases in the tree.
+- Rename a dirty file with F2 in Explorer. Save it at the new location and undo an earlier edit. In the editor, check that F2 still invokes the language server.
+- Find a dense set of short matches, then compare the count and navigation with a full scan. In a separate file, run a reviewed word-range command at three carets and confirm all can be restored. Custom regexes and the local language rules remain limited.
+
 - From Explorer, open the last file after cancelling the Run menu. Split Down, use Quick Open and save the two groups independently.
 - Select a word with Ctrl+Shift+L, then test Alt+Enter in both Find fields with a regex. Check the same three selections through a reviewed Node command and Undo. The 512-selection limit, a single local host and the lack of arbitrary groups still apply.
 - Run two tests, filter out a failure, open History, rerun failures from the palette and cancel a slow run. Verify execution with test-side markers.

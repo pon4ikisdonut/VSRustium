@@ -10,6 +10,10 @@ The maintainer's [second dev series](https://github.com/pon4ikisdonut/VSRustium/
 
 ### Regression checks for the current development branch
 
+- **Test debugging.** In an isolated local unittest folder, select `test_other` and filter to `other`. Set a breakpoint in `test_radius` and invoke Debug Test at Cursor there. Move the caret into the other test and check that the review closes. Repeat and start debugging. Verify the stopped frame, a local value and the absence of the other test's marker after Continue.
+- **Explorer rename.** Use a dirty `report.январь.txt`. Press F2 in Explorer, type a new base name immediately, cancel and retry. The new path should initially hold the original saved bytes. Check the draft, Save, Undo and Save again.
+- **Word ranges and Find.** Use `VSRUSTIUM_TEST_NODE=1` for `host_word_ranges_`. Check the selection fixture’s **Uppercase Words at Carets** with Latin and Cyrillic words. For the compact Find index run `cargo test --locked -p vsr-editor --test find_index`. See the [dense-match measurements](docs/PERFORMANCE.md#finding-many-short-matches).
+
 - **Keyboard navigation.** Open a folder with at least 60 files in a 440 × 302 window. Use Ctrl+Shift+E, Home, Right and End. Dismiss a top menu with Escape and press Enter to open the focused file. Split Down, open another file with Quick Open and edit both panes. Verify the file path on each save and drag the divider a short distance before rotating the split.
 - **Occurrences.** Use Ctrl+Shift+L on `delta` next to `pre_delta`, `δelta` and emoji. Run the bundled test fixture’s **Uppercase Selections and Mark Carets** in a disposable folder. Save, undo and compare the original CRLF bytes. Repeat in Find and Replace with `d.lta`, Alt+R, Alt+C, Alt+W and Alt+Enter on X11. Check that the letters used for the shortcuts never reach the query or the editor.
 - **Test commands.** Run two local unittest cases, one failing. Filter to `@passed`, open History, fix the failure and rerun failed tests. Check a marker from each test, repeat the last run and cancel a slow run before it can write its final marker.
@@ -63,13 +67,23 @@ The maintainer's [second dev series](https://github.com/pon4ikisdonut/VSRustium/
 - **Notebook.** Run a reviewed Python batch in a fresh kernel. Let a second cell use a variable from the first and force an exception before a final sentinel. Apply the completed responses once. `notebook/output_edits.rs` limits each edit to output fields and execution counts. Check unknown metadata, selections, breakpoint positions and byte-exact Undo on CRLF.
 - **Git and settings.** Open the cached branch picker from both entry points. Cancel once, then track a remote branch without fetching. Check the upstream, worktree and open documents. Repeat with an unsaved file. For shortcut sync review selected rules in two disposable profiles and try importing a conflict and a clipboard chord.
 
+### Validation of test debugging, Explorer rename, word ranges and Find
+
+[The code through 5c0a1a6](https://github.com/pon4ikisdonut/VSRustium/compare/cc5c27d...5c0a1a6) passed 1,498 Windows GNU and 1,566 Debian 12 WSL2 Rust tests, strict Clippy and the cold-start checks. Verified both sets of 20 CLI checks, Rust 1.91 on Linux, release smoke tests (162 and 163 commands), X11, native Wayland, a live SSHFS round trip, Open VSX and live GitHub release metadata.
+
+On X11 the debugger stopped in `test_radius` on line 7 with `radius = 7`. Continuing wrote `14`. Neither the neighboring test nor a neighboring module's import marker appeared. The rename and three-caret Node checks preserved the original CRLF bytes after Undo. Repeated the Find and Replace shortcuts with the new index.
+
 ### Validation of keyboard navigation, occurrences and test commands
+
+[CI on cc5c27d](https://github.com/pon4ikisdonut/VSRustium/actions/runs/52486671936) passed the four code checks. The ordinary push skipped packaging.
 
 [The code through d6d3a88](https://github.com/pon4ikisdonut/VSRustium/compare/345b7d2...d6d3a88) passed 1,487 Windows GNU and 1,555 Debian 12 WSL2 Rust tests, strict Clippy and the two opt-in timing tests on both hosts. Checked Rust 1.91 on Linux. The release executables reported 160 and 161 commands, respectively. All 20 CLI checks passed on each host. Verified X11, native Wayland under Weston, saving and undoing over SSHFS, recovery after unmount, Open VSX and the live GitHub release metadata for 0.2.3.
 
 On X11 the local Node command changed exactly three words. The file stayed untouched until Save and Undo restored the original bytes. Alt+Enter selected three whole-word regex matches from each Find field. The short divider drag moved it from y=403 to y=451. The unittest fixture showed only the failed case ran on both retries. The cancelled process left no final marker after its original deadline.
 
 ### Validation of Zen Mode, stacked groups and column editing
+
+[The Intel-hosted retry at 345b7d2](https://github.com/pon4ikisdonut/VSRustium/actions/runs/52483123031) passed all ten jobs after Apple Silicon capacity was unavailable in the first run. Checked the twelve files from CI, Windows startup and the Linux desktop on both X11 and Wayland. The macOS arm64 package received static checks on that Intel host. These are development artifacts without a signed release manifest.
 
 [3ef68a1](https://github.com/pon4ikisdonut/VSRustium/commit/3ef68a1) passed 1,456 Windows GNU and 1,524 Debian 12 WSL2 Rust tests, strict Clippy, opt-in timing checks, both sets of 20 CLI checks and the Linux Rust 1.91 check. The release executables reported 153 and 154 commands respectively. Checked X11, native Wayland under Weston, a live SSHFS save and recovery round trip, and both Open VSX tests. The unauthenticated GitHub metadata check hit the API quota on this run.
 
