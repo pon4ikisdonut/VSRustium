@@ -108,6 +108,12 @@ pub(crate) fn read_vsix(path: &Path) -> Result<(ExtensionManifest, Vec<u8>)> {
 #[derive(Default, PartialEq, Eq)]
 pub(crate) struct FolderIdentity(BTreeMap<PathBuf, Option<[u8; 32]>>);
 
+impl FolderIdentity {
+    pub(crate) fn file_digest(&self, relative: &Path) -> Option<[u8; 32]> {
+        self.0.get(relative).copied().flatten()
+    }
+}
+
 struct FolderScan {
     identity: FolderIdentity,
     manifest: Option<ExtensionManifest>,

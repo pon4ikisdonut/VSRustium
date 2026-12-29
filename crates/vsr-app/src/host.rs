@@ -172,6 +172,7 @@ struct Pending {
 pub(crate) struct Host {
     process: Option<Process>,
     test_folder: Option<adapters::Folder>,
+    marker_folder: Option<on_workspace::Bound>,
     // Drop the child before releasing its installed packages for replacement.
     package_locks: Vec<PackageLock>,
     workspace: Option<Workspace>,
@@ -282,7 +283,7 @@ impl Launch {
             scope.check_host(data, &mut locks)?;
         }
         if let Some(Selection { trigger: Trigger::Workspace(marker), .. }) = &mut selection {
-            marker.verify()?;
+            marker.verify(&source, &request)?;
         }
         let requires_code = report.required.iter().any(|entry| entry.status == Status::Code);
         Ok(Self {
@@ -311,6 +312,8 @@ impl Launch {
         };
         let access = match &self.test_folder {
             Some(folder) => folder.description(),
+            None if matches!(self.selection.as_ref().map(|s| &s.trigger), Some(Trigger::Workspace(marker)) if marker.restricted()) =>
+                "Node starts in the selected folder. Activation shares its name, path and matched file metadata without file contents. Later commands and views receive this folder only. No editor text, editor settings or other workspace folders are sent. Leaving this folder stops the host.".to_owned(),
             None if matches!(self.selection.as_ref().map(|s| &s.trigger), Some(Trigger::Workspace(_))) =>
                 "Activation sends the workspace folder name and path without file contents or editor text. Running a command later shares the active editor, including unsaved text up to 2 MiB, up to 512 selections, indentation and display settings.".to_owned(),
             None => "It receives workspace folder names and paths, plus the active editor (up to 2 MiB, including unsaved text) now and when you run its commands. Commands also receive up to 512 selections and the active editor’s indentation and display settings.".to_owned(),
@@ -384,6 +387,7 @@ impl Launch {
             None => (None, false),
         };
         // Validate and capture the exact editor input before replacing an existing host.
+        let marker_folder = marker.as_ref().and_then(|file| file.bound());
         let (request, mut pending) = match (&self.test_folder, marker) {
             (Some(folder), _) => folder.activate(state, request)?,
             (None, Some(file)) => file.activate(state, request)?,
@@ -395,9 +399,13 @@ impl Launch {
         state.host = Host {
             process: Some(Process::start(
                 state.repaint_cb.clone(),
-                self.test_folder.as_ref().map(|f| f.path.as_path()),
+                self.test_folder
+                    .as_ref()
+                    .map(|f| f.path.as_path())
+                    .or_else(|| marker_folder.as_ref().map(|f| f.root.as_path())),
             )?),
             test_folder: self.test_folder,
+            marker_folder,
             source: Some(self.folder),
             package_locks: self.locks,
             owner: self.owner,
@@ -481,7 +489,9 @@ fn poll_launch(state: &mut VsrAppState, ctx: &egui::Context) {
     }
 }
 fn stop_if_workspace_changed(state: &mut VsrAppState) -> bool {
-    if state.host.workspace.as_ref().is_none_or(|scope| scope.matches(state)) {
+    if state.host.workspace.as_ref().is_none_or(|scope| scope.matches(state))
+        && state.host.marker_folder.as_ref().is_none_or(|folder| folder.matches(state))
+    {
         return false;
     }
     // A new, independent check may already be pending in the new workspace.
@@ -530,7 +540,11 @@ fn payload(
         request["activateOnly"] = Value::Bool(true);
     }
     let target = EditTarget::capture(state);
-    if let Some(doc) = state.active_doc() {
+    // A replacement host has its own approval. Only follow-up calls belong
+    // to the current process's restricted folder.
+    if let Some(doc) =
+        state.active_doc().filter(|_| activation || state.host.marker_folder.is_none())
+    {
         ensure!(doc.buffer.len_bytes() <= MAX_EDITOR_BYTES, "Extension input exceeds 2 MiB");
         let cursor = doc.primary_cursor();
         let path = doc.path.as_deref().map(node_path).transpose()?;
@@ -564,6 +578,11 @@ fn payload(
 }
 
 fn workspace_payload(state: &VsrAppState, request: &mut Value) -> Result<()> {
+    if let Some(folder) =
+        state.host.marker_folder.as_ref().filter(|_| request.get("entry").is_none())
+    {
+        return folder.payload(state, request);
+    }
     request["root"] = json!(state.workspace_root.as_deref().map(node_path).transpose()?);
     let folders = state
         .folders
@@ -579,6 +598,9 @@ impl Host {
     }
 
     fn send(&mut self, request: Value, pending: Pending) -> Result<()> {
+        if let Some(folder) = &self.marker_folder {
+            folder.check_request(&request, &pending)?;
+        }
         if let Some(folder) = &self.test_folder {
             folder.check_request(&request, &pending)?;
         }
@@ -599,7 +621,8 @@ fn registered(state: &mut VsrAppState, id: &str) -> Result<()> {
         state.host.commands.iter().any(|(name, _)| name == id),
         "Extension did not register command {id:?}"
     );
-    let settings = configuration::snapshot(state);
+    let settings =
+        if state.host.marker_folder.is_some() { None } else { configuration::snapshot(state) };
     let mut request = json!({"command":id});
     if let Some(editor) = &settings {
         request["editorSettings"] = editor.clone();
@@ -798,7 +821,9 @@ pub(crate) fn poll(state: &mut VsrAppState, ctx: &egui::Context) {
                 return;
             }
             if let Some(edit) = reply.edited {
-                if picker.as_ref().is_some_and(|command| command.cancelled) {
+                if state.host.marker_folder.is_some()
+                    || picker.as_ref().is_some_and(|command| command.cancelled)
+                {
                     return;
                 }
                 if picker.is_some() && command_settings != configuration::snapshot(state) {

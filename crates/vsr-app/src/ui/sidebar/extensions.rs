@@ -172,6 +172,7 @@ fn installed(state: &mut VsrAppState, ui: &mut Ui, p: &ThemePalette, refresh: bo
     let mut launch = None;
     let languages = on_language::offers(state);
     let markers = on_workspace::offers(state);
+    let marker_location = on_workspace::location(state);
     let mut check_marker = None;
     let views = activation::offers(state);
     let mut open_view = None;
@@ -241,10 +242,15 @@ fn installed(state: &mut VsrAppState, ui: &mut Ui, p: &ThemePalette, refresh: bo
             if let Some(files) = markers.get(ext.path.as_path()).filter(|_| owned) {
                 let ready = !on_language::busy(state) && !marketplace::busy(ui.ctx());
                 egui::Frame::new().inner_margin(egui::Margin::symmetric(12, 3)).show(ui, |ui| {
+                    if let Some((label, path)) = &marker_location {
+                        ui.add(egui::Label::new(RichText::new(label).weak()).truncate())
+                            .on_hover_text(format!("{label}\n{path}\nOpen a file in another folder to change this selection."));
+                    }
                     for &file in files {
                         if ui.add_enabled(ready, egui::Button::new(format!("Check {file}…")).wrap())
                             .on_hover_text(format!(
-                                "Check workspaceContains:{file} for {}. If the file exists, review activation before running Node.js.", ext.id
+                                "Check workspaceContains:{file} for {}. If the file exists, review activation before running Node.js.{}", ext.id,
+                                marker_location.as_ref().map(|(_, path)| format!("\n{path}")).unwrap_or_default()
                             ))
                             .on_disabled_hover_text("Wait for the current extension operation to finish.")
                             .clicked() {
@@ -831,6 +837,28 @@ mod tests {
         }
         wait_for_text(&ctx, &mut app, "Trust and Activate");
         assert!(app.host.owner.is_none());
+        click(&ctx, &mut app, "Cancel");
+        assert!(app.host.owner.is_none() && !on_language::busy(&app));
+
+        fs::create_dir(root.join("other"))?;
+        let project = root.join("named.code-workspace");
+        fs::write(&project, r#"{"folders":[{"path":"other"},{"path":"project","name":"API"}]}"#)?;
+        (app.folders, app.saved_folders) = crate::multi::read(&project)?;
+        app.workspace_root = Some(app.folders[0].0.clone());
+        app.workspace_file = Some(project);
+        app.refresh_extensions();
+        assert!(!contains(&frame(&ctx, &mut app, vec![]), label));
+        app.open_file(&workspace.join("Cargo.toml")).unwrap();
+        let output = wait_for_text(&ctx, &mut app, "Folder: API");
+        assert!(contains(&output, label) && !on_language::busy(&app));
+        click(&ctx, &mut app, label);
+        let start = Instant::now();
+        while app.overlay != Overlay::ExtensionTrust {
+            crate::host::poll(&mut app, &ctx);
+            assert!(start.elapsed() < Duration::from_secs(8), "multi-root review missing");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        wait_for_text(&ctx, &mut app, "Trust and Activate");
         click(&ctx, &mut app, "Cancel");
         assert!(app.host.owner.is_none() && !on_language::busy(&app));
         Ok(())

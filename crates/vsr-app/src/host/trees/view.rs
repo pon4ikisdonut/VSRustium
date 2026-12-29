@@ -108,7 +108,11 @@ fn review(state: &mut VsrAppState, ui: &mut Ui) {
         ui.label(&command.title);
         ui.add(Label::new(RichText::new(&command.id).monospace()).wrap());
         ui.label(format!("Arguments from extension: {}", command.count));
-        ui.label("The approved extension can run code, read the active editor including unsaved text and edit this document.");
+        if state.host.marker_folder.is_some() {
+            ui.label("The extension runs with your permissions. This command receives only the approved folder, without editor text.");
+        } else {
+            ui.label("The approved extension can run code, read the active editor including unsaved text and edit this document.");
+        }
         ui.horizontal_wrapped(|ui| {
             cancel |= ui.button("Cancel").clicked();
             run = ui.button("Run Command").clicked();

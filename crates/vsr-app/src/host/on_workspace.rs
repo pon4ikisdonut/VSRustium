@@ -3,7 +3,7 @@
 use super::{
     begin, node_path, review_path,
     selection::{eligible, Selection, Trigger},
-    workspace_payload, EditTarget, Pending, Scope, VsrAppState, Workspace,
+    EditTarget, Pending, Scope, VsrAppState, Workspace,
 };
 use anyhow::{ensure, Context, Result};
 use serde_json::{json, Value};
@@ -17,6 +17,8 @@ use std::{
 use vsr_core::NotificationLevel;
 use vsr_lsp::InstalledExtension;
 
+mod scoped;
+pub(super) use scoped::Bound;
 #[cfg(test)]
 mod tests;
 
@@ -52,28 +54,32 @@ fn literal(text: &str) -> bool {
     })
 }
 
-fn folder(state: &VsrAppState) -> Option<&Path> {
-    let [(root, _)] = state.folders.as_slice() else { return None };
-    if state.remote.is_mounted()
-        || state.container_shell.is_some()
-        || state.workspace_file.is_some()
-        || Scope::target(state).ok()? != root
-        || !root.is_absolute()
-        || root.to_str()?.starts_with("//")
-        || root.iter().any(|p| p.to_str().is_some_and(vcs))
-    {
-        return None;
-    }
+fn local(root: &Path) -> bool {
     #[cfg(windows)]
     {
         use std::path::{Component, Prefix};
         if !matches!(root.components().next(), Some(Component::Prefix(p))
             if matches!(p.kind(), Prefix::Disk(_) | Prefix::VerbatimDisk(_)))
         {
-            return None;
+            return false;
         }
     }
-    Some(root)
+    root.is_absolute()
+        && root.to_str().is_some_and(|s| !s.starts_with("//"))
+        && !root.components().any(|c| matches!(c, std::path::Component::ParentDir))
+        && !root.iter().any(|p| p.to_str().is_some_and(vcs))
+}
+
+fn folder(state: &VsrAppState) -> Option<&(PathBuf, String)> {
+    if state.remote.is_mounted() || state.container_shell.is_some() {
+        return None;
+    }
+    let target = Scope::target(state).ok()?;
+    if let [only] = state.folders.as_slice() {
+        return (state.workspace_file.is_none() && target == only.0 && local(target))
+            .then_some(only);
+    }
+    scoped::selected(state, target)
 }
 
 fn events(ext: &InstalledExtension) -> BTreeSet<&str> {
@@ -107,15 +113,23 @@ pub(crate) fn offers(state: &VsrAppState) -> BTreeMap<&Path, BTreeSet<&str>> {
         .collect()
 }
 
+pub(crate) fn location(state: &VsrAppState) -> Option<(String, String)> {
+    let (path, name) = folder(state)?;
+    (state.folders.len() > 1)
+        .then(|| (format!("Folder: {}", name.escape_debug()), review_path(path)))
+}
+
 pub(crate) fn check(state: &mut VsrAppState, package: &str, relative: &str) {
     let selected = eligible(state).find(|ext| ext.id == package && events(ext).contains(relative));
-    let (Some(root), Some(ext)) = (folder(state), selected) else {
+    let (Some((root, name)), Some(ext)) = (folder(state), selected) else {
         state.toast(NotificationLevel::Warning, "Folder or extension changed. Refresh Extensions.");
         return;
     };
     let marker = Marker {
         relative: relative.to_owned(),
         root: root.to_owned(),
+        name: name.clone(),
+        files: scoped::Files::capture(state),
         workspace: Workspace::capture(state),
         session: state.git.session(),
         stamp: None,
@@ -133,6 +147,7 @@ struct Stamp {
     identities: Vec<String>,
     size: u64,
     modified: SystemTime,
+    package: [[u8; 32]; 2],
 }
 
 // Match Node's bigint stats without rounding 64-bit identifiers through JSON.
@@ -167,6 +182,7 @@ fn identity(path: &Path, meta: &std::fs::Metadata, directory: bool) -> Result<St
                 .custom_flags(0x0200_0000 | 0x0020_0000) // BACKUP_SEMANTICS | OPEN_REPARSE_POINT
                 .open(path)?;
             let info = winapi_util::file::information(&handle)?;
+            ensure!(directory || info.number_of_links() == 1, "Hard links are unsupported.");
             Ok(format!("{}/{birth}", info.file_index()))
         }
         #[cfg(not(windows))]
@@ -177,6 +193,8 @@ fn identity(path: &Path, meta: &std::fs::Metadata, directory: bool) -> Result<St
 pub(super) struct Marker {
     relative: String,
     root: PathBuf,
+    name: String,
+    files: Option<scoped::Files>,
     workspace: Workspace,
     session: Weak<()>,
     stamp: Option<Stamp>,
@@ -189,7 +207,7 @@ impl fmt::Debug for Marker {
 }
 
 impl Marker {
-    fn metadata(&self) -> Result<Stamp> {
+    fn metadata(&self, package: [[u8; 32]; 2]) -> Result<Stamp> {
         ensure!(literal(&self.relative), "Expected a literal relative workspace file.");
         let mut path = self.root.clone();
         let mut identities = Vec::new();
@@ -199,11 +217,32 @@ impl Marker {
         }
         let meta = path.symlink_metadata()?;
         identities.push(identity(&path, &meta, false)?);
-        Ok(Stamp { identities, size: meta.len(), modified: meta.modified()? })
+        Ok(Stamp { identities, size: meta.len(), modified: meta.modified()?, package })
     }
 
-    pub(super) fn verify(&mut self) -> Result<()> {
-        let stamp = self.metadata().with_context(|| {
+    pub(super) fn verify(&mut self, source: &super::review::Source, request: &Value) -> Result<()> {
+        if let Some(files) = &mut self.files {
+            let index = self
+                .workspace
+                .folders
+                .iter()
+                .position(|path| path == &self.root)
+                .context("Missing selected folder")?;
+            files.verify(&self.root, index)?;
+        }
+        // Reuse the two digests from the locked installation scan. Node
+        // checks them again after spawning, before loading either file.
+        let super::review::Source::Managed(files) = source else {
+            anyhow::bail!("Expected a managed workspace extension.");
+        };
+        let manifest = Path::new(request["manifest"].as_str().context("Missing manifest")?);
+        let root = manifest.parent().context("Missing extension folder")?;
+        let entry = Path::new(request["entry"].as_str().context("Missing entry")?);
+        let package = [
+            files.file_digest(manifest.strip_prefix(root)?).context("Unreviewed manifest")?,
+            files.file_digest(entry.strip_prefix(root)?).context("Unreviewed extension entry")?,
+        ];
+        let stamp = self.metadata(package).with_context(|| {
             format!(
                 "Cannot match {}. Check that the exact file exists without links.",
                 self.relative
@@ -225,7 +264,9 @@ impl Marker {
         ensure!(
             self.workspace.matches(state)
                 && state.git.valid(&self.session)
-                && folder(state) == Some(self.root.as_path())
+                && folder(state)
+                    .is_some_and(|(path, name)| path.as_os_str() == self.root.as_os_str()
+                        && *name == self.name)
                 && !state.host.busy()
                 && eligible(state)
                     .any(|current| current == ext
@@ -236,8 +277,20 @@ impl Marker {
     }
 
     pub(super) fn description(&self) -> String {
-        format!("Event: workspaceContains:{}\nMatched file: {}\nProfile: {}\nActivation only. No command will be dispatched.",
-            self.relative, review_path(&self.root.join(&self.relative)), self.workspace.paths.profile_name().escape_debug())
+        format!("Event: workspaceContains:{}\nFolder: \"{}\"\n{}\nMatched file: {}\nProfile: {}\nActivation only. No command will be dispatched.",
+            self.relative, self.name.escape_debug(), review_path(&self.root), review_path(&self.root.join(&self.relative)), self.workspace.paths.profile_name().escape_debug())
+    }
+
+    pub(super) fn restricted(&self) -> bool {
+        self.files.is_some()
+    }
+
+    pub(super) fn bound(&self) -> Option<Bound> {
+        self.restricted().then(|| Bound {
+            root: self.root.clone(),
+            name: self.name.clone(),
+            session: self.session.clone(),
+        })
     }
 
     pub(super) fn activate(
@@ -246,9 +299,19 @@ impl Marker {
         mut request: Value,
     ) -> Result<(Value, Pending)> {
         let stamp = self.stamp.as_ref().context("Review the workspace file first.")?;
-        workspace_payload(state, &mut request)?;
+        ensure!(
+            self.workspace.matches(state)
+                && state.git.valid(&self.session)
+                && folder(state)
+                    .is_some_and(|(path, name)| path == &self.root && name == &self.name),
+            "Workspace folder changed. Check again."
+        );
+        let root = node_path(&self.root)?;
+        request["root"] = json!(root);
+        request["folders"] = json!([[root, self.name]]);
         request["activateOnly"] = Value::Bool(true);
         request["workspaceMarker"] = json!({"file":self.relative,"identities":stamp.identities,
+            "package":stamp.package,
             "size":stamp.size.to_string(),
             "modified":stamp.modified.duration_since(SystemTime::UNIX_EPOCH)?.as_nanos().to_string()});
         Ok((

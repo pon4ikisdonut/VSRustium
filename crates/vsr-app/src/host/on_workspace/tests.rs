@@ -6,12 +6,33 @@ use crate::host::{
 use serde_json::json;
 use std::{fs, time::Duration};
 
+mod multi;
+
 const FIXTURE: &str = r#"
 const v = require('vscode');
 const assert = require('node:assert/strict');
 exports.activate = () => {
     assert.equal(v.window.activeTextEditor, undefined);
     assert.equal(v.workspace.workspaceFolders.length, 1);
+    if (v.workspace.workspaceFolders[0].name === 'Workspace B') {
+        const path = require('node:path');
+        const real = require('node:fs').realpathSync.native;
+        const check = () => {
+            assert.equal(v.window.activeTextEditor, undefined);
+            assert.equal(v.workspace.workspaceFolders.length, 1);
+            const [folder] = v.workspace.workspaceFolders;
+            assert.equal(folder.name, 'Workspace B');
+            assert.equal(path.basename(folder.uri.fsPath), 'workspace');
+            assert.equal(real(process.cwd()), real(folder.uri.fsPath));
+            assert.equal(folder.index, 0);
+        };
+        check();
+        v.commands.registerCommand('demo.scoped', () => {
+            check();
+            v.window.showInformationMessage('Only workspace B');
+        });
+        return;
+    }
     assert.equal(v.workspace.workspaceFolders[0].name, 'Local');
     v.commands.registerCommand('demo.manual', () => assert.fail('Unexpected command execution'));
 };

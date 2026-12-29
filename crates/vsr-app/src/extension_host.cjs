@@ -675,6 +675,29 @@ function verifyWorkspaceMarker(request) {
       request.folders?.length !== 1 || request.root !== request.folders[0][0])
     throw Error('Expected only the reviewed workspace folder.');
   const parts = marker.file.split('/');
+  // Use the digests of the managed package from the actual review. Read
+  // only the two extension files, never the marker or active editor.
+  const hash = require('node:crypto').createHash;
+  const chunk = Buffer.alloc(65536);
+  for (const [index, source] of [request.manifest, request.entry].entries()) {
+    const changed = () => { throw Error('Extension changed after review. Check again.'); };
+    const limit = index ? 32 * 1024 * 1024 : 1024 * 1024;
+    const stat = fs.lstatSync(source);
+    if (!stat.isFile() || stat.nlink !== 1 || stat.size > limit || fs.realpathSync.native(source) !== source)
+      changed();
+    const digest = hash('sha256');
+    const fd = fs.openSync(source, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW | fs.constants.O_NONBLOCK);
+    try {
+      for (let size = 0;;) {
+        const n = fs.readSync(fd, chunk, 0, chunk.length, null);
+        if (!n) break;
+        size += n;
+        if (size > limit) changed();
+        digest.update(chunk.subarray(0, n));
+      }
+    } finally { fs.closeSync(fd); }
+    if (!digest.digest().equals(Buffer.from(marker.package[index]))) changed();
+  }
   const changed = () => { throw Error('Workspace file changed or linked. Check again.'); };
   if (!Array.isArray(marker.identities) || marker.identities.length !== parts.length + 1) changed();
   let file = request.root;
