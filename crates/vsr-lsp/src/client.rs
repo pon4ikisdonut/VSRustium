@@ -23,6 +23,7 @@ use crate::types::{
     TextDocumentSyncKind,
 };
 
+pub mod inlay;
 pub mod semantic;
 mod startup;
 pub mod workspace;
@@ -40,6 +41,11 @@ enum WriterCmd {
 }
 
 type PendingMap = Arc<Mutex<HashMap<i64, oneshot::Sender<Result<Value, LspError>>>>>;
+
+struct Refresh {
+    semantic: watch::Sender<u64>,
+    inlay: watch::Sender<u64>,
+}
 
 const STATUS_STARTING: u8 = 0;
 const STATUS_READY: u8 = 1;
@@ -88,6 +94,8 @@ pub struct LspClient {
     signature_triggers: OnceLock<SignatureTriggers>,
     semantic_legend: OnceLock<semantic::Legend>,
     semantic_refresh: watch::Receiver<u64>,
+    inlay_provider: OnceLock<bool>,
+    inlay_refresh: watch::Receiver<u64>,
     writer_tx: Mutex<Option<mpsc::Sender<WriterCmd>>>,
     pending: PendingMap,
     diagnostics_rx: watch::Receiver<DiagnosticsMap>,
@@ -180,7 +188,9 @@ impl LspClient {
         let status = Arc::new(AtomicU8::new(STATUS_STARTING));
         let pending: PendingMap = Arc::new(Mutex::new(HashMap::new()));
         let (diagnostics_tx, diagnostics_rx) = watch::channel(DiagnosticsMap::new());
-        let (refresh_tx, semantic_refresh) = watch::channel(0);
+        let (semantic, semantic_refresh) = watch::channel(0);
+        let (inlay, inlay_refresh) = watch::channel(0);
+        let refresh_tx = Refresh { semantic, inlay };
         let (writer_tx, mut writer_rx) = mpsc::channel::<WriterCmd>(WRITER_QUEUE_DEPTH);
 
         let (replies, mut reply_rx) = mpsc::channel::<Vec<u8>>(WRITER_QUEUE_DEPTH);
@@ -306,6 +316,8 @@ impl LspClient {
             signature_triggers: OnceLock::new(),
             semantic_legend: OnceLock::new(),
             semantic_refresh,
+            inlay_provider: OnceLock::new(),
+            inlay_refresh,
             writer_tx: Mutex::new(Some(writer_tx)),
             pending,
             diagnostics_rx,
@@ -403,10 +415,12 @@ impl LspClient {
                 "workspace": {
                     "configuration": true,
                     "workspaceFolders": true,
-                    "semanticTokens": { "refreshSupport": true }
+                    "semanticTokens": { "refreshSupport": true },
+                    "inlayHint": { "refreshSupport": true }
                 },
                 "textDocument": {
                     "semanticTokens": semantic::capabilities(),
+                    "inlayHint": { "dynamicRegistration": false },
                     "synchronization": {
                         "didSave": true,
                         "dynamicRegistration": false
@@ -430,6 +444,7 @@ impl LspClient {
             == Some(true);
         let _ = self.folder_support.set(supported);
         let detected = TextDocumentSyncKind::from_initialize_result(&caps);
+        let _ = self.inlay_provider.set(inlay::supported(&caps));
         if let Some(legend) = semantic::Legend::from_initialize_result(&caps) {
             let _ = self.semantic_legend.set(legend);
         }
@@ -986,7 +1001,7 @@ async fn handle_incoming_message(
     payload: &[u8],
     pending: &PendingMap,
     diagnostics_tx: &watch::Sender<DiagnosticsMap>,
-    refresh_tx: &watch::Sender<u64>,
+    refresh_tx: &Refresh,
     replies: &mpsc::Sender<Vec<u8>>,
     workspace: Option<&WorkspaceMap>,
     folders: Option<&Value>,
@@ -1026,7 +1041,11 @@ async fn handle_incoming_message(
     if let Some(id) = msg.get("id") {
         let response = match msg["method"].as_str() {
             Some("workspace/semanticTokens/refresh") => {
-                refresh_tx.send_modify(|revision| *revision = revision.wrapping_add(1));
+                refresh_tx.semantic.send_modify(|revision| *revision = revision.wrapping_add(1));
+                json!({"jsonrpc":"2.0", "id":id, "result":null})
+            }
+            Some("workspace/inlayHint/refresh") => {
+                refresh_tx.inlay.send_modify(|revision| *revision = revision.wrapping_add(1));
                 json!({"jsonrpc":"2.0", "id":id, "result":null})
             }
             Some("workspace/workspaceFolders") => {

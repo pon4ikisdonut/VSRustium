@@ -1,5 +1,17 @@
 use super::*;
 
+#[test]
+fn inlay_settings_accept_on_off_and_boolean_overrides() {
+    use serde_json::json;
+    assert!(inlay_setting(None, true));
+    for (value, enabled) in
+        [(json!("on"), true), (json!(true), true), (json!("off"), false), (json!(false), false)]
+    {
+        assert_eq!(inlay_setting(Some(&value), !enabled), enabled);
+    }
+    assert!(!inlay_setting(Some(&json!("unsupported")), false));
+}
+
 fn state_in(base: &Path) -> Result<VsrAppState> {
     let mut state = VsrAppState::new(None, crate::LogBuffer::default())?;
     state.paths = vsr_core::AppPaths::from_root_dirs(
@@ -321,6 +333,7 @@ fn first_editor_observes_settings_created_after_the_initial_folder_scan() -> Res
         r#"{
         "editor.tabSize":8,
         "editor.semanticHighlighting.enabled":false,
+        "editor.inlayHints.enabled":"off",
         "files.exclude":{"extra.txt":true}
     }"#,
     )?;
@@ -328,6 +341,7 @@ fn first_editor_observes_settings_created_after_the_initial_folder_scan() -> Res
     let active = state.tabs.iter().position(|tab| tab.id == id).unwrap();
     assert_eq!(state.active_doc().unwrap().tab_size, 8);
     assert_eq!(state.tab_options(active).semantic_highlighting, Some(false));
+    assert!(!state.tab_options(active).inlay_hints);
     finish_scans(&mut state);
     assert!(state.file_index.contains(&source));
     assert!(!state.file_index.contains(&hidden));

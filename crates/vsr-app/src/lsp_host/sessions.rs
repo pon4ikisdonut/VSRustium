@@ -1,6 +1,7 @@
 //! Exercise races through the application's real UI queue using temporary workspaces.
 use super::*;
 pub(super) mod folders;
+mod hints;
 use crate::LogBuffer;
 use std::fs;
 use std::time::{Duration, Instant};
@@ -289,7 +290,7 @@ fn await_highlights(
     }
 }
 
-fn attach_semantic_server(state: &mut VsrAppState, root: &Path, mode: &str) -> Arc<LspClient> {
+fn attach_mock_server(state: &mut VsrAppState, root: &Path, mode: &str) -> Arc<LspClient> {
     const SERVER: &str = r#"
 import json, sys
 
@@ -319,6 +320,11 @@ while True:
         assert caps['textDocument']['semanticTokens']['requests']['full'] == dict(delta=True)
         assert caps['textDocument']['semanticTokens']['requests']['range'] is True
         assert caps['workspace']['semanticTokens']['refreshSupport']
+        if mode == 'inlay':
+            assert caps['workspace']['inlayHint']['refreshSupport']
+            assert caps['textDocument']['inlayHint'] == dict(dynamicRegistration=False)
+            send(id=msg['id'], result=dict(capabilities=dict(inlayHintProvider={}, textDocumentSync=1)))
+            continue
         legend = dict(tokenTypes=['type','variable'], tokenModifiers=['unsafe','readonly'])
         provider = dict(legend=legend)
         if mode != 'range': provider['full'] = dict(delta=True)
@@ -331,6 +337,31 @@ while True:
     elif method == 'textDocument/didChange':
         text = msg['params']['contentChanges'][0]['text']
         assert text.startswith('a\r\n\U0001F600e\u0301foo')
+    elif method == 'textDocument/inlayHint':
+        assert mode == 'inlay'
+        lines = text.split('\r\n')
+        end = dict(line=len(lines)-1, character=len(lines[-1].encode('utf-16-le'))//2)
+        expected = dict(start=dict(line=0, character=0), end=end)
+        assert msg['params'] == dict(textDocument=dict(uri=uri), range=expected)
+        count += 1
+        if count == 1:
+            delayed = msg['id']
+        elif text == 'hello':
+            send(id=msg['id'], result=[dict(position=end, kind=1, label=': New')])
+        else:
+            send(id=msg['id'], result=[
+                dict(position=end, kind=1, label=[dict(value=': '),dict(value='u32')]),
+                dict(position=dict(line=1,character=1), kind=2, label='split'),
+                dict(position=dict(line=0,character=2), kind=2, label='crlf'),
+                dict(position=dict(line=1,character=4), kind=2, label='width:'),
+            ])
+    elif method == 'test/inlayRelease':
+        send(id=delayed, result=[dict(position=dict(line=0,character=5), kind=1, label=': Old')])
+        send(id=msg['id'], result=count)
+    elif method == 'test/inlayRefresh':
+        send(method='workspace/inlayHint/refresh', id=msg['id'])
+        assert read() == dict(jsonrpc='2.0', id=msg['id'], result=None)
+        send(id=msg['id'], result=count)
     elif method == 'textDocument/semanticTokens/range':
         assert mode == 'range'
         lines = text.split('\r\n')
@@ -437,7 +468,7 @@ fn exercise_semantic_full(mode: &str) {
     let (_temp, mut state, a, b) = workspace();
     let path = a.join("test.txt");
     let lang = LanguageId::PlainText;
-    let client = attach_semantic_server(&mut state, &a, mode);
+    let client = attach_mock_server(&mut state, &a, mode);
     let runtime = Arc::clone(&state.runtime);
     let probe = |method| {
         runtime.block_on(client.request(method, json!({}), Duration::from_secs(3))).unwrap()
@@ -503,7 +534,7 @@ fn semantic_range_only_tracks_utf16_eof_refresh_and_late_replies() {
     use serde_json::json;
     let (_temp, mut state, a, b) = workspace();
     let path = a.join("test.txt");
-    let client = attach_semantic_server(&mut state, &a, "range");
+    let client = attach_mock_server(&mut state, &a, "range");
     let runtime = Arc::clone(&state.runtime);
     let probe = |method| {
         runtime.block_on(client.request(method, json!({}), Duration::from_secs(3))).unwrap()

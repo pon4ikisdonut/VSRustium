@@ -40,6 +40,7 @@ const MAX_FOLDER_BYTES: u64 = 1024 * 1024;
 // The settings and all other top-level data still share the 1 MiB budget.
 const MAX_PROJECT_BYTES: u64 = 4 * MAX_FOLDER_BYTES;
 const SEMANTIC: &str = "editor.semanticHighlighting.enabled";
+const INLAY_HINTS: &str = "editor.inlayHints.enabled";
 
 #[cfg(test)]
 mod tests;
@@ -94,6 +95,7 @@ impl Scope {
                     | "editor.cursorBlinking"
                     | "editor.bracketPairColorization.enabled"
                     | SEMANTIC
+                    | INLAY_HINTS
                     | "editor.formatOnSave"
                     | "files.exclude"
                     | "files.trimTrailingWhitespace"
@@ -198,10 +200,20 @@ pub(crate) struct Options {
     pub editor_cursor_blinking: CursorBlinking,
     pub editor_bracket_pair_colorization_enabled: bool,
     pub semantic_highlighting: Option<bool>,
+    pub inlay_hints: bool,
     insert_spaces: bool,
     close_brackets: bool,
     trim_trailing: bool,
     final_newline: bool,
+}
+
+fn inlay_setting(value: Option<&Value>, inherited: bool) -> bool {
+    match value {
+        Some(Value::Bool(enabled)) => *enabled,
+        Some(Value::String(mode)) if mode == "on" => true,
+        Some(Value::String(mode)) if mode == "off" => false,
+        _ => inherited,
+    }
 }
 
 fn semantic_setting(value: Option<&Value>, inherited: Option<bool>) -> Option<bool> {
@@ -238,6 +250,10 @@ impl Options {
             semantic_highlighting: semantic_setting(
                 patch.and_then(|p| p.extra.get(SEMANTIC)),
                 semantic_setting(base.extra.get(SEMANTIC), None),
+            ),
+            inlay_hints: inlay_setting(
+                patch.and_then(|p| p.extra.get(INLAY_HINTS)),
+                inlay_setting(base.extra.get(INLAY_HINTS), true),
             ),
             insert_spaces: field!(editor_insert_spaces),
             close_brackets: field!(editor_auto_closing_brackets) != AutoClosingBrackets::Never,
@@ -491,6 +507,10 @@ impl VsrAppState {
             result.semantic_highlighting = semantic_setting(
                 self.settings.language_override_map(language).and_then(|map| map.get(SEMANTIC)),
                 result.semantic_highlighting,
+            );
+            result.inlay_hints = inlay_setting(
+                self.settings.language_override_map(language).and_then(|map| map.get(INLAY_HINTS)),
+                result.inlay_hints,
             );
         }
         // The status bar can change indentation for just one open document.

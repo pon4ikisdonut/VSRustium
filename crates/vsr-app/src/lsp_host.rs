@@ -17,6 +17,7 @@ use vsr_lsp::{
 use crate::state::{AsyncMessage, TabContent, VsrAppState};
 
 mod container;
+pub(crate) mod inlay;
 mod lifecycle;
 mod routing;
 pub(crate) mod trust;
@@ -85,6 +86,7 @@ pub struct LspHost {
     // Keep this preference in this window, scoped to one canonical root.
     container_languages: HashMap<PathBuf, LanguageId>,
     semantic: semantic::Cache,
+    inlay: inlay::Cache,
     diagnostic_owners: HashMap<PathBuf, ServerKey>,
     root_path: Option<PathBuf>,
     folders: Vec<(String, String)>,
@@ -134,6 +136,7 @@ impl LspHost {
             documents: HashMap::new(),
             container_languages: HashMap::new(),
             semantic: semantic::Cache::default(),
+            inlay: inlay::Cache::default(),
             diagnostic_owners: HashMap::new(),
             root_path: None,
             folders: Vec::new(),
@@ -343,6 +346,7 @@ impl LspHost {
             }
             let mut diagnostics = client.diagnostics_receiver();
             let mut refresh = client.semantic_refresh_receiver();
+            let mut inlay_refresh = client.inlay_refresh_receiver();
             send(AsyncMessage::LspClientReady { session: session.clone(), server_name, client });
             loop {
                 tokio::select! {
@@ -350,6 +354,12 @@ impl LspHost {
                         if changed.is_err() { break; }
                     }
                     changed = refresh.changed() => {
+                        if changed.is_err() { break; }
+                        if session.token.strong_count() == 0 { return; }
+                        if let Some(cb) = repaint.get() { cb(); }
+                        continue;
+                    }
+                    changed = inlay_refresh.changed() => {
                         if changed.is_err() { break; }
                         if session.token.strong_count() == 0 { return; }
                         if let Some(cb) = repaint.get() { cb(); }
@@ -405,6 +415,7 @@ impl LspHost {
         content: impl FnOnce() -> String,
     ) {
         self.semantic.remove_path(path);
+        self.inlay.remove_path(path);
         if !self.in_workspace(path) {
             self.documents.remove(path);
             return;
@@ -488,6 +499,7 @@ impl LspHost {
         }
         self.documents.remove(path);
         self.semantic.remove_path(path);
+        self.inlay.remove_path(path);
         let Some(client) =
             self.client_for(path, lang).filter(|client| client.accepts_document(path))
         else {
@@ -789,6 +801,7 @@ impl LspHost {
         self.routes.clear_sessions();
         self.documents.clear();
         self.semantic = semantic::Cache::default();
+        self.inlay.clear();
         self.diagnostic_owners.clear();
         for (_, client) in std::mem::take(&mut self.clients) {
             self.stop_client(client);
@@ -833,6 +846,7 @@ impl VsrAppState {
 
     pub(crate) fn lsp_server_failed(&mut self, lang: LanguageId) {
         self.lsp_host.semantic.remove_language(lang);
+        self.lsp_host.inlay.remove_language(lang);
         self.lsp_host.sessions.retain(|(language, _), _| *language != lang);
         self.lsp_host.starting.retain(|(language, _), _| *language != lang);
         self.pending_lsp_requests.retain(|_, request| !self.lsp_host.tracks(&request.path, lang));

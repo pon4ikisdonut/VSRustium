@@ -204,6 +204,7 @@ impl VsrAppState {
         self.lsp_host.sessions.remove(&key);
         self.lsp_host.starting.remove(&key);
         self.lsp_host.semantic.remove_session(session);
+        self.lsp_host.inlay.remove_session(session);
         if let Some(client) = self.lsp_host.clients.remove(&key) {
             self.lsp_host.stop_client(client);
         }

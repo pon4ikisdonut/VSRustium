@@ -185,6 +185,13 @@ pub(super) const SETTINGS: &[Setting] = &[
     ),
     item("editor.formatOnSave", "Editor: Format On Save", "Format a file on save.", Check, true),
     item(
+        "editor.inlayHints.enabled",
+        "Editor › Inlay Hints: Enabled",
+        "Show type and parameter hints at the ends of visible lines when the language server provides them.",
+        Choice(&["on", "off"]),
+        false,
+    ),
+    item(
         "editor.parameterHints.enabled",
         "Editor › Parameter Hints: Enabled",
         "Show parameter hints while typing a function call.",
@@ -292,5 +299,6 @@ mod tests {
         assert_eq!(count("minimap", 3), 0);
         assert_eq!(count("@id:workbench.localHistory.enabled", 2), 1);
         assert_eq!(count("breadcrumbs", 1), 3);
+        assert_eq!(count("@id:editor.inlayHints.enabled", 1), 1);
     }
 }

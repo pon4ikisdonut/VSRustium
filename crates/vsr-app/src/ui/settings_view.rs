@@ -719,16 +719,13 @@ fn control(
             }
         }
         Kind::Theme | Kind::Choice(_) => {
-            let selected = value.as_str().unwrap_or(if s.key == "window.restoreWindows" {
-                "none"
-            } else if s.key == "update.mode" {
-                "default"
-            } else if s.key == "files.hotExit" {
-                "onExit"
-            } else if s.key == "breadcrumbs.filePath" {
-                "on"
-            } else {
-                "welcomePage"
+            let selected = value.as_str().unwrap_or(match s.key {
+                "window.restoreWindows" => "none",
+                "update.mode" => "default",
+                "files.hotExit" => "onExit",
+                "editor.inlayHints.enabled" if value.as_bool() == Some(false) => "off",
+                "breadcrumbs.filePath" | "editor.inlayHints.enabled" => "on",
+                _ => "welcomePage",
             });
             let color = p.input_fg;
             egui::ComboBox::from_id_salt(s.key)

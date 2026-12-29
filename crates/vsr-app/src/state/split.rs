@@ -109,6 +109,7 @@ impl VsrAppState {
             self.completion_popup = Default::default();
             self.hover_popup = None;
             self.signature_help = None;
+            self.lsp_host.clear_inlay_hints();
             self.active_tab = Some(id);
         }
         self.editor_focused = self.active_doc().is_some();

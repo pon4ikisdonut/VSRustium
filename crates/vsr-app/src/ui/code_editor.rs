@@ -3,6 +3,7 @@
 //! Draws only visible lines for constant-time frame cost even on 100k+ line files.
 
 mod find;
+mod inlay;
 mod overview;
 mod rows;
 mod sticky;
@@ -463,6 +464,11 @@ pub fn show(state: &mut VsrAppState, ui: &mut Ui, tab_idx: usize, is_primary: bo
     let version = egui::Id::new((doc_id, post_ver, doc_lang));
     let full = doc.buffer.len_bytes() <= FULL_SYNTAX_LIMIT;
     let semantic = state.lsp_host.semantic_tokens(doc, &p, &ctx);
+    let hints = if is_primary {
+        state.lsp_host.inlay_hints(doc, first_line..last, resource.inlay_hints, &ctx)
+    } else {
+        Default::default()
+    };
     let spans = cached(ui, pane.with("syntax"), version.with((start, end)), || {
         if !full {
             // These edits are not applied to the full tree. It cannot be
@@ -496,6 +502,7 @@ pub fn show(state: &mut VsrAppState, ui: &mut Ui, tab_idx: usize, is_primary: bo
     });
 
     let mut hover_diag_tooltip: Option<String> = None;
+    let mut hover_hint_tooltip = None;
     let mut unfold_line_clicked: Option<usize> = None;
     let mut sticky_scroll_target = None;
     let mut max_line_visual_w: f32 = 0.0;
@@ -821,7 +828,7 @@ pub fn show(state: &mut VsrAppState, ui: &mut Ui, tab_idx: usize, is_primary: bo
 
             let from = rainbow_spans.partition_point(|b| b.line < line_idx);
             let until = rainbow_spans.partition_point(|b| b.line <= line_idx);
-            paint_highlighted_row(
+            let painted_right = paint_highlighted_row(
                 &text_painter,
                 &p,
                 doc_lang,
@@ -905,10 +912,12 @@ pub fn show(state: &mut VsrAppState, ui: &mut Ui, tab_idx: usize, is_primary: bo
             }
 
             // Inline Git Blame annotation on active line
+            let mut blame_visible = false;
             if row.last && state.git_blame_enabled && line_idx == active_line {
                 if let Some(doc_path) = &doc.path {
                     if let Some(blame_lines) = state.git_blame_cache.get(doc_path) {
                         if let Some(bl) = blame_lines.iter().find(|b| b.line == line_idx + 1) {
+                            blame_visible = true;
                             let ann =
                                 format!("    {} · {} ({})", bl.author, bl.summary, bl.commit_short);
                             let bx = base_x + line_vis_w + 18.0;
@@ -920,6 +929,28 @@ pub fn show(state: &mut VsrAppState, ui: &mut Ui, tab_idx: usize, is_primary: bo
                                 p.muted_fg.linear_multiply(0.75),
                             );
                         }
+                    }
+                }
+            }
+
+            // Paint once after the final wrap, without changing text metrics,
+            // cursor hit testing, selections or horizontal scrolling.
+            if row.last
+                && line_char_len == full_len
+                && !blame_visible
+                && !doc.folded_lines.contains(&line_idx)
+            {
+                if let Some(hint) = hints.at(line_idx) {
+                    let rect = inlay::paint(
+                        &text_painter,
+                        &p,
+                        text_row_rect,
+                        painted_right.max(base_x + line_vis_w),
+                        font_size,
+                        &hint.text,
+                    );
+                    if rect.zip(pointer_pos).is_some_and(|(r, pos)| r.contains(pos)) {
+                        hover_hint_tooltip = Some(hint.detail.clone());
                     }
                 }
             }
@@ -988,6 +1019,8 @@ pub fn show(state: &mut VsrAppState, ui: &mut Ui, tab_idx: usize, is_primary: bo
 
     if let Some(tip) = hover_diag_tooltip {
         egui::show_tooltip_text(&ctx, ui.layer_id(), ui.id().with("diag_tip"), tip);
+    } else if let Some(tip) = hover_hint_tooltip {
+        egui::show_tooltip_text(&ctx, ui.layer_id(), ui.id().with("inlay_tip"), tip);
     }
 
     // Floating LSP Completion popup
@@ -1414,7 +1447,7 @@ fn paint_highlighted_row(
     font_id: &FontId,
     render_ws: RenderWhitespace,
     char_start: usize,
-) {
+) -> f32 {
     let first = spans.partition_point(|s| s.byte_end <= line_byte_start);
     let mut spans = spans[first..].iter().peekable();
     let mut tokens = semantic.cursor(line_byte_start);
@@ -1492,7 +1525,12 @@ fn paint_highlighted_row(
     if !job.text.is_empty() {
         let galley = painter.layout_job(job);
         let y = top + (line_height - galley.size().y) * 0.5;
-        painter.galley(pos2(base_x + skipped_columns as f32 * char_width, y), galley, p.editor_fg);
+        let x = base_x + skipped_columns as f32 * char_width;
+        let right = x + galley.size().x;
+        painter.galley(pos2(x, y), galley, p.editor_fg);
+        right
+    } else {
+        base_x
     }
 }
 
