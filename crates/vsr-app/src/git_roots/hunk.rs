@@ -225,7 +225,6 @@ pub(crate) fn deliver(state: &mut VsrAppState, reply: Reply) {
     }
     let result = result.and_then(|prepared| {
         let snapshot = preview.check(state, &ctx, tab)?;
-        ensure!(!state.git.current.busy, "Wait for Source Control to finish refreshing.");
         let status = (prepared.staged, prepared.unstaged);
         snapshot.commit(&preview.path, prepared)?;
         Ok((snapshot, status))
@@ -238,36 +237,7 @@ pub(crate) fn deliver(state: &mut VsrAppState, reply: Reply) {
             );
             // A repository-wide status can invoke clean filters on unrelated
             // paths. Both comparisons for this ordinary file are already known.
-            let current = &mut state.git.current.snapshot;
-            let status = &mut current.status;
-            for (bucket, changed) in
-                [(&mut status.staged, staged), (&mut status.unstaged, unstaged)]
-            {
-                bucket.retain(|entry| entry.path != preview.path);
-                if changed {
-                    let at = bucket.partition_point(|entry| entry.path < preview.path);
-                    bucket.insert(
-                        at,
-                        vsr_git::GitFileChange {
-                            path: preview.path.clone(),
-                            orig_path: None,
-                            state: vsr_git::GitFileState::Modified,
-                        },
-                    );
-                }
-            }
-            if staged || unstaged {
-                current.files.insert(preview.path.clone(), vsr_git::GitFileState::Modified);
-            } else {
-                current.files.remove(&preview.path);
-            }
-            let files = current
-                .files
-                .iter()
-                .map(|(path, status)| (path, status.short_label()))
-                .collect::<Vec<_>>();
-            current.directories =
-                vsr_workspace::propagate_git_status_dirs(&snapshot.tree.root, &files);
+            state.git.current.record_hunk(&snapshot.tree.root, &preview.path, staged, unstaged);
             let file = snapshot.tree.root.join(&preview.path);
             for other in &state.tabs {
                 if let TabContent::Diff { path, diff, staged, rel_path } = &other.content {

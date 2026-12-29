@@ -35,13 +35,50 @@ impl Snapshot {
             .chain(&status.conflicted)
             .map(|item| (item.path.clone(), item.state))
             .collect::<HashMap<_, _>>();
-        let pairs = files
-            .iter()
-            .map(|(path, state)| (path.clone(), state.short_label().to_owned()))
-            .collect::<Vec<_>>();
-        let directories = vsr_workspace::propagate_git_status_dirs(root, &pairs);
-        Ok(Self { status, branches, files, directories })
+        let mut snapshot = Self { status, branches, files, directories: BTreeMap::new() };
+        snapshot.rebuild_directories(root);
+        Ok(snapshot)
     }
+
+    fn rebuild_directories(&mut self, root: &Path) {
+        let pairs =
+            self.files.iter().map(|(path, state)| (path, state.short_label())).collect::<Vec<_>>();
+        self.directories = vsr_workspace::propagate_git_status_dirs(root, &pairs);
+    }
+
+    fn apply_hunk(&mut self, path: &str, change: HunkStatus) {
+        let status = &mut self.status;
+        // A hunk commit only supports regular, tracked, unconflicted files.
+        status.untracked.retain(|entry| entry.path != path);
+        status.conflicted.retain(|entry| entry.path != path);
+        for (bucket, changed) in
+            [(&mut status.staged, change.staged), (&mut status.unstaged, change.unstaged)]
+        {
+            bucket.retain(|entry| entry.path != path);
+            if changed {
+                let at = bucket.partition_point(|entry| entry.path.as_str() < path);
+                bucket.insert(
+                    at,
+                    vsr_git::GitFileChange {
+                        path: path.to_owned(),
+                        orig_path: None,
+                        state: GitFileState::Modified,
+                    },
+                );
+            }
+        }
+        if change.staged || change.unstaged {
+            self.files.insert(path.to_owned(), GitFileState::Modified);
+        } else {
+            self.files.remove(path);
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct HunkStatus {
+    staged: bool,
+    unstaged: bool,
 }
 
 #[derive(Default)]
@@ -58,9 +95,21 @@ pub struct Repository {
     pub(crate) mutation: Arc<tokio::sync::Mutex<()>>,
     order: usize,
     refresh_pending: bool,
+    // At most one status read per repository can be in flight. Its answer
+    // may predate a hunk write, even if the answer reaches the UI later.
+    hunks_during_refresh: BTreeMap<String, HunkStatus>,
 }
 
 impl Repository {
+    fn record_hunk(&mut self, root: &Path, path: &str, staged: bool, unstaged: bool) {
+        let change = HunkStatus { staged, unstaged };
+        self.snapshot.apply_hunk(path, change);
+        self.snapshot.rebuild_directories(root);
+        if self.busy {
+            self.hunks_during_refresh.insert(path.to_owned(), change);
+        }
+    }
+
     pub fn changes(&self) -> usize {
         self.snapshot.status.total_changes()
     }
@@ -222,6 +271,7 @@ impl WorkspaceGit {
         for repo in std::iter::once(&mut self.current).chain(&mut self.others) {
             repo.busy = false;
             repo.refresh_pending = false;
+            repo.hunks_during_refresh.clear();
             repo.branch.leave();
             let message = std::mem::take(&mut repo.stash.message);
             repo.stash = stash::Panel::default();
@@ -345,8 +395,17 @@ impl VsrAppState {
             return;
         };
         repo.busy = false;
+        let published = std::mem::take(&mut repo.hunks_during_refresh);
         match result {
-            Ok(snapshot) => {
+            Ok(mut snapshot) => {
+                // Preserve newer index decisions without discarding changes
+                // elsewhere or triggering another scan of unrelated paths.
+                if !published.is_empty() {
+                    for (path, change) in published {
+                        snapshot.apply_hunk(&path, change);
+                    }
+                    snapshot.rebuild_directories(&root);
+                }
                 repo.snapshot = *snapshot;
                 repo.error = None;
             }

@@ -185,6 +185,13 @@ fn inline_and_side_by_side_buttons_publish_and_refresh_only_the_selected_diff() 
             let until = Instant::now() + Duration::from_secs(30);
             loop {
                 app.drain_async_messages();
+                if let Some(toast) = app.status_toast.as_ref() {
+                    assert!(
+                        !matches!(toast.level, NotificationLevel::Error),
+                        "{label} at {time}: {}",
+                        toast.message
+                    );
+                }
                 if app.tabs.iter().any(|t| {
                     Some(t.id) == active
                         && matches!(&t.content, TabContent::Diff { diff, .. } if diff.hunks.len() == remaining)
@@ -362,6 +369,55 @@ async fn linked_object_directory_cannot_redirect_a_hunk_write() -> Result<()> {
     assert!(plan.prepare(&preview, 0).await.is_err());
     assert!(!redirect.join(&oid[..2]).join(&oid[2..]).exists());
     assert_eq!(index(&root), before);
+    Ok(())
+}
+
+#[test]
+fn background_refresh_preserves_the_published_hunk_and_unrelated_paths() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let (mut app, ctx, a, b) = setup(tmp.path())?;
+    let path = a.join(FILE);
+    fs::write(&path, "reviewed\n")?;
+    let neighbor = a.join("other.txt");
+    fs::write(&neighbor, "untracked\n")?;
+    let session = app.git.session();
+    let preview = app.runtime.block_on(load(&a, FILE, false, session.clone()))?;
+    app.open_diff_tab(path.clone(), FILE.into(), false, preview);
+    let tab = app.active_tab.expect("diff tab");
+    let preview = app
+        .tabs
+        .iter()
+        .find_map(|tab| match &tab.content {
+            TabContent::Diff { diff, .. } => Some(diff.clone()),
+            _ => None,
+        })
+        .unwrap();
+    let plan = preview.check(&app, &ctx, tab)?;
+    let prepared = app.runtime.block_on(plan.prepare(&preview, 0))?;
+    // A watcher starts reading status while the hunk is being prepared.
+    // Delay the reply until after publication and a repository switch.
+    let old = app.runtime.block_on(crate::git_roots::Snapshot::read(&a)).unwrap();
+    assert_eq!(old.status.unstaged.len(), 1);
+    app.git.current.busy = true;
+    let write = app.git.current.mutation.clone().try_lock_owned().unwrap();
+    deliver(&mut app, Reply { preview, tab, ctx, _write: write, result: Ok(prepared) });
+    assert_eq!(run(&a, &["show", ":note.txt"]), "reviewed");
+    assert_eq!(app.git.current.snapshot.status.staged.len(), 1);
+    assert!(app.git.select(&b));
+    app.git_status_ready(session.clone(), a.clone(), Ok(Box::new(old)));
+    assert!(app.git.current.snapshot.status.staged.is_empty());
+    assert!(app.git.select(&a));
+    let status = &app.git.current.snapshot.status;
+    assert!(status.unstaged.is_empty());
+    assert_eq!(status.staged[0].path, FILE);
+    assert_eq!(status.untracked[0].path, "other.txt");
+    assert!(app.git.badge(&neighbor, false).is_some());
+    assert!(!app.git.current.busy);
+    // A subsequent read is authoritative, even on the same path.
+    fs::write(path, "newer\n")?;
+    let current = app.runtime.block_on(crate::git_roots::Snapshot::read(&a)).unwrap();
+    app.git_status_ready(session, a, Ok(Box::new(current)));
+    assert_eq!(app.git.current.snapshot.status.unstaged[0].path, FILE);
     Ok(())
 }
 
