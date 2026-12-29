@@ -40,12 +40,16 @@ impl Workbench {
     }
 
     fn input(&mut self, events: Vec<Event>) {
+        self.render(events);
+    }
+
+    fn render(&mut self, events: Vec<Event>) -> egui::FullOutput {
         let raw = RawInput {
             screen_rect: Some(Rect::from_min_size(pos2(0., 0.), self.size)),
             events,
             ..Default::default()
         };
-        let _ = self.ctx.run(raw, |ctx| self.app.update(ctx, &mut self.frame));
+        self.ctx.run(raw, |ctx| self.app.update(ctx, &mut self.frame))
     }
 
     fn key(&mut self, key: Key, modifiers: Modifiers) {
@@ -234,10 +238,73 @@ fn command_modals_close_without_changing_the_active_document() {
         assert_eq!(w.app.state.overlay, expected);
         w.type_text("test");
         w.key(Key::Escape, Modifiers::NONE);
+        if expected == Overlay::Notebook {
+            // The focused source editor owns this text. Escape must protect
+            // its draft until the user actually chooses to discard it.
+            assert_eq!(w.app.state.overlay, Overlay::Notebook);
+            assert_eq!(w.text(), text);
+            w.input(vec![]);
+            let frame = w.render(vec![]);
+            let discard = frame
+                .shapes
+                .iter()
+                .find_map(|s| match &s.shape {
+                    egui::Shape::Text(t) if t.galley.text() == "Discard and Close" => {
+                        Some(t.visual_bounding_rect().center())
+                    }
+                    _ => None,
+                })
+                .expect("confirmation for the unsaved cell");
+            w.click(discard.x, discard.y);
+            assert_eq!(w.app.state.overlay, Overlay::None);
+            assert_eq!(w.text(), text);
+            // Opening the same cell again without input should still close
+            // immediately. No discarded text may reappear in the new editor.
+            vsr_app::actions::execute_command(&mut w.app.state, &w.ctx, command);
+            w.input(vec![]);
+            w.input(vec![]);
+            w.key(Key::Escape, Modifiers::NONE);
+        }
         assert_eq!(w.app.state.overlay, Overlay::None, "{command}");
         assert_eq!(w.text(), text);
         assert!(w.app.state.terminal_manager.is_empty());
     }
+}
+
+#[test]
+fn keyboard_breadcrumb_picker_scopes_the_file_and_returns_focus_to_the_editor() {
+    let mut w = Workbench::new();
+    let root = w.dir.path().canonicalize().unwrap().join("project");
+    let src = root.join("src");
+    fs::create_dir_all(&src).unwrap();
+    let original = src.join("main.rs");
+    let wanted = src.join("lib.rs");
+    let duplicate = root.join("lib.rs");
+    for path in [&original, &wanted, &duplicate] {
+        fs::write(path, "first\nsecond\n").unwrap();
+    }
+    let state = &mut w.app.state;
+    state.open_folder(&root);
+    state.file_index = vec![duplicate.clone(), wanted.clone(), original.clone()].into();
+    state.open_file(&original).unwrap();
+    w.input(vec![]);
+    w.type_text("draft");
+    w.ctrl_shift(Key::Period);
+    w.input(vec![]);
+    assert!(matches!(w.app.state.overlay, Overlay::QuickOpenFolder(_)));
+    w.key(Key::ArrowLeft, Modifiers::NONE);
+    w.key(Key::ArrowRight, Modifiers::NONE);
+    w.type_text("lib.rs:2:1");
+    w.key(Key::Enter, Modifiers::NONE);
+    w.input(vec![]);
+    assert_eq!(w.app.state.overlay, Overlay::None);
+    assert_eq!(w.app.state.active_doc().unwrap().path.as_ref(), Some(&wanted));
+    w.type_text("exact ");
+    w.ctrl(Key::S);
+    assert_eq!(fs::read_to_string(&wanted).unwrap(), "first\nexact second\n");
+    assert_eq!(fs::read_to_string(&duplicate).unwrap(), "first\nsecond\n");
+    w.app.state.open_file(&original).unwrap();
+    assert!(w.text().starts_with("draft"));
 }
 
 #[test]
