@@ -4,6 +4,7 @@
 mod source;
 #[cfg(test)]
 mod tests;
+pub(crate) mod timeline;
 
 use super::{Loaded, Phase, WORKERS};
 use crate::state::VsrAppState;
@@ -17,6 +18,7 @@ use std::sync::{Arc, Weak};
 use std::time::Duration;
 use tokio::sync::{oneshot, Mutex};
 
+#[derive(Clone)]
 pub(super) struct Scope {
     root: PathBuf,
     session: Weak<()>,
@@ -24,13 +26,23 @@ pub(super) struct Scope {
     label: String,
     path: String,
     selected: Option<Branch>,
+    pub(super) timeline: bool,
+    head: Option<String>,
+}
+
+fn supported_name(name: &str) -> bool {
+    !name.is_empty()
+        && !name.eq_ignore_ascii_case(".git")
+        && !name.contains(['\\', ':', '\u{fffd}'])
+        && !name.ends_with([' ', '.'])
+        && crate::ui::review::text(name) == name
 }
 
 impl Scope {
-    pub fn new(state: &VsrAppState, file: &Path) -> Result<Self, &'static str> {
+    pub fn new(state: &VsrAppState, file: &Path, timeline: bool) -> Result<Self, &'static str> {
         let (root, repo) =
             state.git.for_path(file).ok_or("Open a file in a local Git repository first.")?;
-        if state.git.current.root.as_ref() != Some(root) {
+        if !timeline && state.git.current.root.as_ref() != Some(root) {
             return Err("Select this file’s repository in Source Control first.");
         }
         let relative =
@@ -39,11 +51,7 @@ impl Scope {
         for part in relative.components() {
             let Component::Normal(name) = part else { return Err("Unsupported Git path.") };
             let name = name.to_str().ok_or("Comparison requires a UTF-8 path.")?;
-            if name.eq_ignore_ascii_case(".git")
-                || name.contains(['\\', ':', '\u{fffd}'])
-                || name.ends_with([' ', '.'])
-                || crate::ui::review::text(name) != name
-            {
+            if !supported_name(name) {
                 return Err("Unsupported Git path.");
             }
             parts.push(name);
@@ -59,14 +67,18 @@ impl Scope {
             label: format!("{} · {path}", repo.label),
             path,
             selected: None,
+            timeline,
+            head: repo.snapshot.status.head_oid.clone(),
         })
     }
 
     pub fn current(&self, state: &VsrAppState, file: &Path) -> bool {
         state.git.valid(&self.session)
-            && state.git.current.root.as_ref() == Some(&self.root)
+            && (self.timeline || state.git.current.root.as_ref() == Some(&self.root))
             && state.git.for_path(file).is_some_and(|(path, repo)| {
-                path == &self.root && self.mutation.ptr_eq(&Arc::downgrade(&repo.mutation))
+                path == &self.root
+                    && self.mutation.ptr_eq(&Arc::downgrade(&repo.mutation))
+                    && (!self.timeline || self.head == repo.snapshot.status.head_oid)
             })
     }
 

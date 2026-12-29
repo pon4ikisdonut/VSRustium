@@ -884,8 +884,10 @@ fn panel_row(
     depth: usize,
     glyph: char,
     label: &str,
+    key: Option<egui::Id>,
 ) -> egui::Response {
-    let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), ROW), Sense::click());
+    let (auto, rect) = ui.allocate_space(vec2(ui.available_width(), ROW));
+    let resp = ui.interact(rect, key.unwrap_or(auto), Sense::click());
     if resp.hovered() {
         ui.painter().rect_filled(rect, 0, p.list_hover_bg);
     }
@@ -942,7 +944,7 @@ fn show_outline(state: &mut VsrAppState, ui: &mut Ui) {
             23 => '\u{ea91}',
             _ => '\u{ea88}',
         };
-        if panel_row(ui, &state.palette, *depth, glyph, &symbol.name).clicked() {
+        if panel_row(ui, &state.palette, *depth, glyph, &symbol.name, None).clicked() {
             jump = crate::lsp_host::position_from_lsp(&doc.buffer, symbol.selection_range.start);
         }
     });
@@ -953,37 +955,95 @@ fn show_outline(state: &mut VsrAppState, ui: &mut Ui) {
     }
 }
 
-fn show_timeline(state: &VsrAppState, ui: &mut Ui) {
+fn show_timeline(state: &mut VsrAppState, ui: &mut Ui) {
     let Some(path) = state.active_tab_ref().and_then(|tab| tab.file_path()) else {
         return panel_message(ui, "Open a file to see its history.");
     };
+    if state.remote.is_mounted() {
+        return panel_message(ui, "Timeline requires a local repository.");
+    }
     let Some((root, repository)) = state.git.for_path(path) else {
         return panel_message(ui, "This file is outside the workspace repositories.");
     };
-    let key = egui::Id::new((path, &repository.snapshot.status.head_oid));
-    let data = panel_data(state, ui, key, || {
-        let relative = path.strip_prefix(root).unwrap_or(path).to_owned();
-        let repo = root.clone();
-        async move {
-            vsr_git::GitService::new()
-                .file_history(&repo, &relative, 50)
-                .await
-                .map_err(|err| err.to_string())
-        }
-    });
+    let document = state.active_doc().map(|doc| doc.id);
+    let key = egui::Id::new((
+        document,
+        path,
+        root,
+        &repository.snapshot.status.head_oid,
+        state.git.session().as_ptr(),
+        std::sync::Arc::as_ptr(&repository.mutation),
+    ));
+    let data = panel_data(state, ui, key, || crate::compare_saved::timeline::load(state, path));
     panel_rows(ui, &data, "No commits found for this file.", |ui, commit| {
-        let resp = panel_row(ui, &state.palette, 0, '\u{eafc}', &commit.subject);
-        if resp.clicked() {
-            copy_to_clipboard(ui.ctx(), &commit.hash);
+        let label = format!("{}  {}", &commit.oid()[..7], commit.subject);
+        let id = ui.id().with((key, commit.oid()));
+        let resp = panel_row(ui, &state.palette, 0, '\u{eafc}', &label, Some(id));
+        if crate::app::modal_input_active(state, ui.ctx()) {
+            return;
         }
-        resp.on_hover_ui(|ui| {
-            ui.label(&commit.subject);
-            ui.label(format!("{} · {}", commit.short_hash, commit.author_name));
-            if let Some(date) = chrono::DateTime::from_timestamp(commit.timestamp, 0) {
-                ui.label(date.with_timezone(&chrono::Local).format("%Y-%m-%d %H:%M").to_string());
+        // Diff tabs have a file path but no active editor buffer.
+        let mut compare = document.is_some() && resp.clicked();
+        let mut copy = document.is_none() && resp.clicked();
+        resp.context_menu(|ui| {
+            if document.is_some() && ui.button("Compare with Editor").clicked() {
+                compare = true;
+                ui.close_menu();
             }
-            ui.label("Click to copy commit ID");
+            if ui.button("Copy Commit ID").clicked() {
+                copy = true;
+                ui.close_menu();
+            }
         });
+        if compare {
+            crate::compare_saved::open_commit(state, ui.ctx(), commit);
+        } else if copy {
+            copy_to_clipboard(ui.ctx(), commit.oid());
+        }
+        timeline_tooltip(resp, commit, document.is_some());
+    });
+}
+
+fn timeline_tooltip(
+    resp: egui::Response,
+    commit: &crate::compare_saved::timeline::Entry,
+    editor: bool,
+) {
+    let screen = resp.ctx.screen_rect();
+    let room = (resp.rect.top() - screen.top()).max(screen.bottom() - resp.rect.bottom());
+    if room < 2. * ROW {
+        return;
+    }
+    resp.on_hover_ui(|ui| {
+        // The provisional tooltip area can cover the entire pane. Use its
+        // measured size before the next press, and never wrap a long subject
+        // or filename back over the row in a short window.
+        if ui.is_sizing_pass() {
+            ui.ctx().request_discard("Measure Timeline tooltip");
+        }
+        let line = ui
+            .text_style_height(&egui::TextStyle::Body)
+            .max(ui.text_style_height(&egui::TextStyle::Monospace))
+            + ui.spacing().item_spacing.y;
+        let rows = ((room - ui.spacing().menu_margin.sum().y - 10.) / line) as usize;
+        let action =
+            if editor { "Click to compare with editor" } else { "Click to copy commit ID" };
+        let hint =
+            if editor { "Right-click to copy commit ID" } else { "Open the file to compare" };
+        let date = chrono::DateTime::from_timestamp(commit.timestamp, 0)
+            .map(|date| date.with_timezone(&chrono::Local).format("%Y-%m-%d %H:%M · ").to_string())
+            .unwrap_or_default();
+        let lines = [
+            RichText::new(action),
+            RichText::new(hint),
+            RichText::new(&commit.subject).strong(),
+            RichText::new(format!("{date}{}", commit.author)),
+            RichText::new(commit.path()).monospace(),
+            RichText::new(commit.oid()).monospace(),
+        ];
+        for text in lines.into_iter().take(rows) {
+            ui.add(egui::Label::new(text).truncate());
+        }
     });
 }
 
@@ -1009,6 +1069,59 @@ use source_control::show_source_control;
 mod explorer_tests {
     use super::*;
     use vsr_workspace::FileTree;
+
+    #[test]
+    fn timeline_compare_click_opens_the_editor_comparison() -> anyhow::Result<()> {
+        use crate::git_roots::stash::tests::{git, setup};
+        use std::time::{Duration, Instant};
+        let tmp = tempfile::tempdir()?;
+        let (mut state, ctx, _, b) = setup(tmp.path())?;
+        let tab = state.open_file(&b.join("note.txt")).unwrap();
+        state.active_doc_mut().unwrap().insert_text("draft ");
+        let head = git(&b, &["rev-parse", "HEAD"]);
+        let label = format!("{}  base", &head[..7]);
+        let mut frame = |events| {
+            let input = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(240., 140.))),
+                events,
+                ..Default::default()
+            };
+            ctx.run(input, |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| show_timeline(&mut state, ui));
+            })
+        };
+        let deadline = Instant::now() + Duration::from_secs(30);
+        let pos = loop {
+            let output = frame(vec![]);
+            if let Some(pos) = output.shapes.iter().find_map(|s| match &s.shape {
+                egui::Shape::Text(t) if t.galley.text() == label => {
+                    Some(t.visual_bounding_rect().center())
+                }
+                _ => None,
+            }) {
+                break pos;
+            }
+            assert!(Instant::now() < deadline, "Missing Timeline row");
+            std::thread::sleep(Duration::from_millis(10));
+        };
+        frame(vec![egui::Event::PointerMoved(pos)]);
+        assert_ne!(
+            ctx.layer_id_at(pos).map(|id| id.order),
+            Some(egui::Order::Tooltip),
+            "Timeline tooltip intercepted the first press"
+        );
+        for pressed in [true, false] {
+            frame(vec![egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: egui::Modifiers::NONE,
+            }]);
+        }
+        assert_eq!(state.overlay, Overlay::CompareSaved { tab_id: tab });
+        assert_eq!(state.active_doc().unwrap().to_save_bytes(), b"draft base\n");
+        Ok(())
+    }
 
     #[test]
     fn sibling_ranges_match_the_workspace_tree_across_expand_and_collapse() {

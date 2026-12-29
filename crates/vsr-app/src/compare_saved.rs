@@ -1,6 +1,7 @@
 //! Read-only comparison. Keep the existing editor, selections, undo
 //! history and conflict baseline intact, including on a failed refresh.
 mod branch;
+pub(crate) use branch::timeline;
 mod diff;
 #[cfg(test)]
 mod tests;
@@ -77,6 +78,10 @@ enum Phase {
 }
 
 impl View {
+    fn timeline(&self) -> bool {
+        self.branch.as_ref().is_some_and(|scope| scope.timeline)
+    }
+
     fn current(&self, state: &VsrAppState) -> bool {
         let editor = match &self.branch {
             Some(scope) if scope.current(state, &self.path) => local_file(state),
@@ -98,7 +103,9 @@ impl View {
             return;
         }
         if !self.current(state) {
-            self.phase = Phase::Error(if self.branch.is_some() {
+            self.phase = Phase::Error(if self.timeline() {
+                "Editor or repository changed. Choose a commit again in Timeline.".into()
+            } else if self.branch.is_some() {
                 "Editor or repository changed. Choose a branch again.".into()
             } else {
                 "Editor or disk state changed. Refresh to compare again.".into()
@@ -110,6 +117,9 @@ impl View {
             Ok(Ok(Loaded::Choices(picker))) => Phase::Choosing(picker),
             Ok(Ok(Loaded::Comparison(diff))) => {
                 Phase::Ready { diff, selected: 0, reset_scroll: true }
+            }
+            Ok(Err(e)) if self.timeline() => {
+                Phase::Error(format!("Cannot compare with this commit. {e:#}"))
             }
             Ok(Err(e)) if self.branch.is_some() => {
                 Phase::Error(format!("Cannot compare with this branch. {e:#}"))
@@ -126,15 +136,25 @@ pub(crate) fn dismiss(ctx: &Context) {
 }
 
 pub(crate) fn open(state: &mut VsrAppState, ctx: &Context) {
-    start(state, ctx, false);
+    start(state, ctx, Target::Saved);
 }
 
 pub(crate) fn open_branch(state: &mut VsrAppState, ctx: &Context) {
-    start(state, ctx, true);
+    start(state, ctx, Target::Branch);
 }
 
-fn start(state: &mut VsrAppState, ctx: &Context, from_branch: bool) {
-    let editor = if from_branch { local_file(state) } else { eligible(state) };
+pub(crate) fn open_commit(state: &mut VsrAppState, ctx: &Context, entry: &timeline::Entry) {
+    start(state, ctx, Target::Commit(entry));
+}
+
+enum Target<'a> {
+    Saved,
+    Branch,
+    Commit(&'a timeline::Entry),
+}
+
+fn start(state: &mut VsrAppState, ctx: &Context, target: Target<'_>) {
+    let editor = if matches!(target, Target::Saved) { eligible(state) } else { local_file(state) };
     let doc = match editor {
         Ok(doc) => doc,
         Err(reason) => {
@@ -143,23 +163,27 @@ fn start(state: &mut VsrAppState, ctx: &Context, from_branch: bool) {
         }
     };
     let (Some(tab_id), Some(path)) = (state.active_tab, doc.path.clone()) else { return };
-    let branch = if from_branch {
-        match branch::Scope::new(state, &path) {
-            Ok(scope) => Some(scope),
+    let baseline = state.file_snapshots[&path];
+    let encoding = doc.encoding;
+    let (branch, phase) = match target {
+        Target::Saved => (None, load_saved(state, ctx, path.clone(), baseline, doc)),
+        Target::Branch => match branch::Scope::new(state, &path, false) {
+            Ok(scope) => {
+                let phase = scope.list(state, ctx);
+                (Some(scope), phase)
+            }
             Err(error) => {
                 state.toast(NotificationLevel::Warning, error);
                 return;
             }
-        }
-    } else {
-        None
-    };
-    let baseline = state.file_snapshots[&path];
-    let encoding = doc.encoding;
-    let phase = if let Some(scope) = &branch {
-        scope.list(state, ctx)
-    } else {
-        load_saved(state, ctx, path.clone(), baseline, doc)
+        },
+        Target::Commit(entry) => match entry.compare(state, ctx, doc, &path) {
+            Ok((scope, phase)) => (Some(scope), phase),
+            Err(error) => {
+                state.toast(NotificationLevel::Warning, error);
+                return;
+            }
+        },
     };
     let view = View {
         path: path.clone(),
@@ -372,8 +396,17 @@ pub(crate) fn show(state: &mut VsrAppState, ctx: &Context, tab_id: u64) {
         ui.set_width((ctx.screen_rect().width() - 60.).clamp(150., 1080.));
         ui.set_max_height(height + 52.);
         ui.horizontal_wrapped(|ui| {
-            ui.heading(if from_branch { "Compare with Branch" } else { "Compare with Saved" });
+            ui.heading(if view.timeline() {
+                "Compare with Commit"
+            } else if from_branch {
+                "Compare with Branch"
+            } else {
+                "Compare with Saved"
+            });
             close |= ui.button("Close").clicked();
+            if view.timeline() {
+                return;
+            }
             let label = if from_branch && !matches!(view.phase, Phase::Choosing(_)) {
                 "Branches…"
             } else {
@@ -407,6 +440,6 @@ pub(crate) fn show(state: &mut VsrAppState, ctx: &Context, tab_id: u64) {
         state.debug_console_focused = false;
         ctx.memory_mut(|m| m.stop_text_input());
     } else if refresh {
-        start(state, ctx, from_branch);
+        start(state, ctx, if from_branch { Target::Branch } else { Target::Saved });
     }
 }

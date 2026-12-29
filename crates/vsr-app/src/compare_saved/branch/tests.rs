@@ -1,5 +1,6 @@
 use super::super::{diff, id, Handle, Phase};
 use super::source::{self, Choice};
+use super::timeline;
 use crate::actions::execute_command;
 use crate::git_roots::stash::tests::{git, repository, setup};
 use crate::state::{Overlay, VsrAppState};
@@ -34,6 +35,120 @@ fn wait(state: &mut VsrAppState, ctx: &Context) -> Handle {
         assert!(Instant::now() < deadline);
         std::thread::sleep(Duration::from_millis(5));
     }
+}
+
+fn timeline_rows(state: &VsrAppState) -> Result<Vec<timeline::Entry>> {
+    let doc = state.active_doc().unwrap();
+    state
+        .runtime
+        .block_on(timeline::load(state, doc.path.as_ref().unwrap()))
+        .map_err(anyhow::Error::msg)
+}
+
+#[test]
+fn timeline_compare_follows_rename_in_file_repository_and_preserves_draft() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let (mut state, ctx, a, b) = setup(tmp.path())?;
+    fs::write(b.join("note.txt"), "API version\n")?;
+    git(&b, &["commit", "-am", "version in API"]);
+    let original = git(&b, &["rev-parse", "HEAD"]);
+    let name = "日 note [1].txt";
+    let path = b.join(name);
+    git(&b, &["mv", "note.txt", name]);
+    git(&b, &["commit", "-m", "rename"]);
+    fs::write(&path, "disk\n")?;
+    // Both names now exist. A fallback to the current name or the currently
+    // selected repository would be a different comparison.
+    fs::write(b.join("note.txt"), "unrelated\n")?;
+    git(&b, &["add", "-A"]);
+    git(&b, &["commit", "-m", "new\u{1f} subject\u{1e}"]);
+    let index = git(&b, &["ls-files", "--stage"]);
+    let head = git(&b, &["rev-parse", "HEAD"]);
+    state.refresh_git(Some(&b));
+    crate::git_roots::stash::tests::wait(&mut state);
+    let tab = state.open_file(&path).unwrap();
+    let rows = timeline_rows(&state)?;
+    assert_eq!(rows.len(), 4);
+    assert_eq!(rows[0].oid(), head);
+    assert!(!rows[0].subject.chars().any(char::is_control));
+    assert_eq!(rows[1].path(), name);
+    assert_eq!(rows[2].oid(), original);
+    assert_eq!(rows[2].path(), "note.txt");
+    state.active_doc_mut().unwrap().insert_text("draft ");
+    let cursors = state.active_doc().unwrap().cursors.clone();
+    super::super::open_commit(&mut state, &ctx, &rows[2]);
+    assert_eq!(state.overlay, Overlay::CompareSaved { tab_id: tab });
+    let handle = wait(&mut state, &ctx);
+    {
+        let view = handle.lock().unwrap();
+        assert!(view.timeline());
+        let Phase::Ready { diff, .. } = &view.phase else {
+            if let Phase::Error(e) = &view.phase {
+                panic!("{e}");
+            }
+            panic!("expected comparison");
+        };
+        assert_eq!(diff.rows(0).row(0).2, "API version\n");
+        assert_eq!(diff.rows(0).row(1).2, "draft disk\n");
+        assert_eq!(view.branch.as_ref().unwrap().selected.as_ref().unwrap().oid, original);
+    }
+    frame(&mut state, &ctx, vec![key(Key::Escape)]);
+    assert_eq!(state.overlay, Overlay::None);
+    assert_eq!(state.git.current.root.as_ref(), Some(&a));
+    let doc = state.active_doc_mut().unwrap();
+    assert_eq!(doc.cursors, cursors);
+    assert!(doc.is_dirty() && doc.undo());
+    assert_eq!(doc.to_save_bytes(), b"disk\n");
+    assert_eq!(fs::read(path)?, b"disk\n");
+    assert_eq!(git(&b, &["ls-files", "--stage"]), index);
+    assert_eq!(git(&b, &["rev-parse", "HEAD"]), head);
+    Ok(())
+}
+
+#[test]
+fn timeline_compare_rejects_changed_document_repository_and_head() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let (mut state, ctx, a, b) = setup(tmp.path())?;
+    let path = a.join("note.txt");
+    state.open_file(&path).unwrap();
+    let rows = timeline_rows(&state)?;
+    state.open_file(&b.join("note.txt")).unwrap();
+    super::super::open_commit(&mut state, &ctx, &rows[0]);
+    assert_eq!(state.overlay, Overlay::None);
+    state.open_file(&path).unwrap();
+    let rows = timeline_rows(&state)?;
+    super::super::open_commit(&mut state, &ctx, &rows[0]);
+    state.active_doc_mut().unwrap().insert_text("draft ");
+    let stale = wait(&mut state, &ctx);
+    assert!(matches!(stale.lock().unwrap().phase, Phase::Error(_)));
+    frame(&mut state, &ctx, vec![key(Key::Escape)]);
+    // No status refresh yet. The worker must notice the new HEAD itself.
+    git(&a, &["commit", "--allow-empty", "-m", "move head"]);
+    super::super::open_commit(&mut state, &ctx, &rows[0]);
+    let stale = wait(&mut state, &ctx);
+    assert!(matches!(&stale.lock().unwrap().phase, Phase::Error(e) if e.contains("HEAD changed")));
+    assert_eq!(state.active_doc().unwrap().to_save_bytes(), b"draft base\n");
+    assert_eq!(fs::read(path)?, b"base\n");
+    Ok(())
+}
+
+#[test]
+#[cfg(unix)]
+fn timeline_compare_rejects_an_editor_path_replaced_by_a_link() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let (mut state, ctx, a, b) = setup(tmp.path())?;
+    let path = a.join("note.txt");
+    state.open_file(&path).unwrap();
+    let rows = timeline_rows(&state)?;
+    fs::rename(&path, a.join("previous.txt"))?;
+    std::os::unix::fs::symlink(b.join("note.txt"), &path)?;
+    super::super::open_commit(&mut state, &ctx, &rows[0]);
+    let stale = wait(&mut state, &ctx);
+    assert!(
+        matches!(&stale.lock().unwrap().phase, Phase::Error(e) if e.contains("regular local file"))
+    );
+    assert_eq!(fs::read(b.join("note.txt"))?, b"base\n");
+    Ok(())
 }
 
 #[test]

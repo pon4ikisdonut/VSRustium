@@ -72,7 +72,7 @@ pub(super) async fn list(root: &Path) -> Result<Inventory> {
 }
 
 fn blob<'a>(bytes: &'a [u8], name: &str) -> Result<(&'a str, usize)> {
-    ensure!(!bytes.is_empty(), "This path does not exist on the selected branch.");
+    ensure!(!bytes.is_empty(), "This path does not exist in the selected commit.");
     let record =
         std::str::from_utf8(bytes)?.strip_suffix('\0').context("Incomplete tree record.")?;
     let (meta, path) = record.split_once('\t').context("Missing Git path.")?;
@@ -89,6 +89,26 @@ fn blob<'a>(bytes: &'a [u8], name: &str) -> Result<(&'a str, usize)> {
     Ok((oid, size))
 }
 
+pub(super) async fn compare_commit(
+    tree: &Worktree,
+    commit: &str,
+    name: &str,
+    buffer: TextBuffer,
+    encoding: EncodingInfo,
+) -> Result<diff::Diff> {
+    tree.check_identity()?;
+    let root = &tree.root;
+    ensure!(git::oid(commit) && commit.len() == tree.head.len(), "Expected a full commit ID.");
+    let kind = git::read(root, &["cat-file", "-t", commit]).await?;
+    ensure!(kind == b"commit\n" || kind == b"commit\r\n", "Expected a Git commit.");
+    let entry =
+        git::read(root, &["ls-tree", "-z", "-l", "--full-tree", commit, "--", name]).await?;
+    let (oid, expected) = blob(&entry, name)?;
+    let bytes = git::read(root, &["cat-file", "blob", oid]).await?;
+    ensure!(bytes.len() == expected, "Unexpected Git blob size.");
+    tokio::task::spawn_blocking(move || diff::compare(&bytes, buffer, encoding, false)).await?
+}
+
 pub(super) async fn compare(
     choice: Choice,
     name: String,
@@ -96,25 +116,10 @@ pub(super) async fn compare(
     encoding: EncodingInfo,
 ) -> Result<diff::Diff> {
     let tree = &choice.tree;
-    tree.check_identity()?;
-    let root = &tree.root;
-    let commit = &choice.branch.oid;
-    ensure!(git::oid(commit), "Expected a full commit ID.");
-    let kind = git::read(root, &["cat-file", "-t", commit]).await?;
-    ensure!(
-        kind == b"commit\n" || kind == b"commit\r\n",
-        "The branch must point directly to a commit."
-    );
-    let entry =
-        git::read(root, &["ls-tree", "-z", "-l", "--full-tree", commit, "--", &name]).await?;
-    let (oid, expected) = blob(&entry, &name)?;
-    let bytes = git::read(root, &["cat-file", "blob", oid]).await?;
-    ensure!(bytes.len() == expected, "Unexpected Git blob size.");
-    let diff = tokio::task::spawn_blocking(move || diff::compare(&bytes, buffer, encoding, false))
-        .await??;
+    let diff = compare_commit(tree, &choice.branch.oid, &name, buffer, encoding).await?;
     // Resolve the ref again only to reject a race. Never replace the reviewed
     // OID with a newer commit or try the same path in a different repository.
-    let current = list(root).await?;
+    let current = list(&tree.root).await?;
     ensure!(
         current.tree == *tree && current.branches.contains(&choice.branch),
         "Repository or branch changed. Choose a branch again."
