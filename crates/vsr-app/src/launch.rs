@@ -434,17 +434,29 @@ fn read_configs(
     workspace: bool,
     budget: &mut u64,
 ) -> Result<(Vec<Value>, String), String> {
-    let metadata = match path.metadata() {
-        Ok(metadata) => metadata,
+    if !workspace {
+        let dir = path.parent().ok_or("Missing launch configuration directory")?;
+        match dir.symlink_metadata() {
+            Ok(meta) if !crate::file_access::regular(&meta, true) => {
+                return Err("Expected a regular .vscode directory".into())
+            }
+            Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
+                return Err(error.to_string())
+            }
+            _ => {}
+        }
+    }
+    let file = match crate::file_access::open_regular(path) {
+        Ok(file) => file,
         Err(error) if !workspace && error.kind() == std::io::ErrorKind::NotFound => {
             return Ok((Vec::new(), String::new()))
         }
         Err(error) => return Err(error.to_string()),
     };
-    if !metadata.is_file() {
-        return Err("Expected a regular launch configuration file".into());
+    let size = file.metadata().map_err(|error| error.to_string())?.len();
+    if size > MAX_LAUNCH_BYTES {
+        return Err("Launch configuration exceeds 1 MiB".into());
     }
-    let file = std::fs::File::open(path).map_err(|error| error.to_string())?;
     let mut text = String::new();
     file.take(MAX_LAUNCH_BYTES + 1).read_to_string(&mut text).map_err(|error| error.to_string())?;
     let size = text.len() as u64;
@@ -718,6 +730,38 @@ mod tests {
             folders: vec![(root.to_owned(), "Root".into())],
             workspace_file: None,
         })
+    }
+
+    #[test]
+    fn missing_launch_file_is_optional_only_for_folder_discovery() {
+        let root = tempfile::tempdir().unwrap();
+        let file = root.path().join(".vscode/launch.json");
+        let mut budget = MAX_LAUNCH_BYTES;
+        assert_eq!(read_configs(&file, false, &mut budget).unwrap(), (Vec::new(), String::new()));
+        assert!(read_configs(&file, true, &mut budget).is_err());
+        assert_eq!(budget, MAX_LAUNCH_BYTES);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn discovery_refuses_linked_launch_file_directory_and_fifo() {
+        use std::os::unix::fs::symlink;
+        let source = workspace(r#"{"configurations":[{"name":"outside"}]}"#);
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().join(".vscode");
+        let file = dir.join("launch.json");
+        let mut budget = MAX_LAUNCH_BYTES;
+        symlink(source.path().join(".vscode"), &dir).unwrap();
+        assert!(read_configs(&file, false, &mut budget).is_err());
+        std::fs::remove_file(&dir).unwrap();
+        std::fs::create_dir(&dir).unwrap();
+        symlink(source.path().join(".vscode/launch.json"), &file).unwrap();
+        assert!(read_configs(&file, false, &mut budget).is_err());
+        assert!(read_configs(&file, true, &mut budget).is_err());
+        std::fs::remove_file(&file).unwrap();
+        rustix::fs::mkfifoat(rustix::fs::CWD, &file, rustix::fs::Mode::RUSR).unwrap();
+        assert!(read_configs(&file, false, &mut budget).is_err());
+        assert_eq!(budget, MAX_LAUNCH_BYTES);
     }
 
     #[test]
