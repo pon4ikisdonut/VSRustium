@@ -81,7 +81,7 @@ pub(super) struct Item {
 }
 
 impl Item {
-    fn parse(entry: &Value) -> Option<Self> {
+    pub(super) fn parse(entry: &Value) -> Option<Self> {
         let publisher = entry["namespace"].as_str()?;
         let name = entry["name"].as_str()?;
         let version = entry["version"].as_str()?;

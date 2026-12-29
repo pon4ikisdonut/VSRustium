@@ -106,6 +106,7 @@ pub(super) fn show_extensions(state: &mut VsrAppState, ui: &mut Ui) {
         }
     }
     controls::focus_border(ui, &p, field, search.has_focus());
+    marketplace::dependency::back(state, ui);
     let jump = ui
         .data_mut(|d| d.remove_temp::<bool>(egui::Id::new("jump_to_extension")))
         .unwrap_or_default();
@@ -301,20 +302,10 @@ fn installed(state: &mut VsrAppState, ui: &mut Ui, p: &ThemePalette, refresh: bo
     if let Some((ext, action)) = manage {
         marketplace::manage(state, ui.ctx(), ext, action);
     }
-    match navigation {
-        Some(Navigate::Search(id)) => marketplace::lookup(state, ui.ctx(), &id),
-        Some(Navigate::Show(id)) => {
-            if let Some(ext) = state.extensions.local(&id) {
-                state.extensions_selected_id = Some(ext.id.clone());
-                state.extensions_query = format!("@id:{}", ext.id);
-                ui.data_mut(|d| {
-                    d.insert_temp(egui::Id::new("jump_to_extension"), true);
-                    d.insert_temp(selection_id, ExtensionSource::VsRustium);
-                });
-                ui.ctx().request_repaint();
-            }
+    if let Some(link) = navigation {
+        if let Err(error) = link.and_then(|link| link.open(state, ui.ctx())) {
+            state.toast(vsr_core::NotificationLevel::Warning, error.to_string());
         }
-        None => (),
     }
 }
 
@@ -411,10 +402,7 @@ fn management_buttons(
     action
 }
 
-enum Navigate {
-    Show(String),
-    Search(String),
-}
+type Navigate = anyhow::Result<marketplace::dependency::Link>;
 
 type Inspection = Arc<OnceLock<Result<Report, String>>>;
 
@@ -487,17 +475,26 @@ fn dependencies(
             ui.weak("The local host runs one extension. Dependency code stays inactive.");
         }
         for item in items {
-            let (_, rect) = ui.allocate_space(vec2(ui.available_width(), 64.));
+            let remote = matches!(item.status, Status::Missing | Status::External);
+            let width = ui.available_width().max(1.);
+            let id = ui.painter().layout(
+                item.id.clone(),
+                FontId::proportional(13.),
+                state.palette.side_bar_fg,
+                width,
+            );
+            let (_, rect) =
+                ui.allocate_space(vec2(width, id.size().y + if remote { 62. } else { 48. }));
             if !ui.is_rect_visible(rect) {
                 continue;
             }
             let mut row = ui.new_child(
                 egui::UiBuilder::new()
-                    .id_salt((title, &item.id))
+                    .id_salt((&ext.path, title, &item.id, remote))
                     .max_rect(rect.shrink2(vec2(0., 3.))),
             );
             row.set_clip_rect(rect.intersect(ui.clip_rect()));
-            row.add(egui::Label::new(&item.id).truncate()).on_hover_text(&item.id);
+            row.add(egui::Label::new(id));
             let status = match &item.via {
                 Some(parent) => format!("{} · via {parent}", item.status.label()),
                 None => item.status.label().to_owned(),
@@ -510,7 +507,8 @@ fn dependencies(
             row.add(egui::Label::new(RichText::new(&status).size(12.).color(color)).truncate())
                 .on_hover_text(&status);
             row.add_space(3.);
-            if matches!(item.status, Status::Missing | Status::External) {
+            if remote {
+                row.weak("open-vsx.org");
                 if row
                     .add_enabled(available, egui::Button::new("Search Open VSX"))
                     .on_hover_text(format!(
@@ -519,12 +517,26 @@ fn dependencies(
                     ))
                     .clicked()
                 {
-                    action = Some(Navigate::Search(item.id.clone()));
+                    action = Some(marketplace::dependency::Link::capture(
+                        state,
+                        ui.ctx(),
+                        ext,
+                        report,
+                        item,
+                        optional,
+                    ));
                 }
             } else if !item.id.eq_ignore_ascii_case(&ext.id)
                 && row.button("Show Extension").clicked()
             {
-                action = Some(Navigate::Show(item.id.clone()));
+                action = Some(marketplace::dependency::Link::capture(
+                    state,
+                    ui.ctx(),
+                    ext,
+                    report,
+                    item,
+                    optional,
+                ));
             }
         }
     }
@@ -926,6 +938,7 @@ mod tests {
         install(&mut app);
         let output = inspect(&mut app, "Missing");
         assert!(contains(&output, "Search Open VSX"));
+        assert!(contains(&output, "open-vsx.org"));
         assert_eq!(app.extensions.extensions().len(), 1);
         review(&mut app, "tools", &[]);
         install(&mut app);
@@ -935,13 +948,22 @@ mod tests {
         assert_eq!(app.extensions_selected_id.as_deref(), Some("demo.tools"));
         click(&ctx, &mut app, "Disable");
         wait_for_change(&ctx, &mut app);
-        inspect(&mut app, "Disabled (Profile)");
+        click(&ctx, &mut app, "Back to demo.graph");
+        assert_eq!(app.extensions_query, "@id:demo.graph");
+        assert_eq!(app.extensions_selected_id.as_deref(), Some("demo.graph"));
+        wait_for_text(&ctx, &mut app, "Disabled (Profile)");
+        click(&ctx, &mut app, "Show Extension");
+        click(&ctx, &mut app, "Enable");
+        wait_for_change(&ctx, &mut app);
+        click(&ctx, &mut app, "Back to demo.graph");
+        wait_for_text(&ctx, &mut app, "Installed");
         click(&ctx, &mut app, "Show Extension");
         click(&ctx, &mut app, "Uninstall…");
         click(&ctx, &mut app, "Uninstall");
         wait_for_change(&ctx, &mut app);
         click(&ctx, &mut app, "Close");
-        let output = inspect(&mut app, "Missing");
+        click(&ctx, &mut app, "Back to demo.graph");
+        let output = wait_for_text(&ctx, &mut app, "Missing");
         assert!(!contains(&output, "Show Extension"));
         assert!(app.extensions.local("demo.optional").is_none());
         assert!(app.host.commands.is_empty());

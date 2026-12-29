@@ -1,4 +1,5 @@
 //! Open VSX and local package management. Code activation is always a separate action.
+pub(crate) mod dependency;
 mod registry;
 
 use crate::{
@@ -151,6 +152,7 @@ type Task = Arc<Mutex<mpsc::Receiver<Result<Outcome>>>>;
 struct Browser {
     query: String,
     entries: Vec<Item>,
+    dependency: Option<Arc<dependency::Link>>,
     task: Option<Task>,
     review: Option<Review>,
     message: String,
@@ -211,6 +213,7 @@ impl Browser {
     }
 
     fn search(&mut self) {
+        self.clear_dependency();
         let query = self.query.trim().to_owned();
         self.entries.clear();
         self.start("Checking Open VSX…", move || search(&query).map(Outcome::Found));
@@ -240,7 +243,18 @@ impl Browser {
     fn finish(&mut self, state: &mut VsrAppState, ctx: &egui::Context, change: install::Change) {
         let install::Change { id, package, message, cleanup_warning } = change;
         let active_theme = contributes_active_theme(state, &id);
-        if let Some(ext) = &package {
+        let link = self.dependency.take();
+        if link.as_ref().is_some_and(|link| state.paths != link.paths) {
+            self.query.clear();
+            self.entries.clear();
+            self.error("Installation completed in the previous profile.");
+            return;
+        }
+        let stale = link.as_ref().is_some_and(|link| !link.current(state, ctx));
+        if link.is_some() {
+            self.entries.clear();
+        }
+        if let Some(ext) = package.as_ref().filter(|_| !stale) {
             ctx.data_mut(|d| {
                 d.insert_temp(
                     egui::Id::new("selected_extension_source"),
@@ -248,8 +262,15 @@ impl Browser {
                 )
             });
             state.extensions_selected_id = Some(ext.id.clone());
-            state.extensions_query.clear();
-        } else if state.extensions_selected_id.as_ref().is_some_and(|s| s.eq_ignore_ascii_case(&id))
+            if let Some(link) = link {
+                link.remember(ctx);
+                state.extensions_query = format!("@id:{}", ext.id);
+                ctx.data_mut(|d| d.insert_temp(egui::Id::new("jump_to_extension"), true));
+            } else {
+                state.extensions_query.clear();
+            }
+        } else if package.is_none()
+            && state.extensions_selected_id.as_ref().is_some_and(|s| s.eq_ignore_ascii_case(&id))
         {
             state.extensions_selected_id = None;
         }
@@ -273,11 +294,19 @@ impl Browser {
                 ctx.request_repaint_after(std::time::Duration::from_millis(100));
                 return;
             }
-            Err(_) => self.error("Operation interrupted"),
-            Ok(Err(err)) => self.error(format!("{err:#}")),
+            Err(_) => {
+                self.clear_dependency();
+                self.error("Operation interrupted");
+            }
+            Ok(Err(err)) => {
+                self.clear_dependency();
+                self.error(format!("{err:#}"));
+            }
             Ok(Ok(Outcome::Found(entries))) => {
-                self.message = format!("{} results", entries.len());
-                self.entries = entries;
+                if !self.discard_stale(state, ctx) {
+                    self.message = format!("{} results", entries.len());
+                    self.entries = entries;
+                }
             }
             Ok(Ok(Outcome::Local(candidate))) => self.review(state, candidate),
             Ok(Ok(Outcome::Changed(change))) => self.finish(state, ctx, *change),
@@ -319,13 +348,14 @@ pub(crate) enum Action {
 }
 
 fn available(state: &mut VsrAppState, ctx: &egui::Context) -> Option<Browser> {
-    let browser = Browser::take(state, ctx);
+    let mut browser = Browser::take(state, ctx);
     if browser.task.is_some() || browser.review.is_some() {
         browser.store(ctx);
         crate::actions::open_overlay(state, Overlay::Marketplace);
         state.toast(NotificationLevel::Warning, "Finish the current extension operation first.");
         return None;
     }
+    browser.clear_dependency();
     Some(browser)
 }
 
@@ -438,12 +468,16 @@ fn browse(ui: &mut egui::Ui, state: &VsrAppState, browser: &mut Browser) {
                 .char_limit(206),
         );
         let entered = field.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+        if field.changed() {
+            browser.clear_dependency();
+        }
         if ui.button("Search").clicked() || entered {
             browser.search();
         } else if ui.button("Install from VSIX…").clicked() {
             if let Some(path) =
                 rfd::FileDialog::new().add_filter("VSIX package", &["vsix"]).pick_file()
             {
+                browser.clear_dependency();
                 browser.start("Reading VSIX manifest…", move || {
                     let (manifest, bytes) = install::read_vsix(&path)?;
                     Candidate::local(manifest, Source::Archive(path, Arc::new(bytes)))
@@ -464,7 +498,7 @@ fn browse(ui: &mut egui::Ui, state: &VsrAppState, browser: &mut Browser) {
                 ui.label(&item.description);
             }
         });
-    if let Some(item) = selected {
+    if let Some(item) = selected.filter(|_| !browser.discard_stale(state, ui.ctx())) {
         browser.review(
             state,
             Candidate {
@@ -479,12 +513,26 @@ fn browse(ui: &mut egui::Ui, state: &VsrAppState, browser: &mut Browser) {
 
 pub(crate) fn show(state: &mut VsrAppState, ctx: &egui::Context) {
     let mut browser = Browser::take(state, ctx);
+    if browser.task.is_none()
+        && browser.dependency.as_ref().is_some_and(|link| !link.selected(state, ctx))
+    {
+        browser.discard_stale(state, ctx);
+    }
     let dialog = egui::Modal::new(id()).show(ctx, |ui| {
         ui.set_width((ctx.screen_rect().width() - 72.).clamp(240., 680.));
         if let Some(review) = browser.review.take() {
             if review.show(ui, &state.extensions) {
+                if browser.discard_stale(state, ctx) {
+                    return false;
+                }
                 let data = state.paths.data_dir.clone();
-                browser.change(move || review.apply(&data));
+                let link = browser.dependency.clone();
+                browser.change(move || {
+                    if let Some(link) = link {
+                        link.verify()?;
+                    }
+                    review.apply(&data)
+                });
             } else if ui.button("Cancel").clicked() {
                 return true;
             } else {
