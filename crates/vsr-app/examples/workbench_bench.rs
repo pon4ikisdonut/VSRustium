@@ -14,7 +14,7 @@ use anyhow::{ensure, Context, Result};
 use serde_json::{json, Value};
 use vsr_app::{LogBuffer, VsrAppState};
 use vsr_core::{DocumentId, LanguageId, Position};
-use vsr_editor::{EditorDocument, EncodingInfo};
+use vsr_editor::{Cursor, EditGroup, EditOp, EditorDocument, EncodingInfo, UndoHistory};
 use vsr_workspace::{fuzzy_filter_files, index_workspace_files, search_workspace, SearchOptions};
 
 const FILES: usize = 1024;
@@ -138,12 +138,35 @@ fn run(root: &Path) -> Result<Value> {
             "index": index, "quick_open_filter": quick_open, "literal_search": search,
         },
         "open_file": {"bytes": data.len(), "encoding": "UTF-8 BOM, CRLF", "timing": open},
+        "typing_history": [typing_history(2048)?, typing_history(8192)?],
         "insert_text": {
             "ascii": typing(&"abcdefgh".repeat(8), 4096)?,
             "unicode": typing(&"🌍e\u{301}Ж".repeat(16), 4096)?,
             "long_unicode": typing(&"🌍e\u{301}Ж".repeat(8192), 8)?,
         },
     }))
+}
+
+// Measure grouping separately from the rope and rendering. The synthetic
+// 50 ms interval controls the undo window, not the wall-clock duration.
+fn typing_history(keys: usize) -> Result<Value> {
+    let stats = sample(ROUNDS, || {
+        let mut history = UndoHistory::default();
+        let start = Instant::now();
+        for i in 0..keys {
+            history.push(
+                vec![EditOp::insert(i, "Ж")],
+                vec![Cursor::collapsed(i)],
+                vec![Cursor::collapsed(i + 1)],
+                EditGroup::Typing,
+                start + Duration::from_millis(i as u64 * 50),
+            );
+        }
+        let elapsed = start.elapsed();
+        ensure!(history.current_revision() == keys as u64 && history.undo_len() == 1);
+        Ok(elapsed)
+    })?;
+    Ok(json!({"keys": keys, "undo_steps": 1, "timing": stats}))
 }
 
 fn typing(line: &str, lines: usize) -> Result<Value> {

@@ -399,6 +399,54 @@ fn buffer_utf16_lsp_conversion() {
 }
 
 #[test]
+fn history_typing_over_a_selection_undoes_the_complete_word_and_restores_rows() {
+    let text = "π{\r\n  test(42)\r\n}\r\nend";
+    let end = text.chars().count() - "\r\nend".chars().count();
+    for selection in [Cursor::selection(1, end), Cursor::selection(end, 1)] {
+        let mut doc = EditorDocument::from_text(DocumentId::new(1), None, LanguageId::Rust, text);
+        doc.cursors = vec![selection];
+        doc.breakpoints.insert(1);
+        doc.breakpoints.insert(3);
+        let points = doc.breakpoints.clone();
+        for ch in "зона😀".chars() {
+            doc.insert_text(&ch.to_string());
+        }
+        assert_eq!(doc.buffer.text(), "πзона😀\r\nend");
+        let changed_points = doc.breakpoints.clone();
+        assert_eq!(doc.history.undo_len(), 1);
+        doc.history.mark_saved();
+        assert!(doc.undo());
+        assert_eq!(doc.buffer.text(), text);
+        assert_eq!(doc.cursors, [selection]);
+        assert_eq!(doc.breakpoints, points);
+        assert!(doc.history.is_dirty());
+        assert!(doc.redo());
+        assert_eq!(doc.buffer.text(), "πзона😀\r\nend");
+        assert_eq!(doc.cursors, [Cursor::collapsed(6)]);
+        assert_eq!(doc.breakpoints, changed_points);
+        assert!(!doc.history.is_dirty());
+    }
+}
+
+#[test]
+fn history_keeps_a_new_line_or_caret_set_outside_the_typing_burst() {
+    let mut doc = EditorDocument::from_text(DocumentId::new(1), None, LanguageId::PlainText, "abc");
+    doc.cursors = vec![Cursor::collapsed(0), Cursor::collapsed(3)];
+    doc.insert_text("u");
+    doc.cursors = vec![Cursor::collapsed(1)];
+    doc.insert_text("v");
+    assert!(doc.undo());
+    assert_eq!(doc.buffer.text(), "uabcu");
+    assert!(doc.undo());
+    assert_eq!(doc.buffer.text(), "abc");
+    doc.cursors = vec![Cursor::collapsed(0)];
+    doc.insert_text("\n");
+    doc.insert_text("k");
+    assert!(doc.undo());
+    assert_eq!(doc.buffer.text(), "\nabc");
+}
+
+#[test]
 fn history_coalesces_typing_and_tracks_dirty_across_save() {
     let mut buf = TextBuffer::new();
     let mut history = UndoHistory::new(100, Duration::from_millis(500));

@@ -293,6 +293,9 @@ impl UndoHistory {
 
         let can_coalesce = !self.coalesce_broken
             && self.undo_stack.last().is_some_and(|prev| {
+                if group == EditGroup::Typing && prev.selections_after != selections_before {
+                    return false;
+                }
                 can_merge_transactions(
                     prev,
                     self.saved_revision,
@@ -612,26 +615,21 @@ fn can_merge_transactions(
 
     match next_group {
         EditGroup::Typing => {
-            if next_ops.len() != 1 || prev.ops.len() != 1 && !all_single_typing_burst(&prev.ops) {
+            // The first keystroke can replace a selection. Every continuation
+            // must be a single insertion at the same live caret. Checking
+            // just the boundary avoids rescanning a growing run on every key.
+            if prev.selections_before.len() != 1 || prev.selections_after.len() != 1 {
                 return false;
             }
-            let Some(last) = prev.ops.last() else {
-                return false;
-            };
-            let next = &next_ops[0];
-            if !next.old_text.is_empty() {
-                return false;
-            }
-            let new_chars: Vec<char> = next.new_text.chars().collect();
-            if new_chars.len() != 1 {
-                return false;
-            }
-            let ch = new_chars[0];
-            if ch == '\n' || ch == '\r' {
-                return false;
-            }
-            let last_end = last.start_char + last.new_text.chars().count();
-            next.start_char == last_end
+            let [next] = next_ops else { return false };
+            let Some(last) = prev.ops.last() else { return false };
+            let caret = prev.selections_after[0];
+            caret.is_collapsed()
+                && caret.head == next.start_char
+                && last.start_char.checked_add(1) == Some(next.start_char)
+                && next.old_text.is_empty()
+                && is_typing_key(&last.new_text)
+                && is_typing_key(&next.new_text)
         }
         EditGroup::Delete => {
             if next_ops.len() != 1 {
@@ -655,6 +653,11 @@ fn can_merge_transactions(
     }
 }
 
-fn all_single_typing_burst(ops: &[EditOp]) -> bool {
-    ops.iter().all(|op| op.old_text.is_empty() && op.new_text.chars().count() == 1)
+fn is_typing_key(text: &str) -> bool {
+    let mut chars = text.chars();
+    matches!(
+        (chars.next(), chars.next()),
+        (Some(c), None)
+            if !matches!(c, '\r' | '\n' | '\u{b}' | '\u{c}' | '\u{85}' | '\u{2028}' | '\u{2029}')
+    )
 }
