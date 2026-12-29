@@ -733,6 +733,55 @@ mod tests {
     }
 
     #[test]
+    fn launch_read_enforces_per_file_and_aggregate_limits_on_utf8_bytes() {
+        let mut text = r#"{"configurations":[{"name":"Δ"}]}"#.to_owned();
+        text.push_str(&" ".repeat(MAX_LAUNCH_BYTES as usize - text.len()));
+        let root = workspace(&text);
+        let path = root.path().join(".vscode/launch.json");
+        let mut budget = 8 * MAX_LAUNCH_BYTES;
+        for remaining in (0..8).rev() {
+            let (entries, loaded) = read_configs(&path, false, &mut budget).unwrap();
+            assert_eq!(entries[0]["name"], "Δ");
+            assert_eq!(loaded.len() as u64, MAX_LAUNCH_BYTES);
+            assert_eq!(budget, remaining * MAX_LAUNCH_BYTES);
+        }
+        assert!(read_configs(&path, false, &mut budget).unwrap_err().contains("8 MiB"));
+        assert_eq!(budget, 0);
+        std::fs::write(&path, format!("{text} ")).unwrap();
+        budget = 8 * MAX_LAUNCH_BYTES;
+        for workspace in [false, true] {
+            assert!(read_configs(&path, workspace, &mut budget).unwrap_err().contains("1 MiB"));
+            assert_eq!(budget, 8 * MAX_LAUNCH_BYTES);
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn launch_read_rejects_reparse_points_when_link_creation_is_available() {
+        use std::os::windows::fs::{symlink_dir, symlink_file};
+        let source = workspace(r#"{"configurations":[]}"#);
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().join(".vscode");
+        let path = dir.join("launch.json");
+        let mut budget = MAX_LAUNCH_BYTES;
+        if let Err(e) = symlink_dir(source.path().join(".vscode"), &dir) {
+            // Windows without developer mode may require SeCreateSymbolicLinkPrivilege.
+            if e.raw_os_error() == Some(1314) {
+                return;
+            }
+            panic!("Cannot create a test link: {e}");
+        }
+        assert!(read_configs(&path, false, &mut budget).is_err());
+        std::fs::remove_dir(&dir).unwrap();
+        std::fs::create_dir(&dir).unwrap();
+        symlink_file(source.path().join(".vscode/launch.json"), &path).unwrap();
+        for workspace in [false, true] {
+            assert!(read_configs(&path, workspace, &mut budget).is_err());
+        }
+        assert_eq!(budget, MAX_LAUNCH_BYTES);
+    }
+
+    #[test]
     fn missing_launch_file_is_optional_only_for_folder_discovery() {
         let root = tempfile::tempdir().unwrap();
         let file = root.path().join(".vscode/launch.json");
