@@ -108,7 +108,7 @@ On Welcome, pin a folder or workspace to keep it near the top. **More...** or `C
 
 1. In a workspace with two or more folders, right-click a top-level folder and choose **Move Folder Up** or **Move Folder Down**. In longer lists, use **Move Folder to Top** or **Move Folder to Bottom**. Save the workspace to keep that order. The command center shows the workspace name.
 2. With a file open, press `Ctrl+Shift+.` to search within its folder, or click a directory in the breadcrumb bar. In an empty search field, use Left and Right to walk along the path. Backspace returns to all files. Enter `main.rs:12:3` to jump to a location. Folder names with special characters work as literal paths. Settings include `breadcrumbs.filePath` (`on`, `last` or `off`) and `breadcrumbs.icons`.
-3. Drag a tab to the outer quarter of the editor to split the view. With two editors open, drag between them to swap. Escape cancels the drag. The current limit is two side-by-side editors. Choose **Pin Editor** from the tab menu to keep a tab at the start of their shared strip. Bulk close and middle-click skip pinned tabs. The close button and `Ctrl+W` still work. Session recovery remembers pins on restored files.
+3. Drag a tab to the left or right edge to create two columns, or to the middle of the top or bottom edge to stack the editors. With two editors open, drag between them to swap. Escape cancels the drag. You can keep two groups open. Choose **Pin Editor** from the tab menu to keep a tab at the start of their shared strip. Bulk close and middle-click skip pinned tabs. The close button and `Ctrl+W` still work. Session recovery remembers pins on restored files.
 4. Select a repository in Source Control. Click its branch in the sidebar or status bar to search local and cached branches. For **Create New Branch…**, check the directory and starting commit before **Create and Switch**. For **Track origin/name…**, review both commits and choose **Track and Switch**. This creates a local branch from the cached commit without fetching. Tracking requires a clean local worktree, a conventional fetch mapping and a free local name. Save drafts in that repository before switching branches.
 5. The merge editor recognizes labeled Git conflict markers from 3 to 128 characters wide. Review any partial block before accepting a merge.
 6. Hold `Ctrl` and press `Tab` to cycle through recently used editors. Add `Shift` to reverse direction. The list shows folder names and a dot for unsaved changes. Release `Ctrl` to switch or press `Esc` to stay in the current editor. Browsing the list does not trigger a focus-change save. Use the physical Control key on macOS too.
@@ -132,6 +132,34 @@ Run `vsr-app -g src/main.rs:42:7` or `vsr-app --profile Work --goto "C:\My Proje
 Select text and jump elsewhere in the file with `Ctrl+G`. Use `Alt+Left` to restore the previous position and selection, then `Alt+Right` to return to the jump target. The arrows in the title bar and **Go Back** and **Go Forward** in the palette use the same history. It keeps up to 100 stops per direction in memory. Closed tabs and positions invalidated by edits are skipped.
 
 Place a single cursor on or just after a bracket and press `Ctrl+Shift+\` for **Go to Bracket**. **Selection → Select to Bracket** includes both brackets. A bracket under the cursor takes priority over one immediately before it. The commands use the same matching rules as the editor highlight.
+
+#### Two editor groups and Zen Mode
+
+Use **View → Editor Layout → Split Down** for stacked panes or **Split Right** for columns. Drag the divider to resize the panes. Double-click it to return to an equal split. With the editor focused, press `Shift+Alt+0` (`Cmd+Alt+0` on Mac) to rotate the pair. If both panes cannot fit, the focused one stays visible until there is room again.
+
+Press `Ctrl+1` for the left or upper editor and `Ctrl+2` for the right or lower editor. Use `Ctrl+P` to open a file in that group. The two groups share a tab strip. Two views of one document also share its cursors, scrolling and Undo history. Other documents keep independent edits.
+
+Choose **View → Appearance → Zen Mode** or press `Ctrl+K` then `Z` (`Cmd+K` then `Z` on Mac). The window requests full screen and hides the sidebar, activity bar, bottom panel, status bar and minimap. You can reopen the sidebar or panel temporarily. Choose **Exit Zen Mode**, repeat the shortcut, or press Escape twice in the editor after dismissing any active controls. The original panels return. A manual F11 change takes precedence over automatic full-screen restoration.
+
+![Two Rust files stacked in Zen Mode with the exit control and shared tab strip](docs/stacked-zen.png)
+
+#### Edit several rows at once
+
+Hold `Shift+Alt` and drag across the text. Type to replace each highlighted span. Drag straight down to put carets in a column, or use `Alt+click` to add or remove a caret. Escape during the drag restores the previous selections. After a multi-cursor edit, Escape returns to one caret. If your window manager intercepts Alt, use the commands in **Selection**.
+
+| Command | Windows | Linux | macOS |
+| --- | --- | --- | --- |
+| Add Cursor Above or Below | Ctrl+Alt+↑ or ↓ | Shift+Alt+↑ or ↓ | Cmd+Alt+↑ or ↓ |
+| Add Cursors to Line Ends | Shift+Alt+I | Shift+Alt+I | Shift+Alt+I |
+| Copy Line Up or Down | Shift+Alt+↑ or ↓ | Ctrl+Shift+Alt+↑ or ↓ | Shift+Alt+↑ or ↓ |
+
+**Linux shortcut change.** `Shift+Alt+Down` now adds a cursor below. Use `Ctrl+Shift+Alt+Down` to copy a line. `Ctrl+Shift+Up` and `Ctrl+Shift+Down` also add cursors on Linux.
+
+The keyboard commands use logical lines and character columns. To append text to several lines, select them and press `Shift+Alt+I`. If the selection ends partway through the last line, the final caret goes there. A selection ending at column one leaves that line alone. A continuous typing burst at several carets takes one Undo.
+
+The mouse follows visible rows, including wrapped rows. A rectangle skips short lines where it covers no text. A vertical drag stops at real line endings. There is no padding or automatic scrolling. Work in batches of up to 512 rows. Long lines can also hit the drag limit of 524,288 characters scanned across the rows.
+
+![Four numeric values selected in one column, ready to be replaced together](docs/column-selection.png)
 
 #### Search across files
 

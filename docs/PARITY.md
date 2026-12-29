@@ -51,6 +51,8 @@ Use an isolated profile and disposable projects for these checks. [HANDOFF.md](.
 
 ## Checks added after 0.2.3
 
+Replace four two-digit values by dragging a column. Type two characters, save and undo once. Compare the restored CRLF bytes and selections. Repeat with `Shift+Alt+I` and a partially selected last line. Stack two editors, save each group separately, drag the divider and rotate them. Exit Zen Mode by mouse and by double Escape, both from a normal window and from full screen. The limit remains two groups with a shared tab bar. Rectangular drags cover visible rows only.
+
 Give two roots the same name and replace a phrase inside the second root’s `src` folder only. Compare the unsaved file against a local branch. Navigate two different-sized changes, pick a different snapshot and verify the current branch and staging area. In an approved Node command, filter a multiple-choice list, accept two identically labeled objects and check that cancelling a second prompt leaves the editor intact.
 
 Use a shared setup task for two branches, one waiting for input. Verify the other branch finishes its own next step before supplying input. Fail it on a second run and check that packaging never starts. In a notebook, run from a middle cell through an exception and apply the results. Verify the saved bytes outside the range. Undo once and run only the cells above the current one. Duplicate an inactive profile and verify the chosen settings on disk.

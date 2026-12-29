@@ -144,6 +144,9 @@ The goal is a fast native Rust editor for everyday use with familiar VS Code wor
 - [x] **Recovery** — guard writes against competing editors, save conflicts and a lost SSHFS mount. Retain drafts when disabling Hot Exit.
 - [ ] **Trust** — centralize per-folder trust and verify recovery across upgrades, crashes and network outages.
 - [x] **Editor** — add Sticky Scroll for the editor and Explorer and reduce the cost of Unicode input and file loading.
+- [x] **Editor** — stack two groups, drag and reset the divider, rotate the layout, restore the session and resize with a side preview.
+- [x] **Window** — enter and leave Zen Mode by mouse and keyboard. Check panel restoration, F11, dialogs, drag cancellation and recovery of a draft.
+- [x] **Editor** — select a column with Shift+Alt and drag, add or remove a caret, use the keyboard above and below, append text to selected lines, and undo a multi-cursor word in one step. Cover tabs, short lines, mixed line endings and breakpoints.
 - [x] **Editor** — drag to split or swap two editors. Check Escape and Undo with dirty buffers. Support keyboard breadcrumb search and file path visibility settings.
 - [x] **Editor** — pin tabs, revisit a workspace during a background checkpoint and preserve newer edits from a second window. Open a file at a UTF-16 location with `--goto`.
 - [x] **Editor** — sort and deduplicate selected rows. Check a repeated command after reducing a selection to one line, disjoint ranges, BOM, CRLF, breakpoints and Undo.

@@ -8,6 +8,10 @@ The [20-workflow estimate](docs/PARITY.md) remains **67.5%**. The changes below 
 
 ### Added
 
+- Stack two editor groups, rotate them, resize the divider and restore the layout on reopening the session. Use Zen Mode to hide the surrounding panels temporarily.
+- Hold Shift+Alt and drag to edit a column. Alt+click toggles a caret. The Selection menu can add cursors above, below or at line ends and copy lines in either direction.
+- Undo a continuous run of typing across multiple selections in one step. Copy Line preserves mixed separators inside the copied block and keeps breakpoints on the original rows.
+- On Linux, Shift+Alt+Down now adds a cursor below. Copy Line Down moves to Ctrl+Shift+Alt+Down.
 - Nest local sequential and parallel tasks. Review each dependency, share a setup command across branches and run up to four commands at once.
 - Duplicate selected settings and shortcuts from an existing profile. Review the individual rows before creating the copy.
 - Run the Python cells above the current cell or from the current cell down. Apply completed results in one undoable edit.
