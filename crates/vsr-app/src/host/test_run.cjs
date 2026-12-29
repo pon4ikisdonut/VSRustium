@@ -64,15 +64,23 @@ function verifyTestSources(input) {
     checkTestPath({scheme:'file', fsPath:file});
     const fail = () => { throw Error('Test source changed. Discover again.'); };
     if (!rel || path.isAbsolute(rel) || rel === '..' || rel.startsWith('..' + path.sep) ||
-        path.relative(file, fs.realpathSync.native(file)) || !fs.statSync(file).isFile()) fail();
-    const fd = fs.openSync(file, 'r');
+        path.relative(file, fs.realpathSync.native(file))) fail();
+    // Keep device and inode exact even on filesystems with 64-bit identifiers.
+    const before = fs.lstatSync(file, {bigint:true});
+    if (!before.isFile()) fail();
+    const {O_RDONLY, O_NOFOLLOW, O_NONBLOCK} = fs.constants;
+    const flags = process.platform === 'win32' ? O_RDONLY : O_RDONLY | O_NOFOLLOW | O_NONBLOCK;
+    const fd = fs.openSync(file, flags);
     try {
-      const stat = fs.fstatSync(fd);
-      if (!stat.isFile() || stat.size > Math.min(budget, 4 * 1024 * 1024)) fail();
-      budget -= stat.size;
-      const bytes = Buffer.alloc(stat.size + 1);
-      if (fs.readSync(fd, bytes, 0, bytes.length, 0) !== stat.size ||
-          crypto.createHash('sha256').update(bytes.subarray(0, stat.size)).digest('hex') !== digest) fail();
+      const stat = fs.fstatSync(fd, {bigint:true});
+      if (!stat.isFile() || stat.dev !== before.dev || stat.ino !== before.ino ||
+          stat.size !== before.size || stat.size > BigInt(Math.min(budget, 4 * 1024 * 1024)) ||
+          path.relative(file, fs.realpathSync.native(file))) fail();
+      const size = Number(stat.size);
+      budget -= size;
+      const bytes = Buffer.alloc(size + 1);
+      if (fs.readSync(fd, bytes, 0, bytes.length, 0) !== size ||
+          crypto.createHash('sha256').update(bytes.subarray(0, size)).digest('hex') !== digest) fail();
     } finally { fs.closeSync(fd); }
   }
 }

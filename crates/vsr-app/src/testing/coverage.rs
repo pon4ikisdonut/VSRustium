@@ -80,12 +80,18 @@ pub(super) fn local_file(root: &Path, path: &Path) -> Result<PathBuf> {
     Ok(resolved)
 }
 
+// A validated path may have been replaced before the worker reaches open().
+pub(super) fn open_checked(path: &Path) -> Result<File> {
+    let file = crate::file_access::open_regular(path)?;
+    ensure!(path.canonicalize()? == path, "File changed while opening");
+    Ok(file)
+}
+
 fn read(root: &Path, path: &Path, cancelled: impl Fn() -> bool) -> Result<Report> {
     ensure!(root.canonicalize()? == root, "Active folder changed");
     let path = local_file(root, path)?;
-    let file = File::open(&path)?;
+    let file = open_checked(&path)?;
     let meta = file.metadata()?;
-    ensure!(meta.is_file() && path.canonicalize()? == path, "Report changed while opening");
     ensure!(meta.len() <= MAX_BYTES, "LCOV report exceeds 16 MiB");
     let mut text = String::new();
     file.take(MAX_BYTES + 1).read_to_string(&mut text).context("Expected UTF-8 LCOV")?;

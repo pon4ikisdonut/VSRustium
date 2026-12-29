@@ -269,6 +269,18 @@ async fn check_layout(root: &Path, files: &Files) -> Result<()> {
     Ok(())
 }
 
+fn open_reviewed(path: &Path, expected: &fs::Metadata) -> Result<fs::File> {
+    let file = crate::file_access::open_regular(path)?;
+    let opened = file.metadata()?;
+    ensure!(opened.len() == expected.len() && path.canonicalize()? == path, CHANGED);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        ensure!(opened.dev() == expected.dev() && opened.ino() == expected.ino(), CHANGED);
+    }
+    Ok(file)
+}
+
 fn fingerprint(
     root: &Path,
     files: &Files,
@@ -315,7 +327,7 @@ fn fingerprint(
         ensure!(meta.len() <= remaining, "Stash review exceeds 1 GiB.");
         hash.update([1]);
         hash.update(meta.len().to_le_bytes());
-        let mut source = fs::File::open(&path)?.take(meta.len() + 1);
+        let mut source = open_reviewed(&path, &meta)?.take(meta.len() + 1);
         let mut read = 0;
         loop {
             ensure!(Instant::now() < deadline, "Stash inspection expired.");
@@ -457,6 +469,28 @@ impl Review {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn stash_rejects_replacement_after_inspection() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let root = dir.path().canonicalize()?;
+        let path = root.join("current");
+        let old = root.join("old");
+        fs::write(&path, "text")?;
+        let meta = path.symlink_metadata()?;
+        open_reviewed(&path, &meta)?;
+        fs::rename(&path, &old)?;
+        fs::write(&path, "text")?;
+        assert!(open_reviewed(&path, &meta).is_err());
+        fs::remove_file(&path)?;
+        std::os::unix::fs::symlink(&old, &path)?;
+        assert!(open_reviewed(&path, &meta).is_err());
+        fs::remove_file(&path)?;
+        rustix::fs::mkfifoat(rustix::fs::CWD, &path, rustix::fs::Mode::RUSR)?;
+        assert!(open_reviewed(&path, &meta).is_err());
+        Ok(())
+    }
 
     #[test]
     fn incoming_blobs_count_distinct_paths_and_index_versions_without_allocating_content() {

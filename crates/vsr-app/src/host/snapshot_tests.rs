@@ -349,3 +349,37 @@ fn disabling_a_workspace_dependency_revokes_running_commands_and_pending_edits()
     }
     Ok(())
 }
+
+#[cfg(unix)]
+#[test]
+fn test_run_checks_the_open_file_identity_before_reading() -> Result<()> {
+    if !with_node() {
+        return Ok(());
+    }
+    let dir = tempfile::tempdir()?;
+    let root = dir.path().canonicalize()?;
+    fs::write(root.join("source"), "same bytes")?;
+    fs::write(root.join("replacement"), "same bytes")?;
+    let script = concat!(
+        include_str!("test_run.cjs"),
+        r#"
+const assert = require('node:assert/strict'), fs = require('node:fs'), path = require('node:path');
+const calls = {getStore: () => ({folders:[{uri:{fsPath:process.cwd()}}]})};
+function checkTestPath() {}
+const digest = require('node:crypto').createHash('sha256').update('same bytes').digest('hex');
+const input = {action:'run', sources:{source:digest}};
+verifyTestSources(input);
+const open = fs.openSync;
+fs.openSync = (file, flags) => {
+  assert.ok(flags & fs.constants.O_NOFOLLOW);
+  assert.ok(flags & fs.constants.O_NONBLOCK);
+  fs.renameSync('replacement', file);
+  return open(file, flags);
+};
+assert.throws(() => verifyTestSources(input), /Test source changed/);
+"#
+    );
+    let output = process::node_command()?.current_dir(root).args(["-e", script]).output()?;
+    ensure!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    Ok(())
+}

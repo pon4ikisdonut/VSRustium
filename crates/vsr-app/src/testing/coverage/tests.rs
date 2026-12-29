@@ -285,3 +285,22 @@ fn narrow_sidebar_opens_specific_missed_line_without_trusting_or_running_code() 
     assert!(stored.lock().unwrap().coverage.report.is_none());
     Ok(())
 }
+
+#[cfg(unix)]
+#[test]
+fn checked_sources_and_reports_reject_links_and_pipes_after_validation() -> Result<()> {
+    let (_dir, root) = fixture()?;
+    for name in ["a.txt", DEFAULT_REPORT] {
+        let path = root.join(name);
+        fs::write(&path, "")?;
+        let checked = local_file(&root, &path)?;
+        open_checked(&checked)?;
+        fs::remove_file(&path)?;
+        std::os::unix::fs::symlink(root.join("b file.txt"), &path)?;
+        assert!(open_checked(&checked).is_err());
+        fs::remove_file(&path)?;
+        rustix::fs::mkfifoat(rustix::fs::CWD, &path, rustix::fs::Mode::RUSR)?;
+        assert!(open_checked(&checked).is_err());
+    }
+    Ok(())
+}

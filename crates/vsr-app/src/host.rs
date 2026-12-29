@@ -183,11 +183,16 @@ fn node_path(path: &Path) -> Result<String> {
 }
 fn activation(folder: &Path) -> Result<(Value, ExtensionManifest)> {
     let folder = folder.canonicalize()?;
-    let manifest = folder.join("package.json").canonicalize()?;
-    ensure!(manifest.starts_with(&folder), "Manifest outside extension");
-    let meta = manifest.metadata()?;
-    ensure!(meta.is_file() && meta.len() <= 1024 * 1024, "Invalid extension manifest");
-    let package = ExtensionManifest::from_file(&manifest)?;
+    use std::io::Read;
+    const LIMIT: u64 = 1024 * 1024;
+    let manifest = folder.join("package.json");
+    let file = crate::file_access::open_regular(&manifest)?;
+    let len = file.metadata()?.len();
+    ensure!(len <= LIMIT && manifest.canonicalize()? == manifest, "Invalid extension manifest");
+    let mut text = String::new();
+    file.take(LIMIT + 1).read_to_string(&mut text)?;
+    ensure!(text.len() as u64 == len, "Extension manifest changed while reading");
+    let package = ExtensionManifest::parse_str(&text)?;
     let main = package
         .extra
         .get("main")
@@ -720,6 +725,29 @@ mod snapshot_tests;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn activation_bounds_manifest_and_rejects_linked_package_json() -> Result<()> {
+        use std::fs;
+        let dir = tempfile::tempdir()?;
+        let manifest = dir.path().join("package.json");
+        fs::write(dir.path().join("index.js"), "")?;
+        let mut text = r#"{"name":"test","main":"./index.js"}"#.to_string();
+        text.push_str(&" ".repeat(1024 * 1024 - text.len()));
+        fs::write(&manifest, &text)?;
+        activation(dir.path())?;
+        fs::write(&manifest, format!("{text} "))?;
+        assert!(activation(dir.path()).is_err());
+        #[cfg(unix)]
+        {
+            let other = dir.path().join("other.json");
+            fs::write(&other, text)?;
+            fs::remove_file(&manifest)?;
+            std::os::unix::fs::symlink(other, manifest)?;
+            assert!(activation(dir.path()).is_err());
+        }
+        Ok(())
+    }
 
     #[test]
     fn launch_rechecks_dependencies_and_never_requests_their_activation() -> Result<()> {

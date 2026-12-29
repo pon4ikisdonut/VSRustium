@@ -4,7 +4,6 @@ use crate::testing::{coverage, Source};
 use anyhow::{ensure, Context, Result};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, HashMap};
-use std::fs::File;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 
@@ -35,9 +34,8 @@ impl<'a> Sources<'a> {
             );
             let canonical = coverage::local_file(self.root, path)
                 .with_context(|| format!("Invalid adapter source {}", path.display()))?;
-            let file = File::open(&canonical)?;
+            let file = coverage::open_checked(&canonical)?;
             let meta = file.metadata()?;
-            ensure!(meta.is_file() && canonical.canonicalize()? == canonical, "Source changed");
             let cap = self.remaining.min(4 * 1024 * 1024);
             ensure!(meta.len() <= cap, "Adapter sources exceed 4 MiB per file or 32 MiB total");
             let mut data = Vec::new();
