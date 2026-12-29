@@ -8,6 +8,12 @@ The [20-workflow estimate](docs/PARITY.md) remains **67.5%**. The changes below 
 
 ### Added
 
+- Inspect Git status inside a trusted local Linux Dev Container. Review the running instance, folder and user before requesting a one-minute snapshot.
+- Run the `node:test` case at the cursor. The command keeps the enclosing suite when another test has the same name.
+- Jump to a matching bracket with `Ctrl+Shift+\` or select the pair from the Selection menu.
+- Return to an unchanged position and selection after a line or symbol jump. The menu, title bar, palette and `Alt+Left` and `Alt+Right` share one history.
+- Read the active editor’s indentation and display preferences from an approved CommonJS command.
+
 - Find or replace a selection across files with `Ctrl+Shift+F` or `Ctrl+Shift+H`. A changed query invalidates the previous replacement preview.
 - Copy or cut the current line without a selection. Paste it above the cursor in the same window, or turn off `editor.emptySelectionClipboard`.
 - Review a local test task from the active folder with **Tasks: Run Test Task**.
@@ -48,6 +54,10 @@ The [20-workflow estimate](docs/PARITY.md) remains **67.5%**. The changes below 
 - Review a native tree view before activating its extension. Test Explorer supports tagged Run and Coverage profiles and provisional progress. In multi-root projects it can start a test-only host for the folder of the active file.
 
 ### Improved and fixed
+
+- Restore a selection with one Undo after typing a replacement word. A long typing burst no longer rescans all prior keystrokes. See the [21-sample history timings](docs/PERFORMANCE.md#grouping-a-burst-of-typed-characters).
+- Keep crossed brackets out of the matched-pair highlight. Valid enclosing pairs remain available.
+- Check the authenticated Windows portable ZIP snapshot for unexpected paths, conflicting headers, bad CRCs and the expected executable architecture and version. The signing key remains unenrolled.
 
 - Keep the staged hunk and unrelated changes visible when a background Git status read finishes after the index write.
 - Isolate concurrent Jupyter kernels from the shared IPython history database. Each kernel's input history lives in memory until shutdown.

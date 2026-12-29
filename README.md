@@ -123,6 +123,12 @@ Run **Preferences: File Icon Theme** and choose **Seti (Visual Studio Code)**, *
 
 Run `vsr-app -g src/main.rs:42:7` or `vsr-app --profile Work --goto "C:\My Project\notes.txt:12"`. Lines and UTF-16 columns start at one. Omit the column for the start of a line. The editor restores an existing draft before positioning the caret. Use `-g -- -notes.txt:3` for a leading dash. The command accepts one existing file. Extra colons in filenames are unsupported. `vsr-app --help` prints the full syntax without opening a window.
 
+#### Return to a location
+
+Select text and jump elsewhere in the file with `Ctrl+G`. Use `Alt+Left` to restore the previous position and selection, then `Alt+Right` to return to the jump target. The arrows in the title bar and **Go Back** and **Go Forward** in the palette use the same history. It keeps up to 100 stops per direction in memory. Closed tabs and positions invalidated by edits are skipped.
+
+Place a single cursor on or just after a bracket and press `Ctrl+Shift+\` for **Go to Bracket**. **Selection → Select to Bracket** includes both brackets. A bracket under the cursor takes priority over one immediately before it. The commands use the same matching rules as the editor highlight.
+
 #### Search across files
 
 Select one line of text in the editor and press `Ctrl+Shift+F`. VSRustium uses up to 256 characters from a single nonblank selection. In regular expression mode it escapes punctuation so the selected text matches literally. Press the shortcut again to select the query for editing. Use the Search icon to hide the sidebar.
@@ -235,6 +241,7 @@ Use one to six patterns. Capture the file, line and message once each across the
 - Select **Python · pytest** or **Python · unittest** in Testing. **Python definitions** lists matching definitions from saved files without importing modules. Open a row to inspect the source. When ready, approve the folder and use **Discover** for runtime IDs, parameterized tests and runner-specific rules.
 - To run one saved local test file, choose unittest, pytest or node:test and use **Discover**. With the file active, choose **Run File** or **Testing: Run Tests in Current File**. This includes discovered cases hidden by the filter. If the file changed, save it and discover again. Closing the Test Explorer dialog clears approval. The palette then opens the review instead of starting code. Project imports and test hooks can run. The file limit is 1 MiB. Node requires 22.18 or later and unambiguous names.
 - To run a single Python test, place one cursor on its decorator, declaration or body with no selection. Run **Testing: Run Test at Cursor** after discovery. A pytest function includes all its parameters. **Rerun** keeps that choice when the cursor moves. A changed ID or location requires fresh discovery. Equal IDs alone cannot detect changes to external parameter data. Use this only with trusted plugins and project code.
+- For **JS / TS · node:test**, place one cursor inside a discovered `test` or `it` call and use **Testing: Run Test at Cursor**. The command keeps the enclosing suite names and works across multiline calls. Save and discover again after edits. Dynamic registration, nested subtests, incomplete discovery and ambiguous names can prevent a cursor run. The test module and suite setup still execute. Review and trust that code first.
 - For an extension adapter in a multi-root workspace, first open a file from the intended folder. Under **Extension adapter**, verify the full path and choose **Installed extensions…** or **Load Folder Adapter…**. Review the package before **Trust and Load**. Test support is detected after loading. Select a controller, approve the folder and adapter, then use **Discover**. Choose a Run or Coverage profile to filter by test tag. In-progress status is provisional until the final report arrives.
 - The multi-root test process receives one folder and no editor text. Changing folders stops it and requires new approval. Node runs with your operating-system permissions. Only approve code you trust. For a contributed tree, go to **Extensions → Open Tree…**, review the extension and choose **Trust and Open View**. This opens a native tree without dispatching a command on an item.
 - In a coverage report, **Lowest %** lists files by the fraction of lines covered, starting with the least covered file.
@@ -249,6 +256,16 @@ Select **Extensions → More Actions → Review Workspace Recommendations** or e
 A trusted Node command can ask you to choose one item with `vscode.window.showQuickPick`. Check the extension and command at the top. Filter the list, use the arrow keys and press Enter, or click a row. **Cancel** or Escape returns no selection. **Stop Extension** ends the host. This subset accepts arrays of strings or labeled objects with descriptions and details. It supports up to 128 choices, four prompts per command and five minutes per visible prompt.
 
 The same trusted command can ask for plain text with `vscode.window.showInputBox`. Check the package and command before sending. Press Enter or **Send** to return the exact text, including spaces or an empty string. Escape cancels the prompt and blocks editor changes from that command. Input is visible, limited to 256 characters and unsuitable for secrets. Passwords and validation callbacks are unsupported. The four-prompt limit counts both lists and text boxes.
+
+Explicit commands can read 14 resolved editor preferences through `vscode.workspace.getConfiguration`. For example, `getConfiguration('editor', document.uri).get('tabSize')` returns the active document’s tab width. Only the current file URI or an omitted scope is supported. There is no write API or event subscription. Trust is essential because the Node process itself runs with your permissions.
+
+#### Check Git in a Dev Container
+
+On Linux, open one local repository and choose **Terminal → Dev Containers**. Review the folder and configuration. Select a running project container, choose **Check Git Status…**, check its ID, start time, mount and user, then choose **Run Git Status**. This runs programs from the container with access to mounted files. Continue only if you trust them.
+
+The one-minute snapshot separates staged, working tree, conflicting and untracked paths. Check again after changes. Submodules and system and global Git settings are excluded. This needs a direct bind of the project root, an explicit `remoteUser`, a regular `.git` directory and `/usr/bin/{git,stat,timeout,env}` in the container. Linked worktrees, configuration includes, filters and partial clones are unsupported. A failed check never switches silently to host Git.
+
+![A container snapshot shows separate staged and working tree changes to main.rs](docs/container-git.png)
 
 #### Check published container ports
 
@@ -442,7 +459,7 @@ Select a VSRustium-managed extension to **Disable**, **Enable**, **Uninstall** o
 
 **Dev Containers** — Install Docker and the Dev Container CLI (`npm install -g @devcontainers/cli`). Put both on PATH and start Docker. In **Terminal → Dev Containers**, review the folder configuration before confirming trust. Configuration scripts can run on the host. Choose **Start Container** and check terminal output. Reopen the panel to inspect matching containers, status and published ports. Select a running container and choose **Open Container Terminal** for a single shell or **Use for New Terminals** for this folder. Test Explorer requires a separate **Run in Dev Container** choice and trust confirmation. Changing the selected container resets the test session.
 
-To reconnect, start the stopped container and open a fresh terminal. **Use Local Terminals** switches future terminals back to the host. Rebuilding can discard changes inside the container and creates a new ID. Select the new container again. Files and Git still use the host. See the language server and Python debugging instructions above to run those tools inside a pinned container.
+To reconnect, start the stopped container and open a fresh terminal. **Use Local Terminals** switches future terminals back to the host. Rebuilding can discard changes inside the container and creates a new ID. Select the new container again. Editing and the Source Control panel use the host. A separate [container status check](#check-git-in-a-dev-container) is available on dev. See the language server and Python debugging instructions above to run those tools inside a pinned container.
 
 **Tasks inside a container** — Connect with **Use for New Terminals**, open **Run Task**, choose the container, approve **Read container folder** and review the resolved command. Process tasks and `/bin/sh` tasks use Linux overrides and the selected root. A custom working directory uses the container’s `/bin/sh`. Avoid secrets in `options.env` because the CLI receives them as command arguments. A failed container task never retries on the host.
 
@@ -645,6 +662,8 @@ Place `.json` or `.code-snippets` files in the snippets directory before startin
 | Quick Open | `Ctrl+P` |
 | Search from the current file's breadcrumbs (dev) | `Ctrl+Shift+.` |
 | Go to line / document symbol | `Ctrl+G` / `Ctrl+Shift+O` |
+| Go Back / Go Forward | `Alt+Left` / `Alt+Right` |
+| Go to Bracket on dev | `Ctrl+Shift+\` |
 | Build task picker | `Ctrl+Shift+B` |
 | Markdown preview | `Ctrl+Shift+V` |
 | Settings / color theme | `Ctrl+,` / `Ctrl+K Ctrl+T` |

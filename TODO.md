@@ -33,6 +33,8 @@ The goal is a fast native Rust editor for everyday use with familiar VS Code wor
 
 ### U3 — Download, verify and stage
 
+- [x] Inspect the authenticated Windows ZIP in memory before extraction. Cover bad CRCs, non-regular entries, ambiguous headers, extra data, size limits and a mismatched executable version.
+
 - [ ] After approval, stream to a unique private temporary file. Bound redirects, response size, extraction size and duration. Check free space and allow cancellation. Show bytes, progress, clear errors and retry. Clean up unsuccessful attempts.
 - [ ] Verify signature, version, byte count and hash before extraction or execution. Refuse symlinks, path traversal, duplicate entries and unexpected executables. Validate the staged executable with `--version` and `--smoke-test` only after authentication.
 - [ ] Keep a journal and a last-known-good copy for portable installs. Hold an installation lock across windows. Revalidate staged files before replacement. Reject repositories or workspace settings that attempt to change the update source, helper or trust keys.
@@ -83,6 +85,8 @@ The goal is a fast native Rust editor for everyday use with familiar VS Code wor
 | Testing | [ ] More adapter workflows | Support concurrent independent folder sessions, continuous runs and remote adapters with explicit review. |
 | Testing | [x] Run discovered local tests in the current file | Use two modules with the same test name. Include hidden cases, leave the neighbor untouched and reject changed sources. Check pytest, unittest and node:test. |
 | Testing | [x] Run the unittest or pytest case at the cursor | Include decorated and parameterized cases. Repeat the original choice after moving the cursor and reject late collection changes. |
+| Testing | [x] Run a discovered local node:test call at the cursor | Select a multiline test in a nested suite under a filter, repeat with BOM and CRLF, and reject dynamic or stale selections. |
+| Extensions | [x] Expose resolved editor preferences during explicit Node commands | Use an active file in each of two roots. Check that the values follow the owner and are unavailable to delayed callbacks and other URIs. |
 | Extensions | [x] On dev, disable, enable, uninstall and update managed extensions with rollback | Keep external installations read-only and preserve the enabled state. Continue testing locked files and concurrent windows. |
 | Extensions | [x] Recommendations, dependency checks and editor snapshot events | Distinguish required packages from packs and reject missing or disabled requirements. Dispose commands on shutdown. |
 | Extensions | [x] Workspace-specific enablement | Verify two folders, profile-wide restrictions, the active host and its required packages. |
@@ -98,10 +102,15 @@ The goal is a fast native Rust editor for everyday use with familiar VS Code wor
 | Containers | [x] Verified Docker lifecycle and container tasks | Exercise shell, task, test selection, stop, start, reconnect and rebuild with a disposable project. |
 | Containers | [x] Run a language server in a pinned Linux Dev Container | Confirm the command and verify an unsaved edit, URI mapping, diagnostics, invalidation and explicit host fallback. |
 | Containers | [x] Python debugging over a pinned local Linux container | Launch a saved program, check paths and variables, edit breakpoints, stop and invalidate approval on restart. |
-| Containers | [ ] More LSP layouts, Git, other adapters and extension transport | A tool installed only inside the container works there. Host fallback always requires an explicit choice. |
+| Containers | [x] Review a read-only Git snapshot in the selected container | Show staged and unstaged changes to the same file. Preserve the index. Refuse an old approval after a restart. |
+| Containers | [ ] More LSP layouts, Git mutations, other adapters and extension transport | A tool installed only inside the container works there. Host fallback always requires an explicit choice. |
 | Containers | [x] Inspect published ports of the selected local Docker container | Check IPv4 and IPv6 bindings, changed process identity, expiration and refusal to copy a public binding. |
 
 ## P2 — Daily use and remaining parity
+
+- [x] **Editor** — navigate and select bracket pairs. Test crossed delimiters, Unicode, folded rows and a late match for an edited document.
+- [x] **Editor** — undo a continuous replacement in one step and measure grouping separately from typing and rendering.
+- [x] **Navigation** — share Back and Forward history across the toolbar, palette, menu and keyboard. Restore selections on unchanged versions and skip closed tabs.
 
 - [x] **Editor** — copy or cut a whole line at one caret. Keep the column on paste, reject stale clipboard evidence and test undo, final empty lines and CRLF.
 - [x] **Search** — seed Find and Replace in Files with a literal selection. Keep the filters, focus and replacement text. Reject stale replies and clear a stale preview.

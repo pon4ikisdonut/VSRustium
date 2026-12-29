@@ -142,6 +142,21 @@ The Windows GNU comparison used an isolated Win32 desktop, a fresh profile for e
 
 The Windows comparison includes every change between those revisions. It cannot isolate the effect of background discovery. Idle CPU is measured against one logical core. A zero reading means no increase at the sampling resolution.
 
+## Grouping a burst of typed characters
+
+Replacing a selection and typing the rest of a word could produce two undo steps. The first replacement was treated differently once the burst reached three keys. Checking each earlier operation on every input also made long uninterrupted runs progressively more expensive. [The fix](https://github.com/pon4ikisdonut/VSRustium/commit/3d583d4) checks the current boundary and cursor snapshots.
+
+The release example `workbench_bench` now includes `typing_history`. Compare the same benchmark code on [da95df2](https://github.com/pon4ikisdonut/VSRustium/commit/da95df2) and [e04ad6b](https://github.com/pon4ikisdonut/VSRustium/commit/e04ad6b). Each sample builds one undo step from consecutive single-character insertions. Synthetic timestamps 50 ms apart control coalescing. The elapsed time includes preparing operations and pushing them into history. It excludes text insertion into the rope, rendering and undo playback.
+
+| Platform | Keys | Before, median / p95 | After, median / p95 |
+| --- | ---: | ---: | ---: |
+| Windows GNU | 2,048 | 4.381 / 5.002 ms | 0.216 / 0.297 ms |
+| Windows GNU | 8,192 | 69.749 / 73.561 ms | 1.015 / 1.480 ms |
+| Debian 12 WSL2 | 2,048 | 4.618 / 5.302 ms | 0.184 / 0.233 ms |
+| Debian 12 WSL2 | 8,192 | 72.285 / 76.779 ms | 0.673 / 0.742 ms |
+
+These are totals for a full burst on one machine, with one warmup and 21 measured samples per length. Other build work ran on the same host. Do not extrapolate these timings to end-to-end keyboard latency.
+
 ## Editor operations
 
 The [benchmark](../crates/vsr-app/examples/workbench_bench.rs) runs on a warm filesystem cache and discards one initial iteration. It records the median and nearest-rank 95th percentile. The Windows measurements bracket [the file loading and position changes](https://github.com/pon4ikisdonut/VSRustium/commit/9b4268e). The [initial harness](https://github.com/pon4ikisdonut/VSRustium/commit/ab43232) and the optimized run used the same inputs.

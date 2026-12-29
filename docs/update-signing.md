@@ -79,6 +79,12 @@ Use `vsr-app --verify-update-asset FILE` when checking just the package for the 
 
 The result describes the bytes just read. With `--verify-update-asset`, the package type and runtime requirements are advisory. Repeat verification before any later use. For release publication, keep the full-directory audit above.
 
+### Windows ZIP inspection on dev
+
+The client hashes the exact in-memory byte snapshot that it inspects. The signed catalog and expected asset digest must pass first. The portable ZIP limit is 64 MiB with at most 512 MiB of decoded data. The current packager produces a flat ZIP32 with eight files. The verifier checks the local and central records for exact paths, sizes, flags, CRC and non-overlapping offsets. It accepts Stored and Deflate. Comments, extra fields, descriptors, symlinks, duplicate names and unexpected entries are refused.
+
+The executable check covers the PE32+ AMD64 markers and the exact version banner. It does not certify that the application runs. No archive member is written to disk. When changing the packager, run `VSRUSTIUM_TEST_WINDOWS_ZIP=/absolute/path/to/vsrustium-0.2.3-windows-x86_64.zip cargo test -p vsr-app --lib --locked portable_inspects_published_windows_zip_when_requested` with the actual version in the filename. This opt-in test checks structure only. It never enrolls a trust key.
+
 ### Select a local package by channel and runtime on dev
 
 Use `vsr-app --verify-update-package DIRECTORY CHANNEL RUNTIME` to check which package matches a specific installation. Supply the actual runtime separately. Keep the two signed metadata files and the selected download in the same private directory. The client uses its own build OS and CPU. It authenticates the entire catalog before opening the matching package, compares the declared runtime with the signed minimum numerically and checks the package bytes. A missing, ambiguous or incompatible match fails without trying another channel.
