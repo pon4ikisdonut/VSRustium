@@ -96,6 +96,62 @@ fn selected(app: &VsrApp, ctx: &Context) -> Option<PathBuf> {
 }
 
 #[test]
+fn local_outline_tracks_drafts_depth_and_scalar_columns_without_a_server() -> anyhow::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let (mut app, ctx, root) = project(dir.path())?;
+    let path = root.join("orbit.rs");
+    let disk = "mod planet {\r\n    /* 🚀 */ fn radius() {}\r\n}\r\nfn after() {}\r\n";
+    fs::write(&path, disk)?;
+    app.state.open_file(&path).unwrap();
+    app.state.sidebar_visible = true;
+    app.state.active_view = ActivityView::Explorer;
+    let view = ExplorerView { outline: true, ..Default::default() };
+    ctx.data_mut(|d| d.insert_temp(explorer_id(&app.state), view));
+    let frame = |app: &mut VsrApp, events| batch_at(app, &ctx, pos2(880., 760.), events);
+    // The side bar paints before the first syntax tree is available.
+    frame(&mut app, vec![]);
+    let labels = frame(&mut app, vec![]);
+    let at = |labels: &[(String, Pos2)], text: &str| {
+        labels
+            .iter()
+            .find(|(t, _)| t == text)
+            .unwrap_or_else(|| panic!("missing {text}: {labels:?}"))
+            .1
+    };
+    let old = at(&labels, "radius");
+    assert!(old.x > at(&labels, "planet").x);
+    assert!(old.x > at(&labels, "after").x);
+    let press = |pos, pressed| Event::PointerButton {
+        pos,
+        button: PointerButton::Primary,
+        pressed,
+        modifiers: Modifiers::NONE,
+    };
+    frame(&mut app, vec![Event::PointerMoved(old), press(old, true)]);
+    let draft = disk.replace("radius", "высота");
+    let origin = vsr_core::Position::new(0, 3);
+    let doc = app.state.active_doc_mut().unwrap();
+    doc.replace_all_text(&draft);
+    doc.set_cursor_position(origin);
+    frame(&mut app, vec![]);
+    let labels = frame(&mut app, vec![press(old, false)]);
+    assert_eq!(app.state.active_doc().unwrap().cursor_position(), origin);
+    assert!(!labels.iter().any(|(t, _)| t == "radius"));
+    let pos = at(&labels, "высота");
+    frame(&mut app, vec![Event::PointerMoved(pos), press(pos, true)]);
+    frame(&mut app, vec![press(pos, false)]);
+    let doc = app.state.active_doc().unwrap();
+    let column = "    /* 🚀 */ fn ".chars().count();
+    assert_eq!(doc.cursor_position(), vsr_core::Position::new(1, column));
+    assert!(app.state.lsp_host.document_client(&path, doc.language).is_none());
+    assert_eq!(doc.buffer.text(), draft);
+    assert_eq!(fs::read_to_string(&path)?, disk);
+    execute_command(&mut app.state, &ctx, "workbench.action.navigateBack");
+    assert_eq!(app.state.active_doc().unwrap().cursor_position(), origin);
+    Ok(())
+}
+
+#[test]
 fn explorer_visible_rows_in_order_and_escape_returns_typing_to_editor() -> anyhow::Result<()> {
     use Key::*;
     let dir = tempfile::tempdir()?;

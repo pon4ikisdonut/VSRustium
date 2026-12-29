@@ -949,7 +949,7 @@ fn show_outline(state: &mut VsrAppState, ui: &mut Ui) {
         return panel_message(ui, "Save this file to see its symbols.");
     };
     let Some(client) = state.lsp_host.document_client(path, doc.language) else {
-        return panel_message(ui, "No symbol provider is available for this file.");
+        return outline::show_local(state, ui);
     };
     let key = outline_key(doc, &client);
     let owner = std::sync::Arc::downgrade(&client);
@@ -979,24 +979,17 @@ fn show_outline(state: &mut VsrAppState, ui: &mut Ui) {
             (key, owner, std::sync::Arc::downgrade(&data)),
         )
     });
-    let mut jump = None;
-    panel_rows(ui, &data, "No symbols found in this file.", |ui, (depth, symbol)| {
-        let glyph = match symbol.kind {
-            2..=4 => '\u{ea8b}',
-            5 => '\u{eb5b}',
-            6 | 9 | 12 => '\u{ea8c}',
-            10 => '\u{ea95}',
-            23 => '\u{ea91}',
-            _ => '\u{ea88}',
-        };
-        if panel_row(ui, &state.palette, *depth, glyph, &symbol.name, None).clicked() {
-            jump = crate::lsp_host::position_from_lsp(&doc.buffer, symbol.selection_range.start);
-        }
-    });
-    if let Some(pos) = jump {
-        let path = path.clone();
-        state.terminal_focused = false;
-        state.open_file_at(&path, pos.line + 1, pos.character + 1);
+    outline::show_rows(state, ui, key, &data, outline::Positions::Utf16);
+}
+
+fn outline_glyph(kind: u32) -> char {
+    match kind {
+        2..=4 => '\u{ea8b}',
+        5 => '\u{eb5b}',
+        6 | 9 | 12 => '\u{ea8c}',
+        10 => '\u{ea95}',
+        23 => '\u{ea91}',
+        _ => '\u{ea88}',
     }
 }
 
@@ -1094,6 +1087,7 @@ fn timeline_tooltip(
 
 mod controls;
 mod explorer;
+mod outline;
 pub(super) use controls::confirmation_modal;
 use explorer::release_explorer;
 pub(crate) use explorer::{
