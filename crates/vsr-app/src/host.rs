@@ -35,6 +35,7 @@ use vsr_core::{DocumentId, NotificationLevel};
 use vsr_lsp::{ExtensionManifest, ExtensionRegistry, ExtensionSource};
 
 const MAX_EDITOR_BYTES: usize = 2 * 1024 * 1024;
+const COMMAND_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(20);
 
 // Keep file names from inserting extra lines or directional controls into a
 // trust dialog while preserving ordinary Windows separators.
@@ -698,14 +699,15 @@ pub(crate) fn poll(state: &mut VsrAppState, ctx: &egui::Context) {
         }
         return;
     };
-    let timeout = if pending.test.is_some() { 120 } else { 20 };
+    let timeout =
+        if pending.test.is_some() { std::time::Duration::from_secs(120) } else { COMMAND_TIMEOUT };
     let mut result = match process.output.try_recv() {
         Ok(reply) => reply,
         Err(mpsc::TryRecvError::Empty) if picker::waiting(state) => {
             ctx.request_repaint_after(std::time::Duration::from_secs(1));
             return;
         }
-        Err(mpsc::TryRecvError::Empty) if pending.started.elapsed().as_secs() < timeout => {
+        Err(mpsc::TryRecvError::Empty) if pending.started.elapsed() < timeout => {
             ctx.request_repaint_after(std::time::Duration::from_millis(32));
             return;
         }

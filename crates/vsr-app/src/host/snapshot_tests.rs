@@ -142,10 +142,20 @@ pub(super) fn isolated(dir: &Path) -> Result<VsrAppState> {
 }
 
 pub(super) fn wait(state: &mut VsrAppState, ctx: &egui::Context) {
+    // Let poll enforce the real deadline, including on slow Windows runners.
+    // A cold activation can queue a second request. Only guard a stuck poll loop
+    // here, and never fail a reply that the current poll has already accepted.
+    let watchdog = COMMAND_TIMEOUT * 2 + Duration::from_secs(1);
     let start = Instant::now();
     while state.host.pending.is_some() {
         poll(state, ctx);
-        assert!(start.elapsed() < Duration::from_secs(10), "extension did not respond");
+        let Some(pending) = &state.host.pending else { break };
+        assert!(
+            start.elapsed() < watchdog,
+            "extension poll stalled (activation={}, pending for {:?})",
+            pending.activation,
+            pending.started.elapsed()
+        );
         std::thread::sleep(Duration::from_millis(5));
     }
 }

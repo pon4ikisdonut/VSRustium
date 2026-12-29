@@ -226,7 +226,7 @@ pub(super) fn check(state: &mut VsrAppState) -> Result<()> {
 
 fn check_command_time(state: &VsrAppState) -> Result<()> {
     ensure!(
-        state.host.pending.as_ref().is_some_and(|p| p.started.elapsed().as_secs() < 20),
+        state.host.pending.as_ref().is_some_and(|p| p.started.elapsed() < super::COMMAND_TIMEOUT),
         "Extension command timed out"
     );
     Ok(())
