@@ -113,6 +113,7 @@ fn disconnect_restores_the_named_workspace_and_keeps_unrelated_settings_edits() 
     assert_eq!(state.folders, folders);
     assert!(!state.workspace_folders_changed());
     assert_eq!(state.settings.editor_tab_size, 7);
+    state.reopen_closed_file();
     assert_eq!(state.tabs.len(), 1);
     assert_eq!(state.active_tab, Some(local_id));
     assert_eq!(fs::read_to_string(remote_file)?, "fixture");
@@ -208,7 +209,7 @@ fn worker_failure_leaves_the_original_workspace_and_recovery_owner_in_place() ->
     let mut state = setup(&root)?;
     crate::session::begin(&mut state);
     let (tx, rx) = mpsc::channel();
-    state.remote.pending = Some(rx);
+    state.remote.pending = Some(Pending { rx, retry: None });
     drop(tx);
     poll(&mut state, &Context::default());
     assert!(state.remote.pending.is_none());
@@ -216,6 +217,98 @@ fn worker_failure_leaves_the_original_workspace_and_recovery_owner_in_place() ->
     assert_eq!(state.folders.len(), 2);
     assert!(state.hot_exit_enabled && state.session_lock.is_some());
     assert_eq!(state.status_toast.unwrap().message, "SSHFS worker exited");
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn reconnect_is_explicit_pins_the_target_and_preserves_a_late_draft() -> anyhow::Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let root = tmp.path().canonicalize()?;
+    let mut state = setup(&root)?;
+    let ctx = Context::default();
+    let previous = Workspace::capture(&state).unwrap();
+    let local = root.join("lost");
+    fs::create_dir(&local)?;
+    let original = local.join("note.txt");
+    fs::write(&original, "local placeholder")?;
+    let mut lost = Mount::fixture(local.clone(), previous.clone(), Some(123));
+    lost.target = Target { destination: "dev@::1".into(), path: "/dir with spaces:folder".into() };
+    state.remote.mounted = Some(lost);
+    state.open_folder(&local);
+    let tab = state.open_file(&original).unwrap();
+    state.remote.path = "/different".into();
+    state.overlay_query = "other@fixture.invalid".into();
+    poll(&mut state, &ctx);
+    assert!(state.remote.pending.is_none());
+    let (retry, target, captured) = reconnect::prepare(&state, &ctx).unwrap();
+    assert_eq!(target.source().unwrap(), "dev@[::1]:/dir with spaces:folder");
+    assert_eq!(captured, previous);
+
+    let (tx, rx) = mpsc::channel();
+    state.remote.pending = Some(Pending { rx, retry: Some(retry) });
+    assert!(reconnect::prepare(&state, &ctx).is_err());
+    assert!(disconnect(&mut state).is_err());
+    let mut fresh = Mount::fixture(root.join("fresh"), captured, None);
+    fresh.target = target;
+    assert!(tx.send(Ok(fresh)).is_ok());
+    let input =
+        egui::RawInput { events: vec![egui::Event::Text("draft ".into())], ..Default::default() };
+    let _ = ctx.run(input, |ctx| poll(&mut state, ctx));
+    assert!(state.remote.pending.is_some());
+    state.active_doc_mut().unwrap().insert_text("draft ");
+    let _ = ctx.run(Default::default(), |ctx| poll(&mut state, ctx));
+    assert!(state.status_toast.as_ref().unwrap().message.contains("Save As"));
+    assert_eq!(state.workspace_root.as_ref(), Some(&local));
+    assert_eq!(state.active_tab, Some(tab));
+    assert!(state.has_dirty_tabs());
+    assert!(reconnect::prepare(&state, &ctx).is_err());
+    assert!(!state.save_tab_inner(tab, false));
+    assert_eq!(fs::read_to_string(&original)?, "local placeholder");
+
+    let rescued = root.join("rescued.txt");
+    assert!(state.save_tab_as(tab, rescued.clone()));
+    assert_eq!(fs::read_to_string(&rescued)?, "draft local placeholder");
+    let (retry, _, _) = reconnect::prepare(&state, &ctx).unwrap();
+    let (tx, rx) = mpsc::channel();
+    state.remote.pending = Some(Pending { rx, retry: Some(retry) });
+    assert!(tx.send(Err("connection refused".into())).is_ok());
+    poll(&mut state, &ctx);
+    poll(&mut state, &ctx);
+    assert_eq!(state.status_toast.as_ref().unwrap().message, "connection refused");
+    assert!(state.remote.pending.is_none() && state.remote.is_mounted());
+    assert!(state.remote.check_write(&original).is_err());
+    assert!(reconnect::prepare(&state, &ctx).is_ok());
+    disconnect(&mut state).unwrap();
+    assert_eq!(Workspace::capture(&state).unwrap(), previous);
+    assert_eq!(state.active_doc().unwrap().path.as_ref(), Some(&rescued));
+    assert!(!state.save_tab_as(tab, local.join("stale.txt")));
+    assert!(!local.join("stale.txt").exists());
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn reconnect_rejects_a_workspace_switch_even_if_the_same_folder_is_reopened() -> anyhow::Result<()>
+{
+    let tmp = tempfile::tempdir()?;
+    let root = tmp.path().canonicalize()?;
+    let mut state = setup(&root)?;
+    let ctx = Context::default();
+    let local = root.join("lost");
+    fs::create_dir(&local)?;
+    state.remote.mounted =
+        Some(Mount::fixture(local.clone(), Workspace::capture(&state).unwrap(), Some(123)));
+    state.open_folder(&local);
+    let (retry, _, previous) = reconnect::prepare(&state, &ctx).unwrap();
+    state.open_folder(&root.join("web"));
+    assert!(reconnect::prepare(&state, &ctx).is_err());
+    state.open_folder(&local);
+    let fresh = Mount::fixture(root.join("fresh"), previous, None);
+    let error = retry.finish(&mut state, &ctx, fresh).unwrap_err();
+    assert!(error.contains("workspace changed"), "{error}");
+    assert_eq!(state.remote.mounted.as_ref().unwrap().local, local);
+    assert_eq!(state.workspace_root.as_ref(), Some(&local));
     Ok(())
 }
 
@@ -238,7 +331,10 @@ fn live_sshfs_round_trip_when_requested() -> anyhow::Result<()> {
     assert!(server.is_file() && !server.is_symlink());
     let original = fs::read_to_string(&server)?;
     assert!(matches!(original.as_str(), "original" | "original\n"));
-    let spec = source("vsrfixture@vsr-loopback", folder.to_str().unwrap()).unwrap();
+    let target = Target {
+        destination: "vsrfixture@vsr-loopback".into(),
+        path: folder.to_str().unwrap().into(),
+    };
 
     let tmp = tempfile::tempdir()?;
     let root = tmp.path().canonicalize()?;
@@ -248,7 +344,7 @@ fn live_sshfs_round_trip_when_requested() -> anyhow::Result<()> {
     let ctx = Context::default();
     let message = |s: &VsrAppState| s.status_toast.as_ref().map(|t| t.message.clone());
     let connect = |state: &mut VsrAppState| {
-        begin(state, spec.clone()).unwrap();
+        begin(state, target.clone()).unwrap();
         let start = Instant::now();
         while state.remote.pending.is_some() {
             assert!(start.elapsed() < Duration::from_secs(35), "SSHFS timeout");
@@ -288,6 +384,18 @@ fn live_sshfs_round_trip_when_requested() -> anyhow::Result<()> {
     // Even a privileged test runner must refuse Save As into the empty
     // underlying directory, while preserving a local escape path.
     let local = connect(&mut state);
+    state.open_diff_tab(
+        local.join("note.txt"),
+        "note.txt".into(),
+        false,
+        vsr_git::FileDiff {
+            path: "note.txt".into(),
+            staged: false,
+            raw: String::new(),
+            hunks: vec![],
+        },
+    );
+    let clean = state.active_tab.unwrap();
     let id = state.open_file(&local.join("note.txt")).unwrap();
     state.active_doc_mut().unwrap().insert_text("rescued ");
     let start = Instant::now();
@@ -309,10 +417,69 @@ fn live_sshfs_round_trip_when_requested() -> anyhow::Result<()> {
     assert!(state.has_dirty_tabs());
     assert!(fs::read_dir(&local)?.next().is_none());
     assert!(disconnect(&mut state).is_err());
+    assert!(reconnect::prepare(&state, &ctx).is_err());
+    poll(&mut state, &ctx);
+    assert!(state.remote.pending.is_none());
     let rescued = root.join("rescued.txt");
     assert!(state.save_tab_as(id, rescued.clone()));
     assert_eq!(fs::read_to_string(&rescued)?, format!("rescued {original}"));
+
+    crate::fonts::install_fonts(&ctx, None);
+    ctx.style_mut(|style| style.animation_time = 0.);
+    crate::actions::open_overlay(&mut state, Overlay::RemoteSsh);
+    let mut frame = |events| {
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(600., 620.))),
+            events,
+            ..Default::default()
+        };
+        ctx.run(input, |ctx| show(&mut state, ctx))
+    };
+    frame(vec![]);
+    frame(vec![]);
+    let output = frame(vec![]);
+    let pos = output
+        .shapes
+        .iter()
+        .find_map(|s| {
+            let egui::Shape::Text(text) = &s.shape else { return None };
+            let center = text.visual_bounding_rect().center();
+            (text.galley.text() == "Reconnect" && s.clip_rect.contains(center)).then_some(center)
+        })
+        .expect("visible reconnect button");
+    for pressed in [true, false] {
+        frame(vec![
+            egui::Event::PointerMoved(pos),
+            egui::Event::PointerButton {
+                pos,
+                pressed,
+                button: egui::PointerButton::Primary,
+                modifiers: egui::Modifiers::NONE,
+            },
+        ]);
+    }
+    assert!(state.remote.pending.is_some(), "{:?}", message(&state));
+    assert_eq!(state.workspace_root.as_ref(), Some(&local));
+    assert!(state.remote.check_write(&local.join("note.txt")).is_err());
+    assert!(state.tabs.iter().any(|t| t.id == clean));
+    let start = Instant::now();
+    while state.remote.pending.is_some() {
+        assert!(start.elapsed() < Duration::from_secs(35), "Reconnect timeout");
+        poll(&mut state, &ctx);
+        std::thread::sleep(Duration::from_millis(15));
+    }
+    let fresh = state.workspace_root.clone().unwrap();
+    assert_ne!(fresh, local, "{:?}", message(&state));
+    assert!(!state.hot_exit_enabled && state.session_lock.is_none());
+    assert_eq!(state.remote.mounted.as_ref().unwrap().previous, before);
+    assert!(!state.tabs.iter().any(|t| t.id == clean));
+    assert_eq!(state.active_doc().unwrap().path.as_ref(), Some(&rescued));
+    assert!(!state.save_tab_as(id, local.join("stale.txt")));
+    assert!(!local.exists());
+    assert!(state.open_file(&fresh.join("note.txt")).is_some());
+    assert_eq!(state.active_doc().unwrap().buffer.text(), original);
     disconnect(&mut state).unwrap();
+    assert!(!fresh.exists());
     assert_eq!(Workspace::capture(&state).unwrap(), before);
     assert_eq!(fs::read_to_string(&server)?, original);
     assert_eq!(folder.metadata()?.mode(), mode);

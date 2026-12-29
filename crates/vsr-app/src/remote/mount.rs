@@ -1,17 +1,18 @@
 //! Linux SSHFS mounts. Avoid probing a remote server to check local mount identity.
-use super::Workspace;
+use super::{Target, Workspace};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
 pub(super) struct Mount {
     pub(super) local: PathBuf,
     pub(super) previous: Workspace,
+    pub(super) target: Target,
     id: Option<u64>,
 }
 
 const OCCUPIED: &str = "The SSHFS mount point is occupied by another filesystem.";
 const LOST: &str =
-    "SSHFS is no longer mounted here. Save a copy outside the remote folder before disconnecting.";
+    "SSHFS is no longer mounted here. Use Save As outside the remote folder, then open Remote - SSH to reconnect.";
 
 fn mount_id(path: &Path) -> Result<Option<u64>, String> {
     if !cfg!(target_os = "linux") {
@@ -98,7 +99,8 @@ fn confirm_mount(
 }
 
 impl Mount {
-    pub(super) fn connect(source: String, previous: Workspace) -> Result<Self, String> {
+    pub(super) fn connect(target: Target, previous: Workspace) -> Result<Self, String> {
+        let source = target.source()?;
         previous.validate()?;
         let local = std::env::temp_dir().canonicalize().map_err(|e| e.to_string())?.join(format!(
             "vsrustium-sshfs-{}-{}",
@@ -114,7 +116,7 @@ impl Mount {
             builder
         };
         builder.create(&local).map_err(|e| e.to_string())?;
-        let mut mount = Self { local, previous, id: None };
+        let mut mount = Self { local, previous, target, id: None };
         // Refuse to start if this process cannot validate the result.
         if mount_id(&mount.local)?.is_some() {
             return Err("SSHFS mount point is already occupied.".into());
@@ -158,10 +160,20 @@ impl Mount {
     }
 
     pub(super) fn ensure_attached(&self) -> Result<(), String> {
-        if self.id.is_none() || mount_id(&self.local)? != self.id {
+        if self.lost()? {
             return Err(LOST.into());
         }
         Ok(())
+    }
+
+    // A replacement or unreadable mount table is not evidence of a detach.
+    pub(super) fn lost(&self) -> Result<bool, String> {
+        let id = self.id.ok_or(LOST)?;
+        match mount_id(&self.local)? {
+            None => Ok(true),
+            Some(current) if id == current => Ok(false),
+            Some(_) => Err(OCCUPIED.into()),
+        }
     }
 
     pub(super) fn unmount(&mut self) -> Result<(), String> {
@@ -189,7 +201,8 @@ impl Mount {
 
     #[cfg(test)]
     pub(super) fn fixture(local: PathBuf, previous: Workspace, id: Option<u64>) -> Self {
-        Self { local, previous, id }
+        let target = Target { destination: "user@fixture.invalid".into(), path: "/project".into() };
+        Self { local, previous, target, id }
     }
 }
 

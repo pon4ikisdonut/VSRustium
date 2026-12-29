@@ -1,12 +1,13 @@
 //! Interactive OpenSSH terminals and temporary, Linux-only SSHFS workspaces.
 mod mount;
+mod reconnect;
 #[cfg(test)]
 mod session_tests;
 mod workspace;
 
 use egui::{Context, Key};
 use mount::Mount;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 use vsr_core::NotificationLevel;
 use vsr_terminal::TerminalSpawnOptions;
@@ -45,100 +46,148 @@ fn ssh_options(destination: &str, program: &Path) -> Option<TerminalSpawnOptions
     )
 }
 
+enum Action {
+    Close,
+    Terminal,
+    Mount,
+    Reconnect,
+    Disconnect,
+}
+
+fn controls(state: &mut VsrAppState, ui: &mut egui::Ui) -> Option<Action> {
+    ui.heading("Remote - SSH");
+    ui.label("Enter user@host to open a terminal on the remote host.");
+    let input = ui.add(
+        egui::TextEdit::singleline(&mut state.overlay_query)
+            .desired_width(f32::INFINITY)
+            .hint_text("user@host"),
+    );
+    if std::mem::take(&mut state.overlay_focus_requested) {
+        input.request_focus();
+    }
+    let valid = destination_parts(&state.overlay_query).is_some();
+    if !valid && !state.overlay_query.is_empty() {
+        ui.colored_label(ui.visuals().error_fg_color, "Enter user@host without SSH options.");
+    }
+    ui.label("Use an OpenSSH host alias for custom ports or identity files.");
+    let mut action = None;
+    ui.horizontal_wrapped(|ui| {
+        let open = ui.add_enabled(valid, egui::Button::new("Open Terminal")).clicked()
+            || (input.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)));
+        if valid && open {
+            action = Some(Action::Terminal);
+        }
+        let close = if state.remote.pending.is_some() { "Close" } else { "Cancel" };
+        if ui.button(close).clicked() {
+            action = Some(Action::Close);
+        }
+    });
+    if !cfg!(target_os = "linux") {
+        return action;
+    }
+    ui.separator();
+    ui.strong("Open Remote Folder (SSHFS)");
+    if state.remote.pending.is_some() {
+        ui.label(if state.remote.is_mounted() {
+            "Reconnecting via SSHFS…"
+        } else {
+            "Mounting via SSHFS…"
+        });
+    } else if let Some(mount) = &state.remote.mounted {
+        if reconnect::controls(state, ui, mount) {
+            action = Some(Action::Reconnect);
+        }
+        if mount.previous.is_empty() && state.workspace_root.as_ref() == Some(&mount.local) {
+            ui.label("Open a local folder before disconnecting.");
+        }
+        if ui.button("Disconnect and close remote tabs").clicked() {
+            action = Some(Action::Disconnect);
+        }
+    } else {
+        ui.label("Only open trusted projects. Tools run locally and saves update remote files. Requires SSHFS, a known host and key authentication.");
+        ui.add(
+            egui::TextEdit::singleline(&mut state.remote.path)
+                .hint_text("/home/user/project")
+                .desired_width(f32::INFINITY),
+        );
+        let valid = source(&state.overlay_query, &state.remote.path).is_some();
+        let ready = Workspace::can_leave(state);
+        if let Err(reason) = ready {
+            ui.label(reason);
+        }
+        if ui
+            .add_enabled(valid && ready.is_ok(), egui::Button::new("Mount and open folder"))
+            .clicked()
+        {
+            action = Some(Action::Mount);
+        }
+    }
+    action
+}
+
 pub(crate) fn show(state: &mut VsrAppState, ctx: &Context) {
-    let mut requested = None;
-    let mut detach = false;
     let modal = egui::Modal::new("remote_ssh_terminal".into()).show(ctx, |ui| {
         ui.set_width((ctx.screen_rect().width() - 70.).clamp(170., 420.));
-        ui.heading("Remote - SSH");
-        ui.label("Enter user@host to open a terminal on the remote host.");
-        let input = ui.add(
-            egui::TextEdit::singleline(&mut state.overlay_query)
-                .desired_width(f32::INFINITY)
-                .hint_text("user@host"),
-        );
-        if std::mem::take(&mut state.overlay_focus_requested) {
-            input.request_focus();
-        }
-        let valid = destination_parts(&state.overlay_query).is_some();
-        if !valid && !state.overlay_query.is_empty() {
-            ui.colored_label(ui.visuals().error_fg_color, "Enter user@host without SSH options.");
-        }
-        ui.label("Use an OpenSSH host alias for custom ports or identity files.");
-        let buttons=ui.horizontal(|ui| {
-            let connect = ui.add_enabled(valid, egui::Button::new("Open Terminal")).clicked()
-                || (input.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)));
-            (valid && connect, ui.button("Cancel").clicked())
-        })
-        .inner;
-        if cfg!(target_os="linux") {
-            ui.separator();
-            ui.strong("Open Remote Folder (SSHFS)");
-            if let Some(mount)=&state.remote.mounted {
-                ui.label(mount.local.display().to_string());
-                if mount.previous.is_empty() && state.workspace_root.as_ref() == Some(&mount.local) {
-                    ui.label("Open a local folder before disconnecting.");
-                }
-                detach=ui.button("Disconnect and close remote tabs").clicked();
-            } else if state.remote.pending.is_some() {
-                ui.label("Mounting via SSHFS…");
-            } else {
-                ui.label("Only open trusted projects. Tools run locally and saves update remote files. Requires SSHFS, a known host and key authentication.");
-                ui.add(egui::TextEdit::singleline(&mut state.remote.path).hint_text("/home/user/project").desired_width(f32::INFINITY));
-                let spec=source(&state.overlay_query,&state.remote.path);
-                let ready = Workspace::can_leave(state);
-                if let Err(reason) = ready {
-                    ui.label(reason);
-                }
-                if ui.add_enabled(spec.is_some() && ready.is_ok(),egui::Button::new("Mount and open folder")).clicked() {
-                    requested=spec;
-                }
-            }
-        }
-        buttons
+        let height = (ctx.screen_rect().height() - 50.).clamp(120., 680.);
+        ui.set_max_height(height);
+        egui::ScrollArea::vertical().max_height(height).show(ui, |ui| controls(state, ui)).inner
     });
-    let close = modal.should_close();
-    let (connect, cancel) = modal.inner;
-    if !close && !cancel && detach {
-        if let Err(err) = disconnect(state) {
-            state.toast(NotificationLevel::Error, err);
-            return;
+    let action = if modal.should_close() { Some(Action::Close) } else { modal.inner };
+    let Some(action) = action else { return };
+    let result = match action {
+        Action::Reconnect => reconnect::begin(state, ctx),
+        Action::Disconnect => disconnect(state),
+        Action::Mount => {
+            let target = Target {
+                destination: state.overlay_query.clone(),
+                path: state.remote.path.clone(),
+            };
+            begin(state, target)
+        }
+        Action::Close | Action::Terminal => Ok(()),
+    };
+    if let Err(err) = result {
+        state.toast(NotificationLevel::Error, err);
+        return;
+    }
+    ctx.memory_mut(|m| m.stop_text_input());
+    state.overlay = Overlay::None;
+    let destination = std::mem::take(&mut state.overlay_query);
+    if matches!(action, Action::Terminal) {
+        if let Some(options) =
+            vsr_lsp::find_in_path("ssh").and_then(|path| ssh_options(&destination, &path))
+        {
+            state.start_terminal(options, Some(format!("SSH: {destination}")));
+        } else {
+            state.toast(NotificationLevel::Error, "Cannot find ssh in an absolute PATH directory.");
         }
     }
-    let mounting = requested.is_some();
-    if !close && !cancel {
-        if let Some(spec) = requested {
-            if let Err(error) = begin(state, spec) {
-                state.toast(NotificationLevel::Error, error);
-                return;
-            }
-            ctx.request_repaint();
-        }
-    }
-    if close || cancel || connect || mounting || detach {
-        ctx.memory_mut(|m| m.stop_text_input());
-        state.overlay = Overlay::None;
-        let destination = std::mem::take(&mut state.overlay_query);
-        if connect && !close && !cancel {
-            if let Some(options) =
-                vsr_lsp::find_in_path("ssh").and_then(|path| ssh_options(&destination, &path))
-            {
-                state.start_terminal(options, Some(format!("SSH: {destination}")));
-            } else {
-                state.toast(
-                    NotificationLevel::Error,
-                    "Cannot find ssh in an absolute PATH directory.",
-                );
-            }
-        }
-    }
+    ctx.request_repaint();
 }
 
 #[derive(Default)]
 pub(crate) struct Session {
     path: String,
-    pending: Option<Receiver<Result<Mount, String>>>,
+    pending: Option<Pending>,
     mounted: Option<Mount>,
+    retired: Vec<PathBuf>,
+}
+
+struct Pending {
+    rx: Receiver<Result<Mount, String>>,
+    retry: Option<reconnect::Retry>,
+}
+
+#[derive(Clone, PartialEq, Eq)]
+struct Target {
+    destination: String,
+    path: String,
+}
+
+impl Target {
+    fn source(&self) -> Result<String, String> {
+        source(&self.destination, &self.path).ok_or_else(|| "Invalid SSHFS destination.".into())
+    }
 }
 
 fn source(dest: &str, path: &str) -> Option<String> {
@@ -160,9 +209,13 @@ impl Session {
 
     pub(crate) fn contains_path(&self, path: &Path) -> bool {
         self.mounted.as_ref().is_some_and(|mount| path.starts_with(&mount.local))
+            || self.retired.iter().any(|root| path.starts_with(root))
     }
 
     pub(crate) fn check_write(&self, path: &Path) -> Result<(), String> {
+        if self.retired.iter().any(|root| path.starts_with(root)) {
+            return Err("This SSHFS path expired. Save As outside the old mount folder.".into());
+        }
         if let Some(mount) = &self.mounted {
             if path.starts_with(&mount.local) {
                 mount.ensure_attached()?;
@@ -172,17 +225,27 @@ impl Session {
     }
 }
 
-fn begin(state: &mut VsrAppState, spec: String) -> Result<(), String> {
+fn begin(state: &mut VsrAppState, target: Target) -> Result<(), String> {
     if state.remote.pending.is_some() || state.remote.is_mounted() {
         return Err("Disconnect the current SSHFS session first.".into());
     }
     let previous = Workspace::capture(state)?;
-    let (tx, rx) = mpsc::channel();
-    state.remote.pending = Some(rx);
-    state.runtime.spawn_blocking(move || {
-        let _ = tx.send(Mount::connect(spec, previous));
-    });
+    target.source()?;
+    launch(state, target, previous, None);
     Ok(())
+}
+
+fn launch(
+    state: &mut VsrAppState,
+    target: Target,
+    previous: Workspace,
+    retry: Option<reconnect::Retry>,
+) {
+    let (tx, rx) = mpsc::channel();
+    state.remote.pending = Some(Pending { rx, retry });
+    state.runtime.spawn_blocking(move || {
+        let _ = tx.send(Mount::connect(target, previous));
+    });
 }
 
 fn attach(state: &mut VsrAppState, mount: Mount) -> Result<(), String> {
@@ -210,10 +273,29 @@ fn attach(state: &mut VsrAppState, mount: Mount) -> Result<(), String> {
 }
 
 pub(crate) fn poll(state: &mut VsrAppState, ctx: &Context) {
-    let Some(rx) = &state.remote.pending else {
+    let Some(pending) = &state.remote.pending else {
         return;
     };
-    let result = match rx.try_recv() {
+    // Poll runs before editor input. Let the original tab receive any edits
+    // in this frame, then recheck for drafts before replacing the workspace.
+    if pending.retry.is_some()
+        && ctx.input(|i| {
+            i.events.iter().any(|e| {
+                matches!(
+                    e,
+                    egui::Event::Text(_)
+                        | egui::Event::Paste(_)
+                        | egui::Event::Cut
+                        | egui::Event::Ime(_)
+                        | egui::Event::Key { pressed: true, .. }
+                )
+            })
+        })
+    {
+        ctx.request_repaint();
+        return;
+    }
+    let result = match pending.rx.try_recv() {
         Ok(result) => result,
         Err(TryRecvError::Empty) => {
             ctx.request_repaint_after(std::time::Duration::from_millis(150));
@@ -221,13 +303,19 @@ pub(crate) fn poll(state: &mut VsrAppState, ctx: &Context) {
         }
         Err(TryRecvError::Disconnected) => Err("SSHFS worker exited".into()),
     };
-    state.remote.pending = None;
-    if let Err(err) = result.and_then(|mount| attach(state, mount)) {
+    let retry = state.remote.pending.take().and_then(|pending| pending.retry);
+    if let Err(err) = result.and_then(|mount| match retry {
+        Some(retry) => retry.finish(state, ctx, mount),
+        None => attach(state, mount),
+    }) {
         state.toast(NotificationLevel::Error, err);
     }
 }
 
 fn disconnect(state: &mut VsrAppState) -> Result<(), String> {
+    if state.remote.pending.is_some() {
+        return Err("Wait for the current SSHFS connection attempt.".into());
+    }
     let Some(mount) = &state.remote.mounted else { return Ok(()) };
     let local = mount.local.clone();
     if state.has_dirty_tabs() {
@@ -247,18 +335,11 @@ fn disconnect(state: &mut VsrAppState) -> Result<(), String> {
     {
         return Err("Save the workspace and open a local folder before disconnecting.".into());
     }
-    let ids: Vec<_> = state
-        .tabs
-        .iter()
-        .filter(|t| t.file_path().is_some_and(|p| p.starts_with(&local)))
-        .map(|t| t.id)
-        .collect();
-    for id in ids {
-        state.close_tab(id);
-    }
+    state.close_remote_tabs(&local);
     if let Some(mount) = &mut state.remote.mounted {
         mount.unmount()?;
     }
+    state.remote.retired.push(local);
     state.remote.mounted = None;
     // The desktop loop reacquires the local recovery lock before enabling
     // Hot Exit. Never reuse a stale preference or claim another window's lock.

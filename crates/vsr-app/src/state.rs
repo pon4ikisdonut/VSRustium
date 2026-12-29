@@ -2163,6 +2163,25 @@ impl VsrAppState {
         }
     }
 
+    /// SSHFS mount paths are temporary. Never reopen an editor against the
+    /// local directory or a different mount that took its place.
+    pub(crate) fn close_remote_tabs(&mut self, root: &Path) {
+        let ids = self
+            .tabs
+            .iter()
+            .filter(|t| !t.is_dirty() && t.file_path().is_some_and(|p| p.starts_with(root)))
+            .map(|t| t.id)
+            .collect::<Vec<_>>();
+        // A large remote session must not evict local entries from the
+        // bounded Reopen Closed Editor history.
+        let mut history = std::mem::take(&mut self.closed_files);
+        history.retain(|(file, ..)| !file.starts_with(root));
+        for id in ids {
+            self.close_tab(id);
+        }
+        self.closed_files = history;
+    }
+
     /// Restore the last closed file from disk, skipping stale history entries.
     pub fn reopen_closed_file(&mut self) {
         while let Some((path, pos, pinned)) = self.closed_files.pop() {
