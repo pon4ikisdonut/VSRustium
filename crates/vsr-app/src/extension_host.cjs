@@ -11,29 +11,69 @@ const calls = new AsyncLocalStorage();
 let extension, titles, previous;
 
 class Position {
-  constructor(line, character) { Object.assign(this, {line, character}); }
+  constructor(line, character) {
+    if (!Number.isSafeInteger(line) || !Number.isSafeInteger(character) || line < 0 || character < 0)
+      throw RangeError('Invalid position');
+    Object.assign(this, {line, character});
+  }
   isBefore(p) { return this.line < p.line || (this.line === p.line && this.character < p.character); }
   isEqual(p) { return this.line === p.line && this.character === p.character; }
+  isBeforeOrEqual(p) { return this.isBefore(p) || this.isEqual(p); }
+  isAfter(p) { return !this.isBeforeOrEqual(p); }
+  isAfterOrEqual(p) { return !this.isBefore(p); }
+  compareTo(p) { return this.isEqual(p) ? 0 : this.isBefore(p) ? -1 : 1; }
+  with(line = this.line, character = this.character) {
+    if (typeof line === 'object') ({line = this.line, character = this.character} = line);
+    return this.line === line && this.character === character ? this : new Position(line, character);
+  }
+  translate(line = 0, character = 0) {
+    if (typeof line === 'object') ({lineDelta:line = 0, characterDelta:character = 0} = line);
+    if (!Number.isSafeInteger(line) || !Number.isSafeInteger(character)) throw TypeError('Invalid position delta');
+    return this.with(this.line + line, this.character + character);
+  }
+}
+function asPosition(value) {
+  return value instanceof Position ? value : new Position(value?.line, value?.character);
 }
 class Range {
   constructor(a, b, c, d) {
-    const start = typeof a === 'number' ? new Position(a, b) : a;
-    const end = typeof a === 'number' ? new Position(c, d) : b;
-    const reverse = Position.prototype.isBefore.call(end, start);
+    const start = typeof a === 'number' ? new Position(a, b) : asPosition(a);
+    const end = typeof a === 'number' ? new Position(c, d) : asPosition(b);
+    const reverse = end.isBefore(start);
     this.start = reverse ? end : start;
     this.end = reverse ? start : end;
   }
-  get isEmpty() { return Position.prototype.isEqual.call(this.start, this.end); }
+  get isEmpty() { return this.start.isEqual(this.end); }
   get isSingleLine() { return this.start.line === this.end.line; }
+  isEqual(range) { return this.start.isEqual(range.start) && this.end.isEqual(range.end); }
+  contains(value) {
+    const inside = p => Number.isSafeInteger(p?.line) && Number.isSafeInteger(p?.character)
+      && this.start.isBeforeOrEqual(p) && this.end.isAfterOrEqual(p);
+    return value?.start ? inside(value.start) && inside(value.end) : inside(value);
+  }
+  with(start = this.start, end = this.end) {
+    if (start.line === undefined) ({start = this.start, end = this.end} = start);
+    return this.start.isEqual(start) && this.end.isEqual(end) ? this : new Range(start, end);
+  }
+  intersection(range) {
+    const start = this.start.isAfter(range.start) ? this.start : range.start;
+    const end = this.end.isBefore(range.end) ? this.end : range.end;
+    return end.isBefore(start) ? undefined : new Range(start, end);
+  }
+  union(range) {
+    if (this.contains(range)) return this;
+    if (range.contains(this)) return range;
+    return this.start.isBefore(range.start) ? new Range(this.start, range.end) : new Range(range.start, this.end);
+  }
 }
 class Selection extends Range {
   constructor(a, b, c, d) {
-    const anchor = typeof a === 'number' ? new Position(a, b) : a;
-    const active = typeof a === 'number' ? new Position(c, d) : b;
+    const anchor = typeof a === 'number' ? new Position(a, b) : asPosition(a);
+    const active = typeof a === 'number' ? new Position(c, d) : asPosition(b);
     super(anchor, active);
     Object.assign(this, {anchor, active});
   }
-  get isReversed() { return Position.prototype.isBefore.call(this.active, this.anchor); }
+  get isReversed() { return this.active.isBefore(this.anchor); }
 }
 class Disposable {
   constructor(release) { this.release = release; }
@@ -321,6 +361,22 @@ const trees = installTrees(api);
 const load = Module._load;
 Module._load = function(id, ...args) { return id === 'vscode' ? api : load.call(this, id, ...args); };
 
+function wordPattern(regex) {
+  // Generic VS Code separators: whitespace and ASCII punctuation except
+  // underscore. Decimal numbers can also include a minus and a suffix.
+  if (regex === undefined) return /-?\d*\.\d\w*|[^\s!-/:-@\[-^\x60{-~]+/gu;
+  if (!(regex instanceof RegExp)) throw TypeError('Expected a word RegExp');
+  const {source, flags} = regex;
+  // One fixed sequence of literals or character classes with at most
+  // one trailing repetition. No groups, assertions or backreferences.
+  const simple = /^(?:\[(?:\\.|[^\]\\])*\]|\\(?:[pP]\{\w+(?:=\w+)?\}|[dDsSwW]|[^\w])|[^\[\]\\()|+*?{}^$])+[+*]?$/u;
+  if (source.length > 256 || !simple.test(source) || /[vy]/.test(flags))
+    throw Error('Unsupported word RegExp: use literals or character classes and one optional trailing + or *');
+  const pattern = new RegExp(source, flags.includes('g') ? flags : flags + 'g');
+  if (pattern.test('')) throw Error('Word RegExp must not match an empty string');
+  return pattern;
+}
+
 function snapshot(doc) {
   if (!doc) return;
   const maxBytes = 2 * 1024 * 1024;
@@ -347,7 +403,26 @@ function snapshot(doc) {
     const end = starts[line + 1] - 1;
     return text[end] === '\n' && text[end - 1] === '\r' ? end - 1 : end;
   }
-  function offsetAt(p) {
+  function validatePosition(p) {
+    if (!Number.isSafeInteger(p?.line) || !Number.isSafeInteger(p?.character))
+      throw TypeError('Invalid position');
+    if (p.line < 0) return new Position(0, 0);
+    const line = Math.min(p.line, starts.length - 1);
+    const length = lineEnd(line) - starts[line];
+    const character = line === p.line ? Math.max(0, Math.min(p.character, length)) : length;
+    return p instanceof Position && character === p.character && line === p.line ? p : new Position(line, character);
+  }
+  function validateRange(range) {
+    const start = validatePosition(range?.start), end = validatePosition(range?.end);
+    return range instanceof Range && start === range.start && end === range.end ? range : new Range(start, end);
+  }
+  function offsetAt(position) {
+    const p = validatePosition(position);
+    return starts[p.line] + p.character;
+  }
+  // Keep the existing stricter validation for edits. An invalid target
+  // line must never silently become an insertion at the end of the file.
+  function editOffset(p) {
     if (!Number.isInteger(p.line) || !Number.isInteger(p.character) || p.line < 0 || p.line >= starts.length || p.character < 0) throw Error('Invalid position');
     return Math.min(starts[p.line] + p.character, lineEnd(p.line));
   }
@@ -372,6 +447,24 @@ function snapshot(doc) {
       isEmptyOrWhitespace:first === content.length,
       rangeIncludingLineBreak:line + 1 < starts.length ? new Range(line, 0, line + 1, 0) : range
     };
+  }
+  function getWordRangeAtPosition(position, regex) {
+    const {line, character} = validatePosition(position);
+    const pattern = wordPattern(regex);
+    const end = lineEnd(line);
+    // Never return a truncated match from a partial slice of a long line.
+    if (end - starts[line] > 8192) return undefined;
+    const content = text.slice(starts[line], end);
+    for (let match; (match = pattern.exec(content));) {
+      if (!match[0].length) throw Error('Word RegExp must not match an empty string');
+      if (match.index > character) break;
+      if (pattern.lastIndex < character) continue;
+      // Even a non-Unicode pattern must not produce half a surrogate pair.
+      if (/[\udc00-\udfff]/.test(content[match.index]) || /[\udc00-\udfff]/.test(content[pattern.lastIndex]))
+        return undefined;
+      return new Range(line, match.index, line, pattern.lastIndex);
+    }
+    return undefined;
   }
   // Rust cursor indices count Unicode scalar values, including both CR and LF.
   function cursor(chars) {
@@ -398,8 +491,12 @@ function snapshot(doc) {
     fileName:doc.path || '', uri:doc.path ? Uri.file(doc.path) : undefined, isUntitled:!doc.path,
     languageId:doc.language, version:doc.version, isDirty:!!doc.dirty,
     eol:doc.eol === '\r\n' ? EndOfLine.CRLF : EndOfLine.LF,
-    lineCount:starts.length, lineAt, offsetAt, positionAt,
-    getText:r => r ? text.slice(offsetAt(r.start), offsetAt(r.end)) : text
+    lineCount:starts.length, lineAt, offsetAt, positionAt, validatePosition, validateRange, getWordRangeAtPosition,
+    getText(range) {
+      if (!range) return text;
+      const {start, end} = validateRange(range);
+      return text.slice(offsetAt(start), offsetAt(end));
+    }
   };
   return {
     selection:selections[0], selections, document,
@@ -413,7 +510,7 @@ function snapshot(doc) {
         if (!open) throw Error('Edit builder expired');
         try {
           const range = target.start ? target : new Range(target, target);
-          const a = offsetAt(range.start), b = offsetAt(range.end), s = String(value);
+          const a = editOffset(range.start), b = editOffset(range.end), s = String(value);
           bytes += Buffer.byteLength(s);
           if (bytes > maxBytes) throw Error('Extension edit exceeds 2 MiB');
           if (command) {
@@ -428,7 +525,7 @@ function snapshot(doc) {
           throw error;
         }
       };
-      try { result = fn({replace, delete:r => replace(r, ''), insert:(p,s) => replace(new Range(p,p), s)}); }
+      try { result = fn({replace, delete:r => replace(r, ''), insert:(p,s) => replace({start:p,end:p}, s)}); }
       finally { open = false; }
       if (result?.then) await result;
       if (invalid) throw invalid;

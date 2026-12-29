@@ -36,6 +36,52 @@ fn activate(state: &mut VsrAppState, ctx: &egui::Context, root: &Path) -> Result
 }
 
 #[test]
+fn host_word_ranges_live_node_validates_and_replaces_words_in_one_undo() -> Result<()> {
+    if !with_node() {
+        return Ok(());
+    }
+    let tmp = tempfile::tempdir()?;
+    let ctx = egui::Context::default();
+    let mut state = isolated(tmp.path())?;
+    let input = "🚀 alpha_beta.foo  -12.5ms\r\n\rтест-два\u{2028}🦀\nend";
+    let path = tmp.path().join("words.txt");
+    fs::write(&path, input)?;
+    state.open_file(&path).expect("editor");
+    let doc = state.active_doc_mut().unwrap();
+    doc.cursors = vec![Cursor::collapsed(12), Cursor::collapsed(35), Cursor::collapsed(40)];
+    let before = doc.cursors.clone();
+    assert_eq!(selections(doc)?, [(13, 13), (36, 36), (42, 42)]);
+    activate(&mut state, &ctx, tmp.path())?;
+    host::registered(&mut state, "selection.rangeChecks")?;
+    wait(&mut state, &ctx);
+    assert_eq!(state.status_toast.as_ref().unwrap().message, "Word range checks passed");
+    assert_eq!(state.active_doc().unwrap().history.undo_len(), 0);
+    host::registered(&mut state, "selection.words")?;
+    wait(&mut state, &ctx);
+    assert_eq!(state.status_toast.as_ref().unwrap().message, "Words: 3");
+    let doc = state.active_doc_mut().unwrap();
+    assert_eq!(doc.buffer.text(), "🚀 ALPHA_BETA.foo  -12.5ms\r\n\rтест-ДВА\u{2028}🦀\nEND");
+    assert_eq!(doc.history.undo_len(), 1);
+    assert!(doc.undo());
+    assert_eq!(doc.buffer.text(), input);
+    assert_eq!(doc.cursors, before);
+    assert_eq!(fs::read_to_string(path)?, input);
+
+    for (length, expected) in [(0, "Words: 0"), (8192, "Words: 1"), (8193, "Words: 0")] {
+        state.new_untitled_tab();
+        let doc = state.active_doc_mut().unwrap();
+        doc.buffer = TextBuffer::from_text(&"x".repeat(length));
+        host::registered(&mut state, "selection.words")?;
+        wait(&mut state, &ctx);
+        assert_eq!(state.status_toast.as_ref().unwrap().message, expected);
+        if length != 8192 {
+            assert!(!state.active_doc().unwrap().is_dirty());
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn host_selections_exact_offsets_limit_and_activation_scope() -> Result<()> {
     let tmp = tempfile::tempdir()?;
     let mut state = example(tmp.path())?;
