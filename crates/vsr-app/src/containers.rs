@@ -1,6 +1,7 @@
 //! Explicit project-scoped Dev Container operations. Workspace files stay on the host.
 mod commands;
 pub(crate) mod debug;
+mod git_status;
 mod inventory;
 pub(crate) mod language;
 #[cfg(all(test, target_os = "linux"))]
@@ -220,6 +221,7 @@ enum Reply {
     Config(Option<Config>),
     Listed(Vec<Container>, Option<Action>),
     Ports(Box<ports::Report>),
+    Git(Box<git_status::Panel>),
 }
 type ResultRx = oneshot::Receiver<Result<Reply, String>>;
 
@@ -230,6 +232,7 @@ struct Dialog {
     trust: bool,
     list: Option<Vec<Container>>,
     ports: Option<Box<ports::Report>>,
+    git: Option<Box<git_status::Panel>>,
     selected: Option<String>,
     confirm: Option<Action>,
     language_review: Option<language::Launch>,
@@ -239,6 +242,7 @@ struct Dialog {
 
 impl Dialog {
     fn reset(&mut self) {
+        self.git = None;
         self.language_review = None;
         self.trust = false;
         self.job = None;
@@ -271,6 +275,7 @@ impl Dialog {
         };
         self.confirm = None;
         self.ports = None;
+        self.git = None;
         self.language_review = None;
         self.error = None;
         let (mut tx, rx) = oneshot::channel();
@@ -309,6 +314,7 @@ impl Dialog {
             self.selected = None;
         }
         self.ports = None;
+        self.git = None;
         self.list = Some(list);
     }
 
@@ -329,6 +335,7 @@ impl Dialog {
             }
             Ok(Reply::Config(config)) => self.config = config,
             Ok(Reply::Ports(report)) => self.receive_ports(state, ctx, report),
+            Ok(Reply::Git(panel)) => self.receive_git(state, root, panel),
             Ok(Reply::Listed(list, action))
                 if self.trust && state.active_root().is_some_and(|r| r == root) =>
             {
@@ -434,6 +441,7 @@ enum Intent {
     Reload,
     Refresh,
     Ports(Option<usize>),
+    Git(git_status::Step),
     Local,
     HostLanguage,
     Language(Box<language::Launch>),
@@ -444,7 +452,8 @@ impl Dialog {
     fn controls(&mut self, ui: &mut Ui, state: &VsrAppState, root: &Path) -> Intent {
         let mut intent = Intent::None;
         let route = state.container_shell.as_ref().filter(|r| r.root == root);
-        let path = commands::native(root).display().to_string();
+        let path =
+            crate::ui::review::text(&commands::native(root).display().to_string()).into_owned();
         ui.add(egui::Label::new(&path).truncate()).on_hover_text(&path);
         if self.language_status(ui, state, root) {
             return Intent::HostLanguage;
@@ -521,8 +530,15 @@ impl Dialog {
         ui.separator();
         let intent = self.choices(ui, route, cli_available, busy);
         if !busy && matches!(intent, Intent::None) {
-            self.language_controls(ui, state, root)
+            let git = self.git_controls(ui, state, root);
+            if matches!(git, Intent::None) && self.git.is_none() {
+                self.language_controls(ui, state, root)
+            } else {
+                self.language_review = None;
+                git
+            }
         } else {
+            self.git = None;
             self.language_review = None;
             intent
         }
@@ -569,6 +585,7 @@ impl Dialog {
                             .clicked()
                         {
                             self.ports = None;
+                            self.git = None;
                             self.selected = Some(entry.id.clone());
                             self.confirm = None;
                             self.language_review = None;
@@ -615,6 +632,7 @@ impl Dialog {
                     if matches!(action, Action::Stop | Action::Rebuild) {
                         if ui.button(format!("{}…", action.title())).clicked() {
                             self.ports = None;
+                            self.git = None;
                             self.confirm = Some(action);
                         }
                     } else if ui.button(action.title()).clicked() {
@@ -716,6 +734,7 @@ pub(crate) fn show(state: &mut VsrAppState, ctx: &Context) {
                 }
                 Intent::Refresh => dialog.inspect(state, ctx, &root, None),
                 Intent::Ports(copy) => dialog.inspect_ports(state, ctx, &root, copy),
+                Intent::Git(step) => dialog.inspect_git(state, ctx, &root, step),
                 Intent::Run(action) => dialog.inspect(state, ctx, &root, Some(action)),
                 _ => (),
             }

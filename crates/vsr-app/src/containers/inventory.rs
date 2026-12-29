@@ -112,7 +112,16 @@ pub(super) async fn capture(cmd: Command) -> io::Result<Vec<u8>> {
     capture_limited(cmd, 512 * 1024).await
 }
 
-pub(super) async fn capture_limited(mut cmd: Command, limit: u64) -> io::Result<Vec<u8>> {
+pub(super) async fn capture_limited(cmd: Command, limit: u64) -> io::Result<Vec<u8>> {
+    capture_output(cmd, limit, false).await
+}
+
+/// Git may exit successfully after skipping unreadable directories.
+pub(super) async fn capture_strict(cmd: Command, limit: u64) -> io::Result<Vec<u8>> {
+    capture_output(cmd, limit, true).await
+}
+
+async fn capture_output(mut cmd: Command, limit: u64, strict: bool) -> io::Result<Vec<u8>> {
     let mut child = cmd
         .kill_on_drop(true)
         .stdin(Stdio::null())
@@ -123,6 +132,9 @@ pub(super) async fn capture_limited(mut cmd: Command, limit: u64) -> io::Result<
     let err = child.stderr.take().ok_or_else(|| io::Error::other("No Docker error stream"))?;
     let (stdout, stderr, status) =
         tokio::try_join!(capped(out, limit), capped(err, 16 * 1024), child.wait())?;
+    if strict && (!status.success() || !stderr.is_empty()) {
+        return Err(io::Error::other("Container command failed or reported warnings"));
+    }
     if !status.success() {
         let reason = display(String::from_utf8_lossy(&stderr).trim());
         return Err(io::Error::other(format!("{status} {reason}")));

@@ -5,17 +5,17 @@ use anyhow::{ensure, Context as _, Result};
 use serde_json::json;
 use std::process::{Command, Stdio};
 
-struct Fixture {
-    docker: PathBuf,
-    root: PathBuf,
-    label: String,
-    armed: bool,
+pub(super) struct Fixture {
+    pub(super) docker: PathBuf,
+    pub(super) root: PathBuf,
+    pub(super) label: String,
+    pub(super) armed: bool,
 }
 
 impl Fixture {
     // Match both a unique label supplied in runArgs and the exact temporary
     // folder. Never pass a container name, short ID or wildcard to rm.
-    fn owned(&self) -> Result<Vec<String>> {
+    pub(super) fn owned(&self) -> Result<Vec<String>> {
         let output = Command::new(&self.docker)
             .args(["container", "ls", "--all", "--quiet", "--no-trunc", "--filter"])
             .arg(format!("label={}", self.label))
@@ -29,7 +29,7 @@ impl Fixture {
         Ok(ids)
     }
 
-    fn remove(&self) -> Result<()> {
+    pub(super) fn remove(&self) -> Result<()> {
         for id in self.owned()? {
             let status = Command::new(&self.docker)
                 .args(["container", "rm", "--force", &id])
@@ -40,7 +40,7 @@ impl Fixture {
         Ok(())
     }
 
-    fn run(&self, cli: &Cli, action: Action, id: Option<&str>) -> Result<()> {
+    pub(super) fn run(&self, cli: &Cli, action: Action, id: Option<&str>) -> Result<()> {
         if action != Action::Up {
             ensure!(
                 self.owned()?.as_slice() == [id.context("Missing fixture ID")?],
@@ -63,7 +63,7 @@ impl Fixture {
         Ok(())
     }
 
-    async fn route(&self, config: &Config, expected: &str) -> Result<Route> {
+    pub(super) async fn route(&self, config: &Config, expected: &str) -> Result<Route> {
         let entries = inventory::list(&self.docker, &self.root, &config.path)
             .await
             .map_err(anyhow::Error::msg)?;
