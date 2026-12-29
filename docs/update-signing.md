@@ -77,7 +77,19 @@ The client verifies the detached signature with [ed25519-dalek](https://docs.rs/
 
 Use `vsr-app --verify-update-asset FILE` when checking just the package for the running build. Keep its exact release filename. Put `update-manifest.json` and `update-manifest.json.sig` in the same private directory. The client authenticates the manifest against its compiled key, checks the complete signed target list and requires a newer release. It then checks the named package's OS, architecture, size and SHA-256. A renamed download, a symlink, an altered file or a package for a different build fails verification. The empty development pin rejects this command too.
 
-The result describes the bytes just read. The package type and runtime requirements are advisory. The client has yet to determine installation ownership or check the local system libraries. Neither CLI command extracts, executes or installs the file. Repeat verification before any later use. For release publication, keep the full-directory audit above.
+The result describes the bytes just read. With `--verify-update-asset`, the package type and runtime requirements are advisory. Repeat verification before any later use. For release publication, keep the full-directory audit above.
+
+### Select a local package by channel and runtime on dev
+
+Use `vsr-app --verify-update-package DIRECTORY CHANNEL RUNTIME` to check which package matches a specific installation. Supply the actual runtime separately. Keep the two signed metadata files and the selected download in the same private directory. The client uses its own build OS and CPU. It authenticates the entire catalog before opening the matching package, compares the declared runtime with the signed minimum numerically and checks the package bytes. A missing, ambiguous or incompatible match fails without trying another channel.
+
+| Running build | Example command |
+| --- | --- |
+| Windows x64 | `vsr-app --verify-update-package Downloads portable-zip windows-10` |
+| Linux x86_64 | `vsr-app --verify-update-package Downloads deb glibc-2.36` |
+| macOS Intel or Apple Silicon | `vsr-app --verify-update-package Downloads app-zip macos-11.0` |
+
+Linux also accepts `standalone`, `arch` and `appimage`. Supply a glibc version, independent of the kernel or distribution version. Version components use decimal digits without leading zeros. These checks do not detect the host runtime, a package manager or installation ownership. No verification command extracts, executes or installs a file. The current build rejects all three commands until the maintainer enrolls a reviewed project key.
 
 ## Rotation, revocation and recovery
 

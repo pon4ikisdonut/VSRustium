@@ -27,7 +27,8 @@ The goal is a fast native Rust editor for everyday use with familiar VS Code wor
 - [x] Audit a complete release directory before distribution. [Offline tooling](docs/update-signing.md) checks twelve files for 0.2.3 and later (eight for earlier versions), validates package contents, creates a canonical manifest and supports detached Ed25519 signatures. The Rust verifier checks signed fixtures and rejects missing, altered or unexpected files.
 - [ ] Enroll the maintainer's public key through a reviewed change. Rehearse recovery and rotation before using the offline signer for public releases. Publish the manifest and detached signature only after validating the exact final files. Keep private keys out of CI, the repository and the client.
 - [x] Check an individual local package against the signed manifest and the build OS and architecture. Test wrong targets, changed data, renamed files, missing signatures and the empty pin. Retain the strict full-directory verifier for publishers.
-- [ ] Match the authenticated installation channel, architecture and system requirements to the running client. Until then, keep the release link and manual checksums. The empty pin must continue to reject installation.
+- [x] Verify a local package against the signed catalog, client platform, explicitly chosen channel and declared runtime. Reject an unknown channel, mixed runtime families, old versions and ambiguous targets.
+- [ ] Identify the actual installation channel and check the running system before offering a package. Until then, keep the release link and manual checksums. The empty pin must continue to reject installation.
 
 ### U3 — Download, verify and stage
 
@@ -129,7 +130,8 @@ The goal is a fast native Rust editor for everyday use with familiar VS Code wor
 - [x] **Language tools** — apply semantic token deltas and request ranges on range-only servers. Check stale results and full refresh after invalid edits. Verify type and parameter hints with rust-analyzer.
 - [x] **Language tools** — peek at unsaved definitions, cancel without navigating and open a target. Add and remove hint providers without showing results from an old registration.
 - [x] **Language tools** — replay incremental and full changes on one server through a CRLF split. Check ranges, semantic tokens and hints with Unicode separators.
-- [ ] **Language tools** — broaden real-server checks for actions, rename, hints and references across languages. Extend hint selectors and add inline placement that preserves cursor geometry.
+- [x] **Language tools** — match local file patterns on static and dynamic inlay providers. Handle an empty result during indexing, refresh once when loading finishes and leave idle editors alone.
+- [ ] **Language tools** — broaden real-server checks for actions, rename, hints and references across languages. Extend relative and notebook selectors and add inline placement that preserves cursor geometry.
 - [x] **Merges** — aligned Current, Incoming and diff3 Base comparisons, per-conflict drafts, keyboard navigation and safe save.
 - [x] **Git stashes** — review and save literal paths with optional untracked files, apply by object ID with the index, handle conflicts and retain the entry.
 - [x] **Git and merges** — review local branch creation against HEAD in the selected worktree. Check labeled custom marker widths, literal separators and the correct index base.
@@ -155,6 +157,7 @@ The goal is a fast native Rust editor for everyday use with familiar VS Code wor
 - [x] **Git** — stage and unstage a reviewed text hunk, preserving a second staged file and the exact working bytes. Check stale comparisons, CRLF conversion and both diff layouts.
 - [x] **Git** — overlap a watcher status read with a reviewed hunk write, switch repositories and verify both staged and unrelated paths in the late reply.
 - [x] **Editor** — switch recent tabs with Ctrl+Tab, disambiguate identical names across roots and cancel the preview without a focus-change save.
+- [x] **Editor** — add or remove a line-comment layer on mixed selections. Preserve Copy outside the chord, CRLF and Undo.
 - [x] **Notebooks** — run two kernels concurrently and verify independent in-memory histories, counters and variables.
 - [ ] **Settings** — profile management and optional account sync with reviewed conflict resolution.
 - [x] **Notebook interpreter** — choose a local Python executable, review the first launch, detect a changed target and preserve unapplied work on cancellation.

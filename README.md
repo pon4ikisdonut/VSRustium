@@ -129,6 +129,10 @@ Select one or more blocks and run **Sort Lines Ascending**, **Sort Lines Descend
 
 Sorting compares Unicode code points. Case and whitespace matter. Removing duplicates keeps the first copy. One Undo restores the previous rows, selections and breakpoints. The combined selection limit is 16 MiB or 500,000 rows.
 
+#### Add or remove one layer of comments
+
+Use **Edit → Add Line Comment** (`Ctrl+K Ctrl+C`) to comment selected lines, including any that already start with a comment. **Remove Line Comment** (`Ctrl+K Ctrl+U`) removes one layer and leaves ordinary code alone. Blank lines stay blank. With no selection, both commands work on the current line. To toggle comments, use `Ctrl+/`.
+
 #### Preview a Markdown draft
 
 Press `Ctrl+K`, then `V`, or run **Markdown: Open Preview to the Side**. The panel follows edits, Undo and Redo in the source tab. On narrow windows it moves below the text. Use **×** or focus the preview and press `Ctrl+W` to close just the preview. The editor keeps the source and any other split open.
@@ -145,7 +149,9 @@ On a symbol, press `Alt+F12` for **Peek Definition**. The preview highlights the
 
 ![Peek Definition shows an unsaved Rust function while the caller remains visible](docs/peek-definition.png)
 
-When an approved UTF-16 language server offers inlay hints, the active editor shows type and parameter labels after the code. Hover over a label to see its source column. The editor hides hints on lines without room. Set `"editor.inlayHints.enabled": "off"` to disable them. Semantic highlighting supports full, delta and range responses. These two features are limited to documents up to 512 KiB. A server can register hints for its routed files at runtime, optionally by language. Pattern and notebook selectors remain unsupported. Local language servers and debug adapters have up to 30 seconds to initialize. The debugger allows another 30 seconds for the program to start. Stop cancels a pending launch.
+When an approved UTF-16 language server offers inlay hints, the active editor shows type and parameter labels after the code. Hover over a label to see its source column. The editor hides hints on lines without room. Set `"editor.inlayHints.enabled": "off"` to disable them. Semantic highlighting supports full, delta and range responses. These two features are limited to documents up to 512 KiB. A server can limit hints by language or local file pattern, for example `**/src/**/*.rs` or `**/*.{js,jsx,ts}`. Matching is case sensitive. Relative pattern objects, notebook selectors and path patterns in mapped containers remain unsupported.
+
+When a server reports background loading, the status bar shows **Working…** if space permits. Wait for the server to finish. Hints can refresh without typing, even if the first response was empty. Local language servers and debug adapters have up to 30 seconds to initialize. The debugger allows another 30 seconds for the program to start. Stop cancels a pending launch.
 
 ![Type and parameter hints for Rust code computing a moving average](docs/inlay-hints.png)
 
@@ -369,7 +375,7 @@ Press `Ctrl+2` for a second view, then use `Ctrl+P` to open a different document
 
 **Check for application updates** — Use **Help → Check for Updates** or the Command Palette. On desktop the default is a background check five seconds after startup, then daily, shared by windows in the same profile. The only endpoint is this project's public GitHub Releases API. The request uses system curl and sends the installed version and an optional cache validator. No project files, paths or credentials are required.
 
-Set `"update.mode": "manual"` in **User** settings for on-demand checks or `"none"` to disable them. Workspace settings cannot change this policy. The notification shows the stable release, platform download size when known and plain-text notes. **Remind Me Later** waits a day. **Skip This Version** applies only to that version and can be undone through a manual check. Missing platform files and network failures are retried after 15 minutes. GitHub rate limits can extend the wait. **View Release** opens the official page. Downloading, verifying, installing and restarting are still manual. [Release verification](docs/update-signing.md) describes the offline checks. This build has no enrolled project signing key, so it cannot authenticate a signed bundle.
+Set `"update.mode": "manual"` in **User** settings for on-demand checks or `"none"` to disable them. Workspace settings cannot change this policy. The notification shows the stable release, platform download size when known and plain-text notes. **Remind Me Later** waits a day. **Skip This Version** applies only to that version and can be undone through a manual check. Missing platform files and network failures are retried after 15 minutes. GitHub rate limits can extend the wait. **View Release** opens the official page. Downloading, verifying, installing and restarting are still manual. To check one local package for a specific channel and declared runtime, see [Release verification](docs/update-signing.md#select-a-local-package-by-channel-and-runtime-on-dev). This build has no enrolled project signing key, so it cannot authenticate a signed bundle.
 
 **Run tasks from different folders** — Choose **Terminal → Run Task** or press **Ctrl+Shift+B** for build tasks. Filter by folder or label, check the exact command, working directory and environment, then authorize that run. Each folder contributes `.vscode/tasks.json`. Saved workspaces also contribute their `tasks` object. A workspace-level task defaults to the first folder. Use `${workspaceFolder:API}` for the folder named API or `${fileWorkspaceFolder}` for the active document’s folder. A changed definition requires a new preview. Process and shell tasks support platform overrides. Custom shells remain unsupported. Version 0.2.1 runs standalone tasks. On `dev`, dependencies in the same file run in sequence.
 
@@ -620,7 +626,8 @@ Place `.json` or `.code-snippets` files in the snippets directory before startin
 | Toggle split view | `Ctrl+\` |
 | Focus the first / second editor group | `Ctrl+1` / `Ctrl+2` |
 | Find / replace in editor | `Ctrl+F` / `Ctrl+H` |
-| Toggle line / block comment | `Ctrl+/` / `Ctrl+Shift+A` |
+| Toggle line / block comment | `Ctrl+/` / `Shift+Alt+A` or `Ctrl+Shift+A` |
+| Add / remove line comment on dev | `Ctrl+K Ctrl+C` / `Ctrl+K Ctrl+U` |
 | Go to the beginning or end of the document | `Ctrl+Home` / `Ctrl+End`, add `Shift` to select |
 | Toggle indentation or column zero / move to the end of each line | `Home` / `End` |
 | Delete / select line | `Ctrl+Shift+K` / `Ctrl+L` |

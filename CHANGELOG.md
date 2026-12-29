@@ -8,6 +8,8 @@ The [20-workflow estimate](docs/PARITY.md) remains **67.5%**. The changes below 
 
 ### Added
 
+- Add one line-comment layer with `Ctrl+K Ctrl+C` or remove one with `Ctrl+K Ctrl+U`. Both commands also appear under Edit.
+- Match language server inlay hints by local file pattern. Hints refresh when a server reports that indexing finished, even after an empty response.
 - Hold `Ctrl+Tab` to choose a recent editor. Reverse with Shift and cancel with Escape. The picker shows unsaved changes and workspace folder labels.
 - Run the discovered unittest, pytest or node:test cases in the current saved file, including tests hidden by the view filter.
 - Parse multiline diagnostics from local tasks. A repeated final pattern can report multiple problems under one filename.
@@ -64,6 +66,8 @@ The desktop now looks for language servers and debug adapters in the background 
 Quick Open keeps the best 100 matches and ranks large searches off the UI thread. For a fixed 100,000-path list, median ranking time for `rs` fell from 69.5 to 32.7 ms on Windows GNU and from 59.7 to 23.3 ms on Debian under WSL2. [Reproduction steps](docs/PERFORMANCE.md#quick-open-ranking) include the scope of the measurement.
 
 ### Updates
+
+- `--verify-update-package DIRECTORY CHANNEL RUNTIME` checks a local download against a signed catalog, the build OS and CPU, a chosen channel and a declared runtime. It does not detect or modify an installation.
 
 - Check for Updates now shows the Apple Silicon or Intel ZIP size for the running Mac build. If the matching download is still pending, use **Check Again** in the notification.
 - On builds with a reviewed public key, `--verify-update-asset FILE` checks one local package against a signed manifest for the running OS and architecture. The separate full-directory check still requires the complete release.
