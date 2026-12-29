@@ -90,6 +90,10 @@ impl GitService {
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::piped());
 
+        if args.first() == Some(&OsStr::new("--git-dir=.git")) {
+            // A partial clone may try to fetch missing objects during a switch.
+            cmd.env("GIT_ALLOW_PROTOCOL", "");
+        }
         tracing::debug!(cwd = %cwd.display(), args = ?args, "invoking git");
         let output = cmd.output().await.map_err(|err| {
             if err.kind() == ErrorKind::NotFound {
@@ -394,7 +398,7 @@ impl GitService {
         let args = [
             OsStr::new("for-each-ref"),
             OsStr::new(
-                "--format=%(refname)\x1f%(refname:short)\x1f%(HEAD)\x1f%(upstream:short)\x1f%(upstream:track)\x1f%(objectname:short)",
+                "--format=%(refname)\x1f%(refname:short)\x1f%(HEAD)\x1f%(upstream:short)\x1f%(upstream:track)\x1f%(objectname)\x1f%(symref)",
             ),
             OsStr::new("refs/heads"),
             OsStr::new("refs/remotes"),
@@ -465,6 +469,77 @@ impl GitService {
             let args = [OsStr::new("branch"), OsStr::new("--"), OsStr::new(name)];
             self.run_raw(repo_root, &args, &[]).await?;
         }
+        Ok(())
+    }
+
+    /// Create a new tracking branch from a reviewed, locally cached remote ref.
+    /// The caller checks the worktree and mapping under its mutation lock.
+    pub async fn checkout_tracking(
+        &self,
+        root: &Path,
+        remote: &str,
+        name: &str,
+        oid: &str,
+    ) -> Result<()> {
+        for value in [remote, name] {
+            validate_ref_name(value, "tracking branch")?;
+            if value.contains("@{")
+                || value.contains(['*', '?', '[', '\\'])
+                || value.contains(char::is_control)
+                || value.eq_ignore_ascii_case("HEAD")
+            {
+                return Err(GitError::InvalidPath("Expected a literal tracking branch".into()));
+            }
+        }
+        let target = format!("refs/remotes/{remote}/{name}");
+        // A dangling local symref is absent from for-each-ref, but a write
+        // through it could create a branch under an entirely different name.
+        let destination = format!("refs/heads/{name}");
+        let symbolic = [
+            "--git-dir=.git",
+            "--work-tree=.",
+            "symbolic-ref",
+            "--quiet",
+            "--no-recurse",
+            &destination,
+        ]
+        .map(OsStr::new);
+        if self.run_raw(root, &symbolic, &[1]).await?.status.success() {
+            return Err(GitError::InvalidPath("Local branch is a symbolic reference.".into()));
+        }
+        let check = [
+            "--git-dir=.git",
+            "--work-tree=.",
+            "for-each-ref",
+            "--format=%(refname)%00%(objecttype)%00%(objectname)%00%(symref)",
+            &target,
+        ]
+        .map(OsStr::new);
+        let actual = self.run_raw(root, &check, &[]).await?;
+        if !matches!(oid.len(), 40 | 64)
+            || !oid.bytes().all(|b| b.is_ascii_hexdigit())
+            || actual.stdout != format!("{target}\0commit\0{oid}\0\n").as_bytes()
+        {
+            return Err(GitError::InvalidPath("Remote ref changed. Review it again.".into()));
+        }
+        let args = [
+            "--git-dir=.git",
+            "--work-tree=.",
+            "-c",
+            "core.hooksPath=/dev/null",
+            "-c",
+            "branch.autoSetupRebase=never",
+            "switch",
+            "--no-guess",
+            "--no-overwrite-ignore",
+            "--no-recurse-submodules",
+            "--track=direct",
+            "-c",
+            name,
+            &target,
+        ]
+        .map(OsStr::new);
+        self.run_raw(root, &args, &[]).await?;
         Ok(())
     }
 

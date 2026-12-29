@@ -362,10 +362,11 @@ pub fn parse_log_output(bytes: &[u8]) -> Vec<CommitInfo> {
 /// Parse `git for-each-ref` output formatted with:
 /// `%(refname)%x1f%(refname:short)%x1f%(HEAD)%x1f%(upstream:short)%x1f%(upstream:track)%x1f%(objectname:short)`
 pub fn parse_branches_output(bytes: &[u8]) -> Vec<BranchInfo> {
-    let text = String::from_utf8_lossy(bytes);
     let mut branches = Vec::new();
 
-    for line in text.lines() {
+    // Never let replacement characters redirect a selection to another ref.
+    for line in bytes.split(|b| *b == b'\n').filter_map(|line| std::str::from_utf8(line).ok()) {
+        let line = line.trim_end_matches('\r');
         if line.is_empty() {
             continue;
         }
@@ -382,16 +383,18 @@ pub fn parse_branches_output(bytes: &[u8]) -> Vec<BranchInfo> {
         };
 
         // Skip symbolic HEAD pointer like refs/remotes/origin/HEAD
-        if refname.ends_with("/HEAD") {
+        if refname.ends_with("/HEAD") || fields.next().is_some_and(|sym| !sym.is_empty()) {
             continue;
         }
 
-        let is_remote = refname.starts_with("refs/remotes/");
+        // Git's %(refname:short) may add "remotes/" to disambiguate a tag.
+        let remote = refname.strip_prefix("refs/remotes/");
+        let is_remote = remote.is_some();
         let is_current = head.trim() == "*";
         let (ahead, behind) = parse_track_counts(track);
 
         branches.push(BranchInfo {
-            name: short.to_owned(),
+            name: remote.unwrap_or(short).to_owned(),
             is_current,
             is_remote,
             upstream: (!upstream.is_empty()).then(|| upstream.to_owned()),

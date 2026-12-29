@@ -5,10 +5,10 @@ use anyhow::{bail, ensure, Context as _, Result};
 use std::path::{Path, PathBuf};
 use std::process::{ExitStatus, Stdio};
 use std::time::Duration;
-use tokio::io::{AsyncRead, AsyncReadExt};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
 use tokio::process::Command;
 
-const LIMIT: usize = 4 * 1024 * 1024;
+pub(crate) const LIMIT: usize = 4 * 1024 * 1024;
 pub(crate) const MAX_STASHES: usize = 100;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -93,7 +93,13 @@ async fn drain(mut pipe: impl AsyncRead + Unpin, cap: usize) -> std::io::Result<
     }
 }
 
-async fn command(root: &Path, args: &[&str], read_only: bool) -> Result<Output> {
+async fn command(
+    root: &Path,
+    args: &[&str],
+    read_only: bool,
+    private: Option<&tempfile::TempDir>,
+    paths: Option<&[u8]>,
+) -> Result<Output> {
     let git = vsr_lsp::find_in_path(if cfg!(windows) { "git.exe" } else { "git" })
         .context("Git is unavailable in the absolute PATH directories.")?;
     let mut cmd = Command::new(git);
@@ -141,6 +147,32 @@ async fn command(root: &Path, args: &[&str], read_only: bool) -> Result<Output> 
         // A vanished .git must not silently redirect the operation to a parent.
         cmd.args(["--git-dir=.git", "--work-tree=."]);
     }
+    if private.is_some() || paths.is_some() {
+        cmd.env("GIT_ALLOW_PROTOCOL", "").env_remove("GIT_ATTR_SOURCE");
+    }
+    if paths.is_some() {
+        cmd.stdin(Stdio::piped());
+    }
+    if let Some(dir) = private {
+        // Never allow an index probe to fall back to the worktree index.
+        ensure!(dir.path().is_absolute() && read_only, "Expected a private absolute index path.");
+        let index = dir.path().join("index");
+        let index = crate::tasks::variables::command_path(&index).map_err(anyhow::Error::msg)?;
+        cmd.env("GIT_INDEX_FILE", index.as_ref()).args([
+            "-c",
+            "core.hooksPath=/dev/null",
+            "-c",
+            "core.splitIndex=false",
+            "-c",
+            "core.sparseCheckout=false",
+            "-c",
+            "index.sparse=false",
+            "-c",
+            "submodule.recurse=false",
+            "-c",
+            "maintenance.auto=false",
+        ]);
+    }
     if args.starts_with(&["stash", "apply"]) {
         // Git's merge strategy can otherwise redirect edits to unreviewed
         // locations when another branch has moved a directory or file.
@@ -151,10 +183,19 @@ async fn command(root: &Path, args: &[&str], read_only: bool) -> Result<Output> 
     let mut child = cmd.args(args).spawn().context("Cannot start Git")?;
     let stdout = child.stdout.take().context("Missing Git output")?;
     let stderr = child.stderr.take().context("Missing Git errors")?;
-    let (status, (bytes, truncated), (errors, _)) = tokio::try_join!(
+    // check-attr can fill its output pipe while it is still reading paths.
+    let stdin = child.stdin.take();
+    let send = async move {
+        if let (Some(mut pipe), Some(paths)) = (stdin, paths) {
+            pipe.write_all(paths).await?;
+        }
+        Ok::<(), std::io::Error>(())
+    };
+    let (status, (bytes, truncated), (errors, _), ()) = tokio::try_join!(
         child.wait(),
         drain(stdout, if read_only { LIMIT } else { 8192 }),
-        drain(stderr, 8192)
+        drain(stderr, 8192),
+        send
     )?;
     Ok(Output {
         status,
@@ -165,9 +206,49 @@ async fn command(root: &Path, args: &[&str], read_only: bool) -> Result<Output> 
 }
 
 pub(crate) async fn read(root: &Path, args: &[&str]) -> Result<Vec<u8>> {
-    let output = tokio::time::timeout(Duration::from_secs(30), command(root, args, true))
-        .await
-        .context("Git inspection timed out")??;
+    inspect(root, args, None, None).await
+}
+
+pub(crate) async fn populate_private_index(
+    root: &Path,
+    dir: &tempfile::TempDir,
+    commit: &str,
+) -> Result<()> {
+    ensure!(oid(commit), "Expected a full commit ID.");
+    inspect(
+        root,
+        &["read-tree", "--no-recurse-submodules", "--no-sparse-checkout", commit],
+        Some(dir),
+        None,
+    )
+    .await?;
+    Ok(())
+}
+
+pub(crate) async fn filter_attributes(
+    root: &Path,
+    private: Option<&tempfile::TempDir>,
+    paths: &[u8],
+) -> Result<Vec<u8>> {
+    ensure!(paths.len() <= LIMIT && paths.ends_with(&[0]), "Invalid attribute query.");
+    let args: &[&str] = if private.is_some() {
+        &["check-attr", "--cached", "--stdin", "-z", "filter"]
+    } else {
+        &["check-attr", "--stdin", "-z", "filter"]
+    };
+    inspect(root, args, private, Some(paths)).await
+}
+
+async fn inspect(
+    root: &Path,
+    args: &[&str],
+    private: Option<&tempfile::TempDir>,
+    paths: Option<&[u8]>,
+) -> Result<Vec<u8>> {
+    let output =
+        tokio::time::timeout(Duration::from_secs(30), command(root, args, true, private, paths))
+            .await
+            .context("Git inspection timed out")??;
     if !output.status.success() {
         bail!("Git inspection failed. {}", visible(&output.stderr, 512));
     }
@@ -202,6 +283,8 @@ pub(crate) async fn merge_view(
             incoming,
         ],
         true,
+        None,
+        None,
     )
     .await?;
     ensure!(
@@ -317,7 +400,7 @@ fn check_marker(directory: &Path, marker: &str) -> Result<()> {
 pub(super) async fn write(root: &Path, args: &[&str]) -> Result<()> {
     // Do not kill Git partway through a worktree update. No deletion or
     // cleanup command follows a failure, including an apply conflict.
-    let output = command(root, args, false).await?;
+    let output = command(root, args, false, None, None).await?;
     if !output.status.success() {
         let stdout = String::from_utf8_lossy(&output.bytes);
         let details = format!("{} {}", output.stderr, stdout.trim());

@@ -27,6 +27,23 @@ fn init_temp_repo() -> TempDir {
 }
 
 #[test]
+fn remote_branch_picker_uses_literal_utf8_names_and_skips_symbolic_refs() {
+    let rows = parse_branches_output(
+        concat!(
+            "refs/remotes/team/feature/β\x1fremotes/team/feature/β\x1f \x1f\x1f\x1fabc\x1f\n",
+            "refs/remotes/team/alias\x1fteam/alias\x1f \x1f\x1f\x1fabc\x1frefs/remotes/team/main\n",
+        )
+        .as_bytes(),
+    );
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].name, "team/feature/β");
+    assert!(rows[0].is_remote);
+    assert!(
+        parse_branches_output(b"refs/remotes/team/\xff\x1fteam/x\x1f \x1f\x1f\x1fabc\n").is_empty()
+    );
+}
+
+#[test]
 fn parse_porcelain_v2_z_handles_headers_spaces_unicode_renames_conflicts_untracked() {
     let mut raw = Vec::new();
     let entries: &[&str] = &[

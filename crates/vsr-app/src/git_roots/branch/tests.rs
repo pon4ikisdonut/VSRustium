@@ -175,6 +175,82 @@ fn key(key: Key) -> Event {
     Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers: Modifiers::NONE }
 }
 
+pub(super) fn cached_branch(root: &std::path::Path) -> String {
+    // Populate a cache directly. Neither the test nor the action requests
+    // upload-pack, a credential helper, a fetch or an upstream write.
+    git(root, &["init", "--bare", "../fixture.git"]);
+    let oid = git(root, &["rev-parse", "HEAD"]);
+    for remote in ["origin", "team"] {
+        git(root, &["remote", "add", remote, "../fixture.git"]);
+        git(root, &["update-ref", &format!("refs/remotes/{remote}/feature/бета"), &oid]);
+    }
+    git(root, &["symbolic-ref", "refs/remotes/team/HEAD", "refs/remotes/team/feature/бета"]);
+    oid
+}
+
+#[test]
+fn tracking_picker_rechecks_unsaved_editors_preserves_drafts_and_switches_exactly_once(
+) -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let (mut app, ctx, a, b) = setup(tmp.path())?;
+    let expected = cached_branch(&a);
+    fs::write(a.join("note.txt"), "later\n")?;
+    git(&a, &["commit", "-am", "later"]);
+    app.refresh_git(Some(&a));
+    crate::git_roots::stash::tests::wait(&mut app);
+    assert!(app.open_file(&a.join("note.txt")).is_some());
+    app.git.current.branch.name = "draft/new".into();
+    app.git.current.commit_message = "message".into();
+    let pick = |app: &mut VsrAppState| {
+        execute_command(app, &ctx, "git.checkout");
+        app.overlay_query = "team/feature".into();
+        frame(app, &ctx, vec![]);
+        frame(app, &ctx, vec![key(Key::Enter)]);
+        assert_eq!(app.overlay, Overlay::CreateBranch);
+        wait(app, |s| !s.git.current.branch.checking);
+        let draft = &app.git.current.branch;
+        assert!(draft.review.is_some(), "{:?}", draft.error);
+        frame(app, &ctx, vec![key(Key::Enter)]);
+        assert_eq!(app.overlay, Overlay::CreateBranch);
+    };
+    pick(&mut app);
+    frame(&mut app, &ctx, vec![key(Key::Escape)]);
+    assert_eq!(app.overlay, Overlay::None);
+    assert_eq!(git(&a, &["branch", "--show-current"]), "main");
+    pick(&mut app);
+    click(&mut app, &ctx, "Track and Switch");
+    app.active_doc_mut().unwrap().insert_text("draft ");
+    wait(&mut app, |s| !s.git.current.branch.checking);
+    assert!(app.git.current.branch.error.as_deref().unwrap().contains("unsaved"));
+    assert_eq!(app.active_doc().unwrap().buffer.text(), "draft later\n");
+    assert_eq!(git(&a, &["branch", "--show-current"]), "main");
+    frame(&mut app, &ctx, vec![key(Key::Escape)]);
+    app.active_doc_mut().unwrap().undo();
+    assert!(!app.active_doc().unwrap().is_dirty());
+    pick(&mut app);
+    click(&mut app, &ctx, "Track and Switch");
+    // A watcher can report the new HEAD while Git is still verifying the
+    // upstream. The branch reply closes the modal and refreshes clean tabs.
+    wait(&mut app, |s| {
+        s.git.current.branch.error.is_some()
+            || (s.git.current.branch.remote.is_none()
+                && s.overlay == Overlay::None
+                && s.git.current.snapshot.status.branch.as_deref() == Some("feature/бета"))
+    });
+    assert_eq!(app.git.current.branch.error, None);
+    assert_eq!(git(&a, &["rev-parse", "HEAD"]), expected);
+    assert_eq!(
+        git(&a, &["rev-parse", "--symbolic-full-name", "@{upstream}"]),
+        "refs/remotes/team/feature/бета"
+    );
+    assert_eq!(fs::read_to_string(a.join("note.txt"))?, "base\n");
+    assert_eq!(app.active_doc().unwrap().buffer.text(), "base\n");
+    assert_eq!(app.git.current.branch.name, "draft/new");
+    assert_eq!(app.git.current.commit_message, "message");
+    assert_eq!(git(&b, &["branch", "--show-current"]), "main");
+    Ok(())
+}
+
 #[test]
 fn picker_and_palette_keep_drafts_and_require_explicit_confirmation() -> Result<()> {
     let tmp = tempfile::tempdir()?;

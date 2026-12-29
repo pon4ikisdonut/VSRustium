@@ -41,6 +41,7 @@ enum Action {
     Activate { package: String, command: String },
     Folder(PathBuf),
     Checkout,
+    Track(crate::git_roots::branch::Candidate),
     CreateBranch,
     Theme(Option<ExtensionTheme>),
     File(PathBuf, Option<Position>),
@@ -69,6 +70,7 @@ impl Item {
                 crate::host::activate_command(state, &package, &command)
             }
             Action::CreateBranch => execute_command(state, ctx, "git.branch"),
+            Action::Track(candidate) => crate::git_roots::branch::track(state, ctx, candidate),
             Action::Checkout => {
                 if state.git.current.snapshot.status.branch.as_deref() != Some(&self.label) {
                     crate::actions::spawn_git_op(
@@ -202,7 +204,7 @@ fn results<'a>(state: &VsrAppState, query: &'a str) -> Results<'a> {
         out.empty = if state.git.current.root.is_none() {
             "Open a Git repository to switch branches.".into()
         } else {
-            "No matching local branches.".into()
+            "No matching branches.".into()
         };
         let label = "Create New Branch…";
         if state.git.current.root.is_some() && matches(label, out.filter).is_some() {
@@ -212,7 +214,21 @@ fn results<'a>(state: &VsrAppState, query: &'a str) -> Results<'a> {
             out.items.push(item);
         }
         for branch in &state.git.current.snapshot.branches {
-            if branch.is_remote || matches(&branch.name, out.filter).is_none() {
+            if branch.is_remote {
+                if let Some(target) =
+                    crate::git_roots::branch::Candidate::from_snapshot(state, branch)
+                {
+                    let label = format!("Track {}…", branch.name);
+                    if matches(&label, out.filter).is_some() {
+                        let mut item = Item::new(label, Action::Track(target));
+                        item.icon = Some('\u{ea68}');
+                        item.detail = "Cached remote branch".into();
+                        out.items.push(item);
+                    }
+                }
+                continue;
+            }
+            if matches(&branch.name, out.filter).is_none() {
                 continue;
             }
             let mut item = Item::new(branch.name.clone(), Action::Checkout);
@@ -533,7 +549,7 @@ pub(super) fn show(state: &mut VsrAppState, ctx: &Context) {
                     } else if recent {
                         "Open Recent Folder"
                     } else if is_branch {
-                        "Create or switch to a local branch"
+                        "Switch branches or track a cached remote branch"
                     } else if scoped && !unscoped {
                         "Search in this folder (file:line:column)"
                     } else {
@@ -998,7 +1014,7 @@ mod tests {
     }
 
     #[test]
-    fn branch_picker_only_offers_local_branches_and_accepts_literal_prefixes() {
+    fn branch_picker_requires_a_repository_and_full_object_id_for_remote_tracking() {
         let mut state = VsrAppState::new(None, crate::LogBuffer::default()).unwrap();
         execute_command(&mut state, &Context::default(), "git.checkout");
         assert_eq!(state.overlay, Overlay::BranchPicker);
@@ -1016,6 +1032,13 @@ mod tests {
         assert_eq!(results(&state, "").items.len(), 2);
         assert_eq!(results(&state, "@").items[0].label, "@docs");
         assert_eq!(results(&state, "main").items[0].detail, "Current");
+        state.git.current.root = Some(std::env::temp_dir());
+        assert_eq!(results(&state, "origin").items.len(), 0);
+        state.git.current.snapshot.branches[2].last_commit_hash = Some("b".repeat(40));
+        let rows = results(&state, "origin");
+        assert_eq!(rows.items[0].label, "Track origin/main…");
+        assert!(matches!(rows.items[0].action, Action::Track(_)));
+        assert!(matches!(results(&state, "@docs").items[0].action, Action::Checkout));
     }
 
     #[test]

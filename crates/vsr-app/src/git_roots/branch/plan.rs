@@ -8,9 +8,10 @@ pub(super) struct Plan {
     pub name: String,
     pub source: Option<String>,
     pub tree: Worktree,
+    pub tracking: Option<super::tracking::Tracking>,
 }
 
-fn literal(name: &str) -> bool {
+pub(super) fn literal(name: &str) -> bool {
     !name.is_empty()
         && !name.starts_with('-')
         && name != "@"
@@ -57,7 +58,7 @@ async fn validate_name(root: &Path, name: &str) -> Result<()> {
     Ok(())
 }
 
-async fn source(root: &Path) -> Result<Option<String>> {
+pub(super) async fn source(root: &Path) -> Result<Option<String>> {
     let bytes = git::read(root, &["rev-parse", "--symbolic-full-name", "HEAD"]).await?;
     let mut lines = std::str::from_utf8(&bytes)?.lines();
     let value = lines.next().context("Missing or ambiguous Git HEAD.")?;
@@ -88,7 +89,7 @@ impl Plan {
         let source = source(root).await?;
         ensure!(Worktree::read(root).await? == tree, "Repository changed. Review again.");
         tree.check_location()?;
-        Ok(Self { tree, source, name: name.to_owned() })
+        Ok(Self { tree, source, name: name.to_owned(), tracking: None })
     }
 
     pub async fn create(&self, valid: impl Fn() -> bool) -> Result<()> {

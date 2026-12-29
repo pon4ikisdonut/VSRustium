@@ -1,6 +1,8 @@
 //! New local branches start at the reviewed HEAD. Keep input separate from
 //! Quick Input and commit drafts. A stale review cannot follow a selection.
 mod plan;
+mod tracking;
+pub(crate) use tracking::{track, Candidate};
 #[cfg(test)]
 mod tests;
 
@@ -21,6 +23,8 @@ pub(crate) struct Draft {
     ticket: Option<Arc<()>>,
     checking: bool,
     review: Option<Plan>,
+    remote: Option<Candidate>,
+    switching: bool,
     error: Option<String>,
 }
 
@@ -63,6 +67,7 @@ pub struct Reply {
     ticket: Weak<()>,
     result: anyhow::Result<Plan>,
     created: bool,
+    ready: Option<(Context, tokio::sync::OwnedMutexGuard<()>)>,
 }
 
 impl Reply {
@@ -75,6 +80,9 @@ impl Reply {
             return;
         }
         draft.checking = false;
+        if draft.remote.is_some() {
+            return tracking::deliver(state, self);
+        }
         match self.result {
             Ok(plan) if self.created && plan.name == draft.name => {
                 *draft = Draft::default();
@@ -115,6 +123,7 @@ fn review(state: &mut VsrAppState, ctx: &Context) {
             ticket,
             result,
             created: false,
+            ready: None,
         })));
         ctx.request_repaint();
     });
@@ -154,6 +163,7 @@ fn confirm(state: &mut VsrAppState, ctx: &Context) {
                 ticket,
                 result: Ok(plan),
                 created: true,
+                ready: None,
             })));
         }
         drop(write_guard);
@@ -168,6 +178,9 @@ pub(crate) fn show(state: &mut VsrAppState, ctx: &Context) {
         state.overlay = Overlay::None;
         state.toast(NotificationLevel::Warning, "Git selection changed. Review the branch again.");
         return;
+    }
+    if state.git.current.branch.remote.is_some() {
+        return tracking::show(state, ctx);
     }
     let repo = &mut state.git.current;
     let draft = &mut repo.branch;
