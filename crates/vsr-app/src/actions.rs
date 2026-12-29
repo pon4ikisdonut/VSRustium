@@ -6,6 +6,7 @@ use egui::Context;
 use vsr_core::NotificationLevel;
 
 use crate::state::{ActivityView, AsyncMessage, Overlay, PanelTab, VsrAppState};
+use crate::testing::RunCommand;
 
 /// Executes a VS Code-style command ID against [`VsrAppState`].
 pub fn execute_command(state: &mut VsrAppState, ctx: &Context, command_id: &str) {
@@ -38,6 +39,10 @@ pub fn execute_command(state: &mut VsrAppState, ctx: &Context, command_id: &str)
         "workbench.action.tasks.terminate" => crate::tasks::terminate(state),
         "testing.runCurrentFile" => crate::testing::run_current_file(state, ctx),
         "testing.runAtCursor" => crate::testing::run_at_cursor(state, ctx),
+        "testing.runAll" => RunCommand::All.execute(state, ctx),
+        "testing.reRunLastRun" => RunCommand::Last.execute(state, ctx),
+        "testing.reRunFailTests" => RunCommand::Failed.execute(state, ctx),
+        "testing.cancelRun" => RunCommand::Cancel.execute(state, ctx),
         "workbench.action.tasks.runTask"
         | "workbench.action.tasks.build"
         | "workbench.action.tasks.test"

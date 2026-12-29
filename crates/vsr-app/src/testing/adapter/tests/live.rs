@@ -472,6 +472,53 @@ fn extension_tests_refresh_exact_ids_run_groups_failures_and_show_line_coverage(
 }
 
 #[test]
+fn palette_commands_keep_adapter_profile_and_never_replay_against_a_replacement() -> Result<()> {
+    if std::env::var("VSRUSTIUM_TEST_NODE").as_deref() != Ok("1") {
+        return Ok(());
+    }
+    let mut live = Fixture::new()?;
+    live.click("Run · Check");
+    live.click("Suite · math");
+    let invoke = |live: &mut Fixture, id| {
+        crate::actions::execute_command(&mut live.state, &live.ctx, id);
+    };
+    live.command("fixture.stream");
+    invoke(&mut live, "testing.runAll");
+    live.preview(["Passed", "Running", "Queued"]);
+    invoke(&mut live, "testing.cancelRun");
+    live.wait();
+    assert_eq!(live.stored.lock().unwrap().status, "Cancelled");
+    assert!(live.stored.lock().unwrap().history.is_empty());
+    invoke(&mut live, "testing.runAll");
+    live.wait();
+    assert_eq!(
+        live.stored.lock().unwrap().output.lines().collect::<Vec<_>>(),
+        ["a/b → x", "a/b → y", "a/b → z"]
+    );
+    live.filter("@passed");
+    invoke(&mut live, "testing.reRunFailTests");
+    live.wait();
+    assert_eq!(live.stored.lock().unwrap().output.trim(), "a/b → y");
+    live.filter("");
+    invoke(&mut live, "testing.reRunLastRun");
+    live.wait();
+    assert_eq!(live.stored.lock().unwrap().output.trim(), "a/b → y");
+    assert_eq!(live.stored.lock().unwrap().history.len(), 3);
+    live.click("Run · Suite · math");
+    live.click("Fast · quick");
+    invoke(&mut live, "testing.reRunLastRun");
+    assert!(!adapters::busy(&live.state));
+    invoke(&mut live, "testing.runAll");
+    live.wait();
+    live.command("fixture.replace");
+    invoke(&mut live, "testing.reRunLastRun");
+    let model = live.stored.lock().unwrap();
+    assert!(!model.trusted && model.last.is_none() && model.pending.is_none());
+    assert!(!adapters::busy(&live.state));
+    Ok(())
+}
+
+#[test]
 fn tagged_profiles_filter_groups_coverage_and_reruns_without_changing_test_ids() -> Result<()> {
     if std::env::var("VSRUSTIUM_TEST_NODE").as_deref() != Ok("1") {
         return Ok(());

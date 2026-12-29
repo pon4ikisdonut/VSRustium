@@ -9,7 +9,7 @@ use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use std::io;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use vsr_core::DocumentId;
 
 pub(super) const CHANGED: &str = "Current file changed. Save it and Discover tests again.";
@@ -246,9 +246,7 @@ fn run(
     ctx: &Context,
     capture: fn(&Explorer, &VsrAppState) -> Result<Plan, &'static str>,
 ) {
-    let id = egui::Id::new("test-explorer");
-    let stored = ctx.data_mut(|d| d.get_temp_mut_or_default::<Arc<Mutex<Explorer>>>(id).clone());
-    state.test_watch.observe(&stored);
+    let stored = super::explorer(state, ctx);
     let mut model = stored.lock().unwrap_or_else(|e| e.into_inner());
     model.poll(state);
     model.history.hide();

@@ -2,8 +2,10 @@
 pub(crate) mod adapter;
 mod auto;
 mod cargo;
+mod commands;
 mod coverage;
 mod current;
+pub(crate) use commands::RunCommand;
 pub(crate) use current::{run_at_cursor, run_current_file};
 mod debug;
 mod history;
@@ -607,10 +609,16 @@ pub(crate) fn show(state: &mut VsrAppState, ctx: &Context) {
     render(state, ctx, None);
 }
 
-fn render(state: &mut VsrAppState, ctx: &Context, panel: Option<&mut Ui>) {
+fn explorer(state: &mut VsrAppState, ctx: &Context) -> Arc<Mutex<Explorer>> {
     let id = egui::Id::new("test-explorer");
     let stored = ctx.data_mut(|d| d.get_temp_mut_or_default::<Arc<Mutex<Explorer>>>(id).clone());
     state.test_watch.observe(&stored);
+    stored
+}
+
+fn render(state: &mut VsrAppState, ctx: &Context, panel: Option<&mut Ui>) {
+    let id = egui::Id::new("test-explorer");
+    let stored = explorer(state, ctx);
     let mut model = stored.lock().unwrap_or_else(|e| e.into_inner());
     model.poll(state);
     if let Some(ui) = panel {
@@ -725,6 +733,7 @@ fn actions(ui: &mut Ui, state: &mut VsrAppState, model: &mut Explorer) {
     let extension = model.provider == Provider::Extension;
     let enabled = model.can_start() && (!extension || adapter::can_run(model, state));
     let mut action = None;
+    let mut command = None;
     ui.horizontal_wrapped(|ui| {
         let discover = if model.provider == Provider::Node {
             model.can_discover_local(state)
@@ -739,7 +748,7 @@ fn actions(ui: &mut Ui, state: &mut VsrAppState, model: &mut Explorer) {
         if ui.add_enabled(enabled, Button::new("Run All"))
             .on_hover_text("Run all tests supported by this profile, including hidden tests")
             .clicked() {
-            action = Some(Action::All);
+            command = Some(RunCommand::All);
         }
         if !extension {
             let eligible = current::eligible(model, state);
@@ -785,8 +794,10 @@ fn actions(ui: &mut Ui, state: &mut VsrAppState, model: &mut Explorer) {
                 Err(error) => model.status = error,
             }
         }
-        if ui.add_enabled(enabled && model.last.is_some(), Button::new("Rerun")).clicked() {
-            action = model.last.clone();
+        if ui.add_enabled(enabled && model.last.is_some(), Button::new("Rerun"))
+            .on_hover_text("Repeat the last run for this folder and profile, regardless of filter")
+            .clicked() {
+            command = Some(RunCommand::Last);
         }
         if ui
             .add_enabled(enabled && !model.tree.failed.is_empty()
@@ -794,7 +805,7 @@ fn actions(ui: &mut Ui, state: &mut VsrAppState, model: &mut Explorer) {
             .on_hover_text("Rerun failed tests supported by this profile, including hidden tests")
             .clicked()
         {
-            action = Some(Action::Selected(model.tree.failed.clone()));
+            command = Some(RunCommand::Failed);
         }
         if let Some(pending) = &model.pending {
             let mut cancel = ui.add_enabled(pending.cancel.is_some(), Button::new("Cancel"));
@@ -804,19 +815,21 @@ fn actions(ui: &mut Ui, state: &mut VsrAppState, model: &mut Explorer) {
                 );
             }
             if cancel.clicked() {
-                model.stop();
+                if matches!(pending.action, Action::Discover) {
+                    model.stop();
+                } else {
+                    command = Some(RunCommand::Cancel);
+                }
             }
         }
         if !model.status.is_empty() {
             ui.strong(model.status);
         }
     });
-    if let Some(action) = action {
-        if extension {
-            adapter::start(model, state, action);
-        } else {
-            model.start(state, ui.ctx(), action);
-        }
+    if let Some(command) = command {
+        command.dispatch(model, state, ui.ctx());
+    } else if let Some(action) = action {
+        model.submit(state, ui.ctx(), action);
     }
 }
 

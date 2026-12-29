@@ -1,3 +1,4 @@
+mod commands;
 mod run_file;
 
 use super::*;
