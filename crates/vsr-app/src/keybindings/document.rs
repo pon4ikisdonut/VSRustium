@@ -58,7 +58,7 @@ pub(super) enum Change {
     Reset,
 }
 
-pub(super) fn format_sequence(seq: &[KeyChord]) -> String {
+pub(crate) fn format_sequence(seq: &[KeyChord]) -> String {
     seq.iter()
         .map(|c| {
             let mut out = String::new();
@@ -334,30 +334,7 @@ impl Document {
             out.replace_range(item.value.clone(), "");
         }
         if !append.is_empty() {
-            let newline = if text.contains("\r\n") { "\r\n" } else { "\n" };
-            let indent = layout
-                .items
-                .first()
-                .and_then(|first| text[layout.open..first.value.start].rsplit_once('\n'))
-                .map(|(_, indent)| indent)
-                .filter(|s| s.chars().all(|c| matches!(c, ' ' | '\t')))
-                .unwrap_or("    ");
-            let mut addition = String::new();
-            if !text[..layout.close].ends_with('\n') {
-                addition.push_str(newline);
-            }
-            for (i, binding) in append.iter().enumerate() {
-                addition.push_str(indent);
-                addition.push_str(&serde_json::to_string(binding)?);
-                if i + 1 < append.len() {
-                    addition.push(',');
-                }
-                addition.push_str(newline);
-            }
-            out.insert_str(layout.close, &addition);
-            if let Some(last) = layout.items.last().filter(|item| item.comma.is_none()) {
-                out.insert(last.value.end, ',');
-            }
+            return append_rules(text, &append);
         }
         Ok(out)
     }
@@ -395,4 +372,38 @@ impl Document {
         *self = new;
         Ok(())
     }
+}
+
+/// Append validated entries without serializing existing JSONC, including
+/// comments, unknown properties, trailing commas, BOM and line endings.
+pub(crate) fn append_rules(text: &str, append: &[Keybinding]) -> Result<String> {
+    let layout = array_layout(text)?;
+    let mut out = text.to_owned();
+    if !append.is_empty() {
+        let newline = if text.contains("\r\n") { "\r\n" } else { "\n" };
+        let indent = layout
+            .items
+            .first()
+            .and_then(|first| text[layout.open..first.value.start].rsplit_once('\n'))
+            .map(|(_, indent)| indent)
+            .filter(|s| s.chars().all(|c| matches!(c, ' ' | '\t')))
+            .unwrap_or("    ");
+        let mut addition = String::new();
+        if !text[..layout.close].ends_with('\n') {
+            addition.push_str(newline);
+        }
+        for (i, binding) in append.iter().enumerate() {
+            addition.push_str(indent);
+            addition.push_str(&serde_json::to_string(binding)?);
+            if i + 1 < append.len() {
+                addition.push(',');
+            }
+            addition.push_str(newline);
+        }
+        out.insert_str(layout.close, &addition);
+        if let Some(last) = layout.items.last().filter(|item| item.comma.is_none()) {
+            out.insert(last.value.end, ',');
+        }
+    }
+    Ok(out)
 }

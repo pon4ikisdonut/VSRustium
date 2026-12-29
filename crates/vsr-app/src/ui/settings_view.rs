@@ -161,6 +161,11 @@ pub fn show(state: &mut VsrAppState, ui: &mut Ui) {
         match panel.show(ui, state, &mut page.doc) {
             sync::Outcome::Stay => page.sync = Some(panel),
             sync::Outcome::Close => {}
+            sync::Outcome::Shortcuts { matcher, message } => {
+                state.keybindings = matcher;
+                state.toast(vsr_core::NotificationLevel::Info, message);
+                ui.ctx().request_repaint();
+            }
             sync::Outcome::Applied { imported, message } => {
                 if imported {
                     state.reload_workspace_settings();
@@ -442,7 +447,7 @@ impl Page {
                             egui::Button::new("Sync…"),
                         )
                         .on_hover_text(
-                            "Settings Sync — compare editor preferences with your own file",
+                            "Settings Sync — compare editor preferences or keyboard shortcuts with your own file",
                         )
                         .clicked()
                 {

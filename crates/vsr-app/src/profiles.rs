@@ -1,6 +1,7 @@
 //! Separate windows keep their own settings, extension registry and recovery locks.
 
 mod template;
+pub(crate) use template::shortcuts::collect as portable_shortcuts;
 
 use crate::{state::Overlay, VsrAppState};
 use anyhow::{ensure, Result};

@@ -2,6 +2,7 @@
 //! No persistent binding, network client, background watcher or workspace layer.
 mod files;
 mod panel;
+mod shortcuts;
 #[cfg(test)]
 mod tests;
 

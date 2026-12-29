@@ -1,4 +1,4 @@
-use super::{Direction, Document, Review, VsrAppState, KEYS};
+use super::{shortcuts, Direction, Document, Review, VsrAppState, KEYS};
 use crate::tasks::variables::command_path;
 use crate::ui::review::text as review_text;
 use crate::ui::settings_view::catalog::SETTINGS;
@@ -10,11 +10,14 @@ pub(in crate::ui::settings_view) enum Outcome {
     Stay,
     Close,
     Applied { imported: bool, message: String },
+    Shortcuts { matcher: vsr_config::KeybindingMatcher, message: String },
 }
 
 #[derive(Clone, Default)]
 pub(in crate::ui::settings_view) struct Panel {
     pub(super) review: Option<Review>,
+    pub(super) shortcut_review: Option<shortcuts::Review>,
+    shortcuts: bool,
     error: Option<String>,
 }
 
@@ -36,15 +39,28 @@ impl Panel {
         if close {
             return Outcome::Close;
         }
+        let before = self.shortcuts;
+        ui.horizontal_wrapped(|ui| {
+            ui.selectable_value(&mut self.shortcuts, false, "Editor Preferences");
+            ui.selectable_value(&mut self.shortcuts, true, "Keyboard Shortcuts");
+        });
+        if before != self.shortcuts {
+            self.review = None;
+            self.shortcut_review = None;
+            self.error = None;
+        }
         ui.separator();
         ScrollArea::vertical()
-            .id_salt("editor-settings-sync")
+            .id_salt(("editor-settings-sync", self.shortcuts))
             .auto_shrink([false, false])
             .show(ui, |ui| self.contents(ui, state, doc))
             .inner
     }
 
     fn contents(&mut self, ui: &mut Ui, state: &VsrAppState, doc: &mut Document) -> Outcome {
+        if self.shortcuts {
+            return shortcuts::show(ui, state, doc, &mut self.shortcut_review, &mut self.error);
+        }
         ui.label(
             "Choose a file in a folder you sync yourself. VSRustium copies the selected \
              editor preferences only when you confirm. It does not connect to a cloud service.",
@@ -176,7 +192,7 @@ fn display(value: Option<&Value>) -> String {
     }
 }
 
-fn path_label(path: &Path) -> String {
+pub(super) fn path_label(path: &Path) -> String {
     let path = command_path(path).unwrap_or_else(|_| path.to_string_lossy());
     review_text(&path).into_owned()
 }

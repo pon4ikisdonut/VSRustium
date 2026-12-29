@@ -559,6 +559,18 @@ fn shortcuts_enabled(state: &VsrAppState, ctx: &egui::Context) -> bool {
         || crate::app::editing_text_field(ctx))
 }
 
+/// Title bar shortcuts run after keybinding dispatch and cannot advertise
+/// themselves through the matcher. Keep the menu keys in one place.
+pub(crate) fn alt_shortcut(key: &str) -> Option<String> {
+    match key {
+        "left" => Some("Go Back".into()),
+        "right" => Some("Go Forward".into()),
+        _ => MENUS.iter().find_map(|&(name, menu_key, _)| {
+            (crate::app::keybinding_key(menu_key) == key).then(|| format!("{name} menu"))
+        }),
+    }
+}
+
 fn menu_bar(
     ui: &Ui,
     state: &VsrAppState,

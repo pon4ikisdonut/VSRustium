@@ -1,6 +1,7 @@
 //! Keyboard Shortcuts and the user keybindings.json editor share a matcher.
 
 mod document;
+pub(crate) use document::{append_rules, format_sequence};
 mod view;
 pub(crate) use view::{capture, paint_caps, show};
 #[cfg(test)]

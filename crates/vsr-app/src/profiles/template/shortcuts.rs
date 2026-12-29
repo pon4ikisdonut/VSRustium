@@ -40,7 +40,7 @@ fn allowed_operand(word: &str) -> bool {
     ) || serde_json::from_value::<vsr_core::LanguageId>(Value::String(word.into())).is_ok()
 }
 
-pub(super) fn collect(bytes: &[u8]) -> Result<(Vec<Keybinding>, usize)> {
+pub(crate) fn collect(bytes: &[u8]) -> Result<(Vec<Keybinding>, usize)> {
     let text = std::str::from_utf8(bytes)?;
     let json = vsr_config::parse_jsonc_value(text)?;
     let rows = json.as_array().context("Expected an array")?;

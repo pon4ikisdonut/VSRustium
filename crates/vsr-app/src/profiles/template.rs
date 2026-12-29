@@ -1,5 +1,5 @@
 //! A new local profile starts from reviewed User values, never from a directory copy.
-mod shortcuts;
+pub(super) mod shortcuts;
 
 use super::{Action, Request, VsrAppState};
 use crate::ui::settings_view::{
