@@ -430,8 +430,8 @@ pub fn show(state: &mut VsrAppState, ui: &mut Ui, tab_idx: usize, is_primary: bo
     } else {
         None
     };
-    let find_matches =
-        find_results.as_deref().and_then(|r| r.as_ref().ok()).map_or(&[][..], Vec::as_slice);
+    let empty = vsr_editor::FindIndex::default();
+    let find_matches = find_results.as_deref().and_then(|r| r.as_ref().ok()).unwrap_or(&empty);
 
     // Drain pending syntax edits for true incremental Tree-sitter reparse & send LSP didChange
     let Some(TabContent::Editor(doc)) = state.tabs.get_mut(tab_idx).map(|t| &mut t.content) else {
@@ -787,15 +787,16 @@ pub fn show(state: &mut VsrAppState, ui: &mut Ui, tab_idx: usize, is_primary: bo
             }
 
             // Find matches on this line
-            let first_match = find_matches.partition_point(|m| m.char_end <= line_char_start);
-            for (m_idx, m) in find_matches.iter().enumerate().skip(first_match) {
-                if m.char_start >= line_char_start + line_char_len {
-                    break;
-                }
-                let col_a = m.char_start.saturating_sub(line_char_start);
-                let col_b = (m.char_end - line_char_start).min(line_char_len);
-                let x_a = base_x + visual_col_offset(&line_str, col_a, tab_size) * char_width;
-                let x_b = base_x + visual_col_offset(&line_str, col_b, tab_size) * char_width;
+            let first_cell = ((text_area_rect.left() - base_x) / char_width).floor() as usize;
+            for (m_idx, cells) in find::highlights(
+                find_matches,
+                &line_str,
+                line_char_start..line_char_start + line_char_len,
+                first_cell,
+                tab_size,
+            ) {
+                let x_a = base_x + cells.start as f32 * char_width;
+                let x_b = base_x + cells.end as f32 * char_width;
                 let bg = if m_idx == state.find_bar.current_match {
                     p.editor_find_match_bg
                 } else {

@@ -115,7 +115,7 @@ fn alt_enter_waits_only_for_the_same_uninterrupted_search() {
         let doc = state.active_doc_mut().unwrap();
         doc.insert_text(&format!("x x\n{}", " ".repeat(super::super::FULL_SYNTAX_LIMIT)));
         let key = scan_key(doc, &options);
-        let result = doc.find_matches(&options).unwrap();
+        let result = FindEngine::index(&doc.buffer, &options).unwrap();
         // Hold the real cached_scan slot until the next paint without a timer.
         let pane = Id::new("deferred-find-test");
         let worker = Arc::new(OnceLock::<Results>::new());

@@ -8,6 +8,9 @@ use crate::buffer::TextBuffer;
 use crate::error::Result;
 use crate::history::EditOp;
 
+mod index;
+pub use index::FindIndex;
+
 /// Options controlling find and replace behavior.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct FindOptions {

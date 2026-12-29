@@ -14,7 +14,10 @@ use anyhow::{ensure, Context, Result};
 use serde_json::{json, Value};
 use vsr_app::{LogBuffer, VsrAppState};
 use vsr_core::{DocumentId, LanguageId, Position};
-use vsr_editor::{Cursor, EditGroup, EditOp, EditorDocument, EncodingInfo, UndoHistory};
+use vsr_editor::{
+    Cursor, EditGroup, EditOp, EditorDocument, EncodingInfo, FindEngine, FindOptions, TextBuffer,
+    UndoHistory,
+};
 use vsr_workspace::{fuzzy_filter_files, index_workspace_files, search_workspace, SearchOptions};
 
 const FILES: usize = 1024;
@@ -139,12 +142,46 @@ fn run(root: &Path) -> Result<Value> {
         },
         "open_file": {"bytes": data.len(), "encoding": "UTF-8 BOM, CRLF", "timing": open},
         "typing_history": [typing_history(2048)?, typing_history(8192)?],
+        "editor_find": editor_find()?,
         "insert_text": {
             "ascii": typing(&"abcdefgh".repeat(8), 4096)?,
             "unicode": typing(&"🌍e\u{301}Ж".repeat(16), 4096)?,
             "long_unicode": typing(&"🌍e\u{301}Ж".repeat(8192), 8)?,
         },
     }))
+}
+
+// Compare the complete eager result list and the widget's index over the same
+// warm buffer. Timers exclude verification, result destruction and rendering.
+fn editor_find() -> Result<Value> {
+    let count = 32_768;
+    let buffer = TextBuffer::from_text(&"aЖ\r\n".repeat(count));
+    let options = FindOptions { query: "Ж".into(), case_sensitive: true, ..Default::default() };
+    let mut list_bytes = 0;
+    let eager = sample(ROUNDS, || {
+        let now = Instant::now();
+        let list = FindEngine::find_all(&buffer, &options)?;
+        let elapsed = now.elapsed();
+        ensure!(list.len() == count);
+        list_bytes = list.capacity() * std::mem::size_of::<vsr_editor::FindMatch>();
+        Ok(elapsed)
+    })?;
+    let mut index_bytes = 0;
+    let indexed = sample(ROUNDS, || {
+        let now = Instant::now();
+        let index = FindEngine::index(&buffer, &options)?;
+        let elapsed = now.elapsed();
+        ensure!(index.len() == count);
+        ensure!(
+            index.get(&buffer, count - 1).context("missing last match")?.range.start
+                == Position::new(count - 1, 1)
+        );
+        index_bytes = index.allocated_bytes();
+        Ok(elapsed)
+    })?;
+    Ok(
+        json!({"buffer_bytes":buffer.len_bytes(),"hits":count,"list":eager,"list_heap_bytes":list_bytes,"index":indexed,"index_heap_bytes":index_bytes}),
+    )
 }
 
 // Measure grouping separately from the rope and rendering. The synthetic

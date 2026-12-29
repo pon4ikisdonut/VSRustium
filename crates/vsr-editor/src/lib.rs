@@ -24,7 +24,7 @@ pub use cursor::{
 };
 pub use document::{CursorBoundary, EditorDocument, EncodingInfo, GitDiffMarker, ScrollState};
 pub use error::{EditorError, Result};
-pub use find::{FindEngine, FindMatch, FindOptions};
+pub use find::{FindEngine, FindIndex, FindMatch, FindOptions};
 pub use folding::{compute_folding_ranges, FoldKind, FoldRange};
 pub use history::{EditGroup, EditOp, JournalEntry, PendingSyntaxEdit, Transaction, UndoHistory};
 pub use utf8_decoder::{

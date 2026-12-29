@@ -1,6 +1,6 @@
 //! Scroll controls and the syntax-coloured miniature beside the editor.
 use egui::{pos2, vec2, Color32, ColorImage, FontId, Id, Painter, Rect, Sense, TextureOptions, Ui};
-use vsr_editor::{EditorDocument, FindMatch, GitDiffMarker};
+use vsr_editor::{EditorDocument, FindIndex, GitDiffMarker};
 use vsr_syntax::{lex_highlight_range, HighlightSpan};
 
 use super::{cached, token_color, Highlights, MINIMAP_H_PADDING};
@@ -257,7 +257,7 @@ fn paint_markers(
     rect: Rect,
     doc: &EditorDocument,
     p: &ThemePalette,
-    matches: &[FindMatch],
+    matches: &FindIndex,
     page: f32,
 ) {
     let lines = doc.buffer.len_lines();
@@ -286,12 +286,15 @@ fn paint_markers(
         mark(line, 0, color);
         from = next(line).max(line + 1);
     }
-    let mut remaining = matches;
-    while let Some(m) = remaining.first() {
-        let line = m.range.start.line;
+    let mut from = 0;
+    while let Some((_, span)) = matches.at_or_after(from) {
+        let line = doc.buffer.char_to_line(span.start);
         mark(line, 1, p.editor_find_match_bg);
         let end = next(line).max(line + 1);
-        remaining = &remaining[remaining.partition_point(|m| m.range.start.line < end)..];
+        if end >= lines {
+            break;
+        }
+        from = doc.buffer.line_to_char(end);
     }
     for diag in &doc.diagnostics {
         mark(diag.range.start.line, 2, p.diagnostic_color(diag.severity));
@@ -316,7 +319,7 @@ pub(super) fn paint(
     line_height: f32,
     text_left: f32,
     line_width: f32,
-    matches: &[FindMatch],
+    matches: &FindIndex,
     syntax: Option<&[HighlightSpan]>,
     semantic: &Highlights,
 ) {
@@ -497,7 +500,7 @@ mod tests {
                         20.,
                         80.,
                         300.,
-                        &[],
+                        &FindIndex::default(),
                         None,
                         &Highlights::default(),
                     );

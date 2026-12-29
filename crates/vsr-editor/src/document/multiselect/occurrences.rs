@@ -3,7 +3,7 @@
 use super::{Cursor, EditorDocument, EditorError, Result, LIMIT, TOO_MANY};
 use crate::buffer::TextBuffer;
 use crate::cursor::{is_word_char, word_range_at};
-use crate::find::FindMatch;
+use crate::find::{FindIndex, FindMatch};
 use std::ops::Range;
 
 const MAX_PATTERN: usize = 64 * 1024;
@@ -17,6 +17,18 @@ fn boundary(buffer: &TextBuffer, at: usize) -> bool {
 }
 
 impl EditorDocument {
+    /// Resolve at most one cursor set from the current Find index. The UI
+    /// checks the active version before passing a cached index here.
+    pub fn select_index_matches(&mut self, index: &FindIndex) -> Result<bool> {
+        if index.len() > LIMIT {
+            return Err(TOO_MANY);
+        }
+        let hits = (0..index.len())
+            .map(|i| index.get(&self.buffer, i).ok_or(INVALID))
+            .collect::<Result<Vec<_>>>()?;
+        self.select_find_matches(&hits)
+    }
+
     /// Select the visible Find query's matches. The widget owns the version
     /// check. Validate the entire result before changing any selection.
     pub fn select_find_matches(&mut self, matches: &[FindMatch]) -> Result<bool> {

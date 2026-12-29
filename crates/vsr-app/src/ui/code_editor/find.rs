@@ -1,5 +1,6 @@
 //! Editor find widget. Navigation and single replacements share the cached highlights.
 
+use std::ops::Range;
 use std::sync::Arc;
 
 use egui::{
@@ -7,13 +8,53 @@ use egui::{
     StrokeKind, Ui,
 };
 use vsr_core::NotificationLevel;
-use vsr_editor::{Cursor, EditorDocument, FindEngine, FindMatch};
+use vsr_editor::{Cursor, EditorDocument, FindEngine, FindIndex, FindMatch};
 
 use crate::state::{FindBarState, TabContent, VsrAppState};
 use crate::theme::ThemePalette;
 use crate::ui::icons::codicon;
 
-type Results = Arc<Result<Vec<FindMatch>, String>>;
+type Results = Arc<Result<FindIndex, String>>;
+
+/// Seek to the first visible hit and measure each tab or character at most
+/// once. Recounting from column zero per hit is quadratic on minified text.
+pub(super) fn highlights<'a>(
+    matches: &'a FindIndex,
+    text: &'a str,
+    row: Range<usize>,
+    first_cell: usize,
+    tab: usize,
+) -> impl Iterator<Item = (usize, Range<usize>)> + 'a {
+    let mut chars = text.chars().peekable();
+    let mut position = row.start;
+    let mut cells = 0;
+    if !matches.is_empty() {
+        while cells < first_cell {
+            let Some(&ch) = chars.peek() else { break };
+            let next = cells + super::rows::cell_width(ch, cells, tab);
+            if next > first_cell {
+                break;
+            }
+            chars.next();
+            position += 1;
+            cells = next;
+        }
+    }
+    let first = position;
+    let mut advance = move |end| {
+        while position < end {
+            let Some(ch) = chars.next() else { break };
+            cells += super::rows::cell_width(ch, cells, tab);
+            position += 1;
+        }
+        cells
+    };
+    matches
+        .iter_from_char(first)
+        .take_while(move |(_, span)| span.start < row.end)
+        .filter(move |(_, span)| span.end > first)
+        .map(move |(i, span)| (i, advance(span.start)..advance(span.end.min(row.end))))
+}
 
 #[cfg(test)]
 mod select_tests;
@@ -109,7 +150,7 @@ pub(super) fn show_find_bar(
             pane.with("search"),
             key,
             &doc.buffer,
-            move |buffer| FindEngine::find_all(buffer, &options).map_err(|e| e.to_string()),
+            move |buffer| FindEngine::index(buffer, &options).map_err(|e| e.to_string()),
         )
     };
     if !primary {
@@ -118,7 +159,8 @@ pub(super) fn show_find_bar(
 
     // Only the primary pane owns the counter, current selection and error message.
     let slot = pane.with("find-selection");
-    let matches = results.as_deref().and_then(|r| r.as_ref().ok()).map_or(&[][..], Vec::as_slice);
+    let empty = FindIndex::default();
+    let matches = results.as_deref().and_then(|r| r.as_ref().ok()).unwrap_or(&empty);
     let error = results.as_deref().and_then(|r| r.as_ref().err());
     if bar.total_matches != matches.len() || bar.error.as_ref() != error {
         bar.total_matches = matches.len();
@@ -155,7 +197,7 @@ pub(super) fn show_find_bar(
     if select_all {
         // Validate the entire set before even navigating to its first match.
         // In particular a rejected query must preserve the previous selection.
-        match doc.select_find_matches(matches) {
+        match doc.select_index_matches(matches) {
             Ok(true) => {
                 bar.open = false;
                 bar.request_focus = false;
@@ -179,7 +221,8 @@ pub(super) fn show_find_bar(
         let result = if action == Some(Action::ReplaceAll) {
             doc.replace_all(&options, &bar.replace_text).map(Some)
         } else {
-            doc.replace_one(&options, &matches[bar.current_match], &bar.replace_text).map(|_| None)
+            let current = matches.get(&doc.buffer, bar.current_match)?;
+            doc.replace_one(&options, &current, &bar.replace_text).map(|_| None)
         };
         match result {
             Ok(Some(n)) => {
@@ -194,19 +237,15 @@ pub(super) fn show_find_bar(
     }
     if fresh || action.is_some() {
         bar.current_match = navigate(bar.current_match, matches.len(), action);
-        select(doc, &matches[bar.current_match], bounds.height(), font_size);
+        let current = matches.get(&doc.buffer, bar.current_match)?;
+        select(doc, &current, bounds.height(), font_size);
         ui.ctx().request_repaint();
     }
     results
 }
 
-fn first_at(matches: &[FindMatch], caret: usize) -> usize {
-    let index = matches.partition_point(|m| m.char_start < caret);
-    if index == matches.len() {
-        0
-    } else {
-        index
-    }
+fn first_at(matches: &FindIndex, caret: usize) -> usize {
+    matches.at_or_after(caret).map_or(0, |(index, _)| index)
 }
 
 fn navigate(current: usize, total: usize, action: Option<Action>) -> usize {
@@ -506,19 +545,35 @@ mod tests {
     use vsr_core::{DocumentId, LanguageId};
 
     #[test]
+    fn find_index_horizontal_scroll_keeps_tab_stops_row_boundaries_and_absolute_match_numbers() {
+        let b = vsr_editor::TextBuffer::from_text("x\n\tαx\txx\nxx");
+        let options = vsr_editor::FindOptions { query: "x".into(), ..Default::default() };
+        let hits = FindEngine::index(&b, &options).unwrap();
+        let visible = |left| highlights(&hits, "\tαx\txx", 2..8, left, 4).collect::<Vec<_>>();
+        assert_eq!(visible(0), [(1, 5..6), (2, 8..9), (3, 9..10)]);
+        assert_eq!(visible(7), [(2, 8..9), (3, 9..10)]);
+        assert_eq!(visible(9), [(3, 9..10)]);
+        assert!(visible(10).is_empty());
+        let options = vsr_editor::FindOptions { query: "x\n\tαx".into(), ..Default::default() };
+        let hits = FindEngine::index(&b, &options).unwrap();
+        assert_eq!(highlights(&hits, "\tαx\txx", 2..8, 0, 4).collect::<Vec<_>>(), [(0, 0..6)]);
+    }
+
+    #[test]
     fn navigation_wraps_at_both_ends_and_after_replacement() {
         let mut doc =
             EditorDocument::from_text(DocumentId::new(1), None, LanguageId::PlainText, "я x x");
         let options = FindBarState { query: "x".into(), ..Default::default() }.options();
-        let hits = doc.find_matches(&options).unwrap();
+        let hits = FindEngine::index(&doc.buffer, &options).unwrap();
         assert_eq!(first_at(&hits, 3), 1);
         assert_eq!(first_at(&hits, 5), 0);
         assert_eq!(navigate(0, 2, Some(Action::Previous)), 1);
         assert_eq!(navigate(1, 2, Some(Action::Next)), 0);
-        select(&mut doc, &hits[1], 300., 14.);
+        let hit = hits.get(&doc.buffer, 1).unwrap();
+        select(&mut doc, &hit, 300., 14.);
         assert_eq!(doc.primary_cursor().range(), (4, 5));
-        doc.replace_one(&options, &hits[1], "xx").unwrap();
-        let hits = doc.find_matches(&options).unwrap();
+        doc.replace_one(&options, &hit, "xx").unwrap();
+        let hits = FindEngine::index(&doc.buffer, &options).unwrap();
         assert_eq!(first_at(&hits, doc.primary_cursor().start()), 0);
     }
 
