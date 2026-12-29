@@ -4,6 +4,9 @@ use ropey::{Rope, RopeSlice};
 pub use vsr_core::LineEnding;
 use vsr_core::{Position, Range};
 
+#[cfg(test)]
+mod lsp_tests;
+
 /// Detects the predominant line ending in `text`.
 ///
 /// Counts `\r\n` vs standalone `\n`; returns [`LineEnding::Lf`] when equal or
@@ -73,10 +76,11 @@ pub(crate) fn append_normalized(out: &mut String, text: &str, ending: LineEnding
 pub struct TextBuffer {
     rope: Rope,
     line_ending: LineEnding,
-    // Tree-sitter counts LF only. If Ropey sees additional lines, keep
-    // one byte per editor break: LF for a parser break and space otherwise.
-    // Ropey's line/char conversions map between the two row numbers.
+    // One byte per Ropey break, with LF denoting a break in the target
+    // coordinate system. No maps for ordinary LF/CRLF text. Without lone
+    // CR, both projections can share the same rope.
     syntax_rows: Option<Rope>,
+    lsp_rows: Option<Rope>,
 }
 
 impl Default for TextBuffer {
@@ -88,7 +92,7 @@ impl Default for TextBuffer {
 impl TextBuffer {
     /// Creates an empty buffer with LF line endings.
     pub fn new() -> Self {
-        Self { rope: Rope::new(), line_ending: LineEnding::Lf, syntax_rows: None }
+        Self { rope: Rope::new(), line_ending: LineEnding::Lf, syntax_rows: None, lsp_rows: None }
     }
 
     /// Creates a buffer from `text`, automatically detecting its line ending.
@@ -107,9 +111,11 @@ impl TextBuffer {
     fn raw(text: &str, line_ending: LineEnding) -> Self {
         let rope = Rope::from_str(text);
         let breaks = rope.len_lines() - 1;
-        let syntax_rows = (breaks != text.matches('\n').count())
-            .then(|| Rope::from_str(&break_kinds(&rope, 0, breaks)));
-        Self { rope, line_ending, syntax_rows }
+        let mut buffer = Self { rope, line_ending, syntax_rows: None, lsp_rows: None };
+        if breaks != text.matches('\n').count() {
+            buffer.splice_row_maps(0, 0, breaks);
+        }
+        buffer
     }
 
     pub(crate) fn syntax_point(&self, byte: usize) -> Position {
@@ -124,14 +130,20 @@ impl TextBuffer {
         Position::new(line, byte - self.rope.line_to_byte(start))
     }
 
-    fn update_syntax_rows(&mut self, start: usize, before: usize, removed: &str, added: &str) {
+    fn update_row_maps(&mut self, start: usize, before: usize, removed: &str, added: &str) {
         let after = self.rope.len_lines();
         let old_lfs = removed.matches('\n').count();
         let new_lfs = added.matches('\n').count();
         if self.syntax_rows.is_none() && before + new_lfs == after + old_lfs {
             return;
         }
-        if before == after && old_lfs == 0 && new_lfs == 0 {
+        // A replacement may exchange CR and a Unicode separator without
+        // changing either count. Only skip a pure insertion or deletion.
+        if before == after
+            && old_lfs == 0
+            && new_lfs == 0
+            && (removed.is_empty() || added.is_empty())
+        {
             return;
         }
         // Include the preceding character: an edit can turn a lone CR into
@@ -139,13 +151,81 @@ impl TextBuffer {
         let first = self.rope.char_to_line(start.saturating_sub(1));
         let end = self.rope.char_to_line(start + added.chars().count());
         let old_end = before + end - after;
-        let rows = self.syntax_rows.get_or_insert_with(|| Rope::from_str(&"\n".repeat(before - 1)));
-        if old_end > first {
-            rows.remove(first..old_end);
+        self.splice_row_maps(first, old_end, end);
+    }
+
+    fn splice_row_maps(&mut self, first: usize, old_end: usize, end: usize) {
+        let kinds = break_kinds(&self.rope, first, end);
+        // Only lone CR distinguishes the two maps. If their line counts
+        // already agree, no lone CR can occur outside the replaced rows.
+        let shared = self.syntax_rows.as_ref().map(Rope::len_lines)
+            == self.lsp_rows.as_ref().map(Rope::len_lines)
+            && !kinds.contains('r');
+        if shared {
+            self.lsp_rows = None;
         }
-        if end > first {
-            rows.insert(first, &break_kinds(&self.rope, first, end));
+        let old_breaks = self.rope.len_lines() - 1 - end + old_end;
+        splice_map(&mut self.syntax_rows, old_breaks, first, old_end, &kinds);
+        if shared {
+            self.lsp_rows = self.syntax_rows.clone();
+        } else if self.lsp_rows.is_some() || kinds.contains(' ') {
+            let lsp = kinds.replace('r', "\n");
+            splice_map(&mut self.lsp_rows, old_breaks, first, old_end, &lsp);
         }
+    }
+
+    /// Number of LSP lines, counting CR, LF and CRLF as line endings.
+    pub fn lsp_len_lines(&self) -> usize {
+        self.lsp_rows.as_ref().unwrap_or(&self.rope).len_lines()
+    }
+
+    // The returned slice includes any line ending. A single protocol line
+    // may span many editor rows and many rope chunks.
+    fn lsp_line(&self, line: usize) -> Option<(usize, RopeSlice<'_>)> {
+        if line >= self.lsp_len_lines() {
+            return None;
+        }
+        let Some(rows) = &self.lsp_rows else {
+            return Some((self.rope.line_to_char(line), self.rope.line(line)));
+        };
+        let start = self.rope.line_to_char(rows.line_to_char(line));
+        let end = if line + 1 == rows.len_lines() {
+            self.len_chars()
+        } else {
+            self.rope.line_to_char(rows.line_to_char(line + 1))
+        };
+        Some((start, self.rope.slice(start..end)))
+    }
+
+    /// Converts an absolute Unicode scalar offset to a zero-based LSP UTF-16
+    /// position. An offset between CR and LF has no protocol representation.
+    pub fn char_to_lsp(&self, index: usize) -> Option<Position> {
+        if index > self.len_chars() {
+            return None;
+        }
+        let row = self.rope.char_to_line(index);
+        let line = self.lsp_rows.as_ref().map_or(row, |rows| rows.char_to_line(row));
+        let (start, slice) = self.lsp_line(line)?;
+        let offset = index - start;
+        if offset > strip_line_ending_len(slice) {
+            return None;
+        }
+        Some(Position::new(line, slice.char_to_utf16_cu(offset)))
+    }
+
+    /// Converts a zero-based LSP UTF-16 position to an exact scalar offset.
+    /// Rejects out-of-range columns, line endings and split surrogate pairs.
+    pub fn lsp_to_char(&self, pos: Position) -> Option<usize> {
+        let (start, slice) = self.lsp_line(pos.line)?;
+        if pos.character > slice.len_utf16_cu() {
+            return None;
+        }
+        let offset = slice.utf16_cu_to_char(pos.character);
+        if offset > strip_line_ending_len(slice) || slice.char_to_utf16_cu(offset) != pos.character
+        {
+            return None;
+        }
+        Some(start + offset)
     }
 
     /// Returns a read-only reference to the underlying [`Rope`].
@@ -389,7 +469,7 @@ impl TextBuffer {
         if !text.is_empty() {
             let before = self.len_lines();
             self.rope.insert(idx, text);
-            self.update_syntax_rows(idx, before, "", text);
+            self.update_row_maps(idx, before, "", text);
         }
     }
 
@@ -403,7 +483,7 @@ impl TextBuffer {
         let deleted = self.rope.slice(s..e).to_string();
         let before = self.len_lines();
         self.rope.remove(s..e);
-        self.update_syntax_rows(s, before, &deleted, "");
+        self.update_row_maps(s, before, &deleted, "");
         deleted
     }
 
@@ -457,10 +537,38 @@ impl TextBuffer {
 }
 
 fn break_kinds(rope: &Rope, first: usize, end: usize) -> String {
-    rope.lines_at(first)
-        .take(end - first)
-        .map(|line| if line.char(line.len_chars() - 1) == '\n' { '\n' } else { ' ' })
-        .collect()
+    let mut kinds = String::with_capacity(end - first);
+    for line in rope.lines_at(first).take(end - first) {
+        kinds.push(match line.char(line.len_chars() - 1) {
+            '\n' => '\n', // LF or CRLF: both Tree-sitter and LSP.
+            '\r' => 'r',  // Lone CR: LSP only.
+            _ => ' ',     // VT, FF, NEL, LS and PS: editor only.
+        });
+    }
+    kinds
+}
+
+fn splice_map(
+    map: &mut Option<Rope>,
+    old_breaks: usize,
+    first: usize,
+    old_end: usize,
+    kinds: &str,
+) {
+    if first == 0 && old_end == old_breaks {
+        *map = Some(Rope::from_str(kinds));
+    } else {
+        let rows = map.get_or_insert_with(|| Rope::from_str(&"\n".repeat(old_breaks)));
+        if old_end > first {
+            rows.remove(first..old_end);
+        }
+        if !kinds.is_empty() {
+            rows.insert(first, kinds);
+        }
+    }
+    if map.as_ref().is_some_and(|rows| rows.len_lines() == rows.len_chars() + 1) {
+        *map = None;
+    }
 }
 
 fn strip_line_ending_len(slice: RopeSlice<'_>) -> usize {
