@@ -76,6 +76,9 @@ struct ExplorerView {
     timeline: bool,
     last_file: Option<PathBuf>,
     selected_dir: Option<PathBuf>,
+    selected_file: Option<PathBuf>,
+    row_hint: usize,
+    reveal_selection: bool,
     moved_folder: Option<PathBuf>,
 }
 
@@ -138,35 +141,17 @@ fn explorer_id(state: &VsrAppState) -> egui::Id {
     egui::Id::new(("explorer", state.workspace_id()))
 }
 
-// Explorer UI state can survive a tree rebuild. A removed folder or an
-// invisible single-folder root must not override the active file's parent.
-fn has_folder_row(tree: &vsr_workspace::FileTree, dir: &std::path::Path) -> bool {
-    let mut node = tree.root();
-    while node.expanded {
-        let Some(child) =
-            node.children.iter().take_while(|n| n.is_dir).find(|n| dir.starts_with(&n.path))
-        else {
-            return false;
-        };
-        if child.path == dir {
-            return true;
-        }
-        node = child;
-    }
-    false
-}
-
 pub(crate) fn find_in_folder(state: &mut VsrAppState, ctx: &egui::Context) {
     let active = state.active_tab_ref().and_then(|tab| tab.file_path());
     let selected = if state.sidebar_visible
         && state.active_view == ActivityView::Explorer
         && !state.editor_focused
         && !state.terminal_focused
+        && !state.debug_console_focused
     {
         ctx.data(|d| d.get_temp::<ExplorerView>(explorer_id(state)))
             .filter(|view| view.last_file.as_deref() == active && !view.collapsed)
-            .and_then(|view| view.selected_dir)
-            .filter(|dir| state.file_tree.as_ref().is_some_and(|tree| has_folder_row(tree, dir)))
+            .and_then(|view| view.folder(state.file_tree.as_ref()?).map(PathBuf::from))
     } else {
         None
     };
@@ -233,9 +218,7 @@ fn show_explorer(state: &mut VsrAppState, ui: &mut Ui) {
     let changed = active != view.last_file.as_deref();
     if changed {
         view.last_file = active.map(PathBuf::from);
-    }
-    if changed || state.editor_focused {
-        view.selected_dir = None;
+        view.clear_selection();
     }
 
     let tool_width = if root.is_some() && ui.rect_contains_pointer(ui.available_rect_before_wrap())
@@ -264,7 +247,7 @@ fn show_explorer(state: &mut VsrAppState, ui: &mut Ui) {
                     tree.collapse(&path);
                 }
             }
-            view.selected_dir = None;
+            view.clear_selection();
         }
         if explorer_button(&mut bar, &p, '\u{eb37}', "Refresh Explorer").clicked() {
             if let Some(tree) = &mut state.file_tree {
@@ -279,9 +262,11 @@ fn show_explorer(state: &mut VsrAppState, ui: &mut Ui) {
             [('\u{ea80}', "New Folder…", true), ('\u{ea7f}', "New File…", false)]
         {
             if explorer_button(&mut bar, &p, glyph, tip).clicked() {
-                let parent = view
-                    .selected_dir
-                    .as_deref()
+                let parent = state
+                    .file_tree
+                    .as_ref()
+                    .filter(|_| !state.editor_focused)
+                    .and_then(|tree| view.folder(tree))
                     .or_else(|| view.last_file.as_deref()?.parent())
                     .filter(|path| {
                         (path.starts_with(dir)
@@ -436,8 +421,7 @@ impl<'a> TreeRows<'a> {
             return result;
         }
         while result.len() < limit {
-            let slice = self.slices.partition_point(|(start, _, _)| *start <= first) - 1;
-            let Some(parent) = self.parents[slice] else { break };
+            let Some(parent) = self.parent(first) else { break };
             result.push(parent);
             first = parent;
         }
@@ -472,6 +456,10 @@ fn explorer_tree(
     view: &mut ExplorerView,
     reveal: bool,
 ) {
+    let keys = explorer::keys(state, ui);
+    let focused = explorer_focused(state, ui.ctx());
+    let focus = std::mem::take(&mut view.reveal_selection);
+    let reveal = reveal || (focus && view.selection().is_none());
     let Some(tree) = state.file_tree.as_mut() else { return };
     let active = view.last_file.as_deref();
     let root = active
@@ -492,8 +480,38 @@ fn explorer_tree(
         }
     }
 
-    let mut rows = TreeRows::default();
-    rows.append(&tree.root().children, 0);
+    let mut rows = TreeRows::new(tree);
+    let mut open_file = None;
+    let mut folder_error = None;
+    let previous = view.row_hint;
+    let mut destination = if focus || focused {
+        view.current(&rows, focus).filter(|index| focus || *index != previous)
+    } else {
+        None
+    };
+    for key in keys {
+        match view.step(&rows, key) {
+            Some(explorer::Action::Select(index)) => {
+                view.select(index, rows.row(index).1);
+                destination = Some(index);
+            }
+            Some(explorer::Action::Toggle(dir)) => {
+                if let Err(error) = tree.toggle_expand(&dir) {
+                    folder_error = Some(error);
+                }
+                rows = TreeRows::new(tree);
+                destination = view.current(&rows, false);
+                if folder_error.is_some() {
+                    break;
+                }
+            }
+            Some(explorer::Action::Open(path)) => {
+                open_file = Some(path);
+                break;
+            }
+            None => {}
+        }
+    }
     let pin_limit = if view.sticky.unwrap_or_else(|| sticky_enabled(&state.settings)) {
         ((ui.available_height() / (4.0 * ROW)) as usize).min(5)
     } else {
@@ -501,26 +519,22 @@ fn explorer_tree(
     };
     let mut scroll = ScrollArea::vertical().id_salt(root).auto_shrink([false, false]);
     let moved = view.moved_folder.take();
-    if let Some(path) =
-        moved.as_deref().or_else(|| active.filter(|path| reveal && path.starts_with(root)))
-    {
-        let index = rows.slices.iter().find_map(|(start, _, nodes)| {
-            nodes.iter().position(|node| node.path == path).map(|pos| start + pos)
-        });
-        if let Some(index) = index {
-            let y = index as f32 * ROW;
-            let height = ui.available_height();
-            let id = ui.make_persistent_id(egui::Id::new(root));
-            let offset = egui::scroll_area::State::load(ui.ctx(), id).unwrap_or_default().offset.y;
-            if y < offset + pin_limit as f32 * ROW || y + ROW > offset + height {
-                scroll = scroll
-                    .vertical_scroll_offset((y - (height * 0.5 / ROW).floor() * ROW).max(0.0));
-            }
+    let active = view.last_file.as_deref();
+    let target =
+        moved.as_deref().or_else(|| active.filter(|path| reveal && path.starts_with(root)));
+    if let Some(index) = destination.or_else(|| rows.index(target?)) {
+        let y = index as f32 * ROW;
+        let height = ui.available_height();
+        let id = ui.make_persistent_id(egui::Id::new(root));
+        let offset = egui::scroll_area::State::load(ui.ctx(), id).unwrap_or_default().offset.y;
+        if y < offset + pin_limit as f32 * ROW || y + ROW > offset + height {
+            scroll =
+                scroll.vertical_scroll_offset((y - (height * 0.5 / ROW).floor() * ROW).max(0.0));
         }
     }
     let mut toggle_dir = None;
+    let mut clicked_folder = None;
     let mut find_folder = None;
-    let mut open_file = None;
     let mut next_overlay = None;
     let p = &state.palette;
     let guides = ui.rect_contains_pointer(ui.available_rect_before_wrap());
@@ -550,7 +564,14 @@ fn explorer_tree(
                 continue;
             }
             let resp = ui.interact(hit, ui.id().with(&row.path), Sense::click());
-            let selected = view.selected_dir.as_deref().or(active) == Some(row.path.as_path());
+            let selection = if focused {
+                view.selection()
+            } else if state.editor_focused {
+                active
+            } else {
+                view.selection().or(active)
+            };
+            let selected = selection == Some(row.path.as_path());
             let painter = &ui.painter_at(hit);
             if slot.is_some() {
                 painter.rect_filled(rect, 0, p.side_bar_bg);
@@ -559,6 +580,9 @@ fn explorer_tree(
                 let color =
                     if state.editor_focused { p.list_hover_bg } else { p.list_active_selection_bg };
                 painter.rect_filled(rect, 0, color);
+                if focused {
+                    painter.rect_stroke(rect, 0, (1., p.focus_border), egui::StrokeKind::Inside);
+                }
             } else if resp.hovered() || resp.context_menu_opened() {
                 painter.rect_filled(rect, 0, p.list_hover_bg);
             }
@@ -623,12 +647,12 @@ fn explorer_tree(
                 painter.circle_filled(center, 3.5, color);
             }
             if resp.clicked() {
+                if row.is_dir {
+                    clicked_folder = Some(idx);
+                }
                 if slot.is_some() && resp.interact_pointer_pos().is_some_and(|pos| pos.x > x + 9.0)
                 {
                     reveal_parent = Some(idx);
-                    view.selected_dir = Some(row.path.clone());
-                    state.editor_focused = false;
-                    state.terminal_focused = false;
                 } else if row.is_dir {
                     toggle_dir = Some(row.path.clone());
                     if slot.is_some() {
@@ -636,7 +660,6 @@ fn explorer_tree(
                     }
                 } else {
                     open_file = Some(row.path.clone());
-                    view.selected_dir = None;
                 }
             }
             resp.context_menu(|ui| {
@@ -748,17 +771,19 @@ fn explorer_tree(
         current.store(ui.ctx(), output.id);
         ui.ctx().request_repaint();
     }
+    if let Some(index) = clicked_folder {
+        view.select(index, rows.row(index).1);
+    }
     if let Some(dir) = toggle_dir {
-        match tree.toggle_expand(&dir) {
-            Ok(_) => {
-                view.selected_dir = Some(dir);
-                state.editor_focused = false;
-                state.terminal_focused = false;
-            }
-            Err(err) => {
-                state.toast(NotificationLevel::Error, format!("Could not open folder: {err}"))
-            }
+        if let Err(error) = tree.toggle_expand(&dir) {
+            folder_error = Some(error);
         }
+    }
+    if clicked_folder.is_some() {
+        explorer::take_keyboard(state, &ctx);
+    }
+    if let Some(error) = folder_error {
+        state.toast(NotificationLevel::Error, format!("Could not open folder: {error}"));
     }
     if let Some(dir) = find_folder {
         search::in_folder(state, &ctx, dir);
@@ -774,8 +799,10 @@ fn explorer_tree(
         state.remove_folder(&path);
     }
     if let Some(path) = open_file {
-        state.terminal_focused = false;
-        state.open_file(&path);
+        if state.open_file(&path).is_some() {
+            view.clear_selection();
+            release_explorer(state, &ctx);
+        }
     }
     if let Some(overlay) = next_overlay {
         open_overlay(state, overlay);
@@ -956,7 +983,10 @@ fn show_timeline(state: &VsrAppState, ui: &mut Ui) {
 }
 
 mod controls;
+mod explorer;
 pub(super) use controls::confirmation_modal;
+use explorer::release_explorer;
+pub(crate) use explorer::{explorer_focused, focus_explorer, pause_explorer};
 mod debug;
 mod extensions;
 mod search;

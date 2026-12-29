@@ -166,7 +166,11 @@ impl VsrApp {
             return;
         }
         self.begin_switch(ctx);
-        self.zen_escape(ctx);
+        if sidebar::explorer_focused(&self.state, ctx) {
+            self.cancel_zen_escape();
+        } else {
+            self.zen_escape(ctx);
+        }
         // Cancel the drag before Escape reaches a keybinding or an open find field.
         if self.state.dragged_tab_id.is_some()
             && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, Key::Escape))
@@ -230,7 +234,11 @@ impl VsrApp {
             };
 
             let mut candidates = key_event_specs(key, modifiers);
-            let mut context = context_keys(&self.state);
+            let files = sidebar::explorer_focused(&self.state, ctx);
+            let mut context = context_keys(&self.state)
+                .with_bool("filesExplorerFocus", files)
+                .with_bool("explorerViewletFocus", files)
+                .with_bool("listFocus", files);
             if editing_text_field(ctx) {
                 context =
                     context.with_bool("editorTextFocus", false).with_bool("terminalFocus", false);

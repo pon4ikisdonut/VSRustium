@@ -245,7 +245,7 @@ impl KeybindingMatcher {
                 Some("terminalFocus && !terminalAltBuffer"),
             ),
             ("ctrl+,", "workbench.action.openSettings", None),
-            ("ctrl+shift+e", "workbench.view.explorer", None),
+            ("ctrl+shift+e", "workbench.view.explorer", files_search),
             // Retain the original command ID so existing unbindings still apply.
             ("ctrl+shift+f", "workbench.view.search", files_search),
             ("ctrl+shift+h", "workbench.action.replaceInFiles", files_search),

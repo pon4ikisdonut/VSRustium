@@ -453,6 +453,10 @@ pub fn show(state: &mut VsrAppState, ui: &mut Ui) {
     if !open {
         layout.on_hover_text("Customize Layout");
     }
+    // egui 0.31 menu bars do not participate in Memory::any_popup_open.
+    if menus.is_some() {
+        crate::ui::sidebar::pause_explorer(state, &ctx);
+    }
     menus.store(&ctx, ui.id());
 
     if let Some(command) = pending {
@@ -658,6 +662,11 @@ fn menu_bar(
         let rect = Rect::from_min_size(pos2(x, start.y - 11.0), vec2(width, 22.0));
         let button = ui.interact(rect, id, Sense::click_and_drag());
         if shortcut {
+            // Alt+letter and Escape can arrive together. In that case egui
+            // closes the menu before the bar state can report it as open.
+            if ui.input(|i| i.key_pressed(Key::Escape)) {
+                crate::ui::sidebar::pause_explorer(state, ui.ctx());
+            }
             menus.replace(egui::menu::MenuRoot::new(rect.left_bottom(), button.id));
         }
         let open = menus.bar_menu(&button, |ui| show_items(ui, state, items, pending)).is_some();

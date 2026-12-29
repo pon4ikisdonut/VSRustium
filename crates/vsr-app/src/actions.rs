@@ -235,8 +235,8 @@ pub fn execute_command(state: &mut VsrAppState, ctx: &Context, command_id: &str)
         "workbench.action.zoomReset" => {
             state.settings.editor_font_size = 14.0;
         }
-        "workbench.view.explorer" => {
-            toggle_activity_view(state, ActivityView::Explorer);
+        "workbench.view.explorer" | "workbench.files.action.focusFilesExplorer" => {
+            crate::ui::sidebar::focus_explorer(state, ctx);
         }
         "workbench.view.search" | "workbench.action.findInFiles" => {
             crate::ui::sidebar::focus_search(state, ctx, false);
