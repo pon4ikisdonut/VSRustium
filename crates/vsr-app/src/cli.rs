@@ -14,6 +14,7 @@ Usage:
   vsr-app --verify-update DIRECTORY
   vsr-app --verify-update-asset FILE
   vsr-app --verify-update-package DIRECTORY CHANNEL RUNTIME
+  vsr-app --verify-update-host DIRECTORY CHANNEL
 
 Editor options:
   -g, --goto FILE:LINE[:COLUMN]  Open one existing file after session recovery.
@@ -35,12 +36,17 @@ Without a GUI:
                                 Windows: portable-zip with windows-MAJOR
                                 Linux: standalone, deb, arch or appimage with glibc-MAJOR.MINOR
                                 macOS: app-zip with macos-MAJOR.MINOR
+      --verify-update-host DIRECTORY CHANNEL
+                                Verify the same package, then check the signed minimum
+                                with system getconf (Linux x86_64 GNU) or sw_vers (macOS).
+                                No installation. Other builds require manual comparison.
 
 Examples:
   vsr-app -g src/main.rs:42:7
   vsr-app --profile Work --goto \"C:\\My Project\\notes.txt:12\"
   vsr-app -g -- -notes.txt:3
   vsr-app --verify-update-package Downloads deb glibc-2.36
+  vsr-app --verify-update-host Downloads deb
 ";
 
 #[derive(Debug)]

@@ -15,6 +15,7 @@ enum Verification {
     Release(PathBuf),
     Asset(PathBuf),
     Package(PathBuf, vsr_app::UpdateTarget),
+    Host(PathBuf, vsr_app::UpdateChannel),
 }
 
 #[derive(Debug, Default)]
@@ -67,6 +68,21 @@ impl Options {
                         ensure!(!value.as_encoded_bytes().starts_with(b"-"), Goto::USAGE);
                     }
                     options.goto = Some(Goto::parse(&value)?);
+                }
+                Some("--verify-update-host") => {
+                    const USAGE: &str = "Use --verify-update-host DIRECTORY CHANNEL on its own";
+                    let path = args.next().context(USAGE)?;
+                    let channel = args.next().context(USAGE)?;
+                    ensure!(
+                        first
+                            && !path.is_empty()
+                            && !path.as_encoded_bytes().starts_with(b"-")
+                            && args.next().is_none(),
+                        USAGE
+                    );
+                    let channel = vsr_app::UpdateChannel::parse(channel.to_str().context(USAGE)?)?;
+                    options.verify_update = Some(Verification::Host(path.into(), channel));
+                    return Ok(options);
                 }
                 Some("--verify-update-package") => {
                     const USAGE: &str =
@@ -161,6 +177,18 @@ fn main() -> anyhow::Result<()> {
                 let p = vsr_app::verify_update_asset(&path)?;
                 print_package(&p);
                 println!("Package {} requires {}. Check runtime and package manager compatibility separately. No files installed.", p.kind, p.runtime);
+            }
+            Verification::Host(dir, channel) => {
+                let (p, detected) = channel.verify_host(&dir)?;
+                print_package(&p);
+                println!(
+                    "Channel {} for {} {}. Detected {detected} meets the signed minimum {}.",
+                    p.kind,
+                    std::env::consts::OS,
+                    std::env::consts::ARCH,
+                    p.runtime
+                );
+                println!("Other dependencies and installation ownership were not checked. No files installed.");
             }
             Verification::Package(dir, target) => {
                 let p = target.verify_package(&dir)?;
@@ -285,6 +313,7 @@ mod tests {
             "--verify-update DIRECTORY",
             "--verify-update-asset FILE",
             "--verify-update-package DIRECTORY CHANNEL RUNTIME",
+            "--verify-update-host DIRECTORY CHANNEL",
             "--goto",
             "--profile",
             "--smoke-test",
@@ -330,6 +359,50 @@ mod tests {
         ] {
             assert!(parse(args).is_err(), "{args:?}");
         }
+    }
+
+    #[test]
+    fn update_host_accepts_only_a_directory_and_exact_channel() -> anyhow::Result<()> {
+        let flag = "--verify-update-host";
+        let path = "Downloads/Release Ω";
+        let options = parse(&[flag, path, "appimage"])?;
+        assert_eq!(
+            options.verify_update,
+            Some(Verification::Host(path.into(), vsr_app::UpdateChannel::parse("appimage")?))
+        );
+        assert!(options.initial_path.is_none() && options.profile.is_none());
+        for args in [
+            &[flag][..],
+            &[flag, path],
+            &[flag, "", "deb"],
+            &[flag, "--help", "deb"],
+            &[flag, path, "deb "],
+            &[flag, path, "auto"],
+            &[flag, path, "--version"],
+            &[flag, path, "deb", "glibc-2.37"],
+            &[flag, path, "deb", "--profile=work"],
+            &["--smoke-test", flag, path, "deb"],
+            &["--verify-update", path, flag, path, "deb"],
+        ] {
+            assert!(parse(args).is_err(), "{args:?}");
+        }
+        assert_eq!(parse(&["--", flag])?.initial_path, Some(flag.into()));
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn update_host_preserves_directory_bytes_but_rejects_non_utf8_channels() -> anyhow::Result<()> {
+        use std::os::unix::ffi::OsStringExt;
+        let flag = OsString::from("--verify-update-host");
+        let value = OsString::from_vec(vec![b'x', 0x80]);
+        let parsed = Options::parse([flag.clone(), value.clone(), "deb".into()].into_iter())?;
+        assert_eq!(
+            parsed.verify_update,
+            Some(Verification::Host(value.clone().into(), vsr_app::UpdateChannel::parse("deb")?))
+        );
+        assert!(Options::parse([flag, ".".into(), value].into_iter()).is_err());
+        Ok(())
     }
 
     #[test]

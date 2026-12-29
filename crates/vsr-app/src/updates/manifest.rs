@@ -1,9 +1,9 @@
 //! Offline verification of a complete signed release or one named download.
-//! No network, extraction or execution.
+//! No network, extraction or execution of downloaded files.
 mod package;
 use anyhow::{ensure, Context, Result};
 use ed25519_dalek::{Signature, VerifyingKey};
-pub use package::{verify_update_asset, UpdateTarget, VerifiedPackage};
+pub use package::{verify_update_asset, UpdateChannel, UpdateTarget, VerifiedPackage};
 use semver::Version;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};

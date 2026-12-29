@@ -187,6 +187,7 @@ fn check_fixture(fixture: &Path, expected: &str) -> Result<()> {
     let source = fixture.join("stage");
     let installed = "0.1.6";
     let (version, commit) = verify(&source, &pin, installed)?;
+    check_host_runtime(&source, &pin, installed, expected)?;
     check_single_download(&source, &pin, installed)?;
     assert_eq!(version, expected);
     assert_eq!(commit, "0123456789abcdef0123456789abcdef01234567");
@@ -223,6 +224,59 @@ fn check_fixture(fixture: &Path, expected: &str) -> Result<()> {
     fs::copy(source.join("vsr-app"), &linux)?;
     fs::write(dir.join(MANIFEST), vec![0; 16385])?;
     assert!(verify(dir, &pin, installed).is_err());
+    Ok(())
+}
+
+#[test]
+fn host_runtime_requires_the_enrolled_key_before_probing() -> Result<()> {
+    let channel = UpdateChannel::parse("deb")?;
+    let dir = tempfile::tempdir()?;
+    for key in ["", "not a public key"] {
+        let error = channel
+            .verify_with(dir.path(), key, "0.1.6", Platform::Linux, || panic!("unexpected probe"))
+            .unwrap_err();
+        assert!(error.to_string().contains("key"));
+    }
+    if PIN.trim().is_empty() {
+        assert!(channel.verify_host(dir.path()).unwrap_err().to_string().contains("no enrolled"));
+    }
+    Ok(())
+}
+
+fn check_host_runtime(source: &Path, pin: &str, installed: &str, version: &str) -> Result<()> {
+    let channel = UpdateChannel::parse("deb")?;
+    let check = |value: &str| {
+        channel.verify_with(source, pin, installed, Platform::Linux, || Ok(value.to_owned()))
+    };
+    for valid in ["glibc-2.36", "glibc-2.100"] {
+        let (report, detected) = check(valid)?;
+        assert_eq!(report.kind, "deb");
+        assert_eq!(report.runtime, "glibc-2.36");
+        assert_eq!(detected, valid);
+    }
+    for invalid in ["glibc-2.35", "glibc-2.9", "macos-14.0", ""] {
+        assert!(check(invalid).is_err(), "{invalid}");
+    }
+    let error = channel
+        .verify_with(source, pin, installed, Platform::Linux, || anyhow::bail!("unavailable"))
+        .unwrap_err();
+    assert!(error.to_string().contains("--verify-update-package"));
+    let never = || -> Result<String> { panic!("unexpected runtime probe") };
+    assert!(channel.verify_with(source, pin, installed, Platform::Windows, never).is_err());
+    assert!(channel.verify_with(source, pin, version, Platform::Linux, never).is_err());
+    let mac = UpdateChannel::parse("app-zip")?;
+    if version == "0.2.3" {
+        for build in [Platform::MacArm, Platform::MacIntel] {
+            let (report, _) =
+                mac.verify_with(source, pin, installed, build, || Ok("macos-11.0".into()))?;
+            assert_eq!(report.kind, "app-zip");
+            assert!(mac
+                .verify_with(source, pin, installed, build, || Ok("macos-10.15".into()))
+                .is_err());
+        }
+    } else {
+        assert!(mac.verify_with(source, pin, installed, Platform::MacArm, never).is_err());
+    }
     Ok(())
 }
 
@@ -306,6 +360,10 @@ fn check_single_download(source: &Path, pin: &str, installed: &str) -> Result<()
             let mut changed = original.clone();
             changed[0] ^= 1;
             fs::write(root.join(name), changed)?;
+            let host = UpdateChannel::parse(&item.kind)?;
+            assert!(host
+                .verify_with(&root, pin, installed, target, || panic!("unauthenticated probe"))
+                .is_err());
             assert!(package::verify(&path, pin, installed, target).is_err());
             assert!(channel.verify_with(&root, pin, installed, target).is_err());
             fs::write(root.join(name), &original[1..])?;
