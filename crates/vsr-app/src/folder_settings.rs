@@ -39,8 +39,8 @@ const MAX_FOLDER_BYTES: u64 = 1024 * 1024;
 // Large folder lists and their JSONC comments survive Save Workspace As.
 // The settings and all other top-level data still share the 1 MiB budget.
 const MAX_PROJECT_BYTES: u64 = 4 * MAX_FOLDER_BYTES;
-const SEMANTIC: &str = "editor.semanticHighlighting.enabled";
-const INLAY_HINTS: &str = "editor.inlayHints.enabled";
+pub(crate) const SEMANTIC: &str = "editor.semanticHighlighting.enabled";
+pub(crate) const INLAY_HINTS: &str = "editor.inlayHints.enabled";
 
 #[cfg(test)]
 mod tests;

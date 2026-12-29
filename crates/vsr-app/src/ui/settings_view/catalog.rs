@@ -193,10 +193,17 @@ pub(super) const SETTINGS: &[Setting] = &[
     ),
     item("editor.formatOnSave", "Editor: Format On Save", "Format a file on save.", Check, true),
     item(
-        "editor.inlayHints.enabled",
+        crate::folder_settings::INLAY_HINTS,
         "Editor › Inlay Hints: Enabled",
         "Show type and parameter hints at the ends of visible lines when the language server provides them.",
         Choice(&["on", "off"]),
+        false,
+    ),
+    item(
+        crate::folder_settings::SEMANTIC,
+        "Editor: Semantic Highlighting",
+        "Use language server colors when available, or follow the color theme.",
+        Choice(&["configuredByTheme", "true", "false"]),
         false,
     ),
     item(
@@ -315,5 +322,6 @@ mod tests {
         assert_eq!(count("@id:workbench.localHistory.enabled", 2), 1);
         assert_eq!(count("breadcrumbs", 1), 3);
         assert_eq!(count("@id:editor.inlayHints.enabled", 1), 1);
+        assert_eq!(count("@id:editor.semanticHighlighting.enabled", 1), 1);
     }
 }

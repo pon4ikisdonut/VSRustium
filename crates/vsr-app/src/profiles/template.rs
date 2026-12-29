@@ -47,7 +47,7 @@ impl Contents {
             settings.apply_patch(serde_json::from_str::<SettingsPatch>(&json)?)?;
         }
         if parts.editor {
-            self.settings = editor_preferences(&serde_json::to_value(&settings)?)?;
+            self.settings = editor_preferences(&serde_json::to_value(&settings)?, source)?;
         }
         if parts.appearance {
             let name = settings.workbench_color_theme.trim();

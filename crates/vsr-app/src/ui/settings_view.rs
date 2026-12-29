@@ -4,7 +4,7 @@ mod document;
 pub(crate) mod drafts;
 pub(crate) mod sync;
 
-use crate::folder_settings::Scope;
+use crate::folder_settings::{Scope, INLAY_HINTS, SEMANTIC};
 use egui::{vec2, Align, Align2, FontId, Layout, Rect, RichText, ScrollArea, Sense, Stroke, Ui};
 use serde_json::Value;
 use std::collections::HashMap;
@@ -731,13 +731,19 @@ fn control(
             let icon_theme = FileIconTheme::from_id(value.as_str());
             let selected = if matches!(s.kind, Kind::IconTheme) {
                 icon_theme.map_or("Seti (unknown theme)", FileIconTheme::label)
+            } else if s.key == SEMANTIC {
+                match value.as_bool() {
+                    Some(true) => "true",
+                    Some(false) => "false",
+                    None => "configuredByTheme",
+                }
             } else {
                 value.as_str().unwrap_or(match s.key {
                     "window.restoreWindows" => "none",
                     "update.mode" => "default",
                     "files.hotExit" => "onExit",
-                    "editor.inlayHints.enabled" if value.as_bool() == Some(false) => "off",
-                    "breadcrumbs.filePath" | "editor.inlayHints.enabled" => "on",
+                    INLAY_HINTS if value.as_bool() == Some(false) => "off",
+                    "breadcrumbs.filePath" | INLAY_HINTS => "on",
                     _ => "welcomePage",
                 })
             };
@@ -763,7 +769,11 @@ fn control(
                     }
                     let mut option = |name: &str| {
                         if ui.selectable_label(selected == name, name).clicked() {
-                            change = Some(name.into());
+                            change = Some(match (s.key, name) {
+                                (SEMANTIC, "true") => true.into(),
+                                (SEMANTIC, "false") => false.into(),
+                                _ => name.into(),
+                            });
                         }
                     };
                     if let Kind::Choice(choices) = s.kind {

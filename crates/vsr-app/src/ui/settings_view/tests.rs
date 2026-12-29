@@ -175,6 +175,29 @@ fn empty_selection_clipboard_defaults_on_and_can_only_be_changed_by_the_user() -
 }
 
 #[test]
+fn semantic_highlighting_control_writes_a_boolean_or_the_theme_mode() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let mut state = state_in(dir.path())?;
+    let ctx = Context::default();
+    crate::fonts::install_fonts(&ctx, None);
+    let scopes = Scopes::for_state(&state);
+    let mut page = Page { query: format!("@id:{SEMANTIC}"), ..Default::default() };
+    page.switch_scope(&scopes.user, &scopes);
+    ctx.data_mut(|d| d.insert_temp(scopes.id(), page));
+    let user = scopes.user;
+    for (from, to, expected) in [
+        ("configuredByTheme", "false", Value::Bool(false)),
+        ("false", "true", Value::Bool(true)),
+        ("true", "configuredByTheme", Value::from("configuredByTheme")),
+    ] {
+        click(&ctx, &mut state, 540., from);
+        click(&ctx, &mut state, 540., to);
+        assert_eq!(vsr_config::parse_jsonc_value(&fs::read_to_string(&user)?)?[SEMANTIC], expected);
+    }
+    Ok(())
+}
+
+#[test]
 fn emmet_search_counts_only_the_user_control_and_saves_it_in_the_profile() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let mut state = state_in(dir.path())?;

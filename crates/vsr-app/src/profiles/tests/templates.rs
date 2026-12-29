@@ -22,6 +22,8 @@ fn copied_user_preferences_and_shortcuts_work_in_an_independent_window() -> Resu
     let original = r##"{
         // private information
         "editor.tabSize": 2, "editor.fontSize": 17.5, "editor.wordWrap": "on",
+        "editor.inlayHints.enabled": "off", "editor.parameterHints.enabled": false,
+        "editor.semanticHighlighting.enabled": true,
         "workbench.colorTheme": "Default Dark+", "window.zoomLevel": 1.5,
         "workbench.iconTheme": "vsrustium-minimal",
         "workbench.tree.enableStickyScroll": false, "terminal.integrated.shell": "/private/bin",
@@ -54,7 +56,10 @@ fn copied_user_preferences_and_shortcuts_work_in_an_independent_window() -> Resu
     assert_eq!(dest.profile_name(), copy.name);
     let text = fs::read_to_string(dest.settings_path())?;
     let settings = vsr_config::parse_jsonc_value(&text)?;
-    assert_eq!(settings.as_object().unwrap().len(), 17);
+    assert_eq!(settings.as_object().unwrap().len(), 20);
+    assert_eq!(settings["editor.inlayHints.enabled"], "off");
+    assert_eq!(settings["editor.parameterHints.enabled"], false);
+    assert_eq!(settings["editor.semanticHighlighting.enabled"], true);
     assert_eq!(settings["editor.tabSize"], 2);
     assert_eq!(settings["editor.wordWrap"], "on");
     assert_eq!(settings["window.zoomLevel"], 1.5);
@@ -71,6 +76,10 @@ fn copied_user_preferences_and_shortcuts_work_in_an_independent_window() -> Resu
     assert_eq!(state.settings.workbench_color_theme, "Default Dark+");
     assert_eq!(state.palette.file_icons, crate::theme::FileIconTheme::Minimal);
     assert_eq!(state.settings.editor_font_size, 17.5);
+    let options = crate::folder_settings::Options::resolve(&state.settings, None);
+    assert!(!options.inlay_hints);
+    assert_eq!(options.semantic_highlighting, Some(true));
+    assert_eq!(state.settings.extra["editor.parameterHints.enabled"], false);
     assert!(state.settings.terminal_integrated_shell.is_none());
     let ctrl = |s: &str| KeyEventSpec::new(Keys { ctrl: true, ..Keys::default() }, s);
     let chord = [ctrl("k"), ctrl("q")];
@@ -101,7 +110,7 @@ fn categories_only_read_selected_files_and_custom_themes_stay_private() -> Resul
     )?;
     fs::write(paths.keybindings_path(), "invalid")?;
     for (name, parts, count) in [
-        ("editor", Parts { editor: true, ..Parts::default() }, 13),
+        ("editor", Parts { editor: true, ..Parts::default() }, 16),
         ("appearance", Parts { appearance: true, ..Parts::default() }, 2),
     ] {
         let req = request(name, parts);
@@ -110,6 +119,11 @@ fn categories_only_read_selected_files_and_custom_themes_stay_private() -> Resul
         let saved = vsr_config::parse_jsonc_value(&fs::read_to_string(dest.settings_path())?)?;
         assert_eq!(saved.as_object().unwrap().len(), count);
         assert_eq!(saved.get("editor.tabSize").is_some(), parts.editor);
+        if parts.editor {
+            assert_eq!(saved["editor.inlayHints.enabled"], "on");
+            assert_eq!(saved["editor.parameterHints.enabled"], true);
+            assert_eq!(saved["editor.semanticHighlighting.enabled"], "configuredByTheme");
+        }
         assert_eq!(saved.get("window.zoomLevel").is_some(), parts.appearance);
         assert!(saved.get("workbench.colorTheme").is_none());
         assert!(saved.get("workbench.iconTheme").is_none());
@@ -135,6 +149,9 @@ fn invalid_duplicate_oversized_and_linked_sources_are_rejected_before_creation()
         r#"{"editor.tabSize":77}"#,
         r#"{"editor.tabSize":null}"#,
         r#"{"editor.tabSize":1,"editor.\u0074abSize":2}"#,
+        r#"{"editor.inlayHints.enabled":false,"editor.inlayHints.\u0065nabled":"on"}"#,
+        r#"{"editor.parameterHints.enabled":"true"}"#,
+        r#"{"editor.semanticHighlighting.enabled":"false"}"#,
         r#"{"workbench.tree.enableStickyScroll":false,"workbench.tree.enableStickyScroll":true}"#,
         "[]",
         "{} /* broken",

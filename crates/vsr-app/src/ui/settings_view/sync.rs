@@ -7,6 +7,8 @@ mod shortcuts;
 mod tests;
 
 use super::{Document, Scope, VsrAppState};
+use crate::folder_settings::{INLAY_HINTS, SEMANTIC};
+use crate::jsonc::member_range;
 use anyhow::{ensure, Context, Result};
 pub(crate) use files::Snapshot;
 use serde::Deserialize;
@@ -22,6 +24,7 @@ const FORMAT: &str = "vsrustium.editor-settings.v1";
 const SUFFIX: &str = ".vsrustium-settings.json";
 pub(crate) const PROFILE_LIMIT: u64 = vsr_config::MAX_CONFIG_BYTES;
 const FILE_LIMIT: u64 = 16 * 1024;
+const PARAMETER_HINTS: &str = "editor.parameterHints.enabled";
 
 // No free-form strings, file operations, extensions, commands or paths.
 // Only typed editor preferences, including default values, cross this boundary.
@@ -39,6 +42,9 @@ const KEYS: &[&str] = &[
     "editor.cursorBlinking",
     "editor.bracketPairColorization.enabled",
     "editor.autoClosingBrackets",
+    INLAY_HINTS,
+    PARAMETER_HINTS,
+    SEMANTIC,
 ];
 
 type Values = Map<String, Value>;
@@ -48,6 +54,18 @@ type Values = Map<String, Value>;
 struct Exchange {
     format: String,
     settings: SettingsPatch,
+}
+
+// These three editor settings live in SettingsPatch.extra. Only their exact
+// supported modes can cross profiles. None means follow the color theme.
+fn visual_mode(key: &str, value: &Value) -> Result<Option<bool>> {
+    match (key, value) {
+        (INLAY_HINTS | PARAMETER_HINTS | SEMANTIC, Value::Bool(on)) => Ok(Some(*on)),
+        (INLAY_HINTS, Value::String(s)) if s == "on" => Ok(Some(true)),
+        (INLAY_HINTS, Value::String(s)) if s == "off" => Ok(Some(false)),
+        (SEMANTIC, Value::String(s)) if s == "configuredByTheme" => Ok(None),
+        _ => anyhow::bail!("Unsupported preference or value for {key}."),
+    }
 }
 
 fn decode(bytes: &[u8]) -> Result<Values> {
@@ -66,10 +84,16 @@ fn decode(bytes: &[u8]) -> Result<Values> {
     );
     let exchange: Exchange =
         serde_json::from_slice(bytes).context("Invalid sync file structure or values.")?;
-    ensure!(
-        exchange.format == FORMAT && exchange.settings.extra.is_empty(),
-        "Unrecognized sync file."
-    );
+    ensure!(exchange.format == FORMAT, "Unrecognized sync file.");
+    if !exchange.settings.extra.is_empty() {
+        let json = std::str::from_utf8(bytes)?;
+        let body = &json[member_range(json, "settings")?.context("Missing settings")?];
+        for (key, value) in &exchange.settings.extra {
+            visual_mode(key, value)?;
+            // Flattened maps would silently keep the last duplicate.
+            member_range(body, key)?;
+        }
+    }
     exchange.settings.validate()?;
     let checked = serde_json::to_value(exchange.settings)?;
     let checked = checked.as_object().context("Invalid editor preferences.")?;
@@ -90,8 +114,22 @@ fn encode(values: &Values) -> Result<Vec<u8>> {
 
 /// Both local profile creation and file sync export the same typed editor
 /// values, including defaults. Never serialize the full settings object.
-pub(crate) fn editor_preferences(resolved: &Value) -> Result<Values> {
-    let values = KEYS.iter().map(|&key| (key.to_owned(), resolved[key].clone())).collect();
+pub(crate) fn editor_preferences(resolved: &Value, source: &str) -> Result<Values> {
+    let mut values = Values::new();
+    for &key in KEYS {
+        let value = match (key, resolved.get(key)) {
+            (INLAY_HINTS, None) => "on".into(),
+            (PARAMETER_HINTS, None) => true.into(),
+            (SEMANTIC, None) => "configuredByTheme".into(),
+            (INLAY_HINTS | PARAMETER_HINTS | SEMANTIC, Some(value)) => {
+                member_range(source, key)?;
+                visual_mode(key, value)?;
+                value.clone()
+            }
+            _ => resolved[key].clone(),
+        };
+        values.insert(key.to_owned(), value);
+    }
     encode(&values)?;
     Ok(values)
 }
@@ -157,21 +195,40 @@ impl Review {
                 .any(|candidate| targets.iter().any(|target| candidate == target.as_path())),
             "Close the editor tabs for User settings and the sync file first."
         );
-        let local = editor_preferences(&doc.values)?;
+        let local = editor_preferences(&doc.values, &doc.source)?;
         let shared = source.as_deref().map(decode).transpose()?.unwrap_or_default();
         Ok(Self {
             profile,
             file,
             local,
             shared,
-            selected: if create { KEYS.iter().copied().collect() } else { BTreeSet::new() },
+            selected: if create {
+                // Keep default-only exports readable by earlier v1 clients.
+                KEYS.iter()
+                    .copied()
+                    .filter(|&key| {
+                        !matches!(key, INLAY_HINTS | PARAMETER_HINTS | SEMANTIC)
+                            || doc.overrides.get(key).is_some()
+                    })
+                    .collect()
+            } else {
+                BTreeSet::new()
+            },
             direction: if create { Direction::Export } else { Direction::Import },
         })
     }
 
     fn differs(&self, key: &str) -> bool {
-        self.local.get(key) != self.shared.get(key)
-            && (self.direction == Direction::Export || self.shared.contains_key(key))
+        let Some(shared) = self.shared.get(key) else {
+            return self.direction == Direction::Export;
+        };
+        let local = &self.local[key];
+        // The editor treats boolean and string inlay modes identically. Keep
+        // the original representation when exporting unrelated preferences.
+        if key == INLAY_HINTS {
+            return visual_mode(key, local).ok() != visual_mode(key, shared).ok();
+        }
+        local != shared
     }
 
     fn apply(&self, state: &VsrAppState, doc: &mut Document) -> Result<()> {

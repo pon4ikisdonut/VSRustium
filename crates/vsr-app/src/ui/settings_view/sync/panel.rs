@@ -139,24 +139,33 @@ impl Review {
                 self.selected.clear();
             }
         }
-        if !KEYS.iter().any(|&key| self.differs(key)) {
+        let differences = KEYS.iter().copied().filter(|&key| self.differs(key)).collect::<Vec<_>>();
+        if differences.is_empty() {
             ui.label("No differences to copy in this direction.");
             return false;
         }
+        if self.direction == Direction::Import {
+            let unchanged = self.shared.len() - differences.len();
+            let missing = KEYS.len() - self.shared.len();
+            ui.label(format!(
+                "{} to review · {unchanged} unchanged · {missing} absent from file",
+                differences.len()
+            ));
+        }
         ui.horizontal_wrapped(|ui| {
             if ui.button("Select All").clicked() {
-                self.selected = KEYS.iter().copied().filter(|&key| self.differs(key)).collect();
+                self.selected = differences.iter().copied().collect();
             }
             if ui.button("Clear Selection").clicked() {
                 self.selected.clear();
             }
             ui.weak("Current value → new value");
         });
-        for &key in KEYS {
-            if !self.differs(key) {
-                continue;
-            }
+        let narrow = ui.available_width() < 480.;
+        for key in differences {
             let name = SETTINGS.iter().find(|s| s.key == key).map_or(key, |s| s.name);
+            let name = name.trim_start_matches("Editor › ").trim_start_matches("Editor: ");
+            let name = name.trim_end_matches(": Enabled");
             let mut checked = self.selected.contains(key);
             let local = display(self.local.get(key));
             let shared = display(self.shared.get(key));
@@ -164,7 +173,8 @@ impl Review {
                 Direction::Import => (local, shared),
                 Direction::Export => (shared, local),
             };
-            let label = format!("{name}     {old} → {new}");
+            let separator = if narrow { "\n" } else { "     " };
+            let label = format!("{name}{separator}{old} → {new}");
             if ui.checkbox(&mut checked, label).on_hover_text(key).changed() {
                 if checked {
                     self.selected.insert(key);
@@ -175,6 +185,13 @@ impl Review {
         }
         ui.separator();
         let count = self.selected.len();
+        if self.direction == Direction::Export
+            && [super::INLAY_HINTS, super::PARAMETER_HINTS, super::SEMANTIC]
+                .into_iter()
+                .any(|key| self.selected.contains(key) || self.shared.contains_key(key))
+        {
+            ui.weak("This file requires a version that supports syncing hints and semantic highlighting.");
+        }
         let action = match self.direction {
             Direction::Import => "Apply to User",
             Direction::Export if self.file.new_file() => "Create Sync File",

@@ -331,7 +331,7 @@ impl Dialog {
             ui.add_enabled_ui(idle, |ui| {
                 ui.horizontal_wrapped(|ui| {
                     ui.checkbox(&mut self.parts.editor, "Editor")
-                        .on_hover_text("The 13 editor preferences supported by Settings Sync");
+                        .on_hover_text("Settings Sync editor preferences, including hints and semantic highlighting");
                     ui.checkbox(&mut self.parts.appearance, "Appearance")
                         .on_hover_text("Built-in color and file icon themes, window zoom and Explorer Sticky Scroll");
                     ui.checkbox(&mut self.parts.shortcuts, "Keyboard Shortcuts").on_hover_text(

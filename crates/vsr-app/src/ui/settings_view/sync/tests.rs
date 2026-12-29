@@ -54,7 +54,11 @@ fn profile_to_file_to_other_profile_is_selective_and_keeps_jsonc() -> Result<()>
     assert_eq!(fs::read_to_string(personal.settings_path())?, original);
     let bytes = fs::read(&sync)?;
     let values = decode(&bytes)?;
-    assert_eq!(values.len(), KEYS.len());
+    // No new modes were set, so a default export still fits the original v1 reader.
+    assert_eq!(values.len(), 13);
+    assert!(!values.contains_key(INLAY_HINTS));
+    assert!(!values.contains_key(SEMANTIC));
+    assert!(!values.contains_key(PARAMETER_HINTS));
     assert_eq!(values["editor.tabSize"], 2);
     assert_eq!(values["editor.wordWrap"], "on");
     assert!(!String::from_utf8(bytes.clone())?.contains("private"));
@@ -102,6 +106,18 @@ fn schema_rejects_unknown_null_duplicate_unsafe_and_out_of_range_values() {
         r#""editor.insertSpaces":1"#,
         r#""editor.tabSize":2,"editor.tabSize":3"#,
         r#""editor.tabSize":2,"editor.\u0074abSize":3"#,
+        r#""editor.inlayHints.enabled":"off","editor.inlayHints.\u0065nabled":true"#,
+        r#""editor.semanticHighlighting.enabled":false,"editor.semanticHighlighting.enabled":true"#,
+        r#""editor.parameterHints.enabled":"true""#,
+        r#""editor.inlayHints.enabled":"offUnlessPressed""#,
+        r#""editor.inlayHints.enabled":0"#,
+        r#""editor.semanticHighlighting.enabled":"true""#,
+        r#""editor.semanticHighlighting.enabled":null"#,
+        r#""editor.parameterHints.enabled":{"command":"run"}"#,
+        r#""editor.guides.indentation":true"#,
+        r#""editor.renderControlCharacters":true"#,
+        r#""editor.semanticHighlighting.enabled":true,"editor.unknown":false"#,
+        r#""editor.semanticHighlighting.enabled":true,"emmet.triggerExpansionOnTab":true"#,
         r#""terminal.integrated.shell":"sh""#,
         r#""editor.fontFamily":"hidden""#,
         r#""editor.formatOnSave":true"#,
@@ -122,6 +138,82 @@ fn schema_rejects_unknown_null_duplicate_unsafe_and_out_of_range_values() {
     ] {
         assert!(decode(payload.as_bytes()).is_err(), "accepted {payload}");
     }
+}
+
+#[test]
+fn visual_modes_follow_user_values_and_preserve_unselected_aliases() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let personal = base(dir.path());
+    personal.ensure_dirs()?;
+    let work = personal.create_profile("Работа")?;
+    let path = shared(dir.path());
+    let original = r#"{
+        "editor.inlayHints.enabled":false, "editor.parameterHints.enabled":false,
+        "editor.semanticHighlighting.enabled":true,
+        "[rust]":{"editor.inlayHints.enabled":"on"}, "terminal.integrated.shell":"private"
+    }"#;
+    fs::write(personal.settings_path(), original)?;
+    let (mut first, mut user) = profile(personal.clone())?;
+    first.settings.extra.insert(INLAY_HINTS.into(), "on".into());
+    let mut export = Review::open(&first, &user, path.clone(), true)?;
+    assert_eq!(export.selected.len(), KEYS.len());
+    export.selected = [INLAY_HINTS, PARAMETER_HINTS, SEMANTIC].into_iter().collect();
+    export.apply(&first, &mut user)?;
+    let bytes = fs::read(&path)?;
+    let parsed = decode(&bytes)?;
+    assert_eq!(parsed.len(), 3);
+    assert_eq!(parsed[INLAY_HINTS], false);
+    assert_eq!(parsed[PARAMETER_HINTS], false);
+    assert_eq!(parsed[SEMANTIC], true);
+    assert_eq!(fs::read_to_string(personal.settings_path())?, original);
+
+    let source = "{\r\n    // λ\r\n    \"editor.inlayHints.enabled\":\"off\",\r\n}\r\n";
+    fs::write(work.settings_path(), source)?;
+    let (mut second, mut other) = profile(work.clone())?;
+    let mut import = Review::open(&second, &other, path.clone(), false)?;
+    assert!(import.selected.is_empty() && !import.differs(INLAY_HINTS));
+    assert!(import.differs(SEMANTIC) && import.differs(PARAMETER_HINTS));
+    assert_eq!(import.local[SEMANTIC], "configuredByTheme");
+    import.selected.insert(SEMANTIC);
+    import.apply(&second, &mut other)?;
+    assert_eq!(
+        other.source,
+        source.replacen("{\r\n", "{\r\n    \"editor.semanticHighlighting.enabled\": true,\r\n", 1)
+    );
+    assert_eq!(fs::read_to_string(work.settings_path())?, other.source);
+    second.reload_workspace_settings();
+    let options = crate::folder_settings::Options::resolve(&second.settings, None);
+    assert!(!options.inlay_hints);
+    assert_eq!(options.semantic_highlighting, Some(true));
+    assert!(!second.settings.extra.contains_key(PARAMETER_HINTS));
+    let mut update = Review::open(&second, &other, path.clone(), false)?;
+    update.direction = Direction::Export;
+    update.selected.insert(PARAMETER_HINTS);
+    update.apply(&second, &mut other)?;
+    let values = decode(&fs::read(path)?)?;
+    assert_eq!(values[INLAY_HINTS], false);
+    assert_eq!(values[PARAMETER_HINTS], true);
+    Ok(())
+}
+
+#[test]
+fn visual_preferences_reject_duplicate_and_untyped_user_values() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let paths = base(dir.path());
+    paths.ensure_dirs()?;
+    let sync = shared(dir.path());
+    for source in [
+        r#"{"editor.inlayHints.enabled":"off","editor.inlayHints.\u0065nabled":true}"#,
+        r#"{"editor.semanticHighlighting.enabled":"private"}"#,
+        r#"{"editor.parameterHints.enabled":null}"#,
+    ] {
+        fs::write(paths.settings_path(), source)?;
+        let (state, doc) = profile(paths.clone())?;
+        assert!(Review::open(&state, &doc, sync.clone(), true).is_err());
+        assert!(!sync.exists());
+        assert_eq!(fs::read_to_string(paths.settings_path())?, source);
+    }
+    Ok(())
 }
 
 #[test]
@@ -223,6 +315,38 @@ fn unrecognized_files_and_new_file_collisions_are_never_overwritten() -> Result<
         fs::hard_link(&other, &sync)?;
         assert!(Review::open(&state, &doc, sync.clone(), false).is_err());
     }
+    Ok(())
+}
+
+#[test]
+fn narrow_review_applies_only_the_clicked_visual_preference() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let paths = base(dir.path());
+    let path = paths.settings_path();
+    let (mut state, _) = profile(paths)?;
+    let sync = shared(dir.path());
+    let values = json!({"format":FORMAT, "settings":{
+        (INLAY_HINTS):"off", (SEMANTIC):false, (PARAMETER_HINTS):false
+    }});
+    fs::write(&sync, values.to_string())?;
+    state.open_settings_tab();
+    let ctx = egui::Context::default();
+    crate::fonts::install_fonts(&ctx, None);
+    click(&ctx, &mut state, 320., "Sync…");
+    let id = Scopes::for_state(&state).id();
+    let mut page = ctx.data(|d| d.get_temp::<Page>(id)).unwrap();
+    let review = Review::open(&state, &page.doc, sync.clone(), false)?;
+    page.sync.as_mut().unwrap().review = Some(review);
+    ctx.data_mut(|d| d.insert_temp(id, page));
+    click(&ctx, &mut state, 320., "Semantic Highlighting\nconfiguredByTheme → false");
+    assert!(!path.exists());
+    click(&ctx, &mut state, 320., "Apply to User (1)");
+    assert_eq!(
+        vsr_config::parse_jsonc_value(&fs::read_to_string(path)?)?,
+        json!({ (SEMANTIC): false })
+    );
+    assert_eq!(state.settings.extra[SEMANTIC], false);
+    assert_eq!(fs::read_to_string(sync)?, values.to_string());
     Ok(())
 }
 
