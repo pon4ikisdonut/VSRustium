@@ -185,7 +185,8 @@ impl Explorer {
         self.coverage.clear_generated();
         if let Some(pending) = &mut self.pending {
             pending.changed = true;
-            if self.provider != Provider::Extension && matches!(pending.action, Action::Coverage(_))
+            if self.provider != Provider::Extension
+                && matches!(pending.action, Action::Coverage(_) | Action::File(_))
             {
                 if let Some(cancel) = pending.cancel.take() {
                     let _ = cancel.send(());
@@ -214,7 +215,8 @@ impl Explorer {
         }
         self.status = if tests.is_empty() { "No static tests found" } else { "Discovered" };
         self.tests = tests;
-        if matches!(&self.last, Some(Action::Selected(ids)) if ids.iter().any(|id| !self.tests.contains_key(id)))
+        if matches!(self.last, Some(Action::File(_)))
+            || matches!(&self.last, Some(Action::Selected(ids)) if ids.iter().any(|id| !self.tests.contains_key(id)))
         {
             self.last = None;
         }

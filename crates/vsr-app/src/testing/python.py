@@ -10,6 +10,7 @@ if action == "debug" and (len(ids) != 1 or not ids[0].strip() or ids[0].lstrip()
 requested = set(ids)
 root = Path.cwd().resolve()
 measuring = action == "coverage"
+file_run = action == "file"
 protocol = None
 
 
@@ -33,12 +34,31 @@ class CoverageStream:
         self.file.flush()
 
 
-if measuring:
+if measuring or file_run:
     protocol = CoverageStream()
     expected = json.load(sys.stdin)
     if not expected or not isinstance(expected, dict):
-        sys.exit("Coverage requires a test selection.")
+        sys.exit("Select discovered tests first.")
     requested = set(expected)
+
+
+def verify_file():
+    import hashlib
+    if (entry.resolve(strict=True) != entry or not entry.is_file()
+            or entry.stat().st_size > 1024 * 1024
+            or hashlib.sha256(entry.read_bytes()).hexdigest() != revision):
+        sys.exit("Test file changed. Save it and Discover again.")
+
+
+if file_run:
+    relative, revision = ids
+    entry = root / relative
+    if (not entry.is_relative_to(root) or entry.suffix != ".py"
+            or (provider == "pytest" and "::" in str(entry))
+            or any(location[0] != relative for location in expected.values())):
+        sys.exit("Run File requires one local Python test file.")
+    verify_file()
+    sys.path.insert(0, str(root))
 
 
 def source(filename, line):
@@ -89,7 +109,19 @@ def run_unittest():
         emit(case.id(), status, *location(case), failure)
 
     loader = unittest.TestLoader()
-    suite = loader.discover(".")
+    if file_run:
+        # Discovery would import other test modules, even with an ID filter.
+        import importlib.util
+        parts = entry.relative_to(root).with_suffix("").parts
+        if not all(p.isidentifier() for p in parts) or parts[-1] == "__init__":
+            sys.exit("Run File needs an importable unittest module.")
+        module = ".".join(parts)
+        spec = importlib.util.find_spec(module)
+        if not spec or not spec.origin or Path(spec.origin).resolve() != entry:
+            sys.exit("Python module path changed. Discover again.")
+        suite = loader.loadTestsFromModule(importlib.import_module(module))
+    else:
+        suite = loader.discover(".")
     if loader.errors:
         sys.exit("\n".join(loader.errors))
     if action == "list":
@@ -97,13 +129,15 @@ def run_unittest():
             report(case, "ready")
         return 0
     if requested:
-        suite = unittest.TestSuite(case for case in cases(suite) if case.id() in requested)
+        suite = unittest.TestSuite(case for case in cases(suite) if file_run or case.id() in requested)
         if not suite.countTestCases():
             sys.exit("Test not found. Discover again.")
         if action == "debug" and suite.countTestCases() != 1:
             sys.exit("Ambiguous test ID. Discover again.")
-        if measuring and not exact_selection((case.id(), *location(case)) for case in suite):
-            sys.exit("Coverage selection changed or is ambiguous. Discover again.")
+        if (measuring or file_run) and not exact_selection((case.id(), *location(case)) for case in suite):
+            sys.exit("Test selection changed or is ambiguous. Discover again.")
+        if file_run:
+            verify_file()
 
     class Results(unittest.TextTestResult):
         def startTest(self, test):
@@ -165,7 +199,7 @@ def run_pytest():
 
         @pytest.hookimpl(trylast=True)
         def pytest_collection_modifyitems(self, config, items):
-            if requested:
+            if requested and not file_run:
                 # Match complete node IDs even when parameters contain brackets or '::'.
                 others = [item for item in items if item.nodeid not in requested]
                 config.hook.pytest_deselected(items=others)
@@ -181,10 +215,14 @@ def run_pytest():
                 self.locations[item.nodeid] = source
                 if action == "list":
                     emit(item.nodeid, "ready", *source)
-            if measuring and not exact_selection(
+            if file_run:
+                verify_file()
+                if any(Path(item.path).resolve() != entry for item in session.items):
+                    pytest.exit("Unexpected test file. Discover again.", returncode=4)
+            if (measuring or file_run) and not exact_selection(
                 (item.nodeid, *self.locations[item.nodeid]) for item in session.items
             ):
-                pytest.exit("Coverage selection changed or is ambiguous. Discover again.", returncode=4)
+                pytest.exit("Test selection changed or is ambiguous. Discover again.", returncode=4)
 
         def pytest_runtest_logreport(self, report):
             name = report.nodeid
@@ -210,9 +248,11 @@ def run_pytest():
         options.append("--collect-only")
     elif action == "debug":
         options.append("--capture=no")
-    elif measuring:
+    elif measuring or file_run:
         # Do not let project addopts start another coverage writer or distribute the run.
         options.extend(["-o", "addopts=", "-p", "no:cov", "-p", "no:cacheprovider", "-p", "no:xdist"])
+    if file_run:
+        options.extend(["--", str(entry)])
     return int(pytest.main(options, plugins=[Reporter()]))
 
 

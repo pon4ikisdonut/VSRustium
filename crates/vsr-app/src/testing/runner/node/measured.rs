@@ -27,6 +27,7 @@ pub(in crate::testing::runner) async fn prepare(
     selection: &coverage::Selection,
     cwd: &Path,
     temporary: &Path,
+    file_run: bool,
     cancel: &mut oneshot::Receiver<()>,
 ) -> io::Result<(Command, Vec<u8>)> {
     let node = selection.node.as_ref().ok_or_else(|| io::Error::other(CHANGED))?;
@@ -50,7 +51,7 @@ pub(in crate::testing::runner) async fn prepare(
         + names.values().map(|name| name.len() * 2 + 3).sum::<usize>();
     if names.len() != ids.len() || size > ARGV_BUDGET {
         return Err(io::Error::other(
-            "Node coverage needs a single unambiguous run. Select a smaller group with unique names.",
+            "Node needs a single unambiguous run. Select a smaller group with unique names.",
         ));
     }
     let index = scan(&runner.root, BTreeSet::from([node.file.clone()]), cancel).await?;
@@ -60,7 +61,7 @@ pub(in crate::testing::runner) async fn prepare(
     validate_patterns(ids, &plan, &index.tests)?;
     for id in ids {
         if index.duplicates.contains(id) {
-            return Err(io::Error::other("Cannot measure duplicate names within a Node suite."));
+            return Err(io::Error::other("Cannot isolate duplicate names within a Node suite."));
         }
         if let Some(case) = index.tests.get(id) {
             if case.source.as_ref().map(|s| s.line) != Some(node.lines[id]) {
@@ -72,7 +73,11 @@ pub(in crate::testing::runner) async fn prepare(
     let executable = debug::executable("node", cwd).map_err(io::Error::other)?;
     let mut command = runner.command(&executable)?;
     let digest = format!("{:x}", sha2::digest::Output::<Sha256>::from(*node.revision));
-    command.arg("-").arg(node.file.as_ref()).arg(cwd).arg(digest).args(names.values());
+    command.arg("-").arg(node.file.as_ref());
+    if file_run {
+        command.arg("--vsr-file");
+    }
+    command.arg(cwd).arg(digest).args(names.values());
     // Avoid inherited preloads, custom loaders, persisted V8 reports and
     // compile caches. Node's profiler scratch files die with the private run.
     for key in ["NODE_OPTIONS", "NODE_V8_COVERAGE", "NODE_COMPILE_CACHE", "NODE_TEST_CONTEXT"] {
@@ -83,7 +88,8 @@ pub(in crate::testing::runner) async fn prepare(
     for key in ["TMP", "TEMP", "TMPDIR"] {
         command.env(key, temp.as_ref());
     }
-    Ok((command, DRIVER.as_bytes().to_vec()))
+    let driver = if file_run { super::DRIVER } else { DRIVER.as_bytes() };
+    Ok((command, driver.to_vec()))
 }
 
 pub(in crate::testing::runner) fn verify(

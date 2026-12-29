@@ -35,6 +35,7 @@ pub fn execute_command(state: &mut VsrAppState, ctx: &Context, command_id: &str)
             open_overlay(state, Overlay::LocalHistory)
         }
         "workbench.action.tasks.terminate" => crate::tasks::terminate(state),
+        "testing.runCurrentFile" => crate::testing::run_current_file(state, ctx),
         "workbench.action.tasks.runTask"
         | "workbench.action.tasks.build"
         | "workbench.action.tasks.reRunTask" => {

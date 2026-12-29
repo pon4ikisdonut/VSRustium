@@ -249,6 +249,9 @@ fn submit(
                 review.coverage = true;
                 selection.ids.clone()
             }
+            Action::File(_) => {
+                anyhow::bail!("Current-file runs require the built-in local providers.")
+            }
             Action::Discover => unreachable!(),
         };
         ensure!(!ids.is_empty() && ids.len() <= 2048, "Select 1–2048 tests.");

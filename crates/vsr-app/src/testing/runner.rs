@@ -63,7 +63,12 @@ impl Report {
                 .filter(|e| !e.name.is_empty() && (e.case.status == Status::Ready) == discover)
             {
                 let id = TestId { target: Target::Python, name: record.name.into() };
-                self.tests.insert(id, record.case);
+                if self.tests.insert(id, record.case).is_some() && discover {
+                    self.incomplete = true;
+                    self.append(
+                        "Ambiguous Python test IDs. Use unique names and Discover again.\n",
+                    );
+                }
             } else if !line.is_empty() {
                 self.append(line);
                 self.append("\n");
@@ -172,18 +177,28 @@ impl Runner {
         }
         let canonical = self.root.canonicalize()?;
         if let Action::Coverage(selection) = action {
-            measured::run(self, selection, cancel, report).await?;
+            measured::run(self, selection, None, cancel, report).await?;
+        } else if let Action::File(plan) = action {
+            measured::run(self, &plan.selection, Some(plan), cancel, report).await?;
         } else if self.provider == Provider::Node {
             node::run(self, &canonical, action, cancel, report).await?;
         } else {
             self.run_batches(action, cancel, report).await?;
         }
         let mut tests = std::mem::take(&mut report.tests);
+        let pin_python = self.provider.uses_python()
+            && !self.in_container
+            && matches!(action, Action::Discover)
+            && !report.incomplete
+            && report.status == "Finished";
         let indexed = tokio::task::spawn_blocking(move || {
             cargo::locate(&canonical, &mut tests);
             let mut cache = std::collections::HashMap::new();
             for case in tests.values_mut() {
                 case.validate_sources(&canonical, &mut cache);
+            }
+            if pin_python {
+                super::current::pin(&canonical, &mut tests);
             }
             tests
         });
@@ -441,7 +456,7 @@ async fn execute_process(
             }
             Capture::Report(_, timeout) => {
                 if tokio::time::timeout(timeout, cancel).await.is_err() {
-                    return io::Error::new(io::ErrorKind::TimedOut, "Coverage run timed out.");
+                    return io::Error::new(io::ErrorKind::TimedOut, "Test run timed out.");
                 }
             }
         }

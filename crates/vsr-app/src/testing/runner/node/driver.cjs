@@ -40,6 +40,19 @@ function failurePosition(stack) {
 }
 
 const options = { files: [entry] };
+const fileRun = names[0] === '--vsr-file';
+if (fileRun) {
+    names.shift();
+    const expectedRoot = names.shift();
+    const revision = names.shift();
+    const { lstatSync, readFileSync } = require('node:fs');
+    const { createHash } = require('node:crypto');
+    const stat = lstatSync(entry);
+    if (!names.length || root !== expectedRoot || !stat.isFile() || stat.size > 1024 * 1024
+        || createHash('sha256').update(readFileSync(entry)).digest('hex') !== revision) {
+        throw new Error('Node test source changed. Discover again.');
+    }
+}
 // Only the explicit local coverage action appends this function to stdin.
 const collect = typeof configureCoverage === 'function' && configureCoverage(options, names);
 if (names.length) {
@@ -104,7 +117,7 @@ stream.on('data', ({type, data}) => {
         if (cause?.stack) process.stderr.write(String(cause.stack).slice(0, 8192) + '\n');
     }
     const line = JSON.stringify(record) + '\n';
-    if (collect && (resultBytes += Buffer.byteLength(line)) > 4 * 1024 * 1024) {
+    if ((collect || fileRun) && (resultBytes += Buffer.byteLength(line)) > 4 * 1024 * 1024) {
         throw new Error('Node test results exceed 4 MiB. Select a smaller group.');
     }
     process.stdout.write(line);

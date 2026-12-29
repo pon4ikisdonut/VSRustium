@@ -3,6 +3,8 @@ pub(crate) mod adapter;
 mod auto;
 mod cargo;
 mod coverage;
+mod current;
+pub(crate) use current::run_current_file;
 mod debug;
 mod history;
 mod runner;
@@ -71,6 +73,7 @@ enum Action {
     Discover,
     All,
     Selected(Vec<TestId>),
+    File(Arc<current::Plan>),
     Coverage(Arc<coverage::Selection>),
 }
 
@@ -135,6 +138,8 @@ struct Case {
     // Only the local reader may associate results with scanned source bytes.
     #[serde(skip)]
     node_revision: Option<Arc<[u8; 32]>>,
+    #[serde(skip)]
+    python_revision: Option<Arc<[u8; 32]>>,
     // At least two runtime results share this exact file, suite and name.
     #[serde(skip)]
     node_duplicate: bool,
@@ -370,6 +375,12 @@ impl Explorer {
                 return;
             }
         }
+        if let Action::File(plan) = &action {
+            if !plan.current(self, app) {
+                self.status = current::CHANGED;
+                return;
+            }
+        }
         if let Action::Coverage(selection) = &action {
             if !selection.current(self, app) {
                 self.status = "Coverage selection changed. Select the tests again.";
@@ -392,6 +403,7 @@ impl Explorer {
         let (tx, result) = oneshot::channel();
         self.status = match action {
             Action::Discover => "Discovering…",
+            Action::File(_) => "Running current file…",
             Action::Coverage(_) => "Running with coverage…",
             _ => "Running…",
         };
@@ -411,6 +423,14 @@ impl Explorer {
         debug::discard_stale(self, state);
         self.coverage.poll();
         let Some(mut pending) = self.pending.take() else { return };
+        if let Action::File(plan) = &pending.action {
+            if pending.changed || !plan.current(self, state) {
+                pending.changed = true;
+                if let Some(cancel) = pending.cancel.take() {
+                    let _ = cancel.send(());
+                }
+            }
+        }
         let result = pending.result.try_recv();
         if matches!(result, Err(oneshot::error::TryRecvError::Empty))
             && !pending.changed
@@ -433,6 +453,10 @@ impl Explorer {
         }
         match result {
             Ok(report) => {
+                if pending.changed && matches!(pending.action, Action::File(_)) {
+                    self.status = current::CHANGED;
+                    return;
+                }
                 if pending.changed && matches!(pending.action, Action::Discover) {
                     self.status = "Files changed during discovery";
                     return;
@@ -502,14 +526,25 @@ impl Explorer {
             // Same IDs can now belong to different tagged profiles.
             self.last = None;
         }
+        let file_run = matches!(action, Action::File(_));
         let selected = match action {
+            Action::File(plan) => {
+                let ids = plan.selection.ids.clone();
+                self.last = Some(Action::File(plan));
+                Some(ids)
+            }
             Action::Selected(ids) => Some(ids),
             Action::Coverage(selection) => Some(selection.ids.clone()),
             Action::All => {
                 self.last = Some(Action::All);
                 None
             }
-            Action::Discover => None,
+            Action::Discover => {
+                if matches!(self.last, Some(Action::File(_))) {
+                    self.last = None;
+                }
+                None
+            }
         };
         if let Some(ids) = selected {
             for id in &ids {
@@ -520,12 +555,17 @@ impl Explorer {
                 if case.source.is_none() {
                     case.source = self.tests.get(id).and_then(|old| old.source.clone());
                 }
+                if let Some(old) = self.tests.get(id).filter(|old| old.source == case.source) {
+                    case.python_revision.clone_from(&old.python_revision);
+                }
                 self.tests.insert(id.clone(), case);
             }
             // Rerun repeats the IDs. Only the explicit coverage action measures them.
-            self.last = (self.provider != Provider::Extension
-                || ids.iter().all(|id| self.adapter.allows(id, false)))
-            .then_some(Action::Selected(ids));
+            if !file_run {
+                self.last = (self.provider != Provider::Extension
+                    || ids.iter().all(|id| self.adapter.allows(id, false)))
+                .then_some(Action::Selected(ids));
+            }
         } else {
             self.tests = report.tests;
         }
@@ -688,6 +728,18 @@ fn actions(ui: &mut Ui, state: &mut VsrAppState, model: &mut Explorer) {
             .on_hover_text("Run all tests supported by this profile, including hidden tests")
             .clicked() {
             action = Some(Action::All);
+        }
+        if model.provider.uses_python() || model.provider == Provider::Node {
+            let eligible = current::eligible(model, state);
+            if ui.add_enabled(eligible.is_ok(), Button::new("Run File"))
+                .on_disabled_hover_text(eligible.err().unwrap_or_default())
+                .on_hover_text("Run every discovered test in the current saved file, including hidden tests")
+                .clicked() {
+                match current::Plan::capture(model, state) {
+                    Ok(plan) => action = Some(Action::File(Arc::new(plan))),
+                    Err(error) => model.status = error,
+                }
+            }
         }
         let group = model.tree.has_selection() && model.tree.selected_test().is_none();
         let label = if group { "Run Group" } else { "Run Selected" };

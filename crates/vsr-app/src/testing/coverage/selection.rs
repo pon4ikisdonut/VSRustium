@@ -114,7 +114,13 @@ impl Selection {
 
     pub fn capture(model: &Explorer, state: &VsrAppState) -> Result<Self, &'static str> {
         eligible(model, state)?;
-        let ids = Self::selected(model);
+        Self::from_ids(model, Self::selected(model))
+    }
+
+    pub(in crate::testing) fn from_ids(
+        model: &Explorer,
+        ids: Vec<TestId>,
+    ) -> Result<Self, &'static str> {
         if ids.is_empty() {
             return Err("Select a discovered test or group first.");
         }

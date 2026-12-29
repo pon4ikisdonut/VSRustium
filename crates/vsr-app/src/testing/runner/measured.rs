@@ -4,7 +4,7 @@ use super::{
     cancelled, execute_process, node, Capture, Report, Runner, MAX_CASES, PYTHON, RESULT_BUDGET,
 };
 use crate::tasks::variables::command_path;
-use crate::testing::{coverage, debug, Provider, Target, TestId};
+use crate::testing::{coverage, current, debug, Provider, Target, TestId};
 use std::collections::BTreeMap;
 use std::fs::File;
 use std::io::{self, Read, Seek};
@@ -69,30 +69,7 @@ fn collect(
     let (events, lcov) = text
         .split_once(START)
         .ok_or_else(|| io::Error::other("Incomplete coverage run. See test output."))?;
-    if events.len() > RESULT_BUDGET
-        || events.lines().filter(|s| !s.is_empty()).count() != selection.ids.len()
-    {
-        return Err(io::Error::other("Missing, extra or duplicate test results. Discover again."));
-    }
-    let mut data = Report::default();
-    if let Some(node) = &selection.node {
-        node::measured::verify(&selection.root, node, events, &mut data)?;
-    } else {
-        data.python_output(events, false);
-        if data.tests.len() != selection.ids.len()
-            || selection.ids.iter().any(|id| {
-                let source = data.tests.get(id).and_then(|case| case.source.as_ref());
-                source.is_none_or(|s| {
-                    selection
-                        .locations
-                        .get(id.name.as_ref())
-                        .is_none_or(|(path, line)| path != &s.path || *line != s.line)
-                })
-            })
-        {
-            return Err(io::Error::other("Python test identity changed. Discover again."));
-        }
-    }
+    let mut data = events_report(selection, events)?;
     let label = match selection.ids.as_slice() {
         [TestId { target: Target::Node { file, suite }, name }] => {
             let path = suite
@@ -120,16 +97,46 @@ fn collect(
     Ok(data)
 }
 
+fn events_report(selection: &coverage::Selection, events: &str) -> io::Result<Report> {
+    if events.len() > RESULT_BUDGET
+        || events.lines().filter(|s| !s.is_empty()).count() != selection.ids.len()
+    {
+        return Err(io::Error::other("Missing, extra or duplicate test results. Discover again."));
+    }
+    let mut data = Report::default();
+    if let Some(node) = &selection.node {
+        node::measured::verify(&selection.root, node, events, &mut data)?;
+    } else {
+        data.python_output(events, false);
+        if data.tests.len() != selection.ids.len()
+            || selection.ids.iter().any(|id| {
+                let source = data.tests.get(id).and_then(|case| case.source.as_ref());
+                source.is_none_or(|s| {
+                    selection
+                        .locations
+                        .get(id.name.as_ref())
+                        .is_none_or(|(path, line)| path != &s.path || *line != s.line)
+                })
+            })
+        {
+            return Err(io::Error::other("Python test identity changed. Discover again."));
+        }
+    }
+    Ok(data)
+}
+
 fn python(
     runner: &Runner,
     selection: &coverage::Selection,
     cwd: &Path,
+    plan: Option<&current::Plan>,
+    temporary: &Path,
 ) -> io::Result<(Command, Vec<u8>)> {
     if !runner.provider.uses_python()
         || selection.node.is_some()
         || runner.python != selection.python
     {
-        return Err(io::Error::other("Coverage requires the selected local Python environment."));
+        return Err(io::Error::other("Choose the selected local Python environment."));
     }
     if selection.ids.is_empty()
         || selection.ids.len() > MAX_CASES
@@ -142,12 +149,27 @@ fn python(
     }
     let input = serde_json::to_vec(&selection.locations)?;
     if input.len() > RESULT_BUDGET {
-        return Err(io::Error::other("Coverage selection exceeds 4 MiB. Select a smaller group."));
+        return Err(io::Error::other("Test selection exceeds 4 MiB. Select a smaller group."));
     }
     let program = debug::executable(runner.python.trim(), cwd).map_err(io::Error::other)?;
     let provider = if runner.provider == Provider::Pytest { "pytest" } else { "unittest" };
     let mut cmd = runner.command(&program)?;
-    cmd.args(["-I", "-B", "-u", "-X", "utf8", "-c", PYTHON, provider, "coverage"]);
+    cmd.args(["-I", "-B", "-u", "-X", "utf8"]);
+    if let Some(plan) = plan {
+        let rel = plan.path.strip_prefix(&runner.root).map_err(io::Error::other)?;
+        if selection.locations.values().any(|(path, _)| path != rel) {
+            return Err(io::Error::other(current::CHANGED));
+        }
+        let temp = command_path(temporary).map_err(io::Error::other)?;
+        let digest = format!("{:x}", sha2::digest::Output::<sha2::Sha256>::from(plan.revision));
+        cmd.arg("-X")
+            .arg(format!("pycache_prefix={temp}"))
+            .args(["-c", PYTHON, provider, "file"])
+            .arg(rel)
+            .arg(digest);
+    } else {
+        cmd.args(["-c", PYTHON, provider, "coverage"]);
+    }
     for key in [
         "COVERAGE_FILE",
         "COVERAGE_PROCESS_START",
@@ -165,6 +187,7 @@ fn python(
 pub(super) async fn run(
     runner: &Runner,
     selection: &std::sync::Arc<coverage::Selection>,
+    plan: Option<&std::sync::Arc<current::Plan>>,
     cancel: &mut oneshot::Receiver<()>,
     report: &mut Report,
 ) -> io::Result<()> {
@@ -173,15 +196,19 @@ pub(super) async fn run(
         || runner.root != selection.root
         || runner.provider != selection.provider
     {
-        return Err(io::Error::other("Coverage requires the selected local environment."));
+        return Err(io::Error::other("Test selection requires the same local environment."));
     }
     let cwd = PathBuf::from(command_path(&runner.root).map_err(io::Error::other)?.as_ref());
     let (directory, file) = private_report(&runner.root)?;
     let before = sources(selection)?;
+    if let Some(plan) = plan {
+        plan.verify()?;
+    }
     let (cmd, input) = if runner.provider == Provider::Node {
-        node::measured::prepare(runner, selection, &cwd, directory.path(), cancel).await?
+        node::measured::prepare(runner, selection, &cwd, directory.path(), plan.is_some(), cancel)
+            .await?
     } else {
-        python(runner, selection, &cwd)?
+        python(runner, selection, &cwd, plan.map(AsRef::as_ref), directory.path())?
     };
     if cwd.canonicalize()? != runner.root {
         return Err(io::Error::other("Active folder changed. Reopen the folder."));
@@ -192,7 +219,7 @@ pub(super) async fn run(
     if file.metadata()?.len() == 0 {
         let error = result.stderr.trim();
         return Err(io::Error::other(if error.is_empty() {
-            format!("{} returned no coverage results.", runner.provider.label())
+            format!("{} returned no test results. Discover again.", runner.provider.label())
         } else {
             error.to_owned()
         }));
@@ -200,9 +227,19 @@ pub(super) async fn run(
     report.append(&result.stderr);
     let (tx, rx) = oneshot::channel();
     let selection = selection.clone();
+    let plan = plan.cloned();
     tokio::task::spawn_blocking(move || {
         let _directory = directory;
-        let parsed = collect(file, &selection, || tx.is_closed()).and_then(|data| {
+        let read = || -> io::Result<Report> {
+            let Some(plan) = plan else { return collect(file, &selection, || tx.is_closed()) };
+            plan.verify()?;
+            let mut events = String::new();
+            let mut file = file;
+            file.rewind()?;
+            file.take(RESULT_BUDGET as u64 + 1).read_to_string(&mut events)?;
+            events_report(&selection, &events)
+        };
+        let parsed = read().and_then(|data| {
             if before != sources(&selection)? {
                 return Err(io::Error::other("Python test files changed. Discover again."));
             }
@@ -213,7 +250,7 @@ pub(super) async fn run(
     let data = tokio::select! {
         biased;
         _ = cancel => return Err(cancelled()),
-        reply = rx => reply.map_err(|_| io::Error::other("Coverage reader stopped."))??,
+        reply = rx => reply.map_err(|_| io::Error::other("Test result reader stopped."))??,
     };
     report.incomplete |= data.incomplete;
     report.append(&data.output);
