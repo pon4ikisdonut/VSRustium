@@ -1,6 +1,7 @@
 use super::*;
 use egui::{Context, Key};
 use serde_json::Value;
+mod rust;
 
 fn configure(state: &VsrAppState, client: &LspClient, payload: Value) {
     state.runtime.block_on(client.request("test/lenses", payload, Duration::from_secs(4))).unwrap();

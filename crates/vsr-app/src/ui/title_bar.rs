@@ -189,6 +189,7 @@ const MENUS: &[(&str, Key, &[Item])] = &[
             Command("Go to Definition", "editor.action.revealDefinition", "F12"),
             Command("Peek Definition", "editor.action.peekDefinition", "Alt+F12"),
             Command("Go to References", "editor.action.findReferences", "Shift+F12"),
+            Command("Show Code Lenses", "editor.action.showCodeLenses", ""),
         ],
     ),
     (
@@ -657,6 +658,8 @@ fn show_items(ui: &mut Ui, state: &VsrAppState, items: &[Item], pending: &mut Pe
                     | "editor.unfold"
                     | "editor.foldAll"
                     | "editor.unfoldAll"
+                    | "editor.action.showCodeLenses"
+                    | "workbench.action.showAllSymbols"
                     | "editor.debug.action.toggleBreakpoint"
                     | "undo"
                     | "redo"

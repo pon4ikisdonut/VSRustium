@@ -1,5 +1,6 @@
 //! Manual, single-root workspace symbol search. Only the user's chosen
 //! location can read a file, through the same bounded loader as Peek.
+use super::target::regular;
 use super::{key, Loaded, LspSession, Target, Version};
 use crate::state::{TabContent, VsrAppState};
 use crate::ui::review::text;
@@ -76,31 +77,8 @@ fn rows(
         .entries
         .into_iter()
         .filter_map(|symbol| {
-            let uri = &symbol.location.uri;
-            let (_, path) = uri.strip_prefix("file://")?.split_once('/')?;
-            let lower = path.to_ascii_lowercase();
-            if lower.contains("%2f")
-                || lower.contains("%5c")
-                || lower
-                    .split('/')
-                    .any(|s| matches!(s.replace("%2e", ".").as_str(), "" | "." | ".."))
-            {
-                return None;
-            }
-            let target = Target::from_location(symbol.location, &roots, false)?;
-            // Device names must never reach even a Windows metadata probe.
-            #[cfg(windows)]
-            if target.path.components().any(|component| match component {
-                std::path::Component::Normal(name) => {
-                    !name.to_str().is_some_and(crate::state::rename::valid_name)
-                }
-                _ => false,
-            }) {
-                return None;
-            }
+            let target = Target::scoped(symbol.location, &roots, language)?;
             if owner(&target.path, &folders) != Some(&roots[0].0)
-                || target.path.components().count() > 128
-                || LanguageId::from_path(&target.path) != language
                 || !seen.insert((target.path.clone(), target.range.start, symbol.name.clone()))
             {
                 return None;
@@ -116,14 +94,6 @@ fn rows(
         .take(128)
         .collect();
     Results { incomplete: report.incomplete || rows.len() < count, rows }
-}
-
-// Check ancestors including the root's parents. A previously open buffer
-// still needs this check if the backing path was redirected during search.
-fn regular(path: &Path) -> bool {
-    path.ancestors().filter(|p| p.is_absolute()).collect::<Vec<_>>().into_iter().rev().all(|p| {
-        p.symlink_metadata().is_ok_and(|m| vsr_workspace::snapshot::regular_metadata(&m, p != path))
-    }) && path.canonicalize().is_ok_and(|p| key(&p) == path)
 }
 
 impl VsrAppState {

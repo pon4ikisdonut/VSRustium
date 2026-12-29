@@ -26,7 +26,15 @@ pub(super) fn show(state: &mut VsrAppState, ctx: &Context) {
             ui.strong("Code Lenses");
             close = ui.button("Close").clicked();
         });
-        ui.weak("Go to a line in this file. Server commands are disabled.");
+        if picker
+            .rows
+            .as_ref()
+            .is_some_and(|r| r.as_ref().is_ok_and(|r| r.items.iter().any(|i| i.2.is_some())))
+        {
+            ui.weak("Peek local Rust references or go to a line. No server commands run.");
+        } else {
+            ui.weak("Go to a line in this file. Server commands are disabled.");
+        }
         let rows = match &picker.rows {
             None => {
                 ui.spinner();
@@ -46,12 +54,19 @@ pub(super) fn show(state: &mut VsrAppState, ctx: &Context) {
             return;
         }
         ScrollArea::vertical().max_height(height).min_scrolled_height(28.).show(ui, |ui| {
-            for (i, (pos, title)) in rows.items.iter().enumerate() {
-                let label = format!("Ln {}   {title}", pos.line + 1);
+            for (i, (pos, title, references)) in rows.items.iter().enumerate() {
+                let label = if let Some(refs) = references {
+                    format!("Ln {}   {title}  ·  Peek ({})", pos.line + 1, refs.len())
+                } else {
+                    format!("Ln {}   {title}", pos.line + 1)
+                };
                 let row = ui
-                    .add_sized(
-                        [ui.available_width(), 22.],
-                        egui::Button::new(&label).selected(i == index).frame(false).truncate(),
+                    .add(
+                        egui::Button::new(&label)
+                            .min_size(egui::vec2(ui.available_width(), 22.))
+                            .selected(i == index)
+                            .frame(false)
+                            .truncate(),
                     )
                     .on_hover_text(label);
                 if index != picker.selected && i == index {

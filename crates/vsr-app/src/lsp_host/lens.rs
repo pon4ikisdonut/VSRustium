@@ -1,6 +1,7 @@
 //! One explicit, version-bound snapshot. Dropping the picker cancels the RPC,
 //! including when the same file is immediately selected again.
 use super::{journal_to_wire, range_from_lsp, semantic::MAX_DOCUMENT_BYTES, LspSession};
+use crate::state::definition::rust::{Review, Targets};
 use crate::state::{TabContent, VsrAppState};
 use crate::ui::review::text;
 use egui::Context;
@@ -15,7 +16,7 @@ const LIMIT: Duration = Duration::from_secs(9);
 
 #[derive(Default)]
 pub(crate) struct Rows {
-    pub(crate) items: Vec<(Position, String)>,
+    pub(crate) items: Vec<(Position, String, Option<Targets>)>,
     pub(crate) skipped: usize,
 }
 
@@ -25,6 +26,7 @@ pub(crate) struct Picker {
     pub(super) session: LspSession,
     source: PathBuf,
     version: (DocumentId, u64),
+    review: Option<Review>,
     deadline: Instant,
     cancel: Option<oneshot::Sender<()>>,
     rx: oneshot::Receiver<Reply>,
@@ -40,6 +42,9 @@ impl Picker {
                 && doc.language == self.session.language
                 && !doc.has_journal()
         }) && state.lsp_host.definition_current(&self.session, &self.source)
+            && self.review.as_ref().is_none_or(|review| {
+                state.rust_reference_scope(&self.session, &self.source, &review.root)
+            })
     }
 
     fn poll(&mut self, ctx: &Context) {
@@ -68,6 +73,30 @@ impl Picker {
 }
 
 impl VsrAppState {
+    pub(crate) fn rust_reference_scope(
+        &self,
+        session: &LspSession,
+        source: &std::path::Path,
+        root: &std::path::Path,
+    ) -> bool {
+        let host = &self.lsp_host;
+        session.language == vsr_core::LanguageId::Rust
+            && host.local_trusted
+            && !self.remote.is_mounted()
+            && super::trust::current(self, host.review_generation)
+            && host.active_container_language() != Some(session.language)
+            && host
+                .document_client(source, session.language)
+                .is_some_and(|c| c.supports_rust_reference_lenses())
+            && self
+                .folders
+                .iter()
+                .map(|(root, _)| root)
+                .filter(|r| source.starts_with(r))
+                .max_by_key(|r| r.components().count())
+                .is_some_and(|r| r == root)
+    }
+
     pub(crate) fn request_code_lenses(&mut self, ctx: &Context) {
         self.lens_picker = None;
         if let Err(message) = self.start_code_lenses(ctx) {
@@ -80,11 +109,7 @@ impl VsrAppState {
         const SERVER: &str =
             "Code Lenses require a running local language server with UTF-16 Code Lens support.";
         let tab = self.active_tab.ok_or(FILE)?;
-        let Some(TabContent::Editor(doc)) =
-            self.tabs.iter_mut().find(|t| t.id == tab).map(|t| &mut t.content)
-        else {
-            return Err(FILE);
-        };
+        let doc = self.active_doc().ok_or(FILE)?;
         let path = doc
             .path
             .as_deref()
@@ -109,6 +134,19 @@ impl VsrAppState {
         let uri = path_to_file_uri(path);
         let wire = i32::try_from(doc.version)
             .map_err(|_| "Reopen the document to reset its LSP version.")?;
+        let review = if client.supports_rust_reference_lenses() {
+            Some(
+                Review::capture(self, &session, &source)
+                    .ok_or("Review local Rust language server trust again.")?,
+            )
+        } else {
+            None
+        };
+        let Some(TabContent::Editor(doc)) =
+            self.tabs.iter_mut().find(|t| t.id == tab).map(|t| &mut t.content)
+        else {
+            return Err(FILE);
+        };
         if doc.has_journal() {
             self.lsp_host.did_change_lazy(
                 &source,
@@ -119,13 +157,16 @@ impl VsrAppState {
             );
         }
         let buffer = doc.buffer.clone();
+        let version = (doc.id, doc.version);
+        let scope = review.as_ref().map(|r| r.scope());
         let (tx, rx) = oneshot::channel();
         let (cancel, stopped) = oneshot::channel();
         let token = session.token.clone();
         let deadline = Instant::now() + LIMIT;
         self.lens_picker = Some(Picker {
             source,
-            version: (doc.id, doc.version),
+            version,
+            review,
             session,
             deadline,
             cancel: Some(cancel),
@@ -153,9 +194,13 @@ impl VsrAppState {
                     let items = report
                         .titles
                         .into_iter()
-                        .filter_map(|(range, title)| {
-                            let pos = range_from_lsp(&buffer, range.into())?.start;
-                            Some((pos, text(&title).into_owned()))
+                        .filter_map(|lens| {
+                            let pos = range_from_lsp(&buffer, lens.range.into())?.start;
+                            let targets = match lens.references {
+                                Some(references) => Some(scope.as_ref()?.filter(references)),
+                                None => None,
+                            };
+                            Some((pos, text(&lens.title).into_owned(), targets))
                         })
                         .collect();
                     Ok(Rows { items, skipped: report.skipped })
@@ -187,8 +232,13 @@ impl VsrAppState {
     pub(crate) fn go_to_lens(&mut self, index: usize) {
         let Some(picker) = self.lens_picker.take().filter(|p| p.current(self)) else { return };
         let Some(Ok(rows)) = picker.rows else { return };
-        if let Some((pos, _)) = rows.items.get(index) {
-            self.jump_to(self.active_tab, *pos);
+        let Some((pos, _, targets)) = rows.items.into_iter().nth(index) else { return };
+        if let Some(targets) = targets {
+            let Some(review) = picker.review else { return };
+            let request = self.lsp_host.allocate_request_id();
+            self.open_rust_references(review, picker.session, targets, request);
+        } else {
+            self.jump_to(self.active_tab, pos);
         }
     }
 }

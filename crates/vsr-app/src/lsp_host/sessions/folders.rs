@@ -30,9 +30,11 @@ while True:
         p = msg['params']
         assert p['capabilities']['textDocument']['definition']['linkSupport']
         info = [p['rootUri'], [w['uri'] for w in p['workspaceFolders']]]
-        folders = {'supported': sys.argv[1] in ('multi', 'lens', 'lens8', 'symbols', 'symbols8')}
+        commands = p['capabilities']['experimental'].get('commands')
+        assert commands == ({'commands':['rust-analyzer.showReferences']} if sys.argv[1] == 'rust-lens' else None)
+        folders = {'supported': sys.argv[1] in ('multi', 'lens', 'lens8', 'rust-lens', 'symbols', 'symbols8')}
         caps = dict(workspace=dict(workspaceFolders=folders), textDocumentSync=1)
-        if sys.argv[1] in ('lens', 'lens8'):
+        if sys.argv[1] in ('lens', 'lens8', 'rust-lens'):
             assert p['capabilities']['textDocument']['codeLens'] == {'dynamicRegistration': False}
             caps['positionEncoding'] = 'utf-8' if sys.argv[1] == 'lens8' else 'utf-16'
             caps['codeLensProvider'] = {'resolveProvider': True}
@@ -86,13 +88,16 @@ pub(in crate::lsp_host) fn recorder(
     slot: usize,
     mode: &str,
 ) -> (LspSession, Arc<LspClient>) {
-    let lang = LanguageId::PlainText;
+    let lang = if mode == "rust-lens" { LanguageId::Rust } else { LanguageId::PlainText };
     let key = (lang, slot);
     let (root, folders) = state.lsp_host.launch_folders(key).unwrap();
     let python = if cfg!(windows) { "python" } else { "python3" };
     let client = {
         let _guard = state.runtime.enter();
-        Arc::new(LspClient::spawn(python, &["-I", "-S", "-u", "-c", RECORDER, mode], root).unwrap())
+        let mut client =
+            LspClient::spawn(python, &["-I", "-S", "-u", "-c", RECORDER, mode], root).unwrap();
+        client.enable_rust_reference_lenses(lang);
+        Arc::new(client)
     };
     state.runtime.block_on(client.initialize_with_folders(&folders)).unwrap();
     state.lsp_host.sessions.insert(key, Arc::new(()));

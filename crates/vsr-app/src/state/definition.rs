@@ -1,6 +1,7 @@
 //! F12 and Peek share the same source identity, target checks and navigation.
 //! Only the selected row can initiate a disk read. A new selection drops the
 //! old receiver, so a delayed preview can never navigate to the previous row.
+pub(crate) mod rust;
 pub(crate) mod symbols;
 mod target;
 
@@ -18,6 +19,7 @@ pub(crate) struct Picker {
     version: Version,
     pub(crate) request: u64,
     peek: bool,
+    pub(crate) rust_root: Option<PathBuf>,
     expected: HashMap<PathBuf, Version>,
     pub(crate) targets: Vec<Target>,
     pub(crate) truncated: bool,
@@ -47,10 +49,27 @@ impl Picker {
                 && (doc.id, doc.version) == self.version
                 && doc.language == self.session.language
         }) && state.lsp_host.definition_current(&self.session, &self.source)
+            && self
+                .rust_root
+                .as_ref()
+                .is_none_or(|root| state.rust_reference_scope(&self.session, &self.source, root))
     }
 
     fn target_current(&self, state: &VsrAppState, target: &Target) -> bool {
-        let current = state.definition_tab(&target.path).map(|(_, doc)| (doc.id, doc.version));
+        let tab = state.definition_tab(&target.path);
+        if self.rust_root.is_some()
+            && tab.is_some_and(|(_, doc)| {
+                doc.has_journal()
+                    || doc.language != LanguageId::Rust
+                    || doc
+                        .path
+                        .as_ref()
+                        .is_none_or(|path| !state.lsp_host.definition_current(&self.session, path))
+            })
+        {
+            return false;
+        }
+        let current = tab.map(|(_, doc)| (doc.id, doc.version));
         current == self.expected.get(&target.path).copied()
     }
 }
@@ -100,6 +119,7 @@ impl VsrAppState {
             version,
             request,
             peek,
+            rust_root: None,
             expected,
             targets: vec![],
             truncated: false,
@@ -179,6 +199,11 @@ impl VsrAppState {
             self.definition_picker = Some(picker);
             return;
         }
+        // A Rust location is only opened after this exact row was previewed.
+        // Double-clicking an unchecked row starts the preview first.
+        let open = open
+            && (picker.rust_root.is_none()
+                || (index == picker.selected && picker.preview.is_some()));
         let expected = picker
             .preview
             .as_ref()
@@ -193,20 +218,34 @@ impl VsrAppState {
         let (mut tx, rx) = oneshot::channel();
         picker.pending = Some(rx);
         let gate = Arc::clone(&picker.gate);
+        let references = picker.rust_root.is_some();
         self.definition_picker = Some(picker);
         let repaint = self.repaint_cb.clone();
         self.runtime.spawn(async move {
-            let permit = tokio::select! {
+            let load = async move {
+                let permit = gate.acquire_owned().await;
+                tokio::task::spawn_blocking(move || {
+                    let _permit = permit;
+                    if references && !target::regular(&target.path) {
+                        return Err("Expected a regular Rust source file without links.".into());
+                    }
+                    let result = target.load(memory, expected, open);
+                    if references && (result.is_err() || !target::regular(&target.path)) {
+                        return Err("Cannot verify this Rust location. Refresh Code Lenses.".into());
+                    }
+                    result
+                })
+                .await
+                .unwrap_or_else(|_| Err("Definition preview interrupted".into()))
+            };
+            // Count time waiting behind another blocking file check too.
+            let result = tokio::select! {
                 biased;
                 _ = tx.closed() => return,
-                permit = gate.acquire_owned() => permit,
+                result = load => result,
+                _ = tokio::time::sleep(std::time::Duration::from_secs(5)), if references =>
+                    Err("Rust location check timed out.".into()),
             };
-            let result = tokio::task::spawn_blocking(move || {
-                let _permit = permit;
-                target.load(memory, expected, open)
-            })
-            .await
-            .unwrap_or_else(|_| Err("Definition preview interrupted".into()));
             if tx.send(result).is_ok() {
                 if let Some(cb) = repaint {
                     cb();
@@ -233,6 +272,13 @@ impl VsrAppState {
                 Ok(Ok(Loaded::Jump(position, file))) => {
                     let origin = self.active_tab;
                     if let Some((path, bytes, snapshot)) = file {
+                        if picker.rust_root.is_some()
+                            && (key(&path) != picker.targets[picker.selected].path
+                                || LanguageId::from_path(&path) != LanguageId::Rust
+                                || !self.lsp_host.owns(&picker.session, &path))
+                        {
+                            return;
+                        }
                         self.register_file(path, &bytes, snapshot);
                     } else if let Some((id, _)) =
                         self.definition_tab(&picker.targets[picker.selected].path)

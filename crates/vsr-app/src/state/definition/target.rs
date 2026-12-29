@@ -4,7 +4,7 @@ use std::time::UNIX_EPOCH;
 
 use super::Preview;
 use crate::lsp_host::{file_uri_to_path, range_from_lsp};
-use vsr_core::{Position, Range};
+use vsr_core::{LanguageId, Position, Range};
 use vsr_editor::TextBuffer;
 use vsr_lsp::LspLocation;
 use vsr_workspace::snapshot::{open_regular_nofollow, regular_metadata, FileSnapshot};
@@ -63,7 +63,45 @@ fn local_path(uri: &str) -> Option<PathBuf> {
     Some(key(&path))
 }
 
+// An open buffer still needs this check if the backing path was redirected.
+pub(super) fn regular(path: &Path) -> bool {
+    path.ancestors()
+        .filter(|p| p.is_absolute())
+        .collect::<Vec<_>>()
+        .into_iter()
+        .rev()
+        .all(|p| p.symlink_metadata().is_ok_and(|m| regular_metadata(&m, p != path)))
+        && path.canonicalize().is_ok_and(|p| key(&p) == path)
+}
+
 impl Target {
+    // A symbol or Rust lens may only name a file in the issuing folder and language.
+    pub(super) fn scoped(
+        location: LspLocation,
+        roots: &[(PathBuf, String); 1],
+        language: LanguageId,
+    ) -> Option<Self> {
+        let (_, path) = location.uri.strip_prefix("file://")?.split_once('/')?;
+        let lower = path.to_ascii_lowercase();
+        if lower.contains("%2f")
+            || lower.contains("%5c")
+            || lower.split('/').any(|s| matches!(s.replace("%2e", ".").as_str(), "" | "." | ".."))
+        {
+            return None;
+        }
+        let target = Self::from_location(location, roots, false)?;
+        // Device names must never reach even a Windows metadata probe.
+        #[cfg(windows)]
+        if target.path.components().any(|component| match component {
+            Component::Normal(name) => !name.to_str().is_some_and(crate::state::rename::valid_name),
+            _ => false,
+        }) {
+            return None;
+        }
+        (target.path.components().count() <= 128 && LanguageId::from_path(&target.path) == language)
+            .then_some(target)
+    }
+
     pub(super) fn from_location(
         location: LspLocation,
         roots: &[(PathBuf, String)],

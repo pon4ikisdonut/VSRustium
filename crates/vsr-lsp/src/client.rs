@@ -138,6 +138,7 @@ pub struct LspClient {
     signature_triggers: OnceLock<SignatureTriggers>,
     utf16_positions: OnceLock<bool>,
     lens_provider: OnceLock<lens::Provider>,
+    rust_reference_lenses: bool,
     semantic_legend: OnceLock<semantic::Legend>,
     semantic_refresh: watch::Receiver<u64>,
     inlay_providers: Arc<OnceLock<inlay::Providers>>,
@@ -366,6 +367,7 @@ impl LspClient {
             signature_triggers: OnceLock::new(),
             utf16_positions: OnceLock::new(),
             lens_provider: OnceLock::new(),
+            rust_reference_lenses: false,
             semantic_legend: OnceLock::new(),
             semantic_refresh,
             inlay_providers,
@@ -508,6 +510,10 @@ impl LspClient {
             params["capabilities"]["textDocument"]["codeLens"] =
                 json!({"dynamicRegistration": false});
             params["capabilities"]["workspace"]["symbol"] = json!({"dynamicRegistration": false});
+            if self.rust_reference_lenses {
+                params["capabilities"]["experimental"]["commands"] =
+                    json!({"commands":[lens::SHOW_REFERENCES]});
+            }
         }
         if !folders.is_empty() {
             params["workspaceFolders"] = Value::Array(

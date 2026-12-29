@@ -26,6 +26,8 @@ pub(super) fn show(state: &mut VsrAppState, ctx: &Context) {
         quick_input::navigation(ctx, (list_height / ROW).max(1.) as usize)(picker.selected, count);
     let mut selected = index;
     let mut close = false;
+    let can_open = picker.error.is_none()
+        && (picker.rust_root.is_none() || (index == picker.selected && picker.preview.is_some()));
     let mut open =
         count != 0 && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, Key::Enter));
     let frame = egui::Frame::window(&ctx.style())
@@ -35,7 +37,11 @@ pub(super) fn show(state: &mut VsrAppState, ctx: &Context) {
     let dialog = egui::Modal::new(Id::new("peek-definition")).frame(frame).show(ctx, |ui| {
         ui.set_width(width);
         ui.horizontal(|ui| {
-            ui.strong("Peek Definition");
+            ui.strong(if picker.rust_root.is_some() {
+                "Rust references"
+            } else {
+                "Peek Definition"
+            });
             if count > 1 || picker.truncated {
                 let more = if picker.truncated { "+" } else { "" };
                 ui.weak(format!("{} / {count}{more}", index + 1));
@@ -44,7 +50,7 @@ pub(super) fn show(state: &mut VsrAppState, ctx: &Context) {
                 close = ui.button("Close").on_hover_text("Escape").clicked();
                 if count > 0 {
                     open |= ui
-                        .add_enabled(picker.error.is_none(), egui::Button::new("Open"))
+                        .add_enabled(can_open, egui::Button::new("Open"))
                         .on_hover_text("Enter")
                         .clicked();
                 }
@@ -58,6 +64,10 @@ pub(super) fn show(state: &mut VsrAppState, ctx: &Context) {
             });
         });
         ui.separator();
+        if let Some(root) = &picker.rust_root {
+            let root = review::text(&root.to_string_lossy()).into_owned();
+            ui.add(egui::Label::new(format!("Folder  {root}")).truncate()).on_hover_text(root);
+        }
         if count == 0 {
             ui.horizontal(|ui| {
                 ui.spinner();
@@ -80,9 +90,9 @@ pub(super) fn show(state: &mut VsrAppState, ctx: &Context) {
                             target.range.start.line.saturating_add(1)
                         );
                         let row = ui
-                            .add_sized(
-                                [ui.available_width(), 22.],
+                            .add(
                                 egui::Button::new(RichText::new(text).monospace().size(12.))
+                                    .min_size(egui::vec2(ui.available_width(), 22.))
                                     .frame(false)
                                     .selected(i == index)
                                     .truncate(),
@@ -150,7 +160,7 @@ pub(super) fn show(state: &mut VsrAppState, ctx: &Context) {
     });
     if close || dialog.should_close() {
         state.definition_picker = None;
-    } else if selected != picker.selected || (open && picker.error.is_none()) {
+    } else if selected != picker.selected || (open && can_open) {
         state.select_definition(selected, open);
     }
 }

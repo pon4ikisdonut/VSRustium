@@ -328,7 +328,12 @@ impl LspHost {
                     launched = plan.spawn(&session.token) => launched,
                 }
             } else {
-                LspClient::spawn_for_language(lang, &root_uri).map_err(|e| e.to_string())
+                LspClient::spawn_for_language(lang, &root_uri).map(|mut client| {
+                    if lang == LanguageId::Rust && spec.command == "rust-analyzer" {
+                        client.enable_rust_reference_lenses(lang);
+                    }
+                    client
+                }).map_err(|e| e.to_string())
             };
             let client = match launched {
                 Ok(client) => Arc::new(client),
