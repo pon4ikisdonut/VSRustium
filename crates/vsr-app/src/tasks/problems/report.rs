@@ -52,12 +52,13 @@ impl Report {
         let mut cache = HashMap::new();
         let mut remaining = MAX_SOURCE_BYTES - self.read;
         let mut matched = 0;
+        let mut scanner = matcher.scanner();
         for line in output.lines() {
             if Instant::now() >= deadline {
                 self.warn("Problem matching timed out.");
                 break;
             }
-            let Some(mut problem) = matcher.match_line(&line) else { continue };
+            let Some(mut problem) = scanner.push(&line) else { continue };
             matched += 1;
             if matched > MAX_ISSUES * 2 || self.count >= MAX_ISSUES {
                 self.warn("Problem limit reached.");

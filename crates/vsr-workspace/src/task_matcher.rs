@@ -1,4 +1,4 @@
-//! Bounded single-line task matchers. Matching itself never consults the
+//! Bounded task matchers. Matching itself never consults the
 //! filesystem. The caller resolves each path in the approved task's folder.
 use regex::{Regex, RegexBuilder};
 use serde_json::Value;
@@ -10,6 +10,9 @@ mod tests;
 
 /// The maximum length of a single terminal line accepted by a matcher.
 pub const MAX_LINE: usize = 8192;
+const MAX_PATTERNS: usize = 6;
+const MAX_REGEXP_BYTES: usize = 1024;
+const MAX_CAPTURES: usize = 16;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum FileLocation {
@@ -37,30 +40,54 @@ pub struct Matchers {
 
 #[derive(Debug)]
 struct Rule {
-    regex: Regex,
+    patterns: Vec<Pattern>,
+    looping: bool,
     source: String,
     location: FileLocation,
     utf16: bool,
     fallback: DiagnosticSeverity,
-    file: usize,
-    line: usize,
+}
+
+#[derive(Debug)]
+struct Pattern {
+    regex: Regex,
+    file: Option<usize>,
+    line: Option<usize>,
     column: Option<usize>,
     severity: Option<usize>,
     code: Option<usize>,
-    message: usize,
+    message: Option<usize>,
+}
+
+#[derive(Default)]
+struct Fields<F> {
+    file: Option<F>,
+    row: Option<usize>,
+    column: Option<usize>,
+    severity: Option<DiagnosticSeverity>,
+    code: Option<String>,
+    message: Option<String>,
 }
 
 fn compile(pattern: &str) -> Result<Regex, String> {
-    if pattern.is_empty() || pattern.len() > 1024 || pattern.contains(['\r', '\n', '\0']) {
+    compile_part(pattern, 1)
+}
+
+// Divide the existing per-matcher budgets across the whole sequence.
+fn compile_part(pattern: &str, count: usize) -> Result<Regex, String> {
+    if pattern.is_empty()
+        || pattern.len() > MAX_REGEXP_BYTES
+        || pattern.contains(['\r', '\n', '\0'])
+    {
         return Err("Expected a single-line regexp up to 1024 UTF-8 bytes".into());
     }
     let regex = RegexBuilder::new(pattern)
-        .size_limit(128 * 1024)
-        .dfa_size_limit(64 * 1024)
+        .size_limit(128 * 1024 / count)
+        .dfa_size_limit(64 * 1024 / count)
         .nest_limit(32)
         .build()
         .map_err(|_| "Invalid or oversized Rust regexp")?;
-    if regex.captures_len() > 17 || regex.is_match("") {
+    if regex.captures_len() > MAX_CAPTURES + 1 || regex.is_match("") {
         return Err("Expected a nonempty match and at most 16 capture groups".into());
     }
     Ok(regex)
@@ -104,17 +131,20 @@ impl Rule {
             _ => return Err("Supported built-ins are $gcc and $tsc".into()),
         }.clone()?;
         Ok(Self {
-            regex,
+            patterns: vec![Pattern {
+                regex,
+                file: Some(1),
+                line: Some(2),
+                column: Some(3),
+                severity: Some(4),
+                code: tsc.then_some(5),
+                message: Some(if tsc { 6 } else { 5 }),
+            }],
+            looping: false,
             source: name[1..].to_owned(),
             location: FileLocation::Auto,
             utf16: tsc,
             fallback: DiagnosticSeverity::Error,
-            file: 1,
-            line: 2,
-            column: Some(3),
-            severity: Some(4),
-            code: tsc.then_some(5),
-            message: if tsc { 6 } else { 5 },
         })
     }
 
@@ -123,32 +153,9 @@ impl Rule {
         if object.keys().any(|key| {
             !matches!(key.as_str(), "owner" | "source" | "severity" | "fileLocation" | "pattern")
         }) {
-            return Err(
-                "Unsupported matcher option. Only single-line matchers are supported".into()
-            );
+            return Err("Unsupported matcher option".into());
         }
-        let pattern = value["pattern"].as_object().ok_or("Expected a single pattern object")?;
-        if pattern.keys().any(|key| {
-            !matches!(
-                key.as_str(),
-                "regexp" | "file" | "line" | "column" | "severity" | "code" | "message"
-            )
-        }) {
-            return Err("Unsupported capture or multiline pattern".into());
-        }
-        let regex = compile(value["pattern"]["regexp"].as_str().ok_or("Missing pattern.regexp")?)?;
-        let group = |field: &str| -> Result<Option<usize>, String> {
-            pattern
-                .get(field)
-                .map(|number| {
-                    number
-                        .as_u64()
-                        .filter(|&n| n > 0 && n < regex.captures_len() as u64)
-                        .map(|n| n as usize)
-                        .ok_or_else(|| format!("Invalid pattern.{field} capture"))
-                })
-                .transpose()
-        };
+        let (patterns, looping) = Pattern::sequence(&value["pattern"])?;
         let location = match value.get("fileLocation") {
             None => FileLocation::Workspace,
             Some(Value::String(mode)) if mode == "absolute" => FileLocation::Absolute,
@@ -174,45 +181,126 @@ impl Rule {
             location,
             utf16: false,
             fallback,
-            file: group("file")?.ok_or("Missing pattern.file capture")?,
-            line: group("line")?.ok_or("Missing pattern.line capture")?,
-            column: group("column")?,
-            severity: group("severity")?,
-            code: group("code")?,
-            message: group("message")?.ok_or("Missing pattern.message capture")?,
-            regex,
+            patterns,
+            looping,
         })
     }
 
-    fn parse<'a>(&self, line: &'a str) -> Option<Problem<'a>> {
+    fn problem<'a>(&self, fields: Fields<&'a str>) -> Option<Problem<'a>> {
+        let file = fields.file?;
+        let row = fields.row?;
+        let column = fields.column.unwrap_or(0);
+        let level = fields.severity.unwrap_or(self.fallback);
+        let range = Range::new(Position::new(row, column), Position::new(row, column + 1));
+        let mut diagnostic =
+            Diagnostic::new(range, level, fields.message?).with_source(&self.source);
+        diagnostic.code = fields.code;
+        Some(Problem { file, location: self.location, diagnostic, utf16: self.utf16 })
+    }
+}
+
+impl Pattern {
+    fn sequence(value: &Value) -> Result<(Vec<Self>, bool), String> {
+        let parts = match value {
+            Value::Array(parts) if (1..=MAX_PATTERNS).contains(&parts.len()) => parts.as_slice(),
+            Value::Object(_) => std::slice::from_ref(value),
+            _ => return Err(format!("Expected one pattern or 1 to {MAX_PATTERNS} pattern lines")),
+        };
+        let mut patterns = Vec::with_capacity(parts.len());
+        let mut seen = std::collections::HashSet::new();
+        let mut bytes = 0;
+        let mut captures = 0;
+        let mut looping = false;
+        for (index, part) in parts.iter().enumerate() {
+            let object = part.as_object().ok_or("Expected a pattern object")?;
+            for key in object.keys() {
+                match key.as_str() {
+                    "regexp" => {}
+                    "loop" => {
+                        looping = part[key].as_bool().ok_or("Expected a boolean pattern.loop")?;
+                        if looping && (index == 0 || index + 1 != parts.len()) {
+                            return Err("Only the last line of a multiline pattern can loop".into());
+                        }
+                    }
+                    "file" | "line" | "column" | "severity" | "code" | "message" => {
+                        if !seen.insert(key.as_str()) {
+                            return Err(format!("Duplicate pattern.{key} capture"));
+                        }
+                    }
+                    _ => return Err("Unsupported pattern option".into()),
+                }
+            }
+            let text = part["regexp"].as_str().ok_or("Missing pattern.regexp")?;
+            bytes += text.len();
+            if bytes > MAX_REGEXP_BYTES {
+                return Err("Combined regexps exceed 1024 UTF-8 bytes".into());
+            }
+            let regex = compile_part(text, parts.len())?;
+            captures += regex.captures_len() - 1;
+            if captures > MAX_CAPTURES {
+                return Err("Combined regexps exceed 16 capture groups".into());
+            }
+            let group = |field: &str| -> Result<Option<usize>, String> {
+                object
+                    .get(field)
+                    .map(|number| {
+                        number
+                            .as_u64()
+                            .filter(|&n| n > 0 && n < regex.captures_len() as u64)
+                            .map(|n| n as usize)
+                            .ok_or_else(|| format!("Invalid pattern.{field} capture"))
+                    })
+                    .transpose()
+            };
+            patterns.push(Self {
+                file: group("file")?,
+                line: group("line")?,
+                column: group("column")?,
+                severity: group("severity")?,
+                code: group("code")?,
+                message: group("message")?,
+                regex,
+            });
+        }
+        for required in ["file", "line", "message"] {
+            if !seen.contains(required) {
+                return Err(format!("Missing pattern.{required} capture"));
+            }
+        }
+        Ok((patterns, looping))
+    }
+
+    fn parse<'a>(&self, line: &'a str) -> Option<Fields<&'a str>> {
         let captures = self.regex.captures(line)?;
         let text = |index| captures.get(index).map(|m| m.as_str());
         let number = |n: &str| n.parse::<usize>().ok()?.checked_sub(1).filter(|&v| v < 1_000_000);
-        let file = text(self.file)?;
-        let message = text(self.message)?.trim();
-        if file.is_empty()
-            || file.len() > 4096
-            || message.is_empty()
-            || file.contains(char::is_control)
-        {
-            return None;
+        let mut fields = Fields::default();
+        if let Some(index) = self.file {
+            let file = text(index)?;
+            if file.is_empty() || file.len() > 4096 || file.contains(char::is_control) {
+                return None;
+            }
+            fields.file = Some(file);
         }
-        let row = number(text(self.line)?)?;
-        let column = match self.column.and_then(text) {
-            Some(value) => number(value)?,
-            None => 0,
-        };
-        let level = match self.severity.and_then(text) {
-            Some(value) => severity(value)?,
-            None => self.fallback,
-        };
-        let range = Range::new(Position::new(row, column), Position::new(row, column + 1));
-        let mut diagnostic =
-            Diagnostic::new(range, level, message.chars().take(1024).collect::<String>())
-                .with_source(&self.source);
-        diagnostic.code =
+        if let Some(index) = self.line {
+            fields.row = Some(number(text(index)?)?);
+        }
+        if let Some(value) = self.column.and_then(text) {
+            fields.column = Some(number(value)?);
+        }
+        if let Some(value) = self.severity.and_then(text) {
+            fields.severity = Some(severity(value)?);
+        }
+        if let Some(index) = self.message {
+            let message = text(index)?.trim();
+            if message.is_empty() {
+                return None;
+            }
+            fields.message = Some(message.chars().take(1024).collect());
+        }
+        fields.code =
             self.code.and_then(text).filter(|s| !s.is_empty() && s.len() <= 64).map(str::to_owned);
-        Some(Problem { file, location: self.location, diagnostic, utf16: self.utf16 })
+        Some(fields)
     }
 }
 
@@ -238,10 +326,15 @@ impl Matchers {
                 names.push(name.to_owned());
             } else {
                 if custom {
-                    return Err("Only one custom pattern per step is supported".into());
+                    return Err("Only one custom matcher per step is supported".into());
                 }
                 let rule = Rule::custom(value)?;
-                names.push(format!("{} (single line)", rule.source));
+                let description = match (rule.patterns.len(), rule.looping) {
+                    (1, _) => "single line".to_owned(),
+                    (n, false) => format!("{n} lines"),
+                    (n, true) => format!("{n} lines, repeating last line"),
+                };
+                names.push(format!("{} ({description})", rule.source));
                 rules.push(rule);
                 custom = true;
             }
@@ -254,11 +347,83 @@ impl Matchers {
         &self.summary
     }
 
+    /// Stateless matching for standalone diagnostics only.
     #[must_use]
     pub fn match_line<'a>(&self, line: &'a str) -> Option<Problem<'a>> {
         if line.is_empty() || line.len() > MAX_LINE {
             return None;
         }
-        self.rules.iter().find_map(|rule| rule.parse(line))
+        self.rules
+            .iter()
+            .filter(|rule| rule.patterns.len() == 1)
+            .find_map(|rule| rule.problem(rule.patterns[0].parse(line)?))
+    }
+
+    /// Start a fresh scan for one command's output. No partial captures live
+    /// on the shared, compiled matcher or migrate to another run.
+    #[must_use]
+    pub fn scanner(&self) -> Scanner<'_> {
+        Scanner {
+            matchers: self,
+            sequence: self.rules.iter().find(|rule| rule.patterns.len() > 1),
+            next: 0,
+            prefix: Fields::default(),
+        }
+    }
+}
+
+pub struct Scanner<'m> {
+    matchers: &'m Matchers,
+    sequence: Option<&'m Rule>,
+    next: usize,
+    prefix: Fields<String>,
+}
+
+impl Scanner<'_> {
+    /// Feed consecutive physical lines, including an empty line for a rejected
+    /// or missing record. A standalone diagnostic always interrupts a group.
+    pub fn push<'a>(&'a mut self, line: &'a str) -> Option<Problem<'a>> {
+        let single = self.matchers.match_line(line);
+        let Some(rule) = self.sequence else { return single };
+        if single.is_some() || line.is_empty() || line.len() > MAX_LINE {
+            self.next = 0;
+            self.prefix = Fields::default();
+            return single;
+        }
+        let mut fields = match rule.patterns[self.next].parse(line) {
+            Some(fields) => fields,
+            None if self.next > 0 => {
+                // This line may already be the next group's header.
+                self.next = 0;
+                self.prefix = Fields::default();
+                rule.patterns[0].parse(line)?
+            }
+            None => return None,
+        };
+        if self.next + 1 < rule.patterns.len() {
+            if self.next == 0 {
+                self.prefix = Fields::default();
+            }
+            self.prefix.file = fields.file.map(str::to_owned).or(self.prefix.file.take());
+            self.prefix.row = fields.row.or(self.prefix.row);
+            self.prefix.column = fields.column.or(self.prefix.column);
+            self.prefix.severity = fields.severity.or(self.prefix.severity);
+            self.prefix.message = fields.message.or(self.prefix.message.take());
+            self.prefix.code = fields.code.or(self.prefix.code.take());
+            self.next += 1;
+            return None;
+        }
+        // A loop repeats only the final pattern. Never inherit values from
+        // the previous iteration's optional captures.
+        if !rule.looping {
+            self.next = 0;
+        }
+        fields.file = fields.file.or(self.prefix.file.as_deref());
+        fields.row = fields.row.or(self.prefix.row);
+        fields.column = fields.column.or(self.prefix.column);
+        fields.severity = fields.severity.or(self.prefix.severity);
+        fields.message = fields.message.or_else(|| self.prefix.message.clone());
+        fields.code = fields.code.or_else(|| self.prefix.code.clone());
+        rule.problem(fields)
     }
 }

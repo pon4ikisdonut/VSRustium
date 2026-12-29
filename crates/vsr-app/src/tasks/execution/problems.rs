@@ -112,6 +112,60 @@ fn approved_failing_pty_feeds_problems_on_the_selected_root_and_jumps_to_utf16_c
     f.state.terminal_manager.close_all();
 }
 
+fn multiline_compiler() -> (Value, Value) {
+    #[cfg(unix)]
+    let (program, args, retry) = ("/bin/sh",
+        json!(["-c", "echo 'FILE unit.txt'; echo '1:2 warning W1 first issue'; echo '2:3 error E2 second issue'; exit 7"]),
+        json!(["-c", "echo '1:2 error E3 no header'"]));
+    #[cfg(windows)]
+    let (program, args, retry) = ("cmd.exe",
+        json!(["/d","/q","/c","echo FILE unit.txt& echo 1:2 warning W1 first issue& echo 2:3 error E2 second issue& exit /b 7"]),
+        json!(["/d","/q","/c","echo 1:2 error E3 no header& exit /b 0"]));
+    let task = json!({
+        "label":"check","type":"process","command":program,"args":args,
+        "problemMatcher":{"source":"lint","pattern":[
+            {"regexp":r"^FILE (.+?)[ \t]*$","file":1},
+            {"regexp":r"^([0-9]+):([0-9]+) (warning|error) ([A-Z][0-9]+) (.+)$",
+                "line":1,"column":2,"severity":3,"code":4,"message":5,"loop":true}
+        ]}
+    });
+    (task, retry)
+}
+
+#[test]
+fn multiline_pty_loop_publishes_only_the_approved_step_and_clears_on_rerun() {
+    let mut f = Fixture::new();
+    f.state.terminal_last_size = (30, 120);
+    let path = f.root.join("unit.txt");
+    fs::write(&path, "first\nsecond\n").unwrap();
+    let (mut task, retry) = multiline_compiler();
+    f.write(task.clone());
+    let id = f.start();
+    let unrelated = f.unrelated_terminal();
+    f.drain();
+    assert_eq!(f.state.terminal_manager.active_id(), Some(unrelated));
+    let tab = f.state.terminal_manager.get(id).unwrap();
+    assert_eq!(tab.session.exit_status().unwrap().exit_code, 7);
+    let list =
+        f.state.workspace_diagnostics.get(&path).unwrap_or_else(|| {
+            panic!("Missing multiline diagnostics: {:?}", tab.session.plain_text())
+        });
+    assert_eq!(list.len(), 2, "{list:?}");
+    assert!(list.iter().all(owns));
+    assert_eq!(list[0].severity, DiagnosticSeverity::Warning);
+    assert_eq!(list[0].message, "first issue");
+    assert_eq!(list[1].code.as_deref(), Some("E2"));
+    assert_eq!(list[1].range.start, Position::new(1, 2));
+    assert!(can_jump(&mut f.state, &path));
+    task["args"] = retry;
+    f.write(task);
+    f.start();
+    f.drain();
+    assert!(!f.state.workspace_diagnostics.contains_key(&path));
+    assert_eq!(f.trace(), ["last"]);
+    f.state.terminal_manager.close_all();
+}
+
 #[test]
 fn clean_rerun_replaces_only_task_markers_and_survives_language_server_batches() {
     let mut f = Fixture::new();
@@ -178,10 +232,19 @@ fn changed_source_dirty_buffer_and_new_definition_never_receive_stale_markers() 
 
 #[test]
 fn cancelling_after_compiler_exit_drops_the_pending_report_before_a_new_run() {
+    check_cancelled_report(compiler());
+}
+
+#[test]
+fn multiline_cancellation_drops_the_pending_report_before_a_new_run() {
+    check_cancelled_report(multiline_compiler().0);
+}
+
+fn check_cancelled_report(task: Value) {
     let mut f = Fixture::new();
     let path = f.root.join("unit.txt");
     fs::write(&path, "one\ntwo!\n").unwrap();
-    f.write(compiler());
+    f.write(task);
     let id = f.start();
     let deadline = Instant::now() + Duration::from_secs(12);
     while f.state.terminal_manager.get(id).unwrap().session.exit_status().is_none() {

@@ -39,7 +39,11 @@ impl Output {
         } else {
             self.bytes.iter().rposition(|&b| b == b'\n').map_or(0, |n| n + 1)
         };
-        self.bytes[..end].split(|b| *b == b'\n').filter_map(clean_line)
+        // A rejected or empty line is still a boundary between captures.
+        // Do not join the surrounding records into a multiline diagnostic.
+        self.bytes[..end]
+            .split_inclusive(|b| *b == b'\n')
+            .map(|raw| clean_line(raw.strip_suffix(b"\n").unwrap_or(raw)).unwrap_or_default())
     }
 }
 

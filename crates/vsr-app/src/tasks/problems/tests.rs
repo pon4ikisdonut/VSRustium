@@ -105,6 +105,45 @@ fn custom_problem_results_are_deduplicated_checked_and_isolated_from_test_explor
 }
 
 #[test]
+fn multiline_requires_unbroken_output_from_one_step_and_checks_each_path() {
+    let temp = tempfile::tempdir().unwrap();
+    let parent = temp.path().canonicalize().unwrap();
+    let root = parent.join("folder");
+    fs::create_dir(&root).unwrap();
+    let file = root.join("имя.txt");
+    fs::write(&file, "first\nsecond").unwrap();
+    fs::write(parent.join("outside.txt"), "not part of this task").unwrap();
+    let matcher = json!({"pattern":[
+        {"regexp":"^file (.+)$","file":1},
+        {"regexp":"^([0-9]+):(.+)$","line":1,"message":2,"loop":true}
+    ]});
+    let task = plan(&root, matcher, ".");
+    let scan = |report: Report, output| {
+        report.scan(&task, 0, Scope::new(&task, 0).unwrap(), output).unwrap()
+    };
+    let mut broken = raw("");
+    let oversized = vec![b'x'; vsr_workspace::task_matcher::MAX_LINE + 1];
+    for gap in [b"".as_slice(), b"\r", b"\x1b[0m", b"\xff", b"\0", &oversized] {
+        broken.bytes.extend_from_slice("file имя.txt\n".as_bytes());
+        broken.bytes.extend_from_slice(gap);
+        broken.bytes.extend_from_slice(b"\n1:orphan\n");
+    }
+    broken.bytes.extend_from_slice("file имя.txt\n2:truncated".as_bytes());
+    broken.complete = false;
+    let report = scan(Report::default(), broken);
+    assert!(report.groups.is_empty());
+    let report = scan(report, raw(
+        "1:orphan\nfile ../outside.txt\n1:outside\nfile имя.txt\r\n2:ok\r\n2:ok\n3:bad row\n1:last",
+    ));
+    assert_eq!(report.groups.len(), 1);
+    let list = &report.groups[&file].diagnostics;
+    assert_eq!(list.len(), 2);
+    assert_eq!(list[0].message, "ok");
+    assert_eq!(list[1].message, "last");
+    assert!(report.warning.unwrap().contains("out-of-folder"));
+}
+
+#[test]
 fn changed_oversized_binary_and_out_of_range_sources_are_skipped() {
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path().canonicalize().unwrap();
