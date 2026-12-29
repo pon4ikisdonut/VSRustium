@@ -1,10 +1,9 @@
 //! A single reviewed transaction of disjoint output and execution-count
 //! replacements. Keep editor selections and line markers on unchanged text.
-use super::{member_range, top_level_tokens, MAX_FILE};
+use super::{member_range, output_edits::Edits, top_level_tokens, MAX_FILE};
 use anyhow::{ensure, Context, Result};
 use serde_json::Value;
-use std::ops::Range;
-use vsr_editor::{EditGroup, EditOp, EditorDocument};
+use vsr_editor::EditorDocument;
 
 #[derive(Clone, Copy)]
 pub(super) enum Scope {
@@ -18,15 +17,7 @@ pub(super) struct Plan {
     outputs: usize,
     counts: usize,
     text: String,
-    changes: Vec<Replacement>,
-}
-
-struct Replacement {
-    bytes: Range<usize>,
-    value: &'static str,
-    // Original scalar offsets and the right edge after all preceding edits.
-    chars: Range<usize>,
-    new_end: usize,
+    edits: Edits<&'static str>,
 }
 
 impl Plan {
@@ -48,41 +39,11 @@ impl Plan {
         ui.button(button).clicked()
     }
 
-    fn position(&self, original: usize) -> usize {
-        let i = self.changes.partition_point(|change| change.chars.start < original);
-        if i == 0 {
-            return original;
-        }
-        let change = &self.changes[i - 1];
-        if original >= change.chars.end {
-            return change.new_end + (original - change.chars.end);
-        }
-        // As in the text editor, retain the relative position within the
-        // replacement where possible, clamping to its right edge.
-        let new_len = change.value.len(); // Only "null" and "[]".
-        change.new_end - new_len + (original - change.chars.start).min(new_len)
-    }
-
     pub(super) fn apply(&self, doc: &mut EditorDocument, index: usize) -> Result<()> {
-        ensure!(self.text == doc.buffer.text(), "Notebook changed");
         if let Scope::Cell(selected) = self.scope {
             ensure!(selected == index, "Cell changed");
         }
-        let mut cursors = doc.cursors.clone();
-        for cursor in &mut cursors {
-            cursor.anchor = self.position(cursor.anchor);
-            cursor.head = self.position(cursor.head);
-        }
-        let ops = self
-            .changes
-            .iter()
-            .rev()
-            .map(|change| {
-                EditOp::new(change.chars.start, &self.text[change.bytes.clone()], change.value)
-            })
-            .collect();
-        doc.apply_ops(ops, cursors, EditGroup::Command);
-        Ok(())
+        self.edits.apply(&self.text, doc)
     }
 }
 
@@ -95,11 +56,7 @@ pub(super) fn prepare(text: String, cells: &[Value], scope: Scope) -> Result<Opt
     let _ = member_range(&text, "nbformat_minor")?;
     let span = member_range(&text, "cells")?.context("Missing cells")?;
     let array = &text[span.clone()];
-    let mut replacements = Vec::new();
-    let mut size = text.len();
-    let mut from = 0;
-    let mut old_chars = 0;
-    let mut new_chars = 0;
+    let mut edits = Edits::new(&text);
     let mut affected = 0;
     let mut outputs = 0;
     let mut counts = 0;
@@ -137,28 +94,12 @@ pub(super) fn prepare(text: String, cells: &[Value], scope: Scope) -> Result<Opt
             continue;
         }
         affected += 1;
-        changes.sort_unstable_by_key(|(range, _)| range.start);
-        for (range, replacement) in changes {
-            // Count each scalar once, even in a large minified notebook.
-            let bytes = start + range.start..start + range.end;
-            let gap = text[from..bytes.start].chars().count();
-            let original_start = old_chars + gap;
-            old_chars = original_start + text[bytes.clone()].chars().count();
-            new_chars += gap + replacement.len();
-            size = size - bytes.len() + replacement.len();
-            from = bytes.end;
-            replacements.push(Replacement {
-                bytes,
-                value: replacement,
-                chars: original_start..old_chars,
-                new_end: new_chars,
-            });
-        }
+        edits.append(&text, start, changes);
     }
     ensure!(seen == cells.len(), "Missing cells");
     if affected == 0 {
         return Ok(None);
     }
-    ensure!(size <= MAX_FILE, "Notebook too large");
-    Ok(Some(Plan { scope, cells: affected, outputs, counts, text, changes: replacements }))
+    ensure!(edits.fits(), "Notebook too large");
+    Ok(Some(Plan { scope, cells: affected, outputs, counts, text, edits }))
 }

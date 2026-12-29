@@ -12,15 +12,19 @@ const BOOK: &str = concat!(
 );
 
 fn running() -> (Notebook, Mock) {
+    running_with(BOOK)
+}
+
+fn running_with(text: &str) -> (Notebook, Mock) {
     let mut book = Notebook::new(json!([]));
     let path = book._profile.path().join("mock.ipynb");
-    std::fs::write(&path, BOOK).unwrap();
+    std::fs::write(&path, text).unwrap();
     book.state.open_file(&path).unwrap();
     book.state.overlay = Overlay::Notebook;
     let mock = book.mock();
     let mut draft = book.draft();
     let mut batch =
-        Batch::prepare(BOOK.into(), &parse(BOOK).unwrap(), workspace(&book.state)).unwrap();
+        Batch::prepare(text.into(), &parse(text).unwrap(), workspace(&book.state)).unwrap();
     batch.start(&mut draft.exec);
     draft.batch = Some(batch);
     book.ctx.data_mut(|d| d.insert_temp(slot(), draft));
@@ -84,6 +88,123 @@ fn error_stops_even_with_truncated_output_and_one_explicit_apply_preserves_other
     assert_eq!(doc.buffer.text(), both);
     assert_eq!(std::fs::read_to_string(doc.path.as_ref().unwrap()).unwrap(), BOOK);
     assert_eq!(doc.history.undo_len(), 1);
+    assert!(doc.undo());
+    assert_eq!(doc.buffer.text(), BOOK);
+    assert!(mock.commands.try_recv().is_err());
+}
+
+#[test]
+fn apply_results_maps_selections_and_breakpoints_across_unicode_crlf_undo_and_redo() {
+    use vsr_editor::{Cursor, EditorDocument};
+
+    let original = concat!(
+        "{\"nbformat\":4,\"metadata\":{\"exact\":1e-2},\"cells\":[\r\n",
+        r#"{"cell_type":"code","source":[ "\u0078=41" ],"execution_count":321,"o\u0075tputs" : ["#,
+        "\r\n  {\"text\":\"erase 🐈 and this line\"}\r\n]},\r\n",
+        r#"{"cell_type":"code","source":"print('猫😀')","outputs":[]}"#,
+        ",\r\n",
+        r#"{"cell_type":"code","source":"print(x)","metadata":{"outputs":[9],"custom":true}}"#,
+        ",\r\n",
+        r#"{"cell_type":"custom","source":"tail","outputs":[1],"future":1e4}"#,
+        "\r\n]}\r\n"
+    );
+    let expected = original
+        .replace("count\":321", "count\":1")
+        .replace("[\r\n  {\"text\":\"erase 🐈 and this line\"}\r\n]", r#"[{"text":"😀"}]"#)
+        .replace(r#""outputs":[]"#, r#""outputs":[{"text":"longer Ω猫😀\n"}],"execution_count":2"#)
+        .replace(r#""custom":true}"#, r#""custom":true},"execution_count":3,"outputs":[]"#);
+    let positions = |text: &str| {
+        let at = |needle: &str| text[..text.find(needle).unwrap()].chars().count();
+        let brace = at("},\r\n{\"cell_type\":\"custom\"");
+        vec![
+            Cursor::collapsed(at(r#"\u0078"#)),
+            Cursor::collapsed(at(" : [") + 3 + 10),
+            Cursor::selection(at("')"), at("猫😀')")),
+            Cursor::collapsed(at("print(x)")),
+            Cursor::selection(brace, brace + 1),
+            Cursor::selection(at("tail"), at("tail") + 4),
+        ]
+    };
+    let (mut book, mock) = running_with(original);
+    let doc = book.state.active_doc_mut().unwrap();
+    doc.cursors = positions(original);
+    doc.breakpoints.insert(4);
+    doc.breakpoints.insert(6);
+    for (id, output) in [(1, "😀"), (2, "longer Ω猫😀\n"), (3, "")] {
+        let mut result = reply(id);
+        if !output.is_empty() {
+            result["outputs"] = json!([{"text":output}]);
+        }
+        mock.replies.send(Ok(result)).unwrap();
+        book.frame(vec![]);
+        if id < 3 {
+            assert!(
+                matches!(mock.commands.try_recv(), Ok(Request::Run { id: next, .. }) if next == id + 1)
+            );
+        }
+    }
+    assert_eq!(book.state.active_doc().unwrap().buffer.text(), original);
+    book.click("Apply Results");
+    let doc = book.state.active_doc_mut().unwrap();
+    let check = |doc: &EditorDocument, text: &str, rows: [usize; 2]| {
+        assert_eq!(doc.buffer.text(), text);
+        assert_eq!(doc.cursors, positions(text));
+        assert_eq!(doc.cursors[2].selected_text(&doc.buffer), "猫😀");
+        assert_eq!(doc.cursors[4].selected_text(&doc.buffer), "}");
+        assert_eq!(doc.breakpoints.iter().copied().collect::<Vec<_>>(), rows);
+    };
+    let deltas = doc.take_pending_syntax_edits();
+    assert_eq!(deltas.len(), 5);
+    assert!(deltas.windows(2).all(|pair| pair[0].start_byte >= pair[1].old_end_byte));
+    assert_eq!(doc.history.undo_len(), 1);
+    check(doc, &expected, [2, 4]);
+    assert!(doc.undo());
+    check(doc, original, [4, 6]);
+    assert!(doc.redo());
+    check(doc, &expected, [2, 4]);
+    assert_eq!(std::fs::read_to_string(doc.path.as_ref().unwrap()).unwrap(), original);
+}
+
+#[test]
+fn unchanged_results_skip_history_and_stale_snapshots_cannot_apply() {
+    let source = r#"{"nbformat":4,"cells":[{"cell_type":"code","source":"x=41","outputs":[],"execution_count":1}]}"#;
+    let (mut book, mock) = running_with(source);
+    mock.replies.send(Ok(reply(1))).unwrap();
+    book.frame(vec![]);
+    book.click("Apply Results");
+    let doc = book.state.active_doc().unwrap();
+    assert_eq!(doc.buffer.text(), source);
+    assert_eq!(doc.history.undo_len(), 0);
+
+    let (mut book, mock) = running_with(source);
+    let mut changed = reply(1);
+    changed["outputs"] = json!([{"text":"new"}]);
+    mock.replies.send(Ok(changed)).unwrap();
+    book.frame(vec![]);
+    let mut draft = book.draft();
+    let mut batch = draft.batch.take().unwrap();
+    let doc = book.state.active_doc_mut().unwrap();
+    let replacement = source.replace("x=41", "x=42");
+    doc.replace_all_text(&replacement);
+    assert!(batch.update(crate::notebook::run_all::Intent::Apply, &mut draft.exec, doc).is_err());
+    assert_eq!(doc.buffer.text(), replacement);
+    assert_eq!(doc.history.undo_len(), 1);
+}
+
+#[test]
+fn oversized_reply_does_not_add_partial_changes_to_an_earlier_result() {
+    let (mut book, mock) = running();
+    mock.replies.send(Ok(reply(1))).unwrap();
+    book.frame(vec![]);
+    assert!(matches!(mock.commands.try_recv(), Ok(Request::Run { id: 2, .. })));
+    let mut large = reply(2);
+    large["outputs"] = json!([{"text":"X".repeat(MAX_FILE)}]);
+    mock.replies.send(Ok(large)).unwrap();
+    book.frame(vec![]);
+    book.click("Apply Results");
+    let expected = BOOK.replace("count\":7", "count\":1").replace(r#"[{"text":"old"}]"#, "[]");
+    let doc = book.state.active_doc_mut().unwrap();
+    assert_eq!(doc.buffer.text(), expected);
     assert!(doc.undo());
     assert_eq!(doc.buffer.text(), BOOK);
     assert!(mock.commands.try_recv().is_err());

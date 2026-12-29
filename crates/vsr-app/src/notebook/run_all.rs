@@ -1,13 +1,13 @@
 //! One explicit approval for a fixed snapshot in a fresh local kernel.
 //! Only the current request ever reaches the Python bridge.
 use super::{
-    cells, interpreter::Interpreter, member_range, multiline, patch_cell, top_level_tokens,
+    interpreter::Interpreter, member_range, multiline, output_edits::Edits, top_level_tokens,
     Execution, Preview, VsrAppState, MAX_CELL, MAX_FILE,
 };
 use anyhow::{ensure, Context, Result};
 use serde_json::Value;
 use std::{ops::Range, sync::Arc};
-use vsr_editor::{EditOp, EditorDocument};
+use vsr_editor::EditorDocument;
 
 const MAX_STEPS: usize = 32;
 
@@ -41,7 +41,7 @@ pub(super) struct Batch {
     steps: Arc<[Step]>,
     phase: Phase,
     replies: Vec<Arc<Value>>,
-    result_size: usize,
+    edits: Arc<Edits<String>>,
     selected: usize,
     preview: Preview,
 }
@@ -139,7 +139,7 @@ impl Batch {
         ensure!(!steps.is_empty(), "No non-empty code cells to run.");
         Ok(Self {
             workspace,
-            result_size: text.len(),
+            edits: Arc::new(Edits::new(&text)),
             original: text.into(),
             steps: steps.into(),
             phase: Phase::Review,
@@ -262,7 +262,7 @@ impl Batch {
             }
             Intent::Discard => return Ok(false),
             Intent::Apply => {
-                self.apply(doc)?;
+                self.edits.apply(&self.original, doc)?;
                 return Ok(false);
             }
             _ => {}
@@ -284,12 +284,7 @@ impl Batch {
         }
         let reply = exec.reply.take().unwrap();
         let step = &self.steps[self.replies.len()];
-        let updated = patch_cell(&self.original[step.span.clone()], &step.code, Some(&reply));
-        if let Some(cell) =
-            updated.filter(|new| self.result_size - step.span.len() + new.len() <= MAX_FILE)
-        {
-            self.result_size = self.result_size - step.span.len() + cell.len();
-        } else {
+        if !Arc::make_mut(&mut self.edits).keep_reply(&self.original, step.span.clone(), &reply) {
             self.phase =
                 Phase::Finished("Output exceeds 4 MiB. Stopped before keeping this result.");
             return Ok(true);
@@ -308,25 +303,5 @@ impl Batch {
             self.phase = Phase::Finished("Run All completed.");
         }
         Ok(true)
-    }
-
-    fn apply(&self, doc: &mut EditorDocument) -> Result<()> {
-        let original = doc.buffer.text();
-        ensure!(self.original.as_ref() == original, "Notebook changed. Cannot apply results.");
-        let mut text = String::with_capacity(self.result_size);
-        let mut offset = 0;
-        for (step, reply) in self.steps.iter().zip(&self.replies) {
-            text.push_str(&original[offset..step.span.start]);
-            let cell = patch_cell(&original[step.span.clone()], &step.code, Some(reply))
-                .context("Cannot apply cell")?;
-            text.push_str(&cell);
-            offset = step.span.end;
-        }
-        text.push_str(&original[offset..]);
-        ensure!(text.len() == self.result_size && text.len() <= MAX_FILE, "Invalid result size");
-        if text != original {
-            cells::commit(doc, EditOp::new(0, original, text));
-        }
-        Ok(())
     }
 }

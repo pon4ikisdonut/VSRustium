@@ -5,6 +5,7 @@ mod clear;
 mod interpreter;
 mod keys;
 mod output;
+mod output_edits;
 mod png;
 mod run_all;
 
@@ -77,19 +78,7 @@ fn patch_cell(object: &str, edited: &str, reply: Option<&Value>) -> Option<Strin
         changes.push((source, value.to_string()));
     }
     if let Some(reply) = reply {
-        let mut missing = String::new();
-        for field in ["execution_count", "outputs"] {
-            let value = reply.get(field)?;
-            if let Some(range) = member_range(object, field).ok()? {
-                changes.push((range, value.to_string()));
-            } else {
-                missing.push_str(&format!(",\"{field}\":{value}"));
-            }
-        }
-        if !missing.is_empty() {
-            let end = object.len() - 1;
-            changes.push((end..end, missing));
-        }
+        changes.extend(output_edits::for_reply(object, reply)?);
     }
     changes.sort_unstable_by_key(|(span, _)| std::cmp::Reverse(span.start));
     let mut text = object.to_owned();
