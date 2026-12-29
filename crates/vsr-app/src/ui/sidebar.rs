@@ -138,6 +138,24 @@ fn explorer_id(state: &VsrAppState) -> egui::Id {
     egui::Id::new(("explorer", state.workspace_id()))
 }
 
+// Explorer UI state can survive a tree rebuild. A removed folder or an
+// invisible single-folder root must not override the active file's parent.
+fn has_folder_row(tree: &vsr_workspace::FileTree, dir: &std::path::Path) -> bool {
+    let mut node = tree.root();
+    while node.expanded {
+        let Some(child) =
+            node.children.iter().take_while(|n| n.is_dir).find(|n| dir.starts_with(&n.path))
+        else {
+            return false;
+        };
+        if child.path == dir {
+            return true;
+        }
+        node = child;
+    }
+    false
+}
+
 pub(crate) fn find_in_folder(state: &mut VsrAppState, ctx: &egui::Context) {
     let active = state.active_tab_ref().and_then(|tab| tab.file_path());
     let selected = if state.sidebar_visible
@@ -148,6 +166,7 @@ pub(crate) fn find_in_folder(state: &mut VsrAppState, ctx: &egui::Context) {
         ctx.data(|d| d.get_temp::<ExplorerView>(explorer_id(state)))
             .filter(|view| view.last_file.as_deref() == active && !view.collapsed)
             .and_then(|view| view.selected_dir)
+            .filter(|dir| state.file_tree.as_ref().is_some_and(|tree| has_folder_row(tree, dir)))
     } else {
         None
     };
@@ -709,7 +728,13 @@ fn explorer_tree(
                 resp.on_hover_cursor(egui::CursorIcon::PointingHand);
             } else {
                 resp.on_hover_ui(|ui| {
-                    ui.label(row.path.to_string_lossy());
+                    // The initial tooltip area uses a provisional height. In
+                    // short windows it can overlap the row and consume the
+                    // next mouse press. Place it using its measured size now.
+                    if ui.is_sizing_pass() {
+                        ui.ctx().request_discard("Measure Explorer path tooltip");
+                    }
+                    ui.label(crate::ui::review::text(&row.path.to_string_lossy()).as_ref());
                 });
             }
         }

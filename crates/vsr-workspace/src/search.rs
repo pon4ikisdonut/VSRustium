@@ -283,6 +283,13 @@ fn check_folder(root: &Path, folder: &Path) -> Result<()> {
     Ok(())
 }
 
+fn check_scoped_file(scope: Option<&Path>, path: &Path) -> Result<()> {
+    if let Some(scope) = scope {
+        check_folder(scope, path.parent().unwrap_or(Path::new("")))?;
+    }
+    Ok(())
+}
+
 fn collect_candidate_files(
     root: &Path,
     include: &GlobFilter,
@@ -949,6 +956,7 @@ pub fn apply_workspace_replacements(
 
         let mut count_in_file = 0usize;
         let mut skipped = false;
+        check_scoped_file(options.folder_scope.as_deref(), &path)?;
         let wrote = read_modify_write_if_some_locked(&path, |bytes| {
             if is_probably_binary(bytes) {
                 skipped = true;
@@ -961,6 +969,9 @@ pub fn apply_workspace_replacements(
             let change = rewrite_lines(text, |_, line| {
                 line_change(line, &regex, replacement, options.is_regex)
             })?;
+            if change.is_some() {
+                check_scoped_file(options.folder_scope.as_deref(), &path)?;
+            }
             Ok(change.map(|(bytes, count)| {
                 count_in_file = count;
                 bytes
@@ -1073,12 +1084,13 @@ fn apply_checked_to_file(
     scope: Option<&Path>,
     edit: impl FnOnce(&str) -> Result<TextUpdate>,
 ) -> Result<ReplaceFileOutcome> {
-    if let Some(scope) = scope {
-        check_folder(scope, path.parent().unwrap_or(Path::new("")))?;
-    }
+    check_scoped_file(scope, path)?;
     let lock_path = coordination_lock_path(path);
     let _guard = FileLockGuard::lock_exclusive(&lock_path)?;
 
+    // A coordination lock can block and does not pin the directory tree.
+    // Check again after waiting and after evaluating sibling rules and edits.
+    check_scoped_file(scope, path)?;
     let (bytes, current) = match FileSnapshot::read(path) {
         Ok(value) => value,
         Err(WorkspaceError::NotFound(_)) => return Ok(ReplaceFileOutcome::Deleted),
@@ -1097,8 +1109,37 @@ fn apply_checked_to_file(
     let Some((updated, replacements)) = edit(text)? else {
         return Ok(ReplaceFileOutcome::NoMatches);
     };
+    check_scoped_file(scope, path)?;
     atomic_write_while_locked(path, &updated)?;
     Ok(ReplaceFileOutcome::Applied { replacements })
+}
+
+#[cfg(all(test, unix))]
+#[test]
+fn find_in_folder_rechecks_ancestors_after_computing_the_edit() -> Result<()> {
+    use std::{fs, os::unix::fs::symlink};
+
+    let temp = tempfile::tempdir()?;
+    let root = temp.path().canonicalize()?;
+    let folder = root.join("selected");
+    let other = root.join("other");
+    let moved = root.join("moved");
+    let relative = "sub/file.txt";
+    for dir in [&folder, &other] {
+        fs::create_dir_all(dir.join("sub"))?;
+        fs::write(dir.join(relative), "needle")?;
+    }
+    let path = folder.join(relative);
+    let snapshot = FileSnapshot::capture(&path)?;
+    let result = apply_checked_to_file(&path, &snapshot, Some(&folder), |_| {
+        fs::rename(&folder, &moved)?;
+        symlink(&other, &folder)?;
+        Ok(Some((b"done".to_vec(), 1)))
+    });
+    assert!(matches!(result, Err(WorkspaceError::Task(_))));
+    assert_eq!(fs::read_to_string(other.join(relative))?, "needle");
+    assert_eq!(fs::read_to_string(moved.join(relative))?, "needle");
+    Ok(())
 }
 
 #[cfg(test)]

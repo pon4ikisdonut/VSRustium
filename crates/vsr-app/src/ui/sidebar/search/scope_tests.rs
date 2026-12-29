@@ -109,7 +109,7 @@ fn frame(state: &mut VsrAppState, ctx: &Context, events: Vec<Event>) -> Vec<(Str
         .iter()
         .filter_map(|s| {
             let egui::Shape::Text(t) = &s.shape else { return None };
-            Some((t.galley.text().to_owned(), t.visual_bounding_rect().center()))
+            Some((t.galley.text().to_owned(), t.pos + t.galley.size() * 0.5))
         })
         .collect()
 }
@@ -122,6 +122,36 @@ fn click(state: &mut VsrAppState, ctx: &Context, pos: Pos2, button: PointerButto
             ctx,
             vec![Event::PointerButton { pos, button, pressed, modifiers: egui::Modifiers::NONE }],
         );
+    }
+}
+
+#[test]
+fn find_in_folder_drops_a_root_selection_when_the_explorer_row_disappears() {
+    for selected_left in [true, false] {
+        let temp = tempfile::tempdir().unwrap();
+        let (mut state, ctx, left, right) = project(&temp.path().canonicalize().unwrap());
+        let active = left.join("src/main.txt");
+        state.open_file(&active).unwrap();
+        frame(&mut state, &ctx, vec![]);
+        let rows = frame(&mut state, &ctx, vec![]);
+        let roots: Vec<_> = rows.iter().filter(|(label, _)| label == "Same").collect();
+        assert_eq!(roots.len(), 2, "{rows:?}");
+        let pos = roots[usize::from(!selected_left)].1;
+        click(&mut state, &ctx, pos, PointerButton::Primary);
+        assert!(!state.editor_focused, "selected_left={selected_left}, pos={pos:?}, rows={rows:?}");
+        let id = sidebar::explorer_id(&state);
+        let selected = ctx.data(|d| d.get_temp::<sidebar::ExplorerView>(id)).unwrap().selected_dir;
+        assert_eq!(selected.as_ref(), Some(if selected_left { &left } else { &right }));
+        // The window retains its identity but the remaining root is now invisible.
+        state.remove_folder(&right);
+        frame(&mut state, &ctx, vec![]);
+        assert_eq!(sidebar::explorer_id(&state), id);
+        execute_command(&mut state, &ctx, "filesExplorer.findInFolder");
+        assert_eq!(state.search.folder_scope, Some(left.join("src")));
+        state.trigger_replace_preview();
+        wait(&mut state);
+        assert_eq!(state.search.replace_preview.len(), 1);
+        assert_eq!(state.search.replace_preview[0].path, active);
     }
 }
 
