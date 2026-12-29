@@ -96,6 +96,50 @@ The interface is drawn with Rust’s `egui` and `eframe`. The text editor uses a
 
 Profiles, selective settings sync, and a limited extension test adapter API are included in 0.2.3. Cloud sync, remote extension execution, arbitrary editor groups and webviews remain missing. See the [roadmap](TODO.md) for acceptance criteria.
 
+### On dev after 0.2.3
+
+The [development branch](https://github.com/pon4ikisdonut/VSRustium/tree/dev) still reports the 0.2.3 Cargo version. Use the commit in the Actions artifact name to identify a development build. The [published 0.2.3 packages](https://github.com/pon4ikisdonut/VSRustium/releases/tag/v0.2.3) predate the changes below.
+
+#### Work with two projects
+
+1. In a workspace with two or more folders, right-click a top-level folder and choose **Move Folder Up** or **Move Folder Down**. Save the workspace to keep that order. The command center shows the workspace name.
+2. With a file open, press `Ctrl+Shift+.` to search within its folder, or click a directory in the breadcrumb bar. In an empty search field, use Left and Right to walk along the path. Backspace returns to all files. Enter `main.rs:12:3` to jump to a location. Folder names with special characters work as literal paths. Settings include `breadcrumbs.filePath` (`on`, `last` or `off`) and `breadcrumbs.icons`.
+3. Drag a tab to the outer quarter of the editor to split the view. With two editors open, drag between them to swap. Escape cancels the drag. The current limit is two side-by-side editors.
+4. Choose the repository in Source Control, open the branch picker and select **Create New Branch…**. Check the directory and starting commit before **Create and Switch**. The merge editor also recognizes labeled Git conflict markers with widths from 3 to 128 characters.
+
+#### Read code with a language server
+
+When an approved UTF-16 language server offers inlay hints, the active editor shows type and parameter labels after the code. Hover over a label to see its source column. The editor hides hints on lines without room. Set `"editor.inlayHints.enabled": "off"` to disable them. Semantic highlighting supports full, delta and range responses. These two features are limited to documents up to 512 KiB. Local language servers and debug adapters have up to 30 seconds to initialize. Stop cancels a pending launch.
+
+![Type and parameter hints for Rust code computing a moving average](docs/inlay-hints.png)
+
+#### Choose a terminal
+
+Use the arrow beside **+** to start a named shell. **Set default** changes the User setting for new and split terminals. Existing terminals keep running. **Reset** returns to the configured legacy shell or the system default. A missing named profile produces a message. The editor keeps the selected container route for a container terminal.
+
+For example, the following User settings start a local Linux shell with a literal argument. For macOS use the `osx` suffix, and for Windows use `windows` and an absolute executable path. Workspace files cannot supply these profiles.
+
+```jsonc
+{
+  "terminal.integrated.profiles.linux": {
+    "Project Bash": { "path": "/bin/bash", "args": ["--noprofile"] }
+  },
+  "terminal.integrated.defaultProfile.linux": "Project Bash"
+}
+```
+
+#### Review and run tests
+
+- Select **Python · pytest** or **Python · unittest** in Testing. **Python definitions** lists matching definitions from saved files without importing modules. Open a row to inspect the source. When ready, approve the folder and use **Discover** for runtime IDs, parameterized tests and runner-specific rules.
+- For an extension adapter in a multi-root workspace, first open a file from the intended folder. Under **Extension adapter**, verify the full path and choose **Installed extensions…** or **Load Folder Adapter…**. Review the package before **Trust and Load**. Test support is detected after loading. Select a controller, approve the folder and adapter, then use **Discover**. Choose a Run or Coverage profile to filter by test tag. In-progress status is provisional until the final report arrives.
+- The multi-root test process receives one folder and no editor text. Changing folders stops it and requires new approval. Node runs with your operating-system permissions. Only approve code you trust. For a contributed tree, go to **Extensions → Open Tree…**, review the extension and choose **Trust and Open View**. This opens a native tree without dispatching a command on an item.
+
+![Test Explorer lists four Python definitions before the folder is trusted](docs/python-preview.png)
+
+#### Edit a notebook
+
+Open an `.ipynb` file and choose **Open Notebook Editor**. **Cells** adds, moves or deletes code and Markdown cells. In Markdown, `Ctrl+Enter` switches between source and preview. In code, `Ctrl+Enter` runs the current cell. Review the interpreter, folder and source before the first local execution. `Shift+Enter` applies the edit and any existing result, then advances if another cell exists. Applying never reruns Python. Use `Alt+Up` or `Alt+Down` to move between clean cells. Each applied change can be undone in the document. Save the file separately.
+
 ### New in 0.2.3
 
 **Expand a CSS abbreviation** — Inside a CSS rule, type `m10-20` and run **Emmet: Expand Abbreviation** from the Command Palette. It becomes `margin: 10px 20px;`. Try `w100p`, `bgc#fff`, `d:f` or `fz14`. An existing semicolon is reused. **Ctrl+Z** restores the shorthand in one step. Use a single caret without a selection. The command supports a subset of CSS in files up to 2 MiB.
@@ -468,6 +512,7 @@ Place `.json` or `.code-snippets` files in the snippets directory before startin
 | Command Palette | `Ctrl+Shift+P` / `F1` |
 | Open Keyboard Shortcuts | `Ctrl+K Ctrl+S` |
 | Quick Open | `Ctrl+P` |
+| Search from the current file's breadcrumbs (dev) | `Ctrl+Shift+.` |
 | Go to line / document symbol | `Ctrl+G` / `Ctrl+Shift+O` |
 | Build task picker | `Ctrl+Shift+B` |
 | Markdown preview | `Ctrl+Shift+V` |
@@ -500,6 +545,8 @@ Place `.json` or `.code-snippets` files in the snippets directory before startin
 [GitHub Actions](.github/workflows/ci.yml) checks pushes and pull requests to `dev` and `main`. Linux checks formatting, Clippy, workspace tests, each crate independently, packaging fixtures and the headless CLI. A separate Linux job checks the minimum Rust version. macOS and Windows check all targets, run tests and exercise the CLI.
 
 A `[BUILD]` marker in the head commit of a branch push, a version tag or a manual CI run requests packages. All package jobs use the same Cargo version and Git commit. macOS builds separate Intel and Apple Silicon bundles. The Windows job checks the portable ZIP and its SHA-256. Linux builds on Debian 12, exercises keyboard edits and interrupted-session recovery under Xvfb, compares the Debian executable, builds and checks a reproducible AppImage, then builds the Arch/Artix package in a disposable Arch container. The PKGBUILD pins the Debian package checksum. Clean Debian 12, Ubuntu 24.04, Arch and Artix containers install the packages and run the installed binary and AppImage as an ordinary user. Release artifacts include the commit in their names. Publishing a stable release is a separate maintainer action.
+
+If GitHub cannot allocate an Apple Silicon runner, a manual CI run can select `macos-15-intel`. The same macOS job checks the workspace on its host and builds both architectures. A cross-built bundle still needs a check on its target hardware.
 
 ## Architecture
 

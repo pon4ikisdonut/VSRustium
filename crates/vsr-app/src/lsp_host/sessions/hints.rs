@@ -21,6 +21,76 @@ fn wait_until(mut check: impl FnMut() -> bool) {
 }
 
 #[test]
+fn inlay_retries_index_changes_without_an_edit_but_never_polls_permanent_errors() {
+    for (mode, expected, ready) in
+        [("inlay-reload", 3, true), ("inlay-busy", 3, false), ("inlay-invalid", 1, false)]
+    {
+        let (_temp, mut state, a, _) = workspace();
+        let ctx = egui::Context::default();
+        let client = attach_mock_server(&mut state, &a, mode);
+        let runtime = Arc::clone(&state.runtime);
+        let count = || {
+            runtime
+                .block_on(client.request("test/count", json!({}), Duration::from_secs(3)))
+                .unwrap()
+        };
+        wait_until(|| {
+            let hints = poll(&mut state, &ctx, 0..1, true);
+            count() == json!(expected) && hints.at(0).is_some() == ready
+        });
+        for _ in 0..12 {
+            let hints = poll(&mut state, &ctx, 0..1, true);
+            assert_eq!(hints.at(0).map(|h| h.text.as_str()), ready.then_some("hello: New"));
+            std::thread::sleep(Duration::from_millis(45));
+        }
+        assert_eq!(count(), json!(expected), "{mode}");
+        assert_eq!(state.active_doc().unwrap().buffer.text(), "hello");
+        state.lsp_host.shutdown_all();
+    }
+}
+
+#[test]
+fn inlay_cold_server_ignores_late_reply_and_refreshes_without_an_edit() {
+    let (_temp, mut state, a, _) = workspace();
+    let ctx = egui::Context::default();
+    let client = attach_mock_server(&mut state, &a, "inlay-cold");
+    wait_until(|| {
+        let hints = poll(&mut state, &ctx, 0..1, true);
+        let Some(row) = hints.at(0) else { return false };
+        assert_eq!(row.text, "hello: New");
+        true
+    });
+    let count = state
+        .runtime
+        .block_on(client.request("test/count", json!({}), Duration::from_secs(3)))
+        .unwrap();
+    assert_eq!(count, json!(2));
+    assert_eq!(state.active_doc().unwrap().buffer.text(), "hello");
+    state.lsp_host.shutdown_all();
+}
+
+#[test]
+fn inlay_disabling_during_indexing_discards_scheduled_retries() {
+    let (_temp, mut state, a, _) = workspace();
+    let ctx = egui::Context::default();
+    let client = attach_mock_server(&mut state, &a, "inlay-busy");
+    let runtime = Arc::clone(&state.runtime);
+    let count = || {
+        runtime.block_on(client.request("test/count", json!({}), Duration::from_secs(3))).unwrap()
+    };
+    wait_until(|| {
+        assert!(poll(&mut state, &ctx, 0..1, true).at(0).is_none());
+        count() == json!(1)
+    });
+    poll(&mut state, &ctx, 0..1, true);
+    poll(&mut state, &ctx, 0..1, false);
+    std::thread::sleep(Duration::from_millis(550));
+    assert!(poll(&mut state, &ctx, 0..1, true).at(0).is_none());
+    assert_eq!(count(), json!(1));
+    state.lsp_host.shutdown_all();
+}
+
+#[test]
 fn inlay_stdio_edit_refresh_disable_and_session_reset() {
     let (_temp, mut state, a, b) = workspace();
     let ctx = egui::Context::default();

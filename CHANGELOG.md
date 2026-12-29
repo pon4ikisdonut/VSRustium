@@ -2,9 +2,38 @@
 
 ## [Unreleased](https://github.com/pon4ikisdonut/VSRustium/compare/v0.2.3...dev)
 
+### Project readiness
+
+The [20-workflow estimate](docs/PARITY.md) remains **67.5%**. The changes below expand existing workflows. Two editor groups, a local extension host and manual update installation are still limits.
+
+### Added
+
+- Search from a breadcrumb with `Ctrl+Shift+.`. Move up or down the path using Left and Right, or return to all files with Backspace. Reorder roots in Explorer and drag a tab into a second editor.
+- Choose a named terminal profile for one session or make it the default for new and split local terminals. Changing the default preserves the rest of the User JSONC file.
+- Create a local Git branch from the selected repository after checking its starting commit.
+- Edit notebook cells with the keyboard. Add, move and delete cells, preview local Markdown, run a code cell with `Ctrl+Enter` and apply with `Shift+Enter`. Applying a result never runs the cell again.
+- See type and parameter hints at the ends of visible lines when an approved language server supplies them.
+- Preview Python test definitions from saved source before importing any project modules. Run the collector explicitly to get actual parameterized test IDs.
+- Review a native tree view before activating its extension. Test Explorer supports tagged Run and Coverage profiles and provisional progress. In multi-root projects it can start a test-only host for the folder of the active file.
+
+### Improved and fixed
+
+- Keep the working directory for Windows Command Prompt in projects with spaces or Unicode names. Resolve workspace titles and tab paths independently of folder order.
+- Handle custom Git conflict marker widths from 3 to 128 characters. Keep literal separators and reject ambiguous input.
+- Accept semantic token deltas and bounded range responses. Recover from an invalid delta with a fresh full request. Give slow language servers and debug adapters a separate initialization timeout and stop abandoned launches.
+- Protect unapplied notebook drafts on close. Handle two windows creating the same profile lock on macOS and preserve the losing writer's edits.
+- Refresh visible hints when a server changes its snapshot during indexing or misses its first deadline. Switching files or disabling hints cancels the pending refresh.
+- Keep runtime tests and debug controls in place when a Python source preview arrives. The preview has its own cancel button.
+
+### Performance
+
+Quick Open keeps the best 100 matches and ranks large searches off the UI thread. For a fixed 100,000-path list, median ranking time for `rs` fell from 69.5 to 32.7 ms on Windows GNU and from 59.7 to 23.3 ms on Debian under WSL2. [Reproduction steps](docs/PERFORMANCE.md#quick-open-ranking) include the scope of the measurement.
+
 ### Updates
 
 - Check for Updates now shows the Apple Silicon or Intel ZIP size for the running Mac build. If the matching download is still pending, use **Check Again** in the notification.
+- The [offline audit](docs/update-signing.md) now checks the twelve ordinary release files, including both Mac bundles and their checksums. Verification fixtures cover both manifest versions. No project key is enrolled, so installation remains manual.
+- A manual CI run can choose an Intel Mac when the default runner is unavailable. Development packages are available from successful marked [Actions runs](https://github.com/pon4ikisdonut/VSRustium/actions/workflows/ci.yml?query=branch%3Adev). The current public release is [0.2.3](https://github.com/pon4ikisdonut/VSRustium/releases/tag/v0.2.3).
 
 ## [0.2.3](https://github.com/pon4ikisdonut/VSRustium/compare/v0.2.2...v0.2.3) — 2026-12-28
 

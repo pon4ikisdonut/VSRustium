@@ -1,6 +1,6 @@
 # VSRustium development backlog
 
-Updated 2026-12-28 for `dev`. Read [HANDOFF.md](HANDOFF.md) for the architecture and verification commands. [CHANGELOG.md](CHANGELOG.md) records completed work. [PARITY.md](docs/PARITY.md) explains which workflows remain partial.
+Updated 2026-12-29 for `dev`. Read [HANDOFF.md](HANDOFF.md) for the architecture and verification commands. [CHANGELOG.md](CHANGELOG.md) records completed work. [PARITY.md](docs/PARITY.md) explains which workflows remain partial.
 
 The goal is a fast native Rust editor for everyday use with familiar VS Code workflows. Keep AI features out of the product. Priorities reflect the next development pass. Check off work only when the user path works, tests cover failures and the limitations are documented.
 
@@ -19,10 +19,12 @@ The goal is a fast native Rust editor for everyday use with familiar VS Code wor
 
 **Implemented on dev.** The check, settings, notification, release page link and fixture tests are in place. The action is **View Release**. Installation remains open pending U2–U5.
 
+- [x] Match the size and name of the Apple Silicon or Intel download to the running build. Offer Check Again if that package has not been published yet.
+
 ### U2 — Publish trustworthy releases
 
-- [x] On dev, use a single version and source commit for all platforms. Verify both jobs on a marked build before publication.
-- [x] Audit a complete release directory before distribution. [Offline tooling](docs/update-signing.md) checks eight files, validates package contents, creates a canonical manifest and supports detached Ed25519 signatures. The Rust verifier checks signed fixtures and rejects missing, altered or unexpected files.
+- [x] On dev, use a single version and source commit for all platforms. Verify all three platform builds and the clean Linux installations before publication.
+- [x] Audit a complete release directory before distribution. [Offline tooling](docs/update-signing.md) checks twelve files for 0.2.3 and later (eight for earlier versions), validates package contents, creates a canonical manifest and supports detached Ed25519 signatures. The Rust verifier checks signed fixtures and rejects missing, altered or unexpected files.
 - [ ] Enroll the maintainer's public key through a reviewed change. Rehearse recovery and rotation before using the offline signer for public releases. Publish the manifest and detached signature only after validating the exact final files. Keep private keys out of CI, the repository and the client.
 - [ ] Match the authenticated installation channel, architecture and system requirements to the running client. Until then, keep the release link and manual checksums. The empty pin must continue to reject installation.
 
@@ -63,6 +65,7 @@ The goal is a fast native Rust editor for everyday use with familiar VS Code wor
 | Multi-root | [x] Route single-folder language servers | Resolve different local headers of the same name in separate roots and restart one server with an unsaved buffer. |
 | Multi-root | [x] Release idle language servers on demand | Close a document in one root, stop its server, check late replies and preserve the other root's unsaved buffer. |
 | Multi-root | [x] Support local `folders[].uri` entries | Mix paths and escaped file URIs. Preserve URI spelling, comments and unknown fields. Reject remote authorities and duplicate keys. |
+| Multi-root | [x] Reorder folders and scope file navigation | Move a root, save JSONC, reopen and search inside either copy of an identically named folder. Keep unsaved tabs, Git drafts and document ownership. |
 | Testing | [x] On dev, track Cargo packages, binary and test identity, hierarchy and source navigation | Two binaries with the same test name can run independently. |
 | Testing | [x] On dev, pytest, failed-test rerun and per-test diagnostics | Run parameterized tests, cancel a long run, rerun failures and navigate to the correct line. |
 | Testing | [x] Static node:test discovery and refresh, Python test debugging and LCOV import | Discover nested JS/TS tests without execution. Stop at a real Python breakpoint and navigate to an uncovered line. |
@@ -71,7 +74,10 @@ The goal is a fast native Rust editor for everyday use with familiar VS Code wor
 | Testing | [x] Local extension test adapters | Run an extension-provided test, preserve its ID through a refresh and display its file and line coverage. |
 | Testing | [x] Browse recent runs in memory | Filter failures, check counts on large runs and revisit a source line in the active folder. Clear records on reopen. |
 | Testing | [x] Cancel an adapter action in a local folder | Keep a responsive host, discard pending output and stop a hung handler. Verify the next run and recheck consent after replacement. |
-| Testing | [ ] Advanced adapter lifecycle | Support streaming results, tagged profiles and more than one folder. |
+| Testing | [x] Python source preview | Navigate to a saved pytest or unittest definition without importing it. Keep the collector's parameter IDs, failures and review controls intact during a refresh. |
+| Testing | [x] Tagged profiles and provisional results | Filter groups and coverage by inherited tags, interrupt a run, change a source and verify the next report. |
+| Testing | [x] One approved test folder in a multi-root window | Confirm the specific installed package and active file's folder. Switch roots during a run. Revoke the adapter and require fresh approval. |
+| Testing | [ ] More adapter workflows | Support concurrent independent folder sessions, continuous runs and remote adapters with explicit review. |
 | Extensions | [x] On dev, disable, enable, uninstall and update managed extensions with rollback | Keep external installations read-only and preserve the enabled state. Continue testing locked files and concurrent windows. |
 | Extensions | [x] Recommendations, dependency checks and editor snapshot events | Distinguish required packages from packs and reject missing or disabled requirements. Dispose commands on shutdown. |
 | Extensions | [x] Workspace-specific enablement | Verify two folders, profile-wide restrictions, the active host and its required packages. |
@@ -79,6 +85,7 @@ The goal is a fast native Rust editor for everyday use with familiar VS Code wor
 | Extensions | [x] Native extension trees | Load provider children on demand, refresh by event, preserve expanded IDs and reject stale command actions. |
 | Extensions | [x] Review a managed package for the active document language | Open a file without running code, reject a stale review and activate a Node extension without dispatching a command. |
 | Extensions | [x] Review extension activation in the workbench | Test approval, cancellation, a changed module, an editor switch and returning to Test Explorer. |
+| Extensions | [x] Explicit and implicit `onView` activation | Open a managed extension tree without an item command. Check cancellation, ambiguous IDs, missing providers and changed packages. |
 | Extensions | [ ] More activation events, multiple hosts and more APIs | Run a documented fixture set with independent activation, crash recovery and explicit trust. |
 | Containers | [x] Verified Docker lifecycle and container tasks | Exercise shell, task, test selection, stop, start, reconnect and rebuild with a disposable project. |
 | Containers | [x] Run a language server in a pinned Linux Dev Container | Confirm the command and verify an unsaved edit, URI mapping, diagnostics, invalidation and explicit host fallback. |
@@ -106,11 +113,14 @@ The goal is a fast native Rust editor for everyday use with familiar VS Code wor
 - [x] **Recovery** — guard writes against competing editors, save conflicts and a lost SSHFS mount. Retain drafts when disabling Hot Exit.
 - [ ] **Trust** — centralize per-folder trust and verify recovery across upgrades, crashes and network outages.
 - [x] **Editor** — add Sticky Scroll for the editor and Explorer and reduce the cost of Unicode input and file loading.
-- [ ] **Editor** — arbitrary groups, drag and drop, large-file responsiveness, Unicode and IME behavior. Compare screenshots and keyboard navigation at multiple scales.
+- [x] **Editor** — drag to split or swap two editors. Check Escape and Undo with dirty buffers. Support keyboard breadcrumb search and file path visibility settings.
+- [ ] **Editor** — arbitrary groups, drag between windows, large-file responsiveness, Unicode and IME behavior. Compare screenshots and keyboard navigation at multiple scales.
 - [x] **Language tools** — full semantic foreground tokens with stale response guards, refresh, Unicode and a live rust-analyzer regression.
-- [ ] **Language tools** — extend real-server checks beyond rust-analyzer to actions, rename, hints and references. Add delta and range token support.
+- [x] **Language tools** — apply semantic token deltas and request ranges on range-only servers. Check stale results and full refresh after invalid edits. Verify type and parameter hints with rust-analyzer.
+- [ ] **Language tools** — broaden real-server checks for actions, rename, hints and references across languages. Add dynamic hint providers and inline placement that preserves cursor geometry.
 - [x] **Merges** — aligned Current, Incoming and diff3 Base comparisons, per-conflict drafts, keyboard navigation and safe save.
 - [x] **Git stashes** — review and save literal paths with optional untracked files, apply by object ID with the index, handle conflicts and retain the entry.
+- [x] **Git and merges** — review local branch creation against HEAD in the selected worktree. Check labeled custom marker widths, literal separators and the correct index base.
 - [ ] **Git and merges** — expand branch workflows, handle non-text conflicts and improve explicit staging across repositories.
 - [x] **Task diagnostics** — match GCC and TypeScript output, navigate from Problems and preserve unrelated diagnostics. Verify colored stderr and a clean rebuild with GCC.
 - [x] **Tasks** — same-source sequential dependencies with reviewed host and container commands, cancellation and rerun.
@@ -122,6 +132,8 @@ The goal is a fast native Rust editor for everyday use with familiar VS Code wor
 - [x] **Settings** — graphical shortcut editing, recording, conflicts, live menu hints and JSONC editing.
 - [ ] **Settings** — profile management and optional account sync with reviewed conflict resolution.
 - [x] **Notebook interpreter** — choose a local Python executable, review the first launch, detect a changed target and preserve unapplied work on cancellation.
+- [x] **Notebook cells** — edit structure, preview Markdown, move with the keyboard, cancel Python launch and apply an output exactly once. Undo restores the original JSON.
+- [x] **Terminal profiles** — select a local named shell, set or reset the default for new and split sessions, preserve User JSONC and refuse stale changes.
 - [ ] **Notebooks and remote** — interactive output, non-Python kernels, SSH reconnect, port forwarding and WSL.
 - [x] **CSS Emmet** — expand common CSS shorthands through the command, preserve semicolons and support one-step undo.
 - [ ] **Workbench** — Markdown fidelity, broader Emmet syntax, icon themes, keyboard-only navigation, accessibility and localization.

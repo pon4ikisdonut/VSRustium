@@ -320,7 +320,9 @@ while True:
         assert caps['textDocument']['semanticTokens']['requests']['full'] == dict(delta=True)
         assert caps['textDocument']['semanticTokens']['requests']['range'] is True
         assert caps['workspace']['semanticTokens']['refreshSupport']
-        if mode == 'inlay':
+        if mode.startswith('inlay'):
+            assert caps['general']['staleRequestSupport'] == dict(
+                cancel=False, retryOnContentModified=['textDocument/inlayHint'])
             assert caps['workspace']['inlayHint']['refreshSupport']
             assert caps['textDocument']['inlayHint'] == dict(dynamicRegistration=False)
             send(id=msg['id'], result=dict(capabilities=dict(inlayHintProvider={}, textDocumentSync=1)))
@@ -338,13 +340,21 @@ while True:
         text = msg['params']['contentChanges'][0]['text']
         assert text.startswith('a\r\n\U0001F600e\u0301foo')
     elif method == 'textDocument/inlayHint':
-        assert mode == 'inlay'
+        assert mode.startswith('inlay')
         lines = text.split('\r\n')
         end = dict(line=len(lines)-1, character=len(lines[-1].encode('utf-16-le'))//2)
         expected = dict(start=dict(line=0, character=0), end=end)
         assert msg['params'] == dict(textDocument=dict(uri=uri), range=expected)
         count += 1
-        if count == 1:
+        if mode == 'inlay-cold' and count == 1:
+            import time
+            time.sleep(4.3)
+            send(id=msg['id'], result=[dict(position=end, kind=1, label=': Late')])
+        elif mode == 'inlay-busy' or (mode == 'inlay-reload' and count <= 2):
+            send(id=msg['id'], error=dict(code=-32801, message='content modified'))
+        elif mode == 'inlay-invalid':
+            send(id=msg['id'], error=dict(code=-32602, message='invalid parameters'))
+        elif count == 1:
             delayed = msg['id']
         elif text == 'hello':
             send(id=msg['id'], result=[dict(position=end, kind=1, label=': New')])

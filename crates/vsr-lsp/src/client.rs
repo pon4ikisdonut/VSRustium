@@ -411,7 +411,13 @@ impl LspClient {
             "processId": std::process::id(),
             "rootUri": self.root_uri,
             "capabilities": {
-                "general": { "positionEncodings": ["utf-16"] },
+                "general": {
+                    "positionEncodings": ["utf-16"],
+                    "staleRequestSupport": {
+                        "cancel": false,
+                        "retryOnContentModified": ["textDocument/inlayHint"]
+                    }
+                },
                 "workspace": {
                     "configuration": true,
                     "workspaceFolders": true,

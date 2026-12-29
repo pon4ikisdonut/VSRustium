@@ -98,6 +98,23 @@ The [benchmark](../crates/vsr-app/examples/workbench_bench.rs) runs on a warm fi
 
 Opening checks a lossless round trip. Typing measures `EditorDocument::insert_text` and checks the cursor, journal and syntax edits. These timings exclude rendering, keyboard input and display latency. The workspace consists of 64 folders with 16 files of 4 KiB each, plus three ignored files. Search must find 256 occurrences on 128 lines. The second run was slower for Quick Open and search. Repeat on larger repositories before drawing conclusions about either measurement.
 
+## Quick Open ranking
+
+The [bounded ranking change](https://github.com/pon4ikisdonut/VSRustium/commit/bbd8877) compares a full sort with a heap of 100 results over the same list of generated paths. The benchmark checks the order against the original implementation. Each timing below is the median of seven runs with 100,000 paths on the machine described above. The Windows build uses GNU and the Linux build runs in Debian 12 under WSL2.
+
+| Query | Windows full sort | Windows top 100 | Linux full sort | Linux top 100 |
+| --- | ---: | ---: | ---: | ---: |
+| Empty | 51.25 ms | 11.99 ms | 53.08 ms | 5.16 ms |
+| `rs` | 69.48 ms | 32.73 ms | 59.71 ms | 23.28 ms |
+| `main.rs` | 41.96 ms | 32.27 ms | 35.56 ms | 24.00 ms |
+| `язык` | 34.66 ms | 28.92 ms | 26.82 ms | 21.34 ms |
+
+These are ranking costs only. File discovery, painting, open tabs and input latency are outside the timed section. The workbench uses an immutable index, narrows an empty query before ranking and keeps one live result. At 4,096 indexed paths, typed or scoped queries switch to a worker. Changing the query, folder or index invalidates a deferred Enter.
+
+```sh
+cargo test --locked --release -p vsr-workspace --lib benchmark_quick_open_100 -- --ignored --nocapture --test-threads=1
+```
+
 ## Desktop launches
 
 Each run opens a new process and a fresh profile with update checks and Hot Exit disabled. “Project” opens the same 1,024 text files as a workspace, without opening each file as a tab. The result covers the editor process alone. Memory and CPU are medians of three run averages. CPU is expressed as a percentage of one logical CPU. A reported zero can mean less than one measurable clock tick.

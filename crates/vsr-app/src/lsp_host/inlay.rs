@@ -10,11 +10,12 @@ use tokio::sync::{oneshot, Semaphore};
 use vsr_core::{DocumentId, LanguageId, Position};
 use vsr_editor::{EditorDocument, TextBuffer};
 use vsr_lsp::client::inlay::{Hint, Kind};
-use vsr_lsp::{path_to_file_uri, LspPosition, LspRange, LspStatus, TextDocumentSyncKind};
+use vsr_lsp::{path_to_file_uri, LspError, LspPosition, LspRange, LspStatus, TextDocumentSyncKind};
 
 use super::{position_from_lsp, semantic::MAX_DOCUMENT_BYTES, LspHost, LspSession};
 
 const DEBOUNCE: Duration = Duration::from_millis(260);
+const RETRY_DELAYS: [Duration; 2] = [Duration::from_millis(400), Duration::from_millis(1200)];
 const PADDING: usize = 32;
 const MAX_LINES: usize = 512;
 const MAX_RANGE_BYTES: usize = 128 * 1024;
@@ -114,9 +115,15 @@ fn wire_range(buffer: &TextBuffer, lines: &Range<usize>) -> LspRange {
     }
 }
 
+enum Reply {
+    ContentModified,
+    TimedOut,
+    Ready(Hints),
+}
+
 enum Phase {
     Waiting(Instant),
-    Pending(oneshot::Receiver<Hints>),
+    Pending(oneshot::Receiver<Reply>),
     Done(Hints),
 }
 
@@ -128,6 +135,7 @@ struct Entry {
     session: Weak<()>,
     refresh: u64,
     lines: Range<usize>,
+    retries: usize,
     phase: Phase,
 }
 
@@ -216,13 +224,31 @@ impl LspHost {
                 session: session.token.clone(),
                 refresh,
                 lines,
+                retries: 0,
                 phase: Phase::Waiting(now + DEBOUNCE),
             });
         }
         let Some(entry) = &mut self.inlay.current else { return empty };
         if let Phase::Pending(rx) = &mut entry.phase {
             entry.phase = match rx.try_recv() {
-                Ok(result) => Phase::Done(result),
+                Ok(Reply::Ready(result)) => Phase::Done(result),
+                // A server can invalidate its own snapshot during indexing.
+                // Reschedule on the UI thread so a new viewport, document,
+                // session or disabled hints discard the retry as well.
+                Ok(Reply::ContentModified) => match RETRY_DELAYS.get(entry.retries) {
+                    Some(delay) => {
+                        entry.retries += 1;
+                        Phase::Waiting(now + *delay)
+                    }
+                    None => Phase::Done(Hints::default()),
+                },
+                // A cold server may still be loading the project at the first
+                // deadline. Allow one more request without tying up a permit.
+                Ok(Reply::TimedOut) if entry.retries == 0 => {
+                    entry.retries = RETRY_DELAYS.len();
+                    Phase::Waiting(now + Duration::from_secs(1))
+                }
+                Ok(Reply::TimedOut) => Phase::Done(Hints::default()),
                 Err(oneshot::error::TryRecvError::Closed) => Phase::Done(Hints::default()),
                 Err(oneshot::error::TryRecvError::Empty) => return empty,
             };
@@ -264,9 +290,14 @@ impl LspHost {
             if stale() {
                 return None;
             }
-            // Cache empty and failed responses too, so no frame polls the wire.
-            let hints = result.map(|hints| Hints::decode(&buffer, &hints)).unwrap_or_default();
-            if !stale() && sender.send(hints).is_ok() {
+            let reply = match result {
+                Err(LspError::Rpc { code: -32801, .. }) => Reply::ContentModified,
+                Err(LspError::Timeout(_)) => Reply::TimedOut,
+                Ok(hints) => Reply::Ready(Hints::decode(&buffer, &hints)),
+                // All other failures and empty results stay cached.
+                Err(_) => Reply::Ready(Hints::default()),
+            };
+            if !stale() && sender.send(reply).is_ok() {
                 ctx.request_repaint();
             }
             None
