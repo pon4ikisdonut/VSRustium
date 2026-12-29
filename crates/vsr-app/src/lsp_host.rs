@@ -20,6 +20,7 @@ mod container;
 pub(crate) mod inlay;
 mod journal;
 pub(crate) use journal::journal_to_wire;
+pub(crate) mod lens;
 mod lifecycle;
 mod routing;
 pub(crate) mod trust;
@@ -841,6 +842,7 @@ impl LspHost {
 
 impl VsrAppState {
     fn clear_lsp_interactions(&mut self) {
+        self.lens_picker = None;
         self.definition_picker = None;
         self.pending_lsp_requests.clear();
         self.signature_help = None;
@@ -876,6 +878,7 @@ impl VsrAppState {
     }
 
     pub(crate) fn lsp_server_failed(&mut self, lang: LanguageId) {
+        self.lens_picker.take_if(|p| p.session.language == lang);
         self.definition_picker.take_if(|p| p.session.language == lang);
         self.lsp_host.semantic.remove_language(lang);
         self.lsp_host.inlay.remove_language(lang);

@@ -328,6 +328,7 @@ pub fn builtin_commands() -> Vec<CommandDescriptor> {
             Some("Ctrl+Shift+Space")
         ),
         cmd!("editor.action.quickFix", "Quick Fix...", None, Some("Ctrl+.")),
+        cmd!("editor.action.showCodeLenses", "Show Code Lenses", Some("Go"), None),
         cmd!("editor.action.findReferences", "Go to References", Some("Go"), Some("Shift+F12")),
         cmd!("editor.action.rename", "Rename Symbol", None, Some("F2")),
         cmd!("actions.find", "Find", None, Some("Ctrl+F")),

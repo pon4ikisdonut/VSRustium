@@ -5,6 +5,7 @@ use serde_json::json;
 
 mod definition;
 mod idle;
+mod lens;
 
 const RECORDER: &str = r#"
 import sys, json
@@ -28,8 +29,13 @@ while True:
         p = msg['params']
         assert p['capabilities']['textDocument']['definition']['linkSupport']
         info = [p['rootUri'], [w['uri'] for w in p['workspaceFolders']]]
-        folders = {'supported': sys.argv[1] == 'multi'}
-        send(msg['id'], dict(capabilities=dict(workspace=dict(workspaceFolders=folders), textDocumentSync=1)))
+        folders = {'supported': sys.argv[1] in ('multi', 'lens', 'lens8')}
+        caps = dict(workspace=dict(workspaceFolders=folders), textDocumentSync=1)
+        if sys.argv[1] in ('lens', 'lens8'):
+            assert p['capabilities']['textDocument']['codeLens'] == {'dynamicRegistration': False}
+            caps['positionEncoding'] = 'utf-8' if sys.argv[1] == 'lens8' else 'utf-16'
+            caps['codeLensProvider'] = {'resolveProvider': True}
+        send(msg['id'], dict(capabilities=caps))
     elif m in ['textDocument/didOpen','textDocument/didSave','textDocument/didChange','textDocument/didClose']:
         p = msg['params']
         d = p['textDocument']
@@ -41,6 +47,19 @@ while True:
     elif m == 'textDocument/definition':
         assert msg['params'] == definitions['query']
         send(msg['id'], definitions['result'])
+    elif m == 'test/lenses':
+        lenses = msg['params']
+        send(msg['id'], None)
+    elif m == 'textDocument/codeLens':
+        events.append([m, msg['params'], msg['id']])
+        if not lenses.get('hold'): send(msg['id'], lenses.get('items'))
+    elif m == 'codeLens/resolve':
+        events.append([m, msg['params']])
+        send(msg['id'], lenses['replies'][msg['params']['data']])
+    elif m == '$/cancelRequest':
+        events.append([m, msg['params']['id']])
+        send(msg['params']['id'], lenses.get('items'))
+    elif m == 'workspace/executeCommand': raise AssertionError('unsafe command')
     elif m == 'test/dump': send(msg['id'], [info, events])
     elif m == 'shutdown': send(msg['id'], None)
     elif m == 'exit': break

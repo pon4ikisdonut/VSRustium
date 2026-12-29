@@ -835,6 +835,7 @@ pub struct VsrAppState {
     pub pending_lsp_requests: HashMap<u64, PendingLspRequest>,
     pub signature_help: Option<SignatureHelpState>,
     pub(crate) definition_picker: Option<definition::Picker>,
+    pub(crate) lens_picker: Option<crate::lsp_host::lens::Picker>,
     /// One-shot navigation. Only the painted pane knows the actual cell and viewport widths.
     pub(crate) reveal_target: Option<(DocumentId, u64, Position)>,
     pub references_picker: Option<ReferencesPickerState>,
@@ -1054,6 +1055,7 @@ impl VsrAppState {
             pending_lsp_requests: HashMap::new(),
             signature_help: None,
             definition_picker: None,
+            lens_picker: None,
             reveal_target: None,
             references_picker: None,
             rename_picker: None,
@@ -2099,6 +2101,7 @@ impl VsrAppState {
         if self.active_tab == Some(tab_id) {
             // On close, prefer the currently visible neighbor.
             self.definition_picker = None;
+            self.lens_picker = None;
             let other = self.secondary_tab.filter(|id| self.split_editor && *id != tab_id);
             self.join_editors();
             if let Some(next) =
@@ -2474,6 +2477,7 @@ impl VsrAppState {
     /// Signature help is non-modal. The other pickers own keyboard input while visible.
     pub fn lsp_picker_open(&self) -> bool {
         self.definition_picker.is_some()
+            || self.lens_picker.is_some()
             || self.references_picker.is_some()
             || self.rename_picker.is_some()
             || self.code_action_picker.is_some()

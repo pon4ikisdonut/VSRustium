@@ -24,6 +24,7 @@ use crate::types::{
 };
 
 pub mod inlay;
+pub mod lens;
 mod rpc;
 pub mod semantic;
 mod startup;
@@ -42,7 +43,12 @@ enum WriterCmd {
     CloseStdin(oneshot::Sender<()>),
 }
 
-type PendingMap = Arc<Mutex<HashMap<i64, oneshot::Sender<Result<Value, LspError>>>>>;
+struct Pending {
+    tx: oneshot::Sender<Result<Value, LspError>>,
+    max_bytes: usize,
+}
+
+type PendingMap = Arc<Mutex<HashMap<i64, Pending>>>;
 
 struct Refresh {
     semantic: watch::Sender<u64>,
@@ -129,6 +135,7 @@ pub struct LspClient {
     sync_kind: AtomicU8,
     signature_triggers: OnceLock<SignatureTriggers>,
     utf16_positions: OnceLock<bool>,
+    lens_provider: OnceLock<lens::Provider>,
     semantic_legend: OnceLock<semantic::Legend>,
     semantic_refresh: watch::Receiver<u64>,
     inlay_providers: Arc<OnceLock<inlay::Providers>>,
@@ -355,6 +362,7 @@ impl LspClient {
             sync_kind: AtomicU8::new(TextDocumentSyncKind::Full as u8),
             signature_triggers: OnceLock::new(),
             utf16_positions: OnceLock::new(),
+            lens_provider: OnceLock::new(),
             semantic_legend: OnceLock::new(),
             semantic_refresh,
             inlay_providers,
@@ -492,6 +500,11 @@ impl LspClient {
                 }
             }
         });
+        // Mapped sessions cannot round-trip opaque codeLens/resolve data.
+        if self.workspace.is_none() {
+            params["capabilities"]["textDocument"]["codeLens"] =
+                json!({"dynamicRegistration": false});
+        }
         if !folders.is_empty() {
             params["workspaceFolders"] = Value::Array(
                 folders.iter().map(|(uri, name)| json!({"uri":uri,"name":name})).collect(),
@@ -509,6 +522,11 @@ impl LspClient {
             .set(caps["capabilities"].get("positionEncoding").is_none_or(|v| v == "utf-16"));
         if self.utf16_positions.get() == Some(&true) {
             let _ = self.inlay_providers.set(inlay::Providers::new(&caps));
+            if self.workspace.is_none() {
+                if let Some(provider) = lens::Provider::from_initialize(&caps) {
+                    let _ = self.lens_provider.set(provider);
+                }
+            }
         }
         if let Some(legend) = semantic::Legend::from_initialize_result(&caps) {
             let _ = self.semantic_legend.set(legend);
@@ -844,8 +862,19 @@ impl LspClient {
     pub async fn request(
         &self,
         method: &str,
+        params: Value,
+        timeout: Duration,
+    ) -> Result<Value, LspError> {
+        self.request_bounded(method, params, timeout, usize::MAX, std::future::pending()).await
+    }
+
+    async fn request_bounded(
+        &self,
+        method: &str,
         mut params: Value,
         timeout: Duration,
+        max_bytes: usize,
+        cancel: impl std::future::Future<Output = ()>,
     ) -> Result<Value, LspError> {
         if let Some(workspace) = &self.workspace {
             workspace.outgoing(method, &mut params)?;
@@ -862,7 +891,7 @@ impl LspClient {
             let (tx, rx) = oneshot::channel();
             {
                 let mut map = self.pending.lock().await;
-                map.insert(id, tx);
+                map.insert(id, Pending { tx, max_bytes });
             }
 
             let payload = serde_json::to_vec(&json!({
@@ -876,10 +905,19 @@ impl LspClient {
                 self.send_raw_frame(payload).await?;
                 rx.await.map_err(|_| LspError::Closed)?
             };
-            let result = match tokio::time::timeout(timeout, exchange).await {
-                Ok(result) => result,
-                Err(_) => {
-                    Err(LspError::Timeout(u64::try_from(timeout.as_millis()).unwrap_or(u64::MAX)))
+            let result = tokio::select! {
+                biased;
+                _ = cancel => {
+                    self.pending.lock().await.remove(&id);
+                    let _ = tokio::time::timeout(
+                        Duration::from_millis(100),
+                        self.notify("$/cancelRequest", json!({"id": id})),
+                    ).await;
+                    return Err(LspError::Closed);
+                }
+                result = tokio::time::timeout(timeout, exchange) => match result {
+                    Ok(result) => result,
+                    Err(_) => Err(LspError::Timeout(u64::try_from(timeout.as_millis()).unwrap_or(u64::MAX))),
                 }
             };
             if result.is_err() {
@@ -1104,8 +1142,14 @@ async fn handle_incoming_message(
     let Some(method) = msg.method.as_deref() else {
         if let Some(id) = msg.id.and_then(|id| id.get().parse::<i64>().ok()) {
             let sender = pending.lock().await.remove(&id);
-            if let Some(tx) = sender {
-                let _ = tx.send(msg.response());
+            if let Some(Pending { tx, max_bytes }) = sender {
+                // Check the raw frame before materializing untrusted JSON arrays.
+                let result = if payload.len() > max_bytes {
+                    Err(LspError::FrameTooLarge { size: payload.len(), max: max_bytes })
+                } else {
+                    msg.response()
+                };
+                let _ = tx.send(result);
             }
         }
         return Ok(());
@@ -1187,7 +1231,7 @@ async fn handle_incoming_message(
 
 async fn fail_all_pending(pending: &PendingMap) {
     let entries: Vec<_> = pending.lock().await.drain().collect();
-    for (_, tx) in entries {
+    for (_, Pending { tx, .. }) in entries {
         let _ = tx.send(Err(LspError::Closed));
     }
 }

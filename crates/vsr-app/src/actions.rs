@@ -522,6 +522,7 @@ pub fn execute_command(state: &mut VsrAppState, ctx: &Context, command_id: &str)
         "editor.action.quickFix" => {
             state.request_code_actions();
         }
+        "editor.action.showCodeLenses" => state.request_code_lenses(ctx),
         "workbench.action.gotoSymbol" => {
             state.request_document_symbols();
         }

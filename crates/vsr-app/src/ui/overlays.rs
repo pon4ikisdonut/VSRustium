@@ -2,6 +2,7 @@
 //! and LSP pickers (References, Document Symbols, Rename, Code Actions).
 
 mod definition;
+mod lens;
 mod quick_input;
 
 use egui::{Align2, Context, CornerRadius, Key, RichText, ScrollArea, Stroke, Ui};
@@ -31,11 +32,18 @@ pub fn show(state: &mut VsrAppState, ctx: &Context) {
     if state.overlay != Overlay::ThemePicker {
         cancel_theme_preview(state);
     }
+    if state.overlay != Overlay::None {
+        state.lens_picker = None;
+    }
     if state.overlay == Overlay::ConfirmWorkspace {
         crate::multi::guard::show(state, ctx);
         return;
     }
     // LSP pickers take priority over the generic overlay system
+    if state.lens_picker.is_some() {
+        lens::show(state, ctx);
+        return;
+    }
     if state.definition_picker.is_some() {
         definition::show(state, ctx);
         return;
