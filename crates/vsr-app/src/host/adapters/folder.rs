@@ -193,7 +193,10 @@ fn begin(state: &mut VsrAppState, package: PathBuf, selection: Option<Selection>
 #[test]
 fn scoped_activation_omits_editors_and_never_uses_an_ambiguous_fallback() -> Result<()> {
     let dir = tempfile::tempdir()?;
-    let base = dir.path().canonicalize()?;
+    // macOS resolves the system temporary directory under /private.
+    // Check the whole wire payload instead of searching path text for a draft.
+    let base = dir.path().canonicalize()?.join("private");
+    std::fs::create_dir(&base)?;
     let first = base.join("one");
     let second = base.join("two");
     std::fs::create_dir(&first)?;
@@ -213,8 +216,16 @@ fn scoped_activation_omits_editors_and_never_uses_an_ambiguous_fallback() -> Res
     let (request, pending) =
         folder.activate(&state, json!({"entry":"fixture","manifest":"fixture"}))?;
     folder.check_request(&request, &pending)?;
-    assert_eq!(request["folders"], json!([[node_path(&second)?, "Same"]]));
-    assert!(!request.to_string().contains("private"));
+    assert_eq!(
+        request,
+        json!({
+            "entry": "fixture",
+            "manifest": "fixture",
+            "folders": [[node_path(&second)?, "Same"]],
+            "testFolder": true,
+            "activateOnly": true,
+        })
+    );
     for (field, value) in [
         ("doc", json!({})),
         ("root", json!(first)),
