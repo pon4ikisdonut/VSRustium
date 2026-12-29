@@ -101,6 +101,7 @@ pub enum Overlay {
     ExtensionQuickPick,
     MergeEditor,
     LocalHistory,
+    StashDiff,
     CompareSaved {
         tab_id: u64,
     },

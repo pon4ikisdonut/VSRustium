@@ -156,7 +156,15 @@ async fn command(
         || (read_only
             && matches!(
                 args.first().copied(),
-                Some("for-each-ref" | "ls-tree" | "cat-file" | "rev-parse" | "log")
+                Some(
+                    "for-each-ref"
+                        | "ls-tree"
+                        | "cat-file"
+                        | "rev-parse"
+                        | "log"
+                        | "diff-tree"
+                        | "stash"
+                )
             ))
     {
         cmd.env("GIT_ALLOW_PROTOCOL", "").env_remove("GIT_ATTR_SOURCE");

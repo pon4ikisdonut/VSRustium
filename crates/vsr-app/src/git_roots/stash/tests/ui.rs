@@ -73,6 +73,11 @@ fn narrow_sidebar_reviews_and_cancels_before_save_and_apply() -> Result<()> {
     notice(&app, false);
     assert_eq!(fs::read_to_string(&path)?, "base\n");
     let saved = git(&a, &["rev-parse", "stash@{0}"]);
+    click(&ctx, &mut app, "View…");
+    assert_eq!(app.overlay, Overlay::StashDiff);
+    assert!(app.git.current.stash.review.is_none());
+    super::super::inspect::dismiss(&ctx);
+    app.overlay = Overlay::None;
     click(&ctx, &mut app, "Apply…");
     assert!(app.git.current.stash.review.is_some());
     assert_eq!(fs::read_to_string(&path)?, "base\n");

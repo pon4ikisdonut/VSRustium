@@ -11,7 +11,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 use vsr_workspace::{coordination_lock_path, FileLockGuard};
 
-const MAX_FILES: usize = 512;
+pub(super) const MAX_FILES: usize = 512;
 const MAX_BYTES: u64 = 1024 * 1024 * 1024;
 // Leave room for the executable, options, stash message and quotes under
 // Windows' command-line limit. A literal pathspec is mandatory, never optional.
@@ -42,7 +42,7 @@ pub(crate) struct Review {
     fingerprint: [u8; 32],
 }
 
-fn relative(name: &str) -> Result<&str> {
+pub(super) fn relative(name: &str) -> Result<&str> {
     ensure!(
         !name.is_empty()
             && name.len() <= 4096
@@ -63,12 +63,12 @@ fn relative(name: &str) -> Result<&str> {
     Ok(name)
 }
 
-fn records(bytes: &[u8]) -> Result<impl Iterator<Item = &str>> {
+pub(super) fn records(bytes: &[u8]) -> Result<impl Iterator<Item = &str>> {
     ensure!(bytes.is_empty() || bytes.ends_with(&[0]), "Incomplete Git records.");
     Ok(std::str::from_utf8(bytes).context("Stashes require UTF-8 paths")?.split_terminator('\0'))
 }
 
-fn modes<'a>(mut modes: impl Iterator<Item = &'a str>) -> Result<()> {
+pub(super) fn modes<'a>(mut modes: impl Iterator<Item = &'a str>) -> Result<()> {
     ensure!(
         modes.all(|m| matches!(m, "000000" | "100644" | "100755")),
         "Use Git directly for links, special files or submodules."

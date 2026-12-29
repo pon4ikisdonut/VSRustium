@@ -5,6 +5,7 @@ use egui::{Button, Frame, Label, Margin, RichText, ScrollArea, TextEdit, Ui};
 
 enum Action {
     Refresh,
+    Inspect(usize),
     Preview(Intent),
     Confirm,
     Cancel,
@@ -67,6 +68,7 @@ pub(super) fn show(ui: &mut Ui, state: &mut VsrAppState) -> bool {
     }
     match action {
         Some(Action::Refresh) => stash::refresh(state, ui.ctx()),
+        Some(Action::Inspect(index)) => stash::inspect::open(state, ui.ctx(), index),
         Some(Action::Preview(intent)) => stash::preview(state, ui.ctx(), intent),
         Some(Action::Confirm) => stash::confirm(state, ui.ctx()),
         Some(Action::Cancel) => state.git.current.stash.review = None,
@@ -128,7 +130,7 @@ fn list(ui: &mut Ui, panel: &mut Panel) -> Option<Action> {
         ui.label("No stashes in this repository.");
         return action;
     }
-    ui.label("Apply keeps the selected stash.");
+    ui.label("View compares saved files without applying. Apply keeps the stash.");
     if book.truncated {
         ui.label(format!("Showing the latest {} stashes.", stash::MAX_STASHES));
     }
@@ -138,6 +140,9 @@ fn list(ui: &mut Ui, panel: &mut Panel) -> Option<Action> {
             ui.horizontal_wrapped(|ui| {
                 ui.strong(format!("stash@{{{index}}}"));
                 ui.monospace(&entry.oid[..8]).on_hover_text(&entry.oid);
+                if ui.small_button("View…").clicked() {
+                    action = Some(Action::Inspect(index));
+                }
                 if ui.small_button("Apply…").clicked() {
                     action = Some(Action::Preview(Intent::Apply(index)));
                 }

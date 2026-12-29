@@ -74,6 +74,10 @@ pub(super) struct Diff {
 }
 
 impl Diff {
+    pub(super) fn snapshots(before: &[u8], after: &[u8]) -> Result<Self> {
+        Ok(Self::new(decode(before)?, decode(after)?, false))
+    }
+
     fn new(disk: Text, buffer: Text, external: bool) -> Self {
         let mut changes = Vec::new();
         let approximate = crate::line_diff::align(
@@ -140,23 +144,23 @@ impl Rows<'_> {
     }
 }
 
-pub(super) fn compare(
-    bytes: &[u8],
-    buffer: TextBuffer,
-    encoding: EncodingInfo,
-    external: bool,
-) -> Result<Diff> {
+fn decode(bytes: &[u8]) -> Result<Text> {
     ensure!(bytes.len() <= MAX_BYTES, "Comparison supports up to 1 MiB per side.");
     let text = std::str::from_utf8(bytes).context("The comparison source is not valid UTF-8")?;
     let (text, source_encoding) = match text.strip_prefix('\u{feff}') {
         Some(body) => (body, EncodingInfo::Utf8Bom),
         None => (text, EncodingInfo::Utf8),
     };
-    Ok(Diff::new(
-        Text::new(text.to_owned(), source_encoding)?,
-        Text::new(buffer.text(), encoding)?,
-        external,
-    ))
+    Text::new(text.to_owned(), source_encoding)
+}
+
+pub(super) fn compare(
+    bytes: &[u8],
+    buffer: TextBuffer,
+    encoding: EncodingInfo,
+    external: bool,
+) -> Result<Diff> {
+    Ok(Diff::new(decode(bytes)?, Text::new(buffer.text(), encoding)?, external))
 }
 
 pub(super) fn load(

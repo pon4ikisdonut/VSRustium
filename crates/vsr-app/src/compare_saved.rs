@@ -21,6 +21,26 @@ use vsr_workspace::FileSnapshot;
 type Handle = Arc<Mutex<View>>;
 static WORKERS: Semaphore = Semaphore::const_new(2);
 
+/// Two immutable Git blobs use the same bounded alignment and rendering as
+/// an editor comparison, without constructing or focusing an editor.
+pub(crate) struct Snapshots {
+    diff: Diff,
+    selected: usize,
+    reset: bool,
+}
+
+impl Snapshots {
+    pub(crate) const MAX_BYTES: usize = diff::MAX_BYTES;
+
+    pub(crate) fn new(before: &[u8], after: &[u8]) -> anyhow::Result<Self> {
+        Ok(Self { diff: Diff::snapshots(before, after)?, selected: 0, reset: true })
+    }
+
+    pub(crate) fn show(&mut self, ui: &mut Ui, p: &ThemePalette, height: f32, sides: (&str, &str)) {
+        comparison(ui, p, &self.diff, &mut self.selected, &mut self.reset, height, sides);
+    }
+}
+
 fn id() -> Id {
     Id::new("compare-with-saved")
 }
@@ -336,14 +356,25 @@ fn body(ui: &mut Ui, state: &VsrAppState, view: &mut View, height: f32) {
     } else if diff.external || view.conflict.is_some() {
         ui.colored_label(p.warning_fg, "External change detected. Showing the disk snapshot. Saving still requires a conflict check.");
     }
+    let left = if view.branch.is_some() { "Git snapshot" } else { "Disk snapshot" };
+    let right = if view.branch.is_some() && state.active_doc().is_some_and(|doc| !doc.is_dirty()) {
+        "Editor"
+    } else {
+        "Unsaved"
+    };
+    comparison(ui, p, diff, selected, reset, height, (left, right));
+}
+
+fn comparison(
+    ui: &mut Ui,
+    p: &ThemePalette,
+    diff: &Diff,
+    selected: &mut usize,
+    reset: &mut bool,
+    height: f32,
+    (left, right): (&str, &str),
+) {
     ui.horizontal_wrapped(|ui| {
-        let left = if view.branch.is_some() { "Git snapshot" } else { "Disk snapshot" };
-        let right =
-            if view.branch.is_some() && state.active_doc().is_some_and(|doc| !doc.is_dirty()) {
-                "Editor"
-            } else {
-                "Unsaved"
-            };
         ui.colored_label(p.git_deleted, format!("- {left} · {}", diff.disk.encoding.label()));
         ui.colored_label(p.git_added, format!("+ {right} · {}", diff.buffer.encoding.label()));
     });

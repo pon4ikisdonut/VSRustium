@@ -41,7 +41,7 @@ impl Tracker {
         // Compare Active File with Saved. Keep the editor's focus identity
         // until that choice is made. Other tabs keep their usual timers.
         let reviewing = match state.overlay {
-            Overlay::CommandPalette => state.active_tab,
+            Overlay::CommandPalette | Overlay::StashDiff => state.active_tab,
             Overlay::CompareSaved { tab_id } => Some(tab_id),
             _ => None,
         };
