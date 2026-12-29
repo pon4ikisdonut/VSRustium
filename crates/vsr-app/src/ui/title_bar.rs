@@ -216,6 +216,7 @@ const MENUS: &[(&str, Key, &[Item])] = &[
             Navigate("Forward", Action::Forward, "Alt+Right"),
             Separator,
             Command("Go to File...", "workbench.action.quickOpen", "Ctrl+P"),
+            Command("Focus and Select Breadcrumbs", "breadcrumbs.focusAndSelect", "Ctrl+Shift+."),
             Command("Go to Symbol in Editor...", "workbench.action.gotoSymbol", "Ctrl+Shift+O"),
             Command("Go to Line/Column...", "workbench.action.gotoLine", "Ctrl+G"),
             Separator,

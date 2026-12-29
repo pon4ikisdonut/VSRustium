@@ -11,6 +11,47 @@ use vsr_workspace::search::{fuzzy_filter_files_iter_by, FuzzyFileMatch};
 const LIMIT: usize = 100;
 const WORKER_THRESHOLD: usize = 4096;
 
+/// A split-pane breadcrumb refers to its own file, even if the other pane has focus.
+/// Keep its directory so right-arrow can retrace the same path after stepping up.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FolderScope {
+    pub(crate) dir: PathBuf,
+    origin: PathBuf,
+}
+
+pub(crate) fn tab_root<'a>(state: &'a VsrAppState, path: &Path) -> Option<&'a Path> {
+    state
+        .folders
+        .iter()
+        .map(|(root, _)| root.as_path())
+        .chain(state.workspace_root.as_deref())
+        .filter(|root| path.starts_with(root))
+        .max_by_key(|root| root.components().count())
+}
+
+impl FolderScope {
+    pub(crate) fn for_file(state: &VsrAppState, file: &Path, dir: &Path) -> Option<Self> {
+        let origin = file.parent()?;
+        let root = tab_root(state, file)?;
+        (dir.starts_with(root) && origin.starts_with(dir))
+            .then(|| Self { dir: dir.to_owned(), origin: origin.to_owned() })
+    }
+
+    pub(crate) fn step(&self, state: &VsrAppState, forward: bool) -> Option<Self> {
+        let root = tab_root(state, &self.origin)?;
+        if !self.dir.starts_with(root) {
+            return None;
+        }
+        let dir = if forward {
+            let next = self.origin.strip_prefix(&self.dir).ok()?.iter().next()?;
+            self.dir.join(next)
+        } else {
+            self.dir.parent().filter(|dir| dir.starts_with(root))?.to_owned()
+        };
+        Some(Self { dir, origin: self.origin.clone() })
+    }
+}
+
 #[derive(PartialEq, Eq)]
 pub(crate) struct Paths {
     root: PathBuf,

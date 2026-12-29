@@ -123,6 +123,20 @@ pub fn execute_command(state: &mut VsrAppState, ctx: &Context, command_id: &str)
         "workbench.action.quickOpen" => {
             open_overlay(state, Overlay::QuickOpen);
         }
+        "breadcrumbs.focusAndSelect" => {
+            let scope = state.active_tab_ref().and_then(|tab| {
+                let path = tab.file_path()?;
+                crate::state::quick_open::FolderScope::for_file(state, path, path.parent()?)
+            });
+            if let Some(scope) = scope {
+                open_overlay(state, Overlay::QuickOpenFolder(scope));
+            } else {
+                state.toast(
+                    NotificationLevel::Info,
+                    "Open a file in a workspace folder to browse its path",
+                );
+            }
+        }
         "workbench.action.gotoLine" => {
             open_overlay(state, Overlay::GoToLine);
         }

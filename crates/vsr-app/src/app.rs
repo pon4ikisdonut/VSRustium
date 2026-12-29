@@ -1128,6 +1128,26 @@ mod tests {
     }
 
     #[test]
+    fn breadcrumb_shortcut_is_distinct_from_quick_fix_and_respects_focus() {
+        let matcher = KeybindingMatcher::with_defaults();
+        let resolve = |modifiers, editor| {
+            let keys = ContextKeys::new().with_bool("editorTextFocus", editor);
+            find_dispatch(&matcher, &[], &key_event_specs(Key::Period, modifiers), &keys)
+        };
+        let chord = egui::Modifiers::CTRL | egui::Modifiers::SHIFT;
+        assert!(vsr_core::find_command("breadcrumbs.focusAndSelect").is_some());
+        assert_eq!(
+            resolve(chord, true),
+            Some(Dispatch::Command("breadcrumbs.focusAndSelect".into()))
+        );
+        assert_eq!(resolve(chord, false), None);
+        assert_eq!(
+            resolve(egui::Modifiers::CTRL, true),
+            Some(Dispatch::Command("editor.action.quickFix".into()))
+        );
+    }
+
+    #[test]
     fn debug_keys_respect_session_state_terminal_and_custom_bindings() {
         let state = state_with_open_editor();
         let mut matcher = KeybindingMatcher::with_defaults();

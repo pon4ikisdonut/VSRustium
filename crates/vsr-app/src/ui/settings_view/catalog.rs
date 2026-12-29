@@ -85,6 +85,20 @@ pub(super) const SETTINGS: &[Setting] = &[
         true,
     ),
     item(
+        "breadcrumbs.filePath",
+        "Breadcrumbs: File Path",
+        "Show the full path within the workspace (on), only the file name (last), or hide the path (off).",
+        Choice(&["on", "last", "off"]),
+        false,
+    ),
+    item(
+        "breadcrumbs.icons",
+        "Breadcrumbs: Icons",
+        "Show the file icon in the breadcrumb bar.",
+        Check,
+        false,
+    ),
+    item(
         "files.autoSave",
         "Files: Auto Save",
         "Controls auto save of editors that have unsaved changes.",
@@ -277,6 +291,6 @@ mod tests {
         assert_eq!(count("minimap", 1), 3);
         assert_eq!(count("minimap", 3), 0);
         assert_eq!(count("@id:workbench.localHistory.enabled", 2), 1);
-        assert_eq!(count("breadcrumbs", 1), 1);
+        assert_eq!(count("breadcrumbs", 1), 3);
     }
 }

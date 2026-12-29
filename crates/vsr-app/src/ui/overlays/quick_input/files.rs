@@ -29,7 +29,7 @@ pub(super) fn items(
     editors_only: bool,
 ) -> Result<Option<Vec<Item>>, &'static str> {
     let scope = match &state.overlay {
-        Overlay::QuickOpenFolder(dir) => Some(dir.clone()),
+        Overlay::QuickOpenFolder(scope) => Some(scope.dir.clone()),
         _ => None,
     };
     let paths = Paths::new(state);

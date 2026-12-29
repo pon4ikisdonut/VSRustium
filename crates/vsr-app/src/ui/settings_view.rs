@@ -645,6 +645,7 @@ fn row(
                     "editor.parameterHints.enabled"
                         | "workbench.localHistory.enabled"
                         | "breadcrumbs.enabled"
+                        | "breadcrumbs.icons"
                 ));
                 if ui
                     .checkbox(
@@ -724,6 +725,8 @@ fn control(
                 "default"
             } else if s.key == "files.hotExit" {
                 "onExit"
+            } else if s.key == "breadcrumbs.filePath" {
+                "on"
             } else {
                 "welcomePage"
             });

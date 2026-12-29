@@ -9,6 +9,7 @@ use egui::{
 use vsr_git::{DiffLineKind, FileDiff};
 
 use crate::actions::execute_command;
+use crate::state::quick_open::{tab_root, FolderScope};
 use crate::state::{EditorTab, TabContent, VsrAppState};
 use crate::theme::ThemePalette;
 use crate::ui::{code_editor, icons, settings_view};
@@ -214,17 +215,6 @@ enum TabAction {
     CloseOthers(u64),
     Reorder(u64, u64),
     Command(&'static str),
-}
-
-// A context menu or breadcrumb can belong to the inactive split pane.
-// Resolve by the tab's own path, independent of the order in Explorer.
-fn tab_root<'a>(state: &'a VsrAppState, path: &Path) -> Option<&'a Path> {
-    state
-        .folders
-        .iter()
-        .map(|(root, _)| root.as_path())
-        .chain(state.workspace_root.as_deref())
-        .find(|root| path.starts_with(root))
 }
 
 fn tab_menu(ui: &mut Ui, state: &VsrAppState, tab: &EditorTab, action: &mut Option<TabAction>) {
@@ -461,6 +451,14 @@ fn show_tab_bar(state: &mut VsrAppState, ui: &mut Ui, can_drag: bool) {
 /// Lay out the path from the leaf backwards so narrow panes keep the file visible.
 fn breadcrumbs(state: &mut VsrAppState, ui: &mut Ui, index: usize) {
     let Some(path) = state.tabs[index].file_path() else { return };
+    let extra = &state.settings.extra;
+    let mode = extra.get("breadcrumbs.filePath").and_then(serde_json::Value::as_str);
+    if extra.get("breadcrumbs.enabled").and_then(serde_json::Value::as_bool) == Some(false)
+        || mode == Some("off")
+    {
+        return;
+    }
+    let icons = extra.get("breadcrumbs.icons").and_then(serde_json::Value::as_bool) != Some(false);
     let p = &state.palette;
     let bar = strip(ui, 22.0);
     let painter = ui.painter_at(bar);
@@ -482,13 +480,20 @@ fn breadcrumbs(state: &mut VsrAppState, ui: &mut Ui, index: usize) {
             name.to_string_lossy().into_owned()
         };
         let label = painter.layout_no_wrap(name, FontId::proportional(13.0), p.breadcrumb_fg);
-        let w = label.size().x.ceil() + if part == path { 22.0 } else { 16.0 };
+        let w = label.size().x.ceil()
+            + if part != path {
+                16.0
+            } else if icons {
+                22.0
+            } else {
+                2.0
+            };
         if !parts.is_empty() && width + w > bar.width() - 20.0 {
             break;
         }
         parts.push((part, label, w));
         width += w;
-        if is_root {
+        if is_root || mode == Some("last") {
             break;
         }
     }
@@ -500,9 +505,11 @@ fn breadcrumbs(state: &mut VsrAppState, ui: &mut Ui, index: usize) {
         let resp = ui.interact(hit, ui.id().with(("breadcrumb", part)), Sense::click());
         let fg = if resp.hovered() { p.foreground } else { p.breadcrumb_fg };
         let leaf = part == path;
-        let text_x = if leaf {
+        let text_x = if leaf && icons {
             icons::file_icon(&painter, pos2(x + 8.0, y), path, 16.0, fg);
             x + 20.0
+        } else if leaf {
+            x
         } else {
             icons::codicon(&painter, pos2(x + w - 8.0, y), '\u{eab6}', 16.0, fg);
             x
@@ -513,18 +520,18 @@ fn breadcrumbs(state: &mut VsrAppState, ui: &mut Ui, index: usize) {
         }
         resp.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_ui(|ui| {
             ui.label(part.to_string_lossy());
+            if workspace.is_some() {
+                ui.weak("Search in this folder");
+            }
         });
         x += w;
     }
 
     if let Some(dir) = folder {
-        if workspace.is_some_and(|root| dir.starts_with(root)) {
+        if let Some(scope) = FolderScope::for_file(state, path, dir) {
             // Folder names are not Quick Input provider prefixes or fuzzy
             // patterns. Keep the actual directory, even with duplicate labels.
-            crate::actions::open_overlay(
-                state,
-                crate::state::Overlay::QuickOpenFolder(dir.to_owned()),
-            );
+            crate::actions::open_overlay(state, crate::state::Overlay::QuickOpenFolder(scope));
         } else if let Some(file) = rfd::FileDialog::new().set_directory(dir).pick_file() {
             state.open_file(&file);
         }
@@ -543,12 +550,7 @@ fn show_active_content(
         return;
     };
 
-    if !matches!(
-        state.settings.extra.get("breadcrumbs.enabled"),
-        Some(serde_json::Value::Bool(false))
-    ) {
-        breadcrumbs(state, ui, tab_idx);
-    }
+    breadcrumbs(state, ui, tab_idx);
     if ui.available_height() <= 0.0 {
         return;
     }
@@ -1268,6 +1270,29 @@ mod tests {
         };
         assert!(painted("Copy Relative Path") && painted("src") && painted("example.txt"));
         assert!(painted("Same") && !painted("first-root"));
+        let file = state.tabs[index].file_path().unwrap();
+        let inactive_scope = FolderScope::for_file(&state, file, &first).unwrap();
+        assert_eq!(inactive_scope.step(&state, true).unwrap().dir, first.join("src"));
+        assert!(inactive_scope.step(&state, false).is_none());
+        assert!(FolderScope::for_file(&state, file, &second).is_none());
+        for (mode, file_visible, folder_visible) in
+            [("last", true, false), ("off", false, false), ("invalid", true, true)]
+        {
+            state.settings.extra.insert("breadcrumbs.filePath".into(), mode.into());
+            state.settings.extra.insert("breadcrumbs.icons".into(), false.into());
+            let frame = ctx.run(Default::default(), |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| breadcrumbs(&mut state, ui, index));
+            });
+            let has = |name| {
+                frame
+                    .shapes
+                    .iter()
+                    .any(|s| matches!(&s.shape, egui::Shape::Text(t) if t.galley.text() == name))
+            };
+            assert_eq!(has("example.txt"), file_visible);
+            assert_eq!(has("src"), folder_visible);
+            assert_eq!(has("Same"), folder_visible);
+        }
         Ok(())
     }
 

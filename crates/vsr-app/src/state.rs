@@ -73,7 +73,7 @@ pub enum Overlay {
     None,
     CommandPalette,
     QuickOpen,
-    QuickOpenFolder(PathBuf),
+    QuickOpenFolder(quick_open::FolderScope),
     RecentFolders,
     ThemePicker,
     BranchPicker,

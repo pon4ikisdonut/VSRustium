@@ -461,7 +461,9 @@ pub(super) fn show(state: &mut VsrAppState, ctx: &Context) {
                     let inner = width - 12.;
                     ui.set_width(inner);
                     let mut unscoped = false;
-                    if let Overlay::QuickOpenFolder(dir) = &state.overlay {
+                    let mut step = None;
+                    if let Overlay::QuickOpenFolder(scope) = &state.overlay {
+                        let dir = &scope.dir;
                         let label = crate::state::quick_open::Paths::new(state).display(dir);
                         let label = if label.is_empty() {
                             dir.file_name()
@@ -484,14 +486,33 @@ pub(super) fn show(state: &mut VsrAppState, ctx: &Context) {
                                 egui::Label::new(egui::RichText::new(label).color(p.muted_fg))
                                     .truncate(),
                             )
-                            .on_hover_text(dir.to_string_lossy());
+                            .on_hover_ui(|ui| {
+                                ui.label(dir.to_string_lossy());
+                                ui.weak(
+                                    "Use Left and Right in an empty field to move along the path",
+                                );
+                            });
                         });
-                        unscoped |= state.overlay_query.is_empty()
-                            && ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Backspace));
+                        if state.overlay_query.is_empty() {
+                            unscoped |=
+                                ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Backspace));
+                            if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::ArrowLeft)) {
+                                step = scope.step(state, false);
+                            } else if ctx
+                                .input_mut(|i| i.consume_key(Modifiers::NONE, Key::ArrowRight))
+                            {
+                                step = scope.step(state, true);
+                            }
+                        }
                     }
+                    let moved = step.is_some();
                     if unscoped {
                         crate::actions::open_overlay(state, Overlay::QuickOpen);
                         state.file_ranking.clear();
+                    } else if let Some(scope) = step {
+                        state.overlay = Overlay::QuickOpenFolder(scope);
+                        state.file_ranking.clear();
+                        ctx.request_repaint();
                     }
                     let (field, _) = ui.allocate_exact_size(vec2(inner, FIELD), Sense::hover());
                     ui.painter().rect(
@@ -543,7 +564,7 @@ pub(super) fn show(state: &mut VsrAppState, ctx: &Context) {
                         }
                     }
                     let mut data = results(state, &state.overlay_query);
-                    let reset = fresh || edit.changed() || unscoped;
+                    let reset = fresh || edit.changed() || unscoped || moved;
                     let enter = state.file_ranking.submit(enter, data.waiting, reset);
                     if reset {
                         state.overlay_selected_idx = if is_theme && data.filter.is_empty() {
@@ -926,10 +947,15 @@ mod tests {
             };
             let _ = ctx.run(input, |ctx| super::super::show(state, ctx));
         };
+        crate::actions::execute_command(&mut state, &ctx, "breadcrumbs.focusAndSelect");
+        assert_eq!(state.overlay, Overlay::None);
+        let scope =
+            crate::state::quick_open::FolderScope::for_file(&state, &exact, &scope).unwrap();
         crate::actions::open_overlay(&mut state, Overlay::QuickOpenFolder(scope.clone()));
         frame(&mut state, vec![]);
         assert_eq!(results(&state, "").items.len(), 1);
         frame(&mut state, vec![Event::Text("@notes.rs:2:2".into())]);
+        frame(&mut state, vec![key(Key::ArrowLeft)]);
         assert_eq!(state.overlay, Overlay::QuickOpenFolder(scope.clone()));
         assert!(state.document_symbol_picker.is_none());
         let selected = results(&state, &state.overlay_query);
@@ -941,8 +967,18 @@ mod tests {
         assert_eq!(doc.path.as_deref(), Some(exact.as_path()));
         assert_eq!(doc.cursor_position(), Position::new(1, 1));
         assert!(state.tabs.iter().find(|t| t.id == old).unwrap().is_dirty());
-        crate::actions::open_overlay(&mut state, Overlay::QuickOpenFolder(scope.clone()));
+        crate::actions::execute_command(&mut state, &ctx, "breadcrumbs.focusAndSelect");
+        assert_eq!(state.overlay, Overlay::QuickOpenFolder(scope.clone()));
         frame(&mut state, vec![]);
+        frame(&mut state, vec![key(Key::ArrowLeft)]);
+        let parent = scope.step(&state, false).unwrap();
+        assert_eq!(parent.dir, state.folders[1].0);
+        assert_eq!(state.overlay, Overlay::QuickOpenFolder(parent.clone()));
+        frame(&mut state, vec![key(Key::ArrowLeft)]);
+        assert_eq!(state.overlay, Overlay::QuickOpenFolder(parent));
+        frame(&mut state, vec![key(Key::ArrowRight)]);
+        assert_eq!(state.overlay, Overlay::QuickOpenFolder(scope.clone()));
+        frame(&mut state, vec![key(Key::ArrowRight)]);
         frame(&mut state, vec![Event::Text(">Close All Editors".into()), key(Key::Enter)]);
         assert_eq!(state.overlay, Overlay::QuickOpenFolder(scope.clone()));
         frame(&mut state, vec![key(Key::Escape)]);

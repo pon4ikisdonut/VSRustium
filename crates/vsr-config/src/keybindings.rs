@@ -179,6 +179,7 @@ impl KeybindingMatcher {
             ("ctrl+shift+p", "workbench.action.showCommands", None),
             ("f1", "workbench.action.showCommands", None),
             ("ctrl+p", "workbench.action.quickOpen", None),
+            ("ctrl+shift+.", "breadcrumbs.focusAndSelect", Some("editorTextFocus")),
             ("ctrl+r", "workbench.action.openRecent", Some("!terminalFocus && !overlayVisible")),
             (
                 "ctrl+shift+t",
