@@ -307,19 +307,31 @@ pub fn show(state: &mut VsrAppState, ui: &mut Ui, tab_idx: usize, is_primary: bo
     if let Some(TabContent::Editor(doc)) = state.tabs.get_mut(tab_idx).map(|t| &mut t.content) {
         // Consume an explicit navigation before applying any manual input.
         // Neither the idle repaint nor pointer motion should re-center the caret.
-        if is_primary
-            && state.reveal_target.take().is_some_and(|(id, version, pos)| {
-                id == doc.id && version == doc.version && pos == doc.cursor_position()
+        let target = if is_primary {
+            state.reveal_target.take().filter(|&(id, version, pos)| {
+                id == doc.id
+                    && version == doc.version
+                    && (pos == doc.cursor_position()
+                        || doc.cursors.last().is_some_and(|c| c.head_position(&doc.buffer) == pos))
             })
-        {
+        } else {
+            None
+        };
+        if let Some((_, _, pos)) = target {
             rows::request_unfold(ui, pane, doc);
             // Navigation already sets its context. History restores the caret
             // alone, so keep the viewport when the restored row still fits.
-            ensure_cursor_visible(doc, geometry.page_rows());
+            ensure_line_visible(doc, geometry.page_rows(), pos.line);
             if wrap_cols == usize::MAX {
-                reveal_column(doc, editor_rect.width() - gutter_w - 12., char_width, tab_size);
+                reveal_column_at(
+                    doc,
+                    editor_rect.width() - gutter_w - 12.,
+                    char_width,
+                    tab_size,
+                    pos,
+                );
             } else {
-                rows::reveal_wrapped(ui, pane, doc, geometry);
+                rows::reveal_wrapped_at(ui, pane, doc, geometry, pos);
             }
             first_line = doc.scroll.first_visible_line;
             doc.scroll.offset_y = first_line as f32 * line_height;
@@ -1943,7 +1955,10 @@ fn selected_text(doc: &EditorDocument) -> Option<String> {
 }
 
 fn ensure_cursor_visible(doc: &mut EditorDocument, visible_lines: usize) {
-    let line = doc.cursor_position().line;
+    ensure_line_visible(doc, visible_lines, doc.cursor_position().line);
+}
+
+fn ensure_line_visible(doc: &mut EditorDocument, visible_lines: usize, line: usize) {
     if line < doc.scroll.first_visible_line {
         doc.scroll.first_visible_line = line;
     } else if line >= doc.scroll.first_visible_line + visible_lines {
@@ -1953,7 +1968,16 @@ fn ensure_cursor_visible(doc: &mut EditorDocument, visible_lines: usize) {
 
 /// Keep the primary caret inside the text viewport after keyboard input.
 fn reveal_column(doc: &mut EditorDocument, width: f32, cell: f32, tab_size: usize) {
-    let pos = doc.cursor_position();
+    reveal_column_at(doc, width, cell, tab_size, doc.cursor_position());
+}
+
+fn reveal_column_at(
+    doc: &mut EditorDocument,
+    width: f32,
+    cell: f32,
+    tab_size: usize,
+    pos: vsr_core::Position,
+) {
     let right = (width - cell).max(0.);
     // Most keystrokes fit even if every character is a full-width tab.
     if doc.scroll.offset_x == 0. && pos.character as f32 * tab_size as f32 * cell <= right {

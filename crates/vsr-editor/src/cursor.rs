@@ -955,39 +955,66 @@ pub fn build_duplicate_lines_down_ops(
     cursors: &[Cursor],
 ) -> (Vec<EditOp>, Vec<Cursor>) {
     let ranges = selected_line_ranges(buffer, cursors);
-    let ending = buffer.line_ending().as_str();
+    build_duplicate_lines_ops(buffer, cursors, &ranges, false)
+}
+
+pub(crate) fn build_duplicate_lines_ops(
+    buffer: &TextBuffer,
+    cursors: &[Cursor],
+    ranges: &[(usize, usize)],
+    up: bool,
+) -> (Vec<EditOp>, Vec<Cursor>) {
     let mut ops = Vec::with_capacity(ranges.len());
     let mut shifts = Vec::with_capacity(ranges.len());
-
-    for &(start_line, end_line) in ranges.iter().rev() {
-        let block: String = (start_line..=end_line)
-            .map(|l| buffer.line_content(l))
-            .collect::<Vec<_>>()
-            .join(ending);
-        let insert_text = format!("{ending}{block}");
-        let insert_at = buffer.line_to_char(end_line) + buffer.line_len_chars(end_line);
-        let insert_len = insert_text.chars().count();
-        ops.push(EditOp::insert(insert_at, insert_text));
-        shifts.push((end_line, insert_len));
-    }
-    shifts.reverse();
     let mut total_shift = 0;
-    for (_, shift) in &mut shifts {
-        total_shift += *shift;
-        *shift = total_shift;
+    for &(first, last) in ranges {
+        let start = buffer.line_to_char(first);
+        let limit = buffer.line_to_char(last) + buffer.line_len_chars_with_ending(last);
+        // Keep every original separator, including mixed CRLF and LF.
+        let mut block = buffer.slice_chars(start, limit);
+        let mut extended_end = None;
+        if last + 1 == buffer.len_lines() {
+            // Only the unterminated final row needs a new separator.
+            // Do not fuse a preceding lone CR with a freshly inserted LF.
+            let separator = if limit > 0 && buffer.char_at(limit - 1) == Some('\r') {
+                "\r\n"
+            } else {
+                buffer.line_ending().as_str()
+            };
+            if up {
+                block.push_str(separator);
+            } else {
+                block.insert_str(0, separator);
+            }
+        } else if block.ends_with('\r') && block.starts_with('\n') {
+            // Joining these blocks directly would turn two rows into one.
+            // Complete the first CR before the second block's empty LF row.
+            if up {
+                block.push('\n');
+                extended_end = Some(limit);
+            } else {
+                block.insert(0, '\n');
+            }
+        }
+        let prior = total_shift;
+        total_shift += block.chars().count();
+        shifts.push((last, if up { prior } else { total_shift }, extended_end));
+        ops.push(EditOp::insert(if up { start } else { limit }, block));
     }
+    ops.reverse();
 
-    // Move both endpoints by the same amount, including an endpoint at
-    // column zero on the line following a full-line selection.
+    // Both endpoints belong to the same block, even when the selection
+    // ends at column zero on the following line.
     let new_cursors = cursors
         .iter()
         .map(|cursor| {
             let start_line = buffer.char_to_line(cursor.start());
-            let block = shifts.partition_point(|&(end_line, _)| end_line < start_line);
-            let shift = shifts.get(block).map_or(0, |&(_, shift)| shift);
+            let block = shifts.partition_point(|&(end_line, ..)| end_line < start_line);
+            let (_, offset, extended_end) = shifts[block];
+            let shift = |at| at + offset + usize::from(extended_end == Some(at));
             Cursor {
-                anchor: cursor.anchor + shift,
-                head: cursor.head + shift,
+                anchor: shift(cursor.anchor),
+                head: shift(cursor.head),
                 preferred_col: cursor.preferred_col,
             }
         })

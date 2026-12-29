@@ -9,6 +9,7 @@ use crate::ui::editor_area;
 mod bracket;
 mod find_files;
 mod folding;
+mod insert_cursor;
 mod navigation;
 mod zen;
 

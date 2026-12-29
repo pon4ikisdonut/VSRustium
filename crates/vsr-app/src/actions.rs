@@ -503,9 +503,42 @@ pub fn execute_command(state: &mut VsrAppState, ctx: &Context, command_id: &str)
                 doc.move_lines_down();
             }
         }
-        "editor.action.copyLinesDownAction" => {
+        "editor.action.copyLinesUpAction" | "editor.action.copyLinesDownAction" => {
             if let Some(doc) = state.active_doc_mut() {
-                doc.duplicate_lines_down();
+                if command_id == "editor.action.copyLinesUpAction" {
+                    doc.duplicate_lines_up();
+                } else {
+                    doc.duplicate_lines_down();
+                }
+                state.reveal_target = Some((doc.id, doc.version, doc.cursor_position()));
+            }
+        }
+        "editor.action.insertCursorAbove"
+        | "editor.action.insertCursorBelow"
+        | "editor.action.insertCursorAtEndOfEachLineSelected" => {
+            let Some(doc) = state.active_doc_mut() else { return };
+            let above = command_id == "editor.action.insertCursorAbove";
+            let result = if command_id == "editor.action.insertCursorAtEndOfEachLineSelected" {
+                doc.add_cursors_to_line_ends()
+            } else {
+                doc.add_vertical_cursors(above)
+            };
+            match result {
+                Ok(true) => {
+                    let cursor = if above {
+                        doc.primary_cursor()
+                    } else {
+                        doc.cursors.last().copied().unwrap_or_default()
+                    };
+                    state.reveal_target =
+                        Some((doc.id, doc.version, cursor.head_position(&doc.buffer)));
+                    state.cursor_blink_epoch = std::time::Instant::now();
+                    state.invalidate_snippet_session();
+                    state.completion_popup.open = false;
+                    ctx.request_repaint();
+                }
+                Ok(false) => {}
+                Err(error) => state.toast(vsr_core::NotificationLevel::Info, error.to_string()),
             }
         }
         "editor.action.revealDefinition" => state.request_definition(false),

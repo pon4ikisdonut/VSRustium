@@ -76,6 +76,30 @@ macro_rules! cmd {
     };
 }
 
+/// Linux desktops often reserve Ctrl+Alt+Arrow. Keep the menu, palette
+/// and keyboard matcher in sync when switching the two pairs of defaults.
+pub mod selection_keys {
+    pub const ABOVE: &str = if cfg!(target_os = "linux") {
+        "Shift+Alt+Up"
+    } else if cfg!(target_os = "macos") {
+        "Cmd+Alt+Up"
+    } else {
+        "Ctrl+Alt+Up"
+    };
+    pub const BELOW: &str = if cfg!(target_os = "linux") {
+        "Shift+Alt+Down"
+    } else if cfg!(target_os = "macos") {
+        "Cmd+Alt+Down"
+    } else {
+        "Ctrl+Alt+Down"
+    };
+    pub const COPY_UP: &str =
+        if cfg!(target_os = "linux") { "Ctrl+Shift+Alt+Up" } else { "Shift+Alt+Up" };
+    pub const COPY_DOWN: &str =
+        if cfg!(target_os = "linux") { "Ctrl+Shift+Alt+Down" } else { "Shift+Alt+Down" };
+    pub const ENDS: &str = "Shift+Alt+I";
+}
+
 /// Returns the built-in VS Code-compatible command registry.
 #[must_use]
 pub fn builtin_commands() -> Vec<CommandDescriptor> {
@@ -361,7 +385,36 @@ pub fn builtin_commands() -> Vec<CommandDescriptor> {
         cmd!("editor.action.toggleMinimap", "Toggle Minimap", Some("View"), None),
         cmd!("editor.action.moveLinesUpAction", "Move Line Up", None, Some("Alt+Up")),
         cmd!("editor.action.moveLinesDownAction", "Move Line Down", None, Some("Alt+Down")),
-        cmd!("editor.action.copyLinesDownAction", "Copy Line Down", None, Some("Shift+Alt+Down")),
+        cmd!(
+            "editor.action.copyLinesUpAction",
+            "Copy Line Up",
+            None,
+            Some(selection_keys::COPY_UP)
+        ),
+        cmd!(
+            "editor.action.copyLinesDownAction",
+            "Copy Line Down",
+            None,
+            Some(selection_keys::COPY_DOWN)
+        ),
+        cmd!(
+            "editor.action.insertCursorAbove",
+            "Add Cursor Above",
+            Some("Selection"),
+            Some(selection_keys::ABOVE)
+        ),
+        cmd!(
+            "editor.action.insertCursorBelow",
+            "Add Cursor Below",
+            Some("Selection"),
+            Some(selection_keys::BELOW)
+        ),
+        cmd!(
+            "editor.action.insertCursorAtEndOfEachLineSelected",
+            "Add Cursors to Line Ends",
+            Some("Selection"),
+            Some(selection_keys::ENDS)
+        ),
         cmd!("editor.action.revealDefinition", "Go to Definition", Some("Go"), Some("F12")),
         cmd!("editor.action.peekDefinition", "Peek Definition", Some("Go"), Some("Alt+F12")),
         cmd!("testing.runCurrentFile", "Run Tests in Current File", Some("Testing"), None),

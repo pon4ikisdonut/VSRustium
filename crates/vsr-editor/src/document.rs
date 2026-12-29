@@ -3,6 +3,7 @@
 
 pub(crate) mod breakpoints;
 mod line_actions;
+mod multiselect;
 use breakpoints::RowChange;
 pub use breakpoints::{Breakpoint, Breakpoints};
 pub use line_actions::LineAction;
@@ -17,7 +18,7 @@ use vsr_core::{Diagnostic, DocumentId, LanguageId, LineEnding, Position, Range, 
 use crate::brackets::{find_matching_bracket, BracketMatch};
 use crate::buffer::{append_normalized, normalize_line_endings, TextBuffer};
 use crate::cursor::{
-    auto_close_pair, build_dedent_ops, build_delete_lines_ops, build_duplicate_lines_down_ops,
+    auto_close_pair, build_dedent_ops, build_delete_lines_ops, build_duplicate_lines_ops,
     build_indent_ops, build_join_lines_ops, build_line_comment_ops, build_move_lines_down_ops,
     build_move_lines_up_ops, build_toggle_block_comment_ops, build_transform_case_ops,
     comment_prefix_for_language, is_closing_delim, line_leading_indent, next_word_boundary,
@@ -821,12 +822,32 @@ impl EditorDocument {
         self.apply_with_rows(ops, cursors, EditGroup::Command, Some(changes));
     }
 
-    /// Duplicates selected lines immediately below.
+    /// Copies selected lines above the originals, keeping selections on the copies.
+    pub fn duplicate_lines_up(&mut self) {
+        self.duplicate_lines(true);
+    }
+
+    /// Copies selected lines below the originals, moving selections to the copies.
     pub fn duplicate_lines_down(&mut self) {
-        let (ops, new_cursors) = build_duplicate_lines_down_ops(&self.buffer, &self.cursors);
-        if !ops.is_empty() {
-            self.apply_ops(ops, new_cursors, EditGroup::Command);
-        }
+        self.duplicate_lines(false);
+    }
+
+    fn duplicate_lines(&mut self, up: bool) {
+        let ranges = selected_line_ranges(&self.buffer, &self.cursors);
+        let (ops, cursors) = build_duplicate_lines_ops(&self.buffer, &self.cursors, &ranges, up);
+        // A copy must not inherit the original's breakpoint. On an empty
+        // final row, both directions insert at exactly the same character.
+        let changes = ranges
+            .into_iter()
+            .rev()
+            .map(|(first, last)| RowChange::Shift {
+                at: if up { first } else { last + 1 },
+                count: last - first + 1,
+                insert: true,
+                hidden: Vec::new(),
+            })
+            .collect();
+        self.apply_with_rows(ops, cursors, EditGroup::Command, Some(changes));
     }
 
     /// Deletes all lines covered by the active cursor(s) (`Ctrl+Shift+K`).

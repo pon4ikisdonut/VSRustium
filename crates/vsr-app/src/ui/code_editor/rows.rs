@@ -183,8 +183,13 @@ fn unfold_target(ui: &Ui, pane: Id, doc: &mut EditorDocument, folds: &[FoldRange
     if doc.version != version || doc.cursor_position() != target {
         return false;
     }
+    // A keyboard command can add several carets in one frame. Do not let
+    // hidden secondaries silently edit a collapsed block. The document
+    // keeps non-overlapping selections in source order.
+    let rows: Vec<_> = doc.cursors.iter().map(|c| doc.buffer.char_to_line(c.head)).collect();
     doc.folded_lines.retain(|&line| {
-        line >= target.line || fold_at(folds, line).is_none_or(|end| end < target.line)
+        let index = rows.partition_point(|&row| row <= line);
+        rows.get(index).is_none_or(|&target| fold_at(folds, line).is_none_or(|end| end < target))
     });
     true
 }
@@ -315,8 +320,17 @@ impl WrappedOrigin {
 /// A wrapped line can occupy many screens. On a jump, find its row boundary
 /// once and keep that same origin for painting and pointer hit testing.
 pub(super) fn reveal_wrapped(ui: &Ui, pane: Id, doc: &mut EditorDocument, geometry: Geometry) {
+    reveal_wrapped_at(ui, pane, doc, geometry, doc.cursor_position());
+}
+
+pub(super) fn reveal_wrapped_at(
+    ui: &Ui,
+    pane: Id,
+    doc: &mut EditorDocument,
+    geometry: Geometry,
+    pos: vsr_core::Position,
+) {
     let start = wrapped_start(ui, pane, doc, geometry);
-    let pos = doc.cursor_position();
     let tab = doc.tab_size.max(1);
     let page = geometry.page_rows();
     let cols = geometry.wrap_cols;

@@ -5,6 +5,8 @@ use egui::{
     Rect, RichText, Sense, Stroke, StrokeKind, Ui, ViewportCommand,
 };
 
+use vsr_core::command::selection_keys;
+
 use crate::actions::execute_command;
 use crate::app::zen;
 use crate::state::navigation::{BACK, FORWARD};
@@ -124,10 +126,22 @@ const MENUS: &[(&str, Key, &[Item])] = &[
             Command("Select Line", "editor.action.selectLine", "Ctrl+L"),
             Command("Select to Bracket", "editor.action.selectToBracket", ""),
             Separator,
-            Command("Copy Line Down", "editor.action.copyLinesDownAction", "Shift+Alt+Down"),
+            Command("Copy Line Up", "editor.action.copyLinesUpAction", selection_keys::COPY_UP),
+            Command(
+                "Copy Line Down",
+                "editor.action.copyLinesDownAction",
+                selection_keys::COPY_DOWN,
+            ),
             Command("Move Line Up", "editor.action.moveLinesUpAction", "Alt+Up"),
             Command("Move Line Down", "editor.action.moveLinesDownAction", "Alt+Down"),
             Separator,
+            Command("Add Cursor Above", "editor.action.insertCursorAbove", selection_keys::ABOVE),
+            Command("Add Cursor Below", "editor.action.insertCursorBelow", selection_keys::BELOW),
+            Command(
+                "Add Cursors to Line Ends",
+                "editor.action.insertCursorAtEndOfEachLineSelected",
+                selection_keys::ENDS,
+            ),
             Command("Add Next Occurrence", "editor.action.addSelectionToNextFindMatch", "Ctrl+D"),
         ],
     ),

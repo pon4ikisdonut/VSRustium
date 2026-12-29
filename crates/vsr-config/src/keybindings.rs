@@ -174,6 +174,7 @@ impl KeybindingMatcher {
     /// Returns the default VS Code-compatible keybindings for VSRustium.
     #[must_use]
     pub fn with_defaults() -> Self {
+        use vsr_core::command::selection_keys;
         let debug_stopped = Some("debugState == 'stopped' && !terminalFocus && !overlayVisible");
         let files_search = Some("!terminalFocus && !debugConsoleFocus && !overlayVisible");
         let switch_editor =
@@ -275,7 +276,23 @@ impl KeybindingMatcher {
             ("ctrl+k ctrl+j", "editor.unfoldAll", Some("editorTextFocus")),
             ("alt+up", "editor.action.moveLinesUpAction", Some("editorTextFocus")),
             ("alt+down", "editor.action.moveLinesDownAction", Some("editorTextFocus")),
-            ("shift+alt+down", "editor.action.copyLinesDownAction", Some("editorTextFocus")),
+            (selection_keys::COPY_UP, "editor.action.copyLinesUpAction", Some("editorTextFocus")),
+            (
+                selection_keys::COPY_DOWN,
+                "editor.action.copyLinesDownAction",
+                Some("editorTextFocus"),
+            ),
+            (selection_keys::ABOVE, "editor.action.insertCursorAbove", Some("editorTextFocus")),
+            (selection_keys::BELOW, "editor.action.insertCursorBelow", Some("editorTextFocus")),
+            (
+                selection_keys::ENDS,
+                "editor.action.insertCursorAtEndOfEachLineSelected",
+                Some("editorTextFocus"),
+            ),
+            #[cfg(target_os = "linux")]
+            ("ctrl+shift+up", "editor.action.insertCursorAbove", Some("editorTextFocus")),
+            #[cfg(target_os = "linux")]
+            ("ctrl+shift+down", "editor.action.insertCursorBelow", Some("editorTextFocus")),
             ("ctrl+enter", "editor.action.insertLineAfter", Some("editorTextFocus")),
             ("ctrl+shift+enter", "editor.action.insertLineBefore", Some("editorTextFocus")),
             ("ctrl+d", "editor.action.addSelectionToNextFindMatch", Some("editorTextFocus")),
