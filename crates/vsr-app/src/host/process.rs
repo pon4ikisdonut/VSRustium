@@ -27,6 +27,8 @@ const BRIDGE: &str = concat!(
     "\n",
     include_str!("trees.cjs"),
     "\n",
+    include_str!("editor/snippet.cjs"),
+    "\n",
     include_str!("../extension_host.cjs")
 );
 
@@ -40,16 +42,21 @@ enum Outbound {
 #[derive(Debug)]
 pub(super) enum Answer {
     Shown(bool),
+    Inserted(super::editor::Inserted),
     Index(Option<usize>),
     Indices(Option<Vec<usize>>),
     Value(Option<String>),
 }
 
 impl Answer {
-    fn cancelled(&self) -> bool {
+    fn terminal(&self) -> bool {
         matches!(
             self,
-            Self::Shown(false) | Self::Index(None) | Self::Indices(None) | Self::Value(None)
+            Self::Shown(false)
+                | Self::Inserted(_)
+                | Self::Index(None)
+                | Self::Indices(None)
+                | Self::Value(None)
         )
     }
 }
@@ -188,8 +195,11 @@ fn write_requests(mut writer: impl Write, requests: Receiver<Outbound>) -> Resul
             }
             Outbound::Choice { seq: target, pick, answer } => {
                 ensure!(target == seq && choice == Some(pick), "Stale extension dialog answer");
-                choice = (!answer.cancelled() && pick < 4).then_some(pick + 1);
+                choice = (!answer.terminal() && pick < 4).then_some(pick + 1);
                 let answer = match answer {
+                    Answer::Inserted(inserted) => {
+                        serde_json::json!({"seq":seq,"pick":pick,"inserted":inserted})
+                    }
                     Answer::Shown(shown) => {
                         serde_json::json!({"seq":seq,"pick":pick,"shown":shown})
                     }

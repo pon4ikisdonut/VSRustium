@@ -6,7 +6,9 @@ use serde::de::{self, Deserialize, Deserializer, SeqAccess, Visitor};
 use vsr_editor::{normalize_line_endings, EditGroup, EditOp, EditorDocument, TextBuffer};
 
 mod show;
+mod snippet;
 pub(super) use show::Show;
+pub(super) use snippet::Inserted;
 
 pub(super) const LIMIT: usize = 512;
 

@@ -192,11 +192,16 @@ function commandPicker(seq) {
     number++;
     let resolve;
     const done = new Promise(finish => { resolve = finish; });
-    pending = {resolve, done, count, many:pick.many === true, navigation};
+    pending = {resolve, done, count, many:pick.many === true, navigation,
+      snippet:navigation && pick.snippet !== undefined};
     send(line);
     return done;
   }
   return {
+    async insert(request) {
+      if (closed) return false;
+      return ask({...request, id:number + 1}, 0, true);
+    },
     async reveal(request) {
       if (!await ask({...request, id:number + 1}, 0, true)) {
         calls.getStore().canEdit = false;
@@ -292,11 +297,12 @@ function commandPicker(seq) {
     answer(reply) {
       if (!pending || reply?.seq !== seq || reply.pick !== number) return;
       if (pending.navigation) {
-        if (typeof reply.shown !== 'boolean') return;
-        if (!reply.shown) closed = true;
+        const answer = pending.snippet ? (reply.inserted ?? reply.shown) : reply.shown;
+        if (pending.snippet ? answer !== false && !answer?.selection : typeof answer !== 'boolean') return;
+        if (pending.snippet || !answer) closed = true;
         const {resolve} = pending;
         pending = undefined;
-        resolve(reply.shown);
+        resolve(answer);
         return;
       }
       const result = pending.many ? reply.indices : pending.count ? reply.index : reply.value;
@@ -320,7 +326,7 @@ function commandPicker(seq) {
   };
 }
 const api = {
-  Position, Range, Selection, Uri, EndOfLine, Disposable,
+  Position, Range, Selection, Uri, EndOfLine, Disposable, SnippetString,
   window: {
     get activeTextEditor() { return calls.getStore()?.editor; },
     showTextDocument,
@@ -395,15 +401,18 @@ function wordPattern(regex) {
 // Identity is scoped to the current command. No path, URL, or editor ID
 // supplied by the extension is ever used to find an editor.
 const showTargets = new WeakMap();
+function currentDocument(editor, {document, uri, path, version}) {
+  return editor.document === document && document.uri === uri &&
+    document.fileName === path && document.version === version &&
+    uri.scheme === 'file' && uri.fsPath === path && uri.path === path &&
+    !uri.authority && !uri.query && !uri.fragment;
+}
 async function showTextDocument(target, options, preserveFocus) {
   const call = calls.getStore(), editor = call?.editor, bound = showTargets.get(editor);
   if (!call?.canEdit || !call.picker || !call.configuration || !bound)
     throw Error('showTextDocument requires a local file in an active command');
-  const {document, uri, path, version, dirty, offset, exact} = bound;
-  if ((target !== document && target !== uri) || editor.document !== document ||
-      document.uri !== uri || document.fileName !== path || document.version !== version ||
-      uri.scheme !== 'file' || uri.fsPath !== path || uri.path !== path ||
-      uri.authority || uri.query || uri.fragment)
+  const {document, uri, version, dirty, offset, exact} = bound;
+  if ((target !== document && target !== uri) || !currentDocument(editor, bound))
     throw Error('Expected the current document or its original URI');
   if (options !== undefined) {
     if (!options || typeof options !== 'object' ||
@@ -559,7 +568,7 @@ function snapshot(doc) {
     }
   };
   const editor = {
-    selection:selections[0], selections, document,
+    selection:selections[0], selections, document, insertSnippet,
     async edit(fn) {
       const call = calls.getStore();
       if (!call?.canEdit || call.editor !== this || call.showing) return false;
@@ -621,6 +630,14 @@ function snapshot(doc) {
   if (command && doc.path) {
     showTargets.set(editor, {
       document, uri:document.uri, path:doc.path, version:doc.version, dirty:document.isDirty, exact,
+      applied({start, end, text:inserted, selection, version, dirty}) {
+        const next = snapshot({...doc, version, dirty, selections:[selection],
+          text:text.slice(0, start) + inserted + text.slice(end)});
+        Object.assign(document, next.document, {uri:document.uri});
+        editor.selection = next.selection;
+        editor.selections = next.selections;
+        showTargets.delete(editor);
+      },
       offset({line, character}) {
         if (!Number.isSafeInteger(line) || !Number.isSafeInteger(character) ||
             line < 0 || line >= starts.length || character < 0 || character > lineEnd(line) - starts[line])

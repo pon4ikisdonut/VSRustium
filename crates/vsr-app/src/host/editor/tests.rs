@@ -8,6 +8,8 @@ use serde_json::json;
 use std::{fs, path::Path};
 use vsr_editor::Cursor;
 
+mod snippets;
+
 const INPUT: &str = "🚀aß\r\nx日y\n🦀Z\r\n";
 
 fn example(root: &Path) -> Result<VsrAppState> {

@@ -18,6 +18,7 @@ pub(in crate::host) struct Show {
     dirty: bool,
     selection: Option<(usize, usize)>,
     preserve_focus: bool,
+    snippet: Option<String>,
 }
 
 impl Show {
@@ -34,21 +35,23 @@ impl Show {
             "Stale editor request"
         );
         command.count = self.id;
-        let shown = self.apply(state, ctx).is_ok();
-        if !shown {
-            // A caught rejection must not authorize later edits against this snapshot.
+        let answer = self.apply(state, ctx).unwrap_or(Answer::Shown(false));
+        if !matches!(answer, Answer::Shown(true)) {
+            // A snippet commits immediately. A second edit or dialog must
+            // never reuse the previous snapshot, even after a caught failure.
             state.host.picker.as_mut().unwrap().cancelled = true;
         }
-        state.host.process.as_ref().ok_or_else(|| anyhow!("Extension stopped"))?.choose(
-            seq,
-            self.id,
-            Answer::Shown(shown),
-        )?;
+        state
+            .host
+            .process
+            .as_ref()
+            .ok_or_else(|| anyhow!("Extension stopped"))?
+            .choose(seq, self.id, answer)?;
         ctx.request_repaint();
         Ok(())
     }
 
-    fn apply(&self, state: &mut VsrAppState, ctx: &egui::Context) -> Result<()> {
+    fn apply(&self, state: &mut VsrAppState, ctx: &egui::Context) -> Result<Answer> {
         ensure!(
             state.host.workspace.as_ref().is_some_and(|scope| scope.matches(state))
                 && state.host.source.is_some()
@@ -67,27 +70,34 @@ impl Show {
                 && !ctx.memory(|m| m.any_popup_open()),
             "Extension editor context changed"
         );
-        let doc = state.active_doc_mut().ok_or_else(|| anyhow!("No active editor"))?;
+        let doc = state.active_doc().ok_or_else(|| anyhow!("No active editor"))?;
         ensure!(
             doc.path.as_ref().is_some_and(|path| path.is_absolute())
                 && doc.version == self.version
                 && doc.is_dirty() == self.dirty,
             "Stale or non-file editor"
         );
-        if let Some((a, b)) = self.selection {
+        let range = if let Some((a, b)) = self.selection {
             ensure!(a <= b, "Reversed extension range");
-            let start = scalar(&doc.buffer, a)?;
-            let end = scalar(&doc.buffer, b)?;
+            Some((scalar(&doc.buffer, a)?, scalar(&doc.buffer, b)?))
+        } else {
+            None
+        };
+        let mut answer = Answer::Shown(true);
+        if let Some(body) = &self.snippet {
+            ensure!(!self.preserve_focus, "Snippet insertion requires editor focus");
+            answer = Answer::Inserted(super::snippet::insert(state, body, range)?);
+        } else if let Some((start, end)) = range {
+            let doc = state.active_doc_mut().unwrap();
             doc.cursors = vec![Cursor::selection(start, end)];
             doc.history.break_coalesce();
-        }
-        state.reveal_target = Some((doc.id, doc.version, doc.cursor_position()));
-        if self.selection.is_some() {
             state.invalidate_snippet_session();
             // Further dialogs and the final edit now belong to this selection.
             let target = EditTarget::capture(state);
             state.host.pending.as_mut().unwrap().target = target;
         }
+        let doc = state.active_doc().unwrap();
+        state.reveal_target = Some((doc.id, doc.version, doc.cursor_position()));
         if !self.preserve_focus {
             ctx.memory_mut(|m| m.stop_text_input());
             state.editor_focused = true;
@@ -95,7 +105,7 @@ impl Show {
             state.debug_console_focused = false;
         }
         state.cursor_blink_epoch = std::time::Instant::now();
-        Ok(())
+        Ok(answer)
     }
 }
 
@@ -123,8 +133,14 @@ mod tests {
         state.host.source = Some(tmp.path().to_owned());
         state.host.command_settings = configuration::snapshot(&state);
         state.host.pending = Some(pending);
-        let mut request =
-            Show { id: 1, version, dirty: false, selection: None, preserve_focus: true };
+        let mut request = Show {
+            id: 1,
+            version,
+            dirty: false,
+            selection: None,
+            preserve_focus: true,
+            snippet: None,
+        };
         for invalid in [(0, 2), (0, 4), (0, 9), (3, 1)] {
             request.selection = Some(invalid);
             assert!(request.apply(&mut state, &ctx).is_err());

@@ -174,7 +174,15 @@ fn try_expand_for_document(
     ctx: &SnippetContext,
     ending: LineEnding,
 ) -> Option<SnippetExpansion> {
-    let body = normalize_line_endings(&snippet.body.as_text(), ending);
+    expand_body(&snippet.body.as_text(), ctx, ending)
+}
+
+pub(crate) fn expand_body(
+    body: &str,
+    ctx: &SnippetContext,
+    ending: LineEnding,
+) -> Option<SnippetExpansion> {
+    let body = normalize_line_endings(body, ending);
     let ctx = normalize_context(ctx, ending);
     let expanded = try_expand_snippet(&body, &ctx)?;
     let tabstops = expanded
@@ -224,6 +232,18 @@ pub fn apply_expansion(
     }
 
     let expansion = try_expand_for_document(&matched.snippet, ctx, doc.buffer.line_ending())?;
+    apply_prepared(doc, tab_id, start, old_text, expansion)
+}
+
+/// Commit a checked replacement using the same final stop and linked-edit
+/// session for a typed prefix and for an explicit editor command.
+pub(crate) fn apply_prepared(
+    doc: &mut EditorDocument,
+    tab_id: u64,
+    start: usize,
+    old_text: String,
+    expansion: SnippetExpansion,
+) -> Option<SnippetSession> {
     let text_len = expansion.text.chars().count();
     let insertion_end = start.checked_add(text_len)?;
     let mut tabstops: Vec<SnippetTabstop> = expansion

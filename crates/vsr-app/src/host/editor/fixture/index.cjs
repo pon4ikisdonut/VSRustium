@@ -4,6 +4,62 @@ const assert = require('node:assert/strict');
 exports.activate = async () => {
   const active = v.window.activeTextEditor;
   if (active) assert.equal(active.selections.length, 1);
+  if (active) assert.equal(await active.insertSnippet(new v.SnippetString('wrong')), false);
+  const report = ok => v.window.showInformationMessage(ok ? 'Inserted' : 'Not inserted');
+  v.commands.registerCommand('selection.snippet', async () => {
+    const editor = v.window.activeTextEditor;
+    const doc = editor.document, uri = doc.uri;
+    const tag = new v.SnippetString().appendText('<').appendPlaceholder('tag')
+      .appendText('>\n').appendPlaceholder('🌙').appendText('\n</')
+      .appendTabstop(1).appendText('>').appendTabstop(0);
+    const ok = await editor.insertSnippet(tag);
+    if (ok) {
+      assert.equal(editor, v.window.activeTextEditor);
+      assert.equal(editor.document, doc);
+      assert.equal(doc.uri, uri);
+      assert.equal(doc.getText(editor.selection), 'tag');
+    }
+    assert.equal(await editor.edit(b => b.insert(new v.Position(0, 0), 'wrong')), false);
+    report(ok);
+  });
+  v.commands.registerCommand('selection.snippetRange', async () => {
+    const editor = v.window.activeTextEditor;
+    const literal = new v.SnippetString().appendText('$CLIPBOARD } \\');
+    report(await editor.insertSnippet(literal, new v.Range(0, 2, 0, 4), {keepWhitespace:true}));
+  });
+  v.commands.registerCommand('selection.snippetPosition', async () => {
+    const editor = v.window.activeTextEditor;
+    report(await editor.insertSnippet(new v.SnippetString('($0)'), new v.Position(2, 2)));
+  });
+  v.commands.registerCommand('selection.snippetAfterShow', async () => {
+    const doc = v.window.activeTextEditor.document;
+    const version = doc.version;
+    const shown = await v.window.showTextDocument(doc.uri, {selection:new v.Range(2, 0, 2, 2)});
+    assert.equal(doc.getText(shown.selection), '🦀');
+    assert(await shown.insertSnippet(new v.SnippetString('${1:🪐}-$1$0')));
+    assert.equal(doc.getText(shown.selection), '🪐');
+    assert.equal(doc.lineAt(2).text, '🪐-🪐Z');
+    assert.equal(shown.selection, shown.selections[0]);
+    assert.equal(shown.selection.active.character, 2);
+    assert.equal(shown.selection.active.line, 2);
+    assert(doc.version > version && doc.isDirty);
+    assert.equal(await shown.insertSnippet(new v.SnippetString('wrong')), false);
+    await assert.rejects(v.window.showTextDocument(doc), /active command/);
+    report(true);
+  });
+  v.commands.registerCommand('selection.snippetReject', async () => {
+    const editor = v.window.activeTextEditor;
+    const snippet = new v.SnippetString('wrong');
+    assert.equal(await active.insertSnippet(snippet), false);
+    assert.throws(() => snippet.appendPlaceholder(() => 'wrong'), /text/);
+    await assert.rejects(editor.insertSnippet(snippet, [editor.selection]), /one Position/);
+    await assert.rejects(editor.insertSnippet(snippet, new v.Position(0, 1)), /UTF-16/);
+    await assert.rejects(editor.insertSnippet(snippet, new v.Range(2, 1, 2, 2)), /UTF-16/);
+    await assert.rejects(editor.insertSnippet(new v.SnippetString('x'.repeat(8193))), /8192/);
+    await assert.rejects(editor.insertSnippet(snippet, undefined, {undoStopBefore:false}), /undo/);
+    await assert.rejects(editor.insertSnippet(new v.SnippetString('\ud800')), /valid/);
+    report(await editor.insertSnippet(new v.SnippetString('prefix $CLIPBOARD')));
+  });
   const show = v.window.showTextDocument;
   await assert.rejects(show(active?.document), /active command/);
   v.commands.registerCommand('selection.show', async () => {
