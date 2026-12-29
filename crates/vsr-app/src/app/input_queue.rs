@@ -13,9 +13,54 @@ mod tests;
 pub(super) struct OrderedInput {
     pending: VecDeque<(Event, Modifiers)>,
     deferred_close: bool,
+    saw_v_press: bool,
 }
 
 impl OrderedInput {
+    // With no clipboard text egui-winit 0.31 can swallow Ctrl+Shift+V
+    // entirely except for the release. Observe every delivered batch before
+    // modal and text-field handling: a Paste in another widget still owns
+    // its release, even if the widget has lost focus in the meantime.
+    pub(super) fn unpaired_preview_release(&mut self, ctx: &Context) -> Option<usize> {
+        ctx.input(|input| {
+            let mut candidate = None;
+            let mut isolated = input.focused && !input.viewport().close_requested();
+            for (index, event) in input.events.iter().enumerate() {
+                match event {
+                    Event::Key { key: Key::V, pressed: true, .. } | Event::Paste(_) => {
+                        self.saw_v_press = true;
+                        isolated = false;
+                    }
+                    Event::Key { key: Key::V, pressed: false, modifiers, repeat, .. } => {
+                        let paired = std::mem::take(&mut self.saw_v_press);
+                        if !paired
+                            && !repeat
+                            && modifiers.ctrl
+                            && !modifiers.mac_cmd
+                            && super::shifted_clipboard(*modifiers)
+                            && candidate.is_none()
+                        {
+                            candidate = Some(index);
+                        } else {
+                            isolated = false;
+                        }
+                    }
+                    // A click or another edit in the same frame can still
+                    // change the active document or its focus. Do not guess.
+                    Event::Key { pressed: true, .. }
+                    | Event::WindowFocused(_)
+                    | Event::PointerButton { .. }
+                    | Event::Text(_)
+                    | Event::Ime(_)
+                    | Event::Copy
+                    | Event::Cut => isolated = false,
+                    _ => {}
+                }
+            }
+            candidate.filter(|_| isolated)
+        })
+    }
+
     pub(super) fn prepare(&mut self, input: &mut RawInput, bindings: &KeybindingMatcher) {
         if self.pending.is_empty() && input.events.len() < 2 {
             return;

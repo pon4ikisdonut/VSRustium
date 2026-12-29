@@ -154,6 +154,7 @@ impl VsrApp {
     }
 
     fn handle_global_shortcuts(&mut self, ctx: &Context) {
+        let preview_release = self.input.unpaired_preview_release(ctx);
         if modal_input_active(&self.state, ctx) || crate::keybindings::capture(&self.state, ctx) {
             self.pending_chords.clear();
             self.pending_chord_since = None;
@@ -177,6 +178,36 @@ impl VsrApp {
             // The previous shortcut in this batch may have opened a dialog.
             if self.state.overlay != Overlay::None || self.state.lsp_picker_open() {
                 break;
+            }
+            // Only recover the Markdown preview shortcut. A release must
+            // never run a different binding, start a chord or emulate Paste.
+            if preview_release == Some(index) {
+                let Event::Key { key: Key::V, pressed: false, modifiers, .. } = event else {
+                    continue;
+                };
+                if !self.pending_chords.is_empty()
+                    || self.state.dragged_tab_id.is_some()
+                    || editing_text_field(ctx)
+                    || self
+                        .state
+                        .active_doc()
+                        .is_none_or(|doc| doc.language != vsr_core::LanguageId::Markdown)
+                {
+                    continue;
+                }
+                let context = context_keys(&self.state);
+                let key = key_event_spec(Key::V, *modifiers);
+                if context.is_truthy("editorTextFocus")
+                    && self
+                        .state
+                        .keybindings
+                        .match_chords_with_context(&[key], &context)
+                        .is_some_and(|command| command.as_str() == "markdown.showPreview")
+                {
+                    execute_command(&mut self.state, ctx, "markdown.showPreview");
+                    consumed[index] = true;
+                }
+                continue;
             }
             let (key, modifiers) = match event {
                 Event::Key { key, pressed: true, modifiers, .. } => (*key, *modifiers),

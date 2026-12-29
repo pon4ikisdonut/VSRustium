@@ -75,6 +75,146 @@ fn shifted_command() -> egui::Modifiers {
     egui::Modifiers { ctrl: true, command: true, shift: true, ..Default::default() }
 }
 
+fn shifted_v(pressed: bool) -> Event {
+    Event::Key {
+        key: Key::V,
+        physical_key: Some(Key::V),
+        pressed,
+        repeat: false,
+        modifiers: shifted_command(),
+    }
+}
+
+fn markdown_app(root: &Path) -> anyhow::Result<(VsrApp, Context)> {
+    let (mut app, ctx) = editing_app(root)?;
+    let path = root.join("notes.md");
+    std::fs::write(&path, "# Notes")?;
+    app.state.open_file(&path).expect("Markdown editor");
+    Ok((app, ctx))
+}
+
+#[test]
+fn markdown_release_opens_preview_only_for_an_unpaired_native_shortcut() -> anyhow::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let (mut app, ctx) = markdown_app(dir.path())?;
+    let none = egui::Modifiers::NONE;
+    let shifted = shifted_command();
+    // V was released before the other keys. By the time the frame is
+    // delivered the modifiers on RawInput can already have been cleared.
+    assert!(dispatch_frame(&mut app, &ctx, none, vec![shifted_v(false)]).is_empty());
+    assert_eq!(app.state.overlay, Overlay::MarkdownPreview);
+    app.state.overlay = Overlay::None;
+    for mods in [
+        none,
+        egui::Modifiers { shift: false, ..shifted },
+        egui::Modifiers { alt: true, ..shifted },
+        egui::Modifiers { ctrl: false, mac_cmd: true, ..shifted },
+    ] {
+        let mut release = shifted_v(false);
+        if let Event::Key { modifiers, .. } = &mut release {
+            *modifiers = mods;
+        }
+        assert_eq!(dispatch_frame(&mut app, &ctx, shifted, vec![release.clone()]), [release]);
+    }
+    let batch = vec![Event::Text("next".into()), shifted_v(false)];
+    assert_eq!(dispatch_frame(&mut app, &ctx, shifted, batch.clone()), batch);
+    assert_eq!(app.state.overlay, Overlay::None);
+    assert_eq!(app.state.active_doc().unwrap().buffer.text(), "# Notes");
+    Ok(())
+}
+
+#[test]
+fn markdown_release_cannot_reopen_after_paste_or_key_in_a_split_batch() -> anyhow::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let (mut app, ctx) = markdown_app(dir.path())?;
+    let none = egui::Modifiers::NONE;
+    for event in [Event::Paste("payload".into()), shifted_v(true)] {
+        let batch = vec![event, shifted_v(false)];
+        assert!(dispatch_frame(&mut app, &ctx, none, batch).is_empty());
+        assert_eq!(app.state.overlay, Overlay::MarkdownPreview);
+        // A popup can close between the native press and its queued release.
+        app.state.overlay = Overlay::None;
+        assert_eq!(dispatch_frame(&mut app, &ctx, none, vec![]), [shifted_v(false)]);
+        assert_eq!(app.state.overlay, Overlay::None);
+    }
+    let plain = egui::Modifiers { shift: false, ..shifted_command() };
+    let paste = Event::Paste("ordinary Ctrl+V".into());
+    assert_eq!(dispatch_frame(&mut app, &ctx, plain, vec![paste.clone()]), [paste]);
+    dispatch_frame(&mut app, &ctx, none, vec![]);
+    // Pressing Shift while holding V cannot convert that paste into a preview.
+    dispatch_frame(&mut app, &ctx, none, vec![shifted_v(false)]);
+    assert_eq!(app.state.overlay, Overlay::None);
+    dispatch_frame(&mut app, &ctx, none, vec![shifted_v(false)]);
+    assert_eq!(app.state.overlay, Overlay::MarkdownPreview);
+    Ok(())
+}
+
+#[test]
+fn markdown_release_respects_widget_focus_modal_and_document_changes() -> anyhow::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let (mut app, ctx) = markdown_app(dir.path())?;
+    let release = |app: &mut VsrApp| {
+        let overlay = app.state.overlay.clone();
+        let remaining = dispatch_frame(app, &ctx, shifted_command(), vec![shifted_v(false)]);
+        assert_eq!(remaining, [shifted_v(false)]);
+        assert_eq!(app.state.overlay, overlay);
+    };
+    app.state.find_bar.open = true;
+    release(&mut app);
+    app.state.find_bar.open = false;
+    app.state.terminal_focused = true;
+    release(&mut app);
+    app.state.terminal_focused = false;
+    app.state.overlay = Overlay::ConfirmQuit;
+    release(&mut app);
+    let paste = Event::Paste("modal input".into());
+    assert_eq!(dispatch_frame(&mut app, &ctx, shifted_command(), vec![paste.clone()]), [paste]);
+    app.state.overlay = Overlay::None;
+    release(&mut app);
+    let _ = ctx.run(Default::default(), |ctx| {
+        egui::CentralPanel::default().show(ctx, |ui| {
+            ui.text_edit_singleline(&mut String::new()).request_focus();
+        });
+    });
+    assert!(crate::app::editing_text_field(&ctx));
+    release(&mut app);
+    ctx.memory_mut(|m| m.stop_text_input());
+    let path = dir.path().join("notes.txt");
+    std::fs::write(&path, "plain text")?;
+    app.state.open_file(&path).expect("plain editor");
+    release(&mut app);
+    Ok(())
+}
+
+#[test]
+fn markdown_release_never_executes_a_remap_or_interrupts_a_chord() -> anyhow::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let (mut app, ctx) = markdown_app(dir.path())?;
+    let shifted = shifted_command();
+    dispatch_frame(&mut app, &ctx, egui::Modifiers::CTRL, vec![shortcut(Key::K)]);
+    let pending = app.pending_chords.clone();
+    assert!(!pending.is_empty());
+    dispatch_frame(&mut app, &ctx, shifted, vec![shifted_v(false)]);
+    assert_eq!(app.pending_chords, pending);
+    assert_eq!(app.state.overlay, Overlay::None);
+    app.pending_chords.clear();
+    app.pending_chord_since = None;
+    let count = app.state.tabs.len();
+    app.state.keybindings.extend_from_jsonc(
+        r#"[{"key":"ctrl+shift+v","command":"workbench.action.files.newUntitledFile"}]"#,
+    )?;
+    dispatch_frame(&mut app, &ctx, shifted, vec![shifted_v(false)]);
+    assert_eq!(app.state.overlay, Overlay::None);
+    assert_eq!(app.state.tabs.len(), count);
+    app.state.keybindings.extend_from_jsonc(
+        r#"[{"key":"ctrl+shift+v","command":"-workbench.action.files.newUntitledFile"},
+            {"key":"ctrl+shift+v","command":"-markdown.showPreview"}]"#,
+    )?;
+    dispatch_frame(&mut app, &ctx, shifted, vec![shifted_v(false)]);
+    assert_eq!(app.state.overlay, Overlay::None);
+    Ok(())
+}
+
 #[test]
 fn native_shift_cut_opens_extensions_once_and_respects_user_rules() -> anyhow::Result<()> {
     use crate::state::ActivityView;
