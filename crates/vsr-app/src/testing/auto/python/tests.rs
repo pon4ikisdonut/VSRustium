@@ -172,6 +172,43 @@ fn visible_python_preview_opens_lines_refuses_stale_clicks_and_preserves_runtime
 }
 
 #[test]
+fn background_preview_never_shifts_the_debug_controls_or_claims_their_cancel_button() {
+    let temp = tempfile::tempdir().unwrap();
+    let (ctx, mut app, stored) = setup(temp.path());
+    let root = app.workspace_root.clone().unwrap();
+    fs::write(root.join("test_ui.py"), FILE).unwrap();
+    let (tx, result) = oneshot::channel();
+    let cancel = Arc::new(AtomicBool::new(false));
+    {
+        let model = &mut *stored.lock().unwrap();
+        model.provider = Provider::Python;
+        let id = TestId { target: Target::Python, name: "test_ui.Case.test_one".into() };
+        model.tests.insert(id, Case::default());
+        model.tree.rebuild(model.provider, &model.tests);
+        model.auto.python.due = None;
+        model.auto.python.scan = Some(Scan { cancel: cancel.clone(), result });
+    }
+    let locate = |app: &mut VsrAppState, label: &str| {
+        let out = frame(&ctx, app, Vec::new());
+        out.shapes.iter().find_map(|s| match &s.shape {
+            egui::Shape::Text(t) if t.galley.text() == label => {
+                Some(t.visual_bounding_rect().center())
+            }
+            _ => None,
+        })
+    };
+    frame(&ctx, &mut app, Vec::new());
+    let debug = locate(&mut app, "Debug Test").unwrap();
+    assert!(locate(&mut app, "Cancel Preview").unwrap().y > debug.y);
+    assert!(locate(&mut app, "Cancel").is_none());
+    assert!(tx.send(scan(&root, Provider::Python, &cancel)).is_ok());
+    for _ in 0..3 {
+        assert_eq!(locate(&mut app, "Debug Test"), Some(debug));
+    }
+    assert!(stored.lock().unwrap().auto.python.index.is_some());
+}
+
+#[test]
 fn watcher_reloads_saved_definitions_and_switching_roots_drops_pending_work() {
     let temp = tempfile::tempdir().unwrap();
     let (ctx, mut app, stored) = setup(temp.path());

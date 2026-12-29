@@ -268,7 +268,7 @@ impl Preview {
                 self.due = Some(Instant::now());
             }
             if self.scan.is_some() {
-                if ui.small_button("Cancel").clicked() {
+                if ui.small_button("Cancel Preview").clicked() {
                     self.scan = None;
                     self.notice = Some("Preview cancelled.".into());
                 }

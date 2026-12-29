@@ -763,7 +763,10 @@ fn draw(ui: &mut Ui, state: &mut VsrAppState, model: &mut Explorer) -> bool {
     if let Some(live) = &model.live {
         live.show(ui);
     }
-    if !close {
+    // A background source scan can finish between pointer-down and
+    // pointer-up. Never let it displace a runtime test or a debug decision.
+    let preview_below = model.provider.uses_python() && !model.tests.is_empty();
+    if !close && !preview_below {
         model.auto_discovery(state, ui);
     }
     let measuring = matches!(model.pending.as_ref().map(|p| &p.action), Some(Action::Coverage(_)));
@@ -815,6 +818,9 @@ fn draw(ui: &mut Ui, state: &mut VsrAppState, model: &mut Explorer) -> bool {
                 }
             }
         }
+    }
+    if !close && preview_below {
+        model.auto_discovery(state, ui);
     }
     if let Some(source) = open {
         source.open(state);
