@@ -470,6 +470,18 @@ pub fn builtin_commands() -> Vec<CommandDescriptor> {
         cmd!("testing.reRunLastRun", "Rerun Last Run", Some("Testing"), None),
         cmd!("testing.reRunFailTests", "Rerun Failed Tests", Some("Testing"), None),
         cmd!("testing.cancelRun", "Cancel Test Run", Some("Testing"), None),
+        cmd!(
+            "testing.coverage.goToNextMissedLine",
+            "Go to Next Missed Line",
+            Some("Testing"),
+            None
+        ),
+        cmd!(
+            "testing.coverage.goToPreviousMissedLine",
+            "Go to Previous Missed Line",
+            Some("Testing"),
+            None
+        ),
         cmd!("workbench.action.tasks.runTask", "Run Task...", Some("Tasks"), None),
         cmd!("workbench.action.tasks.build", "Run Build Task", Some("Tasks"), Some("Ctrl+Shift+B")),
         cmd!("workbench.action.tasks.test", "Run Test Task", Some("Tasks"), None),

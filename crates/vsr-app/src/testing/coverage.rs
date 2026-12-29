@@ -1,8 +1,11 @@
 //! Line coverage snapshots. Imports stay read-only and independent of test execution.
+mod editor;
 mod selection;
 use super::{Source, VsrAppState};
 use crate::file_access::verify_file;
 use anyhow::{bail, ensure, Context as _, Result};
+pub(super) use editor::Stamp;
+pub(crate) use editor::{editor_coverage, visit_missed};
 use egui::{Button, Context, ScrollArea, Ui};
 pub(super) use selection::{eligible, NodeSource, Selection};
 use std::{
@@ -11,6 +14,7 @@ use std::{
     fs::{File, Metadata},
     io::Read,
     path::{Component, Path, PathBuf},
+    sync::Arc,
 };
 use tokio::sync::oneshot;
 
@@ -25,12 +29,14 @@ struct FileCoverage {
     relative: PathBuf,
     total: usize,
     missed: Vec<usize>,
+    covered: Vec<usize>,
+    stamp: Option<Stamp>,
 }
 
 #[derive(Debug)]
 pub(super) struct Report {
     name: PathBuf,
-    files: Vec<FileCoverage>,
+    files: Vec<Arc<FileCoverage>>,
     by_missed: Vec<usize>,
     by_rate: Vec<usize>,
     total: usize,
@@ -119,7 +125,7 @@ fn read(root: &Path, path: &Path, cancelled: impl Fn() -> bool) -> Result<Report
     let bytes = read_checked(&path, &before, MAX_BYTES, "LCOV report exceeds 16 MiB")?;
     let text = std::str::from_utf8(&bytes).context("Expected UTF-8 LCOV")?;
     let name = path.strip_prefix(root)?.to_owned();
-    parse(root, name, text.trim_start_matches('\u{feff}'), cancelled)
+    parse_at(root, name, text.trim_start_matches('\u{feff}'), cancelled, before.modified().ok())
 }
 
 #[derive(Default)]
@@ -183,8 +189,19 @@ pub(super) fn parse(
     text: &str,
     cancelled: impl Fn() -> bool,
 ) -> Result<Report> {
+    parse_at(root, name, text, cancelled, None)
+}
+
+fn parse_at(
+    root: &Path,
+    name: PathBuf,
+    text: &str,
+    cancelled: impl Fn() -> bool,
+    report_time: Option<std::time::SystemTime>,
+) -> Result<Report> {
     ensure!(text.len() as u64 <= MAX_BYTES, "LCOV report exceeds 16 MiB");
     let mut data = BTreeMap::new();
+    let mut stamps = BTreeMap::new();
     let mut current: Option<Record> = None;
     let (mut records, mut entries) = (0, 0);
     for (index, line) in text.lines().enumerate() {
@@ -210,10 +227,19 @@ pub(super) fn parse(
                 records += 1;
                 ensure!(records <= MAX_RECORDS, "Too many LCOV source records");
                 ensure!(!value.chars().any(char::is_control), "Invalid source path at row {row}");
-                let path = local_file(root, Path::new(value))
+                let (path, metadata) = inspect_local(root, Path::new(value))
                     .with_context(|| format!("Invalid source at row {row}"))?;
-                current =
-                    Some(Record { source: path.strip_prefix(root)?.into(), ..Record::default() });
+                let source = path.strip_prefix(root)?.to_owned();
+                let stamp = Stamp::capture(&metadata, report_time);
+                stamps
+                    .entry(source.clone())
+                    .and_modify(|previous| {
+                        if *previous != stamp {
+                            *previous = None;
+                        }
+                    })
+                    .or_insert(stamp);
+                current = Some(Record { source, ..Record::default() });
             }
             _ => {
                 if tag == "DA" {
@@ -226,12 +252,13 @@ pub(super) fn parse(
         }
     }
     ensure!(current.is_none(), "Missing end_of_record");
-    assemble(name, data)
+    assemble(name, data, stamps)
 }
 
 pub(super) fn assemble(
     name: PathBuf,
     data: BTreeMap<PathBuf, BTreeMap<usize, bool>>,
+    mut stamps: BTreeMap<PathBuf, Option<Stamp>>,
 ) -> Result<Report> {
     let mut files = Vec::new();
     let mut unmeasured = 0;
@@ -241,8 +268,17 @@ pub(super) fn assemble(
             continue;
         }
         let total = lines.len();
-        let missed = lines.into_iter().filter_map(|(n, hit)| (!hit).then_some(n)).collect();
-        files.push(FileCoverage { relative, total, missed });
+        let mut missed = Vec::new();
+        let mut covered = Vec::new();
+        for (line, hit) in lines {
+            if hit {
+                covered.push(line);
+            } else {
+                missed.push(line);
+            }
+        }
+        let stamp = stamps.remove(&relative).flatten();
+        files.push(Arc::new(FileCoverage { relative, total, missed, covered, stamp }));
     }
     ensure!(!files.is_empty(), "No line coverage data in this report");
     // Keep path order and precompute the alternative order off the UI thread.
@@ -284,6 +320,7 @@ pub(super) struct Panel {
     selected: usize,
     generated: bool,
     reveal: bool,
+    hide_gutter: bool,
 }
 
 impl Panel {
@@ -408,6 +445,10 @@ impl Panel {
                 ui.colored_label(state.palette.error_fg, error);
             }
             if let Some(report) = &self.report {
+                let mut show = !self.hide_gutter;
+                ui.checkbox(&mut show,"Show in editor")
+                    .on_hover_text("Saved files only. A long mark means covered, a short mark means missed. An imported report may describe an earlier revision.");
+                self.hide_gutter = !show;
                 if let Some(source) = report.show(ui, root, &mut self.order, &mut self.selected) {
                     match local_file(root, &source.path) {
                         Ok(path) if path == source.path => open = Some(source),

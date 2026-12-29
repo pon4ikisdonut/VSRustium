@@ -566,6 +566,7 @@ pub fn show(state: &mut VsrAppState, ui: &mut Ui, tab_idx: usize, is_primary: bo
         let bracket_match = bracket::pair(ui, &state.runtime, pane, doc);
         // Unfolded chevrons appear only on gutter hover, like the default folding controls.
         let show_folds = ui.rect_contains_pointer(gutter_rect);
+        let coverage = crate::testing::editor_coverage(state, doc, ui.ctx());
         let last_rendered_line = last;
         let mut diagnostics = std::collections::HashMap::new();
         for diag in &doc.diagnostics {
@@ -714,6 +715,24 @@ pub fn show(state: &mut VsrAppState, ui: &mut Ui, tab_idx: usize, is_primary: bo
                     3.0,
                     p.diagnostic_color(sev),
                 );
+            }
+
+            // Coverage has a separate strip between diagnostics and the
+            // leftmost digit. Do not change the click target for breakpoints.
+            if let Some(hit) = coverage.as_ref().and_then(|lines| lines.at(line_idx)) {
+                let margin = if hit { 0.0 } else { line_height * 0.23 };
+                let mark = Rect::from_min_max(
+                    pos2(editor_rect.left() + 23., y_top + margin),
+                    pos2(editor_rect.left() + 26., y_top + line_height - margin),
+                );
+                painter.rect_filled(mark, 0, if hit { p.git_added } else { p.git_deleted });
+                if pointer_pos.is_some_and(|p| mark.expand2(egui::vec2(1., margin)).contains(p)) {
+                    let status = if hit { "Covered" } else { "Missed" };
+                    response.clone().on_hover_text(format!(
+                        "Line {} · {status} in coverage snapshot",
+                        line_idx + 1
+                    ));
+                }
             }
 
             // Line number

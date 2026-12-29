@@ -44,6 +44,10 @@ pub fn execute_command(state: &mut VsrAppState, ctx: &Context, command_id: &str)
         "testing.reRunLastRun" => RunCommand::Last.execute(state, ctx),
         "testing.reRunFailTests" => RunCommand::Failed.execute(state, ctx),
         "testing.cancelRun" => RunCommand::Cancel.execute(state, ctx),
+        "testing.coverage.goToNextMissedLine" => crate::testing::visit_missed(state, ctx, true),
+        "testing.coverage.goToPreviousMissedLine" => {
+            crate::testing::visit_missed(state, ctx, false)
+        }
         "workbench.action.tasks.runTask"
         | "workbench.action.tasks.build"
         | "workbench.action.tasks.test"

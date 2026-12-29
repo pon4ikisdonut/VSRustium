@@ -16,6 +16,7 @@ struct Checked {
     path: PathBuf,
     lines: usize,
     digest: String,
+    stamp: Option<coverage::Stamp>,
 }
 
 impl<'a> Sources<'a> {
@@ -48,7 +49,8 @@ impl<'a> Sources<'a> {
                 }
             }
             let digest = format!("{:x}", Sha256::digest(&data));
-            self.files.insert(path.to_owned(), Checked { path: canonical, lines, digest });
+            let stamp = coverage::Stamp::capture(&before, None);
+            self.files.insert(path.to_owned(), Checked { path: canonical, lines, digest, stamp });
         }
         Ok(&self.files[path])
     }
@@ -66,11 +68,14 @@ impl<'a> Sources<'a> {
     ) -> Result<coverage::Report> {
         ensure!(records.len() <= 128, "Too many adapter coverage files");
         let mut data = BTreeMap::<PathBuf, BTreeMap<usize, bool>>::new();
+        let mut stamps = BTreeMap::new();
         let mut remaining = 65_536usize;
         let root = self.root;
         for record in records {
             let file = self.file(&record.path)?;
-            let rows = data.entry(file.path.strip_prefix(root)?.to_owned()).or_default();
+            let relative = file.path.strip_prefix(root)?.to_owned();
+            stamps.insert(relative.clone(), file.stamp);
+            let rows = data.entry(relative).or_default();
             remaining =
                 remaining.checked_sub(record.lines.len()).context("Too many covered statements")?;
             for (line, hit) in record.lines {
@@ -78,6 +83,6 @@ impl<'a> Sources<'a> {
                 *rows.entry(line).or_default() |= hit;
             }
         }
-        coverage::assemble("Extension · statement start lines".into(), data)
+        coverage::assemble("Extension · statement start lines".into(), data, stamps)
     }
 }

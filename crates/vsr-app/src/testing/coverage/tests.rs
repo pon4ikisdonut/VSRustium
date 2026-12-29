@@ -283,8 +283,80 @@ fn narrow_sidebar_opens_specific_missed_line_without_trusting_or_running_code() 
     let doc = app.active_doc().unwrap();
     assert_eq!(doc.path.as_ref(), Some(&root.join("a.txt")));
     assert_eq!(doc.cursor_position().line, 3);
+    let lines = editor_coverage(&app, doc, &ctx).expect("matching editor coverage");
+    assert_eq!(
+        (0..4).map(|row| lines.at(row)).collect::<Vec<_>>(),
+        [Some(false), Some(true), None, Some(false)]
+    );
+    click(&mut app, "Show in editor");
+    assert!(editor_coverage(&app, app.active_doc().unwrap(), &ctx).is_none());
+    crate::actions::execute_command(&mut app, &ctx, "testing.coverage.goToNextMissedLine");
+    assert_eq!(app.active_doc().unwrap().cursor_position().line, 0);
+    crate::actions::execute_command(&mut app, &ctx, "testing.coverage.goToPreviousMissedLine");
+    assert_eq!(app.active_doc().unwrap().cursor_position().line, 3);
+    app.navigate_history(crate::state::navigation::BACK, &ctx);
+    assert_eq!(app.active_doc().unwrap().cursor_position().line, 0);
+    click(&mut app, "Show in editor");
+    assert!(editor_coverage(&app, app.active_doc().unwrap(), &ctx).is_some());
     click(&mut app, "Clear");
     assert!(stored.lock().unwrap().coverage.report.is_none());
+    assert!(editor_coverage(&app, app.active_doc().unwrap(), &ctx).is_none());
+    assert!(!stored.lock().unwrap().trusted);
+    Ok(())
+}
+
+#[test]
+fn editor_coverage_rejects_stale_conflicted_or_out_of_range_data() -> Result<()> {
+    use crate::state::ConflictState;
+    use std::sync::Mutex;
+    let (_dir, root) = fixture()?;
+    let file = root.join("a.txt");
+    let report = root.join(DEFAULT_REPORT);
+    fs::write(&report, "SF:a.txt\nDA:1,0\nDA:2,2\nDA:4,0\nend_of_record\n")?;
+    let mut state = app(&root)?;
+    state.open_file(&file).unwrap();
+    let ctx = Context::default();
+    let stored = Arc::new(Mutex::new(Explorer::new(root.clone())));
+    ctx.data_mut(|d| d.insert_temp(egui::Id::new("test-explorer"), stored.clone()));
+    let lookup = |app: &VsrAppState| editor_coverage(app, app.active_doc().unwrap(), &ctx);
+    assert!(lookup(&state).is_none());
+    stored.lock().unwrap().coverage.report = Some(read(&root, &report, || false)?);
+    let view = lookup(&state).expect("saved coverage");
+    assert_eq!(view.at(1), Some(true));
+    assert_eq!(view.at(usize::MAX), None);
+    state.active_doc_mut().unwrap().insert_text("draft");
+    let caret = state.active_doc().unwrap().cursor_position();
+    visit_missed(&mut state, &ctx, true);
+    assert_eq!(state.active_doc().unwrap().cursor_position(), caret);
+    assert!(lookup(&state).is_none());
+    assert!(state.active_doc_mut().unwrap().undo());
+    assert!(lookup(&state).is_some());
+    state.conflict_states.insert(file.clone(), ConflictState::Deleted);
+    assert!(lookup(&state).is_none());
+    state.conflict_states.remove(&file);
+    let saved = state.file_snapshots[&file];
+    state.file_snapshots.get_mut(&file).unwrap().mtime_unix_nanos += 1;
+    assert!(lookup(&state).is_none());
+    state.file_snapshots.insert(file.clone(), saved);
+    state.file_snapshots.get_mut(&file).unwrap().size += 1;
+    assert!(lookup(&state).is_none());
+    state.file_snapshots.insert(file.clone(), saved);
+    let old = std::time::UNIX_EPOCH + Duration::from_secs(30);
+    File::options().write(true).open(&report)?.set_modified(old)?;
+    stored.lock().unwrap().coverage.report = Some(read(&root, &report, || false)?);
+    assert!(lookup(&state).is_none(), "source newer than report");
+    fs::write(&report, "SF:a.txt\nDA:1,1\nDA:99,0\nend_of_record\n")?;
+    stored.lock().unwrap().coverage.report = Some(read(&root, &report, || false)?);
+    assert!(lookup(&state).is_none(), "line 99 cannot exist here");
+    stored.lock().unwrap().coverage.report =
+        Some(parse(&root, report, "SF:a.txt\nDA:2,1\nend_of_record\n", || false)?);
+    assert_eq!(lookup(&state).unwrap().at(1), Some(true));
+    let caret = state.active_doc().unwrap().cursor_position();
+    visit_missed(&mut state, &ctx, true);
+    assert_eq!(state.active_doc().unwrap().cursor_position(), caret);
+    stored.lock().unwrap().root = root.join("other");
+    assert!(lookup(&state).is_none());
+    assert_eq!(fs::read(&file)?, b"first\nsecond\nthird\nfourth\n");
     Ok(())
 }
 
@@ -341,7 +413,7 @@ fn lowest_coverage_orders_by_fraction_then_path_not_absolute_count() -> Result<(
         ("c".into(), BTreeMap::from([(1, false)])),
         ("d".into(), BTreeMap::from([(1, true)])),
     ]);
-    let report = assemble("fixture".into(), data)?;
+    let report = assemble("fixture".into(), data, BTreeMap::new())?;
     assert_eq!(report.by_missed, [1, 0, 2, 3]);
     assert_eq!(report.by_rate, [2, 0, 1, 3]);
     Ok(())

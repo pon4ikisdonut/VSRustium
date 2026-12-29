@@ -6,6 +6,7 @@ mod commands;
 mod continuous;
 pub(crate) use continuous::manual_save;
 mod coverage;
+pub(crate) use coverage::{editor_coverage, visit_missed};
 mod current;
 pub(crate) use commands::RunCommand;
 pub(crate) use current::{run_at_cursor, run_current_file};
