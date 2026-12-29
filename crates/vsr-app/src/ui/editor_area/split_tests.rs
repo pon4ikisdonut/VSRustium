@@ -152,7 +152,10 @@ fn pinned_editors_survive_bulk_close_but_explicit_close_confirms_dirty_text() ->
     assert_eq!(ids(&state), [saved, dirty, other]);
     assert_eq!(state.overlay, Overlay::None);
     execute_command(&mut state, &ctx, "workbench.action.closeAllEditors");
-    assert_eq!(state.overlay, Overlay::ConfirmCloseTab { tab_id: other, remaining: vec![] });
+    assert_eq!(
+        state.overlay,
+        Overlay::ConfirmCloseTab { tab_id: other, remaining: vec![], bulk: true }
+    );
     state.overlay = Overlay::None;
     state.close_tab(other);
     execute_command(&mut state, &ctx, "workbench.action.closeAllEditors");
@@ -160,13 +163,146 @@ fn pinned_editors_survive_bulk_close_but_explicit_close_confirms_dirty_text() ->
     assert!(state.has_dirty_tabs());
     assert_eq!(state.active_doc().unwrap().buffer.text(), "draft 🌍");
     execute_command(&mut state, &ctx, "workbench.action.closeActiveEditor");
-    assert_eq!(state.overlay, Overlay::ConfirmCloseTab { tab_id: dirty, remaining: vec![] });
+    assert_eq!(
+        state.overlay,
+        Overlay::ConfirmCloseTab { tab_id: dirty, remaining: vec![], bulk: false }
+    );
     state.overlay = Overlay::None;
     state.select_tab(saved);
     execute_command(&mut state, &ctx, "workbench.action.unpinEditor");
     assert_eq!(ids(&state), [dirty, saved]);
     execute_command(&mut state, &ctx, "workbench.action.closeSavedEditors");
     assert_eq!(ids(&state), [dirty]);
+    Ok(())
+}
+
+#[test]
+fn pin_while_bulk_close_waits_protects_the_queue_and_cancels_the_current_prompt(
+) -> anyhow::Result<()> {
+    let dir = tempfile::tempdir()?;
+    for decision in ["Save", "Don't Save"] {
+        let (ctx, mut state) = window(dir.path())?;
+        ctx.style_mut(|style| style.animation_time = 0.);
+        let first = dir.path().join("first.txt");
+        fs::write(&first, "disk")?;
+        let a = state.open_file(&first).unwrap();
+        state.active_doc_mut().unwrap().insert_text("draft ");
+        let b = state.new_untitled_tab();
+        let c = state.new_untitled_tab();
+        state.active_doc_mut().unwrap().insert_text("keep this");
+        let keep = state.new_untitled_tab();
+        state.close_other_tabs(keep);
+        assert_eq!(
+            state.overlay,
+            Overlay::ConfirmCloseTab { tab_id: a, remaining: vec![c, b], bulk: true }
+        );
+        state.set_tab_pinned(b, true);
+
+        // Drive the actual overlay continuation, including the Save path.
+        let dialog = |state: &mut VsrAppState, events| {
+            let input = RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(840., 600.))),
+                events,
+                ..Default::default()
+            };
+            ctx.run(input, |ctx| crate::ui::overlays::show(state, ctx))
+        };
+        let _ = dialog(&mut state, vec![]);
+        let _ = dialog(&mut state, vec![]);
+        let frame = dialog(&mut state, vec![]);
+        let pos = frame
+            .shapes
+            .iter()
+            .find_map(|s| match &s.shape {
+                egui::Shape::Text(t) if t.galley.text() == decision => {
+                    Some(t.visual_bounding_rect().center())
+                }
+                _ => None,
+            })
+            .expect("close confirmation");
+        let _ = dialog(&mut state, vec![Event::PointerMoved(pos)]);
+        for pressed in [true, false] {
+            let _ = dialog(&mut state, vec![press(pos, pressed)]);
+        }
+        assert_eq!(
+            fs::read_to_string(&first)?,
+            if decision == "Save" { "draft disk" } else { "disk" }
+        );
+        assert!(state.tab_pinned(b));
+        assert_eq!(
+            state.overlay,
+            Overlay::ConfirmCloseTab { tab_id: c, remaining: vec![], bulk: true }
+        );
+        state.set_tab_pinned(c, true);
+        assert_eq!(state.overlay, Overlay::None);
+        assert_eq!(state.active_tab, Some(keep));
+        assert_eq!(state.tabs.len(), 3);
+        state.close_unpinned_tabs();
+        assert_eq!(state.tabs.len(), 2);
+        state.select_tab(c);
+        assert_eq!(state.active_doc().unwrap().buffer.text(), "keep this");
+        execute_command(&mut state, &ctx, "workbench.action.closeActiveEditor");
+        assert_eq!(
+            state.overlay,
+            Overlay::ConfirmCloseTab { tab_id: c, remaining: vec![], bulk: false }
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn pinned_save_as_and_reopen_do_not_inherit_a_stale_close_request() -> anyhow::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let (_, mut state) = window(dir.path())?;
+    let first = state.new_untitled_tab();
+    state.active_doc_mut().unwrap().insert_text("pause");
+    let saved = state.new_untitled_tab();
+    state.active_doc_mut().unwrap().insert_text("雪 draft");
+    state.close_unpinned_tabs();
+    let Overlay::ConfirmCloseTab { tab_id, remaining, .. } = state.overlay.clone() else {
+        panic!("expected confirmation");
+    };
+    assert_eq!(tab_id, first);
+    state.set_tab_pinned(saved, true);
+    assert!(state.save_tab_as(saved, dir.path().join("saved.txt")));
+    state.overlay = Overlay::None;
+    state.close_tab(first);
+    // Even an earlier copy of the pending IDs must respect the current pin.
+    state.request_close_tabs(remaining.clone());
+    assert_eq!(state.active_tab, Some(saved));
+    state.request_close_tab(saved);
+    state.reopen_closed_file();
+    let fresh = state.active_tab.unwrap();
+    assert_ne!(fresh, saved);
+    assert!(state.tab_pinned(fresh));
+    state.set_tab_pinned(fresh, false);
+    state.request_close_tabs(remaining);
+    assert_eq!(state.active_tab, Some(fresh));
+    assert_eq!(state.active_doc().unwrap().buffer.text(), "雪 draft");
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn stale_reopen_alias_cannot_transfer_a_pin_to_a_different_editor() -> anyhow::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let (_, mut state) = window(dir.path())?;
+    let old = dir.path().join("old.txt");
+    let other = dir.path().join("other.txt");
+    fs::write(&old, "first")?;
+    fs::write(&other, "second")?;
+    let id = state.open_file(&old).unwrap();
+    state.set_tab_pinned(id, true);
+    state.request_close_tab(id);
+    let other_id = state.open_file(&other).unwrap();
+    state.active_doc_mut().unwrap().insert_text("draft ");
+    let cursor = state.active_doc().unwrap().cursor_position();
+    fs::remove_file(&old)?;
+    std::os::unix::fs::symlink(&other, &old)?;
+    state.reopen_closed_file();
+    assert!(!state.tab_pinned(other_id));
+    assert_eq!(state.active_doc().unwrap().cursor_position(), cursor);
+    assert_eq!(state.active_doc().unwrap().buffer.text(), "draft second");
     Ok(())
 }
 

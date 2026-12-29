@@ -1358,7 +1358,8 @@ mod tests {
         state.active_doc_mut().expect("b").insert_text("second");
         execute_command(&mut state, &egui::Context::default(), "workbench.action.closeAllEditors");
         assert_eq!(state.tabs.len(), 2);
-        let Overlay::ConfirmCloseTab { tab_id, remaining } = state.overlay.clone() else {
+        let Overlay::ConfirmCloseTab { tab_id, remaining, bulk: true } = state.overlay.clone()
+        else {
             panic!("expected confirmation");
         };
         assert_eq!(tab_id, a);

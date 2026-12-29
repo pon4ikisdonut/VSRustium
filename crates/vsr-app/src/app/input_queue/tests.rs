@@ -780,7 +780,7 @@ fn modal_shortcuts_preserve_pending_closes_and_file_dialogs() -> anyhow::Result<
     for overlay in [
         Overlay::ConfirmQuit,
         Overlay::ExtensionTrust,
-        Overlay::ConfirmCloseTab { tab_id: second, remaining: vec![first] },
+        Overlay::ConfirmCloseTab { tab_id: second, remaining: vec![first], bulk: true },
         Overlay::ConfirmDelete { path: path.clone(), is_dir: false },
         Overlay::CreateEntry { parent_dir: dir.path().to_owned(), is_dir: true },
         Overlay::RenameEntry { path: path.clone() },
@@ -812,7 +812,10 @@ fn opening_modal_stops_same_batch_and_escape_restores_shortcuts() -> anyhow::Res
         ..Default::default()
     };
     let _ = ctx.run(input, |ctx| app.handle_global_shortcuts(ctx));
-    assert_eq!(app.state.overlay, Overlay::ConfirmCloseTab { tab_id, remaining: vec![] });
+    assert_eq!(
+        app.state.overlay,
+        Overlay::ConfirmCloseTab { tab_id, remaining: vec![], bulk: false }
+    );
     assert_eq!(app.state.tabs.len(), count);
     run_batch(&mut app, &ctx, vec![key_event(Key::Escape, true), shortcut(Key::N)]);
     assert_eq!(app.state.overlay, Overlay::None);

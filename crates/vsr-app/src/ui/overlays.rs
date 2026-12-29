@@ -118,7 +118,7 @@ pub fn show(state: &mut VsrAppState, ctx: &Context) {
         Overlay::ConfirmDelete { path, is_dir } => {
             show_confirm_delete(state, ctx, &path, is_dir);
         }
-        Overlay::ConfirmCloseTab { tab_id, remaining } => {
+        Overlay::ConfirmCloseTab { tab_id, remaining, .. } => {
             show_confirm_close_tab(state, ctx, tab_id, remaining);
         }
         Overlay::ConfirmAmend { root, message } => {

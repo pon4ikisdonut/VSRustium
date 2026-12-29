@@ -922,7 +922,10 @@ mod tests {
         crate::actions::open_overlay(&mut state, Overlay::QuickOpen);
         frame(&mut state, vec![Event::Text(">Close All Editors".into())]);
         frame(&mut state, vec![key(Key::Enter)]);
-        assert_eq!(state.overlay, Overlay::ConfirmCloseTab { tab_id, remaining: Vec::new() });
+        assert_eq!(
+            state.overlay,
+            Overlay::ConfirmCloseTab { tab_id, remaining: Vec::new(), bulk: true }
+        );
     }
 
     #[test]

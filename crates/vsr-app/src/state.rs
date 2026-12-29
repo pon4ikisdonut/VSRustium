@@ -112,6 +112,9 @@ pub enum Overlay {
     ConfirmCloseTab {
         tab_id: u64,
         remaining: Vec<u64>,
+        // A bulk close may be waiting on its last tab. An explicit close
+        // has an empty stack too, but is allowed to close a pinned editor.
+        bulk: bool,
     },
     ConfirmAmend {
         root: PathBuf,
@@ -2014,6 +2017,16 @@ impl VsrAppState {
             return;
         }
         let to = if pinned {
+            // The tab menu stays accessible while the save prompt is open.
+            // Cancel rather than redirecting an imminent discard click to a
+            // different editor. A pin on a later tab only removes that ID.
+            if let Overlay::ConfirmCloseTab { tab_id, remaining, bulk: true } = &mut self.overlay {
+                if *tab_id == id {
+                    self.overlay = Overlay::None;
+                } else {
+                    remaining.retain(|candidate| *candidate != id);
+                }
+            }
             let boundary = self.pinned_tabs.len();
             self.pinned_tabs.insert(id);
             boundary
@@ -2076,6 +2089,11 @@ impl VsrAppState {
     /// Restore the last closed file from disk, skipping stale history entries.
     pub fn reopen_closed_file(&mut self) {
         while let Some((path, pos, pinned)) = self.closed_files.pop() {
+            // A stale alias must not transfer its pin or cursor to another
+            // open editor if this name now points to a different file.
+            if path.canonicalize().as_ref().ok() != Some(&path) {
+                continue;
+            }
             if self
                 .tabs
                 .iter()
@@ -2102,15 +2120,22 @@ impl VsrAppState {
             self.join_editors();
             return;
         }
-        self.request_close_tabs(vec![tab_id]);
+        self.close_stack(vec![tab_id], false);
     }
 
     /// Process a stack of tab IDs, pausing at each unsaved editor. Cancelling
     /// the confirmation drops the rest of the stack without closing anything else.
-    pub fn request_close_tabs(&mut self, mut remaining: Vec<u64>) {
+    pub fn request_close_tabs(&mut self, remaining: Vec<u64>) {
+        self.close_stack(remaining, true);
+    }
+
+    fn close_stack(&mut self, mut remaining: Vec<u64>, bulk: bool) {
         while let Some(tab_id) = remaining.pop() {
+            if bulk && self.tab_pinned(tab_id) {
+                continue;
+            }
             if self.tabs.iter().any(|t| t.id == tab_id && t.is_dirty()) {
-                self.overlay = Overlay::ConfirmCloseTab { tab_id, remaining };
+                self.overlay = Overlay::ConfirmCloseTab { tab_id, remaining, bulk };
                 break;
             }
             self.close_tab(tab_id);
