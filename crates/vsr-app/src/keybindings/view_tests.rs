@@ -181,10 +181,12 @@ fn replacing_keybindings_with_a_link_never_detaches_or_modifies_the_target() -> 
     let row = index(&doc, OPEN);
     fs::remove_file(&path)?;
     std::os::unix::fs::symlink(&outside, &path)?;
+    assert!(Document::load(path.clone()).is_err());
     assert!(doc.apply(&mut state, row, Change::Remove).is_err());
     assert!(path.is_symlink());
     fs::remove_file(&path)?;
     fs::hard_link(&outside, &path)?;
+    assert!(Document::load(path.clone()).is_err());
     assert!(doc.apply(&mut state, row, Change::Remove).is_err());
     assert_eq!(fs::read_to_string(&outside)?, "[]");
     Ok(())
@@ -213,5 +215,25 @@ fn menu_and_palette_follow_the_actual_binding_without_a_stale_hint() -> Result<(
     assert_eq!(super::hint(&keys, OPEN, "Ctrl+P").as_deref(), Some("Ctrl+Alt+K Ctrl+O"));
     keys.extend_from_jsonc(r#"[{"key":"ctrl+alt+k", "command":"workbench.action.files.save"}]"#)?;
     assert_eq!(super::hint(&keys, OPEN, "Ctrl+P"), None);
+    Ok(())
+}
+
+#[test]
+fn shortcut_editor_rejects_oversized_documents() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("keybindings.json");
+    fs::write(&path, format!("[]{}", " ".repeat(vsr_config::MAX_CONFIG_BYTES as usize)))?;
+    assert!(Document::load(path).is_err());
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn shortcut_editor_rejects_linked_parent() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let parent = dir.path().join("User");
+    std::os::unix::fs::symlink(dir.path(), &parent)?;
+    fs::write(dir.path().join("keybindings.json"), "[]")?;
+    assert!(Document::load(parent.join("keybindings.json")).is_err());
     Ok(())
 }

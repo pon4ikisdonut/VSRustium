@@ -1,7 +1,7 @@
 //! Patch only the selected keybinding. Never serialize the whole user file.
 use std::collections::{HashMap, HashSet};
+use std::io;
 use std::path::{Path, PathBuf};
-use std::{fs, io};
 
 use anyhow::{bail, ensure, Context, Result};
 use vsr_config::{parse_jsonc, KeyChord, Keybinding, KeybindingMatcher, Modifiers};
@@ -44,6 +44,7 @@ pub(super) struct Row {
 #[derive(Clone)]
 pub(super) struct Document {
     pub path: PathBuf,
+    resolved: PathBuf,
     original: Option<String>,
     users: Vec<Keybinding>,
     pub matcher: KeybindingMatcher,
@@ -211,43 +212,54 @@ fn build_rows(matcher: &KeybindingMatcher, users: &[Keybinding]) -> Vec<Row> {
     rows
 }
 
+fn resolve(path: &Path) -> Result<PathBuf> {
+    let parent = path.parent().context("No keyboard shortcuts directory.")?;
+    ensure!(
+        crate::file_access::regular(&parent.symlink_metadata()?, true),
+        "Expected a regular keyboard shortcuts directory."
+    );
+    Ok(parent.canonicalize()?.join(path.file_name().context("No filename.")?))
+}
+
 fn read(path: &Path) -> Result<Option<String>> {
-    match fs::symlink_metadata(path) {
-        Ok(meta) => {
-            ensure!(meta.is_file(), "Open the linked or special file in the JSON editor.");
-            #[cfg(windows)]
-            {
-                use std::os::windows::fs::MetadataExt;
-                ensure!(
-                    meta.file_attributes() & 0x400 == 0,
-                    "Open the linked file in the JSON editor."
-                );
-            }
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::MetadataExt;
-                ensure!(meta.nlink() == 1, "Open the hard-linked file in the JSON editor.");
-            }
-            Ok(Some(fs::read_to_string(path)?))
-        }
-        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
-        Err(e) => Err(e.into()),
+    use io::Read;
+    use vsr_config::MAX_CONFIG_BYTES;
+    let file = match crate::file_access::open_regular(path) {
+        Ok(file) => file,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e.into()),
+    };
+    let meta = file.metadata()?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        ensure!(meta.nlink() == 1, "Open the hard-linked file in the JSON editor.");
     }
+    ensure!(meta.len() <= MAX_CONFIG_BYTES, "Keyboard shortcuts exceed 1 MiB.");
+    let mut text = String::new();
+    file.take(MAX_CONFIG_BYTES + 1).read_to_string(&mut text)?;
+    ensure!(text.len() as u64 <= MAX_CONFIG_BYTES, "Keyboard shortcuts exceed 1 MiB.");
+    Ok(Some(text))
 }
 
 impl Document {
     pub fn load(path: PathBuf) -> Result<Self> {
-        let original = read(&path)?;
-        Self::parse(path, original)
+        let resolved = resolve(&path)?;
+        let original = read(&resolved)?;
+        Self::parse(path, resolved, original)
     }
 
-    fn parse(path: PathBuf, original: Option<String>) -> Result<Self> {
+    fn parse(path: PathBuf, resolved: PathBuf, original: Option<String>) -> Result<Self> {
         let raw = original.as_deref().unwrap_or(super::TEMPLATE);
+        ensure!(
+            raw.len() as u64 <= vsr_config::MAX_CONFIG_BYTES,
+            "Keyboard shortcuts exceed 1 MiB."
+        );
         let users: Vec<Keybinding> = parse_jsonc(raw)?;
         let mut matcher = KeybindingMatcher::with_defaults();
         matcher.extend_from_jsonc(raw)?;
         let rows = build_rows(&matcher, &users);
-        Ok(Self { path, original, users, matcher, rows })
+        Ok(Self { path, resolved, original, users, matcher, rows })
     }
 
     pub fn conflicts(&self, index: usize, keys: &[KeyChord]) -> Vec<&Row> {
@@ -356,7 +368,7 @@ impl Document {
         let requested =
             if let Change::Assign(keys) = &change { Some(parse_keys(keys)?) } else { None };
         let output = self.patched(row, change)?;
-        let new = Self::parse(self.path.clone(), Some(output))?;
+        let new = Self::parse(self.path.clone(), self.resolved.clone(), Some(output))?;
         if let Some(keys) = requested {
             ensure!(
                 new.matcher.rules().iter().any(|rule| rule.command == row.command
@@ -365,9 +377,8 @@ impl Document {
                 "A later removal cancels this binding. Review the JSON file."
             );
         }
-        let parent = self.path.parent().context("No keyboard shortcuts directory.")?;
-        fs::create_dir_all(parent)?;
-        let path = parent.canonicalize()?.join(self.path.file_name().context("No filename.")?);
+        let path = resolve(&self.path)?;
+        ensure!(path == self.resolved, "Keyboard shortcuts directory changed. Reload shortcuts.");
         ensure!(
             !state.tabs.iter().any(|tab| tab.is_dirty()
                 && tab.file_path().is_some_and(|p| p == path || p == self.path)),
