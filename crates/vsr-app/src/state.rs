@@ -259,6 +259,7 @@ impl FindBarState {
 #[derive(Debug, Clone, Default)]
 pub struct WorkspaceSearchState {
     pub query: String,
+    pub folder_scope: Option<PathBuf>,
     pub request_focus: bool,
     pub case_sensitive: bool,
     pub whole_word: bool,
@@ -1229,6 +1230,15 @@ impl VsrAppState {
             }
         }
 
+        if !editing_workspace
+            || self
+                .search
+                .folder_scope
+                .as_ref()
+                .is_some_and(|scope| !folders.iter().any(|(root, _)| scope.starts_with(root)))
+        {
+            self.search.folder_scope = None;
+        }
         if self.workspace_root.as_deref() != Some(&canonical) {
             self.debug.launch = crate::launch::LaunchProfiles::default();
         }
@@ -1434,6 +1444,7 @@ impl VsrAppState {
 
         SearchOptions {
             query: self.search.query.clone(),
+            folder_scope: self.search.folder_scope.clone(),
             case_sensitive: self.search.case_sensitive,
             whole_word: self.search.whole_word,
             is_regex: self.search.use_regex,
@@ -1480,11 +1491,25 @@ impl VsrAppState {
         self.search.error = None;
     }
 
+    fn search_roots(&self) -> Vec<PathBuf> {
+        let mut roots = self.roots();
+        if let Some(scope) = &self.search.folder_scope {
+            roots.retain(|root| scope.starts_with(root));
+            if roots.len() != 1 || self.remote.is_mounted() {
+                roots.clear();
+            }
+        }
+        roots
+    }
+
     /// Runs workspace-wide parallel content search on Tokio's blocking pool.
     pub fn trigger_workspace_search(&mut self) {
         self.clear_search_results();
-        let roots = self.roots();
+        let roots = self.search_roots();
         if roots.is_empty() || self.search.query.is_empty() {
+            if roots.is_empty() && self.search.folder_scope.is_some() {
+                self.search.error = Some("Choose a folder in the current workspace.".into());
+            }
             return;
         }
 
@@ -1533,16 +1558,12 @@ impl VsrAppState {
     /// Spawns an async workspace-wide replace preview. Captures FileSnapshots
     /// for all previewed files so the apply can use checked replacements.
     pub fn trigger_replace_preview(&mut self) {
-        let roots = self.roots();
-        if roots.is_empty() {
-            return;
-        };
-
         if self.search.replace_apply_running {
             return;
         }
         self.invalidate_replace_preview();
-        if self.search.query.is_empty() {
+        let roots = self.search_roots();
+        if roots.is_empty() || self.search.query.is_empty() {
             return;
         }
 
@@ -1581,6 +1602,10 @@ impl VsrAppState {
     /// Conservatively refuses to apply while any dirty editor under the root exists.
     pub fn trigger_replace_all(&mut self) {
         if self.workspace_root.is_none() {
+            return;
+        }
+        if self.search.folder_scope.is_some() && self.search_roots().is_empty() {
+            self.search.replace_error = Some("Choose a folder in the current workspace.".into());
             return;
         }
 
@@ -1623,6 +1648,7 @@ impl VsrAppState {
         // Move the reviewed rows to the worker. Never run a second search
         // with mutable fields from the panel or consume an unreviewed row.
         let plan = ReplacePlan {
+            folder_scope: self.search.folder_scope.clone(),
             changes: std::mem::take(&mut self.search.replace_preview),
             snapshots: std::mem::take(&mut self.search.expected_snapshots),
             sibling_filters: std::mem::take(&mut self.search.preview_sibling_filters),
@@ -3122,12 +3148,13 @@ impl VsrAppState {
                         flag.store(true, Ordering::Relaxed);
                     }
                     match result {
-                        Ok(plan) => {
+                        Ok(plan) if plan.folder_scope == self.search.folder_scope => {
                             self.search.expected_snapshots = plan.snapshots;
                             self.search.preview_sibling_filters = plan.sibling_filters;
                             self.search.replace_preview = plan.changes;
                             self.search.replace_error = None;
                         }
+                        Ok(_) => self.invalidate_replace_preview(),
                         Err(err) => {
                             self.search.replace_error = Some(err);
                         }

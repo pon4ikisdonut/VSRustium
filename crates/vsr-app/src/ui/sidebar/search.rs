@@ -12,6 +12,30 @@ use crate::state::WorkspaceSearchState;
 use crate::theme::ThemePalette;
 
 mod labels;
+#[cfg(test)]
+mod scope_tests;
+
+pub(super) fn in_folder(state: &mut VsrAppState, ctx: &egui::Context, dir: PathBuf) {
+    if crate::app::modal_input_active(state, ctx) {
+        return;
+    }
+    if state.remote.is_mounted()
+        || !dir.is_absolute()
+        || state.roots().iter().filter(|root| dir.starts_with(root)).count() != 1
+    {
+        state.toast(
+            vsr_core::NotificationLevel::Warning,
+            "Choose a folder in this local workspace.",
+        );
+        return;
+    }
+    if state.search.replace_apply_running {
+        state.toast(vsr_core::NotificationLevel::Info, "Wait for Replace All to finish.");
+        return;
+    }
+    state.search.folder_scope = Some(dir);
+    focus(state, ctx, false, true);
+}
 
 #[derive(Clone, Default)]
 struct SearchView {
@@ -53,6 +77,10 @@ fn selection(state: &VsrAppState, ctx: &egui::Context) -> Option<String> {
 /// Commands focus the fields even when Search is visible. The activity icon
 /// retains the ordinary sidebar toggle behavior.
 pub(crate) fn focus_search(state: &mut VsrAppState, ctx: &egui::Context, replace: bool) {
+    focus(state, ctx, replace, false);
+}
+
+fn focus(state: &mut VsrAppState, ctx: &egui::Context, replace: bool, scoped: bool) {
     if crate::app::modal_input_active(state, ctx) {
         return;
     }
@@ -63,11 +91,13 @@ pub(crate) fn focus_search(state: &mut VsrAppState, ctx: &egui::Context, replace
         return;
     }
     let seed = selection(state, ctx).filter(|text| *text != state.search.query);
-    if seed.is_some() || state.search.show_replace != replace {
+    if scoped || seed.is_some() || state.search.show_replace != replace {
         state.invalidate_replace_preview();
     }
-    if let Some(text) = seed {
-        state.search.query = text;
+    if scoped || seed.is_some() {
+        if let Some(text) = seed {
+            state.search.query = text;
+        }
         state.trigger_workspace_search();
     }
     state.search.show_replace = replace;
@@ -137,6 +167,7 @@ pub(super) fn show_search(state: &mut VsrAppState, ui: &mut Ui) {
             }
         }
         if explorer_button(ui, &p, '\u{eabf}', "Clear Search Results").clicked() {
+            search.folder_scope = None;
             search.query.clear();
             search.replace_text.clear();
             search.include_glob.clear();
@@ -147,6 +178,22 @@ pub(super) fn show_search(state: &mut VsrAppState, ui: &mut Ui) {
         refresh |= explorer_button(ui, &p, '\u{eb37}', "Refresh Search").clicked();
     });
 
+    if let Some(folder) = &search.folder_scope {
+        let label =
+            labels::folder(folder, &state.folders).unwrap_or_else(|| folder.display().to_string());
+        let mut clear = false;
+        ui.horizontal(|ui| {
+            clear = ui.small_button("×").on_hover_text("Search all workspace folders").clicked();
+            let label = crate::ui::review::text(&label);
+            ui.add(egui::Label::new(RichText::new(format!("In  {label}")).strong()).truncate())
+                .on_hover_text(crate::ui::review::text(&folder.to_string_lossy()).as_ref());
+        });
+        if clear {
+            search.folder_scope = None;
+            changed = true;
+            focus = true;
+        }
+    }
     ui.add_space(5.0);
     let (_, mut row) = ui.allocate_space(vec2(ui.available_width(), 26.0));
     let mut toggle = row;

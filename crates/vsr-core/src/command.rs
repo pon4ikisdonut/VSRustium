@@ -239,6 +239,7 @@ pub fn builtin_commands() -> Vec<CommandDescriptor> {
         cmd!("workbench.view.explorer", "Show Explorer", Some("View"), Some("Ctrl+Shift+E")),
         cmd!("workbench.view.search", "Show Search", Some("View"), Some("Ctrl+Shift+F")),
         cmd!("workbench.action.findInFiles", "Find in Files", Some("Search"), None),
+        cmd!("filesExplorer.findInFolder", "Find in Folder…", Some("Search"), None),
         cmd!(
             "workbench.action.replaceInFiles",
             "Replace in Files",

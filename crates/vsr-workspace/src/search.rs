@@ -94,6 +94,8 @@ const DEFAULT_SKIPPED_DIRS: &[&str] = &[".git", "target", "node_modules"];
 #[derive(Debug, Clone)]
 pub struct SearchOptions {
     pub query: String,
+    /// Literal directory inside the owning root. Globs stay root-relative.
+    pub folder_scope: Option<PathBuf>,
     pub case_sensitive: bool,
     pub whole_word: bool,
     pub is_regex: bool,
@@ -115,6 +117,7 @@ impl Default for SearchOptions {
     fn default() -> Self {
         Self {
             query: String::new(),
+            folder_scope: None,
             case_sensitive: false,
             whole_word: false,
             is_regex: false,
@@ -133,6 +136,9 @@ impl Default for SearchOptions {
 
 impl SearchOptions {
     fn exclude_for(&self, root: &Path) -> Result<GlobFilter> {
+        if let Some(scope) = &self.folder_scope {
+            check_folder(root, scope)?;
+        }
         let rules = self.folder_exclude_globs.get(root).unwrap_or(&self.exclude_globs);
         let siblings =
             self.folder_sibling_exclude_globs.get(root).unwrap_or(&self.sibling_exclude_globs);
@@ -259,15 +265,35 @@ fn should_skip_dir(path: &Path, root: &Path) -> bool {
     DEFAULT_SKIPPED_DIRS.contains(&name)
 }
 
+// Never silently broaden a stale scope or start a walker at a link.
+fn check_folder(root: &Path, folder: &Path) -> Result<()> {
+    let invalid = || WorkspaceError::Task("Search folder changed. Choose a folder again.".into());
+    if !root.is_absolute() || !folder.starts_with(root) {
+        return Err(invalid());
+    }
+    for path in folder.ancestors().filter(|p| p.is_absolute()).collect::<Vec<_>>().into_iter().rev()
+    {
+        if !path.symlink_metadata().is_ok_and(|m| crate::snapshot::regular_metadata(&m, true)) {
+            return Err(invalid());
+        }
+    }
+    if folder.canonicalize().map_err(|_| invalid())? != folder {
+        return Err(invalid());
+    }
+    Ok(())
+}
+
 fn collect_candidate_files(
     root: &Path,
     include: &GlobFilter,
     exclude: &GlobFilter,
-    respect_gitignore: bool,
-    max_file_size_bytes: Option<u64>,
+    search: Option<&SearchOptions>,
     max_files: Option<usize>,
     cancel: Option<&Arc<AtomicBool>>,
 ) -> (Vec<PathBuf>, bool) {
+    let respect_gitignore = search.is_none_or(|opts| opts.respect_gitignore);
+    let max_file_size_bytes = search.map(|opts| opts.max_file_size_bytes);
+    let scope = search.and_then(|opts| opts.folder_scope.clone());
     let mut builder = WalkBuilder::new(root);
     builder
         .hidden(false)
@@ -289,6 +315,16 @@ fn collect_candidate_files(
                     || cancelled.as_ref().is_some_and(|flag| flag.load(Ordering::Relaxed))
                 {
                     return true;
+                }
+                // Visit only the ancestor chain and the chosen subtree.
+                // Starting at the root retains ignore files and exclusions
+                // on the ancestors of the selected directory.
+                if scope.as_ref().is_some_and(|folder| {
+                    !(path.starts_with(folder)
+                        || folder.starts_with(path)
+                            && entry.file_type().is_some_and(|t| t.is_dir()))
+                }) {
+                    return false;
                 }
                 if entry.file_type().is_some_and(|ft| ft.is_dir()) && should_skip_dir(path, &root) {
                     return false;
@@ -320,6 +356,12 @@ fn collect_candidate_files(
             continue;
         }
         let path = dent.path();
+        if search
+            .and_then(|opts| opts.folder_scope.as_ref())
+            .is_some_and(|dir| !path.starts_with(dir))
+        {
+            continue;
+        }
         let rel = path.strip_prefix(root).unwrap_or(path);
 
         if !include.is_empty() && !include.is_match(rel) {
@@ -379,8 +421,7 @@ pub fn search_workspace(root: &Path, options: &SearchOptions) -> Result<SearchSu
         root,
         &include,
         &exclude,
-        options.respect_gitignore,
-        Some(options.max_file_size_bytes),
+        Some(options),
         None,
         options.cancel.as_ref(),
     );
@@ -510,7 +551,7 @@ pub fn index_workspace_files_filtered(
     }
     let include = GlobFilter::empty();
     let (mut files, _cancelled) =
-        collect_candidate_files(root, &include, exclude, true, None, Some(max_files), cancel);
+        collect_candidate_files(root, &include, exclude, None, Some(max_files), cancel);
     files.sort_by(|a, b| {
         let ra = a.strip_prefix(root).unwrap_or(a);
         let rb = b.strip_prefix(root).unwrap_or(b);
@@ -635,6 +676,7 @@ fn fuzzy_score(candidate: &str, query_lower: &str) -> Option<i64> {
 /// A cancelled or oversized preview never yields an actionable partial plan.
 #[derive(Debug, Clone, Default)]
 pub struct ReplacePlan {
+    pub folder_scope: Option<PathBuf>,
     pub changes: Vec<ReplacePreview>,
     pub snapshots: BTreeMap<PathBuf, FileSnapshot>,
     /// Exact conditional rules that were in effect when this plan was created.
@@ -743,7 +785,7 @@ pub fn preview_replacements(
     options: &SearchOptions,
     replacement: &str,
 ) -> Result<ReplacePlan> {
-    let mut plan = ReplacePlan::default();
+    let mut plan = ReplacePlan { folder_scope: options.folder_scope.clone(), ..Default::default() };
     if options.query.is_empty() || options.max_results == 0 {
         return Ok(plan);
     }
@@ -752,7 +794,15 @@ pub fn preview_replacements(
     let cancelled = || options.cancel.as_deref().is_some_and(|flag| flag.load(Ordering::Relaxed));
     let mut remaining = MAX_PREVIEW_BYTES;
 
+    if let Some(scope) = &options.folder_scope {
+        if roots.iter().filter(|root| scope.starts_with(root)).count() != 1 {
+            return Err(WorkspaceError::Task("Choose a folder inside one workspace root.".into()));
+        }
+    }
     for root in roots {
+        if options.folder_scope.as_ref().is_some_and(|scope| !scope.starts_with(root)) {
+            continue;
+        }
         if !root.is_dir() {
             return Err(WorkspaceError::NotADirectory(root.clone()));
         }
@@ -761,8 +811,7 @@ pub fn preview_replacements(
             root,
             &include,
             &exclude,
-            options.respect_gitignore,
-            Some(options.max_file_size_bytes),
+            Some(options),
             None,
             options.cancel.as_ref(),
         );
@@ -830,7 +879,7 @@ impl ReplacePlan {
             return Err(WorkspaceError::Task("Incomplete preview. Run Preview again.".into()));
         }
         let mut siblings = SiblingCache::default();
-        Ok(apply_checked(&self.snapshots, cancel, |path, text| {
+        Ok(apply_checked(&self.snapshots, self.folder_scope.as_deref(), cancel, |path, text| {
             if !self.sibling_filters.is_empty() {
                 if let Some((root, filter)) =
                     path.ancestors().find_map(|p| self.sibling_filters.get_key_value(p))
@@ -882,8 +931,7 @@ pub fn apply_workspace_replacements(
         root,
         &include,
         &exclude,
-        options.respect_gitignore,
-        Some(options.max_file_size_bytes),
+        Some(options),
         None,
         options.cancel.as_ref(),
     );
@@ -975,7 +1023,7 @@ pub fn apply_workspace_replacements_checked(
     let _include = GlobFilter::from_patterns(&options.include_globs, false)?;
     let _exclude = options.exclude_for(root)?;
 
-    Ok(apply_checked(expected, cancel, |_, text| {
+    Ok(apply_checked(expected, options.folder_scope.as_deref(), cancel, |_, text| {
         rewrite_lines(text, |_, line| line_change(line, &regex, replacement, options.is_regex))
     }))
 }
@@ -984,6 +1032,7 @@ type TextUpdate = Option<(Vec<u8>, usize)>;
 
 fn apply_checked(
     expected: &BTreeMap<PathBuf, FileSnapshot>,
+    scope: Option<&Path>,
     cancel: Option<&AtomicBool>,
     mut edit: impl FnMut(&Path, &str) -> Result<TextUpdate>,
 ) -> CheckedReplaceApplySummary {
@@ -994,7 +1043,7 @@ fn apply_checked(
             summary.cancelled = true;
             break;
         }
-        let outcome = match apply_checked_to_file(path, snapshot, |text| edit(path, text)) {
+        let outcome = match apply_checked_to_file(path, snapshot, scope, |text| edit(path, text)) {
             Ok(outcome) => outcome,
             Err(err) => ReplaceFileOutcome::Error(err.to_string()),
         };
@@ -1021,8 +1070,12 @@ fn apply_checked(
 fn apply_checked_to_file(
     path: &Path,
     expected: &FileSnapshot,
+    scope: Option<&Path>,
     edit: impl FnOnce(&str) -> Result<TextUpdate>,
 ) -> Result<ReplaceFileOutcome> {
+    if let Some(scope) = scope {
+        check_folder(scope, path.parent().unwrap_or(Path::new("")))?;
+    }
     let lock_path = coordination_lock_path(path);
     let _guard = FileLockGuard::lock_exclusive(&lock_path)?;
 

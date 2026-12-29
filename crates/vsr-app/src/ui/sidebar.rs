@@ -134,9 +134,36 @@ fn section_header(
     (rect, resp.clicked())
 }
 
+fn explorer_id(state: &VsrAppState) -> egui::Id {
+    egui::Id::new(("explorer", state.workspace_id()))
+}
+
+pub(crate) fn find_in_folder(state: &mut VsrAppState, ctx: &egui::Context) {
+    let active = state.active_tab_ref().and_then(|tab| tab.file_path());
+    let selected = if state.sidebar_visible
+        && state.active_view == ActivityView::Explorer
+        && !state.editor_focused
+        && !state.terminal_focused
+    {
+        ctx.data(|d| d.get_temp::<ExplorerView>(explorer_id(state)))
+            .filter(|view| view.last_file.as_deref() == active && !view.collapsed)
+            .and_then(|view| view.selected_dir)
+    } else {
+        None
+    };
+    let Some(dir) = selected.or_else(|| active?.parent().map(PathBuf::from)) else {
+        state.toast(
+            NotificationLevel::Info,
+            "Select a folder in Explorer or open a workspace file.",
+        );
+        return;
+    };
+    search::in_folder(state, ctx, dir);
+}
+
 fn show_explorer(state: &mut VsrAppState, ui: &mut Ui) {
     let p = state.palette.clone();
-    let id = ui.id().with(("explorer", state.workspace_id()));
+    let id = explorer_id(state);
     let mut view = ui.data_mut(|d| d.remove_temp::<ExplorerView>(id)).unwrap_or_default();
     ui.spacing_mut().item_spacing.y = 0.0;
     header_bar(ui, &p, "EXPLORER", |ui| {
@@ -473,6 +500,7 @@ fn explorer_tree(
         }
     }
     let mut toggle_dir = None;
+    let mut find_folder = None;
     let mut open_file = None;
     let mut next_overlay = None;
     let p = &state.palette;
@@ -608,6 +636,10 @@ fn explorer_tree(
                         });
                         ui.close_menu();
                     }
+                    if ui.button("Find in Folder…").clicked() {
+                        find_folder = Some(row.path.clone());
+                        ui.close_menu();
+                    }
                     ui.separator();
                 }
                 if multi && depth == 0 {
@@ -703,7 +735,9 @@ fn explorer_tree(
             }
         }
     }
-    if let Some((path, direction)) = reorder {
+    if let Some(dir) = find_folder {
+        search::in_folder(state, &ctx, dir);
+    } else if let Some((path, direction)) = reorder {
         match state.move_workspace_folder(&path, direction) {
             Ok(()) => {
                 view.moved_folder = Some(path);

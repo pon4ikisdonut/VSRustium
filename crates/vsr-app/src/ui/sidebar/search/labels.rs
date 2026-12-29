@@ -10,9 +10,13 @@ fn context(path: &Path, folders: &[(PathBuf, String)]) -> Option<String> {
     if folders.len() < 2 {
         return None;
     }
+    folder(path.parent()?, folders)
+}
+
+pub(super) fn folder(path: &Path, folders: &[(PathBuf, String)]) -> Option<String> {
     let (index, (root, name)) =
         folders.iter().enumerate().find(|(_, (root, _))| path.starts_with(root))?;
-    let parent = path.strip_prefix(root).ok()?.parent()?;
+    let parent = path.strip_prefix(root).ok()?;
     // A saved workspace can give two roots the same name. Use their stable
     // workspace order, even when one root has no matches in this search.
     let mut label = if folders.iter().filter(|(_, other)| other == name).count() > 1 {

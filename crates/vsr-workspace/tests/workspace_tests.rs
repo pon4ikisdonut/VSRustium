@@ -867,6 +867,70 @@ fn sibling_rules_cannot_select_paths_or_mask_unrelated_file_names() {
 }
 
 #[test]
+fn find_in_folder_keeps_root_filters_literal_paths_and_preview_scope() -> vsr_workspace::Result<()>
+{
+    let temp = TempDir::new()?;
+    let root = temp.path().canonicalize()?;
+    let folder = root.join("src/a[1], λ");
+    fs::create_dir_all(folder.join("sub"))?;
+    fs::create_dir_all(root.join("src/a1, λ"))?;
+    for path in [
+        "src/a[1], λ/hit.txt",
+        "src/a[1], λ/sub/hit.txt",
+        "src/a[1], λ/hit.md",
+        "src/a[1], λ/hidden.txt",
+        "src/a1, λ/hit.txt",
+        "src/hit.txt",
+    ] {
+        fs::write(root.join(path), "needle")?;
+    }
+    let mut options = SearchOptions {
+        folder_scope: Some(folder.clone()),
+        include_globs: vec!["src/**/*.txt".into()],
+        folder_exclude_globs: BTreeMap::from([(root.clone(), vec!["**/hidden.txt".into()])]),
+        ..SearchOptions::literal("needle")
+    };
+    let summary = search_workspace(&root, &options)?;
+    assert_eq!(summary.files_searched, 2);
+    assert_eq!(summary.results.len(), 2);
+    assert!(summary.results.iter().all(|hit| hit.path.starts_with(&folder)));
+    let plan = vsr_workspace::preview_replacements(std::slice::from_ref(&root), &options, "done")?;
+    assert_eq!(plan.apply(None)?.files_modified, 2);
+    assert_eq!(fs::read_to_string(folder.join("sub/hit.txt"))?, "done");
+    assert_eq!(fs::read_to_string(root.join("src/a1, λ/hit.txt"))?, "needle");
+    assert_eq!(fs::read_to_string(folder.join("hidden.txt"))?, "needle");
+    options.query = "done".into();
+    options.folder_exclude_globs.insert(root.clone(), vec!["src".into()]);
+    assert!(search_workspace(&root, &options)?.results.is_empty());
+    options.folder_scope = Some(root.join("missing"));
+    assert!(search_workspace(&root, &options).is_err());
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn find_in_folder_rejects_directory_redirected_after_preview() -> vsr_workspace::Result<()> {
+    let temp = TempDir::new()?;
+    let root = temp.path().canonicalize()?;
+    let folder = root.join("project");
+    let other = root.join("sibling");
+    fs::create_dir(&folder)?;
+    fs::write(folder.join("file.txt"), "needle")?;
+    let options =
+        SearchOptions { folder_scope: Some(folder.clone()), ..SearchOptions::literal("needle") };
+    let plan = vsr_workspace::preview_replacements(std::slice::from_ref(&root), &options, "done")?;
+    assert_eq!(plan.changes.len(), 1);
+    fs::rename(&folder, &other)?;
+    std::os::unix::fs::symlink(&other, &folder)?;
+    assert!(search_workspace(&root, &options).is_err());
+    let result = plan.apply(None)?;
+    assert_eq!(result.files_modified, 0);
+    assert!(matches!(result.results[0].outcome, ReplaceFileOutcome::Error(_)));
+    assert_eq!(fs::read_to_string(other.join("file.txt"))?, "needle");
+    Ok(())
+}
+
+#[test]
 fn replace_rechecks_new_siblings_on_files_and_parent_directories() -> vsr_workspace::Result<()> {
     let temp = TempDir::new()?;
     let root = temp.path().canonicalize()?;
