@@ -107,6 +107,7 @@ The goal is a fast native Rust editor for everyday use with familiar VS Code wor
 | Extensions | [x] Review a literal `workspaceContains` match in a single folder | Activate an installed package only after review. Replace the matched file, a parent or the package between preview and confirmation and require a fresh review. |
 | Extensions | [x] Word and range functions for the active text document | Check a line ending, mixed Unicode, regex flags and bounds, then change three words from a reviewed command. One Undo must restore all carets. |
 | Extensions | [x] Reveal a range in the active local text editor | Check an unsaved CRLF buffer with non-BMP text. Capture the selection, edit it and undo. Refuse another URI, a split surrogate and a changed editor. |
+| Extensions | [x] Select a stable Open VSX release | Refresh the list, cancel the review, install an earlier version, then upgrade. Check the target platform and digest. |
 | Extensions | [ ] More activation events, multiple hosts and more APIs | Run a documented fixture set with independent activation, crash recovery and explicit trust. |
 | Extensions | [x] Check multiple Quick Pick rows in a reviewed Node command | Preserve hidden checks while filtering and distinguish an empty list from cancellation. Validate object identity for duplicate labels. |
 | Extensions | [x] Native single-choice input during a reviewed Node command | Filter duplicate labels, preserve the original choice object, cancel and change the editor while waiting. |
@@ -171,6 +172,7 @@ The goal is a fast native Rust editor for everyday use with familiar VS Code wor
 - [x] **Editor** — expand and retrace selections, including reverse and merged selections, using the current syntax tree or local text.
 - [x] **Editor** — step through diagnostics across files or in one editor, recheck task sources and skip unavailable files on the next press.
 - [x] **Editor** — follow enclosing declarations in the breadcrumb bar. Open the picker at an unsaved symbol and go back. Verify all three modes without new language requests.
+- [x] **Editor** — fold and expand a subtree, fold levels 1–7 and keep the caret visible. Filter and group the current file’s declarations without starting a server.
 - [ ] **Editor** — arbitrary groups, drag between windows, large-file responsiveness, Unicode and IME behavior. Compare screenshots and keyboard navigation at multiple scales.
 - [x] **Language tools** — full semantic foreground tokens with stale response guards, refresh, Unicode and a live rust-analyzer regression.
 - [x] **Language tools** — apply semantic token deltas and request ranges on range-only servers. Check stale results and full refresh after invalid edits. Verify type and parameter hints with rust-analyzer.
@@ -220,7 +222,8 @@ The goal is a fast native Rust editor for everyday use with familiar VS Code wor
 - [x] **Notebook interpreter** — choose a local Python executable, review the first launch, detect a changed target and preserve unapplied work on cancellation.
 - [x] **Notebook cells** — edit structure, preview Markdown, move with the keyboard, cancel Python launch and apply an output exactly once. Undo restores the original JSON.
 - [x] **Terminal profiles** — select a local named shell, set or reset the default for new and split sessions, preserve User JSONC and refuse stale changes.
-- [ ] **Notebooks and remote** — interactive output, non-Python kernels, SSH reconnect, port forwarding and WSL.
+- [x] **Remote** — rescue unsaved edits from a lost Linux SSHFS mount, explicitly reconnect the same folder, then restore the previous local workspace on disconnect.
+- [ ] **Notebooks and remote** — interactive output, non-Python kernels, port forwarding and WSL.
 - [x] **CSS Emmet** — expand common CSS shorthands through the command, preserve semicolons and support one-step undo.
 - [x] **Workbench** — pin and remove recent workspaces from Welcome and Open Recent. Check a narrow window, a restart and an update in another window.
 - [x] **Editor** — fold and unfold blocks from the keyboard. Leave selected lines visible, bound Fold All and test mismatched brackets.

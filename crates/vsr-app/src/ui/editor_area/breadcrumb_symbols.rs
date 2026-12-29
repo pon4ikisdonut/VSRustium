@@ -1,42 +1,13 @@
 //! Symbol breadcrumbs only read the editor's existing syntax or Outline
 //! snapshot. Activating one opens Quick Input on that same buffer revision.
 use super::{icons, pos2, vec2, Arc, FontId, Rect, Sense, TabContent, Ui, VsrAppState};
-use crate::state::DocumentSymbolPickerState;
+use crate::state::{document_symbols::syntax, DocumentSymbolPickerState};
 use crate::ui::{review, sidebar};
 use egui::text::{LayoutJob, TextWrapping};
 use vsr_core::Position;
 use vsr_editor::EditorDocument;
 use vsr_lsp::LspDocumentSymbol as Symbol;
 use vsr_syntax::highlighter::MAX_DECLARATIONS;
-
-fn syntax(state: &VsrAppState, doc: &EditorDocument, at: Option<usize>) -> Vec<Symbol> {
-    let b = &doc.buffer;
-    let Some(nodes) = state.highlighter.cached_declarations(doc.id, doc.version, doc.language, at)
-    else {
-        return vec![];
-    };
-    nodes
-        .into_iter()
-        .filter_map(|node| {
-            let convert = |range: std::ops::Range<usize>| {
-                b.char_range_to_range(b.byte_to_char(range.start), b.byte_to_char(range.end))
-            };
-            let name =
-                b.slice_chars(b.byte_to_char(node.name.start), b.byte_to_char(node.name.end));
-            if name.trim().is_empty() {
-                return None;
-            }
-            Some(Symbol {
-                name: review::text(&name).into_owned(),
-                kind: node.kind,
-                range: convert(node.extent),
-                selection_range: convert(node.name),
-                children: vec![],
-                detail: None,
-            })
-        })
-        .collect()
-}
 
 fn outline(state: &VsrAppState, ui: &Ui, doc: &EditorDocument) -> Option<Arc<Vec<Symbol>>> {
     type Converted = (std::sync::Weak<sidebar::OutlineRows>, Arc<Vec<Symbol>>);
@@ -291,7 +262,7 @@ impl Trail {
         if state.active_tab != Some(tab.id) || crate::app::modal_input_active(state, ui.ctx()) {
             return;
         }
-        let Some(path) = doc.path.clone() else { return };
+
         let mut symbols =
             self.outline.map_or_else(|| syntax(state, doc, None), |list| (*list).clone());
         let selected = symbols.iter().position(|item| item == &symbol).unwrap_or_else(|| {
@@ -300,18 +271,7 @@ impl Trail {
             symbols.push(symbol);
             symbols.len() - 1
         });
-        for item in &mut symbols {
-            item.detail = Some(format!("Line {}", item.selection_range.start.line + 1));
-        }
-        state.document_symbol_picker = Some(DocumentSymbolPickerState {
-            request_id: 0,
-            breadcrumb: Some((doc.id, doc.language, selected)),
-            path,
-            document_version: doc.version,
-            loading: false,
-            symbols,
-            error: None,
-        });
+        state.document_symbol_picker = DocumentSymbolPickerState::local(doc, symbols, selected);
         ui.ctx().request_repaint();
     }
 }

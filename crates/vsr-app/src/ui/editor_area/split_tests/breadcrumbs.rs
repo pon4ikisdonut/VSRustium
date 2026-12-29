@@ -133,6 +133,51 @@ fn breadcrumbs_choose_exact_draft_symbols_and_keep_folder_navigation() -> anyhow
 }
 
 #[test]
+fn editor_symbols_use_the_current_draft_without_a_server_and_group_by_kind() -> anyhow::Result<()> {
+    let temp = tempfile::tempdir()?;
+    let (ctx, mut state) = editor(temp.path())?;
+    let draft = SOURCE.replace("орбита", "черновик");
+    let doc = state.active_doc_mut().unwrap();
+    doc.replace_all_text(&draft);
+    doc.set_cursor_position(Position::new(3, 10));
+    let version = doc.version;
+    state.settings.extra.insert("breadcrumbs.symbolPath".into(), "off".into());
+    frame(&ctx, &mut state, 760., vec![]);
+    crate::actions::execute_command(&mut state, &ctx, "workbench.action.gotoSymbol");
+    bar(&ctx, &mut state, 760., vec![]);
+    assert_eq!(state.overlay_query, "@");
+    let picker = state.document_symbol_picker.as_ref().unwrap();
+    assert_eq!(picker.request_id, 0);
+    assert_eq!(picker.document_version, version);
+    assert_eq!(picker.symbols[1].name, "planet");
+    assert_eq!(picker.symbols[2].name, "черновик");
+    let doc = state.active_doc().unwrap();
+    assert!(state.lsp_host.document_client(doc.path.as_ref().unwrap(), doc.language).is_none());
+    bar(&ctx, &mut state, 760., vec![Event::Text(":".into())]);
+    assert_eq!(state.overlay_query, "@:");
+    key(&ctx, &mut state, Key::ArrowDown);
+    key(&ctx, &mut state, Key::Enter);
+    let doc = state.active_doc().unwrap();
+    assert_eq!(doc.cursor_position(), Position::new(2, 11));
+    assert_eq!(doc.buffer.text(), draft);
+    assert_eq!(doc.version, version);
+    assert_eq!(fs::read_to_string(doc.path.as_ref().unwrap())?, SOURCE);
+    // Quick Open typed prefixes use the same local provider. A changed revision
+    // must not redirect Enter to the old selection.
+    crate::actions::open_overlay(&mut state, Overlay::QuickOpen);
+    bar(&ctx, &mut state, 760., vec![]);
+    bar(&ctx, &mut state, 760., vec![Event::Text("@:planet".into())]);
+    assert_eq!(state.overlay_query, "@:planet");
+    assert_eq!(state.document_symbol_picker.as_ref().unwrap().request_id, 0);
+    let doc = state.active_doc_mut().unwrap();
+    doc.insert_text("x");
+    let after = doc.cursor_position();
+    key(&ctx, &mut state, Key::Enter);
+    assert_eq!(state.active_doc().unwrap().cursor_position(), after);
+    Ok(())
+}
+
+#[test]
 fn breadcrumbs_cannot_apply_a_stale_picker_to_an_edit_or_another_tab() -> anyhow::Result<()> {
     let temp = tempfile::tempdir()?;
     let (ctx, mut state) = editor(temp.path())?;

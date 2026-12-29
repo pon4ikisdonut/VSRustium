@@ -8,6 +8,10 @@ The [20-workflow estimate](docs/PARITY.md) remains **67.5%**. The changes below 
 
 ### Added
 
+- Choose a stable Open VSX version to install or upgrade. Refresh the list or retry after a timeout.
+- Reconnect a lost Linux SSHFS mount after saving drafts outside the remote folder.
+- Fold or expand nested blocks together and fold all blocks at a chosen depth from 1 to 7.
+- Find a declaration in the current file with `Ctrl+Shift+O` even when only a local syntax tree is available. Start with `:` to group symbols by kind.
 - See which lines tests covered in the editor and jump to a missed line in either direction. A draft hides the marks until the file and report match again.
 - Click a function or enclosing symbol in the breadcrumbs. Choose a full path, the last symbol or no symbols independently of the file path.
 - Inspect the working copy, staged changes and untracked files in a Git stash without applying it.

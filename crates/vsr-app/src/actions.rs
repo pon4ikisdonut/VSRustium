@@ -599,7 +599,7 @@ pub fn execute_command(state: &mut VsrAppState, ctx: &Context, command_id: &str)
         }
         "editor.action.showCodeLenses" => state.request_code_lenses(ctx),
         "workbench.action.gotoSymbol" => {
-            state.request_document_symbols();
+            state.show_document_symbols();
         }
         "workbench.action.showAllSymbols" => state.show_workspace_symbols(),
         "editor.action.triggerSignatureHelp" => {

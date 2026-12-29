@@ -10,6 +10,11 @@ The maintainer's [second dev series](https://github.com/pon4ikisdonut/VSRustium/
 
 ### Regression checks for the current development branch
 
+- **Extension versions.** Keep the Open VSX page, ID, version, platform and digest together through review. Check enablement, managed ownership and whether the selected version is still newer at installation time. The page size is 100 raw registry entries. Refresh or retry must not install a package. Exercise delayed replies and make sure a stationary pointer stays over the same row.
+- **Lost mount.** For Linux SSHFS, test an actual unmount and a replacement mount separately. Only an absent mount allows explicit Reconnect. Keep the old write guard until the new mount is verified. Refuse pending drafts, Git work, tasks and a changed workspace. Simulate a late editor change while the new mount is being prepared.
+- **Folding.** Exercise recursive commands on an open parent with a collapsed child, a closing brace shared by the next block and a caret inside a Fold Level target. Keep the 16,384 range limit. Recheck user key remapping.
+- **Document symbols.** The fallback reads the current cached syntax tree. Check `@:` grouping with local symbols and a server. An edit, language change or tab switch invalidates an old list. Never parse synchronously just to open the picker.
+
 - **Line coverage.** Load a local LCOV with two misses. In `testing/coverage/editor.rs` match the active root, relative path, stored size and modification time against the open file snapshot. Decline dirty, remote, conflicted or out-of-range data. Never read arbitrary LCOV source paths or block on the explorer from the paint loop. Check the mark toggle, hover, Next/Previous, wrap and Back.
 - **Symbol breadcrumbs.** Keep `breadcrumbs.symbolPath` independent of `breadcrumbs.filePath`. Read an existing matching tree or cached Outline. Limit the syntax walk to 16,384 nodes and the picker to 256 declarations. A command on a breadcrumb must keep its document identity, language, revision and path. Try a renamed symbol in a draft and rapid clicks near the tooltip.
 - **Inspect stashes.** Select an entry with two versions of one tracked path and a saved untracked file. Read only Git objects, up to 512 saved versions and 1 MiB per side. Cancel the review if the repository or list changes. Verify that a dirty buffer, index, current files and stash order survive inspection.
@@ -86,6 +91,16 @@ The maintainer's [second dev series](https://github.com/pon4ikisdonut/VSRustium/
 - **Shell and debugging.** Test interrupt with an empty selection and copy with a selection. On Unix kill a terminal with an unsubmitted command. The write handle must close without injecting input. In the parallel task fixture, cancel while a child waits for input. Retry and verify the parent runs once. A DAP adapter and its launch each get a separate 30-second startup budget. The ignored `cold_initialize_outlasts` and `cold_launch_outlasts` tests each exercise an 11-second delay.
 - **Notebook.** Run a reviewed Python batch in a fresh kernel. Let a second cell use a variable from the first and force an exception before a final sentinel. Apply the completed responses once. `notebook/output_edits.rs` limits each edit to output fields and execution counts. Check unknown metadata, selections, breakpoint positions and byte-exact Undo on CRLF.
 - **Git and settings.** Open the cached branch picker from both entry points. Cancel once, then track a remote branch without fetching. Check the upstream, worktree and open documents. Repeat with an unsaved file. For shortcut sync review selected rules in two disposable profiles and try importing a conflict and a clipboard chord.
+
+### Validation of extension versions, SSHFS reconnect, folding and local symbols
+
+The development snapshot passed 1,587 Rust tests on Windows GNU and 1,661 on Debian 12. Both passed formatting, strict Clippy, timed startup, release smoke (180 Windows and 181 Linux commands) and 20 CLI checks. Debian passed Rust 1.91 checks, X11, Wayland and the isolated SSHFS scenario. The SSHFS fixture rescued a draft, clicked Reconnect and checked the restored local workspace after Disconnect.
+
+The X11 marketplace showed 25 registry entries for `GitHub.github-vscode-theme`. Cancel left the isolated installation empty. Installing 6.7.0 and updating to 6.8.0 each yielded nine themes on disk. A separate refresh and review selected the same 6.7.0 row. An earlier build moved the list under the pointer while loading. A regression now checks the click target. The gated Open VSX test also passed. Run `VSRUSTIUM_TEST_OPEN_VSX=1 cargo test -p vsr-app live_stable_versions_when_enabled` with network access for this optional check.
+
+The editor also folded and expanded nested Rust blocks and selected a renamed function in an unsaved draft with `Ctrl+Shift+O` and `@:`. Two Undo actions restored the original source.
+
+[CI for 3a847bd](https://github.com/pon4ikisdonut/VSRustium/actions/runs/52506853574) passed all four checks after retrying Windows. In one run Git status reported the new branch before the creation reply reached the UI. The test now waits for the reply before checking the cleared input. A second test forces status to arrive first. Five consecutive Windows runs of both tests passed.
 
 ### Validation of line coverage, symbol breadcrumbs, stashes and editor reveal
 

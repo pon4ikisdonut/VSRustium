@@ -354,7 +354,8 @@ fn results<'a>(state: &VsrAppState, query: &'a str) -> Results<'a> {
             out.empty=format!("Current line: {}, character: {}. Type a line number between 1 and {} to navigate to.",cursor.line+1,cursor.character+1,lines);
         }
     } else if let Some(symbols) = query.strip_prefix('@') {
-        out.filter = symbols.trim();
+        let grouped = symbols.starts_with(':');
+        out.filter = symbols.strip_prefix(':').unwrap_or(symbols).trim();
         let Some(picker) = &state.document_symbol_picker else {
             out.empty = "No symbol provider for the active editor.".into();
             return out;
@@ -363,33 +364,42 @@ fn results<'a>(state: &VsrAppState, query: &'a str) -> Results<'a> {
             out.empty = "Loading document symbols…".into();
             return out;
         }
-        if let Some((id, language, _)) = picker.breadcrumb {
+        if let Some((id, language, _)) = picker.local {
             if state.active_doc().is_none_or(|doc| {
                 (doc.id, doc.language, doc.version) != (id, language, picker.document_version)
                     || doc.path.as_ref() != Some(&picker.path)
             }) {
-                out.empty = "The editor changed. Select a breadcrumb again.".into();
+                out.empty = "The editor changed. Request symbols again.".into();
                 return out;
             }
         }
         out.empty = picker.error.clone().unwrap_or_else(|| "No matching editor symbols.".into());
         let mut flat = Vec::new();
         super::flatten_symbols(&picker.symbols, 0, &mut flat);
+        if grouped {
+            flat.sort_unstable_by_key(|(_, s)| {
+                (super::symbol_kind_label(s.kind), s.selection_range.start)
+            });
+        }
         for (_, symbol) in flat {
             if matches(&symbol.name, out.filter).is_none() {
                 continue;
             }
             let pos = symbol.selection_range.start;
-            let action = if picker.breadcrumb.is_some() {
+            let action = if picker.local.is_some() {
                 Action::Line(pos)
             } else {
                 Action::File(picker.path.clone(), Some(pos))
             };
             let mut item = Item::new(symbol.name.clone(), action);
-            item.detail = symbol
-                .detail
-                .clone()
-                .unwrap_or_else(|| super::symbol_kind_label(symbol.kind).into());
+            let kind = super::symbol_kind_label(symbol.kind);
+            item.detail = match symbol.detail.as_deref() {
+                Some(detail) if grouped && !detail.trim().is_empty() && detail != kind => {
+                    format!("{kind} · {detail}")
+                }
+                Some(detail) if !grouped => detail.into(),
+                _ => kind.into(),
+            };
             item.icon = Some(match symbol.kind {
                 5 => '\u{eb5b}',
                 6 | 9 | 12 => '\u{ea8c}',
@@ -612,7 +622,7 @@ pub(super) fn show(state: &mut VsrAppState, ctx: &Context) {
                         };
                         if state.overlay_query.starts_with('@') {
                             if !before || (fresh && state.document_symbol_picker.is_none()) {
-                                state.request_document_symbols();
+                                state.show_document_symbols();
                             }
                         } else {
                             state.document_symbol_picker = None;
@@ -626,7 +636,7 @@ pub(super) fn show(state: &mut VsrAppState, ctx: &Context) {
                             state
                                 .document_symbol_picker
                                 .as_ref()
-                                .and_then(|picker| picker.breadcrumb)
+                                .and_then(|picker| picker.local)
                                 .map_or(0, |(_, _, index)| index)
                         } else if is_theme && data.filter.is_empty() {
                             data.items
