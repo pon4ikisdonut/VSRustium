@@ -165,6 +165,14 @@ Choose **View → Appearance → Zen Mode** or press `Ctrl+K` then `Z` (`Cmd+K` 
 - In Find or Replace, use `Alt+C` for case, `Alt+W` for whole words and `Alt+R` for regular expressions. Press `Alt+Enter` in either field to select the matches and return to the editor. The replacement field stays unused. Type once or invoke a command. A single Undo restores the previous text and selections.
 - Work with up to 512 selections. Select All Occurrences scans documents up to 16 MiB. Literal selections for these commands can span lines and contain up to 65,536 characters. A rejected selection leaves the previous cursors intact.
 
+#### Find and replace in a selection
+
+Select a single range of text, open Find or Replace and check **Selection**. You can also press `Alt+L` (`Cmd+Alt+L` on macOS). The bar shows the line and column at each end. Matches stay inside this range as you move between them or replace them. Whole words and regex anchors still use the surrounding document.
+
+![Find is limited to the body of a Python function. Three matches are highlighted and two occurrences outside the selection are untouched.](docs/find-selection.png)
+
+Press Tab to move from Find to Replace or Shift+Tab to return. In the replacement field, Enter replaces one match and `Ctrl+Enter` replaces all matches in the range. A selection can contain up to 512 KiB. Switching tabs, editing outside Find or using Undo can pause a scoped search. Select the text again and reopen Find.
+
 #### Replace many matches
 
 In one editor, use `Ctrl+H`, enter the search and replacement text, then press `Ctrl+Enter` for **Replace All**. Undo restores the previous text in one step. The editor groups close matches, so a file can have more than 65,536 hits.
@@ -300,6 +308,8 @@ With the terminal focused, `Ctrl+Shift+C` copies a selection. On Windows, `Ctrl+
 
 Press `Ctrl+F` (`Cmd+F` on macOS) or run **Terminal: Find**. Type a literal string, then use Enter and Shift+Enter to cycle through matches. Escape returns input to the shell. Alternate-screen programs keep the shortcut. To give `Ctrl+F` back to the shell everywhere in the terminal, add `{"key":"ctrl+f","command":"-workbench.action.terminal.focusFind"}` to User keybindings.
 
+Use **Match Whole Word** for Unicode word boundaries or **Use Regular Expression** for Rust regex syntax. For example, `test[0-9]` matches `test1` and the end of `xtest2`. Enable both buttons to match only `test1`. Empty regex matches are skipped. These modes join wrapped rows and skip logical lines over 8 KiB. An exclamation mark warns that the results are incomplete. Turn both options off to search longer lines.
+
 Search ignores case and spans soft wraps. It covers the active screen and retained history, 1,000 scrollback rows by default. Queries accept 256 characters and results keep the most recent 10,000 non-overlapping matches. On a busy terminal the count may settle only after output pauses.
 
 #### Run a build or test task
@@ -369,6 +379,10 @@ Editing a file hides its coverage and pauses these jumps. Save it and refresh th
 A reviewed CommonJS command can read up to 512 entries in `vscode.window.activeTextEditor.selections` and submit up to 512 changes in a single edit. The first entry is `selection`. Activation receives only the primary selection. Commands see unsaved text, so check the package before choosing **Trust and Run Command**.
 
 Offsets use UTF-16. Overlapping changes, split surrogate pairs and positions inside CRLF reject the batch. The document, replacement text and resulting content each have a 2 MiB limit. Switching documents or changing the selections while a request is pending can invalidate the result. A successful edit is undoable and still needs Save.
+
+To insert a snippet at one selection, a command can use `await editor.insertSnippet(new vscode.SnippetString('<${1:tag}>${2:content}</$1>$0'))`. Type a tag name once, press Tab and enter the content. Shift+Tab returns to the previous field. The initial insertion has its own Undo step. You can pass one `Position` or `Range` instead of using the selection.
+
+The builder supports `appendText`, `appendTabstop` and `appendPlaceholder` with plain text. Limit the snippet to 8 KiB, 64 field occurrences and 64 KiB after expansion. Choices, nested placeholders, variables, transforms and cursor arrays are unsupported. Insert the snippet as the command’s last edit.
 
 Use `document.getWordRangeAtPosition(position)` to find the word at a caret. This uses general word separators. Language configurations do not change them. Lines over 8,192 UTF-16 units return `undefined`. For a custom pattern, use a literal or character class with at most one final `+` or `*`. Patterns over 256 units, groups, alternatives, anchors, backreferences, empty matches and the `v` and `y` flags are unsupported. `validatePosition` and `validateRange` clamp coordinates for reading. Edits still require valid UTF-16 positions.
 

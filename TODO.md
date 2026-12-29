@@ -108,6 +108,7 @@ The goal is a fast native Rust editor for everyday use with familiar VS Code wor
 | Extensions | [x] Word and range functions for the active text document | Check a line ending, mixed Unicode, regex flags and bounds, then change three words from a reviewed command. One Undo must restore all carets. |
 | Extensions | [x] Reveal a range in the active local text editor | Check an unsaved CRLF buffer with non-BMP text. Capture the selection, edit it and undo. Refuse another URI, a split surrogate and a changed editor. |
 | Extensions | [x] Select a stable Open VSX release | Refresh the list, cancel the review, install an earlier version, then upgrade. Check the target platform and digest. |
+| Extensions | [x] Insert a linked snippet from a local command | Check a UTF-16 position, range and reversed selection. Tab between fields, keep duplicate fields in sync and undo a CRLF insertion. |
 | Extensions | [ ] More activation events, multiple hosts and more APIs | Run a documented fixture set with independent activation, crash recovery and explicit trust. |
 | Extensions | [x] Check multiple Quick Pick rows in a reviewed Node command | Preserve hidden checks while filtering and distinguish an empty list from cancellation. Validate object identity for duplicate labels. |
 | Extensions | [x] Native single-choice input during a reviewed Node command | Filter duplicate labels, preserve the original choice object, cancel and change the editor while waiting. |
@@ -173,6 +174,7 @@ The goal is a fast native Rust editor for everyday use with familiar VS Code wor
 - [x] **Editor** — step through diagnostics across files or in one editor, recheck task sources and skip unavailable files on the next press.
 - [x] **Editor** — follow enclosing declarations in the breadcrumb bar. Open the picker at an unsaved symbol and go back. Verify all three modes without new language requests.
 - [x] **Editor** — fold and expand a subtree, fold levels 1–7 and keep the caret visible. Filter and group the current file’s declarations without starting a server.
+- [x] **Editor** — limit Find and Replace to a forward or backward selection. Keep the range through replacements, check real word boundaries, tab between fields and pause after unrelated edits.
 - [ ] **Editor** — arbitrary groups, drag between windows, large-file responsiveness, Unicode and IME behavior. Compare screenshots and keyboard navigation at multiple scales.
 - [x] **Language tools** — full semantic foreground tokens with stale response guards, refresh, Unicode and a live rust-analyzer regression.
 - [x] **Language tools** — apply semantic token deltas and request ranges on range-only servers. Check stale results and full refresh after invalid edits. Verify type and parameter hints with rust-analyzer.
@@ -216,6 +218,7 @@ The goal is a fast native Rust editor for everyday use with familiar VS Code wor
 - [x] **Editor** — add or remove a line-comment layer on mixed selections. Preserve Copy outside the chord, CRLF and Undo.
 - [x] **Git** — compare the active text with a local branch without switching branches. Preserve unsaved changes, Undo and the index. Check changed refs and a different selected repository.
 - [x] **Editor** — compare an unsaved file against its current disk copy. Protect the draft during comparison. Test external changes, narrow conflict actions and a new revision between pointer press and release.
+- [x] **Terminals** — search by whole word or regex. Combine modes in a live PTY, handle invalid expressions, warn about skipped lines and return input to the shell.
 - [x] **Terminals** — search retained output across soft wraps. Check deep history, case, wide cells, resize, a shell command after Escape and full-screen terminal programs.
 - [x] **Notebooks** — run two kernels concurrently and verify independent in-memory histories, counters and variables.
 - [ ] **Settings** — profile management and optional account sync with reviewed conflict resolution.

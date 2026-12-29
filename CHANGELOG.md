@@ -8,6 +8,9 @@ The [20-workflow estimate](docs/PARITY.md) remains **67.5%**. The changes below 
 
 ### Added
 
+- Search and replace inside a selection. Press `Alt+L` or `Cmd+Alt+L` on macOS to toggle the range. Use Tab and Shift+Tab to move between Find and Replace.
+- Search terminal output by whole word, regular expression or both. The count warns when a long line was skipped.
+- Insert linked fields from a trusted local extension with `SnippetString` and `TextEditor.insertSnippet`.
 - Choose a stable Open VSX version to install or upgrade. Refresh the list or retry after a timeout.
 - Reconnect a lost Linux SSHFS mount after saving drafts outside the remote folder.
 - Fold or expand nested blocks together and fold all blocks at a chosen depth from 1 to 7.

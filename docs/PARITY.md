@@ -51,6 +51,10 @@ Use an isolated profile and disposable projects for these checks. [HANDOFF.md](.
 
 ## Checks added after 0.2.3
 
+- Select a function backwards, enable **Selection** and replace a name that also occurs outside the function. Check Tab, Shift+Tab, single replace, Replace All and both Undo steps. Preserve exact CRLF bytes.
+- In a terminal with `test1 xtest2 TEST3 test4_` search for `test[0-9]`. Check four regex matches, two whole-word matches and the invalid pattern warning. Press Escape and verify the terminal receives only the next command.
+- Insert linked tags from a local extension, update both names, move backwards and forwards with Shift+Tab and Tab, then undo the edits. Refuse an obsolete selection and unsupported snippet syntax.
+
 - Find a published extension with several stable builds. Refresh the page, review an older build and cancel. Install that build and check that only newer compatible versions are offered for update.
 - In an isolated SSHFS session unmount the remote folder with an edit pending. Rescue it with Save As, reconnect explicitly and confirm that Disconnect still restores the original workspace.
 - Fold a block recursively, open its parent, expand the whole subtree and fold level 2. Keep the range around the caret visible.

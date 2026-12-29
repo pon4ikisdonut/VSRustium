@@ -10,6 +10,10 @@ The maintainer's [second dev series](https://github.com/pon4ikisdonut/VSRustium/
 
 ### Regression checks for the current development branch
 
+- **Selected range.** Capture the original selection before auto-navigation. Keep surrounding text for regex assertions. Do not split CRLF. Exercise replacement growth, anchors, empty hits and a reversed range. After Undo or a tab change, never turn a stale selection into a whole-document replacement. Keep the two input widgets adjacent in tab order.
+- **Terminal Find.** Check literal, whole-word and regex modes, both buttons together, a narrow header, invalid input and a new command after Escape. The live test uses a real shell on Windows and Unix. Pattern mode has an 8 KiB logical-line limit and a 250 ms budget checked between matches and lines in a worker batch.
+- **Extension snippets.** A trusted command with one selection can perform a final `insertSnippet`. Require an acknowledged native edit on the same document. Reject nested fields, unsupported options, a broken UTF-16 boundary or a stale request. Test 8 KiB input, 64 field occurrences, 64 KiB expansion and the 2 MiB editor limit.
+
 - **Extension versions.** Keep the Open VSX page, ID, version, platform and digest together through review. Check enablement, managed ownership and whether the selected version is still newer at installation time. The page size is 100 raw registry entries. Refresh or retry must not install a package. Exercise delayed replies and make sure a stationary pointer stays over the same row.
 - **Lost mount.** For Linux SSHFS, test an actual unmount and a replacement mount separately. Only an absent mount allows explicit Reconnect. Keep the old write guard until the new mount is verified. Refuse pending drafts, Git work, tasks and a changed workspace. Simulate a late editor change while the new mount is being prepared.
 - **Folding.** Exercise recursive commands on an open parent with a collapsed child, a closing brace shared by the next block and a caret inside a Fold Level target. Keep the 16,384 range limit. Recheck user key remapping.
@@ -91,6 +95,14 @@ The maintainer's [second dev series](https://github.com/pon4ikisdonut/VSRustium/
 - **Shell and debugging.** Test interrupt with an empty selection and copy with a selection. On Unix kill a terminal with an unsubmitted command. The write handle must close without injecting input. In the parallel task fixture, cancel while a child waits for input. Retry and verify the parent runs once. A DAP adapter and its launch each get a separate 30-second startup budget. The ignored `cold_initialize_outlasts` and `cold_launch_outlasts` tests each exercise an 11-second delay.
 - **Notebook.** Run a reviewed Python batch in a fresh kernel. Let a second cell use a variable from the first and force an exception before a final sentinel. Apply the completed responses once. `notebook/output_edits.rs` limits each edit to output fields and execution counts. Check unknown metadata, selections, breakpoint positions and byte-exact Undo on CRLF.
 - **Git and settings.** Open the cached branch picker from both entry points. Cancel once, then track a remote branch without fetching. Check the upstream, worktree and open documents. Repeat with an unsaved file. For shortcut sync review selected rules in two disposable profiles and try importing a conflict and a clipboard chord.
+
+### Validation of scoped Find, terminal patterns and extension snippets
+
+Windows GNU passed 1,606 Rust tests. Debian 12 passed 1,680. Both passed formatting, strict Clippy, timed startup, release smoke (181 Windows and 182 Linux commands) and 20 CLI checks. Debian passed the Rust 1.91 checks, X11, Wayland and the isolated SSHFS round trip. The Windows PTY check was added after the initial Linux run. The same test with its Unix shell also passed on Linux.
+
+In X11, a backwards selection reduced five hits to three. Tab and Shift+Tab moved between the fields. Single replace and Replace All changed only the three selected names. Two Undo actions restored every CRLF byte. A terminal with 150 numbered rows showed four regex matches and two whole words. Enter wrapped to the first match. An invalid expression stayed inside Find and only the later command reached the process. A reviewed Node snippet updated both HTML tags, moved through a non-BMP placeholder and restored the original bytes with Undo. Typing a linked name issued one undo step per key in this run.
+
+[The Intel-hosted build of 313db0a](https://github.com/pon4ikisdonut/VSRustium/actions/runs/52504663770) passed all ten jobs. Downloaded all three CI artifacts, checked 12 package files including checksums and verified the Windows documents against the commit. The packaged app passed Windows smoke, X11 and Wayland. The macOS job ran on Intel and cross-built the Apple silicon bundle.
 
 ### Validation of extension versions, SSHFS reconnect, folding and local symbols
 
