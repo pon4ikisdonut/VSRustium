@@ -143,6 +143,8 @@ struct Case {
     node_call: Option<runner::node::discovery::Call>,
     #[serde(skip)]
     python_revision: Option<Arc<[u8; 32]>>,
+    #[serde(skip)]
+    cargo_catalog: Option<Arc<cargo::Catalog>>,
     // At least two runtime results share this exact file, suite and name.
     #[serde(skip)]
     node_duplicate: bool,
@@ -563,6 +565,7 @@ impl Explorer {
                 }
                 if let Some(old) = self.tests.get(id).filter(|old| old.source == case.source) {
                     case.python_revision.clone_from(&old.python_revision);
+                    case.cargo_catalog.clone_from(&old.cargo_catalog);
                     if old.node_revision == case.node_revision {
                         case.node_call = old.node_call;
                     }
@@ -738,11 +741,15 @@ fn actions(ui: &mut Ui, state: &mut VsrAppState, model: &mut Explorer) {
             .clicked() {
             action = Some(Action::All);
         }
-        if model.provider.uses_python() || model.provider == Provider::Node {
+        if !extension {
             let eligible = current::eligible(model, state);
             if ui.add_enabled(eligible.is_ok(), Button::new("Run File"))
                 .on_disabled_hover_text(eligible.err().unwrap_or_default())
-                .on_hover_text("Run every discovered test in the current saved file, including hidden tests")
+                .on_hover_text(if model.provider == Provider::Rust {
+                    "Run all discovered #[test] functions in this saved file, including hidden tests. Requires one local Cargo target without doctests in this file."
+                } else {
+                    "Run every discovered test in the current saved file, including hidden tests"
+                })
                 .clicked() {
                 match current::Plan::capture(model, state) {
                     Ok(plan) => action = Some(Action::File(Arc::new(plan))),

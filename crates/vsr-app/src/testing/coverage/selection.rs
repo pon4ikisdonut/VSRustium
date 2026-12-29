@@ -129,6 +129,17 @@ impl Selection {
             let source = NodeSource::capture(model, &ids)?;
             crate::testing::runner::node::validate_known(&ids, &model.tests)?;
             Some(source)
+        } else if model.provider == Provider::Rust {
+            if !ids.iter().all(|id| {
+                matches!(&id.target, Target::Cargo(t) if !t.is_doc())
+                    && model
+                        .tests
+                        .get(id)
+                        .is_some_and(|c| c.cargo_catalog.is_some() && c.status != Status::Missing)
+            }) {
+                return Err("Invalid Cargo test selection. Discover again.");
+            }
+            None
         } else if model.provider == Provider::Extension {
             None
         } else {

@@ -2,7 +2,7 @@
 mod measured;
 pub(super) mod node;
 
-use super::{cargo, Action, Case, Cases, Provider, Status, Target, TestId};
+use super::{cargo, current, Action, Case, Cases, Provider, Status, Target, TestId};
 use serde::Deserialize;
 use std::collections::BTreeMap;
 use std::io;
@@ -86,7 +86,10 @@ impl Runner {
         };
         #[cfg(test)]
         if self.provider == Provider::Rust && !self.in_container {
-            cmd.env("CARGO_TARGET_DIR", self.root.join("target")).env("CARGO_NET_OFFLINE", "true");
+            // Cargo resolves this against the fixture's working directory.
+            // An absolute canonical Windows path passes the \\?\ prefix to
+            // GNU ld, which loses the object paths during test discovery.
+            cmd.env("CARGO_TARGET_DIR", "target").env("CARGO_NET_OFFLINE", "true");
         }
         cmd.stdin(Stdio::null());
         Ok(cmd)
@@ -179,20 +182,26 @@ impl Runner {
         if let Action::Coverage(selection) = action {
             measured::run(self, selection, None, cancel, report).await?;
         } else if let Action::File(plan) = action {
-            measured::run(self, &plan.selection, Some(plan), cancel, report).await?;
+            if self.provider == Provider::Rust || plan.cargo.is_some() {
+                self.cargo_file(plan, cancel, report).await?;
+            } else {
+                measured::run(self, &plan.selection, Some(plan), cancel, report).await?;
+            }
         } else if self.provider == Provider::Node {
             node::run(self, &canonical, action, cancel, report).await?;
         } else {
             self.run_batches(action, cancel, report).await?;
         }
         let mut tests = std::mem::take(&mut report.tests);
-        let pin_python = self.provider.uses_python()
-            && !self.in_container
+        let pin = !self.in_container
+            && self.route.is_none()
             && matches!(action, Action::Discover)
             && !report.incomplete
             && report.status == "Finished";
+        let pin_python = pin && self.provider.uses_python();
+        let pin_rust = pin && self.provider == Provider::Rust;
         let indexed = tokio::task::spawn_blocking(move || {
-            cargo::locate(&canonical, &mut tests);
+            cargo::locate(&canonical, &mut tests, pin_rust);
             let mut cache = std::collections::HashMap::new();
             for case in tests.values_mut() {
                 case.validate_sources(&canonical, &mut cache);
@@ -208,6 +217,63 @@ impl Runner {
             results = indexed => results?,
         };
         Ok(())
+    }
+
+    async fn cargo_targets(
+        &self,
+        cancel: &mut oneshot::Receiver<()>,
+        report: &mut Report,
+    ) -> io::Result<Vec<cargo::CargoTarget>> {
+        let mut cmd = self.command("cargo")?;
+        cmd.args(["metadata", "--format-version", "1", "--no-deps", "--color", "never"]);
+        let meta = execute(cmd, &self.root, cancel, METADATA_CAP).await?;
+        report.append(&meta.stderr);
+        if !meta.success || meta.truncated {
+            return Err(io::Error::other("Cargo metadata failed or exceeded its output limit."));
+        }
+        cargo::targets(&meta.stdout, &self.root, self.in_container)
+    }
+
+    async fn cargo_file(
+        &self,
+        plan: &Arc<current::Plan>,
+        cancel: &mut oneshot::Receiver<()>,
+        report: &mut Report,
+    ) -> io::Result<()> {
+        let Some(catalog) = &plan.cargo else { return Err(io::Error::other(current::CHANGED)) };
+        let selection = &plan.selection;
+        if self.provider != Provider::Rust
+            || self.in_container
+            || self.route.is_some()
+            || selection.provider != self.provider
+            || selection.root != self.root
+            || self.root.canonicalize()? != self.root
+        {
+            return Err(io::Error::other("Local Cargo test provider changed. Discover again."));
+        }
+        // Keep verification and execution to one exact libtest invocation.
+        if selection.ids.iter().map(|id| id.name.len() + 3).sum::<usize>() > ARGV_BUDGET {
+            return Err(io::Error::other("Too many Cargo test names. Select a smaller group."));
+        }
+        let verify = || {
+            let plan = plan.clone();
+            tokio::task::spawn_blocking(move || plan.verify())
+        };
+        verify().await??;
+        // Metadata resolves implicit targets too. Never refresh the list of
+        // tests or silently switch targets inside a file or cursor command.
+        let targets = self.cargo_targets(cancel, report).await?;
+        if targets.iter().filter(|t| *t == catalog.target.as_ref()).count() != 1 {
+            return Err(io::Error::other("Cargo test target changed. Discover again."));
+        }
+        verify().await??;
+        self.run_batches(&Action::Selected(selection.ids.clone()), cancel, report).await?;
+        if report.incomplete || report.tests.keys().ne(selection.ids.iter()) {
+            return Err(io::Error::other(
+                "Missing, extra or incomplete Cargo test results. Discover again.",
+            ));
+        }
+        verify().await?
     }
 
     async fn run_batches(
@@ -231,16 +297,7 @@ impl Runner {
                 batches.entry(target).or_default().push(&test.name);
             }
         } else if self.provider == Provider::Rust {
-            let mut cmd = self.command("cargo")?;
-            cmd.args(["metadata", "--format-version", "1", "--no-deps", "--color", "never"]);
-            let meta = execute(cmd, &self.root, cancel, METADATA_CAP).await?;
-            report.append(&meta.stderr);
-            if !meta.success || meta.truncated {
-                return Err(io::Error::other(
-                    "Cargo metadata failed or exceeded its output limit.",
-                ));
-            }
-            for target in cargo::targets(&meta.stdout, &self.root, self.in_container)? {
+            for target in self.cargo_targets(cancel, report).await? {
                 batches.insert(Some(target.into()), Vec::new());
             }
         } else {
@@ -309,7 +366,9 @@ impl Runner {
                 };
                 if let Some(cargo) = &target {
                     report.append(&result.stdout);
-                    cargo::parse(cargo, stdout, discover, &mut report.tests);
+                    if !cargo::parse(cargo, stdout, discover, &mut report.tests) {
+                        return Err(io::Error::other("Duplicate Cargo test IDs. Discover again."));
+                    }
                 } else {
                     report.python_output(stdout, discover);
                 }

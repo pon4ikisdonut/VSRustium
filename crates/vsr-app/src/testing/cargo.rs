@@ -1,8 +1,11 @@
 //! Cargo package/target identity, standard libtest output and source locations.
+mod file;
+pub(super) use file::Catalog;
+
 use super::{Case, Cases, Failure, Source, Status, TestId};
 use serde::Deserialize;
 use std::collections::BTreeMap;
-use std::io::{self, Read};
+use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use tokio::process::Command;
@@ -15,6 +18,7 @@ pub(super) struct CargoTarget {
     id: String,
     workspace: PathBuf,
     source: PathBuf,
+    manifest: PathBuf,
     pub optional: bool,
 }
 
@@ -50,6 +54,8 @@ struct Metadata {
 struct Package {
     name: String,
     id: String,
+    #[serde(default)]
+    manifest_path: PathBuf,
     targets: Vec<ManifestTarget>,
 }
 
@@ -106,6 +112,7 @@ pub(super) fn targets(raw: &str, root: &Path, in_container: bool) -> io::Result<
                     name: target.name.clone(),
                     workspace: workspace.clone(),
                     source: source.clone(),
+                    manifest: package.manifest_path.clone(),
                     optional: !target.required_features.is_empty(),
                 });
             }
@@ -144,15 +151,22 @@ fn libtest_line(line: &str, discover: bool) -> Option<(&str, Status)> {
             _ if status.starts_with("ignored, ") => Status::Skipped,
             _ => return None,
         };
-        (name, status)
+        // The pretty printer adds this label only when reporting results.
+        (name.strip_suffix(" - should panic").unwrap_or(name), status)
     };
     (!name.is_empty()).then_some((name, status))
 }
 
-pub(super) fn parse(target: &Arc<CargoTarget>, stdout: &str, discover: bool, tests: &mut Cases) {
+pub(super) fn parse(
+    target: &Arc<CargoTarget>,
+    stdout: &str,
+    discover: bool,
+    tests: &mut Cases,
+) -> bool {
     let id =
         |name: &str| TestId { target: super::Target::Cargo(target.clone()), name: name.into() };
     let mut results = true;
+    let mut unique = true;
     let mut current = None;
     let mut lines = stdout.lines().peekable();
     while let Some(line) = lines.next() {
@@ -166,7 +180,7 @@ pub(super) fn parse(target: &Arc<CargoTarget>, stdout: &str, discover: bool, tes
             results = true;
         } else if results {
             if let Some((name, status)) = libtest_line(line, discover) {
-                tests.insert(id(name), Case { status, ..Case::default() });
+                unique &= tests.insert(id(name), Case { status, ..Case::default() }).is_none();
             }
         } else if let Some(name) =
             line.strip_prefix("---- ").and_then(|s| s.strip_suffix(" stdout ----"))
@@ -186,9 +200,10 @@ pub(super) fn parse(target: &Arc<CargoTarget>, stdout: &str, discover: bool, tes
             case.failure = Some(Failure { message: message.chars().take(1024).collect(), source });
         }
     }
+    unique
 }
 
-pub(super) fn locate(root: &Path, tests: &mut Cases) {
+pub(super) fn locate(root: &Path, tests: &mut Cases, pin: bool) {
     let mut groups = BTreeMap::<_, BTreeMap<&str, &mut Case>>::new();
     for (id, case) in tests {
         let super::Target::Cargo(target) = &id.target else { continue };
@@ -217,7 +232,14 @@ pub(super) fn locate(root: &Path, tests: &mut Cases) {
     // Navigation is optional. Do not spend unbounded time or RAM parsing generated sources.
     let mut budget = 16 * 1024 * 1024;
     for (target, mut cases) in groups {
-        locate_functions(root, &target.source, &mut cases, &mut parser, &mut budget);
+        let mut catalog = pin.then(|| Catalog::new(target.clone()));
+        locate_functions(root, &target.source, &mut cases, &mut parser, &mut budget, &mut catalog);
+        if let Some(catalog) = catalog.and_then(|c| c.finish(root, cases.len(), &mut budget)) {
+            let catalog = Arc::new(catalog);
+            for case in cases.into_values() {
+                case.cargo_catalog = Some(catalog.clone());
+            }
+        }
     }
 }
 
@@ -227,27 +249,34 @@ fn locate_functions(
     cases: &mut BTreeMap<&str, &mut Case>,
     parser: &mut tree_sitter::Parser,
     budget: &mut u64,
+    catalog: &mut Option<Catalog>,
 ) {
     let Some(base) = source.parent() else { return };
     let mut files = vec![(source.to_path_buf(), base.to_path_buf(), String::new())];
     while let Some((file, base, prefix)) = files.pop() {
-        let Ok(path) = file.canonicalize() else { continue };
-        if !path.starts_with(root) || !path.is_file() || *budget == 0 {
-            continue;
+        if *budget == 0 {
+            break;
         }
-        let Ok(file) = std::fs::File::open(&path) else { continue };
-        let mut bytes = Vec::new();
-        let limit = (*budget).min(2 * 1024 * 1024);
-        let Ok(size) = file.take(limit + 1).read_to_end(&mut bytes) else { continue };
-        *budget = budget.saturating_sub(size as u64);
-        if size as u64 > limit {
+        let Some((path, bytes)) = file::read(root, &file, budget) else {
+            *catalog = None;
             continue;
+        };
+        let Some(tree) = parser.parse(&bytes, None) else {
+            *catalog = None;
+            continue;
+        };
+        if tree.root_node().has_error()
+            || catalog.as_mut().is_some_and(|c| !c.record(&path, &bytes))
+        {
+            *catalog = None;
         }
-        let Some(tree) = parser.parse(&bytes, None) else { continue };
         let mut scopes = vec![(tree.root_node(), base, prefix)];
         while let Some((scope, dir, prefix)) = scopes.pop() {
             let mut cursor = scope.walk();
             for node in scope.named_children(&mut cursor) {
+                if node.kind() == "inner_attribute_item" && !file::standard_inner(node, &bytes) {
+                    *catalog = None;
+                }
                 if !matches!(node.kind(), "function_item" | "mod_item") {
                     continue;
                 }
@@ -257,10 +286,16 @@ fn locate_functions(
                 let full = format!("{prefix}{ident}");
                 if node.kind() == "function_item" {
                     if let Some(case) = cases.get_mut(full.as_str()) {
-                        case.source = Some(Source {
-                            path: path.clone(),
-                            line: name.start_position().row + 1,
-                        });
+                        let source =
+                            Source { path: path.clone(), line: name.start_position().row + 1 };
+                        if catalog.as_mut().is_some_and(|c| !c.insert(full, node, &bytes, &source))
+                        {
+                            *catalog = None;
+                        }
+                        case.source = Some(source);
+                    } else if catalog.is_some() && file::start(node, &bytes, true).is_some() {
+                        // A direct #[test] in this module is missing from the listing.
+                        *catalog = None;
                     }
                     continue;
                 }
@@ -273,6 +308,9 @@ fn locate_functions(
                     continue;
                 }
                 let nested = dir.join(ident);
+                if catalog.is_some() && file::start(node, &bytes, false).is_none() {
+                    *catalog = None;
+                }
                 if let Some(body) = node.child_by_field_name("body") {
                     scopes.push((body, nested, prefix));
                 } else {
