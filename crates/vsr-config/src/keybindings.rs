@@ -288,6 +288,11 @@ impl KeybindingMatcher {
             ("ctrl+a", "editor.action.selectAll", Some("editorTextFocus")),
             ("ctrl+k ctrl+t", "workbench.action.selectTheme", None),
             (
+                "ctrl+k z",
+                "workbench.action.toggleZenMode",
+                Some("!terminalFocus && !overlayVisible"),
+            ),
+            (
                 "f5",
                 "workbench.action.debug.start",
                 Some("!inDebugMode && !terminalFocus && !overlayVisible"),

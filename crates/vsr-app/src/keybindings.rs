@@ -96,6 +96,11 @@ pub(crate) fn hint(
         if !DEFAULTS.rules().contains(rule) {
             return short_hint(text);
         }
+        // The shared Ctrl+K prefix also handles Cmd+K on macOS. Advertise
+        // that native spelling without changing user-defined shortcuts.
+        if cfg!(target_os = "macos") && id == crate::app::zen::TOGGLE {
+            return Some("Cmd+K Z".into());
+        }
         if text.eq_ignore_ascii_case(printed) {
             return short_hint(text);
         }

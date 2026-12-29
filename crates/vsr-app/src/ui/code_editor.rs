@@ -223,7 +223,7 @@ pub fn show(state: &mut VsrAppState, ui: &mut Ui, tab_idx: usize, is_primary: bo
         let ppp = f.pixels_per_point();
         (f.glyph_width(&font_id, 'M') * ppp).round().max(1.0) / ppp
     });
-    let show_minimap = resource.editor_minimap_enabled;
+    let show_minimap = resource.editor_minimap_enabled && state.zen.is_none();
     let line_numbers_mode = resource.editor_line_numbers;
     let render_ws = resource.editor_render_whitespace;
     let tab_size = resource.editor_tab_size.max(1);

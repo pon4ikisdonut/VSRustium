@@ -6,6 +6,7 @@ use egui::{
 };
 
 use crate::actions::execute_command;
+use crate::app::zen;
 use crate::state::navigation::{BACK, FORWARD};
 use crate::state::VsrAppState;
 use crate::theme::ThemePalette;
@@ -31,6 +32,7 @@ use Item::{Command, Separator, Submenu};
 
 const APPEARANCE: &[Item] = &[
     Command("Full Screen", "workbench.action.toggleFullScreen", "F11"),
+    Command("Zen Mode", zen::TOGGLE, "Ctrl+K Z"),
     Separator,
     Command("Primary Side Bar", SIDEBAR, "Ctrl+B"),
     Command("Panel", PANEL, "Ctrl+J"),
@@ -254,8 +256,10 @@ pub fn show(state: &mut VsrAppState, ui: &mut Ui) {
     );
 
     let mut pending = None;
-    let custom_controls =
-        cfg!(any(target_os = "linux", target_os = "windows")) && !state.full_screen;
+    // Keep the native window controls reachable even while a desktop is
+    // switching to full screen or if a window manager declines that request.
+    let full = ctx.input(|i| i.viewport().fullscreen.unwrap_or(state.full_screen));
+    let custom_controls = cfg!(any(target_os = "linux", target_os = "windows")) && !full;
     let maximized = ctx.input(|i| i.viewport().maximized.unwrap_or(false));
     let mut right = bar.right();
     if custom_controls {
@@ -266,6 +270,61 @@ pub fn show(state: &mut VsrAppState, ui: &mut Ui) {
         } else if background.drag_started_by(PointerButton::Primary) {
             ctx.send_viewport_cmd(ViewportCommand::StartDrag);
         }
+    }
+
+    if state.zen.is_some() {
+        let room = (right - bar.left() - 12.).max(1.);
+        let width = room.min(185.);
+        let label = if room >= 180. { "Exit Zen Mode  ·  Esc Esc" } else { "Exit Zen Mode" };
+        let exit = Rect::from_min_size(bar.min + vec2(6., 5.), vec2(width, HEIGHT - 10.));
+        // Claim both click and drag ahead of the title strip, just like
+        // the adjacent window controls. A drag here must not move the window.
+        let button = ui
+            .interact(exit, ui.id().with(zen::TOGGLE), Sense::click_and_drag())
+            .on_hover_cursor(egui::CursorIcon::PointingHand);
+        button.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, label));
+        let style = ui.style().interact(&button);
+        let painter = ui.painter_at(exit);
+        painter.rect(
+            exit,
+            style.corner_radius,
+            style.weak_bg_fill,
+            style.bg_stroke,
+            StrokeKind::Inside,
+        );
+        painter.text(
+            exit.center(),
+            Align2::CENTER_CENTER,
+            label,
+            FontId::proportional(MENU_FONT),
+            style.text_color(),
+        );
+        if button.clicked() && !crate::app::modal_input_active(state, &ctx) {
+            pending = Some(zen::TOGGLE);
+        }
+        if let Some(toast) = &state.status_toast {
+            if room - width > 40. {
+                let area = Rect::from_min_max(
+                    pos2(exit.right() + 8., exit.top()),
+                    pos2(right - 6., exit.bottom()),
+                );
+                let text = crate::ui::review::text(&toast.message);
+                let fg = match toast.level {
+                    vsr_core::NotificationLevel::Error => p.error_fg,
+                    vsr_core::NotificationLevel::Warning => p.warning_fg,
+                    vsr_core::NotificationLevel::Info => p.title_bar_fg,
+                };
+                ui.put(area, egui::Label::new(RichText::new(text.as_ref()).color(fg)).truncate())
+                    .on_hover_text(text.as_ref());
+            }
+            ctx.request_repaint_after(
+                toast.expires_at.saturating_duration_since(std::time::Instant::now()),
+            );
+        }
+        if let Some(command) = pending {
+            execute_command(state, &ctx, command);
+        }
+        return;
     }
 
     let mut left = bar.left();

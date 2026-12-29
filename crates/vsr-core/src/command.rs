@@ -218,6 +218,12 @@ pub fn builtin_commands() -> Vec<CommandDescriptor> {
         ),
         cmd!("workbench.action.terminal.rename", "Rename…", Some("Terminal"), None),
         cmd!("workbench.action.toggleFullScreen", "Toggle Full Screen", Some("View"), Some("F11")),
+        cmd!(
+            "workbench.action.toggleZenMode",
+            "Toggle Zen Mode",
+            Some("View"),
+            Some(if cfg!(target_os = "macos") { "Cmd+K Z" } else { "Ctrl+K Z" })
+        ),
         cmd!("workbench.action.splitEditor", "Split Editor Right", Some("View"), Some("Ctrl+\\")),
         cmd!(
             "workbench.action.focusFirstEditorGroup",

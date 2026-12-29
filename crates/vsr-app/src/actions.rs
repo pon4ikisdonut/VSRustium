@@ -200,10 +200,8 @@ pub fn execute_command(state: &mut VsrAppState, ctx: &Context, command_id: &str)
             let id = state.terminal_manager.active_id();
             crate::ui::panel::terminal_actions::rename(state, id);
         }
-        "workbench.action.toggleFullScreen" => {
-            state.full_screen = !state.full_screen;
-            ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(state.full_screen));
-        }
+        "workbench.action.toggleFullScreen" => crate::app::zen::toggle_full_screen(state, ctx),
+        crate::app::zen::TOGGLE => crate::app::zen::toggle(state, ctx),
         "workbench.action.splitEditor" => state.toggle_split(),
         "workbench.action.focusFirstEditorGroup" | "workbench.action.focusSecondEditorGroup" => {
             ctx.memory_mut(|memory| memory.stop_text_input());

@@ -18,6 +18,7 @@ use crate::ui::{activity_bar, editor_area, overlays, panel, sidebar, status_bar,
 mod autosave;
 mod input_queue;
 pub(crate) mod mru;
+pub(crate) mod zen;
 
 const KEY_CHORD_TIMEOUT: Duration = Duration::from_secs(2);
 
@@ -158,12 +159,14 @@ impl VsrApp {
         self.input.restore_tab(ctx);
         let preview_release = self.input.unpaired_preview_release(ctx);
         if modal_input_active(&self.state, ctx) || crate::keybindings::capture(&self.state, ctx) {
+            self.cancel_zen_escape();
             self.state.mru.cancel();
             self.pending_chords.clear();
             self.pending_chord_since = None;
             return;
         }
         self.begin_switch(ctx);
+        self.zen_escape(ctx);
         // Cancel the drag before Escape reaches a keybinding or an open find field.
         if self.state.dragged_tab_id.is_some()
             && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, Key::Escape))
@@ -344,7 +347,7 @@ fn find_dispatch(
     for candidate in candidates {
         let sequence = chord_sequence(pending, candidate);
         if let Some(command) = matched_command(matcher, &sequence, context) {
-            if matches!(command.as_str(), "editor.foldAll" | "editor.unfoldAll")
+            if matches!(command.as_str(), "editor.foldAll" | "editor.unfoldAll" | zen::TOGGLE)
                 && matcher.has_prefix_with_context(&sequence, context)
             {
                 return Some(Dispatch::Prefix(sequence));
@@ -585,6 +588,7 @@ fn context_keys(state: &VsrAppState) -> ContextKeys {
     );
 
     let mut keys = ContextKeys::new()
+        .with_bool("inZenMode", state.zen.is_some())
         .with_bool("inDebugMode", state.dap_host.has_session() || state.task_runner.prelaunch())
         .with_str(
             "debugState",
@@ -783,22 +787,24 @@ impl eframe::App for VsrApp {
                 title_bar::show(&mut self.state, ui);
             });
 
-        // Bottom Status Bar (22px)
-        egui::TopBottomPanel::bottom("vsr_status_bar")
-            .exact_height(22.0)
-            .frame(egui::Frame::NONE)
-            .show(ctx, |ui| {
-                status_bar::show(&mut self.state, ui);
-            });
+        if self.state.zen.is_none() {
+            // Bottom Status Bar (22px)
+            egui::TopBottomPanel::bottom("vsr_status_bar")
+                .exact_height(22.0)
+                .frame(egui::Frame::NONE)
+                .show(ctx, |ui| {
+                    status_bar::show(&mut self.state, ui);
+                });
 
-        // Left Activity Bar (48px)
-        egui::SidePanel::left("vsr_activity_bar")
-            .exact_width(activity_bar::ACTIVITY_BAR_WIDTH)
-            .resizable(false)
-            .frame(egui::Frame::NONE)
-            .show(ctx, |ui| {
-                activity_bar::show(&mut self.state, ui);
-            });
+            // Left Activity Bar (48px)
+            egui::SidePanel::left("vsr_activity_bar")
+                .exact_width(activity_bar::ACTIVITY_BAR_WIDTH)
+                .resizable(false)
+                .frame(egui::Frame::NONE)
+                .show(ctx, |ui| {
+                    activity_bar::show(&mut self.state, ui);
+                });
+        }
 
         // Resizable Primary Side Bar
         if self.state.sidebar_visible {
