@@ -4097,6 +4097,7 @@ dependencies = [
  "vsr-syntax",
  "vsr-terminal",
  "vsr-workspace",
+ "winapi-util",
  "zip",
 ]
 

@@ -1,13 +1,14 @@
 //! Line coverage snapshots. Imports stay read-only and independent of test execution.
 mod selection;
 use super::{Source, VsrAppState};
+use crate::file_access::verify_file;
 use anyhow::{bail, ensure, Context as _, Result};
 use egui::{Button, Context, ScrollArea, Ui};
 pub(super) use selection::{eligible, NodeSource, Selection};
 use std::{
     cmp::Reverse,
     collections::BTreeMap,
-    fs::File,
+    fs::{File, Metadata},
     io::Read,
     path::{Component, Path, PathBuf},
 };
@@ -41,6 +42,10 @@ pub(super) struct Report {
 // Reject absolute paths outside the root before touching them. On Windows the
 // canonical workspace uses a verbatim prefix, but LCOV usually stores drive paths.
 pub(super) fn local_file(root: &Path, path: &Path) -> Result<PathBuf> {
+    Ok(inspect_local(root, path)?.0)
+}
+
+pub(super) fn inspect_local(root: &Path, path: &Path) -> Result<(PathBuf, Metadata)> {
     ensure!(path.as_os_str().len() <= MAX_PATH, "Path is too long");
     let relative = if path.is_absolute() {
         #[cfg(windows)]
@@ -58,6 +63,7 @@ pub(super) fn local_file(root: &Path, path: &Path) -> Result<PathBuf> {
         path.to_owned()
     };
     let mut file = root.to_owned();
+    let mut last = None;
     for (depth, part) in relative.components().enumerate() {
         ensure!(depth < 64, "Path is too deep");
         let name = match part {
@@ -75,28 +81,43 @@ pub(super) fn local_file(root: &Path, path: &Path) -> Result<PathBuf> {
             use std::os::windows::fs::MetadataExt;
             ensure!(metadata.file_attributes() & 0x400 == 0, "Unexpected reparse point");
         }
+        last = Some(metadata);
     }
+    let before = last.context("Expected a file name")?;
     let resolved = file.canonicalize()?;
-    ensure!(resolved.starts_with(root) && resolved.is_file(), "Expected a local regular file");
-    Ok(resolved)
+    ensure!(
+        resolved.starts_with(root) && before.is_file() && resolved.is_file(),
+        "Expected a local regular file"
+    );
+    Ok((resolved, before))
 }
 
-// A validated path may have been replaced before the worker reaches open().
-pub(super) fn open_checked(path: &Path) -> Result<File> {
+fn open_checked(path: &Path, before: &Metadata) -> Result<File> {
     let file = crate::file_access::open_regular(path)?;
-    ensure!(path.canonicalize()? == path, "File changed while opening");
+    verify_file(path, before, &file)?;
     Ok(file)
+}
+
+pub(super) fn read_checked(
+    path: &Path,
+    before: &Metadata,
+    limit: u64,
+    message: &'static str,
+) -> Result<Vec<u8>> {
+    ensure!(before.len() <= limit, message);
+    let file = open_checked(path, before)?;
+    let mut bytes = Vec::new();
+    (&file).take(before.len() + 1).read_to_end(&mut bytes)?;
+    ensure!(bytes.len() as u64 == before.len(), "File changed while reading");
+    verify_file(path, before, &file)?;
+    Ok(bytes)
 }
 
 fn read(root: &Path, path: &Path, cancelled: impl Fn() -> bool) -> Result<Report> {
     ensure!(root.canonicalize()? == root, "Active folder changed");
-    let path = local_file(root, path)?;
-    let file = open_checked(&path)?;
-    let meta = file.metadata()?;
-    ensure!(meta.len() <= MAX_BYTES, "LCOV report exceeds 16 MiB");
-    let mut text = String::new();
-    file.take(MAX_BYTES + 1).read_to_string(&mut text).context("Expected UTF-8 LCOV")?;
-    ensure!(text.len() as u64 == meta.len(), "Report changed while reading");
+    let (path, before) = inspect_local(root, path)?;
+    let bytes = read_checked(&path, &before, MAX_BYTES, "LCOV report exceeds 16 MiB")?;
+    let text = std::str::from_utf8(&bytes).context("Expected UTF-8 LCOV")?;
     let name = path.strip_prefix(root)?.to_owned();
     parse(root, name, text.trim_start_matches('\u{feff}'), cancelled)
 }

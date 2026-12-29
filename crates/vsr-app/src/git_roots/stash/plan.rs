@@ -271,13 +271,7 @@ async fn check_layout(root: &Path, files: &Files) -> Result<()> {
 
 fn open_reviewed(path: &Path, expected: &fs::Metadata) -> Result<fs::File> {
     let file = crate::file_access::open_regular(path)?;
-    let opened = file.metadata()?;
-    ensure!(opened.len() == expected.len() && path.canonicalize()? == path, CHANGED);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt;
-        ensure!(opened.dev() == expected.dev() && opened.ino() == expected.ino(), CHANGED);
-    }
+    crate::file_access::verify_file(path, expected, &file).context(CHANGED)?;
     Ok(file)
 }
 
@@ -339,6 +333,7 @@ fn fingerprint(
             hash.update(&buffer[..count]);
         }
         ensure!(read == meta.len(), CHANGED);
+        crate::file_access::verify_file(&path, &meta, source.get_ref()).context(CHANGED)?;
         remaining -= read;
     }
     Ok(hash.finalize().into())
@@ -469,6 +464,25 @@ impl Review {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn stash_rejects_a_swapped_path_even_if_the_open_handle_still_has_the_same_text() -> Result<()>
+    {
+        let dir = tempfile::tempdir()?;
+        let root = dir.path().canonicalize()?;
+        let path = root.join("current");
+        let replacement = root.join("replacement");
+        fs::write(&path, "text")?;
+        fs::write(&replacement, "text")?;
+        let meta = path.symlink_metadata()?;
+        let opened = open_reviewed(&path, &meta)?;
+        fs::File::options().write(true).open(&replacement)?.set_modified(meta.modified()?)?;
+        fs::rename(&path, root.join("old"))?;
+        fs::rename(replacement, &path)?;
+        assert!(crate::file_access::verify_file(&path, &meta, &opened).is_err());
+        assert_eq!(fs::read_to_string(path)?, "text");
+        Ok(())
+    }
 
     #[cfg(unix)]
     #[test]

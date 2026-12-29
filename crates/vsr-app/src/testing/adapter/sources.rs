@@ -4,7 +4,6 @@ use crate::testing::{coverage, Source};
 use anyhow::{ensure, Context, Result};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, HashMap};
-use std::io::Read;
 use std::path::{Path, PathBuf};
 
 pub(super) struct Sources<'a> {
@@ -32,16 +31,16 @@ impl<'a> Sources<'a> {
                 path.is_absolute() && !path.to_string_lossy().chars().any(char::is_control),
                 "Expected a local absolute test source"
             );
-            let canonical = coverage::local_file(self.root, path)
+            let (canonical, before) = coverage::inspect_local(self.root, path)
                 .with_context(|| format!("Invalid adapter source {}", path.display()))?;
-            let file = coverage::open_checked(&canonical)?;
-            let meta = file.metadata()?;
             let cap = self.remaining.min(4 * 1024 * 1024);
-            ensure!(meta.len() <= cap, "Adapter sources exceed 4 MiB per file or 32 MiB total");
-            let mut data = Vec::new();
-            file.take(cap + 1).read_to_end(&mut data)?;
-            ensure!(data.len() as u64 == meta.len(), "Adapter source changed during validation");
-            self.remaining -= meta.len();
+            let data = coverage::read_checked(
+                &canonical,
+                &before,
+                cap,
+                "Adapter sources exceed 4 MiB per file or 32 MiB total",
+            )?;
+            self.remaining -= before.len();
             let mut lines = 1;
             for (i, &byte) in data.iter().enumerate() {
                 if byte == b'\n' || (byte == b'\r' && data.get(i + 1) != Some(&b'\n')) {

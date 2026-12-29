@@ -288,6 +288,32 @@ fn narrow_sidebar_opens_specific_missed_line_without_trusting_or_running_code() 
     Ok(())
 }
 
+#[test]
+fn checked_sources_and_reports_reject_replacement_during_read() -> Result<()> {
+    let (_dir, root) = fixture()?;
+    for name in ["a.txt", DEFAULT_REPORT] {
+        let path = root.join(name);
+        let other = path.with_extension("other");
+        fs::write(&path, "abc")?;
+        fs::write(&other, "def")?;
+        let (checked, before) = inspect_local(&root, &path)?;
+        File::options().write(true).open(&other)?.set_modified(before.modified()?)?;
+        let file = open_checked(&checked, &before)?;
+        // Windows permits a rename of an open file but not replacing it in place.
+        fs::rename(&path, path.with_extension("old"))?;
+        fs::rename(&other, &path)?;
+        let mut stale = String::new();
+        (&file).read_to_string(&mut stale)?;
+        assert_eq!(stale, "abc");
+        assert!(verify_file(&checked, &before, &file).is_err());
+        #[cfg(unix)]
+        assert!(open_checked(&checked, &before).is_err());
+        let (current, meta) = inspect_local(&root, &path)?;
+        assert_eq!(read_checked(&current, &meta, 3, "too large")?, b"def");
+    }
+    Ok(())
+}
+
 #[cfg(unix)]
 #[test]
 fn checked_sources_and_reports_reject_links_and_pipes_after_validation() -> Result<()> {
@@ -295,14 +321,14 @@ fn checked_sources_and_reports_reject_links_and_pipes_after_validation() -> Resu
     for name in ["a.txt", DEFAULT_REPORT] {
         let path = root.join(name);
         fs::write(&path, "")?;
-        let checked = local_file(&root, &path)?;
-        open_checked(&checked)?;
+        let (checked, before) = inspect_local(&root, &path)?;
+        open_checked(&checked, &before)?;
         fs::remove_file(&path)?;
         std::os::unix::fs::symlink(root.join("b file.txt"), &path)?;
-        assert!(open_checked(&checked).is_err());
+        assert!(open_checked(&checked, &before).is_err());
         fs::remove_file(&path)?;
         rustix::fs::mkfifoat(rustix::fs::CWD, &path, rustix::fs::Mode::RUSR)?;
-        assert!(open_checked(&checked).is_err());
+        assert!(open_checked(&checked, &before).is_err());
     }
     Ok(())
 }

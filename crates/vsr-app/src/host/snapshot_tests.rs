@@ -350,7 +350,6 @@ fn disabling_a_workspace_dependency_revokes_running_commands_and_pending_edits()
     Ok(())
 }
 
-#[cfg(unix)]
 #[test]
 fn test_run_checks_the_open_file_identity_before_reading() -> Result<()> {
     if !with_node() {
@@ -369,14 +368,28 @@ function checkTestPath() {}
 const digest = require('node:crypto').createHash('sha256').update('same bytes').digest('hex');
 const input = {action:'run', sources:{source:digest}};
 verifyTestSources(input);
-const open = fs.openSync;
+const open = fs.openSync, read = fs.readSync;
+fs.readSync = () => assert.fail('read a replacement file');
 fs.openSync = (file, flags) => {
-  assert.ok(flags & fs.constants.O_NOFOLLOW);
-  assert.ok(flags & fs.constants.O_NONBLOCK);
+  if (process.platform !== 'win32') {
+    assert.ok(flags & fs.constants.O_NOFOLLOW);
+    assert.ok(flags & fs.constants.O_NONBLOCK);
+  }
   fs.renameSync('replacement', file);
   return open(file, flags);
 };
 assert.throws(() => verifyTestSources(input), /Test source changed/);
+fs.openSync = open;
+fs.writeFileSync('replacement', 'same bytes');
+fs.readSync = (...args) => {
+  const count = read(...args);
+  fs.renameSync('source', 'old');
+  fs.renameSync('replacement', 'source');
+  return count;
+};
+assert.throws(() => verifyTestSources(input), /Test source changed/);
+fs.readSync = read;
+verifyTestSources(input);
 "#
     );
     let output = process::node_command()?.current_dir(root).args(["-e", script]).output()?;

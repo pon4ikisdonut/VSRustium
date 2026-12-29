@@ -88,6 +88,11 @@ fn registration_limits_duplicates_and_unsafe_sources_are_rejected() -> Result<()
     let discover = |rows: Value| validate(review(&root), json!({"generation":2, "items":rows}));
     let report = discover(json!([good]))?;
     assert_eq!(report.tests.len(), 1);
+    let large = root.join("large.txt");
+    fs::File::create(&large)?.set_len(4 * 1024 * 1024 + 1)?;
+    let mut oversized = entry(&large);
+    oversized["source"]["line"] = json!(1);
+    assert!(discover(json!([oversized])).is_err_and(|e| e.to_string().contains("4 MiB")));
     let mut scoped = review(&root);
     scoped.scoped = true;
     let mut missing = good.clone();

@@ -67,20 +67,23 @@ function verifyTestSources(input) {
         path.relative(file, fs.realpathSync.native(file))) fail();
     // Keep device and inode exact even on filesystems with 64-bit identifiers.
     const before = fs.lstatSync(file, {bigint:true});
-    if (!before.isFile()) fail();
+    if (!before.isFile() || before.size > BigInt(Math.min(budget, 4 * 1024 * 1024))) fail();
     const {O_RDONLY, O_NOFOLLOW, O_NONBLOCK} = fs.constants;
     const flags = process.platform === 'win32' ? O_RDONLY : O_RDONLY | O_NOFOLLOW | O_NONBLOCK;
     const fd = fs.openSync(file, flags);
     try {
-      const stat = fs.fstatSync(fd, {bigint:true});
-      if (!stat.isFile() || stat.dev !== before.dev || stat.ino !== before.ino ||
-          stat.size !== before.size || stat.size > BigInt(Math.min(budget, 4 * 1024 * 1024)) ||
-          path.relative(file, fs.realpathSync.native(file))) fail();
-      const size = Number(stat.size);
+      // The digest can still match an unlinked file held open by this worker.
+      const same = stat => stat.isFile() && stat.dev === before.dev && stat.ino === before.ino &&
+        stat.size === before.size && stat.mtimeNs === before.mtimeNs;
+      const current = () => same(fs.fstatSync(fd, {bigint:true})) &&
+        same(fs.lstatSync(file, {bigint:true})) && !path.relative(file, fs.realpathSync.native(file));
+      if (!current()) fail();
+      const size = Number(before.size);
       budget -= size;
       const bytes = Buffer.alloc(size + 1);
       if (fs.readSync(fd, bytes, 0, bytes.length, 0) !== size ||
-          crypto.createHash('sha256').update(bytes.subarray(0, size)).digest('hex') !== digest) fail();
+          crypto.createHash('sha256').update(bytes.subarray(0, size)).digest('hex') !== digest ||
+          !current()) fail();
     } finally { fs.closeSync(fd); }
   }
 }
