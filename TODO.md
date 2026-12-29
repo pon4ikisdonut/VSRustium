@@ -74,6 +74,8 @@ The goal is a fast native Rust editor for everyday use with familiar VS Code wor
 | Multi-root | [x] Release idle language servers on demand | Close a document in one root, stop its server, check late replies and preserve the other root's unsaved buffer. |
 | Multi-root | [x] Support local `folders[].uri` entries | Mix paths and escaped file URIs. Preserve URI spelling, comments and unknown fields. Reject remote authorities and duplicate keys. |
 | Multi-root | [x] Reorder folders and scope file navigation | Move a root, save JSONC, reopen and search inside either copy of an identically named folder. Keep unsaved tabs, Git drafts and document ownership. |
+| Testing | [x] Compare two local runs | Swap two outcomes in a three-test run. Compare to a newer baseline, check filters and exclude missing or ambiguous IDs from the fix count. |
+| Workspace | [x] Quick Open in Workspace Folder | Start without an active file. Open one of two same-name files at a specific line and column, then switch to an unscoped search. |
 | Testing | [x] On dev, track Cargo packages, binary and test identity, hierarchy and source navigation | Two binaries with the same test name can run independently. |
 | Testing | [x] On dev, pytest, failed-test rerun and per-test diagnostics | Run parameterized tests, cancel a long run, rerun failures and navigate to the correct line. |
 | Testing | [x] Static node:test discovery and refresh, Python test debugging and LCOV import | Discover nested JS/TS tests without execution. Stop at a real Python breakpoint and navigate to an uncovered line. |
@@ -104,6 +106,7 @@ The goal is a fast native Rust editor for everyday use with familiar VS Code wor
 | Extensions | [x] Review a managed package for the active document language | Open a file without running code, reject a stale review and activate a Node extension without dispatching a command. |
 | Extensions | [x] Review extension activation in the workbench | Test approval, cancellation, a changed module, an editor switch and returning to Test Explorer. |
 | Extensions | [x] Explicit and implicit `onView` activation | Open a managed extension tree without an item command. Check cancellation, ambiguous IDs, missing providers and changed packages. |
+| Extensions | [x] Scope a marker review to a saved workspace folder | Check only the active file’s root. Cancel, activate without the draft and switch roots. Stop the scoped host on a mismatch. |
 | Extensions | [x] Review a literal `workspaceContains` match in a single folder | Activate an installed package only after review. Replace the matched file, a parent or the package between preview and confirmation and require a fresh review. |
 | Extensions | [x] Word and range functions for the active text document | Check a line ending, mixed Unicode, regex flags and bounds, then change three words from a reviewed command. One Undo must restore all carets. |
 | Extensions | [x] Reveal a range in the active local text editor | Check an unsaved CRLF buffer with non-BMP text. Capture the selection, edit it and undo. Refuse another URI, a split surrogate and a changed editor. |
@@ -129,6 +132,7 @@ The goal is a fast native Rust editor for everyday use with familiar VS Code wor
 - [x] **Find** — compare compact and fully resolved results at block boundaries, on Unicode lines and with empty regex matches. Measure retained capacity and search time using the same input.
 
 - [x] **Find** — select all literal occurrences or the active Find results. Exercise Unicode, zero-width matches, overlaps, CRLF, 512 cursors and a search completing after the query changes.
+- [x] **Explorer** — navigate local Outline entries in an unsaved file. Check nesting, methods and a non-BMP character before a name with language servers off.
 - [x] **Explorer** — navigate visible rows, restore focus after a menu closes and refuse a stale selection. Test a short drag and immediate Quick Open in a new editor group.
 - [x] **Testing** — dispatch Run All, Rerun Last Run, Rerun Failed and Cancel via the palette. Check the live profile with filtered rows and History open.
 - [x] **Extension host** — read all selections in an explicit command. Check rejected offsets, size accounting, stale replies and a single Undo.

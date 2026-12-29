@@ -8,6 +8,10 @@ The [20-workflow estimate](docs/PARITY.md) remains **67.5%**. The changes below 
 
 ### Added
 
+- Compare two compatible runs in Test Explorer. Filter changed outcomes and see which cases started failing or recovered.
+- Choose one workspace folder in Quick Open, then open a file by name and location. The folder picker also works without an active file.
+- Browse local declarations in Outline with language servers off. Unsaved method names and nested functions update as you edit.
+- Review a `workspaceContains` match for the active file’s folder in a saved multi-root workspace. This activation sends one folder to the Node host and omits the active editor.
 - Search and replace inside a selection. Press `Alt+L` or `Cmd+Alt+L` on macOS to toggle the range. Use Tab and Shift+Tab to move between Find and Replace.
 - Search terminal output by whole word, regular expression or both. The count warns when a long line was skipped.
 - Insert linked fields from a trusted local extension with `SnippetString` and `TextEditor.insertSnippet`.

@@ -10,6 +10,11 @@ The maintainer's [second dev series](https://github.com/pon4ikisdonut/VSRustium/
 
 ### Regression checks for the current development branch
 
+- **Folder choice.** Start Quick Open with no active tab and two roots with identical labels. Test `@main.txt:2:3`, Escape and Backspace. A changed root list invalidates the choice. Never interpret a literal filename in a scoped search as a command.
+- **Test comparison.** Pair full structured IDs within a workspace session, root and provider. Use the Python selection or extension controller and profile where applicable. Hash before truncating display strings. Enforce the 4 MiB identity budget. Do not infer success from absent, duplicated or skipped entries.
+- **Reviewed markers.** For a saved local workspace, revalidate the folder list, active path, package, marker and current trust before activation. Only send the selected folder and omit the active editor for this path. This is data minimization. A Node process can still access local files.
+- **Outline.** Reuse one snapshot per document revision, path and language. Distinguish application columns in the local tree from UTF-16 columns in a server result. Test an unsaved method, a nested function and a non-BMP character before a name.
+
 - **Selected range.** Capture the original selection before auto-navigation. Keep surrounding text for regex assertions. Do not split CRLF. Exercise replacement growth, anchors, empty hits and a reversed range. After Undo or a tab change, never turn a stale selection into a whole-document replacement. Keep the two input widgets adjacent in tab order.
 - **Terminal Find.** Check literal, whole-word and regex modes, both buttons together, a narrow header, invalid input and a new command after Escape. The live test uses a real shell on Windows and Unix. Pattern mode has an 8 KiB logical-line limit and a 250 ms budget checked between matches and lines in a worker batch.
 - **Extension snippets.** A trusted command with one selection can perform a final `insertSnippet`. Require an acknowledged native edit on the same document. Reject nested fields, unsupported options, a broken UTF-16 boundary or a stale request. Test 8 KiB input, 64 field occurrences, 64 KiB expansion and the 2 MiB editor limit.
@@ -95,6 +100,16 @@ The maintainer's [second dev series](https://github.com/pon4ikisdonut/VSRustium/
 - **Shell and debugging.** Test interrupt with an empty selection and copy with a selection. On Unix kill a terminal with an unsubmitted command. The write handle must close without injecting input. In the parallel task fixture, cancel while a child waits for input. Retry and verify the parent runs once. A DAP adapter and its launch each get a separate 30-second startup budget. The ignored `cold_initialize_outlasts` and `cold_launch_outlasts` tests each exercise an 11-second delay.
 - **Notebook.** Run a reviewed Python batch in a fresh kernel. Let a second cell use a variable from the first and force an exception before a final sentinel. Apply the completed responses once. `notebook/output_edits.rs` limits each edit to output fields and execution counts. Check unknown metadata, selections, breakpoint positions and byte-exact Undo on CRLF.
 - **Git and settings.** Open the cached branch picker from both entry points. Cancel once, then track a remote branch without fetching. Check the upstream, worktree and open documents. Repeat with an unsaved file. For shortcut sync review selected rules in two disposable profiles and try importing a conflict and a clipboard chord.
+
+### Validation of workspace folder search, local Outline and run comparisons
+
+Windows GNU passed 1,624 Rust tests. Debian 12 passed 1,699. Both passed formatting, strict Clippy and 20 CLI checks. Release smoke registered 182 Windows and 183 Linux commands. The Linux feature build passed Rust 1.91, X11, Wayland and an SSHFS round trip.
+
+In X11, Quick Open picked the second of two API folders. Inserting a character into `@main.txt` at line 2, column 3 and saving changed only that copy. Undo restored the bytes. Outline tracked renamed functions and methods with language servers off. A local extension stayed inactive on cancellation, then saw one folder and no active editor on approval. Three Python runs swapped two results and repeated the second run. Comparing runs 3 and 1 showed one regression and one fix. Comparing 3 and 2 showed no changes.
+
+[CI for 7ffc8bd](https://github.com/pon4ikisdonut/VSRustium/actions/runs/52513149072) passed Linux, Rust 1.91 and macOS. A Windows fixture stopped waiting after ten seconds during Node activation. Let the host enforce its existing 20-second deadline per request. Keep a separate watchdog for a stuck test loop and check pending state after polling. Additional runs with eight test threads passed 182 matching Windows tests and 184 Linux tests. All 13 editor bridge tests also passed with twelve Windows test threads.
+
+[CI for 2946596](https://github.com/pon4ikisdonut/VSRustium/actions/runs/52510871713) passed all ten jobs. Downloaded all three artifacts, verified 12 files and matched the Windows documentation to that commit. Packaged smoke passed on Windows, X11 and Wayland.
 
 ### Validation of scoped Find, terminal patterns and extension snippets
 

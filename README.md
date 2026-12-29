@@ -113,6 +113,10 @@ On Welcome, pin a folder or workspace to keep it near the top. **More...** or `C
 5. The merge editor recognizes labeled Git conflict markers from 3 to 128 characters wide. Review any partial block before accepting a merge.
 6. Hold `Ctrl` and press `Tab` to cycle through recently used editors. Add `Shift` to reverse direction. The list shows folder names and a dot for unsaved changes. Release `Ctrl` to switch or press `Esc` to stay in the current editor. Browsing the list does not trigger a focus-change save. Use the physical Control key on macOS too.
 
+#### Open a file in one workspace folder
+
+Choose **Go → Quick Open in Workspace Folder...**. Type a folder name or part of its path. Select the folder and press Enter. Now type the filename, optionally followed by `:line:column`. This works even when no file is open. If two folders have the same name, check their paths before choosing. Press Backspace in the empty filename field to search the whole workspace.
+
 #### Stage part of a file
 
 Save the file and open it under **Changes** in Source Control. Select **Stage Hunk** beside a group of changed lines. The other groups stay in the working tree. Open the file under **Staged Changes** and use **Unstage Hunk** to put just that group back. Both inline and side-by-side comparisons refresh after the operation.
@@ -261,6 +265,8 @@ To collapse a block and all its children, press `Ctrl+K Ctrl+[`. Press `Ctrl+K C
 
 #### Go to a symbol in the current file
 
+In Explorer, expand **Outline** to browse declarations in a local source file. Click an entry to jump to the name. With language servers off, Outline reads up to 256 named declarations from the current syntax tree, including unsaved edits. Supported languages and symbol kinds depend on the syntax grammar.
+
 Press `Ctrl+Shift+O` and type part of a name. Start with `:` to group results by kind. You can also type `@:` in Quick Open. Use the arrow keys to select a result and press Enter to jump to it. If no language server is running, the picker can use the current syntax tree. The local list covers up to 256 declarations and can follow unsaved changes. A file without a supported parser may have no local results.
 
 #### Read code with a language server
@@ -371,6 +377,7 @@ Use the Command Palette for **Testing: Run All Tests**, **Rerun Last Run**, **Re
 
 Editing a file hides its coverage and pauses these jumps. Save it and refresh the report after changes. The editor checks the local path, size, last modification time and reported line numbers. It cannot detect an old report that still matches those checks.
 - In a single local folder, an installed extension can offer **Check Cargo.toml…** for `workspaceContains:Cargo.toml`. Review the matched file, root, profile and extension before **Trust and Activate**. Automatic activation, globs and container paths are excluded.
+- In a saved multi-root workspace, open a local source file and check the folder shown in **Extensions**. For **Check Cargo.toml…**, only that folder counts. Save changes to the folder list first. **Trust and Activate** starts a local Node process. For this activation the bridge exposes one workspace folder and no active editor. Switching to another folder stops the host. This limits the input sent by the editor. The extension still runs with your account’s permissions.
 
 ![Test Explorer lists four Python definitions before the folder is trusted](docs/python-preview.png)
 
@@ -455,6 +462,10 @@ In HTML, try `ul>.item$$*3>a[href='/post/$']{Post $}` with **Emmet: Expand Abbre
 **Choose Python for a notebook** — In the notebook editor choose **Select Python** and enter the absolute path to the Python executable in an environment with `jupyter_client` and `ipykernel`. On Windows use a local drive path to a `.exe` file. Choose **Use Python**, then **Run Cell**. Check the interpreter, working directory and code before **Trust and Run Locally**. Cancel returns to the cell. Use **Shut Down Kernel** before switching. **Use Default** restores `VSRUSTIUM_JUPYTER_PYTHON` or the PATH search. Closing the notebook editor forgets your selection.
 
 **Compare test runs** — After running tests, choose **History** in Test Explorer. Pick one of the last eight runs, search names or messages and filter failures. Choose a source location to open it in the active folder. Lines can move after edits. Counts cover the full report, with up to 1,024 saved details per run. History stays in memory across folder switches in the same workspace. Clear it from the panel or reopen the workspace.
+
+In **Compare to**, choose an earlier local run from the same folder and provider. Turn on **Changed only** to see which results changed. **Regressions** counts tests that went from passing to failing. **Fixed** counts the reverse. Missing, skipped and ambiguous results cannot count as fixes. A partial comparison covers only the saved details. Python requires the same interpreter selection. Extensions require the same controller and profile.
+
+![Test Explorer compares three tests. One now fails and another now passes.](docs/test-comparison.png)
 
 **Free a language server slot** — Run **Manage Language Server Trust** in the Command Palette. A server marked **Idle** has no open documents, including background tabs. Its own indexing may still be running. Use **Stop Idle** to free that slot without revoking trust. Reopening a matching file can restart the server. **Stop Local Servers** stops all local servers and revokes approval. Container sessions have separate controls.
 
