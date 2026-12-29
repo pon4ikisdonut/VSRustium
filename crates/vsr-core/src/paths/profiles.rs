@@ -1,6 +1,8 @@
-//! Profile identities are encoded as a single portable ASCII filename. No registry,
-//! mutable global or process-wide environment variable is needed to switch windows.
+//! The original name determines a stable storage key. An optional local display
+//! label follows the profile without moving its config, data or cache.
+mod labels;
 use super::{AppPaths, Result, VsrError};
+pub use labels::ProfileList;
 use std::fmt::Write as _;
 use std::fs;
 use std::io::ErrorKind;
@@ -31,7 +33,7 @@ fn decode(id: &str) -> Option<String> {
     (!name.eq_ignore_ascii_case(AppPaths::DEFAULT_PROFILE) && key(&name) == id).then_some(name)
 }
 
-fn ordinary_dir(meta: &fs::Metadata) -> bool {
+fn ordinary(meta: &fs::Metadata, directory: bool) -> bool {
     #[cfg(windows)]
     {
         use std::os::windows::fs::MetadataExt;
@@ -40,14 +42,18 @@ fn ordinary_dir(meta: &fs::Metadata) -> bool {
             return false;
         }
     }
-    meta.is_dir() && !meta.file_type().is_symlink()
+    if directory {
+        meta.is_dir()
+    } else {
+        meta.is_file()
+    }
 }
 
 // A profile must never silently redirect to a different profile or the default.
 // Inspect the two components owned by the profile code, leaving OS roots alone.
 fn exists(dir: &Path) -> Result<bool> {
     match fs::symlink_metadata(dir) {
-        Ok(meta) if ordinary_dir(&meta) => Ok(true),
+        Ok(meta) if ordinary(&meta, true) => Ok(true),
         Ok(_) => {
             Err(VsrError::Config(format!("Expected a regular directory at {}", dir.display())))
         }
@@ -118,6 +124,15 @@ impl AppPaths {
     /// The current window's display name, independent of the current workspace.
     #[must_use]
     pub fn profile_name(&self) -> String {
+        self.profile_label.as_ref().map_or_else(
+            || self.profile_storage_name(),
+            |name| name.read().unwrap_or_else(|e| e.into_inner()).clone(),
+        )
+    }
+
+    /// Stable CLI argument, even if a different window changes the display label.
+    #[must_use]
+    pub fn profile_storage_name(&self) -> String {
         self.named_profile().unwrap_or_else(|| Self::DEFAULT_PROFILE.to_owned())
     }
 
@@ -131,9 +146,11 @@ impl AppPaths {
         Self::from_root_dirs(config, data, cache)
     }
 
-    fn named_paths(&self, id: &str) -> Self {
+    fn named_paths(&self, id: &str, label: &str) -> Self {
         let [config, data, cache] = self.profile_roots().map(|p| p.join(PROFILES).join(id));
-        Self::from_root_dirs(config, data, cache)
+        let mut paths = Self::from_root_dirs(config, data, cache);
+        paths.profile_label = Some(std::sync::Arc::new(std::sync::RwLock::new(label.into())));
+        paths
     }
 
     /// Resolve an existing local configuration for a read-only preview.
@@ -147,7 +164,11 @@ impl AppPaths {
         if name == Self::DEFAULT_PROFILE {
             return Ok(base);
         }
-        let paths = base.named_paths(&key(name));
+        let list = ProfileList::read(&base)?;
+        let identity = list.identity(name).ok_or_else(|| {
+            VsrError::Config("Source profile no longer exists. Refresh Profiles.".into())
+        })?;
+        let paths = base.named_paths(&key(identity), name);
         if name.eq_ignore_ascii_case(Self::DEFAULT_PROFILE)
             || !exists(&base.config_dir.join(PROFILES))?
             || !exists(&paths.config_dir)?
@@ -159,13 +180,14 @@ impl AppPaths {
 
     /// Open an existing profile or initialize a missing one, as requested by the CLI.
     pub fn open_profile(&self, name: &str) -> Result<Self> {
-        let paths = self.profile_target(name, false)?;
-        if !name.eq_ignore_ascii_case(Self::DEFAULT_PROFILE) {
-            for root in paths.profile_roots() {
-                make_dir(root, false)?;
-            }
-            paths.ensure_dirs()?;
+        if name.eq_ignore_ascii_case(Self::DEFAULT_PROFILE) {
+            return Ok(self.base_paths());
         }
+        let (paths, _lock) = self.profile_target(name, false)?;
+        for root in paths.profile_roots() {
+            make_dir(root, false)?;
+        }
+        paths.ensure_dirs()?;
         Ok(paths)
     }
 
@@ -182,7 +204,7 @@ impl AppPaths {
         name: &str,
         publish: impl FnOnce(&Path) -> Result<()>,
     ) -> Result<Self> {
-        let paths = self.profile_target(name, true)?;
+        let (paths, _lock) = self.profile_target(name, true)?;
         let mut reserved = Vec::new();
         let result = (|| {
             // Data and cache can share one root on Windows. Some portable
@@ -209,17 +231,12 @@ impl AppPaths {
         Ok(paths)
     }
 
-    fn profile_target(&self, name: &str, fresh: bool) -> Result<Self> {
+    fn profile_target(&self, name: &str, fresh: bool) -> Result<(Self, fs::File)> {
         Self::validate_profile_name(name)?;
         let base = self.base_paths();
         if name.eq_ignore_ascii_case(Self::DEFAULT_PROFILE) {
-            if fresh {
-                return Err(VsrError::Config("The Default profile already exists".into()));
-            }
-            return Ok(base);
+            return Err(VsrError::Config("The Default profile already exists".into()));
         }
-        let id = key(name);
-        let paths = base.named_paths(&id);
         // Preflight every root before reserving the config directory. In particular,
         // refuse to reattach orphaned data when the user requested an empty profile.
         for root in base.profile_roots() {
@@ -229,29 +246,28 @@ impl AppPaths {
             super::create_profile_tree(root)?;
             let parent = root.join(PROFILES);
             make_dir(&parent, false)?;
-            if exists(&parent.join(&id))? && fresh {
+        }
+        let guard = labels::lock(&base)?;
+        let list = ProfileList::read(&base)?;
+        if fresh {
+            list.check_available(name, None)?;
+        }
+        // The CLI also accepts the original name. Reserving that spelling
+        // ensures a delayed window launch can never select another profile.
+        let identity = list.identity(name).unwrap_or(name);
+        let paths = base.named_paths(&key(identity), list.label(identity).unwrap_or(name));
+        for root in paths.profile_roots() {
+            if exists(root)? && fresh {
                 return Err(VsrError::Config("This profile already exists".into()));
             }
         }
-        Ok(paths)
+        Ok((paths, guard))
     }
 
     /// Enumerate profiles for the chooser. Only canonical IDs in real directories
     /// are accepted. Listing never creates or modifies a profile.
     pub fn profile_names(&self) -> Result<Vec<String>> {
-        let parent = self.base_paths().config_dir.join(PROFILES);
-        let mut names = vec![Self::DEFAULT_PROFILE.to_owned()];
-        if exists(&parent)? {
-            for entry in fs::read_dir(&parent).map_err(|e| VsrError::io_path(&parent, e))? {
-                let entry = entry?;
-                let Some(name) = entry.file_name().to_str().and_then(decode) else { continue };
-                if ordinary_dir(&entry.metadata()?) {
-                    names.push(name);
-                }
-            }
-            names[1..].sort();
-        }
-        Ok(names)
+        Ok(self.profile_list()?.names())
     }
 }
 

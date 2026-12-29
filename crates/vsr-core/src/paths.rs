@@ -1,17 +1,32 @@
 mod profiles;
+pub use profiles::ProfileList;
 
 use crate::error::{Result, VsrError};
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, RwLock};
 
 const APP_DIR_NAME: &str = "vsrustium";
 
 /// Standard filesystem locations for VSRustium configuration, data, and caches.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone)]
 pub struct AppPaths {
     pub config_dir: PathBuf,
     pub data_dir: PathBuf,
     pub cache_dir: PathBuf,
+    // Shared by the window's clones. Rendering a label never performs disk I/O.
+    profile_label: Option<Arc<RwLock<String>>>,
 }
+
+// A label change must not invalidate sessions or settings reviews.
+impl PartialEq for AppPaths {
+    fn eq(&self, other: &Self) -> bool {
+        self.config_dir == other.config_dir
+            && self.data_dir == other.data_dir
+            && self.cache_dir == other.cache_dir
+    }
+}
+
+impl Eq for AppPaths {}
 
 fn create_profile_tree(path: &Path) -> Result<()> {
     let mut builder = std::fs::DirBuilder::new();
@@ -40,7 +55,7 @@ impl AppPaths {
             .join(APP_DIR_NAME);
         let cache_dir =
             dirs::cache_dir().unwrap_or_else(|| PathBuf::from(".cache")).join(APP_DIR_NAME);
-        Self { config_dir, data_dir, cache_dir }
+        Self::from_root_dirs(config_dir, data_dir, cache_dir)
     }
 
     /// Keep a test or portable profile independent of the current workspace.
@@ -53,7 +68,7 @@ impl AppPaths {
     /// Creates an `AppPaths` instance anchored at explicit directories (useful in tests).
     #[must_use]
     pub fn from_root_dirs(config_dir: PathBuf, data_dir: PathBuf, cache_dir: PathBuf) -> Self {
-        Self { config_dir, data_dir, cache_dir }
+        Self { config_dir, data_dir, cache_dir, profile_label: None }
     }
 
     /// Path to user `settings.json`.

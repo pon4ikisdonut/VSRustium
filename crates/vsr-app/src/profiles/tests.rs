@@ -1,6 +1,7 @@
 use super::*;
 use egui::{Event, Modifiers, PointerButton, Pos2, RawInput, Rect};
 
+mod rename;
 mod templates;
 
 fn picker() -> Dialog {

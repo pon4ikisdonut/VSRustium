@@ -1,5 +1,6 @@
 //! Separate windows keep their own settings, extension registry and recovery locks.
 
+mod rename;
 mod template;
 pub(crate) use template::shortcuts::collect as portable_shortcuts;
 
@@ -11,7 +12,17 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use template::{Parts, Review};
 use tokio::{process::Command, sync::oneshot};
-use vsr_core::{AppPaths, NotificationLevel};
+use vsr_core::{paths::ProfileList, AppPaths, NotificationLevel};
+
+fn check_identity(list: Option<&ProfileList>, name: &str, paths: &AppPaths) -> Result<()> {
+    if let Some(list) = list {
+        ensure!(
+            list.identity(name) == Some(paths.profile_storage_name().as_str()),
+            "The selected profile changed. Refresh Profiles."
+        );
+    }
+    Ok(())
+}
 
 #[derive(Clone, Copy)]
 enum Workspace<'a> {
@@ -66,13 +77,25 @@ impl Request {
         if self.create {
             Ok(paths.create_profile(&self.name)?)
         } else {
-            Ok(paths.open_profile(&self.name)?)
+            // A stale chooser selection must never implicitly create a profile.
+            Ok(paths.profile_source(&self.name)?)
         }
     }
 
-    fn launch(self, paths: &AppPaths, review: Option<&Review>) -> Result<Outcome> {
+    fn launch(
+        mut self,
+        paths: &AppPaths,
+        review: Option<&Review>,
+        list: Option<&ProfileList>,
+    ) -> Result<Outcome> {
         let exe = std::env::current_exe()?;
-        self.prepare(paths, review)?;
+        let target = self.prepare(paths, review)?;
+        let name = self.name.clone();
+        if !self.create {
+            check_identity(list, &name, &target)?;
+        }
+        // A label can be reassigned before the child gets to parse its CLI.
+        self.name = target.profile_storage_name();
         // A spawned window outlives its parent. Reap it if it closes first.
         let mut child = self.command(&exe).spawn().map_err(|err| if self.create {
             anyhow::anyhow!("Profile created, but the window failed to start. Refresh and open it again. {err}")
@@ -82,12 +105,13 @@ impl Request {
         tokio::spawn(async move {
             let _ = child.wait().await;
         });
-        Ok(Outcome::Launched(self.name))
+        Ok(Outcome::Launched(name))
     }
 }
 
 enum Outcome {
-    Loaded(Vec<String>),
+    Loaded(ProfileList),
+    Renamed(String),
     Reviewed(Arc<Review>),
     Created(String),
     Launched(String),
@@ -97,6 +121,8 @@ enum Outcome {
 enum Action {
     None,
     Refresh,
+    ChooseRename,
+    Rename,
     ChooseDuplicate,
     Review(Request),
     Back,
@@ -108,11 +134,14 @@ enum Action {
 #[derive(Default)]
 struct Dialog {
     names: Vec<String>,
+    list: Option<Arc<ProfileList>>,
+    current: String,
     filter: String,
     selected: String,
     draft: String,
     parts: Parts,
     duplicate: Option<String>,
+    renaming: bool,
     excluded: BTreeSet<usize>,
     focus_name: bool,
     review: Option<Arc<Review>>,
@@ -128,6 +157,14 @@ impl Dialog {
             return;
         }
         self.error = None;
+        if matches!(action, Action::ChooseRename) {
+            if self.can_rename() {
+                self.renaming = true;
+                self.draft.clone_from(&self.selected);
+                self.focus_name = true;
+            }
+            return;
+        }
         if matches!(action, Action::ChooseDuplicate) {
             if self.draft.is_empty() && self.selection(Workspace::Empty).is_ok() {
                 self.duplicate = Some(self.selected.clone());
@@ -137,6 +174,7 @@ impl Dialog {
             return;
         }
         if matches!(action, Action::Back) && self.review.is_none() {
+            self.renaming = false;
             self.duplicate = None;
             self.draft.clear();
             self.parts = Parts::default();
@@ -161,7 +199,11 @@ impl Dialog {
                 }
             }
         }
-        self.opening = matches!(action, Action::Open(_) | Action::Duplicate(_));
+        self.opening = matches!(action, Action::Open(_) | Action::Duplicate(_) | Action::Rename);
+        let list = self.list.clone();
+        let old = self.selected.clone();
+        let new = self.draft.clone();
+        let renaming = self.renaming;
         let review = self.review.clone();
         let excluded = self.excluded.clone();
         let paths = state.paths.clone();
@@ -169,19 +211,30 @@ impl Dialog {
         let (tx, rx) = oneshot::channel();
         self.worker = Some(rx);
         state.runtime.spawn_blocking(move || {
-            let result = match action {
-                Action::Open(request) => request.launch(&paths, review.as_deref()),
+            let result = (|| match action {
+                Action::Open(request) => request.launch(&paths, review.as_deref(), list.as_deref()),
+                Action::Rename => {
+                    let Some(list) = list.filter(|_| renaming) else {
+                        anyhow::bail!("Select a named profile to rename.");
+                    };
+                    paths.rename_profile(&list, &old, &new)?;
+                    Ok(Outcome::Renamed(new))
+                }
                 Action::Duplicate(request) => review
                     .filter(|_| request.duplicate.is_some())
                     .ok_or_else(|| anyhow::anyhow!("Review the duplicate profile first."))
                     .and_then(|r| r.create(&paths, &request, &excluded))
                     .map(|_| Outcome::Created(request.name)),
                 Action::Review(request) => {
-                    Review::load(&paths, request).map(|r| Outcome::Reviewed(Arc::new(r)))
+                    let review = Review::load(&paths, request)?;
+                    if let Some(name) = &review.request.duplicate {
+                        check_identity(list.as_deref(), name, &review.source)?;
+                    }
+                    Ok(Outcome::Reviewed(Arc::new(review)))
                 }
-                Action::Refresh => paths.profile_names().map(Outcome::Loaded).map_err(Into::into),
-                _ => return,
-            };
+                Action::Refresh => Ok(Outcome::Loaded(paths.profile_list()?)),
+                _ => unreachable!("handled before starting the worker"),
+            })();
             if tx.send(result).is_ok() {
                 ctx.request_repaint();
             }
@@ -199,12 +252,22 @@ impl Dialog {
         self.worker = None;
         self.opening = false;
         match result {
-            Ok(Outcome::Loaded(names)) => {
-                self.names = names;
-                if !self.names.contains(&self.selected) {
+            Ok(Outcome::Loaded(list)) => {
+                self.names = list.names();
+                if let Some(previous) = &self.list {
+                    // Refresh follows the original storage identity. Another
+                    // window may have reassigned its old label in the meantime.
+                    self.selected = previous
+                        .identity(&self.selected)
+                        .and_then(|id| list.label(id))
+                        .unwrap_or(AppPaths::DEFAULT_PROFILE)
+                        .to_owned();
+                } else if !self.names.contains(&self.selected) {
                     self.selected = AppPaths::DEFAULT_PROFILE.into();
                 }
+                self.list = Some(Arc::new(list));
             }
+            Ok(Outcome::Renamed(name)) => return Some(format!("Renamed profile to “{name}”.")),
             Ok(Outcome::Reviewed(review)) => {
                 self.excluded.clear();
                 self.review = Some(review);
@@ -227,10 +290,14 @@ impl Dialog {
     }
 
     fn selection(&self, workspace: Workspace<'_>) -> Result<Request> {
+        ensure!(!self.renaming, "Finish renaming this profile first.");
         let create = !self.draft.is_empty() || self.duplicate.is_some();
         let name = if create { &self.draft } else { &self.selected };
         AppPaths::validate_profile_name(name)?;
         if create {
+            if let Some(list) = &self.list {
+                list.check_new_name(name)?;
+            }
             if let Some(source) = &self.duplicate {
                 ensure!(
                     self.selected == *source
@@ -271,7 +338,12 @@ impl Dialog {
         // grow past that initial estimate before resorting to scrolling.
         ui.set_max_height((screen.height() - 52.).max(120.));
         egui::ScrollArea::vertical()
-            .id_salt(("profiles-body", self.review.is_some(), self.duplicate.is_some()))
+            .id_salt((
+                "profiles-body",
+                self.review.is_some(),
+                self.duplicate.is_some(),
+                self.renaming,
+            ))
             .auto_shrink([false, true])
             .show(ui, |ui| self.contents(ui, current, workspace))
             .inner
@@ -283,6 +355,9 @@ impl Dialog {
         ui.spacing_mut().button_padding = egui::vec2(10., 4.);
         let mut action = Action::None;
         let idle = self.worker.is_none();
+        if self.renaming {
+            return self.rename_form(ui, idle);
+        }
         if let Some(review) = &self.review {
             return review.draw(ui, idle, &mut self.excluded);
         }
@@ -333,29 +408,36 @@ impl Dialog {
             });
             return action;
         }
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             ui.label(egui::RichText::new("Profiles").strong().size(18.));
             if !idle {
                 ui.spinner();
             }
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if ui.add_enabled(idle, egui::Button::new("Refresh").frame(false)).clicked() {
-                    action = Action::Refresh;
-                }
-                if self.draft.is_empty()
-                    && ui
-                        .add_enabled(
-                            idle && self.selection(Workspace::Empty).is_ok(),
-                            egui::Button::new("Duplicate…").frame(false),
-                        )
-                        .on_hover_text(
-                            "Create a profile from the selected profile’s saved preferences",
-                        )
-                        .clicked()
-                {
-                    action = Action::ChooseDuplicate;
-                }
-            });
+            if ui.add_enabled(idle, egui::Button::new("Refresh").frame(false)).clicked() {
+                action = Action::Refresh;
+            }
+            if self.draft.is_empty()
+                && ui
+                    .add_enabled(
+                        idle && self.can_rename(),
+                        egui::Button::new("Rename…").frame(false),
+                    )
+                    .on_hover_text("Change the selected profile’s display name")
+                    .clicked()
+            {
+                action = Action::ChooseRename;
+            }
+            if self.draft.is_empty()
+                && ui
+                    .add_enabled(
+                        idle && self.selection(Workspace::Empty).is_ok(),
+                        egui::Button::new("Duplicate…").frame(false),
+                    )
+                    .on_hover_text("Create a profile from the selected profile’s saved preferences")
+                    .clicked()
+            {
+                action = Action::ChooseDuplicate;
+            }
         });
         if self.draft.is_empty() {
             ui.label("Each profile keeps separate settings, shortcuts, snippets, extensions and history.");
@@ -519,10 +601,21 @@ pub(crate) fn show(state: &mut VsrAppState, ctx: &Context) {
     let current = state.paths.profile_name();
     if model.selected.is_empty() {
         model.selected.clone_from(&current);
+        model.current.clone_from(&current);
         model.reopen = true;
         model.start(state, ctx, Action::Refresh);
     }
-    if let Some(message) = model.poll() {
+    let first_load = model.list.is_none();
+    let message = model.poll();
+    let current = state.paths.profile_name();
+    if model.current != current {
+        ctx.send_viewport_cmd(egui::ViewportCommand::Title(format!("VSRustium — {current}")));
+        if first_load {
+            model.selected.clone_from(&current);
+        }
+        model.current.clone_from(&current);
+    }
+    if let Some(message) = message {
         state.toast(NotificationLevel::Info, message);
     } else {
         let modal = egui::Modal::new(id)

@@ -4120,6 +4120,7 @@ name = "vsr-core"
 version = "0.2.3"
 dependencies = [
  "dirs",
+ "rustix 1.1.7",
  "serde",
  "serde_json",
  "tempfile",

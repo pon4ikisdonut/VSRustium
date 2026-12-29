@@ -133,7 +133,7 @@ fn write_json(path: &Path, values: &impl serde::Serialize) -> vsr_core::Result<(
 pub(super) struct Review {
     pub request: Request,
     owner: AppPaths,
-    source: AppPaths,
+    pub(super) source: AppPaths,
     snapshots: Vec<Snapshot>,
     contents: Contents,
 }
@@ -293,12 +293,9 @@ impl Review {
         let parts = request.parts;
         ensure!(request.create && parts.any(), "Choose a new profile and what to copy.");
         AppPaths::validate_profile_name(&request.name)?;
-        let names = paths.profile_names()?;
-        ensure!(
-            !request.name.eq_ignore_ascii_case(AppPaths::DEFAULT_PROFILE)
-                && !names.contains(&request.name),
-            "This profile already exists."
-        );
+        let list = paths.profile_list()?;
+        list.check_new_name(&request.name)?;
+        let names = list.names();
         let duplicate = request.duplicate.is_some();
         let source = if let Some(name) = &request.duplicate {
             ensure!(

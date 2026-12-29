@@ -1,5 +1,7 @@
 use super::*;
 
+mod rename;
+
 fn isolated(path: &Path) -> AppPaths {
     AppPaths::isolated(path).expect("absolute temporary root")
 }
