@@ -88,6 +88,10 @@ pub struct ExtensionContributes {
     pub snippets: Vec<ContributedSnippet>,
     #[serde(default)]
     pub commands: Vec<ContributedCommand>,
+    /// Container names are extension-defined. The native tree host validates
+    /// only the view kinds it supports, leaving other contributions intact.
+    #[serde(default, skip_serializing_if = "Value::is_null")]
+    pub views: Value,
     #[serde(default)]
     pub keybindings: Vec<ContributedKeybinding>,
 }

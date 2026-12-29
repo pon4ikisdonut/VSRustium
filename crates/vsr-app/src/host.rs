@@ -216,7 +216,7 @@ impl Launch {
         data: &Path,
         folder: PathBuf,
         scope: Option<&Scope>,
-        selection: Option<Selection>,
+        mut selection: Option<Selection>,
     ) -> Result<Self> {
         let mut locks: Vec<_> = lock_for_host(data, &folder)?.into_iter().collect();
         let owner = locks.first().map(|lock| lock.id.clone());
@@ -232,6 +232,9 @@ impl Launch {
         let mut registry = ExtensionRegistry::new();
         if manifest.extra.contains_key("extensionDependencies") || selection.is_some() {
             registry.scan_dir(&data.join("extensions"), ExtensionSource::VsRustium)?;
+        }
+        if let Some(Selection { trigger: Trigger::View(view), .. }) = &mut selection {
+            view.verify(data, &registry)?;
         }
         if let Some(selection) = &selection {
             let mut candidates = registry
@@ -302,8 +305,14 @@ impl Launch {
             selection.check_current(state)?;
         }
         let mut request = self.request;
+        let mut opening = None;
         let (command, activation_only) = match self.selection.map(|selection| selection.trigger) {
             Some(Trigger::Command(id)) => (Some(id), false),
+            Some(Trigger::View(view)) => {
+                opening = Some(view);
+                request["activateOnly"] = Value::Bool(true);
+                (None, true)
+            }
             Some(Trigger::Language(_)) => {
                 request["activateOnly"] = Value::Bool(true);
                 (None, true)
@@ -323,6 +332,7 @@ impl Launch {
             workspace: Some(Workspace::capture(state)),
             ..Host::default()
         };
+        state.host.trees.opening = opening;
         if let Err(error) = state.host.send(request, pending) {
             state.host = Host::default();
             return Err(error);
@@ -594,7 +604,10 @@ pub(crate) fn poll(state: &mut VsrAppState, ctx: &egui::Context) {
                 state.toast(NotificationLevel::Error, e);
                 return;
             }
-            if pending.activation && pending.after_activation.is_none() {
+            if pending.activation
+                && pending.after_activation.is_none()
+                && state.host.trees.opening.is_none()
+            {
                 state.toast(
                     NotificationLevel::Info,
                     format!(
@@ -608,6 +621,11 @@ pub(crate) fn poll(state: &mut VsrAppState, ctx: &egui::Context) {
             state.host.commands = reply.commands;
             for msg in reply.messages.into_iter().take(8) {
                 state.toast(NotificationLevel::Info, msg);
+            }
+            if let Some(view) = state.host.trees.opening.take() {
+                // Keep a missing-provider warning visible after any extension messages.
+                view.open(state);
+                return;
             }
             if let Some(command) = pending.after_activation {
                 let result =

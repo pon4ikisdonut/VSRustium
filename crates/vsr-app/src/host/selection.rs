@@ -1,5 +1,5 @@
 //! Shared eligibility and trust checks for manifest-driven activation.
-use super::{on_command, on_language, EditTarget, VsrAppState};
+use super::{on_command, on_language, trees::activation, EditTarget, VsrAppState};
 use crate::install::{managed, read_manifest};
 use anyhow::{ensure, Result};
 use serde_json::Value;
@@ -56,6 +56,7 @@ pub(super) fn eligible(state: &VsrAppState) -> impl Iterator<Item = &InstalledEx
 pub(super) enum Trigger {
     Command(String),
     Language(Box<on_language::Document>),
+    View(Box<activation::View>),
 }
 
 #[derive(Debug)]
@@ -93,6 +94,7 @@ impl Selection {
                 "Extension changed. Refresh Extensions and choose the command again."
             ),
             Trigger::Language(doc) => doc.check_current(state, &self.extension)?,
+            Trigger::View(view) => view.check_current(state, &self.extension)?,
         }
         Ok(())
     }
@@ -100,6 +102,7 @@ impl Selection {
     pub(super) fn description(&self) -> String {
         let event = match &self.trigger {
             Trigger::Language(doc) => doc.description(),
+            Trigger::View(view) => view.description(self.target.as_ref()),
             Trigger::Command(command) => {
                 let editor = match &self.target {
                     Some(target) => target.path.as_ref().map_or_else(

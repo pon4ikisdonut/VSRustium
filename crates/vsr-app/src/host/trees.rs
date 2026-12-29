@@ -1,6 +1,7 @@
 //! Views belong to the approved Process, never to a global extension ID.
 //! A registry update invalidates both visible rows and any action under review.
 mod actions;
+pub(crate) mod activation;
 #[cfg(test)]
 mod tests;
 mod view;
@@ -110,6 +111,7 @@ impl Page {
 
 #[derive(Default)]
 pub(crate) struct Views {
+    pub(super) opening: Option<Box<activation::View>>,
     catalog: Catalog,
     selected: Option<u64>,
     page: Option<Page>,

@@ -105,6 +105,7 @@ impl Dialog {
                 ("Activate extension for this file?", "Trust and Activate")
             }
             Some(Trigger::Command(_)) => ("Run extension command?", "Trust and Run Command"),
+            Some(Trigger::View(_)) => ("Open extension tree view?", "Trust and Open View"),
             None => ("Run local extension?", "Trust and Run"),
         };
         let response = Modal::new(Id::new("extension-host-review")).show(ctx, |ui| {

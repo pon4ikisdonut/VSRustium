@@ -9,7 +9,7 @@ use super::{
     Sense, Ui, VsrAppState,
 };
 use crate::{
-    host::on_language,
+    host::{on_language, trees::activation},
     install::dependencies::{Declarations, Report, Snapshot, Status},
     install::workspace::{disabled_label, Scope},
     marketplace::{self, Action},
@@ -166,6 +166,8 @@ fn installed(state: &mut VsrAppState, ui: &mut Ui, p: &ThemePalette, refresh: bo
     let mut manifest = None;
     let mut launch = None;
     let languages = on_language::offers(state);
+    let views = activation::offers(state);
+    let mut open_view = None;
     let mut activate = None;
     let mut manage = None;
     let mut navigation = None;
@@ -229,6 +231,24 @@ fn installed(state: &mut VsrAppState, ui: &mut Ui, p: &ThemePalette, refresh: bo
                     }
                 });
             }
+            if let Some(offers) = views.get(ext.path.as_path()).filter(|_| owned) {
+                let ready = !on_language::busy(state) && !marketplace::busy(ui.ctx());
+                egui::Frame::new().inner_margin(egui::Margin::symmetric(12, 3)).show(ui, |ui| {
+                    for offer in offers {
+                        let label = format!("Open Tree · {}…", offer.name);
+                        if ui.add_enabled(ready, egui::Button::new(label).wrap())
+                            .on_hover_text(format!(
+                                "Review onView:{} for {}\nOpens an extension tree in Extension Views. Runs local Node.js with your permissions only after approval.",
+                                offer.id, ext.id
+                            ))
+                            .on_disabled_hover_text("Wait for the current extension operation to finish.")
+                            .clicked()
+                        {
+                            open_view = Some((ext.id.clone(), offer.id.to_owned()));
+                        }
+                    }
+                });
+            }
             if selected_id.as_deref() == Some(&ext.id) && source == Some(ext.source) {
                 let (action, link) = details(state, ui, p, ext, owned, refresh);
                 navigation = link;
@@ -247,6 +267,9 @@ fn installed(state: &mut VsrAppState, ui: &mut Ui, p: &ThemePalette, refresh: bo
     }
     if let Some((package, language)) = activate {
         on_language::activate(state, &package, language);
+    }
+    if let Some((package, id)) = open_view {
+        activation::activate(state, &package, &id);
     }
     if let Some(path) = manifest {
         state.open_file(&path);
@@ -565,6 +588,8 @@ mod tests {
                     .show(ctx, |ui| super::super::show(app, ui));
                 if app.overlay == Overlay::Marketplace {
                     marketplace::show(app, ctx);
+                } else if app.overlay == Overlay::ExtensionTrust {
+                    crate::host::review::show(app, ctx);
                 }
             },
         )
@@ -631,6 +656,96 @@ mod tests {
             assert!(start.elapsed() < Duration::from_secs(5), "missing text {label}");
             std::thread::sleep(Duration::from_millis(5));
         }
+    }
+
+    #[test]
+    fn tree_offer_requires_a_review_and_opens_only_the_approved_provider() -> anyhow::Result<()> {
+        let ctx = Context::default();
+        crate::fonts::install_fonts(&ctx, None);
+        let temp = tempfile::tempdir()?;
+        let root = temp.path().canonicalize()?;
+        let paths = vsr_core::AppPaths::from_root_dirs(
+            root.join("config"),
+            root.join("data"),
+            root.join("cache"),
+        );
+        let source = root.join("source");
+        fs::create_dir(&source)?;
+        fs::write(
+            source.join("package.json"),
+            serde_json::json!({
+                "publisher":"demo","name":"orbit","version":"1.0.0","main":"index.cjs",
+                "activationEvents":["onView:demo.orbit"],
+                "contributes":{"views":{"explorer":[{"id":"demo.orbit","name":"Orbit"}]}}
+            })
+            .to_string(),
+        )?;
+        fs::write(
+            source.join("index.cjs"),
+            r#"
+            const v = require('vscode'), assert = require('node:assert/strict');
+            exports.activate = async () => {
+                assert.equal(await v.window.activeTextEditor.edit(
+                    b => b.insert(new v.Position(0,0),'unapproved')), false);
+                v.window.registerTreeDataProvider('unrelated', {
+                    getChildren() { assert.fail('wrong provider'); }, getTreeItem() {}
+                });
+                v.window.registerTreeDataProvider('demo.orbit', {
+                    getChildren() {
+                        assert.equal(v.window.activeTextEditor, undefined);
+                        return ['Saturn'];
+                    },
+                    getTreeItem(name) { return new v.TreeItem(name); }
+                });
+            };
+        "#,
+        )?;
+        crate::install::install_folder(&source, &paths.data_dir, None, None)?;
+        let mut app = VsrAppState::new_with_paths(None, crate::LogBuffer::default(), paths)?;
+        app.new_untitled_tab();
+        app.active_doc_mut().unwrap().insert_text("draft");
+        app.active_view = ActivityView::Extensions;
+        app.sidebar_visible = true;
+        app.refresh_extensions();
+        let button = "Open Tree · Orbit…";
+        wait_for_text(&ctx, &mut app, button);
+        assert!(!on_language::busy(&app) && app.host.owner.is_none());
+        let review = |app: &mut VsrAppState| {
+            click(&ctx, app, button);
+            let start = Instant::now();
+            while app.overlay != Overlay::ExtensionTrust {
+                crate::host::poll(app, &ctx);
+                assert!(start.elapsed() < Duration::from_secs(8), "review missing");
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            assert!(app.host.owner.is_none() && app.host.trees.count() == 0);
+            wait_for_text(&ctx, app, "Trust and Open View");
+        };
+        review(&mut app);
+        click(&ctx, &mut app, "Cancel");
+        assert!(app.host.owner.is_none() && !on_language::busy(&app));
+        if std::env::var("VSRUSTIUM_TEST_NODE").as_deref() == Ok("1") {
+            review(&mut app);
+            click(&ctx, &mut app, "Trust and Open View");
+            let start = Instant::now();
+            loop {
+                crate::host::poll(&mut app, &ctx);
+                if contains(&frame(&ctx, &mut app, vec![]), "Saturn") {
+                    break;
+                }
+                assert!(
+                    start.elapsed() < Duration::from_secs(10),
+                    "missing tree: {:?}",
+                    app.status_toast.as_ref().map(|message| &message.message)
+                );
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            assert_eq!(app.active_view, ActivityView::ExtensionViews);
+            assert_eq!(app.host.owner.as_deref(), Some("demo.orbit"));
+            assert_eq!(app.host.trees.count(), 2);
+            assert_eq!(app.active_doc().unwrap().buffer.text(), "draft");
+        }
+        Ok(())
     }
 
     #[test]
