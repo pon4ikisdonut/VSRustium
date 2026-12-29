@@ -254,6 +254,10 @@ impl Tree {
         self.selected.is_some()
     }
 
+    pub(super) fn selected_row(&self) -> Option<usize> {
+        self.selected
+    }
+
     pub fn selected_ids(&self) -> Vec<TestId> {
         let Some(index) = self.selected else { return Vec::new() };
         if let Some(test) = self.selected_test() {

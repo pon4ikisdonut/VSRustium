@@ -5,12 +5,18 @@ import sys
 
 provider, action, *ids = sys.argv[1:]
 sys.argv[1:] = []
+debug_cursor = action == "debug-cursor"
+if debug_cursor:
+    if len(ids) != 4:
+        sys.exit("Debug Test at Cursor requires a reviewed file and test ID.")
+    test_id, relative, revision, line_number = ids
+    action, ids = "debug", [test_id]
 if action == "debug" and (len(ids) != 1 or not ids[0].strip() or ids[0].lstrip().startswith("-")):
     sys.exit("Debug Test requires one test ID.")
 requested = set(ids)
 root = Path.cwd().resolve()
 measuring = action == "coverage"
-at_cursor = action == "cursor"
+at_cursor = action == "cursor" or debug_cursor
 file_run = action == "file" or at_cursor
 protocol = None
 
@@ -35,7 +41,11 @@ class CoverageStream:
         self.file.flush()
 
 
-if measuring or file_run:
+if debug_cursor:
+    # DAP carries individual arguments, never a command or a catalog on stdin.
+    expected = {test_id: [relative, int(line_number)]}
+    ids = [relative, revision, line_number]
+elif measuring or file_run:
     protocol = CoverageStream()
     expected = json.load(sys.stdin)
     if not expected or not isinstance(expected, dict):
@@ -64,6 +74,12 @@ if file_run:
             or any(location[0] != relative for location in expected.values())):
         sys.exit("Run File requires one local Python test file.")
     verify_file()
+    if debug_cursor:
+        import os
+        os.environ.pop("PYTEST_ADDOPTS", None)
+        # A cache prefix under an existing file cannot contain stale bytecode.
+        sys.dont_write_bytecode = True
+        sys.pycache_prefix = str(entry)
     sys.path.insert(0, str(root))
 
 
@@ -84,6 +100,14 @@ def exact_selection(items, names=requested):
             return False
         found.add(name)
     return found == names
+
+
+def exact_catalog(items):
+    if debug_cursor:
+        # Reject a second parameter at the same definition even when its ID
+        # was absent at review. Check the original ID if its location moved.
+        items = (item for item in items if item[0] in requested or item[2] == line)
+    return exact_selection(items, expected.keys())
 
 
 def emit(name, status, filename=None, line=None, failure=None):
@@ -137,7 +161,7 @@ def run_unittest():
     if requested:
         if at_cursor:
             collected = list(cases(suite))
-            if not exact_selection(((case.id(), *location(case)) for case in collected), expected.keys()):
+            if not exact_catalog((case.id(), *location(case)) for case in collected):
                 sys.exit("Test file selection changed or is ambiguous. Discover again.")
             suite = unittest.TestSuite(case for case in collected if case.id() in requested)
         else:
@@ -213,8 +237,8 @@ def run_pytest():
         def pytest_collection_modifyitems(self, config, items):
             if at_cursor:
                 # Check all IDs and locations first, including newly added parameters.
-                if any(Path(item.path).resolve() != entry for item in items) or not exact_selection(
-                    ((item.nodeid, *self.location(config, item)) for item in items), expected.keys()
+                if any(Path(item.path).resolve() != entry for item in items) or not exact_catalog(
+                    (item.nodeid, *self.location(config, item)) for item in items
                 ):
                     pytest.exit("Test file selection changed or is ambiguous. Discover again.", returncode=4)
             if requested and (not file_run or at_cursor):
@@ -289,7 +313,7 @@ def run_pytest():
         options.append("--collect-only")
     elif action == "debug":
         options.append("--capture=no")
-    elif measuring or file_run:
+    if measuring or file_run:
         # Do not let project addopts start another coverage writer or distribute the run.
         options.extend(["-o", "addopts=", "-p", "no:cov", "-p", "no:cacheprovider", "-p", "no:xdist"])
     if file_run:

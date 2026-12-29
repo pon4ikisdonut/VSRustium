@@ -1,4 +1,6 @@
 //! One-shot, local Debug Test launches share the debugger's DAP session.
+mod cursor;
+pub(crate) use cursor::debug_at_cursor;
 #[cfg(test)]
 mod tests;
 
@@ -16,6 +18,7 @@ pub(super) struct Review {
     root: PathBuf,
     provider: Provider,
     test: TestId,
+    cursor: Option<cursor::Target>,
     python_input: String,
     generation: u64,
     adapter: String,
@@ -23,16 +26,21 @@ pub(super) struct Review {
 }
 
 fn selection<'a>(model: &'a Explorer, state: &VsrAppState) -> Result<&'a TestId, &'static str> {
+    let id = model.tree.selected_test().ok_or("Select one Python test.")?;
+    check(model, state, id)?;
+    Ok(id)
+}
+
+fn check(model: &Explorer, state: &VsrAppState, id: &TestId) -> Result<(), &'static str> {
     if model.in_container || model.route.is_some() {
         return Err("Debug Test is unavailable in Dev Containers.");
     }
     if !model.can_start() || state.active_root() != Some(&model.root) {
         return Err("Choose an interpreter and trust the active folder before debugging.");
     }
-    if state.dap_host.has_session() {
+    if state.dap_host.has_session() || state.task_runner.prelaunch() {
         return Err("Stop the current debug session first.");
     }
-    let id = model.tree.selected_test().ok_or("Select one Python test.")?;
     if !model.provider.uses_python()
         || id.target != Target::Python
         || model.tests.get(id).is_none_or(|case| case.status == Status::Missing)
@@ -46,7 +54,7 @@ fn selection<'a>(model: &'a Explorer, state: &VsrAppState) -> Result<&'a TestId,
     {
         return Err("This test ID cannot be debugged.");
     }
-    Ok(id)
+    Ok(())
 }
 
 pub(super) fn executable(command: &str, cwd: &Path) -> Result<String, String> {
@@ -73,8 +81,17 @@ pub(super) fn executable(command: &str, cwd: &Path) -> Result<String, String> {
 }
 
 impl Review {
-    fn resolve(model: &Explorer, state: &VsrAppState) -> Result<Self, String> {
-        let test = selection(model, state)?;
+    pub(super) fn at_cursor(&self) -> bool {
+        self.cursor.is_some()
+    }
+
+    fn resolve(model: &Explorer, state: &VsrAppState, at_cursor: bool) -> Result<Self, String> {
+        let (test, cursor) = if at_cursor {
+            let (id, target) = cursor::Target::capture(model, state)?;
+            (id, Some(target))
+        } else {
+            (selection(model, state)?.clone(), None)
+        };
         let root = model.root.canonicalize().map_err(|err| err.to_string())?;
         if !root.is_dir() {
             return Err("The test folder is unavailable.".into());
@@ -83,21 +100,26 @@ impl Review {
         let program = executable(model.python.trim(), &cwd)?;
         let adapter = executable(crate::launch::adapter("debugpy")?.command, &cwd)?;
         let provider = if model.provider == Provider::Pytest { "pytest" } else { "unittest" };
+        let mut args = vec![provider.into(), "debug".into(), test.name.to_string()];
+        if let Some(target) = &cursor {
+            target.configure(&model.root, &mut args)?;
+        }
         Ok(Self {
             root: model.root.clone(),
             provider: model.provider,
-            test: test.clone(),
+            cursor,
             python_input: model.python.clone(),
             generation: state.dap_host.generation(),
             adapter,
             config: DapLaunchConfig {
                 name: format!("Debug {provider} · {}", test.name),
                 program: program.into(),
-                args: vec![provider.into(), "debug".into(), test.name.to_string()],
+                args,
                 cwd: Some(cwd),
                 stop_on_entry: false,
                 env: vec![("PYTHONUTF8".into(), "1".into())],
             },
+            test,
         })
     }
 
@@ -106,7 +128,10 @@ impl Review {
             && self.python_input == model.python
             && self.provider == model.provider
             && self.generation == state.dap_host.generation()
-            && selection(model, state) == Ok(&self.test)
+            && match &self.cursor {
+                Some(target) => target.current(model, state, &self.test),
+                None => selection(model, state) == Ok(&self.test),
+            }
     }
 }
 
@@ -117,9 +142,11 @@ pub(super) fn discard_stale(model: &mut Explorer, state: &VsrAppState) {
 }
 
 fn confirm(model: &mut Explorer, state: &mut VsrAppState) -> Result<(), String> {
+    model.reset_if_changed(state);
     let review = model.debug_review.take().ok_or("Review the selected test first.")?;
     // Re-resolve PATH and the working folder only on user actions, never per frame.
-    if review != Review::resolve(model, state)? {
+    if !review.current(model, state) || review != Review::resolve(model, state, review.at_cursor())?
+    {
         return Err("Debug target changed. Review the selected test again.".into());
     }
     let spec = crate::launch::adapter("debugpy")?;
@@ -147,7 +174,7 @@ pub(super) fn show(ui: &mut Ui, state: &mut VsrAppState, model: &mut Explorer) {
             .on_hover_text("Review the selected test before launching debugpy")
             .clicked()
         {
-            match Review::resolve(model, state) {
+            match Review::resolve(model, state, false) {
                 Ok(review) => model.debug_review = Some(review),
                 Err(error) => state.toast(NotificationLevel::Error, error),
             }
@@ -157,6 +184,16 @@ pub(super) fn show(ui: &mut Ui, state: &mut VsrAppState, model: &mut Explorer) {
 
     ui.strong(format!("Debug locally · {}", review.provider.label()));
     ui.add(egui::Label::new(review.test.name.as_ref()).wrap());
+    if let Some(cursor) = &review.cursor {
+        ui.add(
+            egui::Label::new(format!(
+                "At cursor: {} · line {}",
+                cursor.source.path.display(),
+                cursor.source.line
+            ))
+            .wrap(),
+        );
+    }
     if let Some(cwd) = &review.config.cwd {
         ui.add(egui::Label::new(format!("Folder: {}", cwd.display())).wrap());
     }

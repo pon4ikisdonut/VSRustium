@@ -39,6 +39,7 @@ pub fn execute_command(state: &mut VsrAppState, ctx: &Context, command_id: &str)
         "workbench.action.tasks.terminate" => crate::tasks::terminate(state),
         "testing.runCurrentFile" => crate::testing::run_current_file(state, ctx),
         "testing.runAtCursor" => crate::testing::run_at_cursor(state, ctx),
+        "testing.debugAtCursor" => crate::testing::debug_at_cursor(state, ctx),
         "testing.runAll" => RunCommand::All.execute(state, ctx),
         "testing.reRunLastRun" => RunCommand::Last.execute(state, ctx),
         "testing.reRunFailTests" => RunCommand::Failed.execute(state, ctx),

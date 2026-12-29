@@ -439,6 +439,7 @@ pub fn builtin_commands() -> Vec<CommandDescriptor> {
         cmd!("editor.action.peekDefinition", "Peek Definition", Some("Go"), Some("Alt+F12")),
         cmd!("testing.runCurrentFile", "Run Tests in Current File", Some("Testing"), None),
         cmd!("testing.runAtCursor", "Run Test at Cursor", Some("Testing"), None),
+        cmd!("testing.debugAtCursor", "Debug Test at Cursor", Some("Testing"), None),
         cmd!("testing.runAll", "Run All Tests", Some("Testing"), None),
         cmd!("testing.reRunLastRun", "Rerun Last Run", Some("Testing"), None),
         cmd!("testing.reRunFailTests", "Rerun Failed Tests", Some("Testing"), None),

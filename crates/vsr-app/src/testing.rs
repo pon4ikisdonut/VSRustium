@@ -8,6 +8,7 @@ mod current;
 pub(crate) use commands::RunCommand;
 pub(crate) use current::{run_at_cursor, run_current_file};
 mod debug;
+pub(crate) use debug::debug_at_cursor;
 mod history;
 mod runner;
 #[cfg(test)]
@@ -834,6 +835,7 @@ fn actions(ui: &mut Ui, state: &mut VsrAppState, model: &mut Explorer) {
 }
 
 fn draw(ui: &mut Ui, state: &mut VsrAppState, model: &mut Explorer) -> bool {
+    let cursor_review = model.debug_review.as_ref().is_some_and(debug::Review::at_cursor);
     let close = ui
         .horizontal(|ui| {
             ui.label(
@@ -847,7 +849,7 @@ fn draw(ui: &mut Ui, state: &mut VsrAppState, model: &mut Explorer) -> bool {
                     )
                     .on_hover_text("Close Test Explorer")
                     .clicked();
-                if model.pending.is_none() {
+                if model.pending.is_none() && !cursor_review {
                     model.history.toggle(ui);
                 }
                 close
@@ -857,6 +859,12 @@ fn draw(ui: &mut Ui, state: &mut VsrAppState, model: &mut Explorer) -> bool {
         .inner;
     if state.active_root().is_none() {
         ui.label("Open a workspace folder first.");
+        return close;
+    }
+    // Keep approval visible at the top even if the target is filtered out.
+    // The underlying tree selection and filter stay intact on cancellation.
+    if cursor_review {
+        ui.push_id("debug-at-cursor", |ui| debug::show(ui, state, model));
         return close;
     }
     if model.history.visible() {

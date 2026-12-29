@@ -1,3 +1,5 @@
+mod at_cursor;
+
 use super::*;
 use crate::state::PanelTab;
 use crate::testing::tests::click;
