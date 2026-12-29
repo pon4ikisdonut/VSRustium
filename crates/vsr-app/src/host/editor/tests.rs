@@ -26,6 +26,7 @@ fn activate(state: &mut VsrAppState, ctx: &egui::Context, root: &Path) -> Result
     fs::write(root.join("index.cjs"), include_str!("fixture/index.cjs"))?;
     state.host = Host {
         process: Some(Process::spawn()?),
+        source: Some(root.to_owned()),
         workspace: Some(Workspace::capture(state)),
         ..Host::default()
     };
@@ -289,5 +290,83 @@ fn host_selections_reject_secondary_changes_and_switch_away_then_back() -> Resul
         assert_eq!(doc.history.undo_len(), 0);
         assert_eq!(doc.cursors, before);
     }
+    Ok(())
+}
+
+#[test]
+fn show_text_document_live_node_uses_dirty_utf16_snapshot_and_acknowledges_selection() -> Result<()>
+{
+    if !with_node() {
+        return Ok(());
+    }
+    let tmp = tempfile::tempdir()?;
+    let ctx = egui::Context::default();
+    let mut state = example(tmp.path())?;
+    let doc = state.active_doc_mut().unwrap();
+    doc.cursors = vec![Cursor::collapsed(3)];
+    doc.insert_text("!");
+    doc.cursors.push(Cursor::collapsed(0));
+    let version = doc.version;
+    let text = doc.buffer.text();
+    activate(&mut state, &ctx, tmp.path())?;
+    state.editor_focused = false;
+    state.terminal_focused = true;
+    host::registered(&mut state, "selection.showChecks")?;
+    wait(&mut state, &ctx);
+    assert_eq!(state.status_toast.as_ref().unwrap().message, "Selection confirmed");
+    let doc = state.active_doc().unwrap();
+    assert_eq!(doc.cursors, [Cursor::selection(6, 11)]);
+    assert_eq!(state.reveal_target, Some((doc.id, version, doc.cursor_position())));
+    assert!(doc.is_dirty() && !state.editor_focused && state.terminal_focused);
+    assert_eq!(doc.version, version);
+    assert_eq!(doc.history.undo_len(), 1);
+    assert_eq!(doc.buffer.text(), text);
+
+    host::registered(&mut state, "selection.showEdit")?;
+    wait(&mut state, &ctx);
+    assert!(state.editor_focused && !state.terminal_focused);
+    let doc = state.active_doc_mut().unwrap();
+    assert_eq!(doc.buffer.text(), "🚀aß!\r\nx日y\nokZ\r\n");
+    assert!(doc.undo());
+    assert_eq!(doc.buffer.text(), text);
+    assert_eq!(doc.cursors, [Cursor::selection(10, 11)]);
+    assert!(doc.undo());
+    assert_eq!(doc.buffer.text(), INPUT);
+    assert_eq!(fs::read_to_string(tmp.path().join("example.txt"))?, INPUT);
+    Ok(())
+}
+
+#[test]
+fn show_text_document_live_node_rejects_stale_requests_before_reporting_success() -> Result<()> {
+    if !with_node() {
+        return Ok(());
+    }
+    let tmp = tempfile::tempdir()?;
+    let ctx = egui::Context::default();
+    let mut state = example(tmp.path())?;
+    activate(&mut state, &ctx, tmp.path())?;
+    let tab = state.active_tab.unwrap();
+    for mode in ["selection", "tab", "version"] {
+        state.status_toast = None;
+        host::registered(&mut state, "selection.staleShow")?;
+        match mode {
+            "selection" => state.active_doc_mut().unwrap().cursors[1] = Cursor::collapsed(6),
+            "tab" => {
+                state.new_untitled_tab();
+            }
+            _ => state.active_doc_mut().unwrap().insert_text("user"),
+        }
+        let doc = state.active_doc().unwrap();
+        let before = (doc.cursors.clone(), doc.buffer.text());
+        wait(&mut state, &ctx);
+        assert_eq!(state.status_toast.as_ref().unwrap().message, "Navigation rejected");
+        let doc = state.active_doc().unwrap();
+        assert_eq!((doc.cursors.clone(), doc.buffer.text()), before);
+        state.select_tab(tab);
+    }
+    state.new_untitled_tab();
+    host::registered(&mut state, "selection.show")?;
+    wait(&mut state, &ctx);
+    assert!(state.status_toast.as_ref().unwrap().message.contains("local file"));
     Ok(())
 }

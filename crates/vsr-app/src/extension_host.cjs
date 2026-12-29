@@ -184,19 +184,25 @@ function commandPicker(seq) {
   const plain = value => typeof value === 'string' && value.length <= 512 &&
     [...value].length <= 256 &&
     !/[\x00-\x1f\x7f-\x9f\u00ad\u061c\u200b\u200e\u200f\u2028-\u202e\u2060\u2066-\u2069\ud800-\udfff\ufeff]/u.test(value);
-  function ask(pick, count) {
-    const line = JSON.stringify({seq, pick}) + '\n';
+  function ask(pick, count, navigation = false) {
+    const line = JSON.stringify(navigation ? {seq, show:pick} : {seq, pick}) + '\n';
     if (Buffer.byteLength(line) > 65536) throw Error('Extension dialog exceeds 64 KiB');
     if (pending || closed || pick.id !== number + 1 || number >= 4)
       throw Error('Stale or excessive extension dialog');
     number++;
     let resolve;
     const done = new Promise(finish => { resolve = finish; });
-    pending = {resolve, done, count, many:pick.many === true};
+    pending = {resolve, done, count, many:pick.many === true, navigation};
     send(line);
     return done;
   }
   return {
+    async reveal(request) {
+      if (!await ask({...request, id:number + 1}, 0, true)) {
+        calls.getStore().canEdit = false;
+        throw Error('The active editor changed or is no longer available');
+      }
+    },
     async show(items, options = {}, token) {
       if (closed) return;
       if (pending) throw Error('Another Quick Pick is already open');
@@ -285,6 +291,14 @@ function commandPicker(seq) {
     },
     answer(reply) {
       if (!pending || reply?.seq !== seq || reply.pick !== number) return;
+      if (pending.navigation) {
+        if (typeof reply.shown !== 'boolean') return;
+        if (!reply.shown) closed = true;
+        const {resolve} = pending;
+        pending = undefined;
+        resolve(reply.shown);
+        return;
+      }
       const result = pending.many ? reply.indices : pending.count ? reply.index : reply.value;
       if (result === null) closed = true;
       else if (pending.many) {
@@ -309,6 +323,7 @@ const api = {
   Position, Range, Selection, Uri, EndOfLine, Disposable,
   window: {
     get activeTextEditor() { return calls.getStore()?.editor; },
+    showTextDocument,
     onDidChangeActiveTextEditor:active.subscribe,
     async showQuickPick(items, options, token) {
       return calls.getStore()?.picker?.show(items, options, token);
@@ -375,6 +390,51 @@ function wordPattern(regex) {
   const pattern = new RegExp(source, flags.includes('g') ? flags : flags + 'g');
   if (pattern.test('')) throw Error('Word RegExp must not match an empty string');
   return pattern;
+}
+
+// Identity is scoped to the current command. No path, URL, or editor ID
+// supplied by the extension is ever used to find an editor.
+const showTargets = new WeakMap();
+async function showTextDocument(target, options, preserveFocus) {
+  const call = calls.getStore(), editor = call?.editor, bound = showTargets.get(editor);
+  if (!call?.canEdit || !call.picker || !call.configuration || !bound)
+    throw Error('showTextDocument requires a local file in an active command');
+  const {document, uri, path, version, dirty, offset, exact} = bound;
+  if ((target !== document && target !== uri) || editor.document !== document ||
+      document.uri !== uri || document.fileName !== path || document.version !== version ||
+      uri.scheme !== 'file' || uri.fsPath !== path || uri.path !== path ||
+      uri.authority || uri.query || uri.fragment)
+    throw Error('Expected the current document or its original URI');
+  if (options !== undefined) {
+    if (!options || typeof options !== 'object' ||
+        ![Object.prototype, null].includes(Object.getPrototypeOf(options)) ||
+        Reflect.ownKeys(options).some(k => k !== 'selection' && k !== 'preserveFocus') ||
+        preserveFocus !== undefined)
+      throw Error('Only selection and preserveFocus are supported');
+    preserveFocus = options.preserveFocus;
+  }
+  if (preserveFocus !== undefined && typeof preserveFocus !== 'boolean')
+    throw TypeError('Expected boolean preserveFocus');
+  let selection, next;
+  const range = options?.selection;
+  if (range !== undefined) {
+    if (!(range instanceof Range)) throw TypeError('Expected a Range');
+    const start = offset(range.start), end = offset(range.end);
+    if (start > end) throw RangeError('Invalid range');
+    selection = [start, end];
+    next = new Selection(exact(start), exact(end));
+  }
+  if (call.edited !== undefined || call.showing || call.editing)
+    throw Error('Cannot show a document during or after an edit or another navigation');
+  call.showing = true;
+  try {
+    await call.picker.reveal({version, dirty, selection, preserveFocus:preserveFocus ?? false});
+    if (next) {
+      editor.selections = [next];
+      editor.selection = next;
+    }
+    return editor;
+  } finally { call.showing = false; }
 }
 
 function snapshot(doc) {
@@ -498,11 +558,11 @@ function snapshot(doc) {
       return text.slice(offsetAt(start), offsetAt(end));
     }
   };
-  return {
+  const editor = {
     selection:selections[0], selections, document,
     async edit(fn) {
       const call = calls.getStore();
-      if (!call?.canEdit || call.editor !== this) return false;
+      if (!call?.canEdit || call.editor !== this || call.showing) return false;
       if (call.edited !== undefined) throw Error('Only one edit transaction per command is supported');
       const edits = [];
       let open = true, result, bytes = 0, invalid;
@@ -525,9 +585,12 @@ function snapshot(doc) {
           throw error;
         }
       };
-      try { result = fn({replace, delete:r => replace(r, ''), insert:(p,s) => replace({start:p,end:p}, s)}); }
-      finally { open = false; }
-      if (result?.then) await result;
+      call.editing = (call.editing || 0) + 1;
+      try {
+        try { result = fn({replace, delete:r => replace(r, ''), insert:(p,s) => replace({start:p,end:p}, s)}); }
+        finally { open = false; }
+        if (result?.then) await result;
+      } finally { --call.editing; }
       if (invalid) throw invalid;
       if (!edits.length) return true;
       if (call.edited !== undefined) throw Error('Only one edit transaction per command is supported');
@@ -555,6 +618,18 @@ function snapshot(doc) {
       return true;
     }
   };
+  if (command && doc.path) {
+    showTargets.set(editor, {
+      document, uri:document.uri, path:doc.path, version:doc.version, dirty:document.isDirty, exact,
+      offset({line, character}) {
+        if (!Number.isSafeInteger(line) || !Number.isSafeInteger(character) ||
+            line < 0 || line >= starts.length || character < 0 || character > lineEnd(line) - starts[line])
+          throw RangeError('Selection outside the document');
+        return starts[line] + character;
+      }
+    });
+  }
+  return editor;
 }
 
 // No background document stream. Report at most one complete change between

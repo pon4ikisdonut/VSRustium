@@ -5,6 +5,7 @@
   "main": "./index.cjs",
   "contributes": {
     "commands": [
+      {"command":"selection.show","title":"Select Third Line of Active File"},
       {"command":"selection.upper","title":"Uppercase Selections and Mark Carets"},
       {"command":"selection.words","title":"Uppercase Words at Carets"},
       {"command":"selection.insert","title":"Insert Two Letters at the First Caret"}

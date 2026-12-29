@@ -5,6 +5,9 @@ use anyhow::{ensure, Result};
 use serde::de::{self, Deserialize, Deserializer, SeqAccess, Visitor};
 use vsr_editor::{normalize_line_endings, EditGroup, EditOp, EditorDocument, TextBuffer};
 
+mod show;
+pub(super) use show::Show;
+
 pub(super) const LIMIT: usize = 512;
 
 fn inside_crlf(buffer: &TextBuffer, at: usize) -> bool {

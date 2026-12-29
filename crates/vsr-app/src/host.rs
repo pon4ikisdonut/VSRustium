@@ -55,6 +55,7 @@ pub(crate) fn review_path(path: &Path) -> String {
 struct Reply {
     seq: u64,
     pick: Option<picker::Request>,
+    show: Option<editor::Show>,
     notice: Option<trees::Catalog>,
     views: Option<trees::Catalog>,
     tree: Option<trees::Page>,
@@ -692,6 +693,12 @@ pub(crate) fn poll(state: &mut VsrAppState, ctx: &egui::Context) {
         return;
     }
     if let Ok(reply) = &mut result {
+        if let Some(request) = reply.show.take() {
+            if let Err(error) = request.respond(state, ctx, reply.seq) {
+                picker::stop(state, error);
+            }
+            return;
+        }
         if let Some(request) = reply.pick.take() {
             if let Err(error) = picker::open(state, ctx, reply.seq, request) {
                 picker::stop(state, error);

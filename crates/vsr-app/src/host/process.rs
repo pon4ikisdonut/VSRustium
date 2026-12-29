@@ -39,6 +39,7 @@ enum Outbound {
 
 #[derive(Debug)]
 pub(super) enum Answer {
+    Shown(bool),
     Index(Option<usize>),
     Indices(Option<Vec<usize>>),
     Value(Option<String>),
@@ -46,7 +47,10 @@ pub(super) enum Answer {
 
 impl Answer {
     fn cancelled(&self) -> bool {
-        matches!(self, Self::Index(None) | Self::Indices(None) | Self::Value(None))
+        matches!(
+            self,
+            Self::Shown(false) | Self::Index(None) | Self::Indices(None) | Self::Value(None)
+        )
     }
 }
 
@@ -186,6 +190,9 @@ fn write_requests(mut writer: impl Write, requests: Receiver<Outbound>) -> Resul
                 ensure!(target == seq && choice == Some(pick), "Stale extension dialog answer");
                 choice = (!answer.cancelled() && pick < 4).then_some(pick + 1);
                 let answer = match answer {
+                    Answer::Shown(shown) => {
+                        serde_json::json!({"seq":seq,"pick":pick,"shown":shown})
+                    }
                     Answer::Index(index) => {
                         serde_json::json!({"seq":seq,"pick":pick,"index":index})
                     }
@@ -218,9 +225,10 @@ fn read_replies(
         reader.by_ref().take(16 * 1024 * 1024).read_line(&mut line)?;
         ensure!(line.ends_with('\n'), "Host stopped or exceeded response limit");
         let mut reply: Reply = serde_json::from_str(&line)?;
-        if let Some(pick) = &reply.pick {
+        if reply.pick.is_some() || reply.show.is_some() {
             ensure!(
                 reply.seq == expected
+                    && (reply.pick.is_some() != reply.show.is_some())
                     && line.len() <= 65536
                     && reply.notice.is_none()
                     && reply.views.is_none()
@@ -232,9 +240,11 @@ fn read_replies(
                     && reply.messages.is_empty()
                     && reply.edited.is_none()
                     && reply.error.is_none(),
-                "Invalid Quick Pick event"
+                "Invalid Quick Pick or editor navigation event"
             );
-            pick.validate()?;
+            if let Some(pick) = &reply.pick {
+                pick.validate()?;
+            }
             if results.send(Ok(reply)).is_err() {
                 return Ok(());
             }
@@ -437,7 +447,9 @@ mod tests {
         mixed["edited"] = json!("discard");
         let mut future = event.clone();
         future["seq"] = 2.into();
-        for invalid in [too_many, oversized, mixed, future] {
+        let mut mixed_navigation = event.clone();
+        mixed_navigation["show"] = json!({"id":1,"version":1,"dirty":false,"preserveFocus":false});
+        for invalid in [too_many, oversized, mixed, future, mixed_navigation] {
             let (sender, received) = mpsc::sync_channel(3);
             let records = format!("{event}\n{invalid}\n");
             let error = read_replies(

@@ -1,9 +1,53 @@
 const v = require('vscode');
 const assert = require('node:assert/strict');
 
-exports.activate = () => {
+exports.activate = async () => {
   const active = v.window.activeTextEditor;
   if (active) assert.equal(active.selections.length, 1);
+  const show = v.window.showTextDocument;
+  await assert.rejects(show(active?.document), /active command/);
+  v.commands.registerCommand('selection.show', async () => {
+    const doc = v.window.activeTextEditor.document;
+    const selection = doc.lineAt(Math.min(2, doc.lineCount - 1)).range;
+    await show(doc, {selection});
+  });
+  v.commands.registerCommand('selection.showChecks', async () => {
+    const editor = v.window.activeTextEditor, doc = editor.document;
+    assert(doc.isDirty);
+    await assert.rejects(show(active.document), /current document/);
+    await assert.rejects(show(active.document.uri), /current document/);
+    await assert.rejects(show(v.Uri.file(doc.fileName + '.other')), /current document/);
+    await assert.rejects(show({...doc}), /current document/);
+    await assert.rejects(show(doc, {preview:true}), /Only selection/);
+    await assert.rejects(show(doc, 2), /Only selection/);
+    await assert.rejects(show(doc, {selection:new v.Range(0, 1, 0, 2)}), /UTF-16/);
+    await assert.rejects(show(doc, {selection:new v.Range(0, 0, 0, 100)}), /outside/);
+    const previous = editor.selections;
+    assert.equal(await show(doc, undefined, true), editor);
+    assert.equal(editor.selections, previous);
+    assert.equal(previous.length, 2);
+    const selection = new v.Range(1, 0, 2, 2);
+    const result = await show(doc.uri, {selection, preserveFocus:true});
+    assert.equal(result, editor);
+    assert.equal(result, v.window.activeTextEditor);
+    assert.equal(result.selections.length, 1);
+    assert.equal(result.selections[0], result.selection);
+    assert(result.selection instanceof v.Selection && result.selection.isEqual(selection));
+    assert.equal(doc.getText(result.selection), 'x日y\n🦀');
+    v.window.showInformationMessage('Selection confirmed');
+  });
+  v.commands.registerCommand('selection.showEdit', async () => {
+    const doc = v.window.activeTextEditor.document;
+    const shown = await show(doc, {selection:new v.Range(2, 0, 2, 2)});
+    assert(await shown.edit(b => b.replace(shown.selection, 'ok')));
+    await assert.rejects(show(doc), /after an edit/);
+  });
+  v.commands.registerCommand('selection.staleShow', async () => {
+    const editor = v.window.activeTextEditor;
+    await assert.rejects(show(editor.document, {selection:new v.Range(0, 0, 0, 0)}), /changed/);
+    assert.equal(await editor.edit(b => b.insert(new v.Position(0, 0), 'wrong')), false);
+    v.window.showInformationMessage('Navigation rejected');
+  });
   v.commands.registerTextEditorCommand('selection.words', (editor, builder) => {
     const doc = editor.document, seen = new Set();
     for (const {active} of editor.selections) {
