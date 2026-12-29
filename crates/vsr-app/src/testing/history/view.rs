@@ -1,4 +1,4 @@
-use super::{Explorer, History, Row, Run, Status, VsrAppState, MAX_RUNS};
+use super::{compare::Comparison, Explorer, History, Row, Run, Status, VsrAppState, MAX_RUNS};
 use crate::state::Overlay;
 use egui::{Label, RichText, ScrollArea, TextEdit, Ui};
 use vsr_core::NotificationLevel;
@@ -8,6 +8,8 @@ pub(super) struct View {
     number: u64,
     query: String,
     failed_only: bool,
+    changed_only: bool,
+    comparison: Option<Comparison>,
     matches: Vec<usize>,
     selected: Option<usize>,
 }
@@ -100,12 +102,13 @@ impl History {
         let run = &self.runs[selected];
         ui.separator();
         run.summary(ui, state);
+        let changed = view.compare(ui, run, self.runs.iter().skip(selected + 1));
         if run.rows.is_empty() {
             view.filter(run);
             ui.weak("No individual test results were reported.");
             return;
         }
-        view.results(ui, state, run);
+        view.results(ui, state, run, changed);
     }
 }
 
@@ -179,11 +182,76 @@ impl Run {
 }
 
 impl View {
+    fn compare<'a>(
+        &mut self,
+        ui: &mut Ui,
+        run: &Run,
+        older: impl Iterator<Item = &'a Run> + Clone,
+    ) -> bool {
+        let previous = self.comparison.as_ref().map(|c| c.baseline);
+        let mut choice = previous.filter(|&number| {
+            run.number == self.number && older.clone().any(|r| r.number == number)
+        });
+        if !run.rows.is_empty() && older.clone().next().is_some() {
+            if older.clone().any(|base| run.accepts(base)) {
+                ui.horizontal_wrapped(|ui| {
+                    ui.weak("Compare to");
+                    for base in older.filter(|base| run.accepts(base)) {
+                        if ui
+                            .selectable_label(
+                                choice == Some(base.number),
+                                format!("#{}", base.number),
+                            )
+                            .on_hover_text(format!("{} · {}", base.title(), base.kind))
+                            .clicked()
+                        {
+                            choice = Some(base.number);
+                            self.comparison = Comparison::new(run, base);
+                        }
+                    }
+                    if choice.is_some()
+                        && ui.small_button("Off").on_hover_text("Stop comparing").clicked()
+                    {
+                        choice = None;
+                    }
+                });
+            } else if run.in_container {
+                ui.weak("Comparison unavailable for container runs.");
+            } else {
+                ui.weak("No earlier results for this folder and runner.");
+            }
+        }
+        if choice.is_none() {
+            self.comparison = None;
+            self.changed_only = false;
+        }
+        if let Some(c) = &self.comparison {
+            ui.label(format!("{} compared · {} changed", c.paired, c.changed));
+            ui.label(format!("Regressions {} · Fixed {}", c.regressions, c.fixed));
+            let unpaired = run.counts.total() - c.paired;
+            if c.partial || unpaired != 0 || c.unpaired_base != 0 {
+                ui.weak(format!("Unpaired · {unpaired} here · {} in baseline", c.unpaired_base));
+                if c.partial {
+                    ui.weak("Partial results. Only saved pairs are compared.");
+                }
+            }
+        }
+        previous != choice
+    }
+
     fn filter(&mut self, run: &Run) {
         let query = self.query.trim().to_lowercase();
         self.matches.clear();
         for (index, row) in run.rows.iter().enumerate() {
             if self.failed_only && row.status != Status::Failed {
+                continue;
+            }
+            if self.changed_only
+                && !self
+                    .comparison
+                    .as_ref()
+                    .is_some_and(|c| c.prior[index].is_some_and(|before| before != row.status))
+            {
                 continue;
             }
             if query.is_empty()
@@ -202,7 +270,7 @@ impl View {
         self.number = run.number;
     }
 
-    fn results(&mut self, ui: &mut Ui, state: &mut VsrAppState, run: &Run) {
+    fn results(&mut self, ui: &mut Ui, state: &mut VsrAppState, run: &Run, compare_changed: bool) {
         let changed = ui
             .add(
                 TextEdit::singleline(&mut self.query)
@@ -211,9 +279,11 @@ impl View {
                     .desired_width(ui.available_width()),
             )
             .changed();
-        let reset_scroll = ui.checkbox(&mut self.failed_only, "Failed only").changed()
-            || changed
-            || self.number != run.number;
+        let mut reset_scroll = compare_changed || changed || self.number != run.number;
+        if self.comparison.is_some() {
+            reset_scroll |= ui.checkbox(&mut self.changed_only, "Changed only").changed();
+        }
+        reset_scroll |= ui.checkbox(&mut self.failed_only, "Failed only").changed();
         if reset_scroll {
             self.filter(run);
         }
@@ -244,6 +314,12 @@ impl View {
                                 Status::Skipped => ("Skipped", palette.warning_fg),
                                 Status::Missing | Status::Ready => ("No result", palette.muted_fg),
                             };
+                            let before = self.comparison.as_ref().and_then(|c| c.prior[index]);
+                            let status = match (before, row.status) {
+                                (Some(Status::Passed), Status::Failed) => "Regression",
+                                (Some(Status::Failed), Status::Passed) => "Fixed",
+                                _ => status,
+                            };
                             ui.label(RichText::new(status).size(11.).color(color));
                             if ui
                                 .selectable_label(self.selected == Some(index), row.name.as_ref())
@@ -259,6 +335,13 @@ impl View {
         });
         if let Some(index) = self.selected {
             ui.separator();
+            if let Some(c) = &self.comparison {
+                if let Some(old) = c.prior[index] {
+                    ui.label(format!("#{} {old:?} → {:?}", c.baseline, run.rows[index].status));
+                } else {
+                    ui.weak("No comparable pair for this test.");
+                }
+            }
             run.rows[index].details(ui, state, run);
         }
     }

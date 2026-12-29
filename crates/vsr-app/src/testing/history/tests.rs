@@ -11,6 +11,8 @@ use std::fs;
 use std::sync::{Arc, Mutex};
 use tokio::sync::oneshot;
 
+mod comparison;
+
 fn id(name: &str) -> TestId {
     TestId { target: Target::Python, name: name.into() }
 }

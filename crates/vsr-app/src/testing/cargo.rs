@@ -23,6 +23,21 @@ pub(super) struct CargoTarget {
 }
 
 impl CargoTarget {
+    // Keep distinct packages, build targets and manifests separate even if
+    // the abbreviated label and test name are identical.
+    pub(super) fn history_parts(&self) -> [&[u8]; 8] {
+        [
+            self.package.as_bytes(),
+            self.flag.as_bytes(),
+            self.name.as_bytes(),
+            self.id.as_bytes(),
+            self.workspace.as_os_str().as_encoded_bytes(),
+            self.source.as_os_str().as_encoded_bytes(),
+            self.manifest.as_os_str().as_encoded_bytes(),
+            if self.optional { b"optional" } else { b"required" },
+        ]
+    }
+
     pub fn label(&self) -> String {
         if self.flag == "--lib" || self.is_doc() {
             format!("{} · {}", self.package, &self.flag[2..])

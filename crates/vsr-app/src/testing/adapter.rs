@@ -41,6 +41,15 @@ pub(super) struct Index {
 }
 
 impl Binding {
+    // Weak identity distinguishes a reloaded controller even if all IDs
+    // and profile serials are reused. The snapshot keeps no running host.
+    pub(super) fn history_profile(
+        &self,
+        coverage: bool,
+    ) -> Option<(std::sync::Weak<Controller>, u32)> {
+        Some((Arc::downgrade(self.controller.as_ref()?), self.profile(coverage)?.serial))
+    }
+
     pub fn revoked(&self, state: &VsrAppState) -> bool {
         self.controller.as_ref().is_some_and(|c| !adapters::current(state, c))
     }

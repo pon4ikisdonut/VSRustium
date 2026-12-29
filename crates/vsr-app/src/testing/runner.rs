@@ -63,7 +63,11 @@ impl Report {
                 .filter(|e| !e.name.is_empty() && (e.case.status == Status::Ready) == discover)
             {
                 let id = TestId { target: Target::Python, name: record.name.into() };
-                if self.tests.insert(id, record.case).is_some() && discover {
+                let mut case = record.case;
+                let duplicate = self.tests.contains_key(&id);
+                case.python_duplicate = duplicate;
+                self.tests.insert(id, case);
+                if duplicate && discover {
                     self.incomplete = true;
                     self.append(
                         "Ambiguous Python test IDs. Use unique names and Discover again.\n",
@@ -546,6 +550,21 @@ async fn execute_process(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn history_marks_repeated_python_results_without_changing_live_reporting() {
+        let mut report = Report::default();
+        report.python_output(
+            "VSR:{\"name\":\"a\",\"status\":\"failed\"}\nVSR:{\"name\":\"b\",\"status\":\"passed\"}\n",
+            false,
+        );
+        report.python_output("VSR:{\"name\":\"a\",\"status\":\"passed\"}\n", false);
+        assert_eq!(report.tests.len(), 2);
+        let mut cases = report.tests.values();
+        let first = cases.next().unwrap();
+        assert!(first.python_duplicate && first.status == Status::Passed);
+        assert!(!cases.next().unwrap().python_duplicate && !report.incomplete);
+    }
 
     #[cfg(windows)]
     #[test]

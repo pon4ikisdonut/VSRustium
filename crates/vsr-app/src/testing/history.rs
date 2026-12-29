@@ -1,5 +1,6 @@
 //! Read-only snapshots for the current workspace session. Keep no runner, command,
 //! controller, executable, environment, full output stream or reusable selection.
+mod compare;
 #[cfg(test)]
 mod tests;
 mod view;
@@ -117,6 +118,7 @@ pub(super) struct Run {
     root: PathBuf,
     provider: Provider,
     in_container: bool,
+    origin: Option<compare::Origin>,
     kind: &'static str,
     status: &'static str,
     incomplete: bool,
@@ -127,6 +129,7 @@ pub(super) struct Run {
 }
 
 struct Row {
+    key: Option<compare::Key>,
     name: Box<str>,
     group: Box<str>,
     status: Status,
@@ -202,6 +205,7 @@ impl Row {
             _ => "",
         };
         Self {
+            key: None,
             name: clipped(case.label(id), MAX_LABEL),
             group: group(id, case),
             status: case.status,
@@ -212,7 +216,8 @@ impl Row {
     }
 
     fn bytes(&self) -> usize {
-        self.name.len()
+        self.key.as_ref().map_or(0, |key| key.len())
+            + self.name.len()
             + self.group.len()
             + self.message.len()
             + self.source.as_ref().map_or(0, |source| source.path.as_os_str().len())
@@ -243,6 +248,7 @@ impl Run {
             root: model.root.clone(),
             provider: model.provider,
             in_container: model.in_container,
+            origin: compare::Origin::capture(model, action),
             kind,
             status: report.status,
             incomplete: report.incomplete,
@@ -255,6 +261,13 @@ impl Run {
             rows: Vec::new(),
         };
         if let Some(ids) = selected {
+            // A repeated requested ID would reuse a single report twice.
+            if run.origin.is_some() && !ids.windows(2).all(|pair| pair[0] < pair[1]) {
+                let mut seen = std::collections::BTreeSet::new();
+                if ids.iter().any(|id| !seen.insert(id)) {
+                    run.origin = None;
+                }
+            }
             let missing = Case { status: Status::Missing, ..Case::default() };
             let cases = ids.iter().map(|id| (id, report.tests.get(id).unwrap_or(&missing)));
             run.collect(cases, Some(&model.tests), &report.output);
@@ -290,13 +303,21 @@ impl Run {
         }
         let mut bytes =
             self.root.as_os_str().len() + self.coverage_error.len() + self.runner_error.len();
+        if let Some(compare::Origin::Python(key)) = &self.origin {
+            bytes += key.len();
+        }
+        let mut key_budget = compare::KEY_BUDGET;
         for failed in [true, false] {
             for (id, case) in cases.clone().filter(|(_, c)| (c.status == Status::Failed) == failed)
             {
                 if self.rows.len() == MAX_ROWS {
                     return;
                 }
-                let row = Row::capture(&self.root, id, case, previous.and_then(|old| old.get(id)));
+                let old = previous.and_then(|old| old.get(id));
+                let mut row = Row::capture(&self.root, id, case, old);
+                if self.origin.is_some() {
+                    row.key = compare::key(id, case, old, &mut key_budget);
+                }
                 bytes += row.bytes();
                 if bytes > MAX_BYTES {
                     return;

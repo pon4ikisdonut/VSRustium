@@ -154,6 +154,9 @@ struct Case {
     // At least two runtime results share this exact file, suite and name.
     #[serde(skip)]
     node_duplicate: bool,
+    // Repeated reports for one Python ID cannot establish a history transition.
+    #[serde(skip)]
+    python_duplicate: bool,
     // Stable extension IDs are independent of these display labels.
     #[serde(skip)]
     adapter_labels: Option<Arc<[String]>>,
