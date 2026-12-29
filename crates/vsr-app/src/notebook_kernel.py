@@ -169,6 +169,8 @@ def execute(manager, client, command):
         try:
             msg = (client.get_shell_msg if idle else client.get_iopub_msg)(timeout=0.1)
         except queue.Empty:
+            if not manager.is_alive():
+                raise RuntimeError("Python kernel exited unexpectedly during execution.")
             continue
         if msg["parent_header"].get("msg_id") != request:
             continue
@@ -201,7 +203,19 @@ def main():
                              stdin=subprocess.DEVNULL)
         client = manager.client()
         client.start_channels()
-        client.wait_for_ready(timeout=20)
+        # jupyter_client reports a readiness timeout as RuntimeError.
+        # Keep the overall startup budget but observe stdin EOF between attempts.
+        deadline = time.monotonic() + 20
+        while not closed.is_set():
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise TimeoutError("Python kernel did not start within 20 seconds.")
+            try:
+                client.wait_for_ready(timeout=min(0.5, remaining))
+                break
+            except (RuntimeError, TimeoutError):
+                if not manager.is_alive():
+                    raise
         while not closed.is_set():
             command = requests.get()
             if command is None:
