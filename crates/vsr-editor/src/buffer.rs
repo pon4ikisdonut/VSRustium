@@ -73,6 +73,10 @@ pub(crate) fn append_normalized(out: &mut String, text: &str, ending: LineEnding
 pub struct TextBuffer {
     rope: Rope,
     line_ending: LineEnding,
+    // Tree-sitter counts LF only. If Ropey sees additional lines, keep
+    // one byte per editor break: LF for a parser break and space otherwise.
+    // Ropey's line/char conversions map between the two row numbers.
+    syntax_rows: Option<Rope>,
 }
 
 impl Default for TextBuffer {
@@ -84,13 +88,12 @@ impl Default for TextBuffer {
 impl TextBuffer {
     /// Creates an empty buffer with LF line endings.
     pub fn new() -> Self {
-        Self { rope: Rope::new(), line_ending: LineEnding::Lf }
+        Self { rope: Rope::new(), line_ending: LineEnding::Lf, syntax_rows: None }
     }
 
     /// Creates a buffer from `text`, automatically detecting its line ending.
     pub fn from_text(text: &str) -> Self {
-        let line_ending = detect_line_ending(text);
-        Self { rope: Rope::from_str(text), line_ending }
+        Self::raw(text, detect_line_ending(text))
     }
 
     /// Creates a buffer from `text` with an explicit line-ending setting.
@@ -98,7 +101,51 @@ impl TextBuffer {
     /// Existing line endings in `text` are normalized to `line_ending`.
     pub fn from_text_with_ending(text: &str, line_ending: LineEnding) -> Self {
         let normalized = normalize_line_endings(text, line_ending);
-        Self { rope: Rope::from_str(&normalized), line_ending }
+        Self::raw(&normalized, line_ending)
+    }
+
+    fn raw(text: &str, line_ending: LineEnding) -> Self {
+        let rope = Rope::from_str(text);
+        let breaks = rope.len_lines() - 1;
+        let syntax_rows = (breaks != text.matches('\n').count())
+            .then(|| Rope::from_str(&break_kinds(&rope, 0, breaks)));
+        Self { rope, line_ending, syntax_rows }
+    }
+
+    pub(crate) fn syntax_point(&self, byte: usize) -> Position {
+        let row = self.rope.byte_to_line(byte);
+        let (line, start) = match &self.syntax_rows {
+            None => (row, row),
+            Some(rows) => {
+                let line = rows.char_to_line(row);
+                (line, rows.line_to_char(line))
+            }
+        };
+        Position::new(line, byte - self.rope.line_to_byte(start))
+    }
+
+    fn update_syntax_rows(&mut self, start: usize, before: usize, removed: &str, added: &str) {
+        let after = self.rope.len_lines();
+        let old_lfs = removed.matches('\n').count();
+        let new_lfs = added.matches('\n').count();
+        if self.syntax_rows.is_none() && before + new_lfs == after + old_lfs {
+            return;
+        }
+        if before == after && old_lfs == 0 && new_lfs == 0 {
+            return;
+        }
+        // Include the preceding character: an edit can turn a lone CR into
+        // CRLF or split a pair. A following LF remains a parser break.
+        let first = self.rope.char_to_line(start.saturating_sub(1));
+        let end = self.rope.char_to_line(start + added.chars().count());
+        let old_end = before + end - after;
+        let rows = self.syntax_rows.get_or_insert_with(|| Rope::from_str(&"\n".repeat(before - 1)));
+        if old_end > first {
+            rows.remove(first..old_end);
+        }
+        if end > first {
+            rows.insert(first, &break_kinds(&self.rope, first, end));
+        }
     }
 
     /// Returns a read-only reference to the underlying [`Rope`].
@@ -117,8 +164,7 @@ impl TextBuffer {
             return;
         }
         let converted = normalize_line_endings(&self.rope.to_string(), ending);
-        self.rope = Rope::from_str(&converted);
-        self.line_ending = ending;
+        *self = Self::raw(&converted, ending);
     }
 
     /// The history operation already restored the exact bytes, including mixed EOLs.
@@ -329,9 +375,9 @@ impl TextBuffer {
         }
         if self.line_ending == LineEnding::Crlf && text.contains('\n') {
             let normalized = normalize_line_endings(text, LineEnding::Crlf);
-            self.rope.insert(idx, &normalized);
+            self.insert_char_raw(idx, &normalized);
         } else {
-            self.rope.insert(idx, text);
+            self.insert_char_raw(idx, text);
         }
     }
 
@@ -341,7 +387,9 @@ impl TextBuffer {
     pub fn insert_char_raw(&mut self, char_idx: usize, text: &str) {
         let idx = self.clamp_char(char_idx);
         if !text.is_empty() {
+            let before = self.len_lines();
             self.rope.insert(idx, text);
+            self.update_syntax_rows(idx, before, "", text);
         }
     }
 
@@ -353,7 +401,9 @@ impl TextBuffer {
             return String::new();
         }
         let deleted = self.rope.slice(s..e).to_string();
+        let before = self.len_lines();
         self.rope.remove(s..e);
+        self.update_syntax_rows(s, before, &deleted, "");
         deleted
     }
 
@@ -361,13 +411,7 @@ impl TextBuffer {
     pub fn replace_chars(&mut self, start: usize, end: usize, text: &str) -> String {
         let s = self.clamp_char(start);
         let e = self.clamp_char(end).max(s);
-        let deleted = if s < e {
-            let d = self.rope.slice(s..e).to_string();
-            self.rope.remove(s..e);
-            d
-        } else {
-            String::new()
-        };
+        let deleted = self.delete_chars(s, e);
         if !text.is_empty() {
             self.insert_char(s, text);
         }
@@ -410,6 +454,13 @@ impl TextBuffer {
             ""
         }
     }
+}
+
+fn break_kinds(rope: &Rope, first: usize, end: usize) -> String {
+    rope.lines_at(first)
+        .take(end - first)
+        .map(|line| if line.char(line.len_chars() - 1) == '\n' { '\n' } else { ' ' })
+        .collect()
 }
 
 fn strip_line_ending_len(slice: RopeSlice<'_>) -> usize {

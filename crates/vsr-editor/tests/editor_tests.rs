@@ -11,6 +11,76 @@ use vsr_editor::{
 };
 
 #[test]
+fn mixed_breaks_keep_lf_byte_points_when_splitting_and_joining_crlf() {
+    use vsr_editor::PendingSyntaxEdit;
+
+    fn check(buffer: &TextBuffer) {
+        let text = buffer.text();
+        let mut point = Position::new(0, 0);
+        for (i, ch) in text.chars().chain(std::iter::once('\0')).enumerate() {
+            let edit = PendingSyntaxEdit::from_op(buffer, &EditOp::insert(i, ""));
+            assert_eq!(edit.start_pos, point, "at {i} in {text:?}");
+            if ch == '\n' {
+                point = Position::new(point.line + 1, 0);
+            } else {
+                point.character += ch.len_utf8();
+            }
+        }
+    }
+    for text in ["a\r\nβ\n🌍", "\r\r\nx\r\ny\r", "雪\u{b}\u{c}\u{85}\u{2028}\u{2029}b\nc"] {
+        let initial = TextBuffer::from_text(text);
+        check(&initial);
+        for start in 0..=initial.len_chars() {
+            for end in start..=initial.len_chars() {
+                let old = initial.slice_chars(start, end);
+                for new in ["", "δ", "\r", "\n", "\r\n", "a\u{2028}\r"] {
+                    let mut buffer = initial.clone();
+                    let op = EditOp::new(start, &old, new);
+                    let edit = PendingSyntaxEdit::from_op(&buffer, &op);
+                    op.apply(&mut buffer);
+                    check(&buffer);
+                    let inverse = op.inverse();
+                    let undo = PendingSyntaxEdit::from_op(&buffer, &inverse);
+                    assert_eq!(edit.new_end_pos, undo.old_end_pos);
+                    assert_eq!(edit.old_end_pos, undo.new_end_pos);
+                    inverse.apply(&mut buffer);
+                    check(&buffer);
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn mixed_breaks_move_breakpoints_by_actual_editor_rows_on_edit_undo_and_redo() {
+    let check = |prefix: &str, old: &str, new: &str, suffix: &str| {
+        let text = format!("{prefix}{old}{suffix}");
+        let mut doc = EditorDocument::from_text(DocumentId::new(1), None, LanguageId::Rust, &text);
+        let last = doc.buffer.len_lines() - 1;
+        doc.breakpoints.insert(last);
+        let before = doc.breakpoints.clone();
+        let op = EditOp::new(prefix.chars().count(), old, new);
+        doc.apply_ops(vec![op], vec![Cursor::collapsed(0)], EditGroup::Command);
+        let expected = TextBuffer::from_text(&format!("{prefix}{new}{suffix}")).len_lines() - 1;
+        assert_eq!(doc.breakpoints.iter().copied().collect::<Vec<_>>(), [expected], "{text:?}");
+        let after = doc.breakpoints.clone();
+        assert!(doc.undo());
+        assert_eq!(doc.breakpoints, before);
+        assert!(doc.redo());
+        assert_eq!(doc.breakpoints, after);
+    };
+    for sep in ["\r", "\u{b}", "\u{c}", "\u{85}", "\u{2028}", "\u{2029}"] {
+        check("", &format!("a{sep}b"), "δ", "\nc");
+        check("α", "", sep, "b\ntarget");
+    }
+    check("a\r", "x", "", "\ntarget");
+    check("a\r", "", "x", "\ntarget");
+    check("a\r", "\n", "", "target");
+    check("a", "\r", "", "\ntarget");
+    check("a\r", "", "\n", "target");
+}
+
+#[test]
 fn line_boundaries_preserve_carets_indentation_and_crlf() {
     use vsr_editor::CursorBoundary::*;
     let mut doc = EditorDocument::from_text(

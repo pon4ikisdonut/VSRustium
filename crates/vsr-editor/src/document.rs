@@ -413,16 +413,12 @@ impl EditorDocument {
             return;
         }
         let before = self.cursors.clone();
-        let offset = self.pending_syntax_edits.len();
-        self.apply_recorded_ops(&ops);
+        let changes = self.apply_recorded_ops(&ops);
         let mut after = new_cursors;
         normalize_cursors(&mut after, &self.buffer);
         self.cursors = after.clone();
         self.history.push(ops, before, after, group, Instant::now());
-        let changes = rows.unwrap_or_else(|| {
-            self.pending_syntax_edits[offset..].iter().filter_map(RowChange::edit).collect()
-        });
-        self.history.record_rows(&mut self.breakpoints, changes);
+        self.history.record_rows(&mut self.breakpoints, rows.unwrap_or(changes));
         self.version += 1;
     }
 
@@ -446,23 +442,38 @@ impl EditorDocument {
         if ops.is_empty() || !self.history.append_linked_edits(ops) {
             return false;
         }
-        let offset = self.pending_syntax_edits.len();
-        self.apply_recorded_ops(ops);
-        let changes =
-            self.pending_syntax_edits[offset..].iter().filter_map(RowChange::edit).collect();
+        let changes = self.apply_recorded_ops(ops);
         self.history.record_rows(&mut self.breakpoints, changes);
         self.version += 1;
         true
     }
 
-    fn apply_recorded_ops(&mut self, ops: &[EditOp]) {
+    fn apply_recorded_ops(&mut self, ops: &[EditOp]) -> Vec<RowChange> {
+        let mut changes = Vec::new();
         for op in ops {
-            if !op.is_noop() {
-                self.pending_syntax_edits.push(PendingSyntaxEdit::from_op(&self.buffer, op));
-                self.journal.push(JournalEntry::from_op(&self.buffer, op));
+            if op.is_noop() {
+                continue;
             }
+            self.pending_syntax_edits.push(PendingSyntaxEdit::from_op(&self.buffer, op));
+            let entry = JournalEntry::from_op(&self.buffer, op);
+            let before = self.buffer.len_lines();
+            let start = entry.start_pos_utf16.line;
+            let at_start = entry.start_pos_utf16.character == 0
+                && self.buffer.line_to_char(start) == op.start_char;
             op.apply(&mut self.buffer);
+            let after = self.buffer.len_lines();
+            if before != after {
+                changes.push(RowChange::edit(
+                    start,
+                    entry.end_pos_utf16.line,
+                    at_start,
+                    before,
+                    after,
+                ));
+            }
+            self.journal.push(entry);
         }
+        changes
     }
 
     /// Inserts `text` at every active cursor (supports multi-cursor, auto-closing

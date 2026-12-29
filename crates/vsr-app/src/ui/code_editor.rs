@@ -1966,6 +1966,43 @@ mod tests {
     const DEFAULT_CHAR_WIDTH: f32 = 8.4;
 
     #[test]
+    fn mixed_breaks_match_real_tree_sitter_points_and_incremental_parsing() {
+        use vsr_editor::{EditOp, PendingSyntaxEdit, TextBuffer};
+
+        let (grammar, _) = vsr_syntax::grammar_spec(LanguageId::Rust).unwrap();
+        let mut parser = tree_sitter::Parser::new();
+        parser.set_language(&grammar).unwrap();
+        let prefix = "/*a\r\n雪\r🌍\u{2028}*/ ";
+        let old = "/*b\rβ\u{85}\u{2029}*/";
+        let new = "/*c\r\nδ\u{b}\u{c}*/";
+        let source = format!("{prefix}{old} fn main() {{}}");
+        let mut tree = parser.parse(&source, None).unwrap();
+        let mut buffer = TextBuffer::from_text(&source);
+        let op = EditOp::new(prefix.chars().count(), old, new);
+        let edit = PendingSyntaxEdit::from_op(&buffer, &op);
+        let input = vsr_syntax::SyntaxEdit {
+            start_byte: edit.start_byte,
+            old_end_byte: edit.old_end_byte,
+            new_end_byte: edit.new_end_byte,
+            start_pos: edit.start_pos,
+            old_end_pos: edit.old_end_pos,
+            new_end_pos: edit.new_end_pos,
+        }
+        .to_input_edit();
+        let before = tree.root_node().named_child(1).unwrap();
+        assert_eq!(input.start_position, before.start_position());
+        assert_eq!(input.old_end_position, before.end_position());
+        op.apply(&mut buffer);
+        tree.edit(&input);
+        let full = parser.parse(buffer.text(), None).unwrap();
+        assert_eq!(input.new_end_position, full.root_node().named_child(1).unwrap().end_position());
+        let incremental = parser.parse(buffer.text(), Some(&tree)).unwrap();
+        let function = incremental.root_node().named_child(2).unwrap();
+        assert_eq!(function.kind(), "function_item");
+        assert_eq!(function.range(), full.root_node().named_child(2).unwrap().range());
+    }
+
+    #[test]
     fn wrapped_row_layers_selection_and_brackets_above_semantic_and_lexical_colors() {
         let buffer = vsr_editor::TextBuffer::from_text("head α()z");
         let tokens =

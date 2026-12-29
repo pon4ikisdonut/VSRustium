@@ -574,36 +574,21 @@ impl PendingSyntaxEdit {
     /// **immediately before** `op` is applied.
     pub fn from_op(buffer: &TextBuffer, op: &EditOp) -> Self {
         let start_byte = buffer.char_to_byte(op.start_char);
-        let start_pos = byte_point_at(buffer, start_byte);
+        let start_pos = buffer.syntax_point(start_byte);
         let old_end_byte = start_byte + op.old_text.len();
         let new_end_byte = start_byte + op.new_text.len();
-        let old_end_pos = advance_byte_point(start_pos, &op.old_text);
+        let old_end_pos = buffer.syntax_point(old_end_byte);
         let new_end_pos = advance_byte_point(start_pos, &op.new_text);
         Self { start_byte, old_end_byte, new_end_byte, start_pos, old_end_pos, new_end_pos }
     }
 }
 
-fn byte_point_at(buffer: &TextBuffer, byte_idx: usize) -> vsr_core::Position {
-    let clamped = buffer.clamp_byte_boundary(byte_idx);
-    let line = buffer.rope().byte_to_line(clamped);
-    let line_start_byte = buffer.rope().line_to_byte(line);
-    vsr_core::Position::new(line, clamped.saturating_sub(line_start_byte))
-}
-
 fn advance_byte_point(start: vsr_core::Position, text: &str) -> vsr_core::Position {
-    let mut line = start.line;
-    let mut byte_col = start.character;
-    for chunk in text.split('\n') {
-        byte_col += chunk.len();
-        line += 1;
-    }
-    // `split('\n')` yields N+1 pieces for N newlines; subtract the extra increment.
-    line -= 1;
-    if text.contains('\n') {
-        let last_len = text.rsplit('\n').next().map_or(0, str::len);
-        byte_col = last_len;
-    }
-    vsr_core::Position::new(line, byte_col)
+    // Parser points count LF bytes even where the editor sees other breaks.
+    let rows = text.matches('\n').count();
+    let column =
+        text.rfind('\n').map_or(start.character + text.len(), |last| text.len() - last - 1);
+    vsr_core::Position::new(start.line + rows, column)
 }
 
 fn can_merge_transactions(

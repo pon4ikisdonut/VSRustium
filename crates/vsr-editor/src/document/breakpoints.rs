@@ -1,6 +1,5 @@
 //! Source markers follow document lines. A text transaction records only its
 //! structural edits and any markers that lost their line, not entire snapshots.
-use crate::history::PendingSyntaxEdit;
 use std::collections::BTreeMap;
 use std::num::NonZeroU32;
 use std::sync::Arc;
@@ -135,16 +134,25 @@ impl RowChange {
         Self::Shift { at: first, count: last - first + 1, insert: false, hidden: Vec::new() }
     }
 
-    pub(super) fn edit(edit: &PendingSyntaxEdit) -> Option<Self> {
-        let old = edit.old_end_pos.line;
-        let new = edit.new_end_pos.line;
-        if old == new {
-            return None;
-        }
+    // Use real Ropey row counts, not Tree-sitter's LF-only points. Editing
+    // between CR and LF can split or join a line outside the replaced text.
+    pub(super) fn edit(
+        start: usize,
+        end: usize,
+        at_start: bool,
+        before: usize,
+        after: usize,
+    ) -> Self {
         // A line split at column zero moves the old contents to the right.
         // A split in the middle retains the marker on the leading fragment.
-        let at = old.min(new) + usize::from(edit.start_pos.character != 0);
-        Some(Self::Shift { at, count: old.abs_diff(new), insert: old < new, hidden: Vec::new() })
+        let at =
+            end.saturating_sub(before.saturating_sub(after)).max(start) + usize::from(!at_start);
+        Self::Shift {
+            at,
+            count: before.abs_diff(after),
+            insert: before < after,
+            hidden: Vec::new(),
+        }
     }
 
     /// Follow only existing markers back to their original rows. Do not
