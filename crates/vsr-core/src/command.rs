@@ -331,6 +331,7 @@ pub fn builtin_commands() -> Vec<CommandDescriptor> {
         cmd!("testing.runAtCursor", "Run Test at Cursor", Some("Testing"), None),
         cmd!("workbench.action.tasks.runTask", "Run Task...", Some("Tasks"), None),
         cmd!("workbench.action.tasks.build", "Run Build Task", Some("Tasks"), Some("Ctrl+Shift+B")),
+        cmd!("workbench.action.tasks.test", "Run Test Task", Some("Tasks"), None),
         cmd!("workbench.action.tasks.reRunTask", "Rerun Last Task...", Some("Tasks"), None),
         cmd!("workbench.action.tasks.terminate", "Terminate Task", Some("Tasks"), None),
         cmd!(

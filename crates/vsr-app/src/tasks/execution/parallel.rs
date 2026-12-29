@@ -23,7 +23,7 @@ impl Fixture {
         )
         .unwrap();
         let workspace = Arc::new(Workspace::snapshot(&self.state).unwrap());
-        let mut picker = Picker::load(&workspace, true, || false)?;
+        let mut picker = Picker::load(&workspace, Group::Build, || false)?;
         assert!(picker.approved().is_none());
         picker.trusted = true;
         let plan = picker.approved().unwrap();

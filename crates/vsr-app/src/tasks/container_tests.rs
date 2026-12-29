@@ -36,7 +36,7 @@ fn project() -> (tempfile::TempDir, Workspace, Arc<TaskFolder>) {
 #[test]
 fn container_preview_uses_linux_overrides_and_only_the_selected_root() {
     let (_temp, scope, folder) = project();
-    let mut picker = Picker::load(&scope, true, || false).unwrap();
+    let mut picker = Picker::load(&scope, Group::Build, || false).unwrap();
     picker.trusted = true;
     picker.set_target(&scope, Destination::Probe);
     assert!(picker.approved().is_none() && !picker.trusted);
@@ -80,7 +80,7 @@ fn container_preview_uses_linux_overrides_and_only_the_selected_root() {
 #[test]
 fn another_project_never_falls_back_to_the_host() {
     let (_temp, scope, folder) = project();
-    let mut picker = Picker::load(&scope, false, || false).unwrap();
+    let mut picker = Picker::load(&scope, Group::All, || false).unwrap();
     picker.set_target(&scope, Destination::Ready(folder));
     picker.trusted = true;
     assert!(picker.approved().is_some());
@@ -150,7 +150,7 @@ fn changing_route_cancels_a_pending_request_even_when_roots_are_identical() {
     state.folders = scope.folders;
     state.container_shell = scope.route;
     let ctx = egui::Context::default();
-    open(&mut state, &ctx, false);
+    open(&mut state, &ctx, Group::All);
     assert!(is_open(&ctx));
     state.container_shell.as_mut().unwrap().id = "b".repeat(64);
     let _ = ctx.run(Default::default(), |ctx| show(&mut state, ctx));
@@ -160,7 +160,7 @@ fn changing_route_cancels_a_pending_request_even_when_roots_are_identical() {
 #[test]
 fn choose_container_and_read_folder_are_separate_clicks() {
     let (_temp, scope, _folder) = project();
-    let mut picker = Picker::load(&scope, false, || false).unwrap();
+    let mut picker = Picker::load(&scope, Group::All, || false).unwrap();
     picker.trusted = true;
     let ctx = egui::Context::default();
     let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(500., 680.));
@@ -247,7 +247,7 @@ pub(crate) async fn check_live_tasks(route: &Route) -> anyhow::Result<()> {
     };
     let folder = route.task_folder().await.map_err(anyhow::Error::msg)?;
     ensure!(folder.path == "/workspace", "Unexpected task root");
-    let mut picker = Picker::load(&scope, true, || false).map_err(anyhow::Error::msg)?;
+    let mut picker = Picker::load(&scope, Group::Build, || false).map_err(anyhow::Error::msg)?;
     picker.set_target(&scope, Destination::Ready(Arc::new(folder)));
     let expected = [
         format!("/workspace|from-host|{literal}||--container-id|007|"),

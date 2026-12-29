@@ -3,7 +3,7 @@
 
 mod bindings;
 
-use super::{load_source, picker, runner, Destination, Plan, Workspace, MAX_CATALOG_BYTES};
+use super::{load_source, picker, runner, Destination, Group, Plan, Workspace, MAX_CATALOG_BYTES};
 use crate::launch::prelaunch::Ticket;
 use crate::VsrAppState;
 use bindings::Bindings;
@@ -37,7 +37,7 @@ impl Build {
         Ok(picker::background(state, move |tx| {
             let mut entries = Vec::new();
             let mut budget = MAX_CATALOG_BYTES;
-            load_source(&path, Some(folder), &workspace, false, &mut budget, &mut entries)
+            load_source(&path, Some(folder), &workspace, Group::All, &mut budget, &mut entries)
                 .map_err(|error| format!("{}: {error}", path.display()))?;
             let entry = if label == DEFAULT_BUILD {
                 let mut defaults = entries.iter().filter(|entry| {

@@ -259,6 +259,7 @@ const MENUS: &[(&str, Key, &[Item])] = &[
             Command("Dev Containers...", "remote.containers", ""),
             Command("Run Task...", "workbench.action.tasks.runTask", ""),
             Command("Run Build Task", "workbench.action.tasks.build", "Ctrl+Shift+B"),
+            Command("Run Test Task", "workbench.action.tasks.test", ""),
             Command("Rerun Last Task...", "workbench.action.tasks.reRunTask", ""),
             Command("Terminate Task", "workbench.action.tasks.terminate", ""),
             Command("Toggle Terminal", "workbench.action.terminal.toggleTerminal", "Ctrl+`"),

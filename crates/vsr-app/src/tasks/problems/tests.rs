@@ -1,5 +1,5 @@
 use super::*;
-use crate::tasks::{task_config, Picker, Workspace, PLATFORM};
+use crate::tasks::{task_config, Group, Picker, Workspace, PLATFORM};
 use serde_json::{json, Value};
 use std::fs;
 use std::time::SystemTime;
@@ -19,7 +19,7 @@ fn plan(root: &Path, matcher: Value, cwd: &str) -> Arc<Plan> {
         file: None,
         route: None,
     };
-    Picker::load(&workspace, false, || false).unwrap().preview.unwrap()
+    Picker::load(&workspace, Group::All, || false).unwrap().preview.unwrap()
 }
 
 fn raw(text: &str) -> Output {
@@ -183,6 +183,6 @@ fn supported_overrides_and_unsupported_matchers_preserve_the_review_gate() {
         file: None,
         route: None,
     };
-    let picker = Picker::load(&workspace, false, || false).unwrap();
+    let picker = Picker::load(&workspace, Group::All, || false).unwrap();
     assert!(picker.approved().is_none());
 }

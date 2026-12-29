@@ -40,11 +40,14 @@ pub fn execute_command(state: &mut VsrAppState, ctx: &Context, command_id: &str)
         "testing.runAtCursor" => crate::testing::run_at_cursor(state, ctx),
         "workbench.action.tasks.runTask"
         | "workbench.action.tasks.build"
+        | "workbench.action.tasks.test"
         | "workbench.action.tasks.reRunTask" => {
-            if command_id == "workbench.action.tasks.reRunTask" {
-                crate::tasks::rerun(state, ctx);
-            } else {
-                crate::tasks::open(state, ctx, command_id == "workbench.action.tasks.build");
+            use crate::tasks::{open, Group};
+            match command_id {
+                "workbench.action.tasks.reRunTask" => crate::tasks::rerun(state, ctx),
+                "workbench.action.tasks.build" => open(state, ctx, Group::Build),
+                "workbench.action.tasks.test" => open(state, ctx, Group::Test),
+                _ => open(state, ctx, Group::All),
             }
             if crate::tasks::is_open(ctx) {
                 state.overlay = Overlay::Tasks;

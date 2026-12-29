@@ -9,6 +9,8 @@ pub(crate) use container_tests::check_live_tasks;
 mod dependencies;
 #[cfg(test)]
 mod execution;
+#[cfg(test)]
+mod groups;
 mod picker;
 mod plan;
 pub(crate) mod prelaunch;
@@ -64,6 +66,22 @@ impl Workspace {
             && state.active_doc().and_then(|doc| doc.path.as_ref()) == self.file.as_ref()
     }
 
+    // A group shortcut must never guess another folder's default task.
+    fn test_folder(&self) -> Result<usize, String> {
+        let Some(file) = &self.file else {
+            return (self.folders.len() == 1)
+                .then_some(0)
+                .ok_or_else(|| "Open a file in the folder whose tests you want to run.".into());
+        };
+        let mut owners =
+            self.folders.iter().enumerate().filter(|(_, (root, _))| file.starts_with(root));
+        let (index, _) = owners.next().ok_or("The active file is outside the workspace.")?;
+        if owners.next().is_some() {
+            return Err("The file belongs to multiple folders. Use Run Task to choose one.".into());
+        }
+        Ok(index)
+    }
+
     fn same_project(&self, state: &VsrAppState) -> bool {
         state.workspace_root.as_ref() == Some(&self.folders[0].0)
             && state.workspace_file == self.workspace_file
@@ -76,6 +94,7 @@ impl Workspace {
 // One copy of the input and defaults per source. Recheck the input before
 // starting a command so an edited/deleted definition invalidates the preview.
 struct Source {
+    scope: Group,
     path: PathBuf,
     canonical_path: PathBuf,
     canonical_root: PathBuf,
@@ -83,7 +102,7 @@ struct Source {
     folder: Option<usize>,
     name: String,
     defaults: Value,
-    // Build filtering only changes the picker. Build dependencies can be
+    // Group filtering only changes the picker. Dependencies can be
     // ordinary tasks, and a label never resolves in a different source file.
     definitions: HashMap<String, Arc<Value>>,
 }
@@ -167,14 +186,14 @@ impl Destination {
 struct Picker {
     tasks: Vec<Entry>,
     warnings: Vec<String>,
-    selected: usize,
+    selected: Option<usize>,
     preview: Result<Arc<Plan>, String>,
     visible: Vec<usize>,
     filter: String,
     trusted: bool,
     focus_filter: bool,
     reveal: bool,
-    build_only: bool,
+    scope: Group,
     target: Destination,
 }
 
@@ -236,8 +255,21 @@ fn task_config(defaults: &Value, task: &Value, platform: &str) -> Result<Value, 
     Ok(result)
 }
 
-fn read_text(path: &Path) -> Result<Option<String>, String> {
-    let metadata = match path.metadata() {
+fn read_text(path: &Path, scope: Group) -> Result<Option<String>, String> {
+    // Test shortcuts read exactly the active root's direct configuration.
+    // Repeat these checks in validate() before each step.
+    let direct = scope == Group::Test;
+    let metadata = if direct {
+        let directory = path.parent().ok_or("Missing task directory")?;
+        match directory.symlink_metadata() {
+            Ok(meta) if crate::file_access::regular(&meta, true) => path.symlink_metadata(),
+            Ok(_) => return Err("Expected a direct .vscode directory".into()),
+            Err(error) => Err(error),
+        }
+    } else {
+        path.metadata()
+    };
+    let metadata = match metadata {
         Ok(value) => value,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(error) => return Err(error.to_string()),
@@ -245,11 +277,24 @@ fn read_text(path: &Path) -> Result<Option<String>, String> {
     if !metadata.is_file() {
         return Err("Expected a regular file".into());
     }
-    let file = std::fs::File::open(path).map_err(|error| error.to_string())?;
+    let file = if direct {
+        // Workspace roots are canonical when opened. Refuse a redirected
+        // folder even if its replacement also contains a valid tasks.json.
+        if path.canonicalize().map_err(|e| e.to_string())? != path {
+            return Err("The task folder changed. Reopen the workspace.".into());
+        }
+        crate::file_access::open_regular(path)
+    } else {
+        std::fs::File::open(path)
+    }
+    .map_err(|error| error.to_string())?;
     let mut text = String::new();
-    file.take(MAX_BYTES + 1).read_to_string(&mut text).map_err(|error| error.to_string())?;
+    (&file).take(MAX_BYTES + 1).read_to_string(&mut text).map_err(|error| error.to_string())?;
     if text.len() as u64 > MAX_BYTES {
         return Err("Task configuration exceeds 1 MiB".into());
+    }
+    if direct {
+        crate::file_access::verify_file(path, &metadata, &file).map_err(|e| e.to_string())?;
     }
     Ok(Some(text))
 }
@@ -286,20 +331,34 @@ fn group<'a>(task: &'a Value, platform: &str) -> &'a Value {
     task[platform].get("group").unwrap_or(&task["group"])
 }
 
-fn is_build(task: &Value, platform: &str) -> bool {
-    let group = group(task, platform);
-    group == "build" || group["kind"] == "build"
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Group {
+    All,
+    Build,
+    Test,
+}
+
+impl Group {
+    fn matches(self, task: &Value, platform: &str) -> bool {
+        let kind = match self {
+            Self::All => return true,
+            Self::Build => "build",
+            Self::Test => "test",
+        };
+        let group = group(task, platform);
+        group == kind || group["kind"] == kind
+    }
 }
 
 fn load_source(
     path: &Path,
     folder: Option<usize>,
     workspace: &Workspace,
-    build_only: bool,
+    scope: Group,
     remaining: &mut usize,
     entries: &mut Vec<Entry>,
 ) -> Result<(), String> {
-    let Some(text) = read_text(path)? else {
+    let Some(text) = read_text(path, scope)? else {
         if folder.is_none() {
             return Err("Workspace file is missing".into());
         }
@@ -312,12 +371,14 @@ fn load_source(
         .iter()
         .map(|task| (task["label"].as_str().unwrap_or_default().to_owned(), task.clone()))
         .collect();
-    if build_only {
+    if scope != Group::All {
         let connected = workspace
             .route
             .as_ref()
             .is_some_and(|r| r.root == workspace.folders[folder.unwrap_or(0)].0);
-        tasks.retain(|task| is_build(task, PLATFORM) || (connected && is_build(task, "linux")));
+        tasks.retain(|task| {
+            scope.matches(task, PLATFORM) || (connected && scope.matches(task, "linux"))
+        });
     }
     if tasks.is_empty() {
         return Ok(());
@@ -339,6 +400,7 @@ fn load_source(
         }
     };
     let source = Arc::new(Source {
+        scope,
         path: path.to_owned(),
         canonical_path: path.canonicalize().map_err(|e| e.to_string())?,
         canonical_root: workspace.folders[folder.unwrap_or(0)]
@@ -358,9 +420,10 @@ fn load_source(
 impl Picker {
     fn load(
         workspace: &Workspace,
-        build_only: bool,
+        scope: Group,
         cancelled: impl Fn() -> bool,
     ) -> Result<Self, String> {
+        let only = (scope == Group::Test).then(|| workspace.test_folder()).transpose()?;
         let folders = workspace
             .folders
             .iter()
@@ -374,72 +437,80 @@ impl Picker {
             if cancelled() {
                 return Err("Cancelled".into());
             }
+            if only.is_some() && folder != only {
+                continue;
+            }
             if let Err(error) =
-                load_source(&path, folder, workspace, build_only, &mut remaining, &mut tasks)
+                load_source(&path, folder, workspace, scope, &mut remaining, &mut tasks)
             {
                 warnings.push(format!("{}: {error}", path.display()));
             }
+        }
+        if tasks.is_empty() {
+            return Err(warnings.into_iter().next().unwrap_or_else(|| match scope {
+                Group::All => "No tasks in this workspace".into(),
+                Group::Build => "No build tasks in this workspace".into(),
+                Group::Test => "No test tasks in the active folder's .vscode/tasks.json".into(),
+            }));
+        }
+        let mut picker = Self {
+            visible: Vec::new(),
+            tasks,
+            warnings,
+            selected: None,
+            preview: Err("Choose a task to review.".into()),
+            filter: String::new(),
+            trusted: false,
+            focus_filter: true,
+            reveal: true,
+            scope,
+            target: Destination::Host,
+        };
+        picker.refresh(workspace, true, true);
+        Ok(picker)
+    }
+
+    fn set_target(&mut self, workspace: &Workspace, target: Destination) {
+        let changed = self.scope == Group::Test && self.target.on_host() != target.on_host();
+        self.target = target;
+        self.refresh(workspace, changed, true);
+    }
+
+    fn preferred(&self, workspace: &Workspace) -> Option<usize> {
+        let default =
+            |i: usize| group(&self.tasks[i].task, self.target.platform())["isDefault"] == true;
+        if self.scope == Group::Test {
+            if let [only] = self.visible.as_slice() {
+                return Some(*only);
+            }
+            let mut defaults = self.visible.iter().copied().filter(|&i| default(i));
+            let first = defaults.next()?;
+            return defaults.next().is_none().then_some(first);
         }
         let active = workspace
             .file
             .as_ref()
             .and_then(|file| workspace.folders.iter().position(|(root, _)| file.starts_with(root)))
             .unwrap_or(0);
-        let selected = tasks
+        self.visible
             .iter()
-            .enumerate()
-            .min_by_key(|(_, entry)| {
-                (
-                    build_only && !is_build(&entry.task, PLATFORM),
-                    group(&entry.task, PLATFORM)["isDefault"] != true,
-                    entry.source.folder != Some(active),
-                )
-            })
-            .map(|(i, _)| i)
-            .ok_or_else(|| {
-                warnings.first().cloned().unwrap_or_else(|| {
-                    if build_only {
-                        "No build tasks in this workspace"
-                    } else {
-                        "No tasks in this workspace"
-                    }
-                    .into()
-                })
-            })?;
-        let target = Destination::Host;
-        let preview = tasks[selected].resolve(workspace, &target);
-        let mut picker = Self {
-            visible: Vec::new(),
-            tasks,
-            warnings,
-            selected,
-            preview,
-            filter: String::new(),
-            trusted: false,
-            focus_filter: true,
-            reveal: true,
-            build_only,
-            target,
-        };
-        picker.filter_tasks(workspace);
-        Ok(picker)
-    }
-
-    fn set_target(&mut self, workspace: &Workspace, target: Destination) {
-        self.target = target;
-        self.filter_tasks(workspace);
-        self.preview = self.tasks[self.selected].resolve(workspace, &self.target);
+            .copied()
+            .min_by_key(|&i| (!default(i), self.tasks[i].source.folder != Some(active)))
     }
 
     fn select(&mut self, workspace: &Workspace, index: usize) {
-        if index != self.selected {
+        if self.selected != Some(index) {
             self.trusted = false;
-            self.selected = index;
+            self.selected = Some(index);
             self.preview = self.tasks[index].resolve(workspace, &self.target);
         }
     }
 
     fn filter_tasks(&mut self, workspace: &Workspace) {
+        self.refresh(workspace, false, false);
+    }
+
+    fn refresh(&mut self, workspace: &Workspace, choose_default: bool, target_changed: bool) {
         self.trusted = false;
         self.reveal = true;
         let needle = self.filter.trim().to_lowercase();
@@ -448,7 +519,7 @@ impl Picker {
             .iter()
             .enumerate()
             .filter_map(|(i, entry)| {
-                if self.build_only && !is_build(&entry.task, self.target.platform()) {
+                if !self.scope.matches(&entry.task, self.target.platform()) {
                     return None;
                 }
                 (needle.is_empty()
@@ -457,15 +528,30 @@ impl Picker {
                 .then_some(i)
             })
             .collect();
-        if let Some(first) = self.visible.first().copied() {
-            if !self.visible.contains(&self.selected) {
-                self.select(workspace, first);
-            }
+        let selected = if choose_default && needle.is_empty() {
+            self.preferred(workspace)
+        } else if !choose_default
+            && (self.selected.is_some_and(|i| self.visible.contains(&i))
+                || (self.scope != Group::Test && self.visible.is_empty()))
+        {
+            self.selected
+        } else if self.scope == Group::Test {
+            None
+        } else {
+            self.visible.first().copied()
+        };
+        if !target_changed && self.selected == selected {
+            return;
         }
+        self.selected = selected;
+        self.preview = match selected {
+            Some(index) => self.tasks[index].resolve(workspace, &self.target),
+            None => Err("Choose a task to review.".into()),
+        };
     }
 
     fn approved(&self) -> Option<Arc<Plan>> {
-        if !self.trusted || !self.visible.contains(&self.selected) {
+        if !self.trusted || !self.visible.contains(&self.selected?) {
             return None;
         }
         self.preview.as_ref().ok().cloned()
@@ -631,7 +717,7 @@ impl Task {
                 return Err("The task source is outside the selected container folder".into());
             }
         }
-        if read_text(&source.path)?.as_ref() != Some(&source.text) {
+        if read_text(&source.path, source.scope)?.as_ref() != Some(&source.text) {
             return Err(format!(
                 "{} changed. Reopen Run Task to review it.",
                 source.path.display()
@@ -705,7 +791,8 @@ mod tests {
         }"#,
         );
         let file = root.path().join("src/my file.rs");
-        let picker = Picker::load(&single(root.path(), Some(file)), true, || false).unwrap();
+        let picker =
+            Picker::load(&single(root.path(), Some(file)), Group::Build, || false).unwrap();
         assert_eq!(picker.tasks.len(), 2);
         let plan = picker.preview.unwrap();
         let task = &plan.steps[0];
@@ -749,7 +836,7 @@ mod tests {
             "options":{"cwd":".vscode","env":{"ROOT":"${workspaceFolder}"}},
             "tasks":[{"label":"Check","args":["check"]}]}"#,
         );
-        let picker = Picker::load(&single(root.path(), None), false, || false).unwrap();
+        let picker = Picker::load(&single(root.path(), None), Group::All, || false).unwrap();
         let plan = picker.preview.unwrap();
         let task = &plan.steps[0];
         assert_eq!(task.executable, "cargo");
@@ -761,7 +848,7 @@ mod tests {
     #[test]
     fn rejects_invalid_and_unsupported_tasks() {
         let root = workspace(r#"{"version":"2.0.0","tasks":[{"label":"A"},{"label":"A"}]}"#);
-        assert!(Picker::load(&single(root.path(), None), false, || false).is_err());
+        assert!(Picker::load(&single(root.path(), None), Group::All, || false).is_err());
         for malformed in [r#"{"tasks":"x"}"#, r#"{"tasks":true}"#, r#"{"tasks":{"version":"1"}}"#] {
             assert!(read_tasks(malformed, true).is_err());
         }
@@ -782,7 +869,7 @@ mod tests {
         let ctx = Context::default();
         let mut state = VsrAppState::new(None, crate::LogBuffer::default()).unwrap();
         state.workspace_root = Some(root.path().to_owned());
-        open(&mut state, &ctx, false);
+        open(&mut state, &ctx, Group::All);
         assert!(is_open(&ctx));
         let _ = ctx.run(Default::default(), |ctx| show(&mut state, ctx));
         assert!(state.terminal_manager.is_empty());
@@ -856,10 +943,10 @@ mod tests {
             file: Some(file.clone()),
             route: None,
         };
-        let mut picker = Picker::load(&workspace, true, || false).unwrap();
+        let mut picker = Picker::load(&workspace, Group::Build, || false).unwrap();
         assert_eq!(picker.tasks.len(), 4);
         assert!(picker.warnings.is_empty());
-        assert_eq!(picker.selected, 1);
+        assert_eq!(picker.selected, Some(1));
         assert!(picker.approved().is_none());
         let client = &picker.preview.as_ref().unwrap().steps[0];
         assert_eq!(client.label, "Build (Client)");
@@ -921,12 +1008,12 @@ mod tests {
         )
         .unwrap();
         let scope = Workspace { folders, workspace_file: None, file: None, route: None };
-        let picker = Picker::load(&scope, false, || false).unwrap();
+        let picker = Picker::load(&scope, Group::All, || false).unwrap();
         assert_eq!(picker.tasks.len(), 1);
         assert_eq!(picker.warnings.len(), 1);
         assert!(picker.warnings[0].contains("broken"));
         assert!(picker.preview.unwrap().steps[0].validate(&picker.tasks[0].source).is_err());
-        assert!(Picker::load(&scope, false, || true).is_err());
+        assert!(Picker::load(&scope, Group::All, || true).is_err());
     }
 
     #[test]

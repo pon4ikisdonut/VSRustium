@@ -149,7 +149,7 @@ pub(super) fn start_plan(
     if plan.parallel != 0 && build.is_some() {
         return Err("preLaunchTask requires a sequential plan.".into());
     }
-    if let Some(message) = plan.parallel_blocker(state) {
+    if let Some(message) = plan.launch_blocker(state) {
         return Err(message.into());
     }
     let (terminal, capture) = launch(state, &plan, 0, None, build.is_some())?;
@@ -339,7 +339,7 @@ pub(crate) fn poll(state: &mut VsrAppState, ctx: &Context) {
         state.toast(NotificationLevel::Warning, "Workspace or container closed. Task cancelled.");
         return;
     }
-    if let Some(message) = run.plan.parallel_blocker(state) {
+    if let Some(message) = run.plan.launch_blocker(state) {
         run.stop(state);
         state.toast(NotificationLevel::Warning, message);
         return;

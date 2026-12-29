@@ -82,12 +82,17 @@ impl Plan {
         Ok(())
     }
 
-    pub(super) fn parallel_blocker(&self, state: &super::VsrAppState) -> Option<&'static str> {
-        if self.parallel == 0 {
+    pub(super) fn launch_blocker(&self, state: &super::VsrAppState) -> Option<&'static str> {
+        let test = self.source.scope == super::Group::Test;
+        if self.parallel == 0 && !test {
             return None;
         }
         if state.remote.is_mounted() {
-            return Some("Parallel tasks require a local workspace.");
+            return Some(if test {
+                "Run Test Task requires a local workspace."
+            } else {
+                "Parallel tasks require a local workspace."
+            });
         }
         if state.tabs.iter().any(|tab| {
             tab.is_dirty()
@@ -95,7 +100,11 @@ impl Plan {
                     path == self.source.path || path == self.source.canonical_path
                 })
         }) {
-            return Some("Save tasks.json and review the parallel plan again.");
+            return Some(if test {
+                "Save tasks.json and reopen Run Test Task to review it."
+            } else {
+                "Save tasks.json and review the parallel plan again."
+            });
         }
         None
     }

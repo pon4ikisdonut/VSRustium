@@ -1,7 +1,7 @@
 //! The workbench owns the overlay, the overlay owns this request. Dropping
 //! or replacing it discards late results, including approved launch requests.
 
-use super::{runner, Destination, Picker, Plan, Workspace};
+use super::{runner, Destination, Group, Picker, Plan, Workspace};
 use crate::state::{Overlay, VsrAppState};
 use egui::{Context, Id, Key, Modifiers, ScrollArea, Ui};
 use std::sync::{Arc, Mutex};
@@ -19,7 +19,8 @@ enum Stage {
 
 struct Dialog {
     workspace: Arc<Workspace>,
-    build_only: bool,
+    scope: Group,
+    session: std::sync::Weak<()>,
     stage: Stage,
 }
 
@@ -113,8 +114,8 @@ fn close(ctx: &Context) {
     ctx.memory_mut(|memory| memory.stop_text_input());
 }
 
-pub(crate) fn open(state: &mut VsrAppState, ctx: &Context, build_only: bool) {
-    begin(state, ctx, build_only, None);
+pub(crate) fn open(state: &mut VsrAppState, ctx: &Context, scope: Group) {
+    begin(state, ctx, scope, None);
 }
 
 pub(crate) fn rerun(state: &mut VsrAppState, ctx: &Context) {
@@ -122,17 +123,16 @@ pub(crate) fn rerun(state: &mut VsrAppState, ctx: &Context) {
         state.toast(NotificationLevel::Info, "No previous task in this window.");
         return;
     };
-    begin(state, ctx, false, Some(previous));
+    begin(state, ctx, Group::All, Some(previous));
 }
 
-fn begin(
-    state: &mut VsrAppState,
-    ctx: &Context,
-    build_only: bool,
-    previous: Option<runner::LastTask>,
-) {
+fn begin(state: &mut VsrAppState, ctx: &Context, scope: Group, previous: Option<runner::LastTask>) {
     close(ctx);
     state.overlay = Overlay::None;
+    if scope == Group::Test && state.remote.is_mounted() {
+        state.toast(NotificationLevel::Error, "Run Test Task requires a local workspace.");
+        return;
+    }
     if state.task_runner.busy() {
         state.toast(
             NotificationLevel::Info,
@@ -147,13 +147,14 @@ fn begin(
     let workspace = Arc::new(snapshot);
     let request = workspace.clone();
     let stage = Stage::Loading(background(state, move |tx| {
-        let mut picker = Picker::load(&request, build_only, || tx.is_closed())?;
+        let mut picker = Picker::load(&request, scope, || tx.is_closed())?;
         if let Some(previous) = previous {
             previous.select(&mut picker, &request)?;
         }
         Ok(picker)
     }));
-    let dialog = Arc::new(Mutex::new(Dialog { workspace, stage, build_only }));
+    let session = state.git.session();
+    let dialog = Arc::new(Mutex::new(Dialog { workspace, stage, scope, session }));
     ctx.data_mut(|data| data.insert_temp(id(), dialog));
 }
 
@@ -161,6 +162,8 @@ pub(crate) fn show(state: &mut VsrAppState, ctx: &Context) {
     let Some(handle) = ctx.data(|data| data.get_temp::<Handle>(id())) else { return };
     let mut dialog = handle.lock().unwrap_or_else(|e| e.into_inner());
     if !dialog.workspace.is_current(state)
+        || !state.git.valid(&dialog.session)
+        || (dialog.scope == Group::Test && state.remote.is_mounted())
         || state.should_quit
         || ctx.input(|i| i.viewport().close_requested())
     {
@@ -184,9 +187,13 @@ pub(crate) fn show(state: &mut VsrAppState, ctx: &Context) {
     let mut approved = None;
     let mut probe = false;
     let modal = egui::Modal::new(id()).show(ctx, |ui| {
-        let Dialog { workspace, stage, build_only } = &mut *dialog;
+        let Dialog { workspace, stage, scope, .. } = &mut *dialog;
         ui.set_width((ctx.screen_rect().width() - 70.).clamp(170., 600.));
-        ui.heading(if *build_only { "Run Build Task" } else { "Run Task" });
+        ui.heading(match scope {
+            Group::All => "Run Task",
+            Group::Build => "Run Build Task",
+            Group::Test => "Run Test Task",
+        });
         let Stage::Ready(picker) = stage else {
             ui.horizontal(|ui| {
                 ui.spinner();
@@ -200,7 +207,7 @@ pub(crate) fn show(state: &mut VsrAppState, ctx: &Context) {
         };
         probe = picker.draw(ui, workspace);
         if let Ok(plan) = &picker.preview {
-            if let Some(message) = plan.parallel_blocker(state) {
+            if let Some(message) = plan.launch_blocker(state) {
                 picker.trusted = false;
                 ui.colored_label(ui.visuals().error_fg_color, message);
             }
@@ -247,7 +254,9 @@ impl Picker {
         ui.horizontal_wrapped(|ui| {
             ui.weak("Run on");
             ui.selectable_value(&mut local, true, "Host");
-            if let Some(route) = &workspace.route {
+            if let Some(route) = workspace.route.as_ref().filter(|route| {
+                self.scope != Group::Test || route.root == self.tasks[0].root(workspace).0
+            }) {
                 let name = workspace
                     .folders
                     .iter()
@@ -276,6 +285,8 @@ impl Picker {
             ui.colored_label(ui.visuals().warn_fg_color, warning)
                 .on_hover_text(self.warnings.join("\n"));
         }
+        let down = ui.input_mut(|input| input.consume_key(Modifiers::NONE, Key::ArrowDown));
+        let up = ui.input_mut(|input| input.consume_key(Modifiers::NONE, Key::ArrowUp));
         let edit = ui.add(
             egui::TextEdit::singleline(&mut self.filter)
                 .desired_width(f32::INFINITY)
@@ -289,11 +300,13 @@ impl Picker {
             self.filter_tasks(workspace);
         }
         if self.visible.is_empty() {
-            ui.label("No matching tasks");
+            ui.label(if self.scope == Group::Test && self.filter.trim().is_empty() {
+                "No test tasks for this target. Choose another target above."
+            } else {
+                "No matching tasks"
+            });
             return false;
         }
-        let down = ui.input_mut(|input| input.consume_key(Modifiers::NONE, Key::ArrowDown));
-        let up = ui.input_mut(|input| input.consume_key(Modifiers::NONE, Key::ArrowUp));
         let row_height = ui.spacing().interact_size.y;
         let list_height = height * 0.44;
         let mut scroll = ScrollArea::vertical()
@@ -302,13 +315,15 @@ impl Picker {
             .max_height(list_height)
             .auto_shrink([false, true]);
         if self.reveal || down || up {
-            let mut row = self.visible.iter().position(|&i| i == self.selected).unwrap_or(0);
-            if down {
+            let mut row = self.visible.iter().position(|&i| Some(i) == self.selected).unwrap_or(0);
+            if down && self.selected.is_some() {
                 row = (row + 1) % self.visible.len();
             } else if up {
                 row = row.checked_sub(1).unwrap_or(self.visible.len() - 1);
             }
-            self.select(workspace, self.visible[row]);
+            if down || up {
+                self.select(workspace, self.visible[row]);
+            }
             let stride = row_height + ui.spacing().item_spacing.y;
             scroll = scroll
                 .vertical_scroll_offset(((row as f32 + 0.5) * stride - list_height / 2.).max(0.));
@@ -323,7 +338,7 @@ impl Picker {
                 if super::group(&entry.task, self.target.platform())["isDefault"] == true {
                     title.push_str(" · default");
                 }
-                let item = egui::SelectableLabel::new(self.selected == index, title);
+                let item = egui::SelectableLabel::new(self.selected == Some(index), title);
                 let response = ui
                     .add_sized([ui.available_width(), row_height], item)
                     .on_hover_text(entry.source.path.display().to_string());
@@ -333,7 +348,11 @@ impl Picker {
             }
         });
         ui.separator();
-        let entry = &self.tasks[self.selected];
+        let Some(selected) = self.selected else {
+            ui.weak("Choose a test task with ↑ or ↓, or click a row to review it.");
+            return false;
+        };
+        let entry = &self.tasks[selected];
         let (root, name) = entry.root(workspace);
         let mut probe = false;
         ScrollArea::vertical()

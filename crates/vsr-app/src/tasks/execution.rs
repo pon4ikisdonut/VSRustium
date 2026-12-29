@@ -54,7 +54,7 @@ impl Fixture {
 
     fn start(&mut self) -> TerminalId {
         let workspace = Arc::new(Workspace::snapshot(&self.state).unwrap());
-        let mut picker = Picker::load(&workspace, true, || false).unwrap();
+        let mut picker = Picker::load(&workspace, Group::Build, || false).unwrap();
         assert!(picker.approved().is_none());
         picker.trusted = true;
         let plan = picker.approved().unwrap();
@@ -151,7 +151,7 @@ fn success_advances_only_the_owned_pty_and_rerun_reads_a_new_plan_without_trust(
 
     f.write(marker("edited", 0));
     let workspace = Workspace::snapshot(&f.state).unwrap();
-    let mut picker = Picker::load(&workspace, false, || false).unwrap();
+    let mut picker = Picker::load(&workspace, Group::All, || false).unwrap();
     let last = f.state.task_runner.last.as_ref().unwrap();
     last.select(&mut picker, &workspace).unwrap();
     assert_eq!(picker.preview.as_ref().unwrap().label, "last");

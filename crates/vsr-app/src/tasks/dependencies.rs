@@ -32,7 +32,7 @@ fn parallel_review_preserves_each_command_and_separates_the_final_step() {
             {"label":"B","command":"compile","args":["two files"],"options":{"env":{"ID":"two"}}}
         ]}),
     );
-    let mut picker = Picker::load(&workspace, true, || false).unwrap();
+    let mut picker = Picker::load(&workspace, Group::Build, || false).unwrap();
     assert!(picker.approved().is_none());
     picker.trusted = true;
     let plan = picker.approved().unwrap();
@@ -81,7 +81,7 @@ fn parallel_groups_are_explicit_bounded_and_limited_to_independent_foreground_le
         {"label":"D","command":"d"}, {"label":"E","command":"e"}
     ]});
     write(root, valid.clone());
-    let group = Picker::load(&workspace, true, || false).unwrap().preview.unwrap();
+    let group = Picker::load(&workspace, Group::Build, || false).unwrap().preview.unwrap();
     assert_eq!(group.steps.len(), 4);
     assert_eq!(group.parallel, 4);
     for (index, key, value, reason) in [
@@ -97,7 +97,7 @@ fn parallel_groups_are_explicit_bounded_and_limited_to_independent_foreground_le
         let mut document = valid.clone();
         document["tasks"][index][key] = value;
         write(root, document);
-        let picker = Picker::load(&workspace, true, || false).unwrap();
+        let picker = Picker::load(&workspace, Group::Build, || false).unwrap();
         let Err(error) = picker.preview else { panic!("Accepted {key}") };
         assert!(error.contains(reason), "{error}");
     }
@@ -105,7 +105,7 @@ fn parallel_groups_are_explicit_bounded_and_limited_to_independent_foreground_le
     inherited["dependsOrder"] = json!("parallel");
     inherited["tasks"][0].as_object_mut().unwrap().remove("dependsOrder");
     write(root, inherited);
-    let picker = Picker::load(&workspace, true, || false).unwrap();
+    let picker = Picker::load(&workspace, Group::Build, || false).unwrap();
     assert!(matches!(picker.preview, Err(e) if e.contains("selected task")));
 }
 
@@ -132,9 +132,9 @@ fn build_group_collects_hidden_steps_once_in_the_selected_root_and_reviews_every
             }),
         );
     }
-    let mut picker = Picker::load(&workspace, true, || false).unwrap();
+    let mut picker = Picker::load(&workspace, Group::Build, || false).unwrap();
     assert_eq!(picker.visible, [0, 1]);
-    assert_eq!(picker.selected, 1);
+    assert_eq!(picker.selected, Some(1));
     assert!(picker.approved().is_none());
     picker.trusted = true;
     let plan = picker.approved().unwrap();
@@ -200,7 +200,7 @@ fn workspace_dependencies_stay_in_the_workspace_source_and_default_to_its_first_
     )
     .unwrap();
     workspace.workspace_file = Some(path.clone());
-    let plan = Picker::load(&workspace, true, || false).unwrap().preview.unwrap();
+    let plan = Picker::load(&workspace, Group::Build, || false).unwrap().preview.unwrap();
     assert_eq!(plan.steps.len(), 2);
     assert_eq!(plan.steps[0].executable, "workspace-only");
     assert_eq!(plan.steps[0].cwd.canonicalize().unwrap(), *root);
@@ -209,7 +209,7 @@ fn workspace_dependencies_stay_in_the_workspace_source_and_default_to_its_first_
         r#"{"tasks":{"tasks":[{"label":"run","group":"build","dependsOn":"compile"}]}}"#,
     )
     .unwrap();
-    let preview = Picker::load(&workspace, true, || false).unwrap().preview;
+    let preview = Picker::load(&workspace, Group::Build, || false).unwrap().preview;
     assert!(matches!(preview, Err(e) if e.contains("Unknown dependency")));
 }
 
@@ -242,7 +242,7 @@ fn cycles_invalid_order_unknown_labels_and_unsupported_steps_invalidate_the_enti
                 dependency
             ]}),
         );
-        let mut picker = Picker::load(&workspace, false, || false).unwrap();
+        let mut picker = Picker::load(&workspace, Group::All, || false).unwrap();
         picker.trusted = true;
         assert!(picker.approved().is_none());
         let Err(error) = picker.preview else { panic!("Plan was accepted") };
@@ -256,7 +256,9 @@ fn cycles_invalid_order_unknown_labels_and_unsupported_steps_invalidate_the_enti
             {"label":"duplicate","command":"two"}
         ]}),
     );
-    assert!(matches!(Picker::load(&workspace,true,||false), Err(e) if e.contains("Duplicate")));
+    assert!(
+        matches!(Picker::load(&workspace, Group::Build, || false), Err(e) if e.contains("Duplicate"))
+    );
 }
 
 #[test]
@@ -271,7 +273,7 @@ fn deep_chains_and_inherited_argument_expansion_are_bounded() {
         })
         .collect();
     write(root, json!({"version":"2.0.0","tasks":tasks}));
-    let picker = Picker::load(&workspace, false, || false).unwrap();
+    let picker = Picker::load(&workspace, Group::All, || false).unwrap();
     assert!(matches!(picker.preview, Err(e) if e.contains("at most")));
     let mut tasks = vec![json!({"label":"last","command":"run"})];
     for i in 0..8 {
@@ -282,7 +284,7 @@ fn deep_chains_and_inherited_argument_expansion_are_bounded() {
         root,
         json!({"version":"2.0.0","type":"process","args":["x".repeat(600_000)],"tasks":tasks}),
     );
-    let picker = Picker::load(&workspace, false, || false).unwrap();
+    let picker = Picker::load(&workspace, Group::All, || false).unwrap();
     assert!(matches!(picker.preview, Err(e) if e.contains("4 MiB")));
 }
 
@@ -302,7 +304,7 @@ fn every_container_step_uses_linux_overrides_and_rerun_requires_the_same_route_a
     let route = crate::containers::fixture_route(root);
     workspace.route = Some(route.clone());
     let folder = Arc::new(TaskFolder { route: route.clone(), path: "/project".into() });
-    let mut picker = Picker::load(&workspace, false, || false).unwrap();
+    let mut picker = Picker::load(&workspace, Group::All, || false).unwrap();
     picker.set_target(&workspace, Destination::Ready(folder));
     picker.trusted = true;
     let plan = picker.approved().unwrap();
