@@ -16,7 +16,12 @@ use vsr_lsp::{path_to_file_uri, LspError, LspRange, LspStatus, TextDocumentSyncK
 use super::{position_from_lsp, semantic::MAX_DOCUMENT_BYTES, LspHost, LspSession};
 
 const DEBOUNCE: Duration = Duration::from_millis(260);
-const RETRY_DELAYS: [Duration; 2] = [Duration::from_millis(400), Duration::from_millis(1200)];
+const RETRY_DELAYS: [Duration; 4] = [
+    Duration::from_millis(400),
+    Duration::from_millis(1200),
+    Duration::from_millis(2400),
+    Duration::from_millis(4800),
+];
 const PADDING: usize = 32;
 const MAX_LINES: usize = 512;
 const MAX_RANGE_BYTES: usize = 128 * 1024;
@@ -133,6 +138,37 @@ enum Reply {
     Ready(Hints),
 }
 
+// Indexing and a slow response can happen in either order. Charge both
+// against the same finite budget. With the client's four-second deadline
+// even a sequence of late responses cannot sustain a polling loop.
+#[derive(Default)]
+struct Retries {
+    used: usize,
+    timeouts: usize,
+}
+
+impl Retries {
+    fn after(&mut self, reply: Reply, now: Instant) -> Phase {
+        let timeout = match reply {
+            Reply::Ready(result) => return Phase::Done(result),
+            Reply::ContentModified => false,
+            Reply::TimedOut => true,
+        };
+        let Some(mut delay) = RETRY_DELAYS.get(self.used).copied() else {
+            return Phase::Done(Hints::default());
+        };
+        if timeout {
+            if self.timeouts >= 2 {
+                return Phase::Done(Hints::default());
+            }
+            self.timeouts += 1;
+            delay = delay.max(Duration::from_secs(1));
+        }
+        self.used += 1;
+        Phase::Waiting(now + delay)
+    }
+}
+
 enum Phase {
     Waiting(Instant),
     Pending(oneshot::Receiver<Reply>),
@@ -147,7 +183,7 @@ struct Entry {
     session: Weak<()>,
     refresh: u64,
     lines: Range<usize>,
-    retries: usize,
+    retries: Retries,
     phase: Phase,
 }
 
@@ -239,31 +275,16 @@ impl LspHost {
                 session: session.token.clone(),
                 refresh,
                 lines,
-                retries: 0,
+                retries: Retries::default(),
                 phase: Phase::Waiting(now + DEBOUNCE),
             });
         }
         let Some(entry) = &mut self.inlay.current else { return empty };
         if let Phase::Pending(rx) = &mut entry.phase {
             entry.phase = match rx.try_recv() {
-                Ok(Reply::Ready(result)) => Phase::Done(result),
-                // A server can invalidate its own snapshot during indexing.
-                // Reschedule on the UI thread so a new viewport, document,
-                // session or disabled hints discard the retry as well.
-                Ok(Reply::ContentModified) => match RETRY_DELAYS.get(entry.retries) {
-                    Some(delay) => {
-                        entry.retries += 1;
-                        Phase::Waiting(now + *delay)
-                    }
-                    None => Phase::Done(Hints::default()),
-                },
-                // A cold server may still be loading the project at the first
-                // deadline. Allow one more request without tying up a permit.
-                Ok(Reply::TimedOut) if entry.retries == 0 => {
-                    entry.retries = RETRY_DELAYS.len();
-                    Phase::Waiting(now + Duration::from_secs(1))
-                }
-                Ok(Reply::TimedOut) => Phase::Done(Hints::default()),
+                // A new viewport, edit, session or disabled hints must cancel
+                // the scheduled retry before any worker takes a permit.
+                Ok(reply) => entry.retries.after(reply, now),
                 Err(oneshot::error::TryRecvError::Closed) => Phase::Done(Hints::default()),
                 Err(oneshot::error::TryRecvError::Empty) => return empty,
             };
@@ -324,6 +345,26 @@ impl LspHost {
 mod tests {
     use super::*;
     use vsr_lsp::LspPosition;
+
+    #[test]
+    fn inlay_retry_budget_counts_mixed_failures_and_stops_after_repeated_timeouts() {
+        use Reply::{ContentModified, TimedOut};
+        let now = Instant::now();
+        let mut retries = Retries::default();
+        for (reply, ms) in
+            [(TimedOut, 1000), (ContentModified, 1200), (TimedOut, 2400), (ContentModified, 4800)]
+        {
+            assert!(
+                matches!(retries.after(reply, now), Phase::Waiting(due) if due == now + Duration::from_millis(ms))
+            );
+        }
+        assert!(matches!(retries.after(ContentModified, now), Phase::Done(_)));
+        let mut retries = Retries::default();
+        for _ in 0..2 {
+            assert!(matches!(retries.after(TimedOut, now), Phase::Waiting(_)));
+        }
+        assert!(matches!(retries.after(TimedOut, now), Phase::Done(_)));
+    }
 
     #[test]
     fn inlay_range_has_bounded_padding_and_exact_utf16_endpoints() {

@@ -195,9 +195,12 @@ fn inlay_dynamic_capabilities_cannot_override_encoding_or_a_static_provider() {
 
 #[test]
 fn inlay_retries_index_changes_without_an_edit_but_never_polls_permanent_errors() {
-    for (mode, expected, ready) in
-        [("inlay-reload", 3, true), ("inlay-busy", 3, false), ("inlay-invalid", 1, false)]
-    {
+    for (mode, expected, ready) in [
+        ("inlay-reload", 4, true),
+        ("inlay-busy", 5, false),
+        ("inlay-invalid", 1, false),
+        ("inlay-empty", 1, false),
+    ] {
         let (_temp, mut state, a, _) = workspace();
         let ctx = egui::Context::default();
         let client = attach_mock_server(&mut state, &a, mode);
@@ -224,9 +227,18 @@ fn inlay_retries_index_changes_without_an_edit_but_never_polls_permanent_errors(
 
 #[test]
 fn inlay_cold_server_ignores_late_reply_and_refreshes_without_an_edit() {
+    check_cold_start("inlay-cold", 2);
+}
+
+#[test]
+fn inlay_index_changes_and_a_timeout_during_one_startup_can_recover() {
+    check_cold_start("inlay-mixed", 4);
+}
+
+fn check_cold_start(mode: &str, expected: usize) {
     let (_temp, mut state, a, _) = workspace();
     let ctx = egui::Context::default();
-    let client = attach_mock_server(&mut state, &a, "inlay-cold");
+    let client = attach_mock_server(&mut state, &a, mode);
     wait_until(|| {
         let hints = poll(&mut state, &ctx, 0..1, true);
         let Some(row) = hints.at(0) else { return false };
@@ -237,7 +249,7 @@ fn inlay_cold_server_ignores_late_reply_and_refreshes_without_an_edit() {
         .runtime
         .block_on(client.request("test/count", json!({}), Duration::from_secs(3)))
         .unwrap();
-    assert_eq!(count, json!(2));
+    assert_eq!(count, json!(expected));
     assert_eq!(state.active_doc().unwrap().buffer.text(), "hello");
     state.lsp_host.shutdown_all();
 }

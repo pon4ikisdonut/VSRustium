@@ -369,12 +369,14 @@ while True:
         expected = dict(start=dict(line=0, character=0), end=end)
         assert msg['params'] == dict(textDocument=dict(uri=uri), range=expected)
         count += 1
-        if mode == 'inlay-cold' and count == 1:
+        if (mode == 'inlay-cold' and count == 1) or (mode == 'inlay-mixed' and count == 2):
             import time
             time.sleep(4.3)
             send(id=msg['id'], result=[dict(position=end, kind=1, label=': Late')])
-        elif mode == 'inlay-busy' or (mode == 'inlay-reload' and count <= 2):
+        elif mode == 'inlay-busy' or (mode in ('inlay-reload', 'inlay-mixed') and count <= 3):
             send(id=msg['id'], error=dict(code=-32801, message='content modified'))
+        elif mode == 'inlay-empty':
+            send(id=msg['id'], result=[])
         elif mode == 'inlay-invalid':
             send(id=msg['id'], error=dict(code=-32602, message='invalid parameters'))
         elif count == 1:
