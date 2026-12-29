@@ -2,14 +2,19 @@ const assert = require('node:assert/strict');
 const v = require('vscode');
 const pick = v.window.showQuickPick;
 const input = v.window.showInputBox;
+const info = v.window.showInformationMessage;
+const warn = v.window.showWarningMessage;
+const error = v.window.showErrorMessage;
 const insert = text => v.window.activeTextEditor.edit(edit => edit.insert(new v.Position(0, 0), text));
 
 exports.activate = async () => {
   assert.equal(await pick(['during activation']), undefined);
   assert.equal(await input({prompt:'during activation'}), undefined);
+  assert.equal(await warn('activation notice', 'not interactive'), undefined);
   v.workspace.onDidChangeTextDocument(async () => {
     assert.equal(await pick(['during change']), undefined);
     assert.equal(await input(), undefined);
+    assert.equal(await info('change notice', 'not interactive'), undefined);
   });
   v.commands.registerCommand('fixture.pick', async () => {
     const first = {label:'Same', description:'one', detail:'ignored', secret:'private field'};
@@ -44,6 +49,14 @@ exports.activate = async () => {
       await assert.rejects(input(options));
     }
     await assert.rejects(input({}, {}));
+    for (const actions of [
+      [null], [[]], [{}], [{modal:true, detail:'unsupported'}, 'ok'], [{modal:false}],
+      [{title:'close', isCloseAffordance:true}], [{title:'one'}, 'two'], ['one', {title:'two'}],
+      [''], ['\u200b'], ['a\nb'], ['abc\u202e'], ['\ud800'], ['x'.repeat(129)],
+      ['ok', ' ok '], ['é', 'e\u0301'], Array.from({length:9}, (_,i) => String(i))
+    ]) await assert.rejects(warn('bad', ...actions));
+    await assert.rejects(error('🚀'.repeat(1025), 'ok'));
+    await assert.rejects(info('  ', 'ok'));
     assert.equal(called, false);
     await v.window.showInformationMessage('limits ok');
   });
@@ -65,5 +78,36 @@ exports.activate = async () => {
     await assert.rejects(input(), /4/);
     await assert.rejects(pick(['fifth']), /4/);
     await insert(first);
+  });
+  v.commands.registerCommand('fixture.message', async () => {
+    const first = {title:'Skip'};
+    const second = {title:'Apply', isCloseAffordance:false, secret:'private',
+      toJSON() { throw Error('MessageItem must stay in Node'); }};
+    const items = [first, second];
+    const pending = warn('Review [inert](command:fixture.pick)', ...items);
+    items.reverse();
+    await assert.rejects(input(), /already/);
+    await assert.rejects(pick(['overlap']), /already/);
+    await assert.rejects(error('overlap', 'ok'), /already/);
+    const selected = await pending;
+    if (selected === undefined) {
+      assert.equal(await warn('closed', 'again'), undefined);
+      assert.equal(await input(), undefined);
+      await info('message cancelled');
+      return insert('must not apply ');
+    }
+    assert.strictEqual(selected, second);
+    assert.equal(await error('Failed once', 'Retry', 'Skip'), 'Retry');
+    assert.equal(await info('Ready', 'Continue'), 'Continue');
+    assert.equal(await pick(['final']), 'final');
+    await assert.rejects(info('fifth', 'no'));
+    await insert(selected.secret + ' ');
+  });
+  v.commands.registerCommand('fixture.changed', async () => {
+    const item = {title:'Before'};
+    const pending = info('Choose', item);
+    item.title = 'After';
+    await assert.rejects(pending, /changed/);
+    await info('changed action rejected');
   });
 };

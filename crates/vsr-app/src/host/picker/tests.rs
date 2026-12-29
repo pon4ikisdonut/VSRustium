@@ -8,6 +8,7 @@ use egui::Event;
 use std::{fs, thread};
 
 mod input_box;
+mod message;
 
 fn tap(key: Key) -> Vec<Event> {
     [true, false]
@@ -222,7 +223,7 @@ fn start(dir: &tempfile::TempDir, ctx: &Context) -> Result<VsrAppState> {
     Launch::prepare(&state.paths.data_dir, folder, None, None)?.start_approved(&mut state)?;
     wait(&mut state, ctx);
     assert_eq!(state.overlay, Overlay::None);
-    assert_eq!(state.host.commands.len(), 3, "{:?}", state.status_toast);
+    assert_eq!(state.host.commands.len(), 5, "{:?}", state.status_toast);
     Ok(state)
 }
 

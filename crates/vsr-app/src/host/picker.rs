@@ -1,5 +1,6 @@
 //! Bounded dialogs for a running, user-invoked Node command.
 mod input;
+mod message;
 
 use super::{process::Answer, EditTarget, Host, VsrAppState};
 use crate::{state::Overlay, ui::review::text};
@@ -16,6 +17,7 @@ const WAIT: Duration = Duration::from_secs(300);
 pub(super) enum Request {
     Pick(Pick),
     Input(Input),
+    Message(message::Message),
 }
 
 #[derive(Deserialize)]
@@ -52,14 +54,16 @@ impl Request {
         match self {
             Self::Pick(pick) => pick.id,
             Self::Input(input) => input.id,
+            Self::Message(message) => message.id,
         }
     }
 
     pub(super) fn validate(&self) -> Result<()> {
-        ensure!((1..=4).contains(&self.id()), "Invalid Quick Pick or Input Box ID");
+        ensure!((1..=4).contains(&self.id()), "Invalid extension dialog ID");
         match self {
             Self::Pick(pick) => pick.validate(),
             Self::Input(input) => input.validate(),
+            Self::Message(message) => message.validate(),
         }
     }
 }
@@ -184,7 +188,7 @@ pub(super) fn open(
     ensure!(source.len() <= 4096 && path.len() <= 32768, "Extension source too long");
     command.count = request.id();
     let query = match &mut request {
-        Request::Pick(_) => String::new(),
+        Request::Pick(_) | Request::Message(_) => String::new(),
         Request::Input(input) => std::mem::take(&mut input.value),
     };
     command.dialog = Some(Dialog {
@@ -215,7 +219,10 @@ fn answer(state: &mut VsrAppState, action: Action) -> Result<()> {
     command.cancelled = matches!(action, Action::Cancel);
     let reply = match (&dialog.request, action) {
         (Request::Pick(pick), Action::Choose(i)) if i < pick.items.len() => Answer::Index(Some(i)),
-        (Request::Pick(_), Action::Cancel) => Answer::Index(None),
+        (Request::Message(message), Action::Choose(i)) if i < message.buttons.len() => {
+            Answer::Index(Some(i))
+        }
+        (Request::Pick(_) | Request::Message(_), Action::Cancel) => Answer::Index(None),
         (Request::Input(_), Action::Submit) if input::plain(&dialog.query) => {
             Answer::Value(Some(dialog.query))
         }
@@ -278,21 +285,31 @@ impl Dialog {
             if !ui.is_sizing_pass() {
                 self.opened.get_or_insert_with(Instant::now);
             }
-            let title = match self.request {
+            let title = match &self.request {
                 Request::Pick(_) => "Quick Pick",
                 Request::Input(_) => "Input Box",
+                Request::Message(message) => message.title(),
             };
+            let title = if width < 200. { title.to_owned() } else { format!("Extension {title}") };
+            let mut title = egui::RichText::new(title);
+            if let Request::Message(message) = &self.request {
+                title = title.color(message.color(ui));
+            }
             if width < 200. {
                 ui.strong(title);
             } else {
-                ui.heading(format!("Extension {title}"));
+                ui.heading(title);
             }
             ui.add(egui::Label::new(&self.source).truncate()).on_hover_text(&self.source);
             ui.add(egui::Label::new(egui::RichText::new(&self.path).small()).truncate())
                 .on_hover_text(&self.path);
             ui.separator();
             let Request::Pick(request) = &self.request else {
-                action = self.draw_input(ui);
+                action = if matches!(self.request, Request::Message(_)) {
+                    self.draw_message(ui)
+                } else {
+                    self.draw_input(ui)
+                };
                 return;
             };
             for value in [&request.title, &request.placeholder] {

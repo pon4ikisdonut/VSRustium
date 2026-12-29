@@ -54,6 +54,14 @@ async function notify(text) {
   const messages = calls.getStore()?.messages;
   if (messages && messages.length < 8) messages.push(display(String(text).slice(0, 4096)));
 }
+function showMessage(severity) {
+  return async (text, ...items) => {
+    const picker = calls.getStore()?.picker;
+    // Activation, listeners and providers never acquire a choice channel.
+    if (!picker || !items.length) return notify(text);
+    return picker.message(severity, text, items);
+  };
+}
 function channel() {
   const listeners = new Set();
   const report = error => notify('Extension listener failed: ' + error);
@@ -129,7 +137,7 @@ function commandPicker(seq) {
   let number = 0, pending, closed = false;
   const field = (value, limit) => {
     if (typeof value !== 'string' || Buffer.byteLength(value) > limit)
-      throw Error('Invalid or oversized Quick Pick field');
+      throw Error('Invalid or oversized extension dialog field');
     return display(value);
   };
   const plain = value => typeof value === 'string' && value.length <= 512 &&
@@ -174,6 +182,33 @@ function commandPicker(seq) {
       const index = await ask(pick, original.length);
       return index == null ? undefined : original[index];
     },
+    async message(severity, text, items) {
+      if (closed) return;
+      if (pending) throw Error('Another extension dialog is already open');
+      if (items.length > 8) throw Error('At most 8 message actions');
+      const message = field(text, 4096);
+      if (!message.trim()) throw Error('Expected a nonempty message');
+      // Only the two overloads without MessageOptions. Keep the original
+      // objects here, including private fields and non-serializable values.
+      const strings = typeof items[0] === 'string';
+      const title = item => {
+        if (!strings && (!item || typeof item !== 'object' || Array.isArray(item) ||
+            (item.isCloseAffordance !== undefined && item.isCloseAffordance !== false)))
+          throw Error('Expected MessageItem objects without a close affordance');
+        const label = strings ? item : item.title;
+        if (!plain(label) || !label.trim() || Buffer.byteLength(label) > 128 ||
+            /[\u200c\u200d]/u.test(label))
+          throw Error('Expected plain message actions without MessageOptions');
+        return label;
+      };
+      const buttons = items.map(title);
+      if (new Set(buttons.map(s => s.trim().normalize('NFC'))).size !== buttons.length)
+        throw Error('Duplicate message actions');
+      const index = await ask({id:number + 1, severity, message, buttons}, buttons.length);
+      if (index == null) return;
+      if (title(items[index]) !== buttons[index]) throw Error('Message action changed');
+      return items[index];
+    },
     async input(options = {}, token) {
       if (closed) return;
       if (pending) throw Error('Another extension dialog is already open');
@@ -215,7 +250,9 @@ const api = {
     async showInputBox(options, token) {
       return calls.getStore()?.picker?.input(options, token);
     },
-    showInformationMessage:notify, showWarningMessage:notify, showErrorMessage:notify
+    showInformationMessage:showMessage('information'),
+    showWarningMessage:showMessage('warning'),
+    showErrorMessage:showMessage('error')
   },
   workspace: {
     getConfiguration,
