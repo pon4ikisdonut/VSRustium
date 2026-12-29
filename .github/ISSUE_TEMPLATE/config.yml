@@ -1,0 +1,8 @@
+blank_issues_enabled: false
+contact_links:
+  - name: Issue Guidelines
+    url: https://github.com/pon4ikisdonut/VSRustium/blob/main/.github/ISSUE_GUIDELINES.md
+    about: Rules for filing, labeling, and triaging issues in VSRustium
+  - name: Private Security Advisory
+    url: https://github.com/pon4ikisdonut/VSRustium/security/advisories/new
+    about: Report critical security vulnerabilities privately instead of opening a public issue

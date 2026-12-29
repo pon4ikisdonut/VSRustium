@@ -1,0 +1,52 @@
+name: Feature request
+description: Propose a new feature or improvement for VSRustium
+labels: ["enhancement"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Please check [TODO.md](https://github.com/pon4ikisdonut/VSRustium/blob/main/TODO.md) and existing issues first to avoid duplicates. Note that VSRustium intentionally excludes AI chat/Copilot features.
+
+  - type: dropdown
+    id: area
+    attributes:
+      label: Area
+      options:
+        - "area: editor"
+        - "area: ui"
+        - "area: lsp-dap"
+        - "area: terminal"
+        - "area: git"
+        - "area: workspace"
+        - "area: config"
+        - "area: extensions"
+        - "area: containers"
+        - "area: notebook"
+        - "area: testing"
+        - "area: remote"
+        - "area: updates"
+        - "area: packaging"
+    validations:
+      required: true
+
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem or motivation
+      description: What workflow is missing or painful right now?
+    validations:
+      required: true
+
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed behavior
+      description: Describe the expected behavior and how it aligns with VS Code conventions where relevant.
+    validations:
+      required: true
+
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: Alternatives or extra context
+      description: Optional. Include screenshots, mockups, or workarounds.
