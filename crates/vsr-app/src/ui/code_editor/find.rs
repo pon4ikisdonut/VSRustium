@@ -231,13 +231,13 @@ fn select(doc: &mut EditorDocument, hit: &FindMatch, height: f32, font_size: f32
 
 fn keyboard(ui: &Ui, bar: &mut FindBarState, replace: bool) -> Option<Action> {
     ui.input_mut(|input| {
-        if input.consume_key(Modifiers::ALT, Key::C) {
+        if crate::ui::consume_alt_letter(input, Key::C) {
             bar.case_sensitive ^= true;
         }
-        if input.consume_key(Modifiers::ALT, Key::W) {
+        if crate::ui::consume_alt_letter(input, Key::W) {
             bar.whole_word ^= true;
         }
-        if input.consume_key(Modifiers::ALT, Key::R) {
+        if crate::ui::consume_alt_letter(input, Key::R) {
             bar.use_regex ^= true;
         }
         if input.consume_key(Modifiers::SHIFT, Key::Enter) {

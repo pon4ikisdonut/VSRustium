@@ -1,8 +1,8 @@
 //! Window controls, menus, and the centered command picker.
 
 use egui::{
-    pos2, vec2, Align2, Button, Color32, CornerRadius, FontId, Key, Modifiers, PointerButton, Pos2,
-    Rect, RichText, Sense, Stroke, StrokeKind, Ui, ViewportCommand,
+    pos2, vec2, Align2, Button, Color32, CornerRadius, FontId, Key, PointerButton, Pos2, Rect,
+    RichText, Sense, Stroke, StrokeKind, Ui, ViewportCommand,
 };
 
 use vsr_core::command::selection_keys;
@@ -658,7 +658,7 @@ fn menu_bar(
     let shortcuts = shortcuts_enabled(state, ui.ctx());
     for (index, &(name, key, items)) in MENUS.iter().enumerate() {
         let visible = index < count;
-        let shortcut = shortcuts && ui.ctx().input_mut(|i| i.consume_key(Modifiers::ALT, key));
+        let shortcut = shortcuts && ui.ctx().input_mut(|i| super::consume_alt_letter(i, key));
         let id = ui.id().with(name);
         if !visible && !shortcut && !menus.as_ref().is_some_and(|root| root.id == id) {
             continue;
@@ -828,7 +828,7 @@ fn show_items(ui: &mut Ui, state: &VsrAppState, items: &[Item], pending: &mut Pe
 mod tests {
     use super::*;
     use crate::state::Overlay;
-    use egui::{Context, Event, RawInput};
+    use egui::{Context, Event, Modifiers, RawInput};
 
     fn setup() -> (Context, VsrAppState) {
         let ctx = Context::default();
@@ -877,6 +877,70 @@ mod tests {
             }
         });
         menu
+    }
+
+    #[test]
+    fn alt_letters_drop_only_the_immediate_platform_echo_in_both_find_fields_and_editor() {
+        for replace in [false, true] {
+            let (ctx, mut state) = setup();
+            state.find_bar.open = true;
+            state.find_bar.show_replace = replace;
+            state.find_bar.query = "delta".into();
+            state.find_bar.replace_text = "other".into();
+            state.find_bar.request_focus = true;
+            for _ in 0..2 {
+                frame(&ctx, &mut state, 900., vec![]);
+            }
+            assert!(crate::app::editing_text_field(&ctx));
+            for (key, text) in [(Key::R, "r"), (Key::C, "C"), (Key::W, "w")] {
+                let events = vec![alt(key), Event::Text(text.into())];
+                assert_eq!(frame(&ctx, &mut state, 900., events), None);
+                assert_eq!(state.find_bar.query, "delta");
+                assert_eq!(state.find_bar.replace_text, "other");
+            }
+            assert!(
+                state.find_bar.use_regex
+                    && state.find_bar.whole_word
+                    && state.find_bar.case_sensitive
+            );
+        }
+        for width in [400., 1200.] {
+            let (ctx, mut state) = setup();
+            frame(&ctx, &mut state, width, vec![]);
+            assert_eq!(
+                frame(&ctx, &mut state, width, vec![alt(Key::R), Event::Text("r".into())]),
+                Some("Run")
+            );
+            assert!(!state.active_doc().unwrap().is_dirty());
+        }
+    }
+
+    #[test]
+    fn alt_letters_leave_unrelated_text_pastes_and_altgr_intact() {
+        let ctx = Context::default();
+        let mut release = alt(Key::R);
+        if let Event::Key { pressed, .. } = &mut release {
+            *pressed = false;
+        }
+        let mut altgr = alt(Key::R);
+        if let Event::Key { modifiers, .. } = &mut altgr {
+            modifiers.ctrl = true;
+        }
+        let keep = vec![
+            Event::Text("λ".into()),
+            Event::Text("r".into()),
+            Event::Paste("r".into()),
+            release,
+            altgr,
+            Event::Text("r".into()),
+        ];
+        let events = [vec![alt(Key::R)], keep.clone()].concat();
+        let _ = ctx.run(RawInput { events, ..Default::default() }, |ctx| {
+            ctx.input_mut(|input| {
+                assert!(crate::ui::consume_alt_letter(input, Key::R));
+                assert_eq!(input.events, keep);
+            });
+        });
     }
 
     #[test]
