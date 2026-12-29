@@ -194,7 +194,7 @@ fn checked_package(
     commit: String,
     asset: Asset,
 ) -> Result<VerifiedPackage> {
-    check_bytes(dir, &asset)?;
+    check_bytes(dir, &asset, &version)?;
     Ok(VerifiedPackage {
         version,
         commit,

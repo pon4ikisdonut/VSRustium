@@ -1,6 +1,7 @@
 //! Offline verification of a complete signed release or one named download.
 //! No network, extraction or execution of downloaded files.
 mod package;
+mod portable;
 use anyhow::{ensure, Context, Result};
 use ed25519_dalek::{Signature, VerifyingKey};
 pub use package::{verify_update_asset, UpdateChannel, UpdateTarget, VerifiedPackage};
@@ -192,9 +193,12 @@ fn authenticate(dir: &Path, pin: &str, installed: &str) -> Result<Manifest> {
     parse(&bytes, installed)
 }
 
-fn check_bytes(dir: &Path, asset: &Asset) -> Result<()> {
+fn check_bytes(dir: &Path, asset: &Asset, version: &str) -> Result<()> {
     let (file, size) = open_file(dir, &asset.name, asset.size)?;
     ensure!(size == asset.size, "Length mismatch for {}", asset.name);
+    if asset.kind == "portable-zip" {
+        return portable::check(file, asset, version);
+    }
     let mut hash = Sha256::new();
     let count = io::copy(&mut file.take(size + 1), &mut hash)?;
     ensure!(
@@ -231,7 +235,7 @@ fn verify(dir: &Path, pin: &str, installed: &str) -> Result<(String, String)> {
 
     let mut linux = String::new();
     for asset in &m.assets {
-        check_bytes(dir, asset)?;
+        check_bytes(dir, asset, &m.version)?;
         let line = format!("{}  {}\n", asset.sha256, asset.name);
         if asset.platform == "linux" {
             linux.push_str(&line);
