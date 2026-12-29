@@ -143,7 +143,16 @@ fn libtest_line(line: &str, discover: bool) -> Option<(&str, Status)> {
     let (name, status) = if discover {
         (line.strip_suffix(": test")?, Status::Ready)
     } else {
-        let (name, status) = line.strip_prefix("test ")?.rsplit_once(" ... ")?;
+        let line = line.strip_prefix("test ")?;
+        // The reason in #[ignore = "..."] may itself contain a separator
+        // and even end with an apparent result such as " ... ok".
+        let (name, status) = line
+            .split_once(" ... ")
+            .filter(|(name, status)| {
+                !name.strip_suffix(" - should panic").unwrap_or(name).contains(' ')
+                    && status.starts_with("ignored, ")
+            })
+            .or_else(|| line.rsplit_once(" ... "))?;
         let status = match status {
             "ok" => Status::Passed,
             "FAILED" => Status::Failed,

@@ -20,13 +20,83 @@ pub(super) fn read(root: &Path, file: &Path, budget: &mut u64) -> Option<(PathBu
     Some((path, bytes))
 }
 
+// Match the entire value against one Rust string token. Quoted fragments,
+// byte strings and macro calls are not equivalent to a literal argument.
+fn string_value(attr: Node<'_>, bytes: &[u8], value: &str) -> bool {
+    let value = value.trim();
+    if !value.starts_with(['"', 'r']) {
+        return false;
+    }
+    let Some(offset) = attr.utf8_text(bytes).ok().and_then(|text| text.find(value)) else {
+        return false;
+    };
+    let start = attr.start_byte() + offset;
+    let end = start + value.len();
+    attr.descendant_for_byte_range(start, end).is_some_and(|token| {
+        matches!(token.kind(), "string_literal" | "raw_string_literal")
+            && token.byte_range() == (start..end)
+    })
+}
+
+fn test_option(attr: Node<'_>, bytes: &[u8], text: &str) -> bool {
+    if let Some((name, value)) = text.split_once('=') {
+        if name.trim_end() == "ignore" {
+            return string_value(attr, bytes, value);
+        }
+    }
+    let Some((name, args)) = text.strip_suffix(')').and_then(|s| s.split_once('(')) else {
+        return false;
+    };
+    let args = args.trim_end();
+    let args = args.strip_suffix(',').unwrap_or(args);
+    name.trim_end() == "should_panic"
+        && args.split_once('=').is_some_and(|(key, value)| {
+            key.trim() == "expected" && string_value(attr, bytes, value)
+        })
+}
+
+// Lint names and tool paths such as clippy::all never redirect a module.
+fn lint(attr: Node<'_>, bytes: &[u8], text: &str) -> bool {
+    let Some((name, args)) = text.strip_suffix(')').and_then(|s| s.split_once('(')) else {
+        return false;
+    };
+    if !matches!(name.trim_end(), "allow" | "warn" | "deny" | "forbid" | "expect") {
+        return false;
+    }
+    let args = args.trim_end();
+    let args = args.strip_suffix(',').unwrap_or(args);
+    let paths = if let Some((head, value)) = args.split_once('=') {
+        let Some((paths, key)) = head.rsplit_once(',') else { return false };
+        if key.trim() != "reason" || !string_value(attr, bytes, value) {
+            return false;
+        }
+        paths
+    } else {
+        args
+    };
+    paths.split(',').all(|path| {
+        path.split("::").all(|part| {
+            let part = part.trim();
+            part.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_')
+                && part.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+        })
+    })
+}
+
 // Inner attributes can override module paths or install a custom test runner.
 pub(super) fn standard_inner(attr: Node<'_>, bytes: &[u8]) -> bool {
     let Ok(text) = attr.utf8_text(bytes) else { return false };
-    text == "#![cfg(test)]"
-        || ["#![allow(", "#![warn(", "#![deny(", "#![forbid("]
-            .into_iter()
-            .any(|prefix| text.starts_with(prefix))
+    // Keep previously supported crate lint lists, including inline comments.
+    if ["#![allow(", "#![warn(", "#![deny(", "#![forbid("]
+        .into_iter()
+        .any(|prefix| text.starts_with(prefix))
+    {
+        return true;
+    }
+    let Some(text) = text.strip_prefix("#![").and_then(|s| s.strip_suffix(']')) else {
+        return false;
+    };
+    text.trim() == "cfg(test)" || lint(attr, bytes, text.trim())
 }
 
 // Follow only conventional module paths. In particular a #[path] or
@@ -46,6 +116,8 @@ pub(super) fn start(node: Node<'_>, bytes: &[u8], function: bool) -> Option<usiz
                     "test" if function && !test => test = true,
                     "cfg(test)" => {}
                     "ignore" | "should_panic" if function => {}
+                    _ if lint(attr, bytes, text)
+                        || (function && test_option(attr, bytes, text)) => {}
                     _ => return None,
                 }
                 start = attr.start_byte();

@@ -203,6 +203,69 @@ fn cargo_harness_checks_only_the_selected_target_with_decoded_toml_keys() {
 }
 
 #[test]
+fn cargo_libtest_accepts_standard_test_options_and_lints_without_losing_siblings() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().canonicalize().unwrap();
+    project(&root);
+    fs::write(
+        root.join("src/lib.rs"),
+        "#![deny(unsafe_code)]\n#[allow(dead_code)]\n#[cfg(test)] mod cases;\n",
+    )
+    .unwrap();
+    let tests = TESTS
+        .replace("mod a", "#[warn(unused, clippy::all,)] mod a")
+        .replacen(
+            "#[test]",
+            r#"#[allow(unused, reason = "a, b")] #[test] #[should_panic(expected = "boom \"λ\"")]"#,
+            1,
+        )
+        .replace("mod b { #[test]", r##"mod b { #[test] #[ignore = r#"slow ... ok"#]"##);
+    fs::write(root.join("src/cases.rs"), tests).unwrap();
+    let (mut state, mut model) = opened(&root, "src/cases.rs", Provider::Rust);
+    model.receive(Action::Discover, listing(&root, false, true));
+    let file = current::Plan::capture(&model, &state).unwrap();
+    assert_eq!(file.selection.ids.len(), 2);
+    file.verify().unwrap();
+    for (marker, expected) in [
+        ("boom", "cases::a::same"),
+        ("first", "cases::a::same"),
+        ("slow", "cases::b::same"),
+        ("second", "cases::b::same"),
+    ] {
+        place(&mut state, marker);
+        let plan = current::Plan::at_cursor(&model, &state).unwrap();
+        plan.verify().unwrap();
+        assert_eq!(plan.selection.ids.len(), 1);
+        assert_eq!(&*plan.selection.ids[0].name, expected);
+    }
+}
+
+#[test]
+fn cargo_libtest_rejects_nonliteral_options_unknown_attributes_and_macros() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().canonicalize().unwrap();
+    project(&root);
+    for attr in [
+        r#"#[should_panic(message = "boom")]"#,
+        r#"#[should_panic(expected = "boom", extra = "bad")]"#,
+        r#"#[should_panic(expected = concat!("x", "y"))]"#,
+        r#"#[ignore = include_str!("reason.txt")]"#,
+        r#"#[ignore = b"bytes"]"#,
+        r#"#[ignore = "a" + "b"]"#,
+        r#"#[tool::ignore = "slow"]"#,
+        r#"#[allow(my_macro!())]"#,
+        r#"#[allow(dead_code, reason = reason!())]"#,
+        r#"#[thing::warn(dead_code)]"#,
+        r#"#[cfg_attr(test, ignore = "slow")]"#,
+    ] {
+        let text = TESTS.replacen("#[test]", &format!("#[test] {attr}"), 1);
+        fs::write(root.join("src/cases.rs"), text).unwrap();
+        let report = listing(&root, false, true);
+        assert!(report.tests.values().all(|c| c.cargo_catalog.is_none()), "{attr}");
+    }
+}
+
+#[test]
 fn cargo_libtest_preserves_exact_names_and_rejects_duplicate_listings() {
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path().canonicalize().unwrap();
@@ -213,7 +276,60 @@ fn cargo_libtest_preserves_exact_names_and_rejects_duplicate_listings() {
     let mut cases = Cases::new();
     assert!(cargo::parse(target, "test cases::a::same - should panic ... ok\n", false, &mut cases));
     assert_eq!(cases[first].status, Status::Passed);
+    let mut cases = Cases::new();
+    assert!(cargo::parse(
+        target,
+        "test cases::a::same ... ignored, wait ... ok\n",
+        false,
+        &mut cases
+    ));
+    assert_eq!(cases[first].status, Status::Skipped);
     assert!(!cargo::parse(target, &LIST.repeat(2), true, &mut Cases::new()));
+}
+
+#[test]
+fn cargo_libtest_live_standard_attributes_keep_cursor_isolated_and_ignored_tests_skipped() {
+    if std::env::var("VSRUSTIUM_TEST_CARGO").as_deref() != Ok("1") {
+        return;
+    }
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().canonicalize().unwrap();
+    project(&root);
+    fs::write(
+        root.join("src/cases.rs"),
+        r#"
+        #[test]
+        #[should_panic(expected = "boom")]
+        fn expected() { panic!("boom"); }
+        #[test]
+        #[ignore = "slow ... ok"]
+        fn ignored() { std::fs::write("wrong", "no").unwrap(); }
+        #[allow(unused)]
+        #[test]
+        fn neighbor() { std::fs::write("next", "yes").unwrap(); }
+    "#,
+    )
+    .unwrap();
+    let (mut state, mut model) = opened(&root, "src/cases.rs", Provider::Rust);
+    let report = state.runtime.block_on(run(&root, Provider::Rust, Action::Discover));
+    assert_eq!(report.status, "Finished", "{}", report.output);
+    model.receive(Action::Discover, report);
+    place(&mut state, "boom");
+    let one = current::Plan::at_cursor(&model, &state).unwrap();
+    let file = current::Plan::capture(&model, &state).unwrap();
+    for (plan, count) in [(one, 1), (file, 3)] {
+        let report =
+            state.runtime.block_on(run(&root, Provider::Rust, Action::File(Arc::new(plan))));
+        assert_eq!(report.status, "Finished", "{}", report.output);
+        assert_eq!(report.tests.len(), count);
+        for (id, case) in &report.tests {
+            let expected =
+                if &*id.name == "cases::ignored" { Status::Skipped } else { Status::Passed };
+            assert_eq!(case.status, expected, "{}", report.output);
+        }
+        assert!(!root.join("wrong").exists());
+        assert_eq!(root.join("next").exists(), count == 3);
+    }
 }
 
 #[test]
