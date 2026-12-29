@@ -189,6 +189,64 @@ pub(super) fn cached_branch(root: &std::path::Path) -> String {
 }
 
 #[test]
+fn branch_labels_open_the_same_searchable_picker_in_the_selected_repository() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let (mut app, ctx, a, b) = setup(tmp.path())?;
+    app.active_view = crate::state::ActivityView::SourceControl;
+    for (root, render) in [
+        (&a, crate::ui::status_bar::show as fn(&mut VsrAppState, &mut egui::Ui)),
+        (&b, crate::ui::sidebar::show),
+    ] {
+        app.git.select(root);
+        assert_eq!(app.git.current.root.as_ref(), Some(root));
+        let panel = |app: &mut VsrAppState, events| {
+            let input = RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(430., 460.))),
+                events,
+                ..Default::default()
+            };
+            ctx.run(input, |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| render(app, ui));
+            })
+        };
+        panel(&mut app, vec![]);
+        let painted = panel(&mut app, vec![]);
+        let pos = painted
+            .shapes
+            .iter()
+            .find_map(|s| match &s.shape {
+                egui::Shape::Text(t) if t.galley.text() == "main" => {
+                    Some(t.visual_bounding_rect().center())
+                }
+                _ => None,
+            })
+            .expect("branch label");
+        for pressed in [true, false] {
+            panel(
+                &mut app,
+                vec![
+                    Event::PointerMoved(pos),
+                    Event::PointerButton {
+                        pos,
+                        button: PointerButton::Primary,
+                        pressed,
+                        modifiers: Modifiers::NONE,
+                    },
+                ],
+            );
+        }
+        assert_eq!(app.overlay, Overlay::BranchPicker);
+        assert_eq!(app.git.current.root.as_ref(), Some(root));
+        frame(&mut app, &ctx, vec![]);
+        frame(&mut app, &ctx, vec![key(Key::Escape)]);
+        assert_eq!(app.overlay, Overlay::None);
+        crate::git_roots::stash::tests::wait(&mut app);
+        assert_eq!(git(root, &["branch", "--show-current"]), "main");
+    }
+    Ok(())
+}
+
+#[test]
 fn tracking_picker_rechecks_unsaved_editors_preserves_drafts_and_switches_exactly_once(
 ) -> Result<()> {
     let tmp = tempfile::tempdir()?;

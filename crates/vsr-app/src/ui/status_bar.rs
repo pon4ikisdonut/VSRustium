@@ -4,7 +4,7 @@ use egui::{pos2, vec2, Align2, Color32, FontId, Rect, Response, Sense, Ui};
 use vsr_core::{LanguageId, LineEnding, LspServerState};
 use vsr_editor::EncodingInfo;
 
-use crate::actions::{execute_command, spawn_git_op, GitOp};
+use crate::actions::execute_command;
 use crate::state::{PanelTab, VsrAppState};
 use crate::ui::icons;
 
@@ -181,23 +181,21 @@ pub fn show(state: &mut VsrAppState, ui: &mut Ui) {
             .layout(egui::Layout::left_to_right(egui::Align::Center)),
     );
     left.spacing_mut().item_spacing.x = 0.;
-    if let Some(branch) = &state.git.current.snapshot.status.branch {
-        let mut label: String = branch.chars().take(24).collect();
-        if label.len() < branch.len() {
-            label.push('…');
-        }
+    if state.git.current.root.is_some() {
+        let branch = state.git.current.snapshot.status.branch.as_deref().unwrap_or("HEAD");
+        let mut label = crate::ui::review::visible(branch, 24);
         if !state.git.current.snapshot.status.is_clean() {
             label.push('*');
         }
-        let response = item(&mut left, Some('\u{ea68}'), &label, fg);
-        picker(&left, response, "Switch Branch", |ui| {
-            for b in state.git.current.snapshot.branches.iter().filter(|b| !b.is_remote) {
-                if ui.selectable_label(b.is_current, &b.name).clicked() && !b.is_current {
-                    spawn_git_op(state, GitOp::Checkout(b.name.clone()));
-                }
-            }
+        let response = item(&mut left, Some('\u{ea68}'), &label, fg)
+            .on_hover_text(format!("{}\nSwitch Branch…", crate::ui::review::text(branch)));
+        if response.clicked() {
+            execute_command(state, ui.ctx(), "git.checkout");
+        }
+        response.context_menu(|ui| {
             if ui.button("Show Source Control").clicked() {
                 execute_command(state, ui.ctx(), "workbench.view.scm");
+                ui.close_menu();
             }
         });
         let git = &state.git.current.snapshot.status;

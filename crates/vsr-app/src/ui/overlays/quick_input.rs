@@ -40,7 +40,7 @@ enum Action {
     Command(String),
     Activate { package: String, command: String },
     Folder(PathBuf),
-    Checkout,
+    Checkout(String),
     Track(crate::git_roots::branch::Candidate),
     CreateBranch,
     Theme(Option<ExtensionTheme>),
@@ -71,12 +71,9 @@ impl Item {
             }
             Action::CreateBranch => execute_command(state, ctx, "git.branch"),
             Action::Track(candidate) => crate::git_roots::branch::track(state, ctx, candidate),
-            Action::Checkout => {
-                if state.git.current.snapshot.status.branch.as_deref() != Some(&self.label) {
-                    crate::actions::spawn_git_op(
-                        state,
-                        crate::actions::GitOp::Checkout(self.label),
-                    );
+            Action::Checkout(name) => {
+                if state.git.current.snapshot.status.branch.as_deref() != Some(&name) {
+                    crate::actions::spawn_git_op(state, crate::actions::GitOp::Checkout(name));
                 }
             }
             Action::Tab(id) => state.select_tab(id),
@@ -201,6 +198,7 @@ fn results<'a>(state: &VsrAppState, query: &'a str) -> Results<'a> {
             out.items.push(item);
         }
     } else if state.overlay == Overlay::BranchPicker {
+        use crate::ui::review::text as display;
         out.empty = if state.git.current.root.is_none() {
             "Open a Git repository to switch branches.".into()
         } else {
@@ -210,7 +208,7 @@ fn results<'a>(state: &VsrAppState, query: &'a str) -> Results<'a> {
         if state.git.current.root.is_some() && matches(label, out.filter).is_some() {
             let mut item = Item::new(label.into(), Action::CreateBranch);
             item.icon = Some('\u{ea60}');
-            item.detail = state.git.current.label.clone();
+            item.detail = display(&state.git.current.label).into_owned();
             out.items.push(item);
         }
         for branch in &state.git.current.snapshot.branches {
@@ -218,7 +216,7 @@ fn results<'a>(state: &VsrAppState, query: &'a str) -> Results<'a> {
                 if let Some(target) =
                     crate::git_roots::branch::Candidate::from_snapshot(state, branch)
                 {
-                    let label = format!("Track {}…", branch.name);
+                    let label = format!("Track {}…", display(&branch.name));
                     if matches(&label, out.filter).is_some() {
                         let mut item = Item::new(label, Action::Track(target));
                         item.icon = Some('\u{ea68}');
@@ -228,15 +226,16 @@ fn results<'a>(state: &VsrAppState, query: &'a str) -> Results<'a> {
                 }
                 continue;
             }
-            if matches(&branch.name, out.filter).is_none() {
+            let label = display(&branch.name);
+            if matches(&label, out.filter).is_none() {
                 continue;
             }
-            let mut item = Item::new(branch.name.clone(), Action::Checkout);
+            let mut item = Item::new(label.into_owned(), Action::Checkout(branch.name.clone()));
             item.icon = Some(if branch.is_current { '\u{eab2}' } else { '\u{ea68}' });
             item.detail = if branch.is_current {
                 "Current".to_owned()
             } else {
-                branch.upstream.clone().unwrap_or_default()
+                display(branch.upstream.as_deref().unwrap_or_default()).into_owned()
             };
             out.items.push(item);
         }
@@ -1038,7 +1037,14 @@ mod tests {
         let rows = results(&state, "origin");
         assert_eq!(rows.items[0].label, "Track origin/main…");
         assert!(matches!(rows.items[0].action, Action::Track(_)));
-        assert!(matches!(results(&state, "@docs").items[0].action, Action::Checkout));
+        assert!(matches!(results(&state, "@docs").items[0].action, Action::Checkout(_)));
+        let name = "draft\u{202e}dev";
+        state.git.current.snapshot.branches[1].name = name.into();
+        state.git.current.snapshot.branches[1].upstream = Some(format!("origin/{name}"));
+        let rows = results(&state, "draft");
+        assert_eq!(rows.items[0].label, r"draft\u{202e}dev");
+        assert_eq!(rows.items[0].detail, r"origin/draft\u{202e}dev");
+        assert!(matches!(&rows.items[0].action, Action::Checkout(raw) if raw == name));
     }
 
     #[test]

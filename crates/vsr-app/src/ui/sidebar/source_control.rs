@@ -11,6 +11,7 @@ use super::{
     Stroke, Ui, VsrAppState, ROW,
 };
 use crate::theme::ThemePalette;
+use crate::ui::review::text as display;
 
 #[derive(Clone, Default)]
 struct SourceView {
@@ -240,17 +241,22 @@ fn select_repository(ui: &mut Ui, state: &mut VsrAppState) -> bool {
     egui::Frame::new().inner_margin(egui::Margin::symmetric(10, 5)).show(ui, |ui| {
         let git = &state.git;
         egui::ComboBox::from_id_salt("scm-repository")
-            .selected_text(format!("{}  ({})", git.current.label, git.current.changes()))
+            .selected_text(format!("{}  ({})", display(&git.current.label), git.current.changes()))
             .width(ui.available_width())
             .truncate()
             .show_ui(ui, |ui| {
                 for repo in git.ordered() {
                     let Some(root) = &repo.root else { continue };
                     let branch = repo.snapshot.status.branch.as_deref().unwrap_or("HEAD");
-                    let label = format!("{} · {}  ({})", repo.label, branch, repo.changes());
+                    let label = format!(
+                        "{} · {}  ({})",
+                        display(&repo.label),
+                        display(branch),
+                        repo.changes()
+                    );
                     if ui
                         .selectable_label(repo.root == git.current.root, label)
-                        .on_hover_text(root.display().to_string())
+                        .on_hover_text(display(&root.to_string_lossy()).as_ref())
                         .clicked()
                     {
                         choice = Some(root.clone());
@@ -264,7 +270,7 @@ fn select_repository(ui: &mut Ui, state: &mut VsrAppState) -> bool {
     choice.is_some_and(|path| state.git.select(&path))
 }
 
-fn repository(ui: &mut Ui, state: &VsrAppState, root: &Path) {
+fn repository(ui: &mut Ui, state: &mut VsrAppState, root: &Path) {
     let p = &state.palette;
     let status = &state.git.current.snapshot.status;
     let (_, mut row) = ui.allocate_space(vec2(ui.available_width(), 24.0));
@@ -278,7 +284,7 @@ fn repository(ui: &mut Ui, state: &VsrAppState, root: &Path) {
     let name = root.file_name().unwrap_or(root.as_os_str()).to_string_lossy();
     row.max.x = branch.min.x - 4.0;
     ui.interact(row, ui.id().with("repo"), Sense::hover())
-        .on_hover_text(root.display().to_string());
+        .on_hover_text(display(&root.to_string_lossy()).as_ref());
     icons::codicon(
         ui.painter(),
         row.left_center() + vec2(8.0, 0.0),
@@ -289,12 +295,12 @@ fn repository(ui: &mut Ui, state: &VsrAppState, root: &Path) {
     ui.painter_at(row).text(
         row.left_center() + vec2(21.0, 0.0),
         Align2::LEFT_CENTER,
-        name,
+        display(&name),
         FontId::proportional(13.0),
         p.side_bar_fg,
     );
     let branch_name = status.branch.as_deref().unwrap_or("HEAD (detached)");
-    let mut label = branch_name.to_owned();
+    let mut label = display(branch_name).into_owned();
     if status.ahead > 0 || status.behind > 0 {
         label.push_str(&format!("  {}↓ {}↑", status.behind, status.ahead));
     }
@@ -312,19 +318,13 @@ fn repository(ui: &mut Ui, state: &VsrAppState, root: &Path) {
         FontId::proportional(12.0),
         p.muted_fg,
     );
-    let response = response
+    if response
         .on_hover_cursor(egui::CursorIcon::PointingHand)
-        .on_hover_text(format!("{label}\nCheckout Branch…"));
-    controls::popup(ui, &response, |ui| {
-        ui.label(RichText::new("Checkout Branch").color(p.muted_fg));
-        ScrollArea::vertical().max_height(280.0).show(ui, |ui| {
-            for b in state.git.current.snapshot.branches.iter().filter(|b| !b.is_remote) {
-                if ui.selectable_label(b.is_current, &b.name).clicked() && !b.is_current {
-                    spawn_git_op(state, GitOp::Checkout(b.name.clone()));
-                }
-            }
-        });
-    });
+        .on_hover_text(format!("{label}\nSwitch Branch…"))
+        .clicked()
+    {
+        execute_command(state, ui.ctx(), "git.checkout");
+    }
 }
 
 fn commit_editor(ui: &mut Ui, state: &mut VsrAppState, id: egui::Id) -> bool {
