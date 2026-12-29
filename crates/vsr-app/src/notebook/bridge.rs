@@ -54,6 +54,17 @@ fn read_reply(reader: &mut impl BufRead) -> Result<Value, String> {
 }
 
 impl Kernel {
+    fn send(&self, request: Request, fallback: &'static str) -> Result<(), String> {
+        self.input.try_send(request).map_err(|_| {
+            // A fast interpreter check or spawn failure can close the input
+            // before the UI queues its first cell. Keep the worker's reason.
+            match self.results.lock().unwrap().try_recv() {
+                Ok(Err(message)) => message,
+                _ => fallback.to_owned(),
+            }
+        })
+    }
+
     pub(super) fn start(python: Interpreter, cwd: Option<PathBuf>) -> Self {
         let (input, rx) = mpsc::sync_channel::<Request>(2);
         let (tx, results) = mpsc::sync_channel(1);
@@ -157,8 +168,10 @@ impl Execution {
         self.sequence += 1;
         let id = self.sequence;
         let command = Request::Run { id, source: code.to_owned() };
-        if kernel.input.try_send(command).is_err() {
-            self.fail("Cannot send the cell. Closing the Python kernel.".into());
+        if let Err(message) =
+            kernel.send(command, "Cannot send the cell. Closing the Python kernel.")
+        {
+            self.fail(message);
             return;
         }
         self.running = Some(Running { id, interrupting: false });
@@ -171,8 +184,11 @@ impl Execution {
         if running.interrupting {
             return;
         }
-        if kernel.input.try_send(Request::Interrupt { id: running.id }).is_err() {
-            self.fail("Cannot send Interrupt. Closing the Python kernel.".into());
+        if let Err(message) = kernel.send(
+            Request::Interrupt { id: running.id },
+            "Cannot send Interrupt. Closing the Python kernel.",
+        ) {
+            self.fail(message);
         } else {
             // Keep navigation and new runs disabled until this exact request completes.
             running.interrupting = true;
@@ -313,6 +329,31 @@ impl Execution {
 mod tests {
     use super::*;
     use std::io::Cursor;
+
+    #[test]
+    fn early_launch_failure_survives_a_closed_input_channel() {
+        let reason = "Python changed or became unavailable. Select Python again.";
+        for worker_first in [true, false] {
+            let (input, commands) = mpsc::sync_channel(2);
+            let (tx, results) = mpsc::sync_channel(1);
+            let kernel = Kernel { input, results: Arc::new(Mutex::new(results)) };
+            let mut execution = Execution { kernel: Some(kernel), ..Execution::default() };
+            // Cover both schedules without relying on thread timings.
+            if !worker_first {
+                execution.request_run("print(1)");
+                assert!(execution.busy());
+            }
+            tx.send(Err(reason.into())).unwrap();
+            drop(commands);
+            drop(tx);
+            if worker_first {
+                execution.request_run("print(1)");
+            }
+            execution.poll(&egui::Context::default());
+            assert_eq!(execution.error.as_deref(), Some(reason));
+            assert!(!execution.busy() && execution.kernel.is_none());
+        }
+    }
 
     #[test]
     fn bounded_framing_distinguishes_stale_cancel_and_incomplete_replies() {

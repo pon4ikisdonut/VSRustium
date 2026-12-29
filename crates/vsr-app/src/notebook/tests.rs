@@ -449,6 +449,18 @@ fn local_kernel_when_configured() {
     assert_eq!(receive(&kernel), json!({"id":7,"cancelled":true}));
     kernel.input.send(Request::Interrupt { id: 7 }).unwrap();
     assert_eq!(plain(&run(8, "x + 1")).trim(), "42");
+
+    // Abrupt death sends neither an idle status nor an execute reply. Keep
+    // the bridge input open so EOF cannot accidentally satisfy this test.
+    kernel.input.send(Request::Run { id: 9, source: "import os; os._exit(1)".into() }).unwrap();
+    let error = kernel
+        .results
+        .lock()
+        .unwrap()
+        .recv_timeout(Duration::from_secs(8))
+        .expect("Kernel death should be detected well before the 120 second cell timeout")
+        .unwrap_err();
+    assert!(error.contains("kernel exited unexpectedly"), "{error}");
 }
 
 #[test]

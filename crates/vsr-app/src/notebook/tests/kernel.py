@@ -1,12 +1,16 @@
-"""Run the bridge without a Jupyter installation or child processes."""
+"""Exercise the bridge and its stdin reader without a Jupyter installation."""
 import queue
 import runpy
+import subprocess
 import sys
+import tempfile
+import time
 import unittest
 from pathlib import Path
 from unittest.mock import Mock, patch
 
-bridge = runpy.run_path(str(Path(__file__).parents[2] / "notebook_kernel.py"))
+BRIDGE = Path(__file__).resolve().parents[2] / "notebook_kernel.py"
+bridge = runpy.run_path(str(BRIDGE))
 
 
 class BridgeTests(unittest.TestCase):
@@ -42,6 +46,48 @@ class BridgeTests(unittest.TestCase):
         self.client.execute.assert_not_called()
         self.client.stop_channels.assert_called_once_with()
         self.manager.shutdown_kernel.assert_called_once_with(now=True)
+
+    def test_pipe_closure_during_blocked_startup(self):
+        # Use the bridge's real daemon thread and stdin pipe. Only the Jupyter
+        # client is simulated, so a failed assertion cannot orphan a kernel.
+        script = """
+import runpy, sys, time
+from pathlib import Path
+from unittest.mock import Mock
+
+manager = Mock()
+client = manager.client.return_value
+def wait(timeout):
+    Path("waiting").touch()
+    time.sleep(timeout)
+    raise RuntimeError("Kernel didn't respond")
+
+client.wait_for_ready.side_effect = wait
+sys.modules["jupyter_client"] = Mock(KernelManager=Mock(return_value=manager))
+runpy.run_path(sys.argv[1], run_name="__main__")
+client.execute.assert_not_called()
+client.stop_channels.assert_called_once_with()
+manager.shutdown_kernel.assert_called_once_with(now=True)
+"""
+        with tempfile.TemporaryDirectory() as folder, subprocess.Popen(
+            [sys.executable, "-I", "-B", "-u", "-c", script, str(BRIDGE)],
+            cwd=folder, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+        ) as child:
+            try:
+                child.stdin.write(b'{"op":"run","id":1,"source":"42"}\n')
+                child.stdin.flush()
+                deadline = time.monotonic() + 5
+                while not (Path(folder) / "waiting").exists():
+                    self.assertIsNone(child.poll(), "Bridge exited before readiness check")
+                    self.assertLess(time.monotonic(), deadline, "Bridge did not reach startup")
+                    time.sleep(0.01)
+                # communicate closes stdin without sending another request.
+                output, error = child.communicate(timeout=4)
+                self.assertEqual(child.returncode, 0, error)
+                self.assertEqual(output, b"")
+            finally:
+                if child.poll() is None:
+                    child.kill()
 
 
 if __name__ == "__main__":
