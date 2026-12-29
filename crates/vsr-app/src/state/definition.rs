@@ -66,19 +66,7 @@ impl VsrAppState {
         let Some(pos) = position_to_lsp(&doc.buffer, doc.cursor_position()) else { return };
         // A prior command in this input batch may not have painted yet.
         if doc.has_journal() && self.lsp_host.document_client(&path, doc.language).is_some() {
-            let edits = doc
-                .take_journal()
-                .into_iter()
-                .map(|edit| {
-                    vsr_lsp::LspTextEdit::new(
-                        vsr_lsp::LspRange {
-                            start: edit.start_pos_utf16.into(),
-                            end: edit.end_pos_utf16.into(),
-                        },
-                        edit.new_text,
-                    )
-                })
-                .collect();
+            let edits = crate::lsp_host::journal_to_wire(doc.take_journal());
             self.lsp_host.did_change_lazy(
                 &path,
                 doc.language,

@@ -327,6 +327,10 @@ while True:
         assert caps['textDocument']['semanticTokens']['requests']['full'] == dict(delta=True)
         assert caps['textDocument']['semanticTokens']['requests']['range'] is True
         assert caps['workspace']['semanticTokens']['refreshSupport']
+        if mode == 'journal':
+            changes = []
+            send(id=msg['id'], result=dict(capabilities=dict(textDocumentSync=2)))
+            continue
         if mode.startswith('inlay'):
             assert caps['general']['staleRequestSupport'] == dict(
                 cancel=False, retryOnContentModified=['textDocument/inlayHint'])
@@ -349,7 +353,13 @@ while True:
         doc = msg['params']['textDocument']
         text, uri = doc['text'], doc['uri']
         assert text == 'hello'
+    elif method == 'test/journal':
+        send(id=msg['id'], result=changes)
     elif method == 'textDocument/didChange':
+        if mode == 'journal':
+            assert msg['params']['textDocument']['uri'] == uri
+            changes.append(msg['params']['contentChanges'])
+            continue
         text = msg['params']['contentChanges'][0]['text']
         assert text.startswith('a\r\n\U0001F600e\u0301foo')
     elif method == 'textDocument/inlayHint':
@@ -474,6 +484,52 @@ while True:
     assert!(!reopened.has_journal());
     assert!(reopened.has_pending_syntax_edits());
     client
+}
+
+#[test]
+fn wire_line_breaks_replay_incremental_then_full_then_incremental_on_the_same_client() {
+    use serde_json::json;
+    use vsr_editor::{Cursor, EditGroup, EditOp};
+    let (_temp, mut state, a, _) = workspace();
+    let path = a.join("test.txt");
+    let client = attach_mock_server(&mut state, &a, "journal");
+    assert_eq!(client.sync_kind(), TextDocumentSyncKind::Incremental);
+    let mut submit = |ops: Vec<EditOp>, full: bool| {
+        let doc = state.active_doc_mut().unwrap();
+        for op in ops {
+            doc.apply_ops(vec![op], vec![Cursor::collapsed(0)], EditGroup::Command);
+        }
+        let version = doc.version as i32;
+        let edits = journal_to_wire(doc.take_journal());
+        let mut requested = false;
+        state.lsp_host.did_change_lazy(&path, LanguageId::PlainText, version, edits, || {
+            requested = true;
+            state.active_doc().unwrap().buffer.text()
+        });
+        assert_eq!(requested, full);
+    };
+    // Two changes before the first frame flush. The emoji is two UTF-16
+    // units, the following separator is one, and neither starts a wire row.
+    submit(vec![EditOp::new(0, "hello", "😀\u{2028}a\r\nb"), EditOp::new(2, "a", "c")], false);
+    // A valid first edit cannot be transmitted alone when the next one
+    // splits CRLF. Process the entire frame as one complete snapshot.
+    submit(vec![EditOp::new(5, "b", "B"), EditOp::new(4, "", "X")], true);
+    submit(vec![EditOp::new(6, "B", "β")], false);
+    folders::flush_documents(&state);
+    let changes = state
+        .runtime
+        .block_on(client.request("test/journal", json!({}), Duration::from_secs(5)))
+        .unwrap();
+    let ranged = |line, start, end, text| json!({"range":{"start":{"line":line,"character":start},"end":{"line":line,"character":end}},"text":text});
+    assert_eq!(
+        changes,
+        json!([
+            [ranged(0,0,5,"😀\u{2028}a\r\nb"),ranged(0,3,4,"c")],
+            [{"text":"😀\u{2028}c\rX\nB"}],
+            [ranged(2,0,1,"β")]
+        ])
+    );
+    assert_eq!(state.active_doc().unwrap().buffer.text(), "😀\u{2028}c\rX\nβ");
 }
 
 #[test]

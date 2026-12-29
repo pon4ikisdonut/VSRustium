@@ -459,19 +459,24 @@ impl EditorDocument {
             self.pending_syntax_edits.push(PendingSyntaxEdit::from_op(&self.buffer, op));
             let entry = JournalEntry::from_op(&self.buffer, op);
             let before = self.buffer.len_lines();
-            let start = entry.start_pos_utf16.line;
-            let at_start = entry.start_pos_utf16.character == 0
-                && self.buffer.line_to_char(start) == op.start_char;
+            // Markers follow editor rows even where a Unicode line separator
+            // counts as one UTF-16 unit on the language server's current line.
+            let (start, end, at_start) =
+                if before == self.buffer.lsp_len_lines() && !entry.requires_full_sync {
+                    (
+                        entry.start_pos_utf16.line,
+                        entry.end_pos_utf16.line,
+                        entry.start_pos_utf16.character == 0,
+                    )
+                } else {
+                    let start = self.buffer.char_to_line(op.start_char);
+                    let end = self.buffer.char_to_line(op.start_char + op.old_text.chars().count());
+                    (start, end, self.buffer.line_to_char(start) == op.start_char)
+                };
             op.apply(&mut self.buffer);
             let after = self.buffer.len_lines();
             if before != after {
-                changes.push(RowChange::edit(
-                    start,
-                    entry.end_pos_utf16.line,
-                    at_start,
-                    before,
-                    after,
-                ));
+                changes.push(RowChange::edit(start, end, at_start, before, after));
             }
             self.journal.push(entry);
         }

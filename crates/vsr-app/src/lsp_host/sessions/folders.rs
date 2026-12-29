@@ -76,7 +76,7 @@ pub(in crate::lsp_host) fn recorder(
 
 // Direct requests in tests must observe the same didOpen/didChange ordering
 // as LspHost::after_notifications, even when a sibling is already ready.
-fn flush_documents(state: &VsrAppState) {
+pub(super) fn flush_documents(state: &VsrAppState) {
     let (tx, rx) = tokio::sync::oneshot::channel();
     assert!(state.lsp_host.document_tx.send(DocumentNotification::Flush(tx)).is_ok());
     state.runtime.block_on(async {

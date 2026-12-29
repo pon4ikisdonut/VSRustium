@@ -2504,6 +2504,36 @@ impl VsrAppState {
         i32::try_from(version).unwrap_or(i32::MAX)
     }
 
+    // Both workspace edits and formatting can arrive before another editor
+    // frame. Flush the entire pending journal once, in application order.
+    fn apply_lsp_replacement(
+        &mut self,
+        tab_index: usize,
+        path: &Path,
+        updated: &str,
+    ) -> Result<(), String> {
+        let TabContent::Editor(doc) = &mut self.tabs[tab_index].content else {
+            return Err("Workspace edit target is no longer an editor".to_owned());
+        };
+        let before = doc.version;
+        doc.replace_all_text(updated);
+        // Normalizing a formatter's line endings may leave the text unchanged.
+        // Keep any earlier command edits pending for their ordinary flush.
+        if doc.version != before {
+            let journal = doc.take_journal();
+            if self.lsp_host.document_client(path, doc.language).is_some() {
+                self.lsp_host.did_change_lazy(
+                    path,
+                    doc.language,
+                    Self::wire_version(doc.version),
+                    crate::lsp_host::journal_to_wire(journal),
+                    || doc.buffer.text(),
+                );
+            }
+        }
+        Ok(())
+    }
+
     /// Requests signature help for the active editor. The cursor is converted
     /// from scalar columns to UTF-16 before crossing the LSP client boundary.
     pub fn request_signature_help(&mut self) -> Option<u64> {
@@ -2920,46 +2950,7 @@ impl VsrAppState {
 
         for document in &plan.documents {
             if let Some(tab_index) = self.open_tab_index(&document.path) {
-                let notification = {
-                    let tab = &mut self.tabs[tab_index];
-                    let TabContent::Editor(doc) = &mut tab.content else {
-                        return Err("Workspace edit target is no longer an editor".to_owned());
-                    };
-                    if doc.buffer.text() == document.updated_text {
-                        None
-                    } else {
-                        doc.replace_all_text(&document.updated_text);
-                        let journal = doc.take_journal();
-                        let changes: Vec<vsr_lsp::LspTextEdit> = journal
-                            .iter()
-                            .map(|entry| {
-                                vsr_lsp::LspTextEdit::new(
-                                    vsr_lsp::LspRange {
-                                        start: vsr_lsp::LspPosition {
-                                            line: entry.start_pos_utf16.line as u32,
-                                            character: entry.start_pos_utf16.character as u32,
-                                        },
-                                        end: vsr_lsp::LspPosition {
-                                            line: entry.end_pos_utf16.line as u32,
-                                            character: entry.end_pos_utf16.character as u32,
-                                        },
-                                    },
-                                    entry.new_text.clone(),
-                                )
-                            })
-                            .collect();
-                        Some((
-                            document.path.clone(),
-                            doc.language,
-                            Self::wire_version(doc.version),
-                            doc.buffer.text(),
-                            changes,
-                        ))
-                    }
-                };
-                if let Some((path, language, version, text, changes)) = notification {
-                    self.lsp_host.did_change_incremental(&path, language, version, changes, text);
-                }
+                self.apply_lsp_replacement(tab_index, &document.path, &document.updated_text)?;
             } else {
                 vsr_workspace::atomic_write(&document.path, document.updated_text.as_bytes())
                     .map_err(|err| format!("Cannot write {}: {err}", document.path.display()))?;
@@ -3369,55 +3360,10 @@ impl VsrAppState {
                                 crate::lsp_host::apply_char_text_edits(&buffer, &converted)
                             })
                         };
-                        match updated {
-                            Ok(updated) => {
-                                let notification = {
-                                    let TabContent::Editor(doc) = &mut self.tabs[tab_index].content
-                                    else {
-                                        continue;
-                                    };
-                                    if doc.buffer.text() == updated {
-                                        None
-                                    } else {
-                                        doc.replace_all_text(&updated);
-                                        let journal = doc.take_journal();
-                                        let changes: Vec<vsr_lsp::LspTextEdit> = journal
-                                            .iter()
-                                            .map(|entry| {
-                                                vsr_lsp::LspTextEdit::new(
-                                                    vsr_lsp::LspRange {
-                                                        start: vsr_lsp::LspPosition {
-                                                            line: entry.start_pos_utf16.line as u32,
-                                                            character: entry
-                                                                .start_pos_utf16
-                                                                .character
-                                                                as u32,
-                                                        },
-                                                        end: vsr_lsp::LspPosition {
-                                                            line: entry.end_pos_utf16.line as u32,
-                                                            character: entry.end_pos_utf16.character
-                                                                as u32,
-                                                        },
-                                                    },
-                                                    entry.new_text.clone(),
-                                                )
-                                            })
-                                            .collect();
-                                        Some((
-                                            doc.language,
-                                            Self::wire_version(doc.version),
-                                            doc.buffer.text(),
-                                            changes,
-                                        ))
-                                    }
-                                };
-                                if let Some((language, version, text, changes)) = notification {
-                                    self.lsp_host.did_change_incremental(
-                                        &path, language, version, changes, text,
-                                    );
-                                }
-                            }
-                            Err(err) => self.toast(NotificationLevel::Error, err),
+                        if let Err(err) = updated
+                            .and_then(|text| self.apply_lsp_replacement(tab_index, &path, &text))
+                        {
+                            self.toast(NotificationLevel::Error, err);
                         }
                     }
                 }
@@ -4666,6 +4612,28 @@ mod tests {
                 new_name: None,
             },
         );
+    }
+
+    #[test]
+    fn lsp_replacement_noop_preserves_pending_edits_after_line_ending_normalization() {
+        let (_dir, mut state, path) = state_with_plain_text("a\r\nb");
+        let index = state.open_tab_index(&path).expect("open tab");
+        let doc = state.active_doc_mut().expect("editor");
+        doc.insert_text("🌍");
+        let version = doc.version;
+        state.apply_lsp_replacement(index, &path, "🌍a\nb").expect("normalized no-op");
+        let doc = state.active_doc_mut().expect("editor");
+        assert_eq!(doc.version, version);
+        assert_eq!(doc.history.undo_len(), 1);
+        let changes = crate::lsp_host::journal_to_wire(doc.take_journal());
+        assert_eq!(changes.len(), 1);
+        assert_eq!(changes[0].new_text, "🌍");
+        state.apply_lsp_replacement(index, &path, "new\ntext").expect("changed");
+        let doc = state.active_doc().expect("editor");
+        assert_eq!(doc.version, version + 1);
+        assert_eq!(doc.buffer.text(), "new\r\ntext");
+        assert!(!doc.has_journal());
+        assert!(doc.has_pending_syntax_edits());
     }
 
     #[test]

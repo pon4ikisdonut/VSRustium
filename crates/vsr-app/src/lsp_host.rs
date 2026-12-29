@@ -18,6 +18,8 @@ use crate::state::{AsyncMessage, TabContent, VsrAppState};
 
 mod container;
 pub(crate) mod inlay;
+mod journal;
+pub(crate) use journal::journal_to_wire;
 mod lifecycle;
 mod routing;
 pub(crate) mod trust;
@@ -926,27 +928,13 @@ pub fn position_to_lsp(buffer: &TextBuffer, pos: Position) -> Option<Position> {
     if pos.line >= buffer.len_lines() || pos.character > buffer.line_len_chars(pos.line) {
         return None;
     }
-    Some(Position::new(pos.line, buffer.char_col_to_utf16_col(pos.line, pos.character)))
+    buffer.char_to_lsp(buffer.line_to_char(pos.line) + pos.character)
 }
 
 /// Converts a UTF-16 wire position back to an editor position. Invalid lines,
 /// out-of-range columns, and columns splitting a surrogate pair are rejected.
 pub fn position_from_lsp(buffer: &TextBuffer, pos: Position) -> Option<Position> {
-    if pos.line >= buffer.len_lines() {
-        return None;
-    }
-    let max_char_col = buffer.line_len_chars(pos.line);
-    let max_utf16_col = buffer.char_col_to_utf16_col(pos.line, max_char_col);
-    if pos.character > max_utf16_col {
-        return None;
-    }
-    let char_col = buffer.utf16_col_to_char_col(pos.line, pos.character);
-    // The buffer conversion clamps malformed columns. A round trip distinguishes
-    // a real boundary from a column in the middle of a surrogate pair.
-    if buffer.char_col_to_utf16_col(pos.line, char_col) != pos.character {
-        return None;
-    }
-    Some(Position::new(pos.line, char_col))
+    Some(buffer.char_to_pos(buffer.lsp_to_char(pos)?))
 }
 
 /// Converts an editor range to a UTF-16 wire range.
@@ -1235,6 +1223,64 @@ mod tests {
         let path = file_uri_to_path("file:////?/C:/Users/Test/my%20file.rs").expect("decode uri");
         assert_eq!(path, PathBuf::from("C:/Users/Test/my file.rs"));
         assert!(file_uri_to_path("file:////?/UNC/server/share/my%20file.rs").is_none());
+    }
+
+    #[test]
+    fn wire_line_breaks_keep_workspace_edits_on_their_requested_text() {
+        for separator in ['\u{b}', '\u{c}', '\u{85}', '\u{2028}', '\u{2029}'] {
+            let input = format!("a{separator}b\nx\r😀{separator}z\r\nlast");
+            let edit = |line, from, to, new| {
+                TextEdit::new(Range::new(Position::new(line, from), Position::new(line, to)), new)
+            };
+            let edits = vec![edit(1, 0, 1, "Y"), edit(2, 3, 4, "Z"), edit(0, 2, 3, "B")];
+            assert_eq!(
+                apply_text_edits(&input, edits),
+                format!("a{separator}B\nY\r😀{separator}Z\r\nlast")
+            );
+            let e = edit(1, 0, 1, "Y");
+            assert_eq!(apply_text_edits(&input, vec![e.clone(), edit(2, 1, 2, "bad")]), input);
+            assert_eq!(apply_text_edits(&input, vec![e, edit(4, 0, 1, "bad")]), input);
+            let buffer = TextBuffer::from_text(&input);
+            for (wire, editor) in [
+                ((0, 2), (1, 0)),
+                ((1, 0), (2, 0)),
+                ((2, 2), (3, 1)),
+                ((2, 3), (4, 0)),
+                ((3, 2), (5, 2)),
+            ] {
+                let wire = Position::new(wire.0, wire.1);
+                let editor = Position::new(editor.0, editor.1);
+                assert_eq!(position_from_lsp(&buffer, wire), Some(editor));
+                assert_eq!(position_to_lsp(&buffer, editor), Some(wire));
+            }
+        }
+    }
+
+    #[test]
+    fn wire_line_breaks_do_not_change_breakpoint_rows_or_target_nearby_text() {
+        use vsr_core::DocumentId;
+        use vsr_editor::{Cursor, EditGroup, EditOp};
+        let mut doc = EditorDocument::from_text(
+            DocumentId::new(1),
+            None,
+            LanguageId::Rust,
+            "x\u{2028}b\na\nz",
+        );
+        doc.toggle_breakpoint(3);
+        doc.apply_ops(
+            vec![EditOp::new(2, "b\na\n", "replaced\n")],
+            vec![Cursor::collapsed(2)],
+            EditGroup::Command,
+        );
+        let entries = doc.take_journal();
+        assert_eq!(entries[0].start_pos_utf16, Position::new(0, 2));
+        assert_eq!(entries[0].end_pos_utf16, Position::new(2, 0));
+        assert!(doc.breakpoints.contains(&2));
+        assert!(doc.undo());
+        assert!(doc.breakpoints.contains(&3));
+        assert_eq!(doc.buffer.text(), "x\u{2028}b\na\nz");
+        assert!(doc.redo());
+        assert!(doc.breakpoints.contains(&2));
     }
 
     #[test]

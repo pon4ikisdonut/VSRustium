@@ -134,7 +134,7 @@ pub fn minimap_width(char_width: f32, max_column: usize, scale: u8) -> f32 {
 struct PlannedLspChange {
     /// Document version to send (the post-edit version).
     version: u64,
-    /// Incremental UTF-16 ranged edits rebuilt from the drained journal.
+    /// Incremental UTF-16 edits, or an empty list for a full snapshot.
     changes: Vec<vsr_lsp::LspTextEdit>,
 }
 
@@ -154,29 +154,14 @@ struct PlannedLspChange {
 fn plan_lsp_did_change(
     version_before: u64,
     post_ver: u64,
-    journal_entries: &[JournalEntry],
+    journal_entries: Vec<JournalEntry>,
 ) -> Option<PlannedLspChange> {
+    // Test the journal before conversion. A nonempty journal can require a
+    // full sync even when a command ran before this frame's version capture.
     if post_ver == version_before && journal_entries.is_empty() {
         return None;
     }
-    let changes = journal_entries
-        .iter()
-        .map(|entry| {
-            vsr_lsp::LspTextEdit::new(
-                vsr_lsp::LspRange {
-                    start: vsr_lsp::LspPosition {
-                        line: entry.start_pos_utf16.line as u32,
-                        character: entry.start_pos_utf16.character as u32,
-                    },
-                    end: vsr_lsp::LspPosition {
-                        line: entry.end_pos_utf16.line as u32,
-                        character: entry.end_pos_utf16.character as u32,
-                    },
-                },
-                entry.new_text.clone(),
-            )
-        })
-        .collect();
+    let changes = crate::lsp_host::journal_to_wire(journal_entries);
     Some(PlannedLspChange { version: post_ver, changes })
 }
 
@@ -435,7 +420,7 @@ pub fn show(state: &mut VsrAppState, ui: &mut Ui, tab_idx: usize, is_primary: bo
     // The journal may also contain commands handled before this frame's keyboard input.
     if let Some(path) = doc.path.as_deref() {
         if state.lsp_host.document_client(path, doc_lang).is_some() {
-            if let Some(plan) = plan_lsp_did_change(version_before, post_ver, &journal) {
+            if let Some(plan) = plan_lsp_did_change(version_before, post_ver, journal) {
                 state.lsp_host.did_change_lazy(
                     path,
                     doc_lang,
@@ -2186,10 +2171,37 @@ mod tests {
         assert!(!journal.is_empty(), "command edit must journal");
         assert_eq!(post_ver, version_before, "no keyboard input this frame");
         // ...and a nonempty journal must still produce a notification.
-        let plan = plan_lsp_did_change(version_before, post_ver, &journal)
+        let count = journal.len();
+        let plan = plan_lsp_did_change(version_before, post_ver, journal)
             .expect("nonempty journal must be sent even without a version delta");
         assert_eq!(plan.version, post_ver);
-        assert_eq!(plan.changes.len(), journal.len());
+        assert_eq!(plan.changes.len(), count);
+    }
+
+    #[test]
+    fn full_sync_before_version_capture_is_distinct_from_an_idle_frame() {
+        use vsr_editor::{EditGroup, EditOp};
+
+        let mut doc = EditorDocument::from_text(
+            vsr_core::DocumentId::new(1),
+            None,
+            LanguageId::Rust,
+            "a\r\nb",
+        );
+        doc.apply_ops(
+            vec![EditOp::delete(2, "\n")],
+            vec![Cursor::collapsed(2)],
+            EditGroup::Command,
+        );
+        let version = doc.version;
+        let plan = plan_lsp_did_change(version, version, doc.take_journal())
+            .expect("a command splitting CRLF still needs a notification");
+        assert_eq!(plan.version, version);
+        assert!(plan.changes.is_empty());
+        assert!(plan_lsp_did_change(version, version, doc.take_journal()).is_none());
+        let plan = plan_lsp_did_change(version - 1, version, vec![])
+            .expect("changed version without a usable journal");
+        assert!(plan.changes.is_empty());
     }
 
     #[test]
@@ -2202,7 +2214,7 @@ mod tests {
             vsr_core::LanguageId::Rust,
             "fn main() {}\n",
         );
-        assert!(plan_lsp_did_change(doc.version, doc.version, &[]).is_none());
+        assert!(plan_lsp_did_change(doc.version, doc.version, Vec::new()).is_none());
     }
 
     #[test]
@@ -2223,7 +2235,7 @@ mod tests {
         let post_ver = doc.version;
         assert!(post_ver > version_before);
         assert_eq!(journal.len(), 2, "both edits must be journaled");
-        let plan = plan_lsp_did_change(version_before, post_ver, &journal)
+        let plan = plan_lsp_did_change(version_before, post_ver, journal)
             .expect("version delta must send");
         assert_eq!(plan.version, post_ver);
         assert_eq!(plan.changes.len(), 2, "one plan, both edits, in order");
