@@ -113,6 +113,7 @@ fn check_fixture(fixture: &Path, expected: &str) -> Result<()> {
     let source = fixture.join("stage");
     let installed = "0.1.6";
     let (version, commit) = verify(&source, &pin, installed)?;
+    check_single_download(&source, &pin, installed)?;
     assert_eq!(version, expected);
     assert_eq!(commit, "0123456789abcdef0123456789abcdef01234567");
     assert!(verify(&source, &pin, &version).is_err());
@@ -148,5 +149,91 @@ fn check_fixture(fixture: &Path, expected: &str) -> Result<()> {
     fs::copy(source.join("vsr-app"), &linux)?;
     fs::write(dir.join(MANIFEST), vec![0; 16385])?;
     assert!(verify(dir, &pin, installed).is_err());
+    Ok(())
+}
+
+#[test]
+fn single_download_never_uses_an_adjacent_public_key() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    fs::write(dir.path().join("release-key.hex"), "0".repeat(64))?;
+    fs::write(dir.path().join("vsr-app"), b"inert")?;
+    let error = package::verify(
+        &dir.path().join("vsr-app"),
+        "",
+        "0.1.6",
+        crate::updates::policy::Platform::Linux,
+    )
+    .unwrap_err();
+    assert!(error.to_string().contains("no enrolled"));
+    Ok(())
+}
+
+fn check_single_download(source: &Path, pin: &str, installed: &str) -> Result<()> {
+    use crate::updates::policy::Platform;
+    let manifest = authenticate(source, pin, installed)?;
+    for item in &manifest.assets {
+        let scratch = tempfile::tempdir()?;
+        let root = scratch.path().join("Package Ω");
+        fs::create_dir(&root)?;
+        for name in [MANIFEST, SIGNATURE, &item.name] {
+            fs::copy(source.join(name), root.join(name))?;
+        }
+        let path = root.join(&item.name);
+        let target = match (item.platform.as_str(), item.arch.as_str()) {
+            ("linux", "x86_64") => Platform::Linux,
+            ("windows", "x86_64") => Platform::Windows,
+            ("macos", "arm64") => Platform::MacArm,
+            ("macos", "x86_64") => Platform::MacIntel,
+            _ => panic!("unrecognized test target"),
+        };
+        let report = package::verify(&path, pin, installed, target)?;
+        assert_eq!(report.name, item.name);
+        assert_eq!(report.version, manifest.version);
+        assert_eq!(report.commit, manifest.commit);
+        assert_eq!(report.size, item.size);
+        assert_eq!(report.kind, item.kind);
+        assert_eq!(report.runtime, item.runtime);
+        assert_eq!(report.sha256, item.sha256);
+        assert!(verify(&root, pin, installed).is_err());
+        assert!(package::verify(&path, pin, &report.version, target).is_err());
+        assert!(verify_update_asset(&path).is_err());
+        for platform in [
+            Platform::Windows,
+            Platform::Linux,
+            Platform::MacArm,
+            Platform::MacIntel,
+            Platform::Source,
+        ] {
+            if platform != target {
+                assert!(package::verify(&path, pin, installed, platform).is_err());
+            }
+        }
+        let renamed = root.join("renamed");
+        fs::copy(&path, &renamed)?;
+        assert!(package::verify(&renamed, pin, installed, target).is_err());
+        // Unrelated files in a Downloads folder are never part of this check.
+        package::verify(&path, pin, installed, target)?;
+        for name in [SIGNATURE, MANIFEST, &item.name] {
+            let original = fs::read(root.join(name))?;
+            let mut changed = original.clone();
+            changed[0] ^= 1;
+            fs::write(root.join(name), changed)?;
+            assert!(package::verify(&path, pin, installed, target).is_err());
+            fs::write(root.join(name), &original[1..])?;
+            assert!(package::verify(&path, pin, installed, target).is_err());
+            fs::remove_file(root.join(name))?;
+            assert!(package::verify(&path, pin, installed, target).is_err());
+            fs::write(root.join(name), original)?;
+        }
+        #[cfg(unix)]
+        {
+            fs::remove_file(&path)?;
+            std::os::unix::fs::symlink(&renamed, &path)?;
+            assert!(package::verify(&path, pin, installed, target).is_err());
+            fs::remove_file(&path)?;
+            fs::hard_link(&renamed, &path)?;
+            assert!(package::verify(&path, pin, installed, target).is_err());
+        }
+    }
     Ok(())
 }

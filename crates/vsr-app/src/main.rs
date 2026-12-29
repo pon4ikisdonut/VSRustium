@@ -7,6 +7,12 @@ use tracing_subscriber::prelude::*;
 use vsr_app::{LogBuffer, OutputLogLayer, VsrApp, VsrAppState};
 use vsr_core::AppPaths;
 
+#[derive(Debug, PartialEq, Eq)]
+enum Verification {
+    Release(PathBuf),
+    Asset(PathBuf),
+}
+
 #[derive(Debug, Default)]
 struct Options {
     profile: Option<String>,
@@ -14,12 +20,13 @@ struct Options {
     new_window: bool,
     version: bool,
     smoke_test: bool,
-    verify_update: Option<PathBuf>,
+    verify_update: Option<Verification>,
 }
 
 impl Options {
     fn parse(mut args: impl Iterator<Item = OsString>) -> anyhow::Result<Self> {
         let mut options = Self::default();
+        let mut first = true;
         while let Some(arg) = args.next() {
             match arg.to_str() {
                 Some("--") => {
@@ -31,15 +38,21 @@ impl Options {
                 Some("--new-window" | "-n") => options.new_window = true,
                 Some("--version" | "-V") => options.version = true,
                 Some("--smoke-test") => options.smoke_test = true,
-                Some("--verify-update") => {
-                    ensure!(options.verify_update.is_none(), "Specify --verify-update only once");
-                    let dir =
-                        args.next().context("--verify-update requires a release directory")?;
+                Some(flag @ ("--verify-update" | "--verify-update-asset")) => {
+                    let path = args.next().with_context(|| format!("{flag} requires a path"))?;
                     ensure!(
-                        !dir.is_empty() && !dir.to_string_lossy().starts_with('-'),
-                        "Expected a directory after --verify-update"
+                        first
+                            && !path.is_empty()
+                            && !path.to_string_lossy().starts_with('-')
+                            && args.next().is_none(),
+                        "Use {flag} with one path and no other options"
                     );
-                    options.verify_update = Some(dir.into());
+                    options.verify_update = Some(if flag == "--verify-update" {
+                        Verification::Release(path.into())
+                    } else {
+                        Verification::Asset(path.into())
+                    });
+                    return Ok(options);
                 }
                 Some("--profile") => {
                     let name = args.next().context("--profile requires a name")?;
@@ -52,16 +65,7 @@ impl Options {
                 _ if options.initial_path.is_none() => options.initial_path = Some(arg.into()),
                 _ => {}
             }
-        }
-        if options.verify_update.is_some() {
-            ensure!(
-                !options.version
-                    && !options.smoke_test
-                    && !options.new_window
-                    && options.profile.is_none()
-                    && options.initial_path.is_none(),
-                "Use --verify-update separately from other commands"
-            );
+            first = false;
         }
         Ok(options)
     }
@@ -76,11 +80,22 @@ impl Options {
 
 fn main() -> anyhow::Result<()> {
     let args = Options::parse(std::env::args_os().skip(1))?;
-    if let Some(dir) = args.verify_update {
-        let (version, commit) = vsr_app::verify_update(&dir)?;
-        println!(
-            "Verified VSRustium {version} release files at commit {commit}. No files installed."
-        );
+    if let Some(verification) = args.verify_update {
+        match verification {
+            Verification::Release(dir) => {
+                let (version, commit) = vsr_app::verify_update(&dir)?;
+                println!("Verified VSRustium {version} release files at commit {commit}. No files installed.");
+            }
+            Verification::Asset(path) => {
+                let p = vsr_app::verify_update_asset(&path)?;
+                println!(
+                    "Verified {} ({} bytes) for VSRustium {} at commit {}.",
+                    p.name, p.size, p.version, p.commit
+                );
+                println!("SHA-256 {}", p.sha256);
+                println!("Package {} requires {}. Check runtime and package manager compatibility separately. No files installed.", p.kind, p.runtime);
+            }
+        }
         return Ok(());
     }
 
@@ -166,7 +181,27 @@ mod tests {
     #[test]
     fn update_verification_cannot_be_confused_with_opening_a_workspace() -> anyhow::Result<()> {
         let path = "downloads/test release";
-        assert_eq!(parse(&["--verify-update", path])?.verify_update, Some(path.into()));
+        assert_eq!(
+            parse(&["--verify-update", path])?.verify_update,
+            Some(Verification::Release(path.into()))
+        );
+        assert_eq!(
+            parse(&["--verify-update-asset", path])?.verify_update,
+            Some(Verification::Asset(path.into()))
+        );
+        for args in [
+            &["--verify-update-asset"][..],
+            &["--verify-update-asset", ""],
+            &["--verify-update-asset", "--version"],
+            &["--profile", "p", "--verify-update-asset", path],
+            &["--verify-update-asset", path, "--verify-update", path],
+            &["--verify-update", path, "--unknown"],
+            &["--unknown", "--verify-update-asset", path],
+            &["--verify-update-asset", path, "--"],
+            &["--verify-update-asset", path, "extra"],
+        ] {
+            assert!(parse(args).is_err(), "{args:?}");
+        }
         assert!(parse(&["--verify-update"]).is_err());
         assert!(parse(&["--verify-update", "--smoke-test"]).is_err());
         assert!(parse(&["--version", "--verify-update", path]).is_err());

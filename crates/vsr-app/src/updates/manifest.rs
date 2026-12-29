@@ -1,6 +1,9 @@
-//! Offline verification of a complete signed release. No network, extraction or execution.
+//! Offline verification of a complete signed release or one named download.
+//! No network, extraction or execution.
+mod package;
 use anyhow::{ensure, Context, Result};
 use ed25519_dalek::{Signature, VerifyingKey};
+pub use package::{verify_update_asset, VerifiedPackage};
 use semver::Version;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -89,7 +92,7 @@ fn open_file(dir: &Path, name: &str, limit: u64) -> Result<(File, u64)> {
         meta.is_file() && ordinary(&meta) && (1..=limit).contains(&meta.len()),
         "Invalid file or size for {name}"
     );
-    let file = File::open(path)?;
+    let file = vsr_workspace::snapshot::open_regular_nofollow(&path)?;
     let opened = file.metadata()?;
     ensure!(
         opened.is_file() && ordinary(&opened) && opened.len() == meta.len(),
@@ -179,14 +182,31 @@ fn parse(bytes: &[u8], installed: &str) -> Result<Manifest> {
     Ok(m)
 }
 
-fn verify(dir: &Path, pin: &str, installed: &str) -> Result<(String, String)> {
+fn authenticate(dir: &Path, pin: &str, installed: &str) -> Result<Manifest> {
     let key = release_key(pin)?;
     let meta = fs::symlink_metadata(dir)?;
     ensure!(meta.is_dir() && ordinary(&meta), "Expected a release directory");
     let bytes = read_small(dir, MANIFEST, 16384)?;
     let signature = Signature::from_slice(&read_small(dir, SIGNATURE, 64)?)?;
     key.verify_strict(&bytes, &signature).context("Release signature verification failed")?;
-    let m = parse(&bytes, installed)?;
+    parse(&bytes, installed)
+}
+
+fn check_bytes(dir: &Path, asset: &Asset) -> Result<()> {
+    let (file, size) = open_file(dir, &asset.name, asset.size)?;
+    ensure!(size == asset.size, "Length mismatch for {}", asset.name);
+    let mut hash = Sha256::new();
+    let count = io::copy(&mut file.take(size + 1), &mut hash)?;
+    ensure!(
+        count == size && format!("{:x}", hash.finalize()) == asset.sha256,
+        "Checksum mismatch for {}",
+        asset.name
+    );
+    Ok(())
+}
+
+fn verify(dir: &Path, pin: &str, installed: &str) -> Result<(String, String)> {
+    let m = authenticate(dir, pin, installed)?;
 
     // Only exact, validated filenames can reach the filesystem. Count entries and
     // compare spelling too, even on case-insensitive filesystems.
@@ -211,15 +231,7 @@ fn verify(dir: &Path, pin: &str, installed: &str) -> Result<(String, String)> {
 
     let mut linux = String::new();
     for asset in &m.assets {
-        let (file, size) = open_file(dir, &asset.name, asset.size)?;
-        ensure!(size == asset.size, "Length mismatch for {}", asset.name);
-        let mut hash = Sha256::new();
-        let count = io::copy(&mut file.take(size + 1), &mut hash)?;
-        ensure!(
-            count == size && format!("{:x}", hash.finalize()) == asset.sha256,
-            "Checksum mismatch for {}",
-            asset.name
-        );
+        check_bytes(dir, asset)?;
         let line = format!("{}  {}\n", asset.sha256, asset.name);
         if asset.platform == "linux" {
             linux.push_str(&line);
