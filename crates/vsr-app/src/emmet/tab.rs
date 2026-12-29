@@ -129,6 +129,30 @@ mod tests {
     }
 
     #[test]
+    fn numbered_list_on_tab_preserves_unicode_crlf_caret_and_one_step_history() {
+        let settings = Settings::from_jsonc(r#"{"emmet.triggerExpansionOnTab":true}"#).unwrap();
+        let mut doc = document("<main title='猫'>\r\n  ul>.item$*2>a{🌍 $}|\r\n</main>");
+        let original = doc.buffer.text();
+        let caret = doc.primary_cursor();
+        assert!(expand_on_tab(&settings, &mut doc));
+        let html = concat!(
+            "<main title='猫'>\r\n  <ul>",
+            r#"<li class="item1"><a>🌍 1</a></li><li class="item2"><a>🌍 2</a></li>"#,
+            "</ul>\r\n</main>"
+        );
+        assert_eq!(doc.buffer.text(), html);
+        let expanded = Cursor::collapsed(html.split_once("</a>").unwrap().0.chars().count());
+        assert_eq!(doc.primary_cursor(), expanded);
+        assert!(doc.undo());
+        assert_eq!(doc.buffer.text(), original);
+        assert_eq!(doc.primary_cursor(), caret);
+        assert!(!doc.undo());
+        assert!(doc.redo());
+        assert_eq!(doc.buffer.text(), html);
+        assert_eq!(doc.primary_cursor(), expanded);
+    }
+
+    #[test]
     fn html_requires_an_isolated_abbreviation_in_markup() {
         let settings = Settings::from_jsonc(r#"{"emmet.triggerExpansionOnTab":true}"#).unwrap();
         let mut doc = document("<main title='猫'>\r\n  ul>li.item*2|\r\n</main>");
@@ -145,6 +169,11 @@ mod tests {
             "<div\n  div|\n></div>",
             "<a href=\"\n  div|\n\">link</a>",
             "<!--\n div|\n-->",
+            "<!--\n ul>.item$*3|\n-->",
+            "<a href=\"\n  ul>li.item$*3|\n\">link</a>",
+            "text ul>li.item$*3|",
+            "ul>.item$*101|",
+            "ul>.item$@*3|",
             "<!--\n div|",
             "<script>\n  ul>li|\n</script>",
             "<textarea>\n div|\n</textarea>",

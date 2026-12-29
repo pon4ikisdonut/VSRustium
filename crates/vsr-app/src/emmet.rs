@@ -1,5 +1,6 @@
 //! Bounded HTML and CSS abbreviation expansion for the editor command.
 mod css;
+mod numbering;
 mod tab;
 
 pub(crate) use tab::{expand_on_tab, TRIGGER_ON_TAB};
@@ -117,11 +118,25 @@ fn attributes(mut input: &str) -> Option<String> {
 
 // A child operator applies to the last sibling, as in header+main>article.
 fn render(input: &str, depth: usize) -> Option<String> {
+    let mut out = String::new();
+    render_into(input, depth, "", None, &mut out)?;
+    Some(out)
+}
+
+// Each repeated element supplies the index for its whole subtree. Use one
+// budget across descendants so nested multipliers cannot build large trees.
+fn render_into(
+    input: &str,
+    depth: usize,
+    parent: &str,
+    inherited: Option<numbering::Counter>,
+    out: &mut String,
+) -> Option<()> {
     if depth > 24 {
         return None;
     }
     let (level, child) = match split(input, '>') {
-        Some((level, rest)) => (level, Some(render(rest, depth + 1)?)),
+        Some((level, rest)) => (level, Some(rest)),
         None => (input, None),
     };
     let mut start = 0;
@@ -134,90 +149,115 @@ fn render(input: &str, depth: usize) -> Option<String> {
             node
         })
         .peekable();
-    let mut out = String::new();
     while let Some(node) = siblings.next() {
         let (selector, count) = match split(node, '*') {
-            Some((name, n)) => (name, n.parse::<usize>().ok()?),
-            None => (node, 1),
+            Some((name, n)) => (name, Some(n.parse::<u32>().ok()?)),
+            None => (node, None),
         };
-        if !(1..=100).contains(&count) || selector.is_empty() {
+        if count.is_some_and(|n| !(1..=100).contains(&n)) || selector.is_empty() {
             return None;
         }
-        let (selector, text) = if selector.ends_with('}') {
-            let (selector, text) = selector.strip_suffix('}')?.rsplit_once('{')?;
-            (selector, Some(text))
-        } else {
-            (selector, None)
-        };
-        let (selector, attrs) = if let Some((head, attrs)) = selector.split_once('[') {
-            (head, attributes(attrs.strip_suffix(']')?.trim())?)
-        } else {
-            (selector, String::new())
-        };
-        let (name, mut suffix) =
-            selector.split_at(selector.find(['.', '#']).unwrap_or(selector.len()));
-        let tag = if name.is_empty() { "div" } else { name };
-        if !tag.as_bytes()[0].is_ascii_alphabetic() || !identifier(tag) {
-            return None;
-        }
-        let mut id = None;
-        let mut classes = Vec::new();
-        while !suffix.is_empty() {
-            let (kind, rest) = suffix.split_at(1);
-            let (value, next) = rest.split_at(rest.find(['.', '#']).unwrap_or(rest.len()));
-            if !identifier(value) {
+        let content = if siblings.peek().is_none() { child } else { None };
+        for index in 0..count.unwrap_or(1) {
+            let counter = count.map(|count| numbering::Counter { index, count }).or(inherited);
+            let selector = numbering::expand(selector, counter)?;
+            let (tag, opening, void) = element(&selector, parent)?;
+            if out.len() + opening.len() > 65536 {
                 return None;
             }
-            if kind == "." {
-                classes.push(value);
-            } else if id.replace(value).is_some() {
-                return None;
+            out.push_str(&opening);
+            if let Some(child) = content {
+                if void {
+                    return None;
+                }
+                render_into(child, depth + 1, tag, counter, out)?;
             }
-            suffix = next;
-        }
-        let mut element = format!("<{tag}");
-        if let Some(value) = id {
-            element.push_str(&format!(" id=\"{value}\""));
-        }
-        if !classes.is_empty() {
-            element.push_str(&format!(" class=\"{}\"", classes.join(" ")));
-        }
-        element.push_str(&attrs);
-        element.push('>');
-        let content = if siblings.peek().is_none() { child.as_deref() } else { None };
-        if matches!(
-            tag,
-            "area"
-                | "base"
-                | "br"
-                | "col"
-                | "embed"
-                | "hr"
-                | "img"
-                | "input"
-                | "link"
-                | "meta"
-                | "param"
-                | "source"
-                | "track"
-                | "wbr"
-        ) {
-            if content.is_some() || text.is_some() {
-                return None;
+            if !void {
+                if out.len() + tag.len() + 3 > 65536 {
+                    return None;
+                }
+                out.push_str("</");
+                out.push_str(tag);
+                out.push('>');
             }
-        } else {
-            element.push_str(text.unwrap_or_default());
-            element.push_str(content.unwrap_or_default());
-            element.push_str(&format!("</{tag}>"));
-        }
-        if out.len() + element.len() * count > 65536 {
-            return None;
-        }
-        for _ in 0..count {
-            out.push_str(&element);
         }
     }
-    Some(out)
+    Some(())
+}
+
+fn element<'a>(selector: &'a str, parent: &str) -> Option<(&'a str, String, bool)> {
+    let (selector, text) = if selector.ends_with('}') {
+        let (selector, text) = selector.strip_suffix('}')?.rsplit_once('{')?;
+        (selector, Some(text))
+    } else {
+        (selector, None)
+    };
+    let (selector, attrs) = if let Some((head, attrs)) = selector.split_once('[') {
+        (head, attributes(attrs.strip_suffix(']')?.trim())?)
+    } else {
+        (selector, String::new())
+    };
+    let (name, mut suffix) = selector.split_at(selector.find(['.', '#']).unwrap_or(selector.len()));
+    let tag = if name.is_empty() {
+        match parent {
+            "ul" | "ol" => "li",
+            "table" | "thead" | "tbody" | "tfoot" => "tr",
+            "tr" => "td",
+            "select" | "optgroup" => "option",
+            _ => "div",
+        }
+    } else {
+        name
+    };
+    if !tag.as_bytes()[0].is_ascii_alphabetic() || !identifier(tag) {
+        return None;
+    }
+    let mut id = None;
+    let mut classes = Vec::new();
+    while !suffix.is_empty() {
+        let (kind, rest) = suffix.split_at(1);
+        let (value, next) = rest.split_at(rest.find(['.', '#']).unwrap_or(rest.len()));
+        if !identifier(value) {
+            return None;
+        }
+        if kind == "." {
+            classes.push(value);
+        } else if id.replace(value).is_some() {
+            return None;
+        }
+        suffix = next;
+    }
+    let mut element = format!("<{tag}");
+    if let Some(value) = id {
+        element.push_str(&format!(" id=\"{value}\""));
+    }
+    if !classes.is_empty() {
+        element.push_str(&format!(" class=\"{}\"", classes.join(" ")));
+    }
+    element.push_str(&attrs);
+    element.push('>');
+    let void = matches!(
+        tag,
+        "area"
+            | "base"
+            | "br"
+            | "col"
+            | "embed"
+            | "hr"
+            | "img"
+            | "input"
+            | "link"
+            | "meta"
+            | "param"
+            | "source"
+            | "track"
+            | "wbr"
+    );
+    if void && text.is_some() {
+        return None;
+    }
+    element.push_str(text.unwrap_or_default());
+    Some((tag, element, void))
 }
 
 fn identifier(value: &str) -> bool {
