@@ -1,5 +1,5 @@
 //! Shared eligibility and trust checks for manifest-driven activation.
-use super::{on_command, on_language, trees::activation, EditTarget, VsrAppState};
+use super::{on_command, on_language, on_workspace, trees::activation, EditTarget, VsrAppState};
 use crate::install::{managed, read_manifest};
 use anyhow::{ensure, Result};
 use serde_json::Value;
@@ -57,6 +57,7 @@ pub(super) enum Trigger {
     FolderTests,
     Command(String),
     Language(Box<on_language::Document>),
+    Workspace(Box<on_workspace::Marker>),
     View(Box<activation::View>),
 }
 
@@ -99,6 +100,7 @@ impl Selection {
                 "Extension changed. Refresh Extensions and choose the command again."
             ),
             Trigger::Language(doc) => doc.check_current(state, &self.extension)?,
+            Trigger::Workspace(marker) => marker.check_current(state, &self.extension)?,
             Trigger::View(view) => view.check_current(state, &self.extension)?,
         }
         Ok(())
@@ -110,6 +112,7 @@ impl Selection {
                 "Test Explorer will check for a registered test controller.".to_owned()
             }
             Trigger::Language(doc) => doc.description(),
+            Trigger::Workspace(marker) => marker.description(),
             Trigger::View(view) => view.description(self.target.as_ref()),
             Trigger::Command(command) => {
                 let editor = match &self.target {

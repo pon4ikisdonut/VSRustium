@@ -9,7 +9,7 @@ use super::{
     Sense, Ui, VsrAppState,
 };
 use crate::{
-    host::{on_language, trees::activation},
+    host::{on_language, on_workspace, trees::activation},
     install::dependencies::{Declarations, Report, Snapshot, Status},
     install::workspace::{disabled_label, Scope},
     marketplace::{self, Action},
@@ -166,6 +166,8 @@ fn installed(state: &mut VsrAppState, ui: &mut Ui, p: &ThemePalette, refresh: bo
     let mut manifest = None;
     let mut launch = None;
     let languages = on_language::offers(state);
+    let markers = on_workspace::offers(state);
+    let mut check_marker = None;
     let views = activation::offers(state);
     let mut open_view = None;
     let mut activate = None;
@@ -231,6 +233,21 @@ fn installed(state: &mut VsrAppState, ui: &mut Ui, p: &ThemePalette, refresh: bo
                     }
                 });
             }
+            if let Some(files) = markers.get(ext.path.as_path()).filter(|_| owned) {
+                let ready = !on_language::busy(state) && !marketplace::busy(ui.ctx());
+                egui::Frame::new().inner_margin(egui::Margin::symmetric(12, 3)).show(ui, |ui| {
+                    for &file in files {
+                        if ui.add_enabled(ready, egui::Button::new(format!("Check {file}…")).wrap())
+                            .on_hover_text(format!(
+                                "Check workspaceContains:{file} for {}. If the file exists, review activation before running Node.js.", ext.id
+                            ))
+                            .on_disabled_hover_text("Wait for the current extension operation to finish.")
+                            .clicked() {
+                            check_marker = Some((ext.id.clone(), file.to_owned()));
+                        }
+                    }
+                });
+            }
             if let Some(offers) = views.get(ext.path.as_path()).filter(|_| owned) {
                 let ready = !on_language::busy(state) && !marketplace::busy(ui.ctx());
                 egui::Frame::new().inner_margin(egui::Margin::symmetric(12, 3)).show(ui, |ui| {
@@ -267,6 +284,9 @@ fn installed(state: &mut VsrAppState, ui: &mut Ui, p: &ThemePalette, refresh: bo
     }
     if let Some((package, language)) = activate {
         on_language::activate(state, &package, language);
+    }
+    if let Some((package, file)) = check_marker {
+        on_workspace::check(state, &package, &file);
     }
     if let Some((package, id)) = open_view {
         activation::activate(state, &package, &id);
@@ -745,6 +765,58 @@ mod tests {
             assert_eq!(app.host.trees.count(), 2);
             assert_eq!(app.active_doc().unwrap().buffer.text(), "draft");
         }
+        Ok(())
+    }
+
+    #[test]
+    fn workspace_file_check_in_narrow_extensions_panel_is_manual_and_cancellable(
+    ) -> anyhow::Result<()> {
+        let ctx = Context::default();
+        crate::fonts::install_fonts(&ctx, None);
+        let temp = tempfile::tempdir()?;
+        let root = temp.path().canonicalize()?;
+        let paths = vsr_core::AppPaths::from_root_dirs(
+            root.join("config"),
+            root.join("data"),
+            root.join("cache"),
+        );
+        let workspace = root.join("project");
+        let source = root.join("package");
+        fs::create_dir(&workspace)?;
+        fs::create_dir(&source)?;
+        fs::write(
+            source.join("package.json"),
+            serde_json::json!({
+                "publisher":"demo","name":"marker","version":"1.0.0","main":"index.cjs",
+                "activationEvents":["workspaceContains:Cargo.toml","workspaceContains:*.toml"]
+            })
+            .to_string(),
+        )?;
+        fs::write(source.join("index.cjs"), "throw Error('must never run')")?;
+        crate::install::install_folder(&source, &paths.data_dir, None, None)?;
+        let mut app = VsrAppState::new_with_paths(None, crate::LogBuffer::default(), paths)?;
+        app.active_view = ActivityView::Extensions;
+        app.sidebar_visible = true;
+        app.workspace_root = Some(workspace.clone());
+        app.folders.push((workspace.clone(), "Local".into()));
+        app.refresh_extensions();
+        let label = "Check Cargo.toml…";
+        wait_for_text(&ctx, &mut app, label);
+        assert!(!on_language::busy(&app));
+        fs::write(workspace.join("Cargo.toml"), "[package]")?;
+        let output = frame(&ctx, &mut app, vec![]);
+        assert!(!contains(&output, "Check *.toml…") && !on_language::busy(&app));
+        click(&ctx, &mut app, label);
+        let start = Instant::now();
+        while app.overlay != Overlay::ExtensionTrust {
+            crate::host::poll(&mut app, &ctx);
+            assert!(start.elapsed() < Duration::from_secs(8), "review missing");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        wait_for_text(&ctx, &mut app, "Trust and Activate");
+        assert!(app.host.owner.is_none());
+        click(&ctx, &mut app, "Cancel");
+        assert!(app.host.owner.is_none() && !on_language::busy(&app));
         Ok(())
     }
 

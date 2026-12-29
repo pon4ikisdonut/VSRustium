@@ -225,7 +225,37 @@ function observe(doc, call) {
     changed.fire({document:call.editor.document, contentChanges});
   }
 }
+// Recheck the approved marker before loading any extension code. This also
+// catches hard links on Windows without opening or reading the file.
+function verifyWorkspaceMarker(request) {
+  const marker = request.workspaceMarker;
+  if (!marker) return;
+  const fs = require('node:fs');
+  if (!request.activateOnly || extension || request.doc || request.command ||
+      request.folders?.length !== 1 || request.root !== request.folders[0][0])
+    throw Error('Expected only the reviewed workspace folder.');
+  const parts = marker.file.split('/');
+  const changed = () => { throw Error('Workspace file changed or linked. Check again.'); };
+  if (!Array.isArray(marker.identities) || marker.identities.length !== parts.length + 1) changed();
+  let file = request.root;
+  const inspect = index => {
+    const stat = fs.lstatSync(file, {bigint:true});
+    const id = process.platform === 'win32' ? [stat.ino, stat.birthtimeNs] :
+      index === parts.length ? [stat.dev, stat.ino, stat.ctimeNs] : [stat.dev, stat.ino];
+    if (id.join('/') !== marker.identities[index]) changed();
+    return stat;
+  };
+  for (const [index, part] of parts.entries()) {
+    if (!part || part === '.' || part === '..' || /[\\:]/.test(part) || !inspect(index).isDirectory())
+      throw Error('Invalid workspace marker path.');
+    file = path.join(file, part);
+  }
+  const stat = inspect(parts.length);
+  if (!stat.isFile() || stat.nlink !== 1n || fs.realpathSync.native(file) !== file ||
+      String(stat.size) !== marker.size || String(stat.mtimeNs) !== marker.modified) changed();
+}
 async function handle(request, token) {
+  verifyWorkspaceMarker(request);
   verifyTestFolder(request);
   const roots = request.folders?.length ? request.folders :
     request.root ? [[request.root, path.basename(request.root)]] : undefined;

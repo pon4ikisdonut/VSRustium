@@ -105,6 +105,9 @@ impl Dialog {
                 ("Activate extension for this file?", "Trust and Activate")
             }
             Some(Trigger::Command(_)) => ("Run extension command?", "Trust and Run Command"),
+            Some(Trigger::Workspace(_)) => {
+                ("Activate for this workspace file?", "Trust and Activate")
+            }
             Some(Trigger::View(_)) => ("Open extension tree view?", "Trust and Open View"),
             None if self.launch.test_folder.is_some() => {
                 ("Load folder test adapter?", "Trust and Load")

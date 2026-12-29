@@ -2,6 +2,7 @@
 pub(crate) mod adapters;
 mod on_command;
 pub(crate) mod on_language;
+pub(crate) mod on_workspace;
 mod process;
 pub(crate) mod review;
 mod selection;
@@ -259,6 +260,9 @@ impl Launch {
         if let Some(scope) = scope {
             scope.check_host(data, &mut locks)?;
         }
+        if let Some(Selection { trigger: Trigger::Workspace(marker), .. }) = &mut selection {
+            marker.verify()?;
+        }
         let requires_code = report.required.iter().any(|entry| entry.status == Status::Code);
         Ok(Self {
             folder,
@@ -286,6 +290,8 @@ impl Launch {
         };
         let access = match &self.test_folder {
             Some(folder) => folder.description(),
+            None if matches!(self.selection.as_ref().map(|s| &s.trigger), Some(Trigger::Workspace(_))) =>
+                "Activation sends the workspace folder name and path without file contents or editor text. Running a command later shares the active editor, including unsaved text, up to 2 MiB.".to_owned(),
             None => "It receives workspace folder names and paths, plus the active editor (up to 2 MiB, including unsaved text) now and when you run its commands.".to_owned(),
         };
         format!(
@@ -334,7 +340,12 @@ impl Launch {
         }
         let mut request = self.request;
         let mut opening = None;
+        let mut marker = None;
         let (command, activation_only) = match self.selection.map(|selection| selection.trigger) {
+            Some(Trigger::Workspace(file)) => {
+                marker = Some(file);
+                (None, true)
+            }
             Some(Trigger::FolderTests) => {
                 ensure!(self.test_folder.is_some(), "Review a test folder before loading.");
                 (None, true)
@@ -352,9 +363,10 @@ impl Launch {
             None => (None, false),
         };
         // Validate and capture the exact editor input before replacing an existing host.
-        let (request, mut pending) = match &self.test_folder {
-            Some(folder) => folder.activate(state, request)?,
-            None => payload(state, request, command)?,
+        let (request, mut pending) = match (&self.test_folder, marker) {
+            (Some(folder), _) => folder.activate(state, request)?,
+            (None, Some(file)) => file.activate(state, request)?,
+            (None, None) => payload(state, request, command)?,
         };
         if activation_only {
             pending.target = None;
