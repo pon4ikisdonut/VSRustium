@@ -2,7 +2,7 @@
 //! after a slow frame, a save, focus switch or close must not jump ahead of
 //! earlier edits. Give the widgets their input before dispatching that command.
 
-use super::{has_rule_or_prefix, key_event_specs, KeybindingMatcher, Overlay, VsrAppState};
+use super::{has_rule_or_prefix, key_event_specs, KeybindingMatcher, VsrAppState};
 use egui::{Context, Event, Key, Modifiers, RawInput, ViewportCommand};
 use std::collections::VecDeque;
 
@@ -112,17 +112,9 @@ impl OrderedInput {
                 ctx.send_viewport_cmd(ViewportCommand::CancelClose);
                 self.deferred_close = true;
             }
-        } else if (close || self.deferred_close)
-            && state.overlay == Overlay::MergeEditor
-            && crate::merge::intercept_close(ctx)
-        {
-            // Result drafts are not part of an editor checkpoint. Ask only
-            // once all text preceding the native close reached the widget.
-            self.deferred_close = false;
-            if close {
-                ctx.send_viewport_cmd(ViewportCommand::CancelClose);
-            }
         } else if std::mem::take(&mut self.deferred_close) && !close {
+            // Both paths use the same quit guard, including drafts that live
+            // only in the notebook or merge widget. Check after input drains.
             crate::actions::execute_command(state, ctx, "workbench.action.quit");
         } else if close && crate::multi::guard::intercept_quit(state, ctx, false) {
             ctx.send_viewport_cmd(ViewportCommand::CancelClose);

@@ -1,6 +1,7 @@
 //! nbformat 4 editing, native static PNG output and opt-in local Python execution.
 mod bridge;
 mod cells;
+mod clear;
 mod interpreter;
 mod keys;
 mod output;
@@ -103,6 +104,7 @@ struct Draft {
     menu: Option<cells::Menu>,
     focus_source: bool,
     confirm_close: bool,
+    quit_after_close: bool,
 }
 
 fn binding(state: &VsrAppState) -> egui::Id {
@@ -117,8 +119,32 @@ fn slot() -> egui::Id {
     egui::Id::new("notebook-draft")
 }
 
-// A native close prompt or another overlay can replace the modal before its
-// own close handler runs. Release the kernel, pending reply and textures too.
+// The document checkpoint cannot restore cell drafts, replies or kernel
+// state. Keep this modal in place until the user decides to discard them.
+pub(crate) fn intercept_close(ctx: &egui::Context) -> bool {
+    let Some(mut draft) = ctx.data_mut(|d| d.remove_temp::<Draft>(slot())) else {
+        return false;
+    };
+    let edited = draft.edited.as_ref().is_some_and(|text| {
+        draft
+            .book
+            .as_deref()
+            .and_then(|book| book["cells"].get(draft.index))
+            .and_then(|cell| multiline(&cell["source"], ""))
+            .as_ref()
+            != Some(text)
+    });
+    if !edited && draft.exec.kernel.is_none() && !draft.exec.busy() && draft.exec.reply.is_none() {
+        return false;
+    }
+    draft.confirm_close = true;
+    draft.quit_after_close = true;
+    ctx.data_mut(|d| d.insert_temp(slot(), draft));
+    ctx.request_repaint();
+    true
+}
+
+// Release the kernel, pending reply and textures when the overlay goes away.
 pub(crate) fn dismiss(ctx: &egui::Context) {
     ctx.data_mut(|d| d.remove::<Draft>(slot()));
 }
@@ -160,18 +186,41 @@ pub(crate) fn show(state: &mut VsrAppState, ctx: &egui::Context) {
         let top = ui.cursor().top();
         ui.heading("Jupyter Notebook");
         if draft.confirm_close {
-            ui.label("Close this notebook editor and discard unapplied edits and results?");
-            if draft.exec.busy() {
+            let discard = if draft.quit_after_close {
+                ui.label("Discard unapplied cell edits and results and continue quitting?");
+                ui.weak("Changes already applied stay in the document.");
+                "Discard and Quit"
+            } else {
+                ui.label("Close this notebook editor and discard unapplied edits and results?");
+                "Discard and Close"
+            };
+            if draft.exec.kernel.is_some() {
                 ui.weak("Closing the editor also stops the kernel.");
             }
             if ui.button("Keep Editing").clicked() {
                 draft.confirm_close = false;
+                draft.quit_after_close = false;
             }
-            return ui.button("Discard and Close").clicked();
+            return ui.button(discard).clicked();
         }
         if draft.menu.is_some() {
-            if let Some(items) = draft.book.as_deref().and_then(|b| b["cells"].as_array()) {
-                structure = cells::menu(ui, &mut draft.menu, draft.index, items.len());
+            if let (Some(doc), Some(items)) = (state.active_doc(), draft.book.as_deref().and_then(|b| b["cells"].as_array())) {
+                // A late kernel result or pending edit must never be discarded
+                // by confirming a menu opened for an otherwise clean cell.
+                if running || draft.exec.busy() || draft.exec.reply.is_some() || draft.exec.prompt_open()
+                    || draft.edited.as_ref().is_some_and(|edited| {
+                        items.get(draft.index).and_then(|cell| multiline(&cell["source"], "")).as_ref() != Some(edited)
+                    })
+                {
+                    draft.menu = None;
+                    return false;
+                }
+                egui::ScrollArea::vertical()
+                    .id_salt("notebook-cell-actions")
+                    .max_height(ui.available_height())
+                    .show(ui, |ui| {
+                        structure = cells::menu(ui, &mut draft.menu, draft.index, items, doc);
+                    });
             }
             return false;
         }
@@ -218,7 +267,7 @@ pub(crate) fn show(state: &mut VsrAppState, ctx: &egui::Context) {
                 let close = ui.button("Close").clicked();
                 if ui
                     .add_enabled(!dirty, egui::Button::new("Cells"))
-                    .on_hover_text("Add, move or delete cells")
+                    .on_hover_text("Add, move or delete cells, or clear outputs")
                     .on_disabled_hover_text("Finish execution and apply or revert the cell first.")
                     .clicked()
                 {
@@ -379,12 +428,12 @@ pub(crate) fn show(state: &mut VsrAppState, ctx: &egui::Context) {
     if prompting && dismiss {
         draft.menu = None;
         draft.confirm_close = false;
+        draft.quit_after_close = false;
         draft.exec.cancel_prompt();
     } else if let Some(action) = structure {
         if let (Some(doc), Some(book)) = (state.active_doc_mut(), draft.book.as_deref()) {
-            match cells::edit(&doc.buffer.text(), book, draft.index, action) {
-                Ok((op, selected)) => {
-                    cells::commit(doc, op);
+            match action.apply(doc, book, draft.index) {
+                Ok(selected) => {
                     draft.index = selected;
                     draft.menu = None;
                     draft.markdown_preview = false;
@@ -413,6 +462,10 @@ pub(crate) fn show(state: &mut VsrAppState, ctx: &egui::Context) {
         ctx.request_repaint();
     } else if close {
         state.overlay = Overlay::None;
+        if draft.quit_after_close {
+            drop(draft);
+            crate::actions::execute_command(state, ctx, "workbench.action.quit");
+        }
         return;
     }
     draft.binding = Some(binding(state));

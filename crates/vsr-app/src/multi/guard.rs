@@ -97,6 +97,7 @@ pub(crate) fn intercept_quit(
 ) -> bool {
     if state.overlay == Overlay::ConfirmWorkspace
         || (state.overlay == Overlay::MergeEditor && crate::merge::intercept_close(ctx))
+        || (state.overlay == Overlay::Notebook && crate::notebook::intercept_close(ctx))
     {
         return true;
     }

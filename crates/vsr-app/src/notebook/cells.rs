@@ -1,10 +1,11 @@
 //! Structural edits touch only the selected cells and their delimiter.
 //! Keep raw JSON spelling, including unknown MIME data and mixed line endings.
-use super::{member_range, MAX_FILE};
+use super::{clear, member_range, MAX_FILE};
 use crate::jsonc::array_layout;
 use anyhow::{ensure, Context, Result};
 use serde_json::{json, Value};
 use std::collections::HashSet;
+use std::sync::Arc;
 use vsr_editor::{Cursor, EditGroup, EditOp, EditorDocument};
 
 #[derive(Clone, Copy)]
@@ -16,10 +17,39 @@ pub(super) enum Change {
     Delete,
 }
 
-#[derive(Clone, Copy)]
+pub(super) enum Command {
+    Structure(Change),
+    Clear(Arc<clear::Plan>),
+}
+
+impl Command {
+    pub(super) fn apply(
+        self,
+        doc: &mut EditorDocument,
+        book: &Value,
+        index: usize,
+    ) -> Result<usize> {
+        match self {
+            Self::Structure(change) => {
+                let (op, selected) = edit(&doc.buffer.text(), book, index, change)?;
+                commit(doc, op);
+                Ok(selected)
+            }
+            Self::Clear(plan) => {
+                plan.apply(doc, index)?;
+                Ok(index)
+            }
+        }
+    }
+}
+
+#[derive(Clone)]
 pub(super) enum Menu {
     Actions,
     ConfirmDelete,
+    ConfirmClear(Arc<clear::Plan>),
+    NothingToClear,
+    InvalidOutputs,
     Error,
 }
 
@@ -27,10 +57,12 @@ pub(super) fn menu(
     ui: &mut egui::Ui,
     page: &mut Option<Menu>,
     index: usize,
-    count: usize,
-) -> Option<Change> {
+    cells: &[Value],
+    doc: &EditorDocument,
+) -> Option<Command> {
+    let count = cells.len();
     let mut action = None;
-    match (*page)? {
+    match page.clone()? {
         Menu::Actions => {
             if count == 0 {
                 ui.label("Add the first cell");
@@ -39,23 +71,39 @@ pub(super) fn menu(
             }
             ui.horizontal_wrapped(|ui| {
                 if ui.button("Add Code").clicked() {
-                    action = Some(Change::Code);
+                    action = Some(Command::Structure(Change::Code));
                 }
                 if ui.button("Add Markdown").clicked() {
-                    action = Some(Change::Markdown);
+                    action = Some(Command::Structure(Change::Markdown));
                 }
             });
             if count > 0 {
                 ui.horizontal_wrapped(|ui| {
                     if ui.add_enabled(index > 0, egui::Button::new("Move Up")).clicked() {
-                        action = Some(Change::Up);
+                        action = Some(Command::Structure(Change::Up));
                     }
                     if ui.add_enabled(index + 1 < count, egui::Button::new("Move Down")).clicked() {
-                        action = Some(Change::Down);
+                        action = Some(Command::Structure(Change::Down));
                     }
                 });
                 if ui.button("Delete Cell…").clicked() {
                     *page = Some(Menu::ConfirmDelete);
+                }
+                let code = cells.get(index).is_some_and(|cell| cell["cell_type"] == "code");
+                let scope =
+                    if ui.add_enabled(code, egui::Button::new("Clear Cell Outputs…")).clicked() {
+                        Some(clear::Scope::Cell(index))
+                    } else if ui.button("Clear All Outputs…").clicked() {
+                        Some(clear::Scope::All)
+                    } else {
+                        None
+                    };
+                if let Some(scope) = scope {
+                    *page = Some(match clear::prepare(doc.buffer.text(), cells, scope) {
+                        Ok(Some(plan)) => Menu::ConfirmClear(Arc::new(plan)),
+                        Ok(None) => Menu::NothingToClear,
+                        Err(_) => Menu::InvalidOutputs,
+                    });
                 }
             }
         }
@@ -65,13 +113,27 @@ pub(super) fn menu(
                 index + 1
             ));
             if ui.button("Delete Cell").clicked() {
-                action = Some(Change::Delete);
+                action = Some(Command::Structure(Change::Delete));
             }
         }
         Menu::Error => {
             ui.colored_label(
                 ui.visuals().error_fg_color,
                 "Cannot change cells. Check duplicate fields, cell IDs and the 4 MiB limit.",
+            );
+        }
+        Menu::ConfirmClear(plan) => {
+            if plan.confirm(ui) {
+                action = Some(Command::Clear(plan));
+            }
+        }
+        Menu::NothingToClear => {
+            ui.label("No outputs or execution counts to clear.");
+        }
+        Menu::InvalidOutputs => {
+            ui.colored_label(
+                ui.visuals().error_fg_color,
+                "Cannot clear outputs. Check duplicate fields, output data and the 4 MiB limit.",
             );
         }
     }
