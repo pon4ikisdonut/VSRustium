@@ -8,6 +8,10 @@ The [20-workflow estimate](docs/PARITY.md) remains **67.5%**. The changes below 
 
 ### Added
 
+- Nest local sequential and parallel tasks. Review each dependency, share a setup command across branches and run up to four commands at once.
+- Duplicate selected settings and shortcuts from an existing profile. Review the individual rows before creating the copy.
+- Run the Python cells above the current cell or from the current cell down. Apply completed results in one undoable edit.
+- Match the update notification to a Debian/Ubuntu package, Arch/Artix package, AppImage or standalone Linux download on x86_64.
 - Find a symbol with `Ctrl+T` in the active file’s language and workspace folder.
 - Preview Rust references and implementations from Code Lens. The preview understands Windows drive-letter case and escaped file names.
 - Run a discovered Cargo test at the cursor or run the tests in its source file. Keep package, target and module identity.
@@ -63,6 +67,7 @@ The [20-workflow estimate](docs/PARITY.md) remains **67.5%**. The changes below 
 
 ### Improved and fixed
 
+- Skip shadowed shortcut rules when duplicating a profile or exporting shortcuts. A rule hidden by an excluded command must not become active in the destination.
 - Keep Cargo test links and exact file selection when Cargo reports a different spelling of the same workspace path on Windows or a directory alias on Unix.
 - Restore a selection with one Undo after typing a replacement word. A long typing burst no longer rescans all prior keystrokes. See the [21-sample history timings](docs/PERFORMANCE.md#grouping-a-burst-of-typed-characters).
 - Keep crossed brackets out of the matched-pair highlight. Valid enclosing pairs remain available.

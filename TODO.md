@@ -30,7 +30,8 @@ The goal is a fast native Rust editor for everyday use with familiar VS Code wor
 - [x] Verify a local package against the signed catalog, client platform, explicitly chosen channel and declared runtime. Reject an unknown channel, mixed runtime families, old versions and ambiguous targets.
 - [x] Measure glibc on Linux x86_64 GNU and the system version on macOS for an explicitly selected channel. Check authentication and package integrity before running any fixed system tool. Cover missing keys, mismatched versions and unexpected output.
 - [x] On Windows x64, check a signed portable ZIP against the running client version. Reject unknown builds and server editions. Cover Windows 10 and 11 boundaries.
-- [ ] Identify the actual installation channel and check the running system before offering a package. Until then, keep the release link and manual checksums. The empty pin must continue to reject installation.
+- [x] Use the running executable and local Linux package records or AppDir contents for an advisory download size. Check the system package, standalone binary and extracted AppImage on Debian, Ubuntu, Arch and Artix.
+- [ ] Establish installation ownership and check the running system before enabling an install action. A package size hint alone is insufficient. Keep the release link and manual checksums. The empty pin must continue to reject installation.
 
 ### U3 — Download, verify and stage
 
@@ -165,7 +166,10 @@ The goal is a fast native Rust editor for everyday use with familiar VS Code wor
 - [x] **Debug** — conditional breakpoints, hit counts, logpoints and live removal. Test with debugpy.
 - [x] **Debug** — session Watch panel, selected frames, stepping, explicit refresh, inline errors and stale response handling.
 - [x] **Task diagnostics** — collect repeated diagnostic lines under a filename, reset at invalid input and open the exact row and column from Problems.
-- [ ] **Debug and tasks** — attach, nested parallel tasks, remote problem matchers and background prerequisites. Cover Windows quoting and cancellation.
+- [ ] **Debug and tasks** — attach, remote problem matchers and background prerequisites. Cover Windows quoting and cancellation.
+- [x] **Tasks** — nest local sequences and parallel groups, schedule a shared prerequisite once and reject inconsistent orders. Verify progress past a waiting branch, failure and cancellation.
+- [x] **Notebooks** — run cells above the current cell or from it to the end. Skip markup, preserve results outside the range and undo applied outputs once.
+- [x] **Profiles** — duplicate a selected local profile after reviewing individual settings and shortcut rules. Exclude shadowed rules, commands, history and trust. Recheck source files and destination names.
 - [x] **Settings** — isolated local profiles and manual file sync with a strict settings allowlist and conflict detection.
 - [x] **Settings** — graphical shortcut editing, recording, conflicts, live menu hints and JSONC editing.
 - [x] **Tasks** — start independent reviewed local prerequisites in parallel. Cancel the group and try a failing child. Choose the active folder's default pre-launch build.

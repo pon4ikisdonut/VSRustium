@@ -101,7 +101,13 @@ On dev, `vsr-app --verify-update-host DIRECTORY CHANNEL` performs the same packa
 
 For Windows x64, use `vsr-app --verify-update-host Downloads portable-zip`. After authentication and the archive check, the client queries the system with `windows-version`. The verifier accepts NT 10.0 client builds 10240–19045 as Windows 10 and 22000–65535 as Windows 11 with service pack zero. It rejects server editions, gaps between the ranges and unknown families. These rules compare runtime families only. They do not determine the installation channel, operating system support lifecycle or suitability for replacement.
 
-The check covers the minimum runtime declared in the manifest. Installation ownership, package manager selection and additional library dependencies remain separate questions. None of these commands extracts, executes or installs the downloaded application. Until the maintainer enrolls a reviewed project key, all four reject the request before probing the host.
+The check covers the minimum runtime declared in the manifest. Installation ownership, authorization to replace files and additional library dependencies remain separate questions. None of these commands extracts, executes or installs the downloaded application. Until the maintainer enrolls a reviewed project key, all four reject the request before probing the host.
+
+### Linux download hints on dev
+
+The release notification uses a separate, advisory check on Linux x86_64. The `Update offer` line in `--smoke-test` shows this choice offline. The client matches the live executable to `/usr/bin/vsr-app` and checks for either the Debian package file list or the current Arch package record and file list. Conflicting, missing or unsafe records leave the system package unconfirmed. For `AppRun` it checks the running file, adjacent desktop entry and bundled license. The program ignores `APPIMAGE`, `APPDIR` and shell commands.
+
+The hint selects a name and byte count from release metadata. A missing upload stays pending. A regular binary elsewhere keeps the standalone offer. These checks never select a verifier channel, grant permission to run an installer or prove that a publisher is trusted.
 
 ## Rotation, revocation and recovery
 
