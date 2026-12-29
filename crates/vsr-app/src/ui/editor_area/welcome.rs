@@ -154,9 +154,24 @@ mod tests {
     }
 
     #[test]
+    fn recent_parent_that_fits_does_not_get_an_ellipsis() {
+        let ctx = Context::default();
+        let output = ctx.run(RawInput::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                let area = Rect::from_min_size(ui.cursor().min, vec2(150., 24.));
+                parent_label(ui.painter(), area, "~/A", Color32::WHITE);
+            });
+        });
+        assert!(find(&output, "~/A").is_some());
+        assert!(find(&output, "…").is_none());
+    }
+
+    #[test]
     fn welcome_recent_actions_survive_filtering_and_leave_the_current_folder_alone(
     ) -> anyhow::Result<()> {
-        let tmp = tempfile::tempdir()?;
+        // The system temp path and glyph widths vary by machine. Give
+        // both "bridge" entries a parent that always needs elision here.
+        let tmp = tempfile::Builder::new().prefix("long-parent-for-recent-folders-").tempdir()?;
         let p = tmp.path();
         let paths =
             vsr_core::AppPaths::from_root_dirs(p.join("cfg"), p.join("data"), p.join("cache"));
