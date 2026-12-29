@@ -175,7 +175,7 @@ pub(super) fn problems(state: &mut VsrAppState, ui: &mut Ui, options: &mut Probl
                         let glyph = if collapsed { '\u{eab6}' } else { '\u{eab4}' };
                         icons::codicon(&painter, center, glyph, 16.0, p.foreground);
                         if let Some(path) = file.path {
-                            icons::file_icon(
+                            p.file_icons.paint(
                                 &painter,
                                 center + vec2(19.0, 0.0),
                                 path,
@@ -184,7 +184,7 @@ pub(super) fn problems(state: &mut VsrAppState, ui: &mut Ui, options: &mut Probl
                             );
                         }
                         let name = painter.text(
-                            center + vec2(31.0, 0.0),
+                            center + vec2(if p.file_icons.visible() { 31.0 } else { 12.0 }, 0.0),
                             Align2::LEFT_CENTER,
                             &file.title,
                             FontId::proportional(13.0),

@@ -1,5 +1,5 @@
 //! Compact multi-root labels and replacement excerpts for the Search view.
-use super::{controls, icons, vec2, FontId, LayoutJob, Path, PathBuf, Rect, Ui, VsrAppState};
+use super::{controls, vec2, FontId, LayoutJob, Path, PathBuf, Rect, Ui, VsrAppState};
 use vsr_workspace::ReplacePreview;
 
 pub(super) fn quantity(count: usize, noun: &str) -> String {
@@ -39,7 +39,7 @@ pub(super) fn file(ui: &Ui, state: &VsrAppState, rect: Rect, path: &Path) {
     };
     let painter = ui.painter_at(rect);
     let left = rect.left_center();
-    icons::file_icon(&painter, left + vec2(8.0, 0.0), path, 16.0, p.side_bar_fg);
+    p.file_icons.paint(&painter, left + vec2(8.0, 0.0), path, 16.0, p.side_bar_fg);
     let name = path.file_name().unwrap_or(path.as_os_str()).to_string_lossy();
     let draw = |x: f32, width: f32, text: String, size, color| {
         let mut job = LayoutJob::simple_singleline(text, FontId::proportional(size), color);
@@ -50,10 +50,11 @@ pub(super) fn file(ui: &Ui, state: &VsrAppState, rect: Rect, path: &Path) {
         size.x
     };
     // Leave room for the workspace label even with a long file name.
-    let width = (rect.width() - 27.0).max(0.0);
+    let inset = if p.file_icons.visible() { 20.0 } else { 0.0 };
+    let width = (rect.width() - inset - 7.0).max(0.0);
     let reserved = (width * 0.42).min(96.0);
-    let used = draw(20.0, width - reserved, name.into_owned(), 13.0, p.side_bar_fg);
-    draw(27.0 + used, width - used, folder, 11.5, p.muted_fg);
+    let used = draw(inset, width - reserved, name.into_owned(), 13.0, p.side_bar_fg);
+    draw(inset + 7.0 + used, width - used, folder, 11.5, p.muted_fg);
 }
 
 /// Compute the common prefix once for each visible pair. The source can be

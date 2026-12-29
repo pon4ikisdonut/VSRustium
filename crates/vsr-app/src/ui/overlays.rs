@@ -12,7 +12,7 @@ use crate::ui::review::text as review_text;
 
 pub(crate) fn cancel_theme_preview(state: &mut VsrAppState) {
     if let Some(original) = state.theme_before_preview.take() {
-        state.palette = crate::theme::ThemePalette::from_theme(&original);
+        state.palette = crate::theme::ThemePalette::for_settings(&original, &state.settings);
         state.theme = original;
     }
 }
@@ -107,6 +107,7 @@ pub fn show(state: &mut VsrAppState, ctx: &Context) {
         | Overlay::QuickOpenFolder(_)
         | Overlay::RecentFolders
         | Overlay::ThemePicker
+        | Overlay::IconThemePicker
         | Overlay::BranchPicker
         | Overlay::GoToLine => quick_input::show(state, ctx),
         Overlay::About => show_about(state, ctx),

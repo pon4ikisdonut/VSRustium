@@ -110,7 +110,8 @@ pub struct Settings {
     #[serde(rename = "workbench.colorTheme", default = "default_color_theme")]
     pub workbench_color_theme: String,
 
-    #[serde(rename = "workbench.iconTheme", default, skip_serializing_if = "Option::is_none")]
+    // An explicit null disables icons. Omitting it would restore Seti on reload.
+    #[serde(rename = "workbench.iconTheme", default = "default_icon_theme")]
     pub workbench_icon_theme: Option<String>,
 
     #[serde(rename = "editor.fontSize", default = "default_editor_font_size")]
@@ -194,6 +195,10 @@ pub struct Settings {
     pub extra: Map<String, Value>,
 }
 
+fn default_icon_theme() -> Option<String> {
+    Some("vs-seti".to_owned())
+}
+
 fn default_color_theme() -> String {
     "Default Dark Modern".to_owned()
 }
@@ -226,7 +231,7 @@ impl Default for Settings {
     fn default() -> Self {
         Self {
             workbench_color_theme: default_color_theme(),
-            workbench_icon_theme: Some("vs-seti".to_owned()),
+            workbench_icon_theme: default_icon_theme(),
             editor_font_size: default_editor_font_size(),
             editor_font_family: None,
             editor_tab_size: default_tab_size(),

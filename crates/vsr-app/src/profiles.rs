@@ -333,7 +333,7 @@ impl Dialog {
                     ui.checkbox(&mut self.parts.editor, "Editor")
                         .on_hover_text("The 13 editor preferences supported by Settings Sync");
                     ui.checkbox(&mut self.parts.appearance, "Appearance")
-                        .on_hover_text("Built-in theme, window zoom and Explorer Sticky Scroll");
+                        .on_hover_text("Built-in color and file icon themes, window zoom and Explorer Sticky Scroll");
                     ui.checkbox(&mut self.parts.shortcuts, "Keyboard Shortcuts").on_hover_text(
                         "User shortcuts for built-in commands with supported keys and conditions",
                     );

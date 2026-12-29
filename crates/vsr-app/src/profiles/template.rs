@@ -72,6 +72,15 @@ impl Contents {
             self.settings.keys().all(|key| !raw.get(key).is_some_and(Value::is_null)),
             "Unexpected null preference"
         );
+        // Unlike the other appearance keys, null is a deliberate choice here.
+        const ICON_THEME: &str = "workbench.iconTheme";
+        if parts.appearance && raw.get(ICON_THEME).is_some() {
+            if let Some(theme) =
+                crate::theme::FileIconTheme::from_id(settings.workbench_icon_theme.as_deref())
+            {
+                self.settings.insert(ICON_THEME.into(), theme.id().into());
+            }
+        }
         Ok(())
     }
 

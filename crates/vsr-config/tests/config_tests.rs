@@ -108,6 +108,11 @@ fn partial_update_covers_other_nullable_fields_and_unknown_roundtrip() {
     let reloaded = Settings::from_jsonc(&saved).expect("reload settings");
     assert_eq!(reloaded.extra, settings.extra);
     assert_eq!(reloaded.workbench_color_theme, "Default Dark+");
+    assert_eq!(reloaded.workbench_icon_theme, None);
+    assert_eq!(
+        Settings::from_jsonc("{}").unwrap().workbench_icon_theme.as_deref(),
+        Some("vs-seti")
+    );
 }
 
 #[test]

@@ -3,7 +3,7 @@ use std::path::Path;
 
 use egui::{vec2, Align2, Color32, FontId, Rect, Response, RichText, Stroke, StrokeKind, Ui};
 
-use super::{icons, VsrAppState};
+use super::VsrAppState;
 use crate::theme::ThemePalette;
 
 pub(super) fn take_keyboard(state: &mut VsrAppState) {
@@ -85,10 +85,10 @@ pub(super) fn count_badge(ui: &Ui, p: &ThemePalette, mut rect: Rect, count: usiz
 pub(super) fn file_label(ui: &Ui, p: &ThemePalette, rect: Rect, path: &Path, color: Color32) {
     let painter = ui.painter_at(rect);
     let left = rect.left_center();
-    icons::file_icon(&painter, left + vec2(8.0, 0.0), path, 16.0, p.side_bar_fg);
+    p.file_icons.paint(&painter, left + vec2(8.0, 0.0), path, 16.0, p.side_bar_fg);
     let name = path.file_name().unwrap_or(path.as_os_str()).to_string_lossy();
     let title = painter.text(
-        left + vec2(20.0, 0.0),
+        left + vec2(if p.file_icons.visible() { 20.0 } else { 0.0 }, 0.0),
         Align2::LEFT_CENTER,
         name,
         FontId::proportional(13.0),

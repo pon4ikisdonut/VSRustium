@@ -10,7 +10,7 @@ use vsr_core::{builtin_commands, NotificationLevel, Position};
 use crate::{
     actions::execute_command,
     state::{Overlay, VsrAppState},
-    theme::{hex_to_color32, ThemePalette},
+    theme::{hex_to_color32, FileIconTheme, ThemePalette},
     ui::icons,
 };
 
@@ -44,6 +44,7 @@ enum Action {
     Track(crate::git_roots::branch::Candidate),
     CreateBranch,
     Theme(Option<ExtensionTheme>),
+    IconTheme(FileIconTheme),
     File(PathBuf, Option<Position>),
     Tab(u64),
     Line(Position),
@@ -81,6 +82,11 @@ impl Item {
             Action::File(path, None) => {
                 state.open_file(&path);
             }
+            Action::IconTheme(theme) => {
+                if let Err(err) = crate::ui::settings_view::save_icon_theme(state, ctx, theme) {
+                    state.toast(NotificationLevel::Error, format!("File icon theme: {err}"));
+                }
+            }
             Action::Theme(path) => {
                 match resolve_theme(&self.label, path.as_ref()).and_then(|theme| {
                     crate::ui::settings_view::save_theme(state, ctx, &self.label)?;
@@ -89,7 +95,7 @@ impl Item {
                     Ok(mut theme) => {
                         theme.customize(&state.settings.extra);
                         state.settings.workbench_color_theme = self.label;
-                        state.palette = ThemePalette::from_theme(&theme);
+                        state.palette = ThemePalette::for_settings(&theme, &state.settings);
                         state.theme = theme;
                     }
                     Err(err) => state.toast(NotificationLevel::Error, format!("Theme: {err}")),
@@ -233,6 +239,20 @@ fn results<'a>(state: &VsrAppState, query: &'a str) -> Results<'a> {
             } else {
                 display(branch.upstream.as_deref().unwrap_or_default()).into_owned()
             };
+            out.items.push(item);
+        }
+    } else if state.overlay == Overlay::IconThemePicker {
+        let current = FileIconTheme::from_id(state.settings.workbench_icon_theme.as_deref());
+        for theme in FileIconTheme::ALL {
+            if matches(theme.label(), out.filter).is_none() {
+                continue;
+            }
+            let mut item = Item::new(theme.label().into(), Action::IconTheme(theme));
+            if current.unwrap_or_default() == theme {
+                item.icon = Some('\u{eab2}');
+                item.detail =
+                    if current.is_some() { "Current" } else { "Fallback for unknown theme" }.into();
+            }
             out.items.push(item);
         }
     } else if matches!(state.overlay, Overlay::ThemePicker) {
@@ -409,7 +429,7 @@ pub(super) fn release_focus(ctx: &Context) {
 
 pub(super) fn show(state: &mut VsrAppState, ctx: &Context) {
     let field_id = Id::new("quick-input-field");
-    let is_theme = state.overlay == Overlay::ThemePicker;
+    let is_theme = matches!(state.overlay, Overlay::ThemePicker | Overlay::IconThemePicker);
     let recent = state.overlay == Overlay::RecentFolders;
     let is_branch = state.overlay == Overlay::BranchPicker;
     let first = std::mem::take(&mut state.overlay_focus_requested);
@@ -455,14 +475,18 @@ pub(super) fn show(state: &mut VsrAppState, ctx: &Context) {
     let mut chosen = None;
     let mut preview = None;
     let mut cancel = ctx.input(|i| i.key_pressed(Key::Escape));
+    let max_height = height + FIELD + scope_height + 18.; // two frame margins and the gap
     let area = egui::Area::new(Id::new("quick-input"))
         .order(egui::Order::Foreground)
         .movable(false)
         .fade_in(false)
         .fixed_pos(pos2((screen.center().x - width * 0.5).round(), top))
-        .default_size(vec2(width, height + FIELD + 16. + scope_height))
+        .default_size(vec2(width, max_height))
         .show(ctx, |ui| {
             ui.set_width(width);
+            // Area remembers the previous content size. Restore the available
+            // height before the auto-shrinking list measures new results.
+            ui.set_max_height(max_height);
             ui.spacing_mut().item_spacing = egui::Vec2::ZERO;
             egui::Frame::new()
                 .fill(bg)
@@ -539,7 +563,9 @@ pub(super) fn show(state: &mut VsrAppState, ctx: &Context) {
                         Stroke::new(1_f32, p.focus_border),
                         StrokeKind::Inside,
                     );
-                    let hint = if is_theme {
+                    let hint = if state.overlay == Overlay::IconThemePicker {
+                        "Select File Icon Theme (User)"
+                    } else if is_theme {
                         "Select Color Theme"
                     } else if recent {
                         "Open Recent Folder"
@@ -709,6 +735,7 @@ pub(super) fn show(state: &mut VsrAppState, ctx: &Context) {
                                     item,
                                     path,
                                     data.filter,
+                                    p.file_icons,
                                     [fg, p.muted_fg, highlight],
                                 );
                                 if response.clicked() {
@@ -732,7 +759,7 @@ pub(super) fn show(state: &mut VsrAppState, ctx: &Context) {
         if let Some(mut theme) = preview {
             theme.customize(&state.settings.extra);
             state.theme_before_preview.get_or_insert_with(|| state.theme.clone());
-            state.palette = ThemePalette::from_theme(&theme);
+            state.palette = ThemePalette::for_settings(&theme, &state.settings);
             state.theme = theme;
             ctx.request_repaint();
         }
@@ -755,6 +782,7 @@ fn paint_item(
     item: &Item,
     path: Option<&Path>,
     filter: &str,
+    file_icons: FileIconTheme,
     [fg, muted, highlight]: [Color32; 3],
 ) {
     let painter = ui.painter_at(rect);
@@ -767,10 +795,21 @@ fn paint_item(
     } else if let Some(path) =
         path.or_else(|| matches!(item.action, Action::Tab(_)).then(|| Path::new(&item.label)))
     {
-        icons::file_icon(&painter, pos2(left + 8., y), path, 16., fg);
+        if file_icons.visible() {
+            file_icons.paint(&painter, pos2(left + 8., y), path, 16., fg);
+            left += 21.;
+        }
+    } else if matches!(item.action, Action::Theme(_) | Action::IconTheme(_)) {
         left += 21.;
-    } else if matches!(item.action, Action::Theme(_)) {
-        left += 21.;
+    }
+    if let Action::IconTheme(theme) = item.action {
+        if rect.width() >= 350. && theme.visible() {
+            for name in ["photo.png", "README.md", "main.rs"] {
+                right -= 22.;
+                theme.paint(&painter, pos2(right + 10., y), Path::new(name), 16., fg);
+            }
+            right -= 6.;
+        }
     }
     if let Some(keys) = item.keys.as_deref().filter(|_| rect.width() > 300.) {
         let area = Rect::from_min_max(pos2(left + 100., y - 9.), pos2(right, y + 9.));
@@ -887,6 +926,143 @@ mod tests {
             repeat: false,
             modifiers: Modifiers::NONE,
         }
+    }
+
+    #[test]
+    fn quick_input_regrows_after_filtering_and_switching_to_file_icon_theme() -> anyhow::Result<()>
+    {
+        let temp = tempfile::tempdir()?;
+        let root = temp.path();
+        let paths = vsr_core::AppPaths::from_root_dirs(
+            root.join("config"),
+            root.join("data"),
+            root.join("cache"),
+        );
+        let mut state = VsrAppState::new_with_paths(None, crate::LogBuffer::default(), paths)?;
+        let file = root.join("main.rs");
+        std::fs::write(&file, "fn main() {}")?;
+        state.open_file(&file).expect("open editor");
+        let ctx = Context::default();
+        crate::fonts::install_fonts(&ctx, None);
+        for size in [vec2(1360., 840.), vec2(280., 210.)] {
+            let screen = Rect::from_min_size(egui::Pos2::ZERO, size);
+            let frame = |state: &mut VsrAppState, events| {
+                let input = RawInput { screen_rect: Some(screen), events, ..Default::default() };
+                ctx.run(input, |ctx| super::super::show(state, ctx))
+            };
+            let visible = |output: &egui::FullOutput, label: &str| {
+                let (bounds, clip) = output
+                    .shapes
+                    .iter()
+                    .find_map(|s| match &s.shape {
+                        egui::Shape::Text(t) if t.galley.text() == label => {
+                            Some((t.visual_bounding_rect(), s.clip_rect.intersect(screen)))
+                        }
+                        _ => None,
+                    })
+                    .unwrap_or_else(|| panic!("missing {label} on {size:?}"));
+                assert!(
+                    clip.contains(bounds.center())
+                        && clip.top() <= bounds.top()
+                        && clip.bottom() >= bounds.bottom(),
+                    "{label} {bounds:?} clipped by {clip:?}"
+                );
+            };
+            crate::actions::open_overlay(&mut state, Overlay::CommandPalette);
+            let _ = frame(&mut state, vec![]);
+            let _ = frame(&mut state, vec![Event::Text("File Icon Theme".into())]);
+            visible(&frame(&mut state, vec![]), "Preferences: File Icon Theme");
+            let _ = frame(&mut state, vec![key(Key::Enter)]);
+            assert_eq!(state.overlay, Overlay::IconThemePicker);
+            let _ = frame(&mut state, vec![]);
+            let _ = frame(&mut state, vec![key(Key::ArrowDown)]);
+            assert_eq!(state.overlay_selected_idx, 1);
+            let picker = frame(&mut state, vec![]);
+            let _ = frame(&mut state, vec![Event::Text("s".into())]);
+            assert_eq!(results(&state, &state.overlay_query).items.len(), 1);
+            let _ = frame(&mut state, vec![key(Key::Backspace)]);
+            let cleared = frame(&mut state, vec![]);
+            for theme in FileIconTheme::ALL {
+                visible(&picker, theme.label());
+                visible(&cleared, theme.label());
+            }
+            let _ = frame(&mut state, vec![key(Key::Escape)]);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn file_icon_theme_picker_cancels_and_commits_only_to_active_profile() -> anyhow::Result<()> {
+        use std::fs;
+        let temp = tempfile::tempdir()?;
+        let root = temp.path();
+        let base = vsr_core::AppPaths::from_root_dirs(
+            root.join("config"),
+            root.join("data"),
+            root.join("cache"),
+        );
+        base.ensure_dirs()?;
+        let paths = base.create_profile("Работа")?;
+        let user = paths.settings_path();
+        let original = "{\r\n    // 注释\r\n    \"custom.data\": [42],\r\n}\r\n";
+        fs::write(&user, original)?;
+        let mut state = VsrAppState::new_with_paths(None, crate::LogBuffer::default(), paths)?;
+        let ctx = Context::default();
+        crate::fonts::install_fonts(&ctx, None);
+        let frame = |state: &mut VsrAppState, events| {
+            let input = RawInput {
+                screen_rect: Some(Rect::from_min_size(pos2(0., 0.), vec2(520., 320.))),
+                events,
+                ..Default::default()
+            };
+            let _ = ctx.run(input, |ctx| super::super::show(state, ctx));
+        };
+        crate::actions::open_overlay(&mut state, Overlay::CommandPalette);
+        frame(&mut state, vec![]);
+        frame(&mut state, vec![Event::Text("Preferences: File Icon Theme".into())]);
+        frame(&mut state, vec![key(Key::Enter)]);
+        assert_eq!(state.overlay, Overlay::IconThemePicker);
+        frame(&mut state, vec![]);
+        frame(&mut state, vec![key(Key::ArrowDown)]);
+        assert_eq!(state.overlay_selected_idx, 1);
+        frame(&mut state, vec![key(Key::Escape)]);
+        assert_eq!(state.overlay, Overlay::None);
+        assert_eq!(state.palette.file_icons, FileIconTheme::Seti);
+        assert_eq!(fs::read_to_string(&user)?, original);
+
+        state.open_file(&user).expect("open User settings");
+        for (index, theme) in [FileIconTheme::Minimal, FileIconTheme::Hidden, FileIconTheme::Seti]
+            .into_iter()
+            .enumerate()
+        {
+            execute_command(&mut state, &ctx, "workbench.action.selectIconTheme");
+            frame(&mut state, vec![]);
+            assert_eq!(state.overlay_selected_idx, index);
+            frame(&mut state, vec![key(Key::ArrowDown)]);
+            frame(&mut state, vec![key(Key::Enter)]);
+            assert_eq!(state.overlay, Overlay::None);
+            assert_eq!(state.palette.file_icons, theme);
+            let text = fs::read_to_string(&user)?;
+            assert!(text.contains("\r\n    // 注释\r\n    \"custom.data\": [42],\r\n"));
+            let raw = vsr_config::parse_jsonc_value(&text)?;
+            assert_eq!(
+                vsr_config::parse_jsonc_value(&state.active_doc().unwrap().buffer.text())?,
+                raw
+            );
+            assert_eq!(raw.get("workbench.iconTheme"), Some(&serde_json::Value::from(theme.id())));
+            state.reload_workspace_settings();
+            state.set_theme("Default Light Modern");
+            assert_eq!(state.palette.file_icons, theme);
+            assert_eq!(state.settings.workbench_icon_theme.as_deref(), theme.id());
+        }
+        state.active_doc_mut().unwrap().insert_text("// unsaved");
+        let before = fs::read_to_string(&user)?;
+        assert!(crate::ui::settings_view::save_icon_theme(&mut state, &ctx, FileIconTheme::Hidden)
+            .is_err());
+        assert_eq!(fs::read_to_string(&user)?, before);
+        assert!(state.active_doc().unwrap().is_dirty());
+        assert!(!base.settings_path().exists());
+        Ok(())
     }
 
     #[test]

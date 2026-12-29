@@ -3,7 +3,7 @@ use egui::{text::LayoutJob, Context, FontId, Id, Key, RichText, ScrollArea, Text
 use super::{quick_input, VsrAppState};
 use crate::state::definition::Preview;
 use crate::theme::ThemePalette;
-use crate::ui::{icons, review};
+use crate::ui::review;
 
 const ROW: f32 = 26.;
 const CODE_LINE: f32 = 21.;
@@ -105,8 +105,10 @@ pub(super) fn show(state: &mut VsrAppState, ctx: &Context) {
         let target = &picker.targets[index];
         let preview = picker.preview.as_ref().filter(|_| selected == picker.selected);
         ui.horizontal(|ui| {
-            let (icon, _) = ui.allocate_exact_size(egui::vec2(18., 20.), egui::Sense::hover());
-            icons::file_icon(ui.painter(), icon.center(), &target.path, 16., p.editor_fg);
+            if p.file_icons.visible() {
+                let (icon, _) = ui.allocate_exact_size(egui::vec2(18., 20.), egui::Sense::hover());
+                p.file_icons.paint(ui.painter(), icon.center(), &target.path, 16., p.editor_fg);
+            }
             if let Some(view) = preview {
                 if view.dirty {
                     ui.colored_label(p.tab_modified_dot, "● Unsaved");

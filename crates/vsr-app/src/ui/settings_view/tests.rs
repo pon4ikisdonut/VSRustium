@@ -54,6 +54,41 @@ fn state_in(dir: &Path) -> Result<VsrAppState> {
 }
 
 #[test]
+fn file_icon_theme_respects_workspace_and_preserves_user_drafts() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let mut state = state_in(dir.path())?;
+    let project = state.workspace_file.clone().unwrap();
+    let workspace = r#"{"folders":[],"settings":{"workbench.iconTheme":"../../untrusted.json"}}"#;
+    fs::write(&project, workspace)?;
+    state.reload_workspace_settings();
+    assert_eq!(state.settings.workbench_icon_theme.as_deref(), Some("../../untrusted.json"));
+    assert_eq!(state.palette.file_icons, FileIconTheme::Seti);
+    let ctx = Context::default();
+    save_icon_theme(&mut state, &ctx, FileIconTheme::Minimal)?;
+    let user = state.paths.settings_path();
+    let text = fs::read_to_string(&user)?;
+    assert_eq!(vsr_config::parse_jsonc_value(&text)?["workbench.iconTheme"], "vsrustium-minimal");
+    assert_eq!(state.palette.file_icons, FileIconTheme::Seti);
+    assert!(state.status_toast.as_ref().unwrap().message.contains("Workspace"));
+    assert_eq!(fs::read_to_string(&project)?, workspace);
+
+    fs::write(&project, r#"{"folders":[],"settings":{"workbench.iconTheme":null}}"#)?;
+    state.reload_workspace_settings();
+    assert_eq!(state.palette.file_icons, FileIconTheme::Hidden);
+    let scopes = Scopes::for_state(&state);
+    let mut page = Page::default();
+    page.switch_scope(&user, &scopes);
+    page.doc.draft.push_str(" // draft");
+    page.switch_scope(&project, &scopes);
+    ctx.data_mut(|d| d.insert_temp(scopes.id(), page));
+    assert!(save_icon_theme(&mut state, &ctx, FileIconTheme::Seti).is_err());
+    assert!(user_draft_pending(&state, &ctx));
+    assert_eq!(fs::read_to_string(&user)?, text);
+    assert_eq!(state.palette.file_icons, FileIconTheme::Hidden);
+    Ok(())
+}
+
+#[test]
 fn theme_updates_existing_workspace_override_unless_its_draft_is_dirty() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let state = state_in(dir.path())?;

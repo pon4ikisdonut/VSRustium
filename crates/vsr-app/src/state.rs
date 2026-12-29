@@ -78,6 +78,7 @@ pub enum Overlay {
     QuickOpenFolder(quick_open::FolderScope),
     RecentFolders,
     ThemePicker,
+    IconThemePicker,
     BranchPicker,
     CreateBranch,
     Tasks,
@@ -890,7 +891,7 @@ impl VsrAppState {
 
         let raw_settings_draft = settings.to_json_pretty().unwrap_or_else(|_| "{}".to_owned());
         let theme = find_theme(&settings.workbench_color_theme);
-        let palette = ThemePalette::from_theme(&theme);
+        let palette = ThemePalette::for_settings(&theme, &settings);
 
         let keybindings =
             vsr_config::load_keybindings(&paths.keybindings_path()).unwrap_or_else(|err| {
@@ -1143,7 +1144,7 @@ impl VsrAppState {
         };
         theme.customize(&self.settings.extra);
         self.settings.workbench_color_theme = theme.name.clone();
-        self.palette = ThemePalette::from_theme(&theme);
+        self.palette = ThemePalette::for_settings(&theme, &self.settings);
         self.theme = theme;
         self.raw_settings_draft =
             self.settings.to_json_pretty().unwrap_or_else(|_| self.raw_settings_draft.clone());

@@ -6,6 +6,7 @@ pub(super) enum Kind {
     Number,
     Text,
     Theme,
+    IconTheme,
     Choice(&'static [&'static str]),
 }
 
@@ -232,6 +233,13 @@ pub(super) const SETTINGS: &[Setting] = &[
         "Specifies the color theme used in the workbench.",
         Theme,
         true,
+    ),
+    item(
+        "workbench.iconTheme",
+        "Workbench: File Icon Theme",
+        "Select built-in icons for files in the Explorer, editor tabs and Quick Open.",
+        IconTheme,
+        false,
     ),
     item(
         "files.hotExit",

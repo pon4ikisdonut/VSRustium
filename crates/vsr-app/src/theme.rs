@@ -216,9 +216,47 @@ pub const fn color32_to_rgb(c: Color32) -> [u8; 3] {
     [c.r(), c.g(), c.b()]
 }
 
+/// Only built-in IDs are supported. A null preference disables file icons.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum FileIconTheme {
+    #[default]
+    Seti,
+    Minimal,
+    Hidden,
+}
+
+impl FileIconTheme {
+    pub(crate) const ALL: [Self; 3] = [Self::Seti, Self::Minimal, Self::Hidden];
+
+    pub(crate) fn from_id(id: Option<&str>) -> Option<Self> {
+        Self::ALL.into_iter().find(|theme| theme.id() == id)
+    }
+
+    pub(crate) fn id(self) -> Option<&'static str> {
+        match self {
+            Self::Seti => Some("vs-seti"),
+            Self::Minimal => Some("vsrustium-minimal"),
+            Self::Hidden => None,
+        }
+    }
+
+    pub(crate) fn label(self) -> &'static str {
+        match self {
+            Self::Seti => "Seti (Visual Studio Code)",
+            Self::Minimal => "Minimal (Monochrome)",
+            Self::Hidden => "None",
+        }
+    }
+
+    pub(crate) fn visible(self) -> bool {
+        self != Self::Hidden
+    }
+}
+
 /// Pre-parsed `Color32` cache for a [`ColorTheme`] so rendering does zero hex parsing per frame.
 #[derive(Debug, Clone)]
 pub struct ThemePalette {
+    pub(crate) file_icons: FileIconTheme,
     pub id: String,
     pub name: String,
     pub kind: ThemeKind,
@@ -363,6 +401,14 @@ pub struct ThemePalette {
 }
 
 impl ThemePalette {
+    pub(crate) fn for_settings(theme: &ColorTheme, settings: &vsr_config::Settings) -> Self {
+        Self {
+            file_icons: FileIconTheme::from_id(settings.workbench_icon_theme.as_deref())
+                .unwrap_or_default(),
+            ..Self::from_theme(theme)
+        }
+    }
+
     /// Builds a cached palette from a [`ColorTheme`].
     pub fn from_theme(theme: &ColorTheme) -> Self {
         let c = &theme.colors;
@@ -401,6 +447,7 @@ impl ThemePalette {
         }
 
         Self {
+            file_icons: FileIconTheme::default(),
             id: theme.id.clone(),
             name: theme.name.clone(),
             kind: theme.kind,

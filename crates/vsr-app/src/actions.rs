@@ -281,6 +281,9 @@ pub fn execute_command(state: &mut VsrAppState, ctx: &Context, command_id: &str)
                 }
             }
         }
+        "workbench.action.selectIconTheme" => {
+            open_overlay(state, Overlay::IconThemePicker);
+        }
         "workbench.action.selectTheme" => {
             open_overlay(state, Overlay::ThemePicker);
         }

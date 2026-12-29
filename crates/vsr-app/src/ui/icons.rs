@@ -1,4 +1,5 @@
 //! Built-in VS Code Codicons and Seti file icons. See assets/NOTICE.md.
+use crate::theme::FileIconTheme;
 use egui::{Align2, Color32, FontFamily, FontId, Painter, Pos2};
 use std::path::Path;
 use std::sync::LazyLock;
@@ -43,6 +44,43 @@ fn file_glyph(name: &str) -> Option<(char, u32, u32)> {
     None
 }
 
+fn minimal_glyph(path: &Path) -> char {
+    use vsr_core::LanguageId;
+    match LanguageId::from_path(path) {
+        LanguageId::Markdown => '\u{eb1d}',
+        LanguageId::PlainText => {
+            let ext = path.extension().and_then(|e| e.to_str()).unwrap_or_default();
+            match ext.to_ascii_lowercase().as_str() {
+                "svg" | "png" | "jpg" | "jpeg" | "webp" | "gif" | "ico" | "mp3" | "mp4" => {
+                    '\u{eaea}'
+                }
+                "zip" | "tar" | "gz" | "7z" | "xz" => '\u{eaef}',
+                "pdf" => '\u{eaeb}',
+                "txt" | "log" => '\u{ec5e}',
+                _ => '\u{ea7b}',
+            }
+        }
+        _ => '\u{eae9}',
+    }
+}
+
+impl FileIconTheme {
+    pub(crate) fn paint(
+        self,
+        painter: &Painter,
+        center: Pos2,
+        path: &Path,
+        size: f32,
+        color: Color32,
+    ) {
+        match self {
+            Self::Seti => file_icon(painter, center, path, size, color),
+            Self::Minimal => codicon(painter, center, minimal_glyph(path), size, color),
+            Self::Hidden => {}
+        }
+    }
+}
+
 pub fn file_icon(painter: &Painter, center: Pos2, path: &Path, size: f32, color: Color32) {
     let icon = path.file_name().and_then(|n| n.to_str()).and_then(file_glyph);
     let (ch, fg) = if let Some((ch, dark, light)) = icon {
@@ -61,6 +99,44 @@ pub fn draw_chevron(p: &Painter, center: Pos2, size: f32, expanded: bool, color:
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn file_icon_theme_minimal_uses_embedded_codicons_and_hidden_paints_nothing() {
+        let ctx = egui::Context::default();
+        crate::fonts::install_fonts(&ctx, None);
+        let files = ["例.RS", "README.md", "art.SVG", "a.tar.gz", "doc.PDF", "app.log", "unknown"];
+        let fg = Color32::from_rgb(12, 34, 56);
+        let output = ctx.run(egui::RawInput::default(), |ctx| {
+            let painter = ctx.layer_painter(egui::LayerId::background());
+            for (index, name) in files.iter().enumerate() {
+                let path = Path::new(name);
+                let center = egui::pos2(16. + index as f32 * 24., 16.);
+                FileIconTheme::Minimal.paint(&painter, center, path, 16., fg);
+                FileIconTheme::Hidden.paint(&painter, center, path, 16., fg);
+            }
+            ctx.fonts(|fonts| {
+                for file in files {
+                    assert!(fonts.has_glyph(&codicon_font(16.), minimal_glyph(Path::new(file))));
+                }
+            });
+        });
+        let mut glyphs = std::collections::BTreeSet::new();
+        for shape in output.shapes {
+            if let egui::Shape::Text(text) = shape.shape {
+                let format = &text.galley.job.sections[0].format;
+                assert_eq!(format.font_id.family, CODICON.clone());
+                let color =
+                    text.override_text_color.unwrap_or(if format.color == Color32::PLACEHOLDER {
+                        text.fallback_color
+                    } else {
+                        format.color
+                    });
+                assert_eq!(color, fg);
+                assert!(glyphs.insert(text.galley.text().to_owned()));
+            }
+        }
+        assert_eq!(glyphs.len(), files.len());
+    }
+
     #[test]
     fn exact_names_take_precedence_and_icon_fonts_contain_their_glyphs() {
         assert_eq!(file_glyph("README.md"), seti::named("readme.md"));

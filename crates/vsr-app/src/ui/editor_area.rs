@@ -271,10 +271,27 @@ fn show_tab_bar(state: &mut VsrAppState, ui: &mut Ui, can_drag: bool) {
         .iter()
         .map(|tab| painter.layout_no_wrap(tab.title(), FontId::proportional(13.0), p.foreground))
         .collect();
+    let title_inset = |tab: &EditorTab, pinned: bool| {
+        if p.file_icons.visible()
+            || pinned
+            || matches!(
+                tab.content,
+                TabContent::Welcome | TabContent::Settings | TabContent::Shortcuts
+            )
+        {
+            31.0
+        } else {
+            11.0
+        }
+    };
     let widths = shrink_tab_widths(
         titles
             .iter()
-            .map(|title| (title.size().x.ceil() + 62.0).clamp(MIN_TAB_WIDTH, MAX_TAB_WIDTH))
+            .zip(&state.tabs)
+            .map(|(title, tab)| {
+                (title.size().x.ceil() + 31.0 + title_inset(tab, state.tab_pinned(tab.id)))
+                    .clamp(MIN_TAB_WIDTH, MAX_TAB_WIDTH)
+            })
             .collect(),
         strip.width(),
     );
@@ -284,12 +301,16 @@ fn show_tab_bar(state: &mut VsrAppState, ui: &mut Ui, can_drag: bool) {
     let active_position = state
         .active_tab
         .and_then(|id| state.tabs.iter().position(|tab| tab.id == id).map(|idx| (id, idx)));
-    let (mut offset, last_active, last_width) =
-        ui.data(|d| d.get_temp::<(f32, Option<(u64, usize)>, f32)>(scroll_id).unwrap_or_default());
+    let (mut offset, last_active, last_width, had_icons) = ui.data(|d| {
+        d.get_temp::<(f32, Option<(u64, usize)>, f32, bool)>(scroll_id).unwrap_or_default()
+    });
     let (pointer, released) =
         ui.input(|i| (i.pointer.interact_pos(), i.pointer.primary_released()));
     if strip.width() > 0.0 && total > strip.width() {
-        if active_position != last_active || last_width != strip.width() {
+        if active_position != last_active
+            || last_width != strip.width()
+            || had_icons != p.file_icons.visible()
+        {
             if let Some((_, idx)) = active_position {
                 let left: f32 = widths[..idx].iter().sum();
                 offset = offset.max(left + widths[idx] - strip.width()).min(left);
@@ -301,7 +322,9 @@ fn show_tab_bar(state: &mut VsrAppState, ui: &mut Ui, can_drag: bool) {
         }
     }
     offset = offset.clamp(0.0, (total - strip.width()).max(0.0));
-    ui.data_mut(|d| d.insert_temp(scroll_id, (offset, active_position, strip.width())));
+    ui.data_mut(|d| {
+        d.insert_temp(scroll_id, (offset, active_position, strip.width(), p.file_icons.visible()))
+    });
 
     let mut x = strip.left() - offset.round();
     let painter = painter.with_clip_rect(strip);
@@ -355,7 +378,7 @@ fn show_tab_bar(state: &mut VsrAppState, ui: &mut Ui, can_drag: bool) {
             TabContent::Welcome => icons::codicon(&painter, icon, '\u{ec29}', 16.0, p.info_fg),
             TabContent::Shortcuts => icons::codicon(&painter, icon, '\u{ea65}', 16.0, fg),
             TabContent::Settings => icons::codicon(&painter, icon, '\u{eb51}', 16.0, fg),
-            _ => icons::file_icon(
+            _ => p.file_icons.paint(
                 &painter,
                 icon,
                 tab.file_path().unwrap_or_else(|| Path::new("")),
@@ -364,7 +387,7 @@ fn show_tab_bar(state: &mut VsrAppState, ui: &mut Ui, can_drag: bool) {
             ),
         }
         let text_rect = Rect::from_min_max(
-            rect.left_top() + vec2(31.0, 0.0),
+            rect.left_top() + vec2(title_inset(tab, pinned), 0.0),
             pos2(close.left() - 3.0, rect.bottom()),
         );
         let origin = pos2(text_rect.left(), y - title.size().y * 0.5);
@@ -488,7 +511,8 @@ fn breadcrumbs(state: &mut VsrAppState, ui: &mut Ui, index: usize) {
     {
         return;
     }
-    let icons = extra.get("breadcrumbs.icons").and_then(serde_json::Value::as_bool) != Some(false);
+    let icons = state.palette.file_icons.visible()
+        && extra.get("breadcrumbs.icons").and_then(serde_json::Value::as_bool) != Some(false);
     let p = &state.palette;
     let bar = strip(ui, 22.0);
     let painter = ui.painter_at(bar);
@@ -536,7 +560,7 @@ fn breadcrumbs(state: &mut VsrAppState, ui: &mut Ui, index: usize) {
         let fg = if resp.hovered() { p.foreground } else { p.breadcrumb_fg };
         let leaf = part == path;
         let text_x = if leaf && icons {
-            icons::file_icon(&painter, pos2(x + 8.0, y), path, 16.0, fg);
+            p.file_icons.paint(&painter, pos2(x + 8.0, y), path, 16.0, fg);
             x + 20.0
         } else if leaf {
             x

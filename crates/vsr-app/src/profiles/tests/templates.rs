@@ -23,6 +23,7 @@ fn copied_user_preferences_and_shortcuts_work_in_an_independent_window() -> Resu
         // private information
         "editor.tabSize": 2, "editor.fontSize": 17.5, "editor.wordWrap": "on",
         "workbench.colorTheme": "Default Dark+", "window.zoomLevel": 1.5,
+        "workbench.iconTheme": "vsrustium-minimal",
         "workbench.tree.enableStickyScroll": false, "terminal.integrated.shell": "/private/bin",
         "editor.fontFamily": "private", "files.hotExit": "off", "files.autoSave": "afterDelay",
         "update.mode": "none", "editor.formatOnSave": true, "extension.token": "private",
@@ -53,7 +54,7 @@ fn copied_user_preferences_and_shortcuts_work_in_an_independent_window() -> Resu
     assert_eq!(dest.profile_name(), copy.name);
     let text = fs::read_to_string(dest.settings_path())?;
     let settings = vsr_config::parse_jsonc_value(&text)?;
-    assert_eq!(settings.as_object().unwrap().len(), 16);
+    assert_eq!(settings.as_object().unwrap().len(), 17);
     assert_eq!(settings["editor.tabSize"], 2);
     assert_eq!(settings["editor.wordWrap"], "on");
     assert_eq!(settings["window.zoomLevel"], 1.5);
@@ -68,6 +69,7 @@ fn copied_user_preferences_and_shortcuts_work_in_an_independent_window() -> Resu
     assert_eq!(vsr_config::parse_jsonc_value(&rules)?.as_array().unwrap().len(), 3);
     let state = VsrAppState::new_with_paths(None, crate::LogBuffer::default(), dest.clone())?;
     assert_eq!(state.settings.workbench_color_theme, "Default Dark+");
+    assert_eq!(state.palette.file_icons, crate::theme::FileIconTheme::Minimal);
     assert_eq!(state.settings.editor_font_size, 17.5);
     assert!(state.settings.terminal_integrated_shell.is_none());
     let ctrl = |s: &str| KeyEventSpec::new(Keys { ctrl: true, ..Keys::default() }, s);
@@ -95,7 +97,7 @@ fn categories_only_read_selected_files_and_custom_themes_stay_private() -> Resul
     let paths = base(dir.path())?;
     fs::write(
         paths.settings_path(),
-        r#"{"editor.tabSize":7,"workbench.colorTheme":"private","window.zoomLevel":2}"#,
+        r#"{"editor.tabSize":7,"workbench.colorTheme":"private","workbench.iconTheme":"private","window.zoomLevel":2}"#,
     )?;
     fs::write(paths.keybindings_path(), "invalid")?;
     for (name, parts, count) in [
@@ -110,6 +112,7 @@ fn categories_only_read_selected_files_and_custom_themes_stay_private() -> Resul
         assert_eq!(saved.get("editor.tabSize").is_some(), parts.editor);
         assert_eq!(saved.get("window.zoomLevel").is_some(), parts.appearance);
         assert!(saved.get("workbench.colorTheme").is_none());
+        assert!(saved.get("workbench.iconTheme").is_none());
         assert!(!dest.keybindings_path().exists());
     }
     fs::write(paths.settings_path(), "invalid")?;

@@ -233,6 +233,7 @@ pub fn builtin_commands() -> Vec<CommandDescriptor> {
             Some("Preferences"),
             None
         ),
+        cmd!("workbench.action.selectIconTheme", "File Icon Theme", Some("Preferences"), None),
         cmd!(
             "workbench.action.selectTheme",
             "Color Theme",

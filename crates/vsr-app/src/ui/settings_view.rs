@@ -11,7 +11,11 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use vsr_config::builtin_themes;
 
-use crate::{state::VsrAppState, theme::ThemePalette, ui::icons::codicon};
+use crate::{
+    state::VsrAppState,
+    theme::{FileIconTheme, ThemePalette},
+    ui::icons::codicon,
+};
 use catalog::{Kind, Setting, GROUPS, SETTINGS};
 use document::Document;
 
@@ -723,15 +727,20 @@ fn control(
                 });
             }
         }
-        Kind::Theme | Kind::Choice(_) => {
-            let selected = value.as_str().unwrap_or(match s.key {
-                "window.restoreWindows" => "none",
-                "update.mode" => "default",
-                "files.hotExit" => "onExit",
-                "editor.inlayHints.enabled" if value.as_bool() == Some(false) => "off",
-                "breadcrumbs.filePath" | "editor.inlayHints.enabled" => "on",
-                _ => "welcomePage",
-            });
+        Kind::Theme | Kind::IconTheme | Kind::Choice(_) => {
+            let icon_theme = FileIconTheme::from_id(value.as_str());
+            let selected = if matches!(s.kind, Kind::IconTheme) {
+                icon_theme.map_or("Seti (unknown theme)", FileIconTheme::label)
+            } else {
+                value.as_str().unwrap_or(match s.key {
+                    "window.restoreWindows" => "none",
+                    "update.mode" => "default",
+                    "files.hotExit" => "onExit",
+                    "editor.inlayHints.enabled" if value.as_bool() == Some(false) => "off",
+                    "breadcrumbs.filePath" | "editor.inlayHints.enabled" => "on",
+                    _ => "welcomePage",
+                })
+            };
             let color = p.input_fg;
             egui::ComboBox::from_id_salt(s.key)
                 .selected_text(RichText::new(selected).size(13.).color(color))
@@ -741,6 +750,17 @@ fn control(
                     codicon(ui.painter(), rect.center(), '\u{eab4}', 16., color)
                 })
                 .show_ui(ui, |ui| {
+                    if matches!(s.kind, Kind::IconTheme) {
+                        for theme in FileIconTheme::ALL {
+                            if ui
+                                .selectable_label(icon_theme == Some(theme), theme.label())
+                                .clicked()
+                            {
+                                change = Some(Value::from(theme.id()));
+                            }
+                        }
+                        return;
+                    }
                     let mut option = |name: &str| {
                         if ui.selectable_label(selected == name, name).clicked() {
                             change = Some(name.into());
@@ -781,6 +801,58 @@ pub(crate) fn save_theme(
             doc = local;
         }
     }
+    save_appearance(&scopes, ctx, doc, key, name.into())
+}
+
+/// The picker always targets the active profile. A repository cannot redirect
+/// the write to a workspace file by setting its own icon theme.
+pub(crate) fn save_icon_theme(
+    state: &mut VsrAppState,
+    ctx: &egui::Context,
+    theme: FileIconTheme,
+) -> anyhow::Result<()> {
+    let scopes = Scopes::for_state(state);
+    let canonical = scopes.user.canonicalize().unwrap_or_else(|_| scopes.user.clone());
+    anyhow::ensure!(
+        !state.tabs.iter().any(|tab| tab.is_dirty()
+            && tab.file_path().is_some_and(|p| p == scopes.user || p == canonical)),
+        "Save your settings draft first"
+    );
+    let doc = scopes.open(&scopes.user);
+    if !vsr_config::strip_jsonc(&doc.source).trim().is_empty() {
+        crate::jsonc::member_range(&doc.source, "workbench.iconTheme")?;
+    }
+    save_appearance(&scopes, ctx, doc, "workbench.iconTheme", theme.id().into())?;
+    // Resolve only the file icon setting. Do not reload color themes, reset
+    // per-editor indentation or change other live preferences from disk.
+    let workspace = scopes.workspace.as_ref().map(|path| scopes.open(path));
+    let local = workspace
+        .as_ref()
+        .filter(|doc| doc.error.is_none())
+        .and_then(|doc| doc.overrides.get("workbench.iconTheme"));
+    let effective = match local {
+        Some(value) => value.as_str(),
+        None => theme.id(),
+    };
+    state.settings.workbench_icon_theme = effective.map(str::to_owned);
+    state.palette.file_icons = FileIconTheme::from_id(effective).unwrap_or_default();
+    state.reload_clean_buffer(&canonical);
+    if effective != theme.id() {
+        state.toast(
+            vsr_core::NotificationLevel::Info,
+            "File icon theme saved in User settings. Workspace settings override this choice.",
+        );
+    }
+    Ok(())
+}
+
+fn save_appearance(
+    scopes: &Scopes<'_>,
+    ctx: &egui::Context,
+    mut doc: Document,
+    key: &str,
+    value: Value,
+) -> anyhow::Result<()> {
     anyhow::ensure!(doc.error.is_none(), "Resolve errors in {} first", doc.path.display());
     let id = scopes.id();
     let page = ctx.data(|d| d.get_temp::<Page>(id));
@@ -791,7 +863,7 @@ pub(crate) fn save_theme(
             "Save your settings draft first"
         );
     }
-    let text = doc.edit(key, Some(Value::String(name.into())))?;
+    let text = doc.edit(key, Some(value))?;
     doc.save(&scopes.user, text)?;
     if let Some(mut page) = page {
         if !page.doc.dirty() && scopes.allows(&page.doc.path) {

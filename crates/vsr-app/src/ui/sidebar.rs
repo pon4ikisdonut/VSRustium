@@ -538,9 +538,11 @@ fn explorer_tree(
                     p.side_bar_fg,
                 );
                 x + 10.0
-            } else {
-                icons::file_icon(painter, pos2(x + 16.0, cy), &row.path, 16.0, p.side_bar_fg);
+            } else if p.file_icons.visible() {
+                p.file_icons.paint(painter, pos2(x + 16.0, cy), &row.path, 16.0, p.side_bar_fg);
                 x + 28.0
+            } else {
+                x + 10.0
             };
 
             let git = state.git.badge(&row.path, row.is_dir);
