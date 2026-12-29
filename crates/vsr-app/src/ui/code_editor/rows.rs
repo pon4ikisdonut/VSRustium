@@ -6,7 +6,7 @@ use egui::{Id, Rect, Ui};
 use vsr_editor::{EditorDocument, FoldRange, TextBuffer};
 use vsr_syntax::SyntaxHighlighter;
 
-use super::{cached_scan, sticky};
+use super::{folding, sticky};
 use crate::folder_settings::Options;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -94,13 +94,9 @@ impl View {
         geometry: Geometry,
         previous_top: usize,
     ) -> Self {
-        let version = Id::new((doc.id, doc.version, doc.language));
         let folds =
             if ui.rect_contains_pointer(geometry.gutter_rect()) || !doc.folded_lines.is_empty() {
-                let lang = doc.language;
-                cached_scan(ui, runtime, pane.with("folds"), version, &doc.buffer, move |buffer| {
-                    vsr_editor::compute_folding_ranges(buffer, lang)
-                })
+                folding::ranges(ui, runtime, pane, doc)
             } else {
                 None
             };
@@ -396,6 +392,28 @@ mod tests {
 
     fn document(source: &str) -> EditorDocument {
         EditorDocument::from_text(DocumentId(1), None, LanguageId::Rust, source)
+    }
+
+    #[test]
+    fn folding_commands_project_only_visible_rows_and_keep_the_caret_visible() {
+        use super::super::commands::Action;
+        let mut doc = document("one {\r\n  two {\r\n    🦀\r\n  }\r\n}\r\nlast");
+        let folds = doc.folding_ranges();
+        let visible = |doc: &EditorDocument| {
+            let rows = project(doc, &folds, 20, usize::MAX, 4, 0);
+            assert!(rows.iter().any(|r| r.line == doc.cursor_position().line));
+            rows.into_iter().map(|r| r.line).collect::<Vec<_>>()
+        };
+        doc.set_cursor_position(vsr_core::Position::new(2, 5));
+        folding::change(&mut doc, Action::Fold, &folds).unwrap();
+        assert_eq!(visible(&doc), [0, 1, 4, 5]);
+        folding::change(&mut doc, Action::FoldAll, &folds).unwrap();
+        assert_eq!(visible(&doc), [0, 5]);
+        folding::change(&mut doc, Action::Unfold, &folds).unwrap();
+        assert_eq!(visible(&doc), [0, 1, 4, 5]);
+        doc.set_cursor_position(vsr_core::Position::new(1, 2));
+        folding::change(&mut doc, Action::Unfold, &folds).unwrap();
+        assert_eq!(visible(&doc), [0, 1, 2, 3, 4, 5]);
     }
 
     #[test]

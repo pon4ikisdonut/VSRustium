@@ -2,8 +2,10 @@
 //!
 //! Draws only visible lines for constant-time frame cost even on 100k+ line files.
 
-pub(crate) mod bracket;
+mod bracket;
 mod clipboard;
+pub(crate) mod commands;
+mod folding;
 pub(crate) use clipboard::forget_line_copy;
 mod find;
 mod inlay;
@@ -297,7 +299,7 @@ pub fn show(state: &mut VsrAppState, ui: &mut Ui, tab_idx: usize, is_primary: bo
     let (doc_id, doc_ver, doc_lang) = (doc.id, doc.version, doc.language);
 
     if is_primary {
-        bracket::apply(state, ui, pane, tab_idx, has_focus, geometry.page_rows());
+        commands::apply(state, ui, pane, tab_idx, has_focus, geometry.page_rows());
     }
 
     // Mouse wheel scroll inside editor
@@ -394,8 +396,12 @@ pub fn show(state: &mut VsrAppState, ui: &mut Ui, tab_idx: usize, is_primary: bo
                 wrapped_before = Some(rows::WrappedOrigin::capture(ui, pane, doc, geometry));
             }
         }
+        let before = state.active_doc().map(|doc| (doc.version, doc.primary_cursor()));
         handle_keyboard_input(state, ui, &ctx, tab_idx, geometry.page_rows());
         if let Some(TabContent::Editor(doc)) = state.tabs.get_mut(tab_idx).map(|t| &mut t.content) {
+            if before != Some((doc.version, doc.primary_cursor())) {
+                rows::request_unfold(ui, pane, doc);
+            }
             if matches!(resource.editor_word_wrap, WordWrap::Off) {
                 reveal_column(doc, editor_rect.width() - gutter_w - 12., char_width, tab_size);
             } else {
@@ -1644,8 +1650,12 @@ fn handle_pointer_interaction(
         let Some(row) = row.filter(|_| primary_clicked) else { return };
         ui.data_mut(|data| data.remove::<egui::Id>(click_id));
         if pos.x >= editor_rect.left() + gutter_w - 16.0 {
-            if row.start == 0 && view.fold_end(row.line).is_some() {
-                doc.toggle_fold(row.line);
+            if let Some(end) = view.fold_end(row.line).filter(|_| row.start == 0) {
+                if !doc.folded_lines.remove(&row.line) {
+                    if let Err(message) = folding::collapse(doc, row.line, end) {
+                        state.toast(vsr_core::NotificationLevel::Info, message);
+                    }
+                }
             }
         } else {
             doc.toggle_breakpoint(row.line);
@@ -2391,6 +2401,34 @@ mod input_tests {
         assert_eq!(state.debug.breakpoints.draft.as_ref().unwrap().line, 4);
         assert!(state.active_doc().unwrap().breakpoints.is_empty());
         assert_eq!(state.active_view, crate::state::ActivityView::Debug);
+    }
+
+    #[test]
+    fn folding_gutter_click_relocates_only_a_hidden_empty_caret() {
+        let (ctx, mut state) = editor();
+        state.settings.editor_font_size = 14.;
+        state.settings.editor_sticky_scroll_enabled = false;
+        state.settings.editor_line_numbers = LineNumbers::Off;
+        let doc = state.active_doc_mut().unwrap();
+        doc.language = LanguageId::Rust;
+        doc.replace_all_text("fn a() {\r\n    body();\r\n}\r\nlast");
+        doc.set_cursor_position(vsr_core::Position::new(1, 5));
+        let revision = doc.version;
+        let header = pos2(40., 17.);
+        click(&ctx, &mut state, header);
+        let doc = state.active_doc().unwrap();
+        assert!(doc.folded_lines.contains(&0));
+        assert_eq!(doc.cursor_position(), vsr_core::Position::new(0, 0));
+        click(&ctx, &mut state, header);
+        let doc = state.active_doc_mut().unwrap();
+        assert!(doc.folded_lines.is_empty());
+        doc.set_selection(vsr_core::Position::new(1, 5), vsr_core::Position::new(1, 4));
+        let cursor = doc.primary_cursor();
+        click(&ctx, &mut state, header);
+        let doc = state.active_doc().unwrap();
+        assert!(doc.folded_lines.is_empty());
+        assert_eq!(doc.primary_cursor(), cursor);
+        assert_eq!(doc.version, revision);
     }
 
     #[test]

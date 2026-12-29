@@ -8,6 +8,7 @@ use crate::ui::editor_area;
 
 mod bracket;
 mod find_files;
+mod folding;
 mod navigation;
 
 fn key_event(key: Key, pressed: bool) -> Event {

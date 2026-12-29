@@ -2,11 +2,9 @@
 
 use std::sync::Arc;
 
-use egui::{Context, Event, Id, Ui};
+use egui::{Id, Ui};
 use vsr_core::{DocumentId, LanguageId};
-use vsr_editor::{BracketMatch, Cursor, EditorDocument};
-
-use crate::state::{TabContent, VsrAppState};
+use vsr_editor::{BracketMatch, EditorDocument};
 
 fn version(doc: &EditorDocument) -> (DocumentId, u64, LanguageId) {
     (doc.id, doc.version, doc.language)
@@ -29,77 +27,12 @@ pub(super) fn pair(
     )
 }
 
-#[derive(Clone, Copy)]
-struct Request {
-    version: (DocumentId, u64, LanguageId),
-    cursor: Cursor,
-    select: bool,
-    pass: u64,
-}
-
-fn slot() -> Id {
-    Id::new("editor-bracket-navigation")
-}
-
-pub(crate) fn request(state: &VsrAppState, ctx: &Context, select: bool) {
-    let Some(doc) = state.active_doc() else { return };
-    // The pair cache covers only the primary caret. Keep multicursor edits intact.
-    let [cursor] = doc.cursors.as_slice() else { return };
-    let request =
-        Request { version: version(doc), cursor: *cursor, select, pass: ctx.cumulative_pass_nr() };
-    ctx.data_mut(|d| d.insert_temp(slot(), Some(request)));
-    ctx.request_repaint();
-}
-
-pub(super) fn apply(
-    state: &mut VsrAppState,
-    ui: &Ui,
-    pane: Id,
-    tab: usize,
-    focused: bool,
-    rows: usize,
-) {
-    let Some(mut req) = ui.data_mut(|d| d.remove_temp::<Option<Request>>(slot())).flatten() else {
-        return;
-    };
-    let pass = ui.ctx().cumulative_pass_nr();
-    let TabContent::Editor(doc) = &mut state.tabs[tab].content else { return };
-    // The palette submits after paint. A background scan may take more passes,
-    // but only while this exact editor and caret remain active, uninterrupted.
-    if !focused
-        || req.version != version(doc)
-        || doc.cursors.as_slice() != [req.cursor]
-        || pass.saturating_sub(req.pass) > 1
-        || ui.input(|i| {
-            !i.focused
-                || (pass != req.pass
-                    && i.events.iter().any(|e| {
-                        matches!(
-                            e,
-                            Event::Key { pressed: true, .. }
-                                | Event::PointerButton { pressed: true, .. }
-                                | Event::Text(_)
-                                | Event::Paste(_)
-                                | Event::Cut
-                                | Event::Ime(_)
-                                | Event::MouseWheel { .. }
-                        )
-                    }))
-        })
-    {
-        return;
-    }
-    let Some(result) = pair(ui, &state.runtime, pane, doc) else {
-        req.pass = pass;
-        ui.data_mut(|d| d.insert_temp(slot(), Some(req)));
-        return; // cached_scan requests a repaint when ready.
-    };
-    let Some(pair) = *result else { return };
+pub(super) fn navigate(doc: &mut EditorDocument, pair: BracketMatch, select: bool, rows: usize) {
     // A bracket under the caret takes precedence over one just before it,
     // including the closing bracket in an empty pair.
-    let reverse = req.cursor.head >= pair.close_char;
+    let reverse = doc.primary_cursor().head >= pair.close_char;
     let old_line = doc.cursor_position().line;
-    if req.select {
+    if select {
         let end = doc.buffer.char_to_pos(pair.close_char + 1);
         if reverse {
             doc.set_selection(end, pair.open_pos);
@@ -113,14 +46,15 @@ pub(super) fn apply(
     if old_line != target.line {
         doc.scroll.first_visible_line = target.line.saturating_sub(rows / 2);
     }
-    state.reveal_target = Some((doc.id, doc.version, target));
-    state.cursor_blink_epoch = std::time::Instant::now();
-    state.completion_popup.open = false;
-    state.invalidate_snippet_session();
 }
 
 #[test]
 fn pending_large_pair_only_moves_the_unchanged_focused_caret() -> anyhow::Result<()> {
+    use super::commands::{apply, request};
+    use crate::state::VsrAppState;
+    use egui::Context;
+    use vsr_editor::Cursor;
+
     let dir = tempfile::tempdir()?;
     let root = dir.path();
     let paths = vsr_core::AppPaths::from_root_dirs(
@@ -144,7 +78,7 @@ fn pending_large_pair_only_moves_the_unchanged_focused_caret() -> anyhow::Result
     let pending = Arc::new(std::sync::OnceLock::new());
     let key = Id::new(version(doc)).with(0usize);
     ctx.data_mut(|d| d.insert_temp(pane.with("brackets"), (key, pending.clone())));
-    request(&state, &ctx, false);
+    request(&mut state, &ctx, "editor.action.jumpToBracket");
     paint(&mut state, true);
     assert_eq!(state.active_doc().unwrap().primary_cursor(), Cursor::collapsed(0));
     pending.set(Arc::new(state.active_doc().unwrap().matching_bracket())).unwrap();
@@ -152,11 +86,11 @@ fn pending_large_pair_only_moves_the_unchanged_focused_caret() -> anyhow::Result
     paint(&mut state, true);
     assert_eq!(state.active_doc().unwrap().primary_cursor(), Cursor::collapsed(2));
     state.active_doc_mut().unwrap().cursors[0] = Cursor::collapsed(0);
-    request(&state, &ctx, false);
+    request(&mut state, &ctx, "editor.action.jumpToBracket");
     paint(&mut state, false);
     paint(&mut state, true);
     assert_eq!(state.active_doc().unwrap().primary_cursor(), Cursor::collapsed(0));
-    request(&state, &ctx, false);
+    request(&mut state, &ctx, "editor.action.jumpToBracket");
     paint(&mut state, true);
     assert_eq!(state.active_doc().unwrap().primary_cursor(), Cursor::collapsed(1));
     Ok(())

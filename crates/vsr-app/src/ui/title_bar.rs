@@ -133,6 +133,16 @@ const MENUS: &[(&str, Key, &[Item])] = &[
             Separator,
             Submenu("Appearance", APPEARANCE),
             Submenu(
+                "Folding",
+                &[
+                    Command("Fold", "editor.fold", "Ctrl+Shift+["),
+                    Command("Unfold", "editor.unfold", "Ctrl+Shift+]"),
+                    Separator,
+                    Command("Fold All", "editor.foldAll", "Ctrl+K Ctrl+0"),
+                    Command("Unfold All", "editor.unfoldAll", "Ctrl+K Ctrl+J"),
+                ],
+            ),
+            Submenu(
                 "Editor Layout",
                 &[
                     Command("Split Right", SPLIT, "Ctrl+\\"),
@@ -642,6 +652,10 @@ fn show_items(ui: &mut Ui, state: &VsrAppState, items: &[Item], pending: &mut Pe
                     | "workbench.action.debug.stepOut" => paused,
                     "workbench.action.files.save"
                     | "workbench.action.files.saveAs"
+                    | "editor.fold"
+                    | "editor.unfold"
+                    | "editor.foldAll"
+                    | "editor.unfoldAll"
                     | "editor.debug.action.toggleBreakpoint"
                     | "undo"
                     | "redo"

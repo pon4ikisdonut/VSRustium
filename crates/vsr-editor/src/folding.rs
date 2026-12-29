@@ -55,7 +55,9 @@ pub fn compute_folding_ranges(buffer: &TextBuffer, language: LanguageId) -> Vec<
 
 fn compute_brace_folds(buffer: &TextBuffer, out: &mut Vec<FoldRange>) {
     let total_lines = buffer.len_lines();
-    let mut stack: Vec<(char, usize)> = Vec::new();
+    let mut stack = Vec::new();
+    // A long run of stray closers must not repeatedly scan a deep prefix.
+    let mut counts = [0usize; 2];
     let mut in_block_comment_start: Option<usize> = None;
 
     for line_idx in 0..total_lines {
@@ -103,12 +105,23 @@ fn compute_brace_folds(buffer: &TextBuffer, out: &mut Vec<FoldRange>) {
             }
 
             match ch {
-                '{' | '[' => stack.push((ch, line_idx)),
+                '{' | '[' => {
+                    let kind = usize::from(ch == '[');
+                    stack.push((kind, line_idx));
+                    counts[kind] += 1;
+                }
                 '}' | ']' => {
-                    let want = if ch == '}' { '{' } else { '[' };
-                    if let Some(pos) = stack.iter().rposition(|&(c, _)| c == want) {
-                        let (_, start_line) = stack.remove(pos);
-                        stack.truncate(pos);
+                    let want = usize::from(ch == ']');
+                    if counts[want] == 0 {
+                        continue;
+                    }
+                    // Retain the gutter's recovery rule: discard any intervening
+                    // opens through the nearest opener of this kind.
+                    while let Some((kind, start_line)) = stack.pop() {
+                        counts[kind] -= 1;
+                        if kind != want {
+                            continue;
+                        }
                         if line_idx > start_line {
                             out.push(FoldRange {
                                 start_line,
@@ -116,6 +129,7 @@ fn compute_brace_folds(buffer: &TextBuffer, out: &mut Vec<FoldRange>) {
                                 kind: FoldKind::Block,
                             });
                         }
+                        break;
                     }
                 }
                 _ => {}
@@ -189,4 +203,15 @@ fn leading_visual_indent(line: &str) -> usize {
         }
     }
     count
+}
+
+#[test]
+fn folding_stray_closers_and_crossed_delimiters_preserve_gutter_recovery() {
+    let text = format!("{}\n{}\n]\n{{\n[\n}}\n]\n", "[".repeat(16_384), "}".repeat(16_384));
+    let buffer = TextBuffer::from_text(&text);
+    let folds = compute_folding_ranges(&buffer, LanguageId::Rust);
+    // The final ] closes an earlier [ after the crossed opener on line 4
+    // was discarded. Equal header lines retain only their widest fold.
+    let rows: Vec<_> = folds.iter().map(|f| (f.start_line, f.end_line)).collect();
+    assert_eq!(rows, [(0, 6), (3, 5)]);
 }

@@ -346,12 +346,13 @@ pub fn execute_command(state: &mut VsrAppState, ctx: &Context, command_id: &str)
                 doc.delete_lines();
             }
         }
-        "editor.action.jumpToBracket" | "editor.action.selectToBracket" => {
-            crate::ui::code_editor::bracket::request(
-                state,
-                ctx,
-                command_id == "editor.action.selectToBracket",
-            );
+        "editor.action.jumpToBracket"
+        | "editor.action.selectToBracket"
+        | "editor.fold"
+        | "editor.unfold"
+        | "editor.foldAll"
+        | "editor.unfoldAll" => {
+            crate::ui::code_editor::commands::request(state, ctx, command_id);
         }
         "editor.action.selectLine" => {
             if let Some(doc) = state.active_doc_mut() {

@@ -162,6 +162,10 @@ pub fn builtin_commands() -> Vec<CommandDescriptor> {
         ),
         cmd!("workbench.action.gotoLine", "Go to Line/Column...", Some("Go"), Some("Ctrl+G")),
         cmd!("editor.action.jumpToBracket", "Go to Bracket", Some("Go"), Some("Ctrl+Shift+\\")),
+        cmd!("editor.fold", "Fold", Some("View"), Some("Ctrl+Shift+[")),
+        cmd!("editor.unfold", "Unfold", Some("View"), Some("Ctrl+Shift+]")),
+        cmd!("editor.foldAll", "Fold All", Some("View"), Some("Ctrl+K Ctrl+0")),
+        cmd!("editor.unfoldAll", "Unfold All", Some("View"), Some("Ctrl+K Ctrl+J")),
         cmd!(
             "workbench.action.gotoSymbol",
             "Go to Symbol in Editor...",

@@ -232,17 +232,19 @@ impl VsrApp {
                 context =
                     context.with_bool("editorTextFocus", false).with_bool("terminalFocus", false);
             }
-            if context.is_truthy("editorTextFocus") && bracket_shortcut(event) {
+            if let Some(base) =
+                bracket_shortcut(event).filter(|_| context.is_truthy("editorTextFocus"))
+            {
                 // Keep explicit logical-key bindings ahead of a physical fallback.
                 // An explicit Cmd binding also wins over the Ctrl alias on macOS.
-                let mut backslash = key_event_specs(Key::Backslash, modifiers);
+                let mut unshifted = key_event_specs(base, modifiers);
                 if modifiers.mac_cmd && !modifiers.ctrl {
-                    backslash.reverse();
+                    unshifted.reverse();
                 }
-                if key == Key::Backslash {
-                    candidates = backslash;
+                if key == base {
+                    candidates = unshifted;
                 } else {
-                    candidates.extend(backslash);
+                    candidates.extend(unshifted);
                 }
             }
             let pending = self.pending_chords.clone();
@@ -342,11 +344,21 @@ fn find_dispatch(
     for candidate in candidates {
         let sequence = chord_sequence(pending, candidate);
         if let Some(command) = matched_command(matcher, &sequence, context) {
+            if matches!(command.as_str(), "editor.foldAll" | "editor.unfoldAll")
+                && matcher.has_prefix_with_context(&sequence, context)
+            {
+                return Some(Dispatch::Prefix(sequence));
+            }
             // Existing user chords can predate these single-key defaults.
             // On macOS a Cmd+F event may start a binding spelled Ctrl+F.
             if pending.is_empty()
                 && ((candidate.key == "tab" && mru::command(&command))
-                    || (candidate.key == "\\" && command == "editor.action.jumpToBracket")
+                    || matches!(
+                        (candidate.key.as_str(), command.as_str()),
+                        ("\\", "editor.action.jumpToBracket")
+                            | ("[", "editor.fold")
+                            | ("]", "editor.unfold")
+                    )
                     || (candidate.modifiers.alt
                         && matches!(
                             (candidate.key.as_str(), command.as_str()),
@@ -425,13 +437,23 @@ fn key_event_spec(key: Key, modifiers: egui::Modifiers) -> KeyEventSpec {
     )
 }
 
-// Shift+Backslash may arrive as Pipe or another layout's logical key.
-// Never infer a physical backslash from a known different key or AltGr.
-fn bracket_shortcut(event: &Event) -> bool {
-    matches!(event, Event::Key { key, physical_key, pressed: true, modifiers, .. }
-        if (modifiers.ctrl || modifiers.command) && modifiers.shift && !modifiers.alt
-            && (*key == Key::Backslash || *physical_key == Some(Key::Backslash)
-                || (*key == Key::Pipe && physical_key.is_none())))
+// A shifted key may arrive as |, {, } or another layout's logical key.
+// Never infer an ANSI key from a known different physical key or AltGr.
+fn bracket_shortcut(event: &Event) -> Option<Key> {
+    let Event::Key { key, physical_key, pressed: true, modifiers, .. } = *event else {
+        return None;
+    };
+    if (!modifiers.ctrl && !modifiers.command) || !modifiers.shift || modifiers.alt {
+        return None;
+    }
+    match (key, physical_key) {
+        (Key::Backslash | Key::OpenBracket | Key::CloseBracket, _) => Some(key),
+        (_, Some(base @ (Key::Backslash | Key::OpenBracket | Key::CloseBracket))) => Some(base),
+        (Key::Pipe, None) => Some(Key::Backslash),
+        (Key::OpenCurlyBracket, None) => Some(Key::OpenBracket),
+        (Key::CloseCurlyBracket, None) => Some(Key::CloseBracket),
+        _ => None,
+    }
 }
 
 fn key_event_specs(key: Key, modifiers: egui::Modifiers) -> Vec<KeyEventSpec> {
@@ -491,6 +513,7 @@ pub(crate) fn keybinding_key(key: Key) -> String {
         Key::ArrowLeft => "left",
         Key::ArrowRight => "right",
         Key::ArrowUp => "up",
+        Key::Num0 => "0",
         Key::Escape => "esc",
         Key::Space => "space",
         Key::Colon => ":",
