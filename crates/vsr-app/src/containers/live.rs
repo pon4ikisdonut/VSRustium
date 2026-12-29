@@ -89,7 +89,7 @@ impl Drop for Fixture {
 }
 
 async fn check_shell(route: &Route) -> Result<()> {
-    let output = exec(&route.root, Some(route), "/bin/sh")
+    let output = exec(&route.root, Some(route), "/bin/sh")?
         .args([
             "-c",
             r#"test -f /.dockerenv && test "$PWD" = /workspace && cat from-host > from-container"#,
@@ -172,7 +172,7 @@ async fn disposable_docker_project() -> Result<()> {
     ensure!(first == stopped);
     ensure!(first.task_folder().await.is_err(), "Task probe accepted a stopped container");
     ensure!(language.spawn(&session).await.is_err(), "LSP accepted a stopped container");
-    let disconnected = exec(&first.root, Some(&first), "/bin/sh")
+    let disconnected = exec(&first.root, Some(&first), "/bin/sh")?
         .args(["-c", "exit 0"])
         .stdin(Stdio::null())
         .output()

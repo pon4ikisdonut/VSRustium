@@ -70,7 +70,7 @@ pub(in crate::testing::runner) async fn prepare(
     }
     entry(&runner.root, node)?;
     let executable = debug::executable("node", cwd).map_err(io::Error::other)?;
-    let mut command = runner.command(&executable);
+    let mut command = runner.command(&executable)?;
     let digest = format!("{:x}", sha2::digest::Output::<Sha256>::from(*node.revision));
     command.arg("-").arg(node.file.as_ref()).arg(cwd).arg(digest).args(names.values());
     // Avoid inherited preloads, custom loaders, persisted V8 reports and

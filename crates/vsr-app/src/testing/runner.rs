@@ -73,9 +73,9 @@ impl Report {
 }
 
 impl Runner {
-    fn command(&self, program: &str) -> Command {
+    fn command(&self, program: &str) -> io::Result<Command> {
         let mut cmd = if self.in_container {
-            crate::containers::exec(&self.root, self.route.as_ref(), program)
+            crate::containers::exec(&self.root, self.route.as_ref(), program)?
         } else {
             Command::new(program)
         };
@@ -84,12 +84,17 @@ impl Runner {
             cmd.env("CARGO_TARGET_DIR", self.root.join("target")).env("CARGO_NET_OFFLINE", "true");
         }
         cmd.stdin(Stdio::null());
-        cmd
+        Ok(cmd)
     }
 
-    fn test_command(&self, target: &CargoBatch, discover: bool, names: &[&str]) -> Command {
+    fn test_command(
+        &self,
+        target: &CargoBatch,
+        discover: bool,
+        names: &[&str],
+    ) -> io::Result<Command> {
         if let Some(target) = target {
-            let mut cmd = self.command("cargo");
+            let mut cmd = self.command("cargo")?;
             target.configure(&mut cmd);
             if discover {
                 cmd.arg("--list");
@@ -101,9 +106,10 @@ impl Runner {
                 }
                 cmd.arg("--").args(names);
             }
-            return cmd;
+            return Ok(cmd);
         }
-        let mut cmd = self.command(if self.in_container { "python3" } else { self.python.trim() });
+        let mut cmd =
+            self.command(if self.in_container { "python3" } else { self.python.trim() })?;
         let provider = if self.provider == Provider::Pytest { "pytest" } else { "unittest" };
         cmd.args([
             "-u",
@@ -115,7 +121,7 @@ impl Runner {
             if discover { "list" } else { "run" },
         ]);
         cmd.args(names);
-        cmd
+        Ok(cmd)
     }
 
     pub async fn run(self, action: Action, mut cancel: oneshot::Receiver<()>) -> Report {
@@ -210,7 +216,7 @@ impl Runner {
                 batches.entry(target).or_default().push(&test.name);
             }
         } else if self.provider == Provider::Rust {
-            let mut cmd = self.command("cargo");
+            let mut cmd = self.command("cargo")?;
             cmd.args(["metadata", "--format-version", "1", "--no-deps", "--color", "never"]);
             let meta = execute(cmd, &self.root, cancel, METADATA_CAP).await?;
             report.append(&meta.stderr);
@@ -251,7 +257,7 @@ impl Runner {
                 if target.as_ref().is_some_and(|t| t.is_doc()) && !chunk.is_empty() {
                     // rustdoc splits test arguments at spaces. Verify unambiguous filters against
                     // a fresh listing before running anything instead of broadening the selection.
-                    let list = self.test_command(&target, true, &[]);
+                    let list = self.test_command(&target, true, &[])?;
                     let listing = execute(list, &self.root, cancel, CAP).await?;
                     if !listing.success || listing.truncated {
                         report.append(&listing.stderr);
@@ -263,7 +269,7 @@ impl Runner {
                     &target,
                     discover,
                     if filters.is_empty() { chunk } else { &filters },
-                );
+                )?;
                 let result = execute(cmd, &self.root, cancel, CAP).await?;
                 if !result.success {
                     if target.as_ref().is_some_and(|t| t.optional)
@@ -530,16 +536,17 @@ mod tests {
         let runner = Runner {
             root: PathBuf::from("a folder"),
             in_container: true,
-            route: None,
+            route: Some(crate::containers::fixture_route(Path::new("a folder"))),
             provider: Provider::Pytest,
             python: "local-only-python".into(),
         };
-        let cmd = runner.test_command(&None, false, &["file.py::test[spaces ; []]"]);
+        let cmd = runner.test_command(&None, false, &["file.py::test[spaces ; []]"]).unwrap();
         let argv = cmd.as_std().get_args().collect::<Vec<_>>();
         // A Windows npm installation can use node.exe followed by the CLI script.
         let exec = argv.iter().position(|v| *v == "exec").expect("container exec");
         assert!(exec <= 1);
-        assert_eq!(&argv[exec..exec + 4], ["exec", "--workspace-folder", "a folder", "python3"]);
+        assert_eq!(&argv[exec..exec + 3], ["exec", "--workspace-folder", "a folder"]);
+        assert_eq!(argv[exec + 7], "python3");
         assert_eq!(argv.last().unwrap().to_string_lossy(), "file.py::test[spaces ; []]");
     }
 }

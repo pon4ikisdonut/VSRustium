@@ -154,7 +154,11 @@ pub(crate) fn fixture_route(root: &Path) -> Route {
 }
 
 /// Only used after Test Explorer's independent trust and container opt-in.
-pub(crate) fn exec(root: &Path, route: Option<&Route>, program: &str) -> tokio::process::Command {
+pub(crate) fn exec(
+    root: &Path,
+    route: Option<&Route>,
+    program: &str,
+) -> std::io::Result<tokio::process::Command> {
     commands::command(root, route, program)
 }
 

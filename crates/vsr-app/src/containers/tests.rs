@@ -94,7 +94,7 @@ fn pinned_npm_terminals_and_tests_use_the_same_full_id() {
     assert_eq!(shell.shell.as_deref(), Some("node"));
     assert_eq!(shell.args[0], "CLI with spaces/devcontainer.js");
     assert_eq!(shell.args[5], r.id);
-    let mut cli = exec(root, Some(&r), "python3");
+    let mut cli = exec(root, Some(&r), "python3").unwrap();
     cli.args(["-c", "name['a & b']"]);
     let cmd = cli.as_std();
     assert_eq!(cmd.get_program(), "node");

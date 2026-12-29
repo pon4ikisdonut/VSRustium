@@ -39,7 +39,8 @@ impl Route {
             );
         }
         self.check_task_config().await?;
-        let mut cmd = commands::command(&self.root, Some(self), "/bin/pwd");
+        let mut cmd =
+            commands::command(&self.root, Some(self), "/bin/pwd").map_err(|e| e.to_string())?;
         cmd.current_dir(&self.root);
         #[cfg(windows)]
         cmd.creation_flags(0x0800_0000);

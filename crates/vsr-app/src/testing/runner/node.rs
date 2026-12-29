@@ -205,7 +205,7 @@ pub(super) async fn run(
                 return Err(io::Error::other("Test name exceeds the command-line limit."));
             }
             let (batch, rest) = remaining.split_at(count);
-            let mut cmd = runner.command("node");
+            let mut cmd = runner.command("node")?;
             cmd.arg("-").arg(file.as_ref()).args(batch);
             let result =
                 execute_with_input(cmd, &runner.root, cancel, CAP.min(budget), Some(DRIVER))

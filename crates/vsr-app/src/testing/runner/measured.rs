@@ -146,7 +146,7 @@ fn python(
     }
     let program = debug::executable(runner.python.trim(), cwd).map_err(io::Error::other)?;
     let provider = if runner.provider == Provider::Pytest { "pytest" } else { "unittest" };
-    let mut cmd = runner.command(&program);
+    let mut cmd = runner.command(&program)?;
     cmd.args(["-I", "-B", "-u", "-X", "utf8", "-c", PYTHON, provider, "coverage"]);
     for key in [
         "COVERAGE_FILE",

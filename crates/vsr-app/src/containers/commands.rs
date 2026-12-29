@@ -93,17 +93,33 @@ fn args(root: &Path, id: Option<&str>, action: Action) -> Vec<std::ffi::OsString
     args
 }
 
-pub(super) fn command(root: &Path, route: Option<&Route>, program: &str) -> Command {
-    // An unpinned test still requires an explicit Test Explorer trust decision.
-    // If the CLI is unavailable, spawning it will fail. Never run program locally.
+pub(super) fn command(
+    root: &Path,
+    route: Option<&Route>,
+    program: &str,
+) -> std::io::Result<Command> {
     let cli = match route {
         Some(route) => Some(route.cli.clone()),
         None => Cli::discover(),
     };
-    let mut cmd = Command::new(
-        cli.as_ref().map_or_else(|| OsStr::new("devcontainer"), |c| c.program.as_os_str()),
-    );
-    if let Some(script) = cli.and_then(|c| c.script) {
+    build_command(root, route, program, cli)
+}
+
+fn build_command(
+    root: &Path,
+    route: Option<&Route>,
+    program: &str,
+    cli: Option<Cli>,
+) -> std::io::Result<Command> {
+    // A bare name can resolve inside the test's working directory on Windows.
+    let cli = cli.ok_or_else(|| {
+        std::io::Error::new(
+            std::io::ErrorKind::NotFound,
+            "Dev Container CLI not found. Install @devcontainers/cli on an absolute PATH entry.",
+        )
+    })?;
+    let mut cmd = Command::new(cli.program);
+    if let Some(script) = cli.script {
         cmd.arg(script);
     }
     if let Some(route) = route {
@@ -113,7 +129,7 @@ pub(super) fn command(root: &Path, route: Option<&Route>, program: &str) -> Comm
         cmd.args(args(root, None, Action::Shell));
     }
     cmd.arg(program);
-    cmd
+    Ok(cmd)
 }
 
 pub(super) fn terminal(
@@ -162,4 +178,26 @@ pub(super) fn invocation(
 
 pub(super) fn valid_id(value: &str) -> bool {
     value.len() == 64 && value.bytes().all(|c| c.is_ascii_hexdigit())
+}
+
+#[test]
+fn unpinned_tests_require_discovery_before_building_a_command() {
+    let root = tempfile::tempdir().unwrap();
+    std::fs::write(root.path().join("devcontainer.exe"), b"local file").unwrap();
+    let command = build_command(root.path(), None, "python3", None);
+    assert_eq!(command.unwrap_err().kind(), std::io::ErrorKind::NotFound);
+    let program = std::env::current_exe().unwrap();
+    let cli = Cli { program: program.clone(), script: None };
+    let command = build_command(root.path(), None, "python3", Some(cli)).unwrap();
+    assert_eq!(command.as_std().get_program(), program);
+    let args: Vec<_> = command.as_std().get_args().collect();
+    assert_eq!(
+        args,
+        [
+            OsStr::new("exec"),
+            OsStr::new("--workspace-folder"),
+            native(root.path()).as_os_str(),
+            OsStr::new("python3")
+        ]
+    );
 }
