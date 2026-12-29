@@ -31,7 +31,50 @@ struct Filter {
     #[serde(default, deserialize_with = "present")]
     scheme: Option<String>,
     #[serde(default, deserialize_with = "present")]
-    pattern: Option<String>,
+    pattern: Option<GlobPattern>,
+}
+
+// LSP 3.18 DocumentFilter.pattern. The folder name is descriptive only:
+// never look up a different root by name or add a server-provided folder.
+#[derive(Deserialize)]
+#[serde(untagged, deny_unknown_fields)]
+enum BaseUri {
+    Uri(String),
+    Folder { uri: String, name: String },
+}
+
+#[derive(Deserialize)]
+#[serde(untagged, deny_unknown_fields)]
+enum GlobPattern {
+    Plain(String),
+    Relative {
+        #[serde(rename = "baseUri")]
+        base: BaseUri,
+        pattern: String,
+    },
+}
+
+impl GlobPattern {
+    fn compile(self) -> Option<Pattern> {
+        match self {
+            Self::Plain(glob) => Pattern::parse(&glob),
+            Self::Relative { base, pattern } => {
+                let uri = match base {
+                    BaseUri::Uri(uri) => uri,
+                    BaseUri::Folder { uri, name } => {
+                        if name.trim().is_empty()
+                            || name.len() > 1024
+                            || name.contains(char::is_control)
+                        {
+                            return None;
+                        }
+                        uri
+                    }
+                };
+                Pattern::relative(&uri, &pattern)
+            }
+        }
+    }
 }
 
 struct FileFilter {
@@ -71,7 +114,7 @@ impl Selector {
                 return None;
             }
             let pattern = match pattern {
-                Some(text) => Some(Pattern::parse(&text)?),
+                Some(input) => Some(input.compile()?),
                 None => None,
             };
             if let Some(s) = scheme {
@@ -269,7 +312,7 @@ mod tests {
             r#"[{"language":"rust","language":"plaintext"}]"#,
             r#"[{"scheme":"file"},{"language":"rust","pattern":"**/a[.rs"}]"#,
             r#"[{"language":"rust","pattern":null}]"#,
-            r#"[{"language":"rust","pattern":{"baseUri":"file:///a","pattern":"**"}}]"#,
+            r#"[{"language":"rust","pattern":{"baseUri":"file:///a","pattern":"../**"}}]"#,
             r#"[{"scheme":"file","pattern":"**","pattern":"**/a.rs"}]"#,
             r#"[{"scheme":"file"},{"scheme":"*"}]"#,
             r#"[{"language":"rust","notebook":"jupyter"}]"#,
@@ -287,6 +330,74 @@ mod tests {
         assert!(!fixed.matches(None) && !fixed.matches(Some("typescript")));
         let many = vec![json!({"language":"rust"}); MAX_FILTERS + 1];
         assert!(Selector::parse(&json!(many).to_string()).is_none());
+    }
+
+    #[test]
+    fn inlay_relative_selectors_preserve_language_scheme_and_exact_workspace_uri() {
+        let selector = json!([
+            {"language":"rust","scheme":"file","pattern":{
+                "baseUri":{"uri":"file:///alpha","name":"beta"},"pattern":"src/**/*.rs"}},
+            {"language":"python","pattern":{"baseUri":"file:///beta/src/","pattern":"*.py"}},
+            {"scheme":"untitled","pattern":{"baseUri":"file:///beta","pattern":"**"}}
+        ]);
+        let fixed = Providers::new(&json!({"capabilities":{"inlayHintProvider":{
+            "documentSelector":selector
+        }}}));
+        let dynamic = Providers::default();
+        let (refresh, revision) = watch::channel(0);
+        let request = to_raw_value(&json!({"registrations":[add("ok", selector)]})).unwrap();
+        assert!(dynamic.update("client/registerCapability", Some(&request), &refresh));
+        for providers in [&fixed, &dynamic] {
+            let permit = |lang, file| providers.matches_file(Some(lang), Some(file));
+            assert!(permit("rust", "/alpha/src/main.rs"));
+            assert!(!permit("rust", "/alpha/src2/main.rs"));
+            assert!(!permit("rust", "/beta/src/main.rs"));
+            assert!(!permit("python", "/alpha/src/main.rs"));
+            assert!(permit("python", "/beta/src/main.py"));
+            assert!(!permit("python", "/beta/src/sub/main.py"));
+            assert!(!providers.matches(Some("rust")));
+            assert!(!providers.matches_file(None, Some("/alpha/src/main.rs")));
+        }
+        let remove =
+            to_raw_value(&json!({"unregisterations":[{"id":"ok","method":METHOD}]})).unwrap();
+        assert!(dynamic.update("client/unregisterCapability", Some(&remove), &refresh));
+        assert_eq!(*revision.borrow(), 2);
+        assert!(!dynamic.matches_file(Some("rust"), Some("/alpha/src/main.rs")));
+        assert!(fixed.matches_file(Some("rust"), Some("/alpha/src/main.rs")));
+    }
+
+    #[test]
+    fn inlay_relative_malformed_registration_rejects_the_whole_batch() {
+        let providers = Providers::default();
+        let (refresh, revision) = watch::channel(0);
+        for pattern in [
+            r#"["file:///work","**"]"#,
+            r#"{"baseUri":["file:///work","name"],"pattern":"**"}"#,
+            r#"{"baseUri":{"uri":"file:///work"},"pattern":"**"}"#,
+            r#"{"baseUri":{"uri":"file:///work","name":""},"pattern":"**"}"#,
+            r#"{"baseUri":{"uri":"file:///work","name":"A","extra":0},"pattern":"**"}"#,
+            r#"{"baseUri":{"uri":"file:///work","u\u0072i":"file:///b","name":"B"},"pattern":"**"}"#,
+            r#"{"baseUri":"file:///a","base\u0055ri":"file:///b","pattern":"**"}"#,
+            r#"{"baseUri":"file:///a","pattern":"**","pattern":"*.rs"}"#,
+            r#"{"baseUri":"file:///a","pattern":"**","notebook":false}"#,
+            r#"{"baseUri":"untitled:///work","pattern":"**"}"#,
+            r#"{"baseUri":"file:///work","pattern":"../**"}"#,
+            r#"{"baseUri":"file:///work","pattern":null}"#,
+        ] {
+            let raw = r#"{"registrations":[
+                {"method":"textDocument/inlayHint","id":"a","registerOptions":{"documentSelector":null}},
+                {"method":"textDocument/inlayHint","id":"b","registerOptions":{"documentSelector":[
+                    {"scheme":"file"},{"language":"rust","pattern":PATTERN}
+                ]}}
+            ]}"#.replace("PATTERN", pattern);
+            let raw = RawValue::from_string(raw).unwrap();
+            assert!(
+                !providers.update("client/registerCapability", Some(&raw), &refresh),
+                "{pattern}"
+            );
+        }
+        assert_eq!(*revision.borrow(), 0);
+        assert!(!providers.matches(Some("rust")));
     }
 
     #[test]

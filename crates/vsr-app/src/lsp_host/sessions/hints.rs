@@ -29,6 +29,54 @@ fn registration(language: &str) -> serde_json::Value {
 }
 
 #[test]
+fn inlay_relative_patterns_use_uri_not_folder_label_and_revoke_the_exact_provider() {
+    let (_temp, mut state, a, b) = workspace();
+    let client = attach_mock_server(&mut state, &a, "inlay-dynamic");
+    let runtime = Arc::clone(&state.runtime);
+    let update = |params| {
+        runtime
+            .block_on(client.request("test/inlayCapability", params, Duration::from_secs(3)))
+            .unwrap()
+    };
+    let register = |base: serde_json::Value| {
+        let mut request = registration("plaintext");
+        request["params"]["registrations"][0]["registerOptions"]["documentSelector"][0]
+            ["pattern"] = json!({"baseUri":base, "pattern":"*.txt"});
+        update(request)
+    };
+    let remove = || {
+        let response = update(json!({"method":"client/unregisterCapability","params":{
+            "unregisterations":[{"id":"plaintext","method":"textDocument/inlayHint"}]
+        }}));
+        assert_eq!(response.get("result"), Some(&serde_json::Value::Null));
+    };
+    let active = |path: &Path| {
+        client.supports_inlay_hints_for_uri(&path_to_file_uri(path), LanguageId::PlainText)
+    };
+    let uri = path_to_file_uri(&a);
+    assert_eq!(register(json!(format!("{uri}/%2e%2e")))["error"]["code"], -32602);
+    assert_eq!(client.inlay_revision(), 0);
+    let reply = register(json!({"uri":uri,"name":"beta"}));
+    assert_eq!(reply.get("result"), Some(&serde_json::Value::Null));
+    assert!(active(&a.join("test.txt")));
+    assert!(!active(&b.join("test.txt")));
+    assert!(!active(&a.join("nested/test.txt")));
+    assert!(!client.supports_inlay_hints_for_file(LanguageId::PlainText));
+    remove();
+    assert!(!active(&a.join("test.txt")));
+    let base = a.join("日 #100%");
+    let reply = register(json!(format!("{}/", path_to_file_uri(&base))));
+    assert_eq!(reply.get("result"), Some(&serde_json::Value::Null));
+    // Neither registering a folder nor matching a document probes the disk.
+    assert!(active(&base.join("test.txt")));
+    assert!(!active(&a.join("日 #100%2/test.txt")));
+    assert!(!active(&a.join("test.txt")));
+    remove();
+    assert_eq!(client.inlay_revision(), 4);
+    state.lsp_host.shutdown_all();
+}
+
+#[test]
 fn inlay_pattern_registration_for_an_inactive_document_never_leaks_across_tabs() {
     let (_temp, mut state, a, _) = workspace();
     let client = attach_mock_server(&mut state, &a, "inlay-dynamic");
@@ -47,7 +95,7 @@ fn inlay_pattern_registration_for_an_inactive_document_never_leaks_across_tabs()
         let response = call("test/inlayCapability", params);
         assert_eq!(response.get("result"), Some(&serde_json::Value::Null), "{response}");
     };
-    let register = |pattern: &str| {
+    let register = |pattern: serde_json::Value| {
         let mut request = registration("plaintext");
         request["params"]["registrations"][0]["registerOptions"]["documentSelector"] = json!([
             {"language":"rust","pattern":"**/test.txt"},
@@ -63,7 +111,7 @@ fn inlay_pattern_registration_for_an_inactive_document_never_leaks_across_tabs()
     let active = |path: &Path| {
         client.supports_inlay_hints_for_uri(&path_to_file_uri(path), LanguageId::PlainText)
     };
-    register("**/pick ?.txt");
+    register(json!("**/pick ?.txt"));
     assert!(!active(&first) && active(&second));
     assert!(!client.supports_inlay_hints_for_file(LanguageId::PlainText));
     let range = vsr_lsp::LspRange {
@@ -90,12 +138,14 @@ fn inlay_pattern_registration_for_an_inactive_document_never_leaks_across_tabs()
         call("test/count", json!({})) == json!(1)
     });
     remove();
-    register("**/test.txt");
+    register(json!({"baseUri":path_to_file_uri(&a),"pattern":"test.txt"}));
     assert!(active(&first) && !active(&second));
     assert_eq!(call("test/inlayRelease", json!({})), json!(1));
     assert!(poll(&mut state, &ctx, 0..1, true).at(0).is_none());
     remove();
-    register("**/pick *.{txt,log}");
+    register(
+        json!({"baseUri":{"name":"alpha","uri":path_to_file_uri(&a)},"pattern":"pick *.{txt,log}"}),
+    );
     wait_until(|| {
         let hints = poll(&mut state, &ctx, 0..1, true);
         let Some(row) = hints.at(0) else { return false };

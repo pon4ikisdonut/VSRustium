@@ -27,6 +27,11 @@ fn valid(path: &str) -> bool {
 }
 
 pub(super) fn local_path(uri: &str) -> Option<String> {
+    let path = decoded(uri)?;
+    valid(&path).then_some(path)
+}
+
+fn decoded(uri: &str) -> Option<String> {
     if uri.len() > 3 * MAX_PATH + 7 || uri.contains(' ') {
         return None;
     }
@@ -38,20 +43,49 @@ pub(super) fn local_path(uri: &str) -> Option<String> {
     if drive(&path[1..]) {
         path.remove(0);
     }
-    valid(&path).then_some(path)
+    Some(path)
+}
+
+// Keep exactly one trailing separator so /src cannot include /src2.
+// The base is a literal directory, not part of the glob syntax.
+fn directory(uri: &str) -> Option<String> {
+    let mut path = decoded(uri)?;
+    if path == "/" || (drive(&path) && path.len() == 3) {
+        return Some(path);
+    }
+    if path.ends_with('/') {
+        path.pop();
+    }
+    if !valid(&path) {
+        return None;
+    }
+    path.push('/');
+    Some(path)
 }
 
 pub(super) struct Pattern {
+    base: Option<String>,
     glob: String,
     extensions: Vec<String>,
 }
 
 impl Pattern {
     pub(super) fn parse(text: &str) -> Option<Self> {
-        if text.len() > MAX_PATTERN
-            || !valid(text)
-            || !(text == "**" || text.starts_with("**/") || text.starts_with('/') || drive(text))
-        {
+        if !(text == "**" || text.starts_with("**/") || text.starts_with('/') || drive(text)) {
+            return None;
+        }
+        Self::compile(text, None)
+    }
+
+    pub(super) fn relative(uri: &str, text: &str) -> Option<Self> {
+        if text.starts_with('/') || drive(text) {
+            return None;
+        }
+        Self::compile(text, Some(directory(uri)?))
+    }
+
+    fn compile(text: &str, base: Option<String>) -> Option<Self> {
+        if text.len() > MAX_PATTERN || !valid(text) {
             return None;
         }
         // Only a single trailing list of literal extensions. Do not expand
@@ -77,10 +111,23 @@ impl Pattern {
         {
             return None;
         }
-        Some(Self { glob, extensions })
+        Some(Self { base, glob, extensions })
     }
 
     pub(super) fn matches(&self, path: &str, budget: &mut usize) -> bool {
+        let path = if let Some(base) = &self.base {
+            *budget = budget.saturating_sub(base.len().min(path.len()));
+            if *budget == 0 {
+                return false;
+            }
+            let Some(relative) = path.strip_prefix(base.as_str()) else { return false };
+            if relative.is_empty() {
+                return false;
+            }
+            relative
+        } else {
+            path
+        };
         let (anchor, glob) = split_root(&self.glob);
         let (root, mut path) = split_root(path);
         if !anchor.is_empty() && anchor != root {
@@ -171,6 +218,61 @@ mod tests {
             assert!(local_path(uri).is_none(), "{uri}");
         }
         assert!(local_path(&format!("file:///{}", "a".repeat(MAX_PATH))).is_none());
+    }
+
+    #[test]
+    fn inlay_relative_globs_match_only_below_the_literal_decoded_directory() {
+        let matches = |uri, glob, file| {
+            Pattern::relative(uri, glob).unwrap().matches(&local_path(file).unwrap(), &mut 4096)
+        };
+        let base = "file:///work/%E6%97%A5%20%23%25/src/";
+        assert!(matches(base, "*.rs", "file:///work/日%20%23%25/src/a.rs"));
+        assert!(!matches(base, "*.rs", "file:///work/日%20%23%25/src/sub/a.rs"));
+        assert!(!matches(base, "**", "file:///work/日%20%23%25/src2/a.rs"));
+        assert!(!matches(base, "**", "file:///work/日%20%23%25/src"));
+        assert!(matches("file:///C%3A/work", "src/**/?.{rs,go}", "file:///C:/work/src/x/🦀.rs"));
+        assert!(!matches("file:///C%3A/work", "**/*.rs", "file:///D:/work/src/x/🦀.rs"));
+        assert!(matches("file:///C:/", "src/*.go", "file:///C:/src/f.go"));
+        assert!(matches("file:///", "src/*.go", "file:///src/f.go"));
+        assert!(!matches("file:///", "**", "file:///C:/src/f.go"));
+        assert!(matches("file:///work/%252F", "a.txt", "file:///work/%252F/a.txt"));
+        assert!(!matches("file:///work/*", "**", "file:///work/other/a.txt"));
+        let mut budget = 1;
+        assert!(!Pattern::relative(base, "**")
+            .unwrap()
+            .matches("/work/日 #%/src/a.rs", &mut budget));
+        assert_eq!(budget, 0);
+    }
+
+    #[test]
+    fn inlay_relative_globs_reject_invalid_bases_and_non_relative_patterns() {
+        for uri in [
+            "untitled:///project",
+            "file://server/path",
+            "file:////",
+            "file:////server/root",
+            "file:relative",
+            "file:///project//",
+            "file:///a/../b",
+            "file:///a/%2e",
+            "file:///a%2fb",
+            "file:///a%5Cb",
+            "file:///a%00b",
+            "file:///a%ffb",
+            "file:///a%f",
+            "file:///a?b",
+            "file:///a#b",
+            "file:///a b",
+            "file:///C://",
+        ] {
+            assert!(Pattern::relative(uri, "**").is_none(), "{uri}");
+        }
+        for glob in
+            ["", "/", "/x", "C:/x", "C:x", "src/./x", "../x", "x//y", r"x\y", "x/**x", "[ab]"]
+        {
+            assert!(Pattern::relative("file:///work", glob).is_none(), "{glob}");
+        }
+        assert!(Pattern::relative("file:///work", &"x".repeat(MAX_PATTERN + 1)).is_none());
     }
 
     #[test]

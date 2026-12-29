@@ -338,6 +338,7 @@ while True:
                 cancel=False, retryOnContentModified=['textDocument/inlayHint'])
             assert caps['workspace']['inlayHint']['refreshSupport']
             assert caps['textDocument']['inlayHint'] == dict(dynamicRegistration=True)
+            assert caps['textDocument']['filters'] == dict(relativePatternSupport=True)
             provider = dict(textDocumentSync=1)
             if mode != 'inlay-dynamic': provider['inlayHintProvider'] = {}
             if mode == 'inlay-named':

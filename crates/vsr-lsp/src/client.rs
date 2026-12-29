@@ -507,6 +507,10 @@ impl LspClient {
         });
         // Mapped sessions cannot round-trip opaque codeLens/resolve data.
         if self.workspace.is_none() {
+            // Only local sessions can compare a filter with the same URI
+            // spelling as didOpen. This does not register filesystem watchers.
+            params["capabilities"]["textDocument"]["filters"] =
+                json!({"relativePatternSupport": true});
             params["capabilities"]["textDocument"]["codeLens"] =
                 json!({"dynamicRegistration": false});
             params["capabilities"]["workspace"]["symbol"] = json!({"dynamicRegistration": false});
