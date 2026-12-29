@@ -306,6 +306,15 @@ pub fn builtin_commands() -> Vec<CommandDescriptor> {
             Some("View"),
             Some("Ctrl+Shift+M")
         ),
+        cmd!("editor.action.marker.nextInFiles", "Go to Next Problem in Files", None, Some("F8")),
+        cmd!(
+            "editor.action.marker.prevInFiles",
+            "Go to Previous Problem in Files",
+            None,
+            Some("Shift+F8")
+        ),
+        cmd!("editor.action.marker.next", "Go to Next Problem", None, Some("Alt+F8")),
+        cmd!("editor.action.marker.prev", "Go to Previous Problem", None, Some("Shift+Alt+F8")),
         // Preferences & Themes
         cmd!(
             "workbench.profiles.actions.manageProfiles",

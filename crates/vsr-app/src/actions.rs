@@ -315,6 +315,17 @@ pub fn execute_command(state: &mut VsrAppState, ctx: &Context, command_id: &str)
             state.panel_visible = true;
             state.active_panel_tab = PanelTab::Problems;
         }
+        "editor.action.marker.next"
+        | "editor.action.marker.prev"
+        | "editor.action.marker.nextInFiles"
+        | "editor.action.marker.prevInFiles" => {
+            crate::state::markers::navigate(
+                state,
+                ctx,
+                command_id.contains(".next"),
+                command_id.ends_with("InFiles"),
+            );
+        }
         "workbench.action.openSettings" | "workbench.action.openSettingsJson" => {
             state.settings_json_requested = command_id == "workbench.action.openSettingsJson";
             state.open_settings_tab();

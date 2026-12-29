@@ -38,6 +38,7 @@ pub(crate) mod breakpoints;
 mod debug_console;
 pub(crate) mod definition;
 mod local_text;
+pub(crate) mod markers;
 pub(crate) mod navigation;
 pub(crate) mod quick_open;
 pub use debug_console::DebugConsole;
@@ -776,6 +777,7 @@ pub struct VsrAppState {
     pub editor_focused: bool,
     pub cursor_blink_epoch: std::time::Instant,
     pub workspace_diagnostics: HashMap<PathBuf, Vec<Diagnostic>>,
+    pub(crate) markers: markers::Markers,
     /// Captured FileSnapshot for each open file path, used to detect external modifications.
     pub file_snapshots: HashMap<PathBuf, FileSnapshot>,
     /// Non-destructive conflict state for files modified/deleted externally.
@@ -1017,6 +1019,7 @@ impl VsrAppState {
             editor_focused: true,
             cursor_blink_epoch: std::time::Instant::now(),
             workspace_diagnostics: HashMap::new(),
+            markers: Default::default(),
             file_snapshots: HashMap::new(),
             conflict_states: HashMap::new(),
 
@@ -1254,6 +1257,7 @@ impl VsrAppState {
         self.mru.cancel();
         if !editing_workspace {
             self.navigation = Default::default();
+            self.markers = Default::default();
         }
         self.file_ranking.clear();
         self.file_index = Arc::default();

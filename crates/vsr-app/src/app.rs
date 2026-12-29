@@ -165,6 +165,17 @@ impl VsrApp {
             self.pending_chord_since = None;
             return;
         }
+        if self.state.editor_focused
+            && !self.state.terminal_focused
+            && !self.state.find_bar.open
+            && self.state.dragged_tab_id.is_none()
+            && !editing_text_field(ctx)
+            && crate::state::markers::details(&self.state).is_some()
+            && ctx.input_mut(|input| input.consume_key(egui::Modifiers::NONE, Key::Escape))
+        {
+            crate::state::markers::dismiss(&mut self.state);
+            self.cancel_zen_escape();
+        }
         self.begin_switch(ctx);
         if sidebar::explorer_focused(&self.state, ctx) {
             self.cancel_zen_escape();
@@ -776,6 +787,7 @@ impl eframe::App for VsrApp {
         crate::testing::poll(&mut self.state, ctx);
         crate::remote::poll(&mut self.state, ctx);
         self.state.drain_dap_messages();
+        crate::state::markers::poll(&mut self.state, ctx);
         if self.desktop && !self.state.should_quit {
             self.state.poll_tool_discovery(ctx);
         }

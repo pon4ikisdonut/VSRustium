@@ -203,6 +203,12 @@ pub(super) struct Stamp {
 }
 
 impl Stamp {
+    pub(super) fn same_capture(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.folder, &other.folder)
+            && self.identity == other.identity
+            && self.snapshot == other.snapshot
+    }
+
     pub fn root(&self) -> &Path {
         &self.folder.root
     }

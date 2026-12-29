@@ -19,6 +19,7 @@ use crate::ui::{code_editor, icons, settings_view};
 
 mod conflict;
 mod groups;
+mod marker;
 #[cfg(test)]
 mod split_tests;
 mod welcome;
@@ -646,6 +647,12 @@ fn show_active_content(
 
     match tag {
         KindTag::Editor => {
+            if is_primary {
+                marker::show(state, ui);
+                if state.active_tab != Some(tab_id) || ui.available_height() <= 0. {
+                    return;
+                }
+            }
             code_editor::show(state, ui, tab_idx, is_primary);
         }
         KindTag::Diff(diff) => {

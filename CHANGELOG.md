@@ -8,6 +8,10 @@ The [20-workflow estimate](docs/PARITY.md) remains **67.5%**. The changes below 
 
 ### Added
 
+- Press F8 or Shift+F8 to visit problems across files. Hold Alt as well to stay in this editor. Step through results, see the message and return with Back.
+- Expand a selection from a word to an expression or enclosing block. Shrink restores the earlier selections without changing text history.
+- Compare a Timeline commit with the current draft, even when Git recorded the file under another name.
+- Deactivate breakpoints and logpoints together during debugging, then restore their individual settings.
 - Open a file position such as `src/main.rs:7:5` from a local shell with Ctrl+click or Cmd+click. Back returns to the original editor.
 - Follow required extensions and optional pack entries. Review one exact Open VSX result and return to the original package after installing.
 - Match local inlay hints relative to a language server’s file URI or workspace folder.

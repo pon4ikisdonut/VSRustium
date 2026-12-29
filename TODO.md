@@ -166,6 +166,8 @@ The goal is a fast native Rust editor for everyday use with familiar VS Code wor
 - [x] **Editor** — sort and deduplicate selected rows. Check a repeated command after reducing a selection to one line, disjoint ranges, BOM, CRLF, breakpoints and Undo.
 - [x] **Test Explorer** — filter completed and live results, keep failures outside the visible subset eligible for rerun and verify the dialog at multiple window sizes.
 - [x] **Terminals** — copy or interrupt once per desktop key event. Kill a Unix terminal with pending input and verify that no command is submitted.
+- [x] **Editor** — expand and retrace selections, including reverse and merged selections, using the current syntax tree or local text.
+- [x] **Editor** — step through diagnostics across files or in one editor, recheck task sources and skip unavailable files on the next press.
 - [ ] **Editor** — arbitrary groups, drag between windows, large-file responsiveness, Unicode and IME behavior. Compare screenshots and keyboard navigation at multiple scales.
 - [x] **Language tools** — full semantic foreground tokens with stale response guards, refresh, Unicode and a live rust-analyzer regression.
 - [x] **Language tools** — apply semantic token deltas and request ranges on range-only servers. Check stale results and full refresh after invalid edits. Verify type and parameter hints with rust-analyzer.
@@ -179,6 +181,7 @@ The goal is a fast native Rust editor for everyday use with familiar VS Code wor
 - [x] **Git stashes** — review and save literal paths with optional untracked files, apply by object ID with the index, handle conflicts and retain the entry.
 - [x] **Git and merges** — review local branch creation against HEAD in the selected worktree. Check labeled custom marker widths, literal separators and the correct index base.
 - [x] **Git** — select a cached tracking branch from the status bar or Source Control. Check for local drafts, changed commits, conflicting names and worktree changes.
+- [x] **Git** — compare a Timeline commit with a draft, including a previous name traced through Git history.
 - [ ] **Git and merges** — expand branch workflows, handle non-text conflicts and improve explicit staging across repositories.
 - [x] **Task diagnostics** — match GCC and TypeScript output, navigate from Problems and preserve unrelated diagnostics. Verify colored stderr and a clean rebuild with GCC.
 - [x] **Tasks** — same-source sequential dependencies with reviewed host and container commands, cancellation and rerun.
@@ -186,6 +189,7 @@ The goal is a fast native Rust editor for everyday use with familiar VS Code wor
 - [x] **Debug** — conditional breakpoints, hit counts, logpoints and live removal. Test with debugpy.
 - [x] **Debug** — session Watch panel, selected frames, stepping, explicit refresh, inline errors and stale response handling.
 - [x] **Task diagnostics** — collect repeated diagnostic lines under a filename, reset at invalid input and open the exact row and column from Problems.
+- [x] **Debug** — deactivate breakpoints and logpoints for a workspace without deleting per-line settings and restore them during a session.
 - [ ] **Debug and tasks** — attach, remote problem matchers and background prerequisites. Cover Windows quoting and cancellation.
 - [x] **Tasks** — nest local sequences and parallel groups, schedule a shared prerequisite once and reject inconsistent orders. Verify progress past a waiting branch, failure and cancellation.
 - [x] **Notebooks** — run cells above the current cell or from it to the end. Skip markup, preserve results outside the range and undo applied outputs once.

@@ -10,6 +10,11 @@ The maintainer's [second dev series](https://github.com/pon4ikisdonut/VSRustium/
 
 ### Regression checks for the current development branch
 
+- **Problem navigation.** In a local editor use F8, Alt+F8, then Shift+F8 with two reports in different files. The last command must go back across files. The task source and the captured tab, cursor, revision, root and report must still match. Check input cancellation, a replaced directory, a missing file followed by a readable one, identical ranges and large messages. The strip does not execute links. It can hide when vertical space is scarce.
+- **Smart selection.** Select one Unicode character backwards, expand twice and shrink twice. Verify the direction by typing and undoing. Exercise cached syntax after an edit and the text-only path on a large file. Per-window selection history is separate from document Undo.
+- **Timeline.** Compare an unsaved file in the second root with a commit before a rename. Check both hunk directions, the historical path, the raw commit ID and a changed editor while the request is pending. Reuse the read-only local branch comparison, including its text limits.
+- **Breakpoint switch.** With debugpy stopped at the first of two live breakpoints, deactivate all breakpoints. Wait for the empty replacement set, continue and check the second line ran. Reactivate and check both entries. Existing expression reviews still apply.
+
 - **Compare File.** Put GitHub’s release API response in `release.json` alongside the seven corresponding binary assets. Point `VSRUSTIUM_TEST_RELEASE_FIXTURE` to this directory and run `cargo test -p vsr-app compare_published_files_when_requested -- --nocapture`. Keep `updates/compare.rs` independent of signature checks. A checksum from the same origin can detect a damaged download. Publisher identity still needs a trusted key.
 - **Terminal links.** Print `src/main.rs:7:5` on a line of its own from a local shell without arguments. Try a plain click, Ctrl+click (Cmd on macOS), Back and Forward. Verify the exact position by editing a CRLF draft. Check a clipped wrapped row, a link, a remote session and a task. Resolution uses the initial root even after `cd`.
 - **Dependency review.** From a managed extension, follow a disabled local dependency. Enable it and go back. Search for a missing requirement by exact ID and return after installation. Check the original package, version, workspace and manifest before restoring the selection. Optional entries may remain missing.
@@ -76,6 +81,14 @@ The maintainer's [second dev series](https://github.com/pon4ikisdonut/VSRustium/
 - **Shell and debugging.** Test interrupt with an empty selection and copy with a selection. On Unix kill a terminal with an unsubmitted command. The write handle must close without injecting input. In the parallel task fixture, cancel while a child waits for input. Retry and verify the parent runs once. A DAP adapter and its launch each get a separate 30-second startup budget. The ignored `cold_initialize_outlasts` and `cold_launch_outlasts` tests each exercise an 11-second delay.
 - **Notebook.** Run a reviewed Python batch in a fresh kernel. Let a second cell use a variable from the first and force an exception before a final sentinel. Apply the completed responses once. `notebook/output_edits.rs` limits each edit to output fields and execution counts. Check unknown metadata, selections, breakpoint positions and byte-exact Undo on CRLF.
 - **Git and settings.** Open the cached branch picker from both entry points. Cancel once, then track a remote branch without fetching. Check the upstream, worktree and open documents. Repeat with an unsaved file. For shortcut sync review selected rules in two disposable profiles and try importing a conflict and a clipboard chord.
+
+### Validation of problem navigation, smart selection, Git history and breakpoints
+
+The development build following `351b3d5` passed 1,557 Rust tests on Windows GNU and 1,629 on Debian 12. Both passed formatting, strict Clippy, timed startup and 20 CLI checks. Release smoke reported 169 and 170 commands respectively. Debian also passed Rust 1.91 checks, X11, Wayland and a disposable SSHFS save, undo and recovery run.
+
+In X11, F8 followed a task error into a closed CRLF file at row 2, column 5 while the other tab held a draft. With both files saved, F8 and Alt+F8 switched scope. Shift+F8 returned to the warning at column 3. The controls worked at 460 × 350 with the panels hidden. Both round trips restored the original bytes. A reversed Cyrillic selection survived two expansions and two contractions. Rust syntax selected `2 * значение` inside a longer expression. A Timeline comparison found `src/metrics.rs` before a rename to `src/model.rs`, included the unsaved line and copied the full historical ID. In a separate window debugpy stopped on line 7. Deactivation let line 8 run and the selected case wrote `14`. Reactivation restored both marks.
+
+[CI on 439b54f](https://github.com/pon4ikisdonut/VSRustium/actions/runs/52499220860) passed three jobs. GitHub cancelled the queued macOS job without starting it and reported hosted arm64 runner capacity constraints. That push did not request packages.
 
 ### Validation of local comparisons, dependency review, terminal links and inlay selectors
 

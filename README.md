@@ -133,6 +133,16 @@ Select text and jump elsewhere in the file with `Ctrl+G`. Use `Alt+Left` to rest
 
 Place a single cursor on or just after a bracket and press `Ctrl+Shift+\` for **Go to Bracket**. **Selection → Select to Bracket** includes both brackets. A bracket under the cursor takes priority over one immediately before it. The commands use the same matching rules as the editor highlight.
 
+#### Expand or shrink a selection
+
+From a word inside an expression, press `Shift+Alt+Right` repeatedly to select a larger unit. Use `Shift+Alt+Left` to retrace the same selections. On macOS use `Ctrl+Cmd+Shift` with the corresponding arrow. The editor uses a current syntax tree when available and can also select bracket contents, lines and paragraphs. You can expand up to 512 cursors together for up to 128 steps. Editing, moving a cursor manually or switching tabs ends that sequence. Undo stays available for text edits.
+
+#### Visit problems from the editor
+
+With one cursor in a text editor, press `F8` or `Shift+F8` to move forward or backward through errors, warnings and information. Press `Alt+F8` or `Shift+Alt+F8` to stay in one file. The strip above the editor shows the message and position in the list. Use its arrows to step, Escape to close and Back to return to the previous cursor location.
+
+The list uses open editor reports and local workspace locations, including test failures and build results. It skips hints and wraps at either end. New tabs require ordinary UTF-8 project files up to 2 MiB. Task locations are checked again against the saved source. New keyboard input cancels a pending jump. With more than 32,768 reports, use the single-file commands.
+
 #### Navigate Explorer with the keyboard
 
 Press `Ctrl+Shift+E` to focus an open folder’s tree. Up and Down step through visible entries. Right expands a folder or moves to its first child. Left collapses it or moves up a level. Home and End go to the ends of the tree. Enter opens a file or toggles a folder. Escape returns to the editor. Cancelling a top menu with Escape leaves the tree selection in place.
@@ -206,6 +216,12 @@ Choose **File → Compare Active File with Saved** on a modified local text file
 If another program changes the file, the warning above the editor offers **Compare** for an eligible draft. **Dismiss** leaves the next save check in place. **Overwrite anyway** permits the next save, including Auto Save, to replace that disk revision. If it changes again, you will need to review the newer version. A clean file can be reloaded.
 
 ![A draft compared with the disk version after another program changed a UTF-8 file](docs/compare-saved.png)
+
+#### Compare a previous commit with a draft
+
+Open a tracked file, expand **Timeline** in Explorer and click a commit. The comparison uses the name the file had in that commit, including renames that Git can trace. `F7` and `Shift+F7` move between changes. Right-click a row to copy the full commit ID. Timeline lists up to 50 entries. The comparison reads up to 1 MiB of UTF-8 text per side.
+
+![Git Timeline compares an earlier metrics.rs with a draft of model.rs in the second workspace folder](docs/timeline-compare.png)
 
 #### Compare the editor with a local branch
 
@@ -420,6 +436,8 @@ In HTML, try `ul>.item$$*3>a[href='/post/$']{Post $}` with **Emmet: Expand Abbre
 **Notebook images and interruption** — Use **File → Open Notebook Editor** to view embedded static PNG images without running code. A cell can display up to four images. Each PNG must fit in 1 MiB after base64 decoding, with at most 2,048 pixels per side and 2,097,152 pixels in total. The editor limits encoded input to 2 MiB per cell. For trusted code, check the selected local Python executable before running. **Interrupt** asks the kernel to stop the active cell. Earlier effects can remain. If the kernel cannot confirm interruption, the editor shuts it down. **Apply Cell** updates the document. Save separately.
 
 **Load missing merge bases** — Open a saved, unresolved file in **Merge Editor** and choose **Load Base from Git** before applying any resolution. Review **Base / Current** or **Base / Incoming**, then choose **Base only** if you want to restore the ancestor text. Each of the three Git stages must be a regular UTF-8 file up to 1 MiB. Git must support `merge-file --zdiff3`. The editor checks every conflict and surrounding line before showing the snapshot. A partial resolution or a custom merge may prevent a match. **Save and Finish** leaves staging up to you.
+
+**Pause all breakpoints (dev)** — In **Run and Debug → Breakpoints**, choose **Deactivate Breakpoints**, or run **Debug: Toggle Activate Breakpoints**. Continue to run without stops or logpoint messages. Choose **Activate Breakpoints** to restore the individual settings. Deactivation is temporary in this window. Saved expressions still require review.
 
 **Build before debugging** — In a named `.vscode/launch.json` configuration, set `"preLaunchTask": "build"` to the exact label in the same folder’s `.vscode/tasks.json`. Press **F5**, inspect the task steps and the local debug adapter, then choose **Trust, Run Task and Debug**. A build may create the program. A failure, cancellation or change to the launch inputs prevents debugging. Sequential dependencies are supported. Background tasks, parallel plans, workspace-level launch configurations and containers cannot use this option.
 
@@ -786,6 +804,9 @@ Place `.json` or `.code-snippets` files in the snippets directory before startin
 | Quick Open | `Ctrl+P` |
 | Search from the current file's breadcrumbs (dev) | `Ctrl+Shift+.` |
 | Go to line / document symbol | `Ctrl+G` / `Ctrl+Shift+O` |
+| Expand / shrink selection | `Shift+Alt+Right` / `Shift+Alt+Left` (macOS uses `Ctrl+Cmd+Shift` with the arrows) |
+| Next / previous problem in files | `F8` / `Shift+F8` |
+| Next / previous problem in this editor | `Alt+F8` / `Shift+Alt+F8` |
 | Go Back / Go Forward | `Alt+Left` / `Alt+Right` |
 | Go to Bracket on dev | `Ctrl+Shift+\` |
 | Build task picker | `Ctrl+Shift+B` |

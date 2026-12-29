@@ -10,6 +10,7 @@ mod bracket;
 mod find_files;
 mod folding;
 mod insert_cursor;
+mod marker;
 mod navigation;
 mod smart_select;
 mod zen;

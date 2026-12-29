@@ -142,6 +142,7 @@ impl VsrAppState {
     pub(super) fn activate_tab(&mut self, id: u64) {
         if self.active_tab != Some(id) {
             self.mru.visit(id);
+            self.markers = Default::default();
             if self.split_editor && self.secondary_tab == Some(id) {
                 self.secondary_tab = self.active_tab;
                 self.right_pane_active = !self.right_pane_active;

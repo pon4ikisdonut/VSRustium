@@ -232,20 +232,51 @@ pub(crate) fn opened(state: &mut VsrAppState, path: &Path, snapshot: &FileSnapsh
     }
 }
 
-/// A formerly regular file can become an out-of-folder link after a build.
-/// Never feed such a path to the general-purpose editor open routine.
-pub(crate) fn can_jump(state: &mut VsrAppState, path: &Path) -> bool {
-    let valid = state.task_runner.problems.files.get(path).is_some_and(|(stamp, _)| {
+/// A Jump carries the exact capture to the file worker. No filesystem I/O
+/// is needed to invalidate a pending jump on a new report or folder.
+#[derive(Clone)]
+pub(crate) struct Jump(Stamp);
+
+impl Jump {
+    pub(crate) fn prepare(state: &VsrAppState, path: &Path) -> Option<Self> {
+        let (stamp, _) = state.task_runner.problems.files.get(path)?;
+        let jump = Self(stamp.clone());
+        jump.valid(state, path).then_some(jump)
+    }
+
+    pub(crate) fn current(&self, path: &Path, snapshot: &FileSnapshot) -> bool {
+        self.0.snapshot == *snapshot && self.0.current(path)
+    }
+
+    pub(crate) fn valid(&self, state: &VsrAppState, path: &Path) -> bool {
+        let stamp = &self.0;
         (state.workspace_root.as_deref() == Some(stamp.root())
             || state.folders.iter().any(|(root, _)| root == stamp.root()))
             && !state.remote.contains_path(path)
             && open_files_current(state, path, stamp)
-            && stamp.current(path)
-            && FileSnapshot::capture(path).is_ok_and(|current| current == stamp.snapshot)
+            && state
+                .task_runner
+                .problems
+                .files
+                .get(path)
+                .is_some_and(|(active, _)| active.same_capture(stamp))
+    }
+}
+
+pub(crate) fn stale(state: &mut VsrAppState, path: &Path) {
+    remove(state, path);
+    state.toast(NotificationLevel::Warning, "Task location changed. Run the task again.");
+}
+
+/// A formerly regular file can become an out-of-folder link after a build.
+/// Never feed such a path to the general-purpose editor open routine.
+pub(crate) fn can_jump(state: &mut VsrAppState, path: &Path) -> bool {
+    let valid = Jump::prepare(state, path).is_some_and(|jump| {
+        jump.0.current(path)
+            && FileSnapshot::capture(path).is_ok_and(|current| current == jump.0.snapshot)
     });
     if !valid {
-        remove(state, path);
-        state.toast(NotificationLevel::Warning, "Task location changed. Run the task again.");
+        stale(state, path);
     }
     valid
 }

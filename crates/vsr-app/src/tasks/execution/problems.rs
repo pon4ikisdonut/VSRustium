@@ -167,6 +167,49 @@ fn multiline_pty_loop_publishes_only_the_approved_step_and_clears_on_rerun() {
 }
 
 #[test]
+fn marker_navigation_rechecks_the_captured_task_before_opening_a_closed_file() {
+    use crate::state::markers;
+    let mut f = Fixture::new();
+    let path = f.root.join("unit.txt");
+    fs::write(&path, "one\ntwo!\n").unwrap();
+    f.write(compiler());
+    f.start();
+    f.drain();
+    assert_eq!(f.state.workspace_diagnostics[&path].len(), 2);
+    let from = f.state.new_untitled_tab();
+    let visit = |f: &mut Fixture| {
+        markers::navigate(&mut f.state, &f.ctx, true, true);
+        let start = std::time::Instant::now();
+        loop {
+            let _ = f.ctx.run(Default::default(), |ctx| markers::poll(&mut f.state, ctx));
+            if markers::details(&f.state).is_some()
+                || !f.state.workspace_diagnostics.contains_key(&path)
+            {
+                break;
+            }
+            assert!(
+                start.elapsed() < std::time::Duration::from_secs(8),
+                "No task navigation result"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+    };
+    visit(&mut f);
+    let tab = f.state.active_tab.unwrap();
+    assert_ne!(from, tab);
+    assert_eq!(f.state.active_doc().unwrap().path.as_ref(), Some(&path));
+    assert!(owns(markers::details(&f.state).unwrap().0));
+    f.state.close_tab(tab);
+    f.state.select_tab(from);
+    fs::write(&path, "different contents\n").unwrap();
+    visit(&mut f);
+    assert_eq!(f.state.active_tab, Some(from));
+    assert_eq!(f.state.tabs.len(), 1);
+    assert!(!f.state.workspace_diagnostics.contains_key(&path));
+    f.state.terminal_manager.close_all();
+}
+
+#[test]
 fn clean_rerun_replaces_only_task_markers_and_survives_language_server_batches() {
     let mut f = Fixture::new();
     let path = f.root.join("unit.txt");
