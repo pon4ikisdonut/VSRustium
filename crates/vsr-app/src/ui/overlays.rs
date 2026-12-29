@@ -97,6 +97,9 @@ pub fn show(state: &mut VsrAppState, ctx: &Context) {
         quick_input::release_focus(ctx);
         state.file_ranking.clear();
         state.overlay = Overlay::None;
+        if let Overlay::RenameEntry { path } | Overlay::RenameWorkspaceFolder { path } = overlay {
+            end_entry_rename(state, ctx, &path, &path);
+        }
         return;
     }
 
@@ -294,6 +297,44 @@ fn show_create_entry(
     }
 }
 
+#[derive(Clone, PartialEq)]
+struct RenameSource {
+    workspace: Option<std::path::PathBuf>,
+    path: std::path::PathBuf,
+    directory: bool,
+}
+
+fn rename_source(state: &VsrAppState, path: &std::path::Path, label: bool) -> Option<RenameSource> {
+    let node = state.file_tree.as_ref()?.find_node(path)?;
+    // A changed workspace may turn a former child folder into a root.
+    if state.roots().contains(&node.path) != label {
+        return None;
+    }
+    Some(RenameSource {
+        workspace: state.workspace_id().cloned(),
+        path: node.path.clone(),
+        directory: node.is_dir,
+    })
+}
+
+fn rename_field() -> egui::Id {
+    egui::Id::new("rename-entry-name")
+}
+
+fn end_entry_rename(
+    state: &mut VsrAppState,
+    ctx: &Context,
+    from: &std::path::Path,
+    to: &std::path::Path,
+) {
+    ctx.memory_mut(|m| m.surrender_focus(rename_field()));
+    ctx.data_mut(|d| {
+        d.remove::<RenameSource>(rename_field());
+        d.remove::<usize>(rename_field());
+    });
+    super::sidebar::finish_rename(state, ctx, from, to);
+}
+
 fn show_rename_entry(
     state: &mut VsrAppState,
     ctx: &Context,
@@ -304,7 +345,15 @@ fn show_rename_entry(
     let mut rename = false;
     let mut cancel = false;
 
-    if state.overlay_focus_requested && state.overlay_query.is_empty() {
+    // Capture the source and populate the draft once, even if the first
+    // layout pass cannot focus the field yet.
+    if std::mem::take(&mut state.overlay_focus_requested) {
+        let Some(source) = rename_source(state, path, workspace_label) else {
+            state.overlay = Overlay::None;
+            end_entry_rename(state, ctx, path, path);
+            state.toast(NotificationLevel::Warning, "The Explorer entry changed. Select it again.");
+            return;
+        };
         if workspace_label {
             if let Some((_, name)) = state.folders.iter().find(|(folder, _)| folder == path) {
                 state.overlay_query.clone_from(name);
@@ -312,6 +361,16 @@ fn show_rename_entry(
         } else if let Some(name) = path.file_name() {
             state.overlay_query = name.to_string_lossy().into_owned();
         }
+        let name = state.overlay_query.as_str();
+        let selected = if source.directory || workspace_label {
+            name
+        } else {
+            path.file_stem().and_then(|stem| stem.to_str()).unwrap_or(name)
+        };
+        ctx.data_mut(|d| {
+            d.insert_temp(rename_field(), source);
+            d.insert_temp(rename_field(), selected.chars().count());
+        });
     }
 
     palette_window(ctx, &p, "rename_entry", 380.0, |ui| {
@@ -321,15 +380,32 @@ fn show_rename_entry(
             ui.weak("Only the label changes. Use Save Workspace to keep it.");
             ui.weak("Update named folder references in tasks and launch configurations manually.");
         }
-        let resp = ui
-            .add(egui::TextEdit::singleline(&mut state.overlay_query).desired_width(f32::INFINITY));
-        if state.overlay_focus_requested {
-            resp.request_focus();
-            state.overlay_focus_requested = false;
+        // A disabled sizing pass can surrender focus. Set the selection
+        // before TextEdit processes the first interactive batch, including a
+        // possible Enter following the new name.
+        if ui.is_enabled() && !ui.is_sizing_pass() {
+            if let Some(end) = ui.data_mut(|d| d.remove_temp::<usize>(rename_field())) {
+                use egui::text::{CCursor, CCursorRange};
+                let mut field = egui::text_edit::TextEditState::default();
+                field
+                    .cursor
+                    .set_char_range(Some(CCursorRange::two(CCursor::new(0), CCursor::new(end))));
+                field.store(ctx, rename_field());
+                ui.memory_mut(|m| m.request_focus(rename_field()));
+            }
+            rename = ui.memory(|m| m.has_focus(rename_field()))
+                && ui.input_mut(|i| {
+                    !i.events.iter().any(|e| matches!(e, egui::Event::Ime(_)))
+                        && i.consume_key(egui::Modifiers::NONE, Key::Enter)
+                });
+        } else {
+            ctx.request_repaint();
         }
-        if ctx.input(|i| i.key_pressed(Key::Enter)) {
-            rename = true;
-        }
+        ui.add(
+            egui::TextEdit::singleline(&mut state.overlay_query)
+                .id(rename_field())
+                .desired_width(f32::INFINITY),
+        );
         ui.add_space(6.0);
         ui.horizontal(|ui| {
             if ui.button("Rename").clicked() {
@@ -343,21 +419,30 @@ fn show_rename_entry(
 
     if cancel {
         state.overlay = Overlay::None;
+        end_entry_rename(state, ctx, path, path);
         return;
     }
     if rename {
         let new_name = std::mem::take(&mut state.overlay_query);
         state.overlay = Overlay::None;
-        if workspace_label {
+        let source = ctx.data(|d| d.get_temp::<RenameSource>(rename_field()));
+        let mut destination = path.to_owned();
+        if source.is_none() || source != rename_source(state, path, workspace_label) {
+            state.toast(NotificationLevel::Warning, "The Explorer entry changed. Select it again.");
+        } else if workspace_label {
             if let Err(err) = state.rename_workspace_folder(path, &new_name) {
                 state.toast(NotificationLevel::Error, err.to_string());
             }
-            return;
+        } else {
+            match state.rename_explorer_entry(path, &new_name) {
+                Ok(()) => {
+                    destination.set_file_name(&new_name);
+                    state.toast(NotificationLevel::Info, "Renamed");
+                }
+                Err(err) => state.toast(NotificationLevel::Error, format!("Rename failed: {err}")),
+            }
         }
-        match state.rename_explorer_entry(path, &new_name) {
-            Ok(()) => state.toast(NotificationLevel::Info, "Renamed"),
-            Err(err) => state.toast(NotificationLevel::Error, format!("Rename failed: {err}")),
-        }
+        end_entry_rename(state, ctx, path, &destination);
     }
 }
 

@@ -246,6 +246,8 @@ impl KeybindingMatcher {
             ),
             ("ctrl+,", "workbench.action.openSettings", None),
             ("ctrl+shift+e", "workbench.view.explorer", files_search),
+            // Enter already opens the focused Explorer row on every platform.
+            ("f2", "renameFile", Some("filesExplorerFocus")),
             // Retain the original command ID so existing unbindings still apply.
             ("ctrl+shift+f", "workbench.view.search", files_search),
             ("ctrl+shift+h", "workbench.action.replaceInFiles", files_search),

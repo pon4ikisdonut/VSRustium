@@ -283,6 +283,7 @@ pub fn builtin_commands() -> Vec<CommandDescriptor> {
             Some("Explorer"),
             None
         ),
+        cmd!("renameFile", "Rename File or Folder…", Some("Explorer"), Some("F2")),
         cmd!("workbench.view.search", "Show Search", Some("View"), Some("Ctrl+Shift+F")),
         cmd!("workbench.action.findInFiles", "Find in Files", Some("Search"), None),
         cmd!("filesExplorer.findInFolder", "Find in Folder…", Some("Search"), None),

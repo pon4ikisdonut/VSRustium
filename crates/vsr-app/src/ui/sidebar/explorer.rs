@@ -82,6 +82,55 @@ pub(crate) fn focus_explorer(state: &mut VsrAppState, ctx: &Context) {
     }
 }
 
+pub(crate) fn rename_file(state: &mut VsrAppState, ctx: &Context) {
+    if crate::app::modal_input_active(state, ctx) || crate::app::editing_text_field(ctx) {
+        return;
+    }
+    // The palette releases keyboard focus before executing a command. Resolve
+    // the selected path again, never the active editor or a nearby row.
+    let target = super::selected_explorer(state, ctx)
+        .filter(|view| {
+            view.last_file.as_deref() == state.active_tab_ref().and_then(|t| t.file_path())
+        })
+        .and_then(|view| {
+            let tree = state.file_tree.as_ref()?;
+            let rows = TreeRows::new(tree);
+            let (depth, entry) = rows.row(view.index(&rows)?);
+            let path = entry.path.clone();
+            if depth == 0 && tree.root().path.as_os_str().is_empty() {
+                Some(super::Overlay::RenameWorkspaceFolder { path })
+            } else {
+                Some(super::Overlay::RenameEntry { path })
+            }
+        });
+    if let Some(overlay) = target {
+        super::open_overlay(state, overlay);
+    } else {
+        state.toast(vsr_core::NotificationLevel::Info, "Select a file or folder in Explorer.");
+    }
+}
+
+pub(crate) fn finish_rename(state: &mut VsrAppState, ctx: &Context, from: &Path, to: &Path) {
+    let Some(mut view) = super::selected_explorer(state, ctx) else { return };
+    if view.selection() != Some(from)
+        || state.find_bar.open
+        || crate::app::modal_input_active(state, ctx)
+    {
+        return;
+    }
+    let Some(tree) = state.file_tree.as_ref() else { return };
+    // The active document may have been rebound along with the renamed folder.
+    view.last_file = state.active_tab_ref().and_then(|tab| tab.file_path()).map(PathBuf::from);
+    if let Some(path) = view.selected_file.as_mut().or(view.selected_dir.as_mut()) {
+        *path = to.to_owned();
+    }
+    if view.current(&TreeRows::new(tree), false).is_some() {
+        view.moved_folder = Some(to.to_owned());
+    }
+    ctx.data_mut(|d| d.insert_temp(explorer_id(state), view));
+    take_keyboard(state, ctx);
+}
+
 // OrderedInput has already offered bindings and chord prefixes to the user.
 // Keep the remaining presses in order, even when several share an OS batch.
 pub(super) fn keys(state: &mut VsrAppState, ui: &egui::Ui) -> Vec<Key> {

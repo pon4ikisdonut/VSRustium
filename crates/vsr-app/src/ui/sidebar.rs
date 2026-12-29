@@ -141,20 +141,25 @@ fn explorer_id(state: &VsrAppState) -> egui::Id {
     egui::Id::new(("explorer", state.workspace_id()))
 }
 
-pub(crate) fn find_in_folder(state: &mut VsrAppState, ctx: &egui::Context) {
-    let active = state.active_tab_ref().and_then(|tab| tab.file_path());
-    let selected = if state.sidebar_visible
+fn selected_explorer(state: &VsrAppState, ctx: &egui::Context) -> Option<ExplorerView> {
+    if state.sidebar_visible
         && state.active_view == ActivityView::Explorer
         && !state.editor_focused
         && !state.terminal_focused
         && !state.debug_console_focused
     {
         ctx.data(|d| d.get_temp::<ExplorerView>(explorer_id(state)))
-            .filter(|view| view.last_file.as_deref() == active && !view.collapsed)
-            .and_then(|view| view.folder(state.file_tree.as_ref()?).map(PathBuf::from))
+            .filter(|view| !view.collapsed && view.selection().is_some())
     } else {
         None
-    };
+    }
+}
+
+pub(crate) fn find_in_folder(state: &mut VsrAppState, ctx: &egui::Context) {
+    let active = state.active_tab_ref().and_then(|tab| tab.file_path());
+    let selected = selected_explorer(state, ctx)
+        .filter(|view| view.last_file.as_deref() == active)
+        .and_then(|view| view.folder(state.file_tree.as_ref()?).map(PathBuf::from));
     let Some(dir) = selected.or_else(|| active?.parent().map(PathBuf::from)) else {
         state.toast(
             NotificationLevel::Info,
@@ -986,7 +991,9 @@ mod controls;
 mod explorer;
 pub(super) use controls::confirmation_modal;
 use explorer::release_explorer;
-pub(crate) use explorer::{explorer_focused, focus_explorer, pause_explorer};
+pub(crate) use explorer::{
+    explorer_focused, finish_rename, focus_explorer, pause_explorer, rename_file,
+};
 mod debug;
 mod extensions;
 mod search;

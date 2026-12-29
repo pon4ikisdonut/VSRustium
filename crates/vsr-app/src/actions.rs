@@ -247,6 +247,7 @@ pub fn execute_command(state: &mut VsrAppState, ctx: &Context, command_id: &str)
             crate::ui::sidebar::focus_search(state, ctx, false);
         }
         "filesExplorer.findInFolder" => crate::ui::sidebar::find_in_folder(state, ctx),
+        "renameFile" => crate::ui::sidebar::rename_file(state, ctx),
         "workbench.action.replaceInFiles" => {
             crate::ui::sidebar::focus_search(state, ctx, true);
         }
