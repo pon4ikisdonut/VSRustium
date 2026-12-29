@@ -230,6 +230,7 @@ impl VsrAppState {
             match pending.try_recv() {
                 Ok(Ok(Loaded::Preview(preview))) => picker.preview = Some(preview),
                 Ok(Ok(Loaded::Jump(position, file))) => {
+                    let origin = self.active_tab;
                     if let Some((path, bytes, snapshot)) = file {
                         self.register_file(path, &bytes, snapshot);
                     } else if let Some((id, _)) =
@@ -239,7 +240,7 @@ impl VsrAppState {
                     } else {
                         return;
                     }
-                    self.navigate_to(position);
+                    self.jump_to(origin, position);
                     return;
                 }
                 Ok(Err(err)) => picker.error = Some(err),

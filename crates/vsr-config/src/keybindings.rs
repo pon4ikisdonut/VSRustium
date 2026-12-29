@@ -191,6 +191,8 @@ impl KeybindingMatcher {
             ),
             ("ctrl+tab", "workbench.action.quickOpenPreviousRecentlyUsedEditor", switch_editor),
             ("ctrl+shift+tab", "workbench.action.quickOpenLeastRecentlyUsedEditor", switch_editor),
+            ("alt+left", "workbench.action.navigateBack", switch_editor),
+            ("alt+right", "workbench.action.navigateForward", switch_editor),
             ("ctrl+g", "workbench.action.gotoLine", None),
             ("ctrl+shift+o", "workbench.action.gotoSymbol", Some("editorTextFocus")),
             ("ctrl+s", "workbench.action.files.save", Some("!terminalFocus")),

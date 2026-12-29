@@ -102,6 +102,16 @@ impl VsrAppState {
     /// Selecting a visible tab follows it. Other tabs replace the focused pane.
     pub(crate) fn select_tab(&mut self, id: u64) {
         if self.active_tab != Some(id) {
+            if let Some(previous) = self.active_tab_ref().map(|tab| tab.id) {
+                self.navigation.left_tab(previous);
+            }
+        }
+        self.activate_tab(id);
+    }
+
+    // History replay still uses the normal split and Ctrl+Tab focus rules.
+    pub(super) fn activate_tab(&mut self, id: u64) {
+        if self.active_tab != Some(id) {
             self.mru.visit(id);
             if self.split_editor && self.secondary_tab == Some(id) {
                 self.secondary_tab = self.active_tab;

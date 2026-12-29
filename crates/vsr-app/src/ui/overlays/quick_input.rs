@@ -101,15 +101,7 @@ impl Item {
                     Err(err) => state.toast(NotificationLevel::Error, format!("Theme: {err}")),
                 }
             }
-            Action::Line(pos) => {
-                if let Some(doc) = state.active_doc_mut() {
-                    let ch = doc.buffer.pos_to_char(pos);
-                    doc.cursors = vec![vsr_editor::Cursor::collapsed(ch)];
-                    doc.scroll.first_visible_line = pos.line.saturating_sub(5);
-                    state.editor_focused = true;
-                    state.terminal_focused = false;
-                }
-            }
+            Action::Line(pos) => state.jump_to(state.active_tab, pos),
         }
     }
 }

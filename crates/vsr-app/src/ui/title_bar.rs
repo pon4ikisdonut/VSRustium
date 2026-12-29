@@ -1,13 +1,12 @@
 //! Window controls, menus, and the centered command picker.
 
-use std::collections::VecDeque;
-
 use egui::{
     pos2, vec2, Align2, Button, Color32, CornerRadius, FontId, Key, Modifiers, PointerButton, Pos2,
     Rect, RichText, Sense, Stroke, StrokeKind, Ui, ViewportCommand,
 };
 
 use crate::actions::execute_command;
+use crate::state::navigation::{BACK, FORWARD};
 use crate::state::VsrAppState;
 use crate::theme::ThemePalette;
 use crate::ui::icons;
@@ -21,68 +20,14 @@ const SIDEBAR: &str = "workbench.action.toggleSidebarVisibility";
 const PANEL: &str = "workbench.action.togglePanel";
 const SPLIT: &str = "workbench.action.splitEditor";
 
-#[derive(Clone, Copy)]
-enum Action {
-    Command(&'static str),
-    Back,
-    Forward,
-}
-
-// Tab IDs remain stable across reordering and Save As. Observe the active tab
-// once per frame so navigation also covers the explorer, quick open and LSP.
-#[derive(Clone, Default)]
-struct History {
-    current: Option<u64>,
-    back: VecDeque<u64>,
-    forward: VecDeque<u64>,
-}
-
-impl History {
-    fn observe(&mut self, state: &VsrAppState) {
-        let open = |id: &u64| state.tabs.iter().any(|tab| tab.id == *id);
-        self.back.retain(open);
-        self.forward.retain(open);
-        if state.active_tab == self.current {
-            return;
-        }
-        if let Some(previous) = self.current.filter(open) {
-            self.back.push_back(previous);
-            if self.back.len() > 100 {
-                self.back.pop_front();
-            }
-            self.forward.clear();
-        }
-        self.current = state.active_tab;
-        while self.back.back().is_some_and(|id| Some(*id) == self.current) {
-            self.back.pop_back();
-        }
-        while self.forward.back().is_some_and(|id| Some(*id) == self.current) {
-            self.forward.pop_back();
-        }
-    }
-
-    fn navigate(&mut self, state: &mut VsrAppState, action: Action) {
-        let (from, to) = match action {
-            Action::Back => (&mut self.back, &mut self.forward),
-            Action::Forward => (&mut self.forward, &mut self.back),
-            Action::Command(_) => return,
-        };
-        if let Some(id) = from.pop_back() {
-            if let Some(current) = self.current.replace(id) {
-                to.push_back(current);
-            }
-            state.select_tab(id);
-        }
-    }
-}
+type Pending = Option<&'static str>;
 
 enum Item {
     Command(&'static str, &'static str, &'static str),
     Submenu(&'static str, &'static [Item]),
     Separator,
-    Navigate(&'static str, Action, &'static str),
 }
-use Item::{Command, Navigate, Separator, Submenu};
+use Item::{Command, Separator, Submenu};
 
 const APPEARANCE: &[Item] = &[
     Command("Full Screen", "workbench.action.toggleFullScreen", "F11"),
@@ -221,8 +166,8 @@ const MENUS: &[(&str, Key, &[Item])] = &[
         "Go",
         Key::G,
         &[
-            Navigate("Back", Action::Back, "Alt+Left"),
-            Navigate("Forward", Action::Forward, "Alt+Right"),
+            Command("Back", BACK, "Alt+Left"),
+            Command("Forward", FORWARD, "Alt+Right"),
             Separator,
             Command("Go to File...", "workbench.action.quickOpen", "Ctrl+P"),
             Command("Focus and Select Breadcrumbs", "breadcrumbs.focusAndSelect", "Ctrl+Shift+."),
@@ -285,9 +230,6 @@ const MENUS: &[(&str, Key, &[Item])] = &[
 /// widths, hover states and popups never alter the panel's height.
 pub fn show(state: &mut VsrAppState, ui: &mut Ui) {
     let ctx = ui.ctx().clone();
-    let history_id = ui.id().with("tab_history");
-    let mut history = ctx.data_mut(|d| d.remove_temp::<History>(history_id).unwrap_or_default());
-    history.observe(state);
     let p = &state.palette;
     let (bar, background) =
         ui.allocate_exact_size(vec2(ui.available_width(), HEIGHT), Sense::click_and_drag());
@@ -323,15 +265,7 @@ pub fn show(state: &mut VsrAppState, ui: &mut Ui) {
     let layout_width = if bar.width() >= 525.0 { 108.0 } else { 30.0 };
     right -= layout_width;
     let menu_room = (right - left - NAV_WIDTH - MIN_CENTER_WIDTH - 16.0).max(38.0);
-    left += menu_bar(
-        ui,
-        state,
-        &history,
-        &mut menus,
-        pos2(left, bar.center().y),
-        menu_room,
-        &mut pending,
-    );
+    left += menu_bar(ui, state, &mut menus, pos2(left, bar.center().y), menu_room, &mut pending);
 
     let start = left + NAV_WIDTH + 8.0;
     let end = right - 8.0;
@@ -346,15 +280,14 @@ pub fn show(state: &mut VsrAppState, ui: &mut Ui) {
         let x = (bar.center().x - width / 2.0).clamp(start, end - width).round();
         let center = Rect::from_min_size(pos2(x, bar.center().y - 12.0), vec2(width.round(), 24.0));
         if command_center(ui, state, center) {
-            pending = Some(Action::Command("workbench.action.quickOpen"));
+            pending = Some("workbench.action.quickOpen");
         }
-        for (offset, glyph, action, enabled, hint) in [
-            (47.0, '\u{ea9b}', Action::Back, !history.back.is_empty(), "Back (Alt+Left)"),
-            (21.0, '\u{ea9c}', Action::Forward, !history.forward.is_empty(), "Forward (Alt+Right)"),
-        ] {
+        for (offset, glyph, command, hint) in
+            [(47.0, '\u{ea9b}', BACK, "Back"), (21.0, '\u{ea9c}', FORWARD, "Forward")]
+        {
             let at = pos2(x - offset, bar.center().y);
-            if icon_button(ui, p, at, glyph, hint, enabled) {
-                pending = Some(action);
+            if icon_button(ui, state, at, glyph, command, hint, state.can_navigate(command)) {
+                pending = Some(command);
             }
         }
     }
@@ -376,8 +309,16 @@ pub fn show(state: &mut VsrAppState, ui: &mut Ui) {
             (89.0, '\u{eb56}', SPLIT, "Split Editor Right (Ctrl+\\)"),
         ] {
             let enabled = command != SPLIT || !state.tabs.is_empty();
-            if icon_button(ui, p, pos2(right + offset, bar.center().y), glyph, hint, enabled) {
-                pending = Some(Action::Command(command));
+            if icon_button(
+                ui,
+                state,
+                pos2(right + offset, bar.center().y),
+                glyph,
+                command,
+                hint,
+                enabled,
+            ) {
+                pending = Some(command);
             }
         }
     }
@@ -389,11 +330,10 @@ pub fn show(state: &mut VsrAppState, ui: &mut Ui) {
     );
     let open = menus
         .bar_menu(&layout, |ui| {
-            show_items(ui, state, &history, APPEARANCE, &mut pending);
+            show_items(ui, state, APPEARANCE, &mut pending);
             show_items(
                 ui,
                 state,
-                &history,
                 &[Separator, Command("Split Editor Right", SPLIT, "Ctrl+\\")],
                 &mut pending,
             );
@@ -408,20 +348,9 @@ pub fn show(state: &mut VsrAppState, ui: &mut Ui) {
     }
     menus.store(&ctx, ui.id());
 
-    if shortcuts_enabled(state, &ctx) {
-        for (key, action) in [(Key::ArrowLeft, Action::Back), (Key::ArrowRight, Action::Forward)] {
-            if ctx.input_mut(|i| i.consume_key(Modifiers::ALT, key)) {
-                pending = Some(action);
-            }
-        }
+    if let Some(command) = pending {
+        execute_command(state, &ctx, command);
     }
-    if let Some(action) = pending {
-        match action {
-            Action::Command(command) => execute_command(state, &ctx, command),
-            Action::Back | Action::Forward => history.navigate(state, action),
-        }
-    }
-    ctx.data_mut(|d| d.insert_temp(history_id, history));
 }
 
 fn logo(painter: &egui::Painter, center: Pos2) {
@@ -454,13 +383,7 @@ fn logo(painter: &egui::Painter, center: Pos2) {
     ));
 }
 
-fn window_controls(
-    ui: &Ui,
-    bar: Rect,
-    p: &ThemePalette,
-    maximized: bool,
-    pending: &mut Option<Action>,
-) {
+fn window_controls(ui: &Ui, bar: Rect, p: &ThemePalette, maximized: bool, pending: &mut Pending) {
     let (maximize, label) =
         if maximized { ('\u{eabb}', "Restore") } else { ('\u{eab9}', "Maximize") };
     for (index, (glyph, hint)) in
@@ -482,7 +405,7 @@ fn window_controls(
             match index {
                 0 => ui.ctx().send_viewport_cmd(ViewportCommand::Minimized(true)),
                 1 => ui.ctx().send_viewport_cmd(ViewportCommand::Maximized(!maximized)),
-                _ => *pending = Some(Action::Command("workbench.action.quit")),
+                _ => *pending = Some("workbench.action.quit"),
             }
         }
     }
@@ -490,12 +413,14 @@ fn window_controls(
 
 fn icon_button(
     ui: &Ui,
-    p: &ThemePalette,
+    state: &VsrAppState,
     at: Pos2,
     glyph: char,
+    command: &str,
     hint: &str,
     enabled: bool,
 ) -> bool {
+    let p = &state.palette;
     let rect = Rect::from_center_size(at, vec2(22.0, 22.0));
     let button = ui.interact(rect, ui.id().with(hint), Sense::click_and_drag());
     if enabled && button.hovered() {
@@ -503,6 +428,11 @@ fn icon_button(
     }
     let color = if enabled { p.title_bar_fg } else { p.title_bar_fg.gamma_multiply(0.4) };
     icons::codicon(ui.painter(), at, glyph, 16.0, color);
+    if enabled && button.hovered() && matches!(command, BACK | FORWARD) {
+        if let Some(keys) = crate::keybindings::hint(&state.keybindings, command, "") {
+            return button.on_hover_text(format!("{hint} ({keys})")).clicked();
+        }
+    }
     enabled && button.on_hover_text(hint).clicked()
 }
 
@@ -573,23 +503,18 @@ fn shortcuts_enabled(state: &VsrAppState, ctx: &egui::Context) -> bool {
 /// Title bar shortcuts run after keybinding dispatch and cannot advertise
 /// themselves through the matcher. Keep the menu keys in one place.
 pub(crate) fn alt_shortcut(key: &str) -> Option<String> {
-    match key {
-        "left" => Some("Go Back".into()),
-        "right" => Some("Go Forward".into()),
-        _ => MENUS.iter().find_map(|&(name, menu_key, _)| {
-            (crate::app::keybinding_key(menu_key) == key).then(|| format!("{name} menu"))
-        }),
-    }
+    MENUS.iter().find_map(|&(name, menu_key, _)| {
+        (crate::app::keybinding_key(menu_key) == key).then(|| format!("{name} menu"))
+    })
 }
 
 fn menu_bar(
     ui: &Ui,
     state: &VsrAppState,
-    history: &History,
     menus: &mut egui::menu::BarState,
     start: Pos2,
     room: f32,
-    pending: &mut Option<Action>,
+    pending: &mut Pending,
 ) -> f32 {
     let p = &state.palette;
     let font = FontId::proportional(MENU_FONT);
@@ -628,8 +553,7 @@ fn menu_bar(
         if shortcut {
             menus.replace(egui::menu::MenuRoot::new(rect.left_bottom(), button.id));
         }
-        let open =
-            menus.bar_menu(&button, |ui| show_items(ui, state, history, items, pending)).is_some();
+        let open = menus.bar_menu(&button, |ui| show_items(ui, state, items, pending)).is_some();
         if open || button.hovered() {
             ui.painter().rect_filled(rect, 5, p.list_hover_bg);
         }
@@ -648,7 +572,7 @@ fn menu_bar(
                 style_menu(ui, p);
                 for (name, _, items) in &MENUS[count..] {
                     ui.menu_button(RichText::new(*name).size(MENU_FONT), |ui| {
-                        show_items(ui, state, history, items, pending)
+                        show_items(ui, state, items, pending)
                     });
                 }
             })
@@ -686,13 +610,7 @@ fn style_menu(ui: &mut Ui, p: &ThemePalette) {
     }
 }
 
-fn show_items(
-    ui: &mut Ui,
-    state: &VsrAppState,
-    history: &History,
-    items: &[Item],
-    pending: &mut Option<Action>,
-) {
+fn show_items(ui: &mut Ui, state: &VsrAppState, items: &[Item], pending: &mut Pending) {
     style_menu(ui, &state.palette);
     let debugging = state.dap_host.has_session();
     let paused = debugging && state.debug.dap_state == Some(vsr_lsp::DapState::Stopped);
@@ -704,20 +622,13 @@ fn show_items(
             }
             Submenu(name, items) => {
                 ui.menu_button(RichText::new(name).size(MENU_FONT), |ui| {
-                    show_items(ui, state, history, items, pending)
+                    show_items(ui, state, items, pending)
                 });
                 continue;
             }
-            Navigate(name, action, shortcut) => {
-                let enabled = match action {
-                    Action::Back => !history.back.is_empty(),
-                    Action::Forward => !history.forward.is_empty(),
-                    Action::Command(_) => true,
-                };
-                (name, action, shortcut, enabled, false)
-            }
             Command(name, id, shortcut) => {
                 let enabled = match id {
+                    BACK | FORWARD => state.can_navigate(id),
                     "workbench.action.debug.start" => !debugging && !state.task_runner.prelaunch(),
                     "workbench.action.debug.stop" => {
                         debugging
@@ -758,16 +669,11 @@ fn show_items(
                     }
                     _ => false,
                 };
-                (name, Action::Command(id), shortcut, enabled, checked)
+                (name, id, shortcut, enabled, checked)
             }
         };
-        let binding;
-        let shortcut = if let Action::Command(id) = action {
-            binding = crate::keybindings::hint(&state.keybindings, id, shortcut);
-            binding.as_deref().unwrap_or_default()
-        } else {
-            shortcut
-        };
+        let binding = crate::keybindings::hint(&state.keybindings, action, shortcut);
+        let shortcut = binding.as_deref().unwrap_or_default();
         let row = Button::new(RichText::new(name).size(MENU_FONT))
             .wrap_mode(egui::TextWrapMode::Extend)
             .shortcut_text(RichText::new(shortcut).size(MENU_FONT));
@@ -894,17 +800,62 @@ mod tests {
     }
 
     #[test]
-    fn title_shortcuts_open_visible_and_overflow_menus_and_navigate_tabs() {
+    fn title_shortcuts_open_visible_and_overflow_menus_without_a_second_alt_handler() {
+        for width in [400., 1200.] {
+            let (ctx, mut state) = setup();
+            frame(&ctx, &mut state, width, vec![]);
+            let second = state.new_untitled_tab();
+            // A disabled or rebound shortcut must not run a second time here.
+            frame(&ctx, &mut state, width, vec![alt(Key::ArrowLeft)]);
+            assert_eq!(state.active_tab, Some(second));
+            assert_eq!(frame(&ctx, &mut state, width, vec![alt(Key::R)]), Some("Run"));
+        }
+    }
+
+    #[test]
+    fn navigation_buttons_replay_the_same_history_in_compact_and_wide_windows() {
         for width in [400., 1200.] {
             let (ctx, mut state) = setup();
             let first = state.active_tab;
-            frame(&ctx, &mut state, width, vec![]);
             let second = state.new_untitled_tab();
-            frame(&ctx, &mut state, width, vec![alt(Key::ArrowLeft)]);
-            assert_eq!(state.active_tab, first);
-            frame(&ctx, &mut state, width, vec![alt(Key::ArrowRight)]);
-            assert_eq!(state.active_tab, Some(second));
-            assert_eq!(frame(&ctx, &mut state, width, vec![alt(Key::R)]), Some("Run"));
+            let paint = |state: &mut VsrAppState, events| {
+                let input = RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(width, 550.))),
+                    events,
+                    ..Default::default()
+                };
+                ctx.run(input, |ctx| {
+                    egui::TopBottomPanel::top("title")
+                        .exact_height(HEIGHT)
+                        .frame(egui::Frame::NONE)
+                        .show(ctx, |ui| show(state, ui));
+                })
+            };
+            for (glyph, expected) in [("\u{ea9b}", first), ("\u{ea9c}", Some(second))] {
+                let pos = paint(&mut state, vec![])
+                    .shapes
+                    .iter()
+                    .find_map(|s| match &s.shape {
+                        egui::Shape::Text(t) if t.galley.text() == glyph => {
+                            Some(t.visual_bounding_rect().center())
+                        }
+                        _ => None,
+                    })
+                    .expect("navigation button");
+                let _ = paint(&mut state, vec![Event::PointerMoved(pos)]);
+                for pressed in [true, false] {
+                    let _ = paint(
+                        &mut state,
+                        vec![Event::PointerButton {
+                            pos,
+                            pressed,
+                            button: PointerButton::Primary,
+                            modifiers: Modifiers::NONE,
+                        }],
+                    );
+                }
+                assert_eq!(state.active_tab, expected);
+            }
         }
     }
 }

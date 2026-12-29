@@ -11,7 +11,7 @@ use vsr_config::{
 
 use crate::actions::execute_command;
 use crate::fonts::install_fonts;
-use crate::state::{Overlay, PanelTab, VsrAppState};
+use crate::state::{navigation, Overlay, PanelTab, VsrAppState};
 use crate::theme::apply_egui_visuals;
 use crate::ui::{activity_bar, editor_area, overlays, panel, sidebar, status_bar, title_bar};
 
@@ -275,6 +275,11 @@ impl VsrApp {
                 Dispatch::Command(command) => {
                     self.pending_chords.clear();
                     self.pending_chord_since = None;
+                    if matches!(command.as_str(), navigation::BACK | navigation::FORWARD)
+                        && !self.can_switch(ctx)
+                    {
+                        continue;
+                    }
                     if mru::is_tab(event) && mru::command(&command) {
                         if self.input.tab_owned_by_widget || !self.can_switch(ctx) {
                             continue;
@@ -342,6 +347,11 @@ fn find_dispatch(
             if pending.is_empty()
                 && ((candidate.key == "tab" && mru::command(&command))
                     || (candidate.key == "\\" && command == "editor.action.jumpToBracket")
+                    || (candidate.modifiers.alt
+                        && matches!(
+                            (candidate.key.as_str(), command.as_str()),
+                            ("left", navigation::BACK) | ("right", navigation::FORWARD)
+                        ))
                     || (candidate.key == "f" && command == "workbench.action.terminal.focusFind")
                     || (candidate.key == "f" && command == "workbench.view.search")
                     || (candidate.key == "h" && command == "workbench.action.replaceInFiles"))

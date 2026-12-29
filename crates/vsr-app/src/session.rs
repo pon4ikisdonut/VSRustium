@@ -451,6 +451,8 @@ pub fn restore(state: &mut VsrAppState) -> Result<usize> {
         state.select_tab(id);
     }
     state.editor_focused = state.active_doc().is_some();
+    // Opening a batch of restored tabs is not user navigation.
+    state.navigation = Default::default();
     state.recovery_history.remember(&path, digest);
     Ok(restored)
 }

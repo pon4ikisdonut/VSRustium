@@ -8,6 +8,7 @@ use crate::ui::editor_area;
 
 mod bracket;
 mod find_files;
+mod navigation;
 
 fn key_event(key: Key, pressed: bool) -> Event {
     Event::Key { key, physical_key: None, pressed, repeat: false, modifiers: egui::Modifiers::NONE }

@@ -151,6 +151,8 @@ pub fn builtin_commands() -> Vec<CommandDescriptor> {
             Some("Go"),
             Some("Ctrl+Shift+Tab")
         ),
+        cmd!("workbench.action.navigateBack", "Go Back", Some("Go"), Some("Alt+Left")),
+        cmd!("workbench.action.navigateForward", "Go Forward", Some("Go"), Some("Alt+Right")),
         cmd!("workbench.action.quickOpen", "Go to File...", Some("Go"), Some("Ctrl+P")),
         cmd!(
             "breadcrumbs.focusAndSelect",

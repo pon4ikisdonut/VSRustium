@@ -38,6 +38,7 @@ use crate::theme::ThemePalette;
 pub(crate) mod breakpoints;
 mod debug_console;
 pub(crate) mod definition;
+pub(crate) mod navigation;
 pub(crate) mod quick_open;
 pub use debug_console::DebugConsole;
 mod rename;
@@ -753,6 +754,7 @@ pub struct VsrAppState {
     pub tabs: Vec<EditorTab>,
     pinned_tabs: BTreeSet<u64>,
     pub(crate) mru: crate::app::mru::History,
+    pub(crate) navigation: navigation::History,
     closed_files: Vec<(PathBuf, Position, bool)>,
     pub active_tab: Option<u64>,
     /// The tab in the unfocused pane. Mirrors share an ID, buffer and undo history.
@@ -990,6 +992,7 @@ impl VsrAppState {
             tabs: Vec::new(),
             pinned_tabs: BTreeSet::new(),
             mru: Default::default(),
+            navigation: Default::default(),
             closed_files: Vec::new(),
             active_tab: None,
             secondary_tab: None,
@@ -1227,6 +1230,9 @@ impl VsrAppState {
             self.debug.launch = crate::launch::LaunchProfiles::default();
         }
         self.mru.cancel();
+        if !editing_workspace {
+            self.navigation = Default::default();
+        }
         self.file_ranking.clear();
         self.file_index = Arc::default();
         if self.workspace_file != file {
@@ -1923,11 +1929,12 @@ impl VsrAppState {
 
     /// Opens a file and places the cursor on a 1-based `(line, column)`.
     pub fn open_file_at(&mut self, path: &Path, line_1based: usize, col_1based: usize) {
+        let origin = self.active_tab;
         if self.open_file(path).is_some() {
-            self.navigate_to(Position::new(
-                line_1based.saturating_sub(1),
-                col_1based.saturating_sub(1),
-            ));
+            self.jump_to(
+                origin,
+                Position::new(line_1based.saturating_sub(1), col_1based.saturating_sub(1)),
+            );
         }
     }
 
@@ -2067,6 +2074,7 @@ impl VsrAppState {
         };
         let removed = self.tabs.remove(pos);
         self.mru.closed(tab_id);
+        self.navigation.closed(tab_id);
         if self.markdown_side.as_ref().is_some_and(|side| side.tab == tab_id) {
             crate::preview::side::close(self);
         }
