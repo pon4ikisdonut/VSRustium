@@ -137,17 +137,29 @@ enum Marker {
     Unknown,
 }
 
-// A worktree may have changed attributes since the merge. Use the actual
-// opening marker, then require exactly that width throughout the file.
+// Track all possible widths in a single pass. A literal here-string or
+// documentation example before the first real hunk must not select its width.
 fn detect_width(text: &str) -> usize {
-    let text = text.strip_prefix('\u{feff}').unwrap_or(text);
-    for line in text.lines().filter(|line| line.starts_with("<<<")) {
-        let size = line.bytes().take_while(|&b| b == b'<').count();
-        if (3..=128).contains(&size) && line[size..].starts_with(' ') {
-            return size;
+    let mut opened = [false; 129];
+    let mut divided = [false; 129];
+    let mut fallback = None;
+    for line in text.strip_prefix('\u{feff}').unwrap_or(text).lines() {
+        let Some(&first @ (b'<' | b'=' | b'>')) = line.as_bytes().first() else { continue };
+        let size = line.bytes().take_while(|&b| b == first).count();
+        if !(3..=128).contains(&size) {
+            continue;
+        }
+        match marker(line, size) {
+            Some(Marker::Head) => {
+                fallback.get_or_insert(size);
+                opened[size] = true;
+            }
+            Some(Marker::Divider) if opened[size] => divided[size] = true,
+            Some(Marker::Tail) if divided[size] => return size,
+            _ => {}
         }
     }
-    DEFAULT_WIDTH
+    fallback.unwrap_or(DEFAULT_WIDTH)
 }
 
 fn marker(line: &str, width: usize) -> Option<Marker> {
@@ -265,6 +277,13 @@ impl Source {
             }
             match marker(row, self.marker_size) {
                 None => {}
+                // Only tolerate a different labelled opener in the preamble.
+                // Nested markers, mixed complete hunks and draft edits stay strict.
+                Some(Marker::Unknown)
+                    if head.is_none() && self.hunks.is_empty() && row.starts_with("<<<") && {
+                        let n = row.bytes().take_while(|&b| b == b'<').count();
+                        n <= 128 && n != self.marker_size && row[n..].starts_with(' ')
+                    } => {}
                 // A Setext heading can have a line of equals signs. A
                 // divider matching this file's markers remains ambiguous.
                 Some(Marker::Unknown)

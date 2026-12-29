@@ -464,3 +464,18 @@ fn egui_selects_both_orders_applies_and_protects_invalid_drafts_on_escape() {
     assert!(s.drafts[&1].invalid && s.drafts[&1].result.contains("unfinished"));
     assert_eq!(f.text(), format!("{FIRST}{SECOND}"));
 }
+
+#[test]
+fn custom_width_ignores_literal_openers_before_the_first_hunk() {
+    let prefix = "\u{feff}<<< value\r\n<<<<<<< note\r\n";
+    let input = format!("{prefix}<<<<<<<<<< HEAD\r\na\r\n==========\r\nb\r\n>>>>>>>>>> topic\r\n");
+    let mut f = Project::new(&input);
+    let mut session = Session::new(&f.state).unwrap();
+    assert_eq!(session.source.marker_size, 10);
+    session.choose(Pick::Incoming);
+    assert!(session.apply(&mut f.state));
+    assert_eq!(f.text(), format!("{prefix}b\r\n"));
+    assert!(session.source.problem.is_none());
+    assert!(session.undo(&mut f.state));
+    assert_eq!(f.text(), input);
+}
