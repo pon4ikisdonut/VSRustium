@@ -171,6 +171,7 @@ const MENUS: &[(&str, Key, &[Item])] = &[
         &[
             Command("Select All", "editor.action.selectAll", "Ctrl+A"),
             Command("Select Line", "editor.action.selectLine", "Ctrl+L"),
+            Command("Select to Bracket", "editor.action.selectToBracket", ""),
             Separator,
             Command("Copy Line Down", "editor.action.copyLinesDownAction", "Shift+Alt+Down"),
             Command("Move Line Up", "editor.action.moveLinesUpAction", "Alt+Up"),
@@ -227,6 +228,7 @@ const MENUS: &[(&str, Key, &[Item])] = &[
             Command("Focus and Select Breadcrumbs", "breadcrumbs.focusAndSelect", "Ctrl+Shift+."),
             Command("Go to Symbol in Editor...", "workbench.action.gotoSymbol", "Ctrl+Shift+O"),
             Command("Go to Line/Column...", "workbench.action.gotoLine", "Ctrl+G"),
+            Command("Go to Bracket", "editor.action.jumpToBracket", "Ctrl+Shift+\\"),
             Separator,
             Command("Go to Definition", "editor.action.revealDefinition", "F12"),
             Command("Peek Definition", "editor.action.peekDefinition", "Alt+F12"),

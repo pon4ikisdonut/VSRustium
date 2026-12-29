@@ -94,112 +94,88 @@ pub fn find_matching_bracket(buffer: &TextBuffer, cursor_char: usize) -> Option<
             .filter(|&prev| prev < len && BracketKind::classify(rope.char(prev)).is_some())
     }?;
 
-    // Stream through `0..=candidate` once to ensure `candidate` is not inside
-    // a comment or string literal and to capture the open-bracket stack up to it.
-    struct TargetBracket {
-        kind: BracketKind,
-        is_open: bool,
-        depth: usize,
-        matched_open: Option<(usize, usize)>,
-    }
-
-    let mut stack: Vec<(usize, BracketKind, usize)> = Vec::new(); // (char_idx, kind, depth)
+    // A forward lookup needs only the kinds (one byte per level). Keep
+    // opening offsets only when the target is a closing bracket.
+    let (_, forward) = BracketKind::classify(rope.char(candidate))?;
+    let mut stack = BracketStack::default();
+    let mut offsets = Vec::new();
+    let mut target_depth = 0;
     let mut state = ScanState::default();
     let mut iter = rope.chars().enumerate().peekable();
-    let mut target_info: Option<TargetBracket> = None;
-
     while let Some((char_idx, ch)) = iter.next() {
         let next = iter.peek().map(|&(_, c)| c);
         if state.step_skip(ch, next) {
+            if char_idx == candidate {
+                return None;
+            }
             if state.consume_extra {
                 iter.next();
                 state.consume_extra = false;
             }
-            if char_idx == candidate {
-                return None; // inside comment or string literal
-            }
             continue;
         }
-
-        if let Some((kind, is_open)) = BracketKind::classify(ch) {
-            if is_open {
-                let depth = stack.len();
-                if char_idx == candidate {
-                    target_info =
-                        Some(TargetBracket { kind, is_open: true, depth, matched_open: None });
-                    break;
-                }
-                stack.push((char_idx, kind, depth));
-            } else {
-                let found_pos = stack.iter().rposition(|&(_, k, _)| k == kind);
-                let matched = found_pos.map(|s_idx| {
-                    let (open_idx, _, open_depth) = stack.remove(s_idx);
-                    stack.truncate(s_idx);
-                    (open_idx, open_depth)
-                });
-                if char_idx == candidate {
-                    let (open_idx, open_depth) = matched?;
-                    target_info = Some(TargetBracket {
-                        kind,
-                        is_open: false,
-                        depth: open_depth,
-                        matched_open: Some((open_idx, open_depth)),
-                    });
-                    break;
-                }
+        let Some((kind, open)) = BracketKind::classify(ch) else { continue };
+        if open {
+            if char_idx == candidate {
+                target_depth = stack.len();
             }
-        } else if char_idx == candidate {
+            if !forward {
+                offsets.push(char_idx);
+            }
+            stack.push(kind, ());
+        } else {
+            let matched = stack.close(kind);
+            if char_idx == candidate || (char_idx > candidate && stack.len() <= target_depth) {
+                matched?;
+                let open_char = if forward { candidate } else { *offsets.last()? };
+                return Some(BracketMatch {
+                    kind,
+                    open_char,
+                    close_char: char_idx,
+                    open_pos: buffer.char_to_pos(open_char),
+                    close_pos: buffer.char_to_pos(char_idx),
+                    depth: stack.len(),
+                });
+            }
+            offsets.truncate(stack.len());
+        }
+    }
+    None
+}
+
+/// Use identical pairing rules for both directions and rainbow highlighting.
+/// Counts let a stray closer fail in O(1) even after a deep unmatched prefix.
+#[derive(Default)]
+struct BracketStack<T> {
+    entries: Vec<(BracketKind, T)>,
+    counts: [usize; 3],
+}
+
+impl<T> BracketStack<T> {
+    fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    fn push(&mut self, kind: BracketKind, data: T) {
+        self.entries.push((kind, data));
+        self.counts[kind as usize] += 1;
+    }
+
+    fn close(&mut self, kind: BracketKind) -> Option<T> {
+        if self.counts[kind as usize] == 0 {
             return None;
         }
-    }
-
-    let TargetBracket { kind, is_open, depth, matched_open } = target_info?;
-    if !is_open {
-        let (open_char, open_depth) = matched_open?;
-        return Some(BracketMatch {
-            kind,
-            open_char,
-            close_char: candidate,
-            open_pos: buffer.char_to_pos(open_char),
-            close_pos: buffer.char_to_pos(candidate),
-            depth: open_depth,
-        });
-    }
-
-    // Opening bracket: continue streaming forward using the existing iterator
-    // state to find its matching closing bracket without re-scanning the prefix.
-    let mut nesting = 1usize;
-    while let Some((char_idx, ch)) = iter.next() {
-        let next = iter.peek().map(|&(_, c)| c);
-        if state.step_skip(ch, next) {
-            if state.consume_extra {
-                iter.next();
-                state.consume_extra = false;
+        // On ([)] discard both crossed openers, preserving outer scopes.
+        let mut crossed = false;
+        while let Some((open, data)) = self.entries.pop() {
+            self.counts[open as usize] -= 1;
+            if open == kind {
+                return (!crossed).then_some(data);
             }
-            continue;
+            crossed = true;
         }
-        if let Some((k, open)) = BracketKind::classify(ch) {
-            if k == kind {
-                if open {
-                    nesting += 1;
-                } else {
-                    nesting -= 1;
-                    if nesting == 0 {
-                        return Some(BracketMatch {
-                            kind,
-                            open_char: candidate,
-                            close_char: char_idx,
-                            open_pos: buffer.char_to_pos(candidate),
-                            close_pos: buffer.char_to_pos(char_idx),
-                            depth,
-                        });
-                    }
-                }
-            }
-        }
+        None
     }
-
-    None
 }
 
 /// Computes rainbow bracket depths for all brackets visible in `start_line..end_line`.
@@ -223,8 +199,7 @@ pub fn colorize_brackets_in_lines(
         buffer.line_to_char(clamped_end_line)
     };
 
-    let mut stack: Vec<(usize, BracketKind, usize, Option<usize>)> = Vec::new();
-    // (char_idx, kind, depth, optional index into `out`)
+    let mut stack = BracketStack::default();
     let mut out: Vec<BracketColorSpan> = Vec::new();
     let mut state = ScanState::default();
 
@@ -247,10 +222,8 @@ pub fn colorize_brackets_in_lines(
             } else {
                 None
             };
-            stack.push((char_idx, kind, depth, out_idx));
-        } else if let Some(s_idx) = stack.iter().rposition(|&(_, k, _, _)| k == kind) {
-            let (_, _, open_depth, open_out_idx) = stack.remove(s_idx);
-            stack.truncate(s_idx);
+            stack.push(kind, out_idx);
+        } else if let Some(open_out_idx) = stack.close(kind) {
             if let Some(oi) = open_out_idx {
                 out[oi].unmatched = false;
             }
@@ -261,7 +234,7 @@ pub fn colorize_brackets_in_lines(
                     line: pos.line,
                     character: pos.character,
                     kind,
-                    depth: open_depth,
+                    depth: stack.len(),
                     unmatched: false,
                 });
             }
@@ -280,8 +253,7 @@ pub fn colorize_brackets_in_lines(
 
     // Check whether any visible opening brackets left on the stack close shortly
     // after the viewport (bounded lookahead so 100k-line files stay instant).
-    let has_visible_open = stack.iter().any(|&(_, _, _, oi)| oi.is_some());
-    if has_visible_open && resume_at < rope.len_chars() {
+    if let Some(first_visible) = stack.entries.iter().position(|(_, oi)| oi.is_some()) {
         let lookahead_end = end_char.saturating_add(MAX_LOOKAHEAD_CHARS).min(rope.len_chars());
         let mut iter = rope.chars_at(resume_at).peekable();
         let mut offset = 0usize;
@@ -301,15 +273,12 @@ pub fn colorize_brackets_in_lines(
             }
             if let Some((kind, is_open)) = BracketKind::classify(ch) {
                 if is_open {
-                    let depth = stack.len();
-                    stack.push((resume_at + offset, kind, depth, None));
-                } else if let Some(s_idx) = stack.iter().rposition(|&(_, k, _, _)| k == kind) {
-                    let (_, _, _, open_out_idx) = stack.remove(s_idx);
-                    stack.truncate(s_idx);
-                    if let Some(oi) = open_out_idx {
+                    stack.push(kind, None);
+                } else {
+                    if let Some(Some(oi)) = stack.close(kind) {
                         out[oi].unmatched = false;
                     }
-                    if !stack.iter().any(|&(_, _, _, oi)| oi.is_some()) {
+                    if stack.len() <= first_visible {
                         break;
                     }
                 }
@@ -411,6 +380,37 @@ impl ScanState {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn crossed_pairs_are_unmatched_in_both_directions_and_across_viewports() {
+        let text = "{([🌐\r\n)]()}\r\n[()]";
+        let buf = TextBuffer::from_text(text);
+        for i in [1, 2, 6, 7] {
+            assert_eq!(find_matching_bracket(&buf, i), None);
+        }
+        for (start, end, depth) in [(0, 10, 0), (8, 9, 1), (13, 16, 0), (14, 15, 1)] {
+            let pair = find_matching_bracket(&buf, start).expect("valid pair");
+            assert_eq!((pair.open_char, pair.close_char, pair.depth), (start, end, depth));
+            assert_eq!(find_matching_bracket(&buf, end), Some(pair));
+        }
+        let spans = colorize_brackets_in_lines(&buf, 0, 3);
+        let unmatched: Vec<_> = spans.iter().filter(|s| s.unmatched).map(|s| s.char_idx).collect();
+        assert_eq!(unmatched, [1, 2, 6, 7]);
+        let sliced: Vec<_> =
+            (0..3).flat_map(|line| colorize_brackets_in_lines(&buf, line, line + 1)).collect();
+        assert_eq!(sliced, spans);
+    }
+
+    #[test]
+    fn stray_closers_do_not_discard_real_pairs_in_a_deep_prefix() {
+        let n = 8192;
+        let text = format!("{}{}{}", "(".repeat(n), "]".repeat(n), ")".repeat(n));
+        let buf = TextBuffer::from_text(&text);
+        let pair = find_matching_bracket(&buf, 0).expect("outer pair");
+        assert_eq!(pair.close_char, 3 * n - 1);
+        assert_eq!(find_matching_bracket(&buf, 3 * n), Some(pair));
+        assert_eq!(find_matching_bracket(&buf, n), None);
+    }
 
     #[test]
     fn resuming_after_a_split_comment_delimiter_does_not_rescan_its_second_char() {

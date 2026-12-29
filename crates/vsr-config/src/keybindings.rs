@@ -260,6 +260,7 @@ impl KeybindingMatcher {
             ("shift+alt+a", "editor.action.blockComment", Some("editorTextFocus")),
             ("ctrl+shift+k", "editor.action.deleteLines", Some("editorTextFocus")),
             ("ctrl+l", "editor.action.selectLine", Some("editorTextFocus")),
+            ("ctrl+shift+\\", "editor.action.jumpToBracket", Some("editorTextFocus")),
             ("alt+up", "editor.action.moveLinesUpAction", Some("editorTextFocus")),
             ("alt+down", "editor.action.moveLinesDownAction", Some("editorTextFocus")),
             ("shift+alt+down", "editor.action.copyLinesDownAction", Some("editorTextFocus")),

@@ -159,6 +159,7 @@ pub fn builtin_commands() -> Vec<CommandDescriptor> {
             Some("Ctrl+Shift+.")
         ),
         cmd!("workbench.action.gotoLine", "Go to Line/Column...", Some("Go"), Some("Ctrl+G")),
+        cmd!("editor.action.jumpToBracket", "Go to Bracket", Some("Go"), Some("Ctrl+Shift+\\")),
         cmd!(
             "workbench.action.gotoSymbol",
             "Go to Symbol in Editor...",
@@ -298,6 +299,7 @@ pub fn builtin_commands() -> Vec<CommandDescriptor> {
         cmd!("editor.action.sortLinesAscending", "Sort Lines Ascending", None, None),
         cmd!("editor.action.sortLinesDescending", "Sort Lines Descending", None, None),
         cmd!("editor.action.removeDuplicateLines", "Delete Duplicate Lines", None, None),
+        cmd!("editor.action.selectToBracket", "Select to Bracket", Some("Selection"), None),
         cmd!(
             "editor.action.selectLine",
             "Expand Line Selection",

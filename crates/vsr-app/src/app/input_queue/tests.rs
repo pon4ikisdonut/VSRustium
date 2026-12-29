@@ -6,6 +6,7 @@ use crate::app::VsrApp;
 use crate::state::{Overlay, VsrAppState};
 use crate::ui::editor_area;
 
+mod bracket;
 mod find_files;
 
 fn key_event(key: Key, pressed: bool) -> Event {

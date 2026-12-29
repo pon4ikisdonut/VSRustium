@@ -141,9 +141,10 @@ impl OrderedInput {
                 }
                 Event::PointerMoved(_) if released => break,
                 Event::Key { key, pressed: true, modifiers, .. } => {
-                    let bound = key_event_specs(*key, *modifiers)
-                        .iter()
-                        .any(|spec| has_rule_or_prefix(bindings, std::slice::from_ref(spec)));
+                    let bound = super::bracket_shortcut(event)
+                        || key_event_specs(*key, *modifiers)
+                            .iter()
+                            .any(|spec| has_rule_or_prefix(bindings, std::slice::from_ref(spec)));
                     if pointer
                         || (keyboard
                             && (bound

@@ -343,6 +343,13 @@ pub fn execute_command(state: &mut VsrAppState, ctx: &Context, command_id: &str)
                 doc.delete_lines();
             }
         }
+        "editor.action.jumpToBracket" | "editor.action.selectToBracket" => {
+            crate::ui::code_editor::bracket::request(
+                state,
+                ctx,
+                command_id == "editor.action.selectToBracket",
+            );
+        }
         "editor.action.selectLine" => {
             if let Some(doc) = state.active_doc_mut() {
                 doc.select_line();

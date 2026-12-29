@@ -2,6 +2,7 @@
 //!
 //! Draws only visible lines for constant-time frame cost even on 100k+ line files.
 
+pub(crate) mod bracket;
 mod clipboard;
 pub(crate) use clipboard::forget_line_copy;
 mod find;
@@ -295,6 +296,10 @@ pub fn show(state: &mut VsrAppState, ui: &mut Ui, tab_idx: usize, is_primary: bo
     let mut first_line = doc.scroll.first_visible_line.min(total_lines - 1);
     let (doc_id, doc_ver, doc_lang) = (doc.id, doc.version, doc.language);
 
+    if is_primary {
+        bracket::apply(state, ui, pane, tab_idx, has_focus, geometry.page_rows());
+    }
+
     // Mouse wheel scroll inside editor
     if let Some(TabContent::Editor(doc)) = state.tabs.get_mut(tab_idx).map(|t| &mut t.content) {
         // Consume an explicit navigation before applying any manual input.
@@ -538,15 +543,7 @@ pub fn show(state: &mut VsrAppState, ui: &mut Ui, tab_idx: usize, is_primary: bo
         let primary_pos = doc.cursor_position();
         let active_line = primary_pos.line;
         let active_border = active_line_border(&state.theme, &state.settings);
-        let caret = doc.primary_cursor().head;
-        let bracket_match = cached_scan(
-            ui,
-            &state.runtime,
-            pane.with("brackets"),
-            version.with(caret),
-            &doc.buffer,
-            move |buffer| vsr_editor::find_matching_bracket(buffer, caret),
-        );
+        let bracket_match = bracket::pair(ui, &state.runtime, pane, doc);
         // Unfolded chevrons appear only on gutter hover, like the default folding controls.
         let show_folds = ui.rect_contains_pointer(gutter_rect);
         let last_rendered_line = last;

@@ -226,11 +226,24 @@ impl VsrApp {
                 _ => continue,
             };
 
-            let candidates = key_event_specs(key, modifiers);
+            let mut candidates = key_event_specs(key, modifiers);
             let mut context = context_keys(&self.state);
             if editing_text_field(ctx) {
                 context =
                     context.with_bool("editorTextFocus", false).with_bool("terminalFocus", false);
+            }
+            if context.is_truthy("editorTextFocus") && bracket_shortcut(event) {
+                // Keep explicit logical-key bindings ahead of a physical fallback.
+                // An explicit Cmd binding also wins over the Ctrl alias on macOS.
+                let mut backslash = key_event_specs(Key::Backslash, modifiers);
+                if modifiers.mac_cmd && !modifiers.ctrl {
+                    backslash.reverse();
+                }
+                if key == Key::Backslash {
+                    candidates = backslash;
+                } else {
+                    candidates.extend(backslash);
+                }
             }
             let pending = self.pending_chords.clone();
             let Some(dispatch) =
@@ -328,6 +341,7 @@ fn find_dispatch(
             // On macOS a Cmd+F event may start a binding spelled Ctrl+F.
             if pending.is_empty()
                 && ((candidate.key == "tab" && mru::command(&command))
+                    || (candidate.key == "\\" && command == "editor.action.jumpToBracket")
                     || (candidate.key == "f" && command == "workbench.action.terminal.focusFind")
                     || (candidate.key == "f" && command == "workbench.view.search")
                     || (candidate.key == "h" && command == "workbench.action.replaceInFiles"))
@@ -399,6 +413,15 @@ fn key_event_spec(key: Key, modifiers: egui::Modifiers) -> KeyEventSpec {
         },
         keybinding_key(key),
     )
+}
+
+// Shift+Backslash may arrive as Pipe or another layout's logical key.
+// Never infer a physical backslash from a known different key or AltGr.
+fn bracket_shortcut(event: &Event) -> bool {
+    matches!(event, Event::Key { key, physical_key, pressed: true, modifiers, .. }
+        if (modifiers.ctrl || modifiers.command) && modifiers.shift && !modifiers.alt
+            && (*key == Key::Backslash || *physical_key == Some(Key::Backslash)
+                || (*key == Key::Pipe && physical_key.is_none())))
 }
 
 fn key_event_specs(key: Key, modifiers: egui::Modifiers) -> Vec<KeyEventSpec> {
