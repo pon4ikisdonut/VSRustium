@@ -225,6 +225,13 @@ pub fn builtin_commands() -> Vec<CommandDescriptor> {
         // Activity Bar Views
         cmd!("workbench.view.explorer", "Show Explorer", Some("View"), Some("Ctrl+Shift+E")),
         cmd!("workbench.view.search", "Show Search", Some("View"), Some("Ctrl+Shift+F")),
+        cmd!("workbench.action.findInFiles", "Find in Files", Some("Search"), None),
+        cmd!(
+            "workbench.action.replaceInFiles",
+            "Replace in Files",
+            Some("Search"),
+            Some("Ctrl+Shift+H")
+        ),
         cmd!("workbench.view.scm", "Show Source Control", Some("View"), Some("Ctrl+Shift+G")),
         cmd!("workbench.view.debug", "Show Run and Debug", Some("View"), Some("Ctrl+Shift+D")),
         cmd!("workbench.view.extensions", "Show Extensions", Some("View"), Some("Ctrl+Shift+X")),

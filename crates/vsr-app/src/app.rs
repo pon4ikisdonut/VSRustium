@@ -328,7 +328,9 @@ fn find_dispatch(
             // On macOS a Cmd+F event may start a binding spelled Ctrl+F.
             if pending.is_empty()
                 && ((candidate.key == "tab" && mru::command(&command))
-                    || (candidate.key == "f" && command == "workbench.action.terminal.focusFind"))
+                    || (candidate.key == "f" && command == "workbench.action.terminal.focusFind")
+                    || (candidate.key == "f" && command == "workbench.view.search")
+                    || (candidate.key == "h" && command == "workbench.action.replaceInFiles"))
             {
                 if let Some(prefix) = candidates.iter().find(|&key| {
                     matcher.has_prefix_with_context(std::slice::from_ref(key), context)

@@ -225,8 +225,11 @@ pub fn execute_command(state: &mut VsrAppState, ctx: &Context, command_id: &str)
         "workbench.view.explorer" => {
             toggle_activity_view(state, ActivityView::Explorer);
         }
-        "workbench.view.search" => {
-            toggle_activity_view(state, ActivityView::Search);
+        "workbench.view.search" | "workbench.action.findInFiles" => {
+            crate::ui::sidebar::focus_search(state, ctx, false);
+        }
+        "workbench.action.replaceInFiles" => {
+            crate::ui::sidebar::focus_search(state, ctx, true);
         }
         "workbench.view.scm" => {
             toggle_activity_view(state, ActivityView::SourceControl);

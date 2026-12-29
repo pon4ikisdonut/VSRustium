@@ -905,6 +905,7 @@ mod source_control;
 
 use debug::show_debug;
 use extensions::show_extensions;
+pub(crate) use search::focus_search;
 use search::show_search;
 use source_control::show_source_control;
 

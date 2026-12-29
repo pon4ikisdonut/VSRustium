@@ -7,6 +7,7 @@ use crate::lock::{
 use crate::snapshot::FileSnapshot;
 use ignore::WalkBuilder;
 use rayon::prelude::*;
+pub use regex::escape as escape_literal;
 use regex::{Regex, RegexBuilder};
 use serde::{Deserialize, Serialize};
 use std::cmp::Reverse;
@@ -239,7 +240,8 @@ pub struct CheckedReplaceApplySummary {
 }
 
 fn compile_search_regex(options: &SearchOptions) -> Result<Regex> {
-    let base = if options.is_regex { options.query.clone() } else { regex::escape(&options.query) };
+    let base =
+        if options.is_regex { options.query.clone() } else { escape_literal(&options.query) };
     let pattern = if options.whole_word { format!(r"\b(?:{base})\b") } else { base };
     RegexBuilder::new(&pattern)
         .case_insensitive(!options.case_sensitive)

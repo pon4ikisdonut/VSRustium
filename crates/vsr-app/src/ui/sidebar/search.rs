@@ -5,7 +5,7 @@ use egui::{text::LayoutJob, Align2, FontId, Key, Response, TextEdit, TextFormat,
 use vsr_workspace::SearchResult;
 
 use super::{
-    controls, explorer_button, header_bar, icons, vec2, BTreeMap, Overlay, PathBuf, Rect, RichText,
+    controls, explorer_button, header_bar, icons, vec2, BTreeMap, PathBuf, Rect, RichText,
     ScrollArea, Sense, Ui, VsrAppState, ROW,
 };
 use crate::state::WorkspaceSearchState;
@@ -16,6 +16,7 @@ mod labels;
 #[derive(Clone, Default)]
 struct SearchView {
     last_pass: Option<u64>,
+    generation: u64,
     details: bool,
     collapsed: BTreeSet<PathBuf>,
     confirm_generation: Option<u64>,
@@ -24,13 +25,79 @@ struct SearchView {
     offsets: labels::PreviewOffsets,
 }
 
+fn selection(state: &VsrAppState, ctx: &egui::Context) -> Option<String> {
+    if !state.editor_focused
+        || state.terminal_focused
+        || state.debug_console_focused
+        || state.find_bar.open
+        || crate::app::editing_text_field(ctx)
+    {
+        return None;
+    }
+    let doc = state.active_doc()?;
+    let [cursor] = doc.cursors.as_slice() else { return None };
+    // Bound the rope slice before materializing a selection such as Select All.
+    if !(1..=256).contains(&(cursor.end() - cursor.start())) {
+        return None;
+    }
+    let text = cursor.selected_text(&doc.buffer);
+    if text.trim().is_empty()
+        || text.contains(['\u{200b}', '\u{feff}'])
+        || !matches!(crate::ui::review::text(&text), std::borrow::Cow::Borrowed(_))
+    {
+        return None;
+    }
+    Some(if state.search.use_regex { vsr_workspace::search::escape_literal(&text) } else { text })
+}
+
+/// Commands focus the fields even when Search is visible. The activity icon
+/// retains the ordinary sidebar toggle behavior.
+pub(crate) fn focus_search(state: &mut VsrAppState, ctx: &egui::Context, replace: bool) {
+    if crate::app::modal_input_active(state, ctx) {
+        return;
+    }
+    state.sidebar_visible = true;
+    state.active_view = crate::state::ActivityView::Search;
+    ctx.request_repaint();
+    if state.search.replace_apply_running {
+        return;
+    }
+    let seed = selection(state, ctx).filter(|text| *text != state.search.query);
+    if seed.is_some() || state.search.show_replace != replace {
+        state.invalidate_replace_preview();
+    }
+    if let Some(text) = seed {
+        state.search.query = text;
+        state.trigger_workspace_search();
+    }
+    state.search.show_replace = replace;
+    state.search.request_focus = true;
+    state.find_bar.request_focus = false;
+    controls::take_keyboard(state);
+    ctx.memory_mut(|m| m.stop_text_input());
+}
+
+fn select_field(ui: &Ui, hint: &str, value: &str) {
+    use egui::text::{CCursor, CCursorRange};
+    let id = ui.id().with(hint);
+    ui.memory_mut(|m| m.request_focus(id));
+    let mut field = TextEdit::load_state(ui.ctx(), id).unwrap_or_default();
+    field.cursor.set_char_range(Some(CCursorRange::two(
+        CCursor::new(0),
+        CCursor::new(value.chars().count()),
+    )));
+    field.store(ui.ctx(), id);
+}
+
 pub(super) fn show_search(state: &mut VsrAppState, ui: &mut Ui) {
     let p = state.palette.clone();
     let id = ui.id().with(("search", &state.workspace_root));
     let mut view = ui.data_mut(|d| d.remove_temp::<SearchView>(id)).unwrap_or_default();
     let pass = ui.ctx().cumulative_pass_nr();
-    let mut focus =
-        view.last_pass.is_none_or(|last| pass > last + 1) && matches!(state.overlay, Overlay::None);
+    let modal = crate::app::modal_input_active(state, ui.ctx());
+    let request = std::mem::take(&mut state.search.request_focus) && !modal;
+    let seeded = request && state.search.last_generation != view.generation;
+    let mut focus = !request && !modal && view.last_pass.is_none_or(|last| pass > last + 1);
     view.last_pass = Some(pass);
     let mut refresh = view.applying && !state.search.replace_apply_running;
     let mut changed = false;
@@ -39,7 +106,7 @@ pub(super) fn show_search(state: &mut VsrAppState, ui: &mut Ui) {
     let mut focused = false;
     ui.spacing_mut().item_spacing.y = 0.0;
     let search = &mut state.search;
-    if search.replace_apply_running {
+    if search.replace_apply_running || modal {
         ui.disable();
     }
     header_bar(ui, &p, "SEARCH", |ui| {
@@ -95,6 +162,13 @@ pub(super) fn show_search(state: &mut VsrAppState, ui: &mut Ui) {
 
     row.min.x += 22.0;
     row.max.x -= 12.0;
+    if request && ui.is_enabled() {
+        if search.show_replace && !search.query.is_empty() {
+            select_field(ui, "Replace", &search.replace_text);
+        } else {
+            select_field(ui, "Search", &search.query);
+        }
+    }
     let query = field(ui, &p, row, &mut search.query, "Search", 66.0);
     if focus && ui.is_enabled() {
         query.request_focus();
@@ -187,16 +261,11 @@ pub(super) fn show_search(state: &mut VsrAppState, ui: &mut Ui) {
     if changed || invalidate {
         state.invalidate_replace_preview();
     }
-    if changed {
+    if changed || seeded {
         view.collapsed.clear();
         view.selected = None;
     }
     if changed || refresh {
-        // Empty queries don't spawn a worker. Also reject an already queued
-        // reply from the last non-empty query after Clear.
-        if state.search.query.is_empty() {
-            state.search.last_generation += 1;
-        }
         state.trigger_workspace_search();
     }
     if preview && !state.search.replace_running && !state.search.query.is_empty() {
@@ -223,7 +292,8 @@ pub(super) fn show_search(state: &mut VsrAppState, ui: &mut Ui) {
         }
     }
     view.applying = state.search.replace_apply_running;
-    if let Some((path, line, col)) = results(ui, state, &mut view, changed) {
+    view.generation = state.search.last_generation;
+    if let Some((path, line, col)) = results(ui, state, &mut view, changed || seeded) {
         view.selected = Some((path.clone(), line));
         state.open_file_at(&path, line, col);
     }

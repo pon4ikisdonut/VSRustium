@@ -259,6 +259,7 @@ impl FindBarState {
 #[derive(Debug, Clone, Default)]
 pub struct WorkspaceSearchState {
     pub query: String,
+    pub request_focus: bool,
     pub case_sensitive: bool,
     pub whole_word: bool,
     pub use_regex: bool,
@@ -1207,14 +1208,7 @@ impl VsrAppState {
         let Some((canonical, _)) = folders.first().cloned() else { return false };
         // Invalidate any replace preview/apply state from a previous root.
         self.invalidate_replace_preview();
-        // Also cancel any in-flight workspace search from a previous root.
-        if let Some(flag) = self.search.search_cancel_flag.take() {
-            flag.store(true, Ordering::Relaxed);
-        }
-        self.search.last_generation += 1;
-        self.search.running = false;
-        self.search.summary = SearchSummary::default();
-        self.search.error = None;
+        self.clear_search_results();
 
         let excludes = self.settings.active_exclude_globs();
         match if folders.len() > 1 || file.is_some() {
@@ -1464,31 +1458,29 @@ impl VsrAppState {
         }
     }
 
-    /// Runs workspace-wide parallel content search on Tokio's blocking pool.
-    pub fn trigger_workspace_search(&mut self) {
-        let roots = self.roots();
-        if roots.is_empty() {
-            self.search.summary = SearchSummary::default();
-            return;
-        };
-
+    fn clear_search_results(&mut self) {
         if let Some(prev) = self.search.search_cancel_flag.take() {
             prev.store(true, Ordering::Relaxed);
         }
+        // Even a cleared query or closed workspace must reject queued replies.
+        self.search.last_generation += 1;
+        self.search.running = false;
+        self.search.summary = SearchSummary::default();
+        self.search.error = None;
+    }
 
-        if self.search.query.is_empty() {
-            self.search.running = false;
-            self.search.summary = SearchSummary::default();
-            self.search.error = None;
+    /// Runs workspace-wide parallel content search on Tokio's blocking pool.
+    pub fn trigger_workspace_search(&mut self) {
+        self.clear_search_results();
+        let roots = self.roots();
+        if roots.is_empty() || self.search.query.is_empty() {
             return;
         }
 
         let cancel = Arc::new(AtomicBool::new(false));
         self.search.search_cancel_flag = Some(Arc::clone(&cancel));
-        self.search.last_generation += 1;
         let generation = self.search.last_generation;
         self.search.running = true;
-        self.search.error = None;
 
         let mut opts = self.build_search_options(Some(cancel));
         let cache = self.folder_settings.clone();
@@ -2451,14 +2443,7 @@ impl VsrAppState {
         // Settings changes (e.g. exclude globs) affect search/replace results,
         // so invalidate any stale replace preview/apply state.
         self.invalidate_replace_preview();
-        // Also cancel any in-flight workspace search since exclude globs changed.
-        if let Some(flag) = self.search.search_cancel_flag.take() {
-            flag.store(true, Ordering::Relaxed);
-        }
-        self.search.last_generation += 1;
-        self.search.running = false;
-        self.search.summary = SearchSummary::default();
-        self.search.error = None;
+        self.clear_search_results();
     }
 
     /// Synchronizes tab size, spaces, and auto-closing brackets to open editor tabs.

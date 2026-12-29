@@ -175,6 +175,7 @@ impl KeybindingMatcher {
     #[must_use]
     pub fn with_defaults() -> Self {
         let debug_stopped = Some("debugState == 'stopped' && !terminalFocus && !overlayVisible");
+        let files_search = Some("!terminalFocus && !debugConsoleFocus && !overlayVisible");
         let switch_editor =
             Some("!terminalFocus && !debugConsoleFocus && !findWidgetVisible && !overlayVisible");
         let defaults = [
@@ -236,7 +237,9 @@ impl KeybindingMatcher {
             ),
             ("ctrl+,", "workbench.action.openSettings", None),
             ("ctrl+shift+e", "workbench.view.explorer", None),
-            ("ctrl+shift+f", "workbench.view.search", None),
+            // Retain the original command ID so existing unbindings still apply.
+            ("ctrl+shift+f", "workbench.view.search", files_search),
+            ("ctrl+shift+h", "workbench.action.replaceInFiles", files_search),
             ("ctrl+shift+g", "workbench.view.scm", None),
             ("ctrl+shift+d", "workbench.view.debug", None),
             ("ctrl+shift+x", "workbench.view.extensions", None),
