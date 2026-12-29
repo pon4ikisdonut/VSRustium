@@ -44,10 +44,114 @@ fn jsonc_sources_merge_by_id_and_exclusions_apply_across_folders() {
     assert_eq!(palette.origins[1].name, "Backend");
     assert_eq!(list.entries["tools.run"].origins[1].name, "Фронт");
     assert!(list.entries["web.css"].origins[0].path.ends_with("Фронт/.vscode/extensions.json"));
+    let blocked = &list.conflicts["demo.blocked"];
+    assert_eq!(blocked.requested.origins[0].name, "Backend");
+    assert!(blocked.excluded_by[0].workspace);
+    assert!(blocked.excluded_by[0].path.ends_with("team.code-workspace"));
+    let hidden = &list.conflicts["tools.hidden"];
+    assert!(hidden.requested.origins[0].workspace);
+    assert_eq!(hidden.excluded_by[0].name, "Фронт");
+    assert_eq!(list.conflicts.len(), 3);
     let registry = ExtensionRegistry::new();
     assert_eq!(list.visible(&registry, "web")[0].id, "web.css");
     assert_eq!(list.visible(&registry, "@id:demo.palette")[0].id, "Demo.Palette");
     assert!(list.visible(&registry, "@installed").is_empty());
+}
+
+#[test]
+fn conflicts_keep_exact_sources_and_reject_padded_ids_on_both_sides() {
+    let temp = tempfile::tempdir().unwrap();
+    let workspace = temp.path().join("team.code-workspace");
+    fs::write(
+        &workspace,
+        r#"{"extensions":{
+        "recommendations":["Demo.Valid","Bad.trim ", "demo.cr\r","a.b\u202e", "A.X"],
+        "unwantedRecommendations":[" demo.valid", "DEMO.VALID\r", "a.x", "a.x", "only.hidden"]
+    }}"#,
+    )
+    .unwrap();
+    let (a, _) = folder(temp.path(), "a", r#"{"recommendations":["a.x","A.X"]}"#);
+    let (b, _) = folder(temp.path(), "b", r#"{"unwantedRecommendations":["a.X","A.x"]}"#);
+    let list = List::collect(
+        Some(workspace.clone()),
+        vec![(a.clone(), "Workspace".into()), (b.clone(), "Tools\u{202e}".into())],
+        || false,
+    );
+    assert_eq!(list.warnings.len(), 1);
+    assert_eq!(list.entries.keys().collect::<Vec<_>>(), ["demo.valid"]);
+    assert_eq!(list.conflicts.len(), 1);
+    let conflict = &list.conflicts["a.x"];
+    let sources = &conflict.requested.origins;
+    assert_eq!(sources.len(), 2);
+    assert_eq!(sources[0].path, workspace);
+    assert_eq!(sources[0].label(), "Workspace file");
+    assert_eq!(sources[1].path, a.join(".vscode/extensions.json"));
+    assert_eq!(sources[1].label(), "Folder · Workspace");
+    assert_eq!(conflict.excluded_by.len(), 2);
+    assert_eq!(conflict.excluded_by[0].path, workspace);
+    assert_eq!(conflict.excluded_by[1].path, b.join(".vscode/extensions.json"));
+    assert_eq!(conflict.excluded_by[1].label(), "Folder · Tools\\u{202e}");
+    assert!(matches_filter("a.x", "@id:a.x"));
+    assert!(!matches_filter("a.x", "@id:a"));
+}
+
+#[test]
+fn recommendation_snapshot_reuses_reads_until_profile_project_or_refresh_changes() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let root = dir.path();
+    let paths = vsr_core::AppPaths::from_root_dirs(
+        root.join("config"),
+        root.join("data"),
+        root.join("cache"),
+    );
+    let mut state = VsrAppState::new_with_paths(None, crate::LogBuffer::default(), paths)?;
+    state.folders = vec![folder(root, "first", "{}")];
+    let ctx = egui::Context::default();
+    let sample = |state: &VsrAppState, refresh| {
+        let mut current = None;
+        let _ = ctx.run(Default::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                current = Some(snapshot(state, ui, refresh));
+            });
+        });
+        current.unwrap()
+    };
+    let first = sample(&state, false);
+    for _ in 0..5 {
+        assert!(Arc::ptr_eq(&first, &sample(&state, false)));
+    }
+    let refreshed = sample(&state, true);
+    assert!(!Arc::ptr_eq(&first, &refreshed));
+    state.paths.data_dir = root.join("profile-two");
+    let profile = sample(&state, false);
+    assert!(!Arc::ptr_eq(&profile, &refreshed));
+    state.workspace_file = Some(root.join("new.code-workspace"));
+    let saved = sample(&state, false);
+    assert!(!Arc::ptr_eq(&profile, &saved));
+    state.folders.push(folder(root, "second", "{}"));
+    assert!(!Arc::ptr_eq(&saved, &sample(&state, false)));
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn recommendations_reject_roots_replaced_by_links_before_refresh() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let root = dir.path().join("project");
+    fs::create_dir(&root)?;
+    let workspace = root.join("team.code-workspace");
+    let (outside, _) = folder(dir.path(), "outside", r#"{"recommendations":["foreign.folder"]}"#);
+    fs::write(
+        outside.join("team.code-workspace"),
+        r#"{"extensions":{"recommendations":["foreign.workspace"]}}"#,
+    )?;
+    fs::remove_dir(&root)?;
+    std::os::unix::fs::symlink(outside, &root)?;
+    let mut budget = MAX_FILE;
+    assert!(read(&workspace, true, &mut budget).is_err());
+    assert!(read(&root.join(".vscode/extensions.json"), false, &mut budget).is_err());
+    assert_eq!(budget, MAX_FILE);
+    Ok(())
 }
 
 #[test]

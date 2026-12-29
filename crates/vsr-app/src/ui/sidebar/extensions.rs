@@ -51,6 +51,10 @@ pub(super) fn show_extensions(state: &mut VsrAppState, ui: &mut Ui) {
                 state.extensions_query = "@recommended".to_owned();
                 focus = true;
             }
+            if ui.button("Review Workspace Recommendations").clicked() {
+                state.extensions_query = "@recommended:workspace".to_owned();
+                focus = true;
+            }
         });
         if explorer_button(ui, &p, '\u{eabf}', "Clear Extensions Search").clicked() {
             state.extensions_query.clear();
@@ -106,7 +110,7 @@ pub(super) fn show_extensions(state: &mut VsrAppState, ui: &mut Ui) {
         .data_mut(|d| d.remove_temp::<bool>(egui::Id::new("jump_to_extension")))
         .unwrap_or_default();
     let changed = search.changed() || focus || refresh || jump;
-    search.on_hover_text("Filter extensions with @recommended, @installed, @enabled, @disabled or @id:publisher.name.");
+    search.on_hover_text("Filter extensions with @recommended, @installed, @enabled, @disabled or @id:publisher.name.\nUse @recommended:workspace to review recommendation conflicts.");
     ui.add_space(6.);
     egui::Frame::new().inner_margin(egui::Margin::symmetric(12, 0)).show(ui, |ui| {
         let label = RichText::new("Browse Marketplace…").color(p.accent_foreground).size(13.);
@@ -941,6 +945,59 @@ mod tests {
         assert!(!contains(&output, "Show Extension"));
         assert!(app.extensions.local("demo.optional").is_none());
         assert!(app.host.commands.is_empty());
+    }
+
+    #[test]
+    fn workspace_recommendation_conflicts_are_read_only_in_a_narrow_sidebar() -> anyhow::Result<()>
+    {
+        let ctx = Context::default();
+        crate::fonts::install_fonts(&ctx, None);
+        let temp = tempfile::tempdir()?;
+        let root = temp.path().canonicalize()?;
+        let paths = vsr_core::AppPaths::from_root_dirs(
+            root.join("config"),
+            root.join("data"),
+            root.join("cache"),
+        );
+        let mut app = VsrAppState::new_with_paths(None, crate::LogBuffer::default(), paths)?;
+        app.active_view = ActivityView::Extensions;
+        app.extensions = vsr_lsp::ExtensionRegistry::new();
+        let workspace = root.join("team.code-workspace");
+        let request = r#"{"folders":[{"path":"app","name":"Workspace"}],
+            "extensions":{"recommendations":["demo.tools",],}}"#;
+        fs::write(&workspace, request)?;
+        let folder = root.join("app");
+        fs::create_dir_all(folder.join(".vscode"))?;
+        let exclusion = folder.join(".vscode/extensions.json");
+        let block = r#"{"unwantedRecommendations":["DEMO.tools"]}"#;
+        fs::write(&exclusion, block)?;
+        app.workspace_file = Some(workspace.clone());
+        app.folders = vec![(folder, "Workspace".into())];
+        app.extensions_query = "@recommended".into();
+        let normal = wait_for_text(&ctx, &mut app, "RECOMMENDED");
+        for label in ["CONFLICTS", "demo.tools", "Search Open VSX"] {
+            assert!(!contains(&normal, label));
+        }
+        app.extensions_query = "@recommended:workspace @id:demo.tools".into();
+        wait_for_text(&ctx, &mut app, "CONFLICTS");
+        click(&ctx, &mut app, "CONFLICTS");
+        click(&ctx, &mut app, "demo.tools");
+        let details = frame(&ctx, &mut app, vec![]);
+        for label in ["Recommended by", "Workspace file", "Excluded by", "Folder · Workspace"] {
+            assert!(contains(&details, label), "missing {label}");
+        }
+        assert!(!contains(&details, "Search Open VSX"));
+        assert_eq!(app.overlay, Overlay::None);
+        assert!(!marketplace::busy(&ctx));
+        assert_eq!(fs::read_to_string(&workspace)?, request);
+        assert_eq!(fs::read_to_string(&exclusion)?, block);
+        // The current, possibly unsaved folder list wins over folders in the file.
+        app.folders.clear();
+        let visible = wait_for_text(&ctx, &mut app, "Search Open VSX");
+        assert!(contains(&visible, "demo.tools"));
+        assert!(!contains(&visible, "Excluded by"));
+        assert!(!marketplace::busy(&ctx));
+        Ok(())
     }
 
     #[test]
