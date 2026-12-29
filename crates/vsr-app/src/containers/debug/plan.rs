@@ -1,7 +1,7 @@
 //! No process is launched by resolving the workspace configuration. Only the
 //! previously chosen Docker CLI can inspect the selected local container.
 use super::{Config, Input, Mount, Route, VsrAppState};
-use crate::containers::language::transport::{endpoint, Instance};
+use crate::containers::language::transport::{endpoint, socket, Instance};
 use std::fs;
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
@@ -40,24 +40,6 @@ impl Stamp {
             },
         })
     }
-}
-
-#[cfg(unix)]
-fn socket(endpoint: &str, root: &Path) -> Result<(u64, u64), String> {
-    use std::os::unix::fs::{FileTypeExt, MetadataExt};
-    let path =
-        Path::new(endpoint.strip_prefix("unix://").ok_or("A local Docker socket is required.")?);
-    let path = path.canonicalize().map_err(|_| "Docker socket not found.")?;
-    let meta = fs::metadata(&path).map_err(|_| "Cannot inspect the local Docker socket.")?;
-    if path.starts_with(root) || !meta.file_type().is_socket() {
-        return Err("Select a local Docker socket outside the workspace.".into());
-    }
-    Ok((meta.dev(), meta.ino()))
-}
-
-#[cfg(not(unix))]
-fn socket(_: &str, _: &Path) -> Result<(u64, u64), String> {
-    Err("Dev Container debugging requires Linux.".into())
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]

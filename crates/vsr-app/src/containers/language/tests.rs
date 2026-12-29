@@ -229,3 +229,32 @@ fn only_an_explicit_second_click_approves_the_current_route_and_document() {
     state.folders.push((base.join("another"), "another".into()));
     assert!(Launch::review(&state, &root, &config, Some(&r.id)).is_err());
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+fn docker_socket_must_remain_outside_the_workspace_and_match_its_identity() {
+    use std::os::unix::{fs::symlink, net::UnixListener};
+    use transport::socket;
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("project");
+    std::fs::create_dir(&root).unwrap();
+    let host = dir.path().join("docker.sock");
+    let local = root.join("in-project.sock");
+    let alias = dir.path().join("alias");
+    let url = |path: &Path| format!("unix://{}", path.display());
+    let _local = UnixListener::bind(&local).unwrap();
+    assert!(socket(&url(&local), &root).is_err());
+    symlink(&local, &alias).unwrap();
+    assert!(socket(&url(&alias), &root).is_err());
+    std::fs::remove_file(&alias).unwrap();
+    std::fs::write(&host, b"not a socket").unwrap();
+    assert!(socket(&url(&host), &root).is_err());
+    std::fs::remove_file(&host).unwrap();
+    let _first = UnixListener::bind(&host).unwrap();
+    symlink(&host, &alias).unwrap();
+    let pin = socket(&url(&alias), &root).unwrap();
+    assert_eq!(pin, socket(&url(&host), &root).unwrap());
+    std::fs::remove_file(&host).unwrap();
+    let _second = UnixListener::bind(&host).unwrap();
+    assert_ne!(pin, socket(&url(&alias), &root).unwrap());
+}

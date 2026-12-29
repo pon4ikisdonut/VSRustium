@@ -44,6 +44,28 @@ fn local_socket(endpoint: &str) -> Result<&str, String> {
     Ok(endpoint)
 }
 
+#[cfg(unix)]
+pub(in crate::containers) fn socket(endpoint: &str, root: &Path) -> Result<(u64, u64), String> {
+    use std::os::unix::fs::{FileTypeExt, MetadataExt};
+    let path =
+        Path::new(endpoint.strip_prefix("unix://").ok_or("A local Docker socket is required.")?);
+    if path.starts_with(root) {
+        return Err("Select a local Docker socket outside the workspace.".into());
+    }
+    let path = path.canonicalize().map_err(|_| "Docker socket not found.")?;
+    let meta =
+        std::fs::symlink_metadata(&path).map_err(|_| "Cannot inspect the local Docker socket.")?;
+    if path.starts_with(root) || !meta.file_type().is_socket() {
+        return Err("Select a local Docker socket outside the workspace.".into());
+    }
+    Ok((meta.dev(), meta.ino()))
+}
+
+#[cfg(not(unix))]
+pub(in crate::containers) fn socket(_: &str, _: &Path) -> Result<(u64, u64), String> {
+    Err("Dev Container tools require Linux.".into())
+}
+
 async fn query(command: Command) -> Result<Vec<u8>, String> {
     tokio::time::timeout(Duration::from_secs(10), inventory::capture(command))
         .await
@@ -193,11 +215,15 @@ impl Launch {
         }
         self.verify(session).await?;
         let endpoint = endpoint(&self.route.docker).await?;
+        let identity = socket(&endpoint, &self.route.root)?;
         self.route.inspect_mount(&endpoint, &self.mount).await?;
         let workspace = self.verify(session).await?;
         let command = self.command(&endpoint)?;
         if session.strong_count() == 0 {
             return Err("The language server request was cancelled.".into());
+        }
+        if socket(&endpoint, &self.route.root)? != identity {
+            return Err("The Docker socket changed. Reconnect and review the container.".into());
         }
         LspClient::spawn_mapped(self.label(), command, workspace).map_err(|e| e.to_string())
     }
