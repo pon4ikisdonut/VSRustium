@@ -8,6 +8,9 @@ The [20-workflow estimate](docs/PARITY.md) remains **67.5%**. The changes below 
 
 ### Added
 
+- Review the local unittest or pytest cases in one open file and run them on each manual save of changes. Turn off Continuous Run from the Testing sidebar.
+- Rename a local profile and reopen it by its new name. The profile keeps its original storage and recovery files.
+- Copy a notebook cell above or below the original. The copy keeps source and attachments and starts without execution results.
 - Press F2 in Explorer to rename the selected entry while keeping an open draft and its Undo history.
 - Review the local Python test at the caret and launch it with debugpy even when the tree filter hides the case.
 - Use word ranges, position comparisons, range arithmetic and coordinate validation in reviewed CommonJS commands.
@@ -112,6 +115,7 @@ The [20-workflow estimate](docs/PARITY.md) remains **67.5%**. The changes below 
 
 ### Performance
 
+- Find Next and Previous avoid collecting all matches for one jump. Replace All groups nearby changes across unchanged rows. The [8,192-row measurement](docs/PERFORMANCE.md#replace-all-across-short-gaps) fell from 28.36 to 0.94 ms on Debian under WSL2. If a replacement would exceed the text, edit or capture limits, the editor explains the limit before changing the document.
 The desktop now looks for language servers and debug adapters in the background and shares repeated lookups within one scan. On a WSL2 installation with a 71-entry search path, the median time to the first visible empty window fell from 1,554 ms to 222 ms. See [the startup comparison](docs/PERFORMANCE.md#background-tool-discovery).
 
 Quick Open keeps the best 100 matches and ranks large searches off the UI thread. For a fixed 100,000-path list, median ranking time for `rs` fell from 69.5 to 32.7 ms on Windows GNU and from 59.7 to 23.3 ms on Debian under WSL2. [Reproduction steps](docs/PERFORMANCE.md#quick-open-ranking) include the scope of the measurement.

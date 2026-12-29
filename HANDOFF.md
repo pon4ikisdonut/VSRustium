@@ -10,6 +10,11 @@ The maintainer's [second dev series](https://github.com/pon4ikisdonut/VSRustium/
 
 ### Regression checks for the current development branch
 
+- **Continuous Run.** Use a local Python file with two tests and a neighboring import marker. Trust, Discover and review with the Testing sidebar open. Check manual Save twice with an unchanged save between. Adding a third case or moving a reviewed declaration must stop the run. Review `testing/continuous.rs` and the Python selection check together. Keep the 1 MiB file limit, 32 MiB interpreter limit, 128 cases and 512-byte ID limit in mind.
+- **Profile names.** Open a named profile with unsaved text. Rename it in Profiles, then Save and Undo. Restart with the new name and verify settings, shortcuts and the old storage path. Check a stale second list and the original creation name. Intermediate display names can be reused.
+- **Notebook copies.** Copy a code cell down, preview Markdown and copy it up with the Cells menu open. Check IDs for nbformat 4.5, attachments, outputs and two Undo steps. Try a pending result or busy kernel. Cell source is limited to 128 KiB and the notebook to 4 MiB.
+- **Replace All.** Run `cargo test --locked -p vsr-editor --test replace_budget`. Repeat the [dense replacement measurements](docs/PERFORMANCE.md#replace-all-across-short-gaps). Group nonempty same-line edits across short unchanged gaps, including line endings. An insertion or deletion can only group within one row. A change to line breaks keeps a separate journal entry.
+
 - **Test debugging.** In an isolated local unittest folder, select `test_other` and filter to `other`. Set a breakpoint in `test_radius` and invoke Debug Test at Cursor there. Move the caret into the other test and check that the review closes. Repeat and start debugging. Verify the stopped frame, a local value and the absence of the other test's marker after Continue.
 - **Explorer rename.** Use a dirty `report.январь.txt`. Press F2 in Explorer, type a new base name immediately, cancel and retry. The new path should initially hold the original saved bytes. Check the draft, Save, Undo and Save again.
 - **Word ranges and Find.** Use `VSRUSTIUM_TEST_NODE=1` for `host_word_ranges_`. Check the selection fixture’s **Uppercase Words at Carets** with Latin and Cyrillic words. For the compact Find index run `cargo test --locked -p vsr-editor --test find_index`. See the [dense-match measurements](docs/PERFORMANCE.md#finding-many-short-matches).
@@ -67,7 +72,15 @@ The maintainer's [second dev series](https://github.com/pon4ikisdonut/VSRustium/
 - **Notebook.** Run a reviewed Python batch in a fresh kernel. Let a second cell use a variable from the first and force an exception before a final sentinel. Apply the completed responses once. `notebook/output_edits.rs` limits each edit to output fields and execution counts. Check unknown metadata, selections, breakpoint positions and byte-exact Undo on CRLF.
 - **Git and settings.** Open the cached branch picker from both entry points. Cancel once, then track a remote branch without fetching. Check the upstream, worktree and open documents. Repeat with an unsaved file. For shortcut sync review selected rules in two disposable profiles and try importing a conflict and a clipboard chord.
 
+### Validation of manual Save, profile names, cell copies and replacements
+
+[Code through 485bbb9](https://github.com/pon4ikisdonut/VSRustium/compare/30cf6d1...485bbb9) passed 1,516 Rust tests on Windows GNU and 1,585 on Debian 12 WSL2. Checked strict Clippy, both cold-start tests, Rust 1.91 on Linux, release smoke tests (162 Windows and 163 Linux commands), 20 CLI checks per system, X11, native Wayland and SSHFS. Live registry checks are separate from these counts.
+
+On X11 the two changed saves wrote `B8` and then `B9`. An unchanged save produced no new bytes. The third test invalidated approval. Reopening the renamed profile retained the custom tab width and shortcut file. The notebook copies kept four unique IDs and two undos restored the original JSON. Replaced 65,536 hits in 32 rows, then 65,537 single hits in CRLF rows. Undo restored the exact bytes in both cases. Including CRLF in the second search raised the separate-edit limit before any change.
+
 ### Validation of test debugging, Explorer rename, word ranges and Find
+
+[CI on 30cf6d1](https://github.com/pon4ikisdonut/VSRustium/actions/runs/52489471701) passed all ten jobs. Checked all three artifact digests, the twelve packaged files, ZIP contents and checksums. Repeated the Windows smoke test and both Linux desktop checks with the downloaded binaries. These are unsigned development artifacts.
 
 [The code through 5c0a1a6](https://github.com/pon4ikisdonut/VSRustium/compare/cc5c27d...5c0a1a6) passed 1,498 Windows GNU and 1,566 Debian 12 WSL2 Rust tests, strict Clippy and the cold-start checks. Verified both sets of 20 CLI checks, Rust 1.91 on Linux, release smoke tests (162 and 163 commands), X11, native Wayland, a live SSHFS round trip, Open VSX and live GitHub release metadata.
 

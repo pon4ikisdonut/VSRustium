@@ -155,6 +155,12 @@ Choose **View → Appearance → Zen Mode** or press `Ctrl+K` then `Z` (`Cmd+K` 
 - In Find or Replace, use `Alt+C` for case, `Alt+W` for whole words and `Alt+R` for regular expressions. Press `Alt+Enter` in either field to select the matches and return to the editor. The replacement field stays unused. Type once or invoke a command. A single Undo restores the previous text and selections.
 - Work with up to 512 selections. Select All Occurrences scans documents up to 16 MiB. Literal selections for these commands can span lines and contain up to 65,536 characters. A rejected selection leaves the previous cursors intact.
 
+#### Replace many matches
+
+In one editor, use `Ctrl+H`, enter the search and replacement text, then press `Ctrl+Enter` for **Replace All**. Undo restores the previous text in one step. The editor groups close matches, so a file can have more than 65,536 hits.
+
+If the command exceeds a limit, the document stays unchanged. Narrow the search or reduce the replacement. The limits are 65,536 separate edits after grouping and 64 MiB for the combined old and new text, including short gaps inside groups. A regular expression replacement containing `$` can use up to 64 KiB of template text and 8,388,608 evaluated capture references. Workspace search has its own preview and limits.
+
 #### Edit several rows at once
 
 Hold `Shift+Alt` and drag across the text. Type to replace each highlighted span. Drag straight down to put carets in a column, or use `Alt+click` to add or remove a caret. Escape during the drag restores the previous selections. After a multi-cursor edit, Escape returns to one caret. If your window manager intercepts Alt, use the commands in **Selection**.
@@ -304,6 +310,14 @@ Use one to six patterns. Capture the file, line and message once each across the
 
 ![A task reports a warning and an error for two lines in the same file](docs/task-problems.png)
 
+#### Run tests when you save a file
+
+Open one trusted local Python test file. In the **Testing** sidebar, choose **unittest** or **pytest**, approve the folder, clear the filter and run **Discover**. Choose **Continuous Run…**. Check the interpreter, path, test names and line numbers before choosing **Enable on Save**. Imports, fixtures and hooks can execute project code.
+
+Keep that file and the Testing sidebar active. Edit the file and save it manually. Each successful save of changes reruns the reviewed cases. Auto Save, Save All and saving unchanged text do not start a run. Use **Turn Off** to cancel. Switching files or changing the test selection stops this mode. If IDs or line numbers change, discover and review again. The choice lasts only for this session and covers up to 128 cases in a file up to 1 MiB.
+
+![Run on Save enabled for two passing unittest cases after a second manual save](docs/testing-saved.png)
+
 #### Review and run tests
 
 Use the Command Palette for **Testing: Run All Tests**, **Rerun Last Run**, **Rerun Failed Tests** and **Cancel Test Run**. Choose and trust the folder and provider in Test Explorer first. The rerun commands use the live profile and its previous results, even with History open or a filter hiding failures. After source changes, run Discover again.
@@ -359,11 +373,17 @@ For a trusted running Dev Container on a supported local Docker endpoint, use **
 
 Open an `.ipynb` file and choose **Open Notebook Editor**. **Cells** adds, moves or deletes code and Markdown cells. In Markdown, `Ctrl+Enter` switches between source and preview. In code, `Ctrl+Enter` runs the current cell. Review the interpreter, folder and source before the first local execution. `Shift+Enter` applies the edit and any existing result, then advances if another cell exists. Applying never reruns Python. Use `Alt+Up` or `Alt+Down` to move between clean cells. Each applied change can be undone in the document. Save the file separately.
 
+To duplicate a cell, apply pending changes and results, then open **Cells → Copy Cell Up** or **Copy Cell Down**. While that menu is open you can use `Alt+Shift+Up` or `Alt+Shift+Down`. The copy opens in source view. It keeps attachments, drops old results and execution metadata, and runs no code. Save or undo it as a document edit.
+
 For a batch of Python cells, choose **Run All…**, **Run Above…** (before the current cell) or **Run Cell and Below…** (including the current cell). The batch skips Markdown, raw cells and blank code. Shut down any existing kernel first. Review the range, source, interpreter and working directory before starting a fresh local kernel. Each range can contain up to 32 non-empty code cells totaling 128 KiB. Python runs with your account's permissions.
 
 An exception or **Interrupt** stops the batch. Earlier results outside the range and cells after the stopping point stay intact. Inspect the completed results and use **Apply Results** once, or discard them. Discarding output cannot undo side effects of executed code. **Cells → Clear All Outputs…** also resets execution counts. Both edits support one-step Undo.
 
 Each local kernel keeps its own input history in memory. Running two notebooks at once does not require either kernel to write to the user's shared IPython history database. History ends when that kernel stops.
+
+#### Rename a local profile
+
+In **File → Preferences → Profiles**, clear the new profile field and select a named profile. Choose **Rename…**, enter the new name and press Enter. In another open window, use **Refresh** to see it. The profile keeps its settings, extensions, recovery files and history. You can reopen it with `--profile` and the new name. The original creation name stays reserved and continues to work. **Default** keeps its name.
 
 #### Duplicate part of a profile
 

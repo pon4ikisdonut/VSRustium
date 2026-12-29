@@ -87,7 +87,8 @@ The goal is a fast native Rust editor for everyday use with familiar VS Code wor
 | Testing | [x] One approved test folder in a multi-root window | Confirm the specific installed package and active file's folder. Switch roots during a run. Revoke the adapter and require fresh approval. |
 | Testing | [x] Keep the last result visible when a tree filter hides the test | Run one passing test with `@failed` active. Check its group, open the run and clear the filter without rerunning. |
 | Testing | [x] Review and debug the test at the caret | Hide that Python case under another test's name. Move the caret to cancel review, retry, stop in the correct case and verify its neighbor never ran. |
-| Testing | [ ] More adapter workflows | Support concurrent independent folder sessions, continuous runs and remote adapters with explicit review. |
+| Testing | [x] Run reviewed Python cases on manual Save | Change one local file twice. Verify the exact unittest or pytest IDs. Check unchanged saves, Auto Save, Save All, cancellation and changed test locations. |
+| Testing | [ ] More adapter workflows | Support concurrent folder sessions, continuous runs for extension adapters and remote adapters with explicit review. |
 | Testing | [x] Run discovered local tests in the current file | Use two modules with the same test name. Include hidden cases, leave the neighbor untouched and reject changed sources. Check pytest, unittest and node:test. |
 | Testing | [x] Run the unittest or pytest case at the cursor | Include decorated and parameterized cases. Repeat the original choice after moving the cursor and reject late collection changes. |
 | Testing | [x] Run a discovered local node:test call at the cursor | Select a multiline test in a nested suite under a filter, repeat with BOM and CRLF, and reject dynamic or stale selections. |
@@ -117,6 +118,9 @@ The goal is a fast native Rust editor for everyday use with familiar VS Code wor
 
 ## P2 — Daily use and remaining parity
 
+- [x] **Editor** — group nearby replacements without moving breakpoints across unchanged rows. Check dense matches, empty captures, budget errors, exact Undo and one-off Find navigation.
+- [x] **Profiles** — rename a named profile without moving its directory. Check a stale second window, a reserved name and reopening by the new name.
+- [x] **Notebooks** — copy a clean cell up or down. Keep attachments and custom metadata, clear stale results, verify unique IDs and undo the copy.
 - [x] **Explorer** — rename the focused file with F2, preserve its final extension, cancel, retry and save an existing draft at the new path. Keep symbol rename in the editor.
 - [x] **Find** — compare compact and fully resolved results at block boundaries, on Unicode lines and with empty regex matches. Measure retained capacity and search time using the same input.
 

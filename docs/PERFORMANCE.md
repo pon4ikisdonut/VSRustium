@@ -142,6 +142,17 @@ The Windows GNU comparison used an isolated Win32 desktop, a fresh profile for e
 
 The Windows comparison includes every change between those revisions. It cannot isolate the effect of background discovery. Idle CPU is measured against one logical core. A zero reading means no increase at the sampling resolution.
 
+## Replace All across short gaps
+
+Run `cargo run --release --locked -p vsr-editor --example replace_all`. To repeat the baseline, copy the same example into a checkout of [5c0a1a6](https://github.com/pon4ikisdonut/VSRustium/commit/5c0a1a6) without changing the library. Each Debian 12 WSL2 process discarded one warm-up and timed 21 commands per layout. The source repeats `δ alpha ` with CRLF line endings. Each command changes 8,192 instances of `alpha` to `βeta`.
+
+| Rows | Hits per row | Median before | Median on dev | p95 before | p95 on dev |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| 8,192 | 1 | 28.363 ms | 0.936 ms | 29.275 ms | 1.009 ms |
+| 64 | 128 | 39.060 ms | 0.687 ms | 39.406 ms | 0.724 ms |
+
+Both layouts reduced 8,192 separate journal and syntax edits to one each. The command includes search, planning, text changes and recording Undo. Building and destroying the fixture, checking the result, undoing and drawing are outside the timer. Every iteration checked the hit count, journal and syntax edit counts, final text and exact restoration on Undo. Wide gaps and replacements that remove line endings can still require many edits. These timings apply to the dense layouts above.
+
 ## Finding many short matches
 
 [The editor Find widget](https://github.com/pon4ikisdonut/VSRustium/commit/5c0a1a6) stores match lengths and gaps in characters with a checkpoint every 64 results. It resolves a full byte and line range only when a command needs one.
