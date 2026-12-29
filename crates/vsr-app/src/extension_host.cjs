@@ -33,6 +33,7 @@ class Selection extends Range {
     super(anchor, active);
     Object.assign(this, {anchor, active});
   }
+  get isReversed() { return Position.prototype.isBefore.call(this.active, this.anchor); }
 }
 class Disposable {
   constructor(release) { this.release = release; }
@@ -322,6 +323,20 @@ Module._load = function(id, ...args) { return id === 'vscode' ? api : load.call(
 
 function snapshot(doc) {
   if (!doc) return;
+  const maxBytes = 2 * 1024 * 1024;
+  // Match normalize_line_endings in vsr-editor without materializing a
+  // second document. Only changed ranges get normalized on command edits.
+  function normalizedBytes(value) {
+    let bytes = Buffer.byteLength(value);
+    const crlf = doc.eol === '\r\n';
+    for (let i = 0; i < value.length; ++i) {
+      if (value[i] === '\r' && value[i + 1] === '\n') {
+        if (!crlf) --bytes;
+        ++i;
+      } else if (crlf && (value[i] === '\r' || value[i] === '\n')) ++bytes;
+    }
+    return bytes;
+  }
   // JS indices count UTF-16 code units. Ranges exclude the complete CRLF.
   const text = doc.text, starts = [0];
   for (let i = 0; i < text.length; ++i) {
@@ -364,7 +379,21 @@ function snapshot(doc) {
     while (chars-- > 0 && i < text.length) i += text.codePointAt(i) > 65535 ? 2 : 1;
     return positionAt(i);
   }
-  const selection = new Selection(cursor(doc.anchor), cursor(doc.head));
+  // Command snapshots carry UTF-16 offsets. Never round a split surrogate
+  // or a position inside CRLF to a neighbouring character.
+  function exact(offset) {
+    if (!Number.isSafeInteger(offset) || offset < 0 || offset > text.length ||
+        /[\udc00-\udfff]/.test(text[offset]) || (text[offset] === '\n' && text[offset - 1] === '\r'))
+      throw Error('Invalid UTF-16 boundary');
+    return positionAt(offset);
+  }
+  const command = doc.selections !== undefined;
+  if (command && (!Array.isArray(doc.selections) || !doc.selections.length || doc.selections.length > 512))
+    throw Error('Expected 1 to 512 editor selections');
+  const selections = command ? doc.selections.map(pair => {
+    if (!Array.isArray(pair) || pair.length !== 2) throw Error('Invalid editor selection');
+    return new Selection(exact(pair[0]), exact(pair[1]));
+  }) : [new Selection(cursor(doc.anchor), cursor(doc.head))];
   const document = {
     fileName:doc.path || '', uri:doc.path ? Uri.file(doc.path) : undefined, isUntitled:!doc.path,
     languageId:doc.language, version:doc.version, isDirty:!!doc.dirty,
@@ -373,33 +402,58 @@ function snapshot(doc) {
     getText:r => r ? text.slice(offsetAt(r.start), offsetAt(r.end)) : text
   };
   return {
-    selection, selections:[selection], document,
+    selection:selections[0], selections, document,
     async edit(fn) {
       const call = calls.getStore();
       if (!call?.canEdit || call.editor !== this) return false;
       if (call.edited !== undefined) throw Error('Only one edit transaction per command is supported');
       const edits = [];
-      let open = true, result;
+      let open = true, result, bytes = 0, invalid;
       const replace = (target, value) => {
         if (!open) throw Error('Edit builder expired');
-        const range = target.start ? target : new Range(target, target);
-        edits.push([offsetAt(range.start), offsetAt(range.end), String(value)]);
+        try {
+          const range = target.start ? target : new Range(target, target);
+          const a = offsetAt(range.start), b = offsetAt(range.end), s = String(value);
+          bytes += Buffer.byteLength(s);
+          if (bytes > maxBytes) throw Error('Extension edit exceeds 2 MiB');
+          if (command) {
+            if (edits.length >= 512) throw Error('Extension edit exceeds 512 changes');
+            if (/[\ud800-\udfff]/u.test(s)) throw Error('Edit produces invalid UTF-16');
+            exact(a);
+            exact(b);
+          }
+          edits.push([a, b, s]);
+        } catch (error) {
+          invalid = error;
+          throw error;
+        }
       };
       try { result = fn({replace, delete:r => replace(r, ''), insert:(p,s) => replace(new Range(p,p), s)}); }
       finally { open = false; }
       if (result?.then) await result;
+      if (invalid) throw invalid;
       if (!edits.length) return true;
       if (call.edited !== undefined) throw Error('Only one edit transaction per command is supported');
       const parts = [];
-      let end = 0;
+      let end = 0, resultBytes = Buffer.byteLength(text);
       for (const [a, b, s] of edits.sort((x,y) => x[0] - y[0] || x[1] - y[1])) {
         if (a < end || a > b) throw Error('Overlapping edits');
-        parts.push(text.slice(end, a), s);
+        if (command) {
+          const old = text.slice(a, b);
+          if (old !== s) resultBytes += normalizedBytes(s) - Buffer.byteLength(old);
+        } else parts.push(text.slice(end, a), s);
         end = b;
+      }
+      if (command) {
+        if (resultBytes > maxBytes) throw Error('Extension result exceeds 2 MiB');
+        call.edited = edits;
+        return true;
       }
       parts.push(text.slice(end));
       const updated = parts.join('');
       if (/[\ud800-\udfff]/u.test(updated)) throw Error('Edit produces invalid UTF-16');
+      if (Buffer.byteLength(updated) > maxBytes || (updated !== text && normalizedBytes(updated) > maxBytes))
+        throw Error('Extension result exceeds 2 MiB');
       call.edited = updated;
       return true;
     }

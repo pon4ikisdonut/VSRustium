@@ -1,6 +1,7 @@
 //! One explicitly trusted local Node extension per window.
 pub(crate) mod adapters;
 mod configuration;
+mod editor;
 mod on_command;
 pub(crate) mod on_language;
 pub(crate) mod on_workspace;
@@ -62,7 +63,7 @@ struct Reply {
     tests: Option<crate::testing::adapter::Response>,
     progress: Option<adapters::Progress>,
     messages: Vec<String>,
-    edited: Option<String>,
+    edited: Option<editor::Edit>,
     error: Option<String>,
 }
 /// The user's approval covers the current workspace. Keep the paths (without
@@ -120,25 +121,39 @@ struct EditTarget {
     id: DocumentId,
     version: u64,
     path: Option<PathBuf>,
-    selection: (usize, usize),
+    selections: Vec<(usize, usize)>,
+    stale: bool,
 }
 impl EditTarget {
     fn capture(state: &VsrAppState) -> Option<Self> {
         let doc = state.active_doc()?;
-        let cursor = doc.primary_cursor();
         Some(Self {
             tab: state.active_tab?,
             id: doc.id,
             version: doc.version,
             path: doc.path.clone(),
-            selection: (cursor.anchor, cursor.head),
+            selections: doc
+                .cursors
+                .iter()
+                .take(editor::LIMIT + 1)
+                .map(|c| (c.anchor, c.head))
+                .collect(),
+            stale: false,
         })
     }
 
     fn matches(&self, state: &VsrAppState) -> bool {
-        state.active_tab == Some(self.tab)
+        !self.stale
+            && state.active_tab == Some(self.tab)
             && state.active_doc().is_some_and(|doc| {
-                self.id == doc.id && self.version == doc.version && self.path == doc.path
+                self.id == doc.id
+                    && self.version == doc.version
+                    && self.path == doc.path
+                    && doc
+                        .cursors
+                        .iter()
+                        .map(|c| (c.anchor, c.head))
+                        .eq(self.selections.iter().copied())
             })
     }
 }
@@ -296,8 +311,8 @@ impl Launch {
         let access = match &self.test_folder {
             Some(folder) => folder.description(),
             None if matches!(self.selection.as_ref().map(|s| &s.trigger), Some(Trigger::Workspace(_))) =>
-                "Activation sends the workspace folder name and path without file contents or editor text. Running a command later shares the active editor, including unsaved text up to 2 MiB, indentation and display settings.".to_owned(),
-            None => "It receives workspace folder names and paths, plus the active editor (up to 2 MiB, including unsaved text) now and when you run its commands. Commands also receive the active editor’s indentation and display settings.".to_owned(),
+                "Activation sends the workspace folder name and path without file contents or editor text. Running a command later shares the active editor, including unsaved text up to 2 MiB, up to 512 selections, indentation and display settings.".to_owned(),
+            None => "It receives workspace folder names and paths, plus the active editor (up to 2 MiB, including unsaved text) now and when you run its commands. Commands also receive up to 512 selections and the active editor’s indentation and display settings.".to_owned(),
         };
         format!(
             "{selected}Extension folder: {}\n\nThis runs unsandboxed JavaScript with your permissions, including file and network access and the ability to start processes.\n\n{access} Only continue if you trust this folder.{replace}{note}",
@@ -523,6 +538,17 @@ fn payload(
             "anchor":cursor.anchor,"head":cursor.head,"language":doc.language.as_str(),
             "path":path,"dirty":doc.is_dirty(),"eol":doc.line_ending().as_str()
         });
+        // Validate a deferred command before starting Node. Activation itself
+        // still receives only the original single-selection snapshot.
+        if after_activation.is_some()
+            || request.get("command").is_some()
+            || request.get("treeCommand").is_some()
+        {
+            let selections = editor::selections(doc)?;
+            if !activation {
+                request["doc"]["selections"] = json!(selections);
+            }
+        }
     }
     workspace_payload(state, &mut request)?;
     let pending = Pending {
@@ -610,6 +636,19 @@ pub(crate) fn poll(state: &mut VsrAppState, ctx: &egui::Context) {
     }
     review::cancel_if_stale(state);
     poll_launch(state, ctx);
+    // A user can switch away and back, or restore a previous selection
+    // while an asynchronous command is still waiting for its reply.
+    let stale = state
+        .host
+        .pending
+        .as_ref()
+        .and_then(|p| p.target.as_ref())
+        .is_some_and(|target| !target.stale && !target.matches(state));
+    if stale {
+        if let Some(target) = state.host.pending.as_mut().and_then(|p| p.target.as_mut()) {
+            target.stale = true;
+        }
+    }
     if let Err(error) = picker::check(state) {
         picker::stop(state, error);
         return;
@@ -751,7 +790,7 @@ pub(crate) fn poll(state: &mut VsrAppState, ctx: &egui::Context) {
                 }
                 return;
             }
-            if let Some(text) = reply.edited {
+            if let Some(edit) = reply.edited {
                 if picker.as_ref().is_some_and(|command| command.cancelled) {
                     return;
                 }
@@ -762,18 +801,17 @@ pub(crate) fn poll(state: &mut VsrAppState, ctx: &egui::Context) {
                     );
                     return;
                 }
-                let selection_current = picker.as_ref().is_none_or(|command| {
-                    command.count == 0 || pending.target == EditTarget::capture(state)
-                });
-                if selection_current && pending.target.is_some_and(|target| target.matches(state)) {
+                if pending.target.is_some_and(|target| target.matches(state)) {
                     if let Some(doc) = state.active_doc_mut() {
-                        doc.replace_all_text(&text);
-                        state.invalidate_snippet_session();
+                        match edit.apply(doc, pending.activation) {
+                            Ok(()) => state.invalidate_snippet_session(),
+                            Err(error) => state.toast(NotificationLevel::Error, error.to_string()),
+                        }
                     }
                 } else {
                     state.toast(
                         NotificationLevel::Warning,
-                        "Document changed. Extension edit skipped.",
+                        "Document or selection changed. Extension edit skipped.",
                     );
                 }
             }
@@ -939,7 +977,7 @@ exports.activate=context=>{
         for n in 1..=2 {
             let reply =
                 exchange(json!({"command":"hello","doc":{"text":"🚀abc!","anchor":4,"head":1}}))?;
-            assert_eq!(reply.edited.as_deref(), Some("🚀ABC!"));
+            assert_eq!(reply.edited, Some(editor::Edit::Text("🚀ABC!".into())));
             assert_eq!(reply.messages, [n.to_string()]);
         }
         Ok(())

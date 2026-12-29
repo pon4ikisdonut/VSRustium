@@ -1,0 +1,12 @@
+{
+  "name": "selection-fixture",
+  "publisher": "vsrustium",
+  "version": "1.0.0",
+  "main": "./index.cjs",
+  "contributes": {
+    "commands": [
+      {"command":"selection.upper","title":"Uppercase Selections and Mark Carets"},
+      {"command":"selection.insert","title":"Insert Two Letters at the First Caret"}
+    ]
+  }
+}

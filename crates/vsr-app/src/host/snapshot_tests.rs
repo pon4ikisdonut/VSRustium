@@ -67,7 +67,7 @@ exports.activate = ({subscriptions}) => {
 };
 "#;
 
-fn with_node() -> bool {
+pub(super) fn with_node() -> bool {
     std::env::var("VSRUSTIUM_TEST_NODE").as_deref() == Ok("1") || process::node_command().is_ok()
 }
 
@@ -108,7 +108,7 @@ fn command_scoped_events_lines_workspace_and_disposal() -> Result<()> {
     doc["head"] = json!(3);
     let reply = run("upper", &doc)?;
     assert_eq!(reply.messages, ["reader/true/0/6/1/1/2", "upper"]);
-    assert_eq!(reply.edited.as_deref(), Some("  🚀CAT\r\n\r\n"));
+    assert_eq!(reply.edited, Some(editor::Edit::Text("  🚀CAT\r\n\r\n".into())));
     assert!(run("read", &doc)?.messages.is_empty());
     let split = exchange(json!({"command":"split"}), &doc)?;
     assert!(split.error.unwrap().contains("UTF-16"));
