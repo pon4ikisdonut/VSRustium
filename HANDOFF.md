@@ -10,6 +10,11 @@ The maintainer's [second dev series](https://github.com/pon4ikisdonut/VSRustium/
 
 ### Regression checks for the current development branch
 
+- **Compare File.** Put GitHub’s release API response in `release.json` alongside the seven corresponding binary assets. Point `VSRUSTIUM_TEST_RELEASE_FIXTURE` to this directory and run `cargo test -p vsr-app compare_published_files_when_requested -- --nocapture`. Keep `updates/compare.rs` independent of signature checks. A checksum from the same origin can detect a damaged download. Publisher identity still needs a trusted key.
+- **Terminal links.** Print `src/main.rs:7:5` on a line of its own from a local shell without arguments. Try a plain click, Ctrl+click (Cmd on macOS), Back and Forward. Verify the exact position by editing a CRLF draft. Check a clipped wrapped row, a link, a remote session and a task. Resolution uses the initial root even after `cd`.
+- **Dependency review.** From a managed extension, follow a disabled local dependency. Enable it and go back. Search for a missing requirement by exact ID and return after installation. Check the original package, version, workspace and manifest before restoring the selection. Optional entries may remain missing.
+- **Inlay selectors.** Register and revoke a hint provider with a relative glob and a local `file:` base URI. Repeat with a workspace folder carrying a display label. Check a sibling root, a prefix collision and malformed escapes.
+
 - **Continuous Run.** Use a local Python file with two tests and a neighboring import marker. Trust, Discover and review with the Testing sidebar open. Check manual Save twice with an unchanged save between. Adding a third case or moving a reviewed declaration must stop the run. Review `testing/continuous.rs` and the Python selection check together. Keep the 1 MiB file limit, 32 MiB interpreter limit, 128 cases and 512-byte ID limit in mind.
 - **Profile names.** Open a named profile with unsaved text. Rename it in Profiles, then Save and Undo. Restart with the new name and verify settings, shortcuts and the old storage path. Check a stale second list and the original creation name. Intermediate display names can be reused.
 - **Notebook copies.** Copy a code cell down, preview Markdown and copy it up with the Cells menu open. Check IDs for nbformat 4.5, attachments, outputs and two Undo steps. Try a pending result or busy kernel. Cell source is limited to 128 KiB and the notebook to 4 MiB.
@@ -71,6 +76,16 @@ The maintainer's [second dev series](https://github.com/pon4ikisdonut/VSRustium/
 - **Shell and debugging.** Test interrupt with an empty selection and copy with a selection. On Unix kill a terminal with an unsubmitted command. The write handle must close without injecting input. In the parallel task fixture, cancel while a child waits for input. Retry and verify the parent runs once. A DAP adapter and its launch each get a separate 30-second startup budget. The ignored `cold_initialize_outlasts` and `cold_launch_outlasts` tests each exercise an 11-second delay.
 - **Notebook.** Run a reviewed Python batch in a fresh kernel. Let a second cell use a variable from the first and force an exception before a final sentinel. Apply the completed responses once. `notebook/output_edits.rs` limits each edit to output fields and execution counts. Check unknown metadata, selections, breakpoint positions and byte-exact Undo on CRLF.
 - **Git and settings.** Open the cached branch picker from both entry points. Cancel once, then track a remote branch without fetching. Check the upstream, worktree and open documents. Repeat with an unsaved file. For shortcut sync review selected rules in two disposable profiles and try importing a conflict and a clipboard chord.
+
+### Validation of local comparisons, dependency review, terminal links and inlay selectors
+
+Through `98c9107`, Windows GNU passed 1,535 Rust tests and Debian 12 passed 1,605. Both passed formatting, strict Clippy, timed startup checks, release smoke and 20 CLI checks. Debian also passed Rust 1.91 checks, X11, Wayland and the isolated SSHFS save, undo and recovery exercise. The live Windows checks reached GitHub’s 0.2.3 metadata and installed an Open VSX theme. The release fixture passed against the published assets. The comparison UI was exercised with a synthetic update offer.
+
+In an isolated X11 window the dependency view enabled a local package and returned to the original extension. An explicit search, review and install of `GitHub.github-vscode-theme` 6.8.0 updated the required list while an optional entry stayed absent. A real shell link opened row 7, column 5 in an unsaved draft. Editing, saving and undoing twice restored the exact CRLF content.
+
+One earlier full Linux run timed out during cold rust-analyzer indexing. A separate reproduction recorded empty successful responses with the server still busy. The 60-second limit and live assertions are unchanged. The client test now records state changes on failure and a deterministic stdio fixture covers an empty result followed by two ordered targets. Three repeated live groups, three more via Cargo and the full rerun passed. The profile lock test keeps a duplicate handle open across release.
+
+[CI on e3db4f0](https://github.com/pon4ikisdonut/VSRustium/actions/runs/52494002658) passed its four enabled jobs. The three packaging jobs were skipped for that ordinary push.
 
 ### Validation of manual Save, profile names, cell copies and replacements
 
@@ -312,7 +327,7 @@ Unix coordination locks now use a private directory scoped to the effective user
 
 ## Start here
 
-**Next update task — maintainer key enrollment.** U1 checks GitHub Releases via system curl. **View Release** is the last action. U2 has offline auditing, signing and verification tools, including a Rust verifier with an intentionally empty trust anchor. Read [update signing](docs/update-signing.md) before planning any enrollment. U3–U5 still need download, authenticated staging, installation, restart and rollback tests. Open VSX uses its own explicitly requested checks.
+**Next update task — maintainer key enrollment.** U1 checks GitHub Releases via system curl. The offer can open the release page or compare an existing file against the selected asset’s GitHub metadata. U2 has offline auditing, signing and verification tools, including a Rust verifier with an intentionally empty trust anchor. Read [update signing](docs/update-signing.md) before planning any enrollment. U3–U5 still need download, authenticated staging, installation, restart and rollback tests. Open VSX uses its own explicitly requested checks.
 
 The product is a native Rust workbench inspired by VS Code, designed for responsive daily editing with low resource usage. Prioritize working behavior, close visual correspondence, accessibility and data safety. Keep AI chat, Copilot, agents, AI completion and related UI out of the application. Normal language tools, debugging and snippets remain in scope. Parallel development agents are welcome.
 

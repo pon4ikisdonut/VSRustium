@@ -17,7 +17,7 @@ The goal is a fast native Rust editor for everyday use with familiar VS Code wor
 - [x] Register **Help → Check for Updates…** and the same Command Palette action. Manual checks report up-to-date, skipped, unavailable, disabled and offline states. Avoid recurring background error popups. Never send open file names, workspace paths or document contents.
 - [x] Show the offer in a nonblocking notification. Allow viewing release notes as untrusted text, postponing and skipping just that version. A manual check can show a skipped version. Deduplicate offers across windows.
 
-**Implemented on dev.** The check, settings, notification, release page link and fixture tests are in place. The action is **View Release**. Installation remains open pending U2–U5.
+**Implemented on dev.** The notification offers **View Release**. When GitHub provides a SHA-256 for the selected asset, **Compare File…** checks an existing local file and **Copy SHA-256** copies the expected hash. The publisher remains unverified. Installation still requires U2–U5.
 
 - [x] Match the size and name of the Apple Silicon or Intel download to the running build. Offer Check Again if that package has not been published yet.
 
@@ -173,7 +173,8 @@ The goal is a fast native Rust editor for everyday use with familiar VS Code wor
 - [x] **Language tools** — replay incremental and full changes on one server through a CRLF split. Check ranges, semantic tokens and hints with Unicode separators.
 - [x] **Language tools** — match local file patterns on static and dynamic inlay providers. Handle an empty result during indexing, refresh once when loading finishes and leave idle editors alone.
 - [x] **Language tools** — search folder symbols with Ctrl+T. Review local Rust implementations in the Peek window and test the same URI with different punctuation escaping and drive-letter casing.
-- [ ] **Language tools** — broaden real-server checks for actions, rename, hints and references across languages. Extend relative and notebook selectors and add inline placement that preserves cursor geometry.
+- [x] **Language tools** — match local relative URI and workspace-folder patterns on static and dynamic inlay hint registrations.
+- [ ] **Language tools** — broaden real-server checks for actions, rename, hints and references across languages. Extend selector coverage to notebook cells and add inline placement that preserves cursor geometry.
 - [x] **Merges** — aligned Current, Incoming and diff3 Base comparisons, per-conflict drafts, keyboard navigation and safe save.
 - [x] **Git stashes** — review and save literal paths with optional untracked files, apply by object ID with the index, handle conflicts and retain the entry.
 - [x] **Git and merges** — review local branch creation against HEAD in the selected worktree. Check labeled custom marker widths, literal separators and the correct index base.
@@ -216,6 +217,8 @@ The goal is a fast native Rust editor for everyday use with familiar VS Code wor
 - [x] **Workbench** — pin and remove recent workspaces from Welcome and Open Recent. Check a narrow window, a restart and an update in another window.
 - [x] **Editor** — fold and unfold blocks from the keyboard. Leave selected lines visible, bound Fold All and test mismatched brackets.
 - [x] **Language tools** — inspect Code Lens titles and jump to their lines without executing server commands. Test an actual `gopls` session and late replies.
+- [x] **Terminal** — open a single visible local file location with Ctrl+click or Cmd+click and keep an existing draft.
+- [x] **Extensions** — review a required or optional package and return to the source extension after explicit lookup or installation.
 - [ ] **Workbench** — Markdown fidelity, broader Emmet syntax, external icon packs, keyboard-only navigation, accessibility and localization.
 - [x] **Performance** — reproducible [startup, memory and editor measurements](docs/PERFORMANCE.md) with a controlled executable page cache on Linux.
 - [x] **Performance** — move developer tool discovery off the desktop thread, keep manual adapter choices and compare release builds on the same long search path.

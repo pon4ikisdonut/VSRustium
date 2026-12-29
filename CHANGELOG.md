@@ -8,6 +8,9 @@ The [20-workflow estimate](docs/PARITY.md) remains **67.5%**. The changes below 
 
 ### Added
 
+- Open a file position such as `src/main.rs:7:5` from a local shell with Ctrl+click or Cmd+click. Back returns to the original editor.
+- Follow required extensions and optional pack entries. Review one exact Open VSX result and return to the original package after installing.
+- Match local inlay hints relative to a language server’s file URI or workspace folder.
 - Review the local unittest or pytest cases in one open file and run them on each manual save of changes. Turn off Continuous Run from the Testing sidebar.
 - Rename a local profile and reopen it by its new name. The profile keeps its original storage and recovery files.
 - Copy a notebook cell above or below the original. The copy keeps source and attachments and starts without execution results.
@@ -84,6 +87,7 @@ The [20-workflow estimate](docs/PARITY.md) remains **67.5%**. The changes below 
 
 ### Improved and fixed
 
+- Release the profile name lock explicitly so a duplicated file handle cannot prolong it.
 - A new Split Down or Split Right takes keyboard focus. Quick Open keeps the original document in the first group. A short divider drag now survives a move and release in the same frame.
 - Restore Explorer focus after dismissing a title menu with Escape. Prevent Alt shortcuts on X11 from inserting the shortcut letter in Find, Replace or the current document.
 
@@ -122,6 +126,7 @@ Quick Open keeps the best 100 matches and ranks large searches off the UI thread
 
 ### Updates
 
+- Compare a local file with the exact release name, size and SHA-256 from GitHub. Copy the expected hash or cancel a running comparison. Publisher authentication and installation remain separate steps.
 - `--verify-update-package DIRECTORY CHANNEL RUNTIME` checks a local download against a signed catalog, the build OS and CPU, a chosen channel and a declared runtime. It does not detect or modify an installation.
 
 - Check for Updates now shows the Apple Silicon or Intel ZIP size for the running Mac build. If the matching download is still pending, use **Check Again** in the notification.
