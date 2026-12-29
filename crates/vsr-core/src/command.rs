@@ -172,6 +172,14 @@ pub fn builtin_commands() -> Vec<CommandDescriptor> {
             Some("Terminal"),
             Some("Ctrl+Shift+`")
         ),
+        cmd!("workbench.action.terminal.focusNext", "Focus Next Terminal", Some("Terminal"), None),
+        cmd!(
+            "workbench.action.terminal.focusPrevious",
+            "Focus Previous Terminal",
+            Some("Terminal"),
+            None
+        ),
+        cmd!("workbench.action.terminal.rename", "Rename…", Some("Terminal"), None),
         cmd!("workbench.action.toggleFullScreen", "Toggle Full Screen", Some("View"), Some("F11")),
         cmd!("workbench.action.splitEditor", "Split Editor Right", Some("View"), Some("Ctrl+\\")),
         cmd!(

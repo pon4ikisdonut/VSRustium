@@ -81,6 +81,7 @@ pub enum Overlay {
     IconThemePicker,
     BranchPicker,
     CreateBranch,
+    RenameTerminal(vsr_terminal::TerminalId),
     Tasks,
     MarkdownPreview,
     Marketplace,

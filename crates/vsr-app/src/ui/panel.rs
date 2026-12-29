@@ -2,6 +2,7 @@
 
 mod profiles;
 mod terminal;
+pub(crate) use terminal::navigation as terminal_actions;
 mod views;
 
 use egui::{pos2, vec2, FontId, Key, Rect, Response, Sense, Stroke, Ui, UiBuilder};
@@ -168,11 +169,10 @@ fn toolbar(state: &mut VsrAppState, ui: &mut Ui, rect: Rect, options: &mut Panel
             if action(ui, p, &mut right, y, '\u{ea60}', "New Terminal (Ctrl+Shift+`)").clicked() {
                 command = Some(terminal::Command::New);
             }
-            if state.terminal_manager.len() == 1
-                && rect.width() >= 570.0
-                && terminal::title(state, ui, &mut right, y)
-            {
-                command = state.terminal_manager.active_id().map(terminal::Command::Switch);
+            if state.terminal_manager.len() == 1 && rect.width() >= 570.0 {
+                if let Some(action) = terminal::title(state, ui, &mut right, y) {
+                    command = Some(action);
+                }
             }
         }
         PanelTab::Problems => {
@@ -586,6 +586,19 @@ mod tests {
         assert!(state.terminal_last_size.1 < full / 2);
         assert!(state.terminal_focused);
         assert_ne!(state.terminal_manager.active_id(), Some(first));
+        let second = state.terminal_manager.active_id();
+        crate::actions::execute_command(&mut state, &ctx, "workbench.action.terminal.focusNext");
+        frame(&ctx, &mut state, 900.0, Vec::new());
+        assert_eq!(state.terminal_manager.active_id(), Some(first));
+        assert!(state.terminal_last_size.1 < full / 2);
+        crate::actions::execute_command(
+            &mut state,
+            &ctx,
+            "workbench.action.terminal.focusPrevious",
+        );
+        frame(&ctx, &mut state, 900.0, Vec::new());
+        assert_eq!(state.terminal_manager.active_id(), second);
+        assert_eq!(state.terminal_manager.len(), 2);
         click(&ctx, &mut state, pos2(60.0, 620.0));
         assert_eq!(state.terminal_manager.active_id(), Some(first));
         click(&ctx, &mut state, label(&output, "\u{ea81}"));

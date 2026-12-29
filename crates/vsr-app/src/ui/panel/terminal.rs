@@ -1,4 +1,5 @@
 mod copy;
+pub(crate) mod navigation;
 
 use egui::{
     pos2, vec2, Align2, Color32, CornerRadius, Event, FontId, Key, Rect, ScrollArea, Sense, Stroke,
@@ -18,34 +19,54 @@ pub(super) enum Command {
     Kill(TerminalId),
     Split(TerminalId),
     Switch(TerminalId),
+    Rename(TerminalId),
     Clear(TerminalId),
 }
 
-fn name(tab: &vsr_terminal::TerminalTab) -> &str {
-    if tab.title.starts_with("Terminal ") {
-        let shell = std::path::Path::new(tab.session.shell());
-        shell.file_name().and_then(|s| s.to_str()).unwrap_or(&tab.title)
-    } else {
-        &tab.title
-    }
+fn name(tab: &vsr_terminal::TerminalTab) -> std::borrow::Cow<'_, str> {
+    crate::ui::review::text(tab.display_title())
 }
 
-pub(super) fn title(state: &VsrAppState, ui: &Ui, right: &mut f32, y: f32) -> bool {
-    let Some(tab) = state.terminal_manager.active() else { return false };
+fn tab_action(response: egui::Response, tab: &vsr_terminal::TerminalTab) -> Option<Command> {
+    let mut command = None;
+    if response.clicked() {
+        command = Some(Command::Switch(tab.id));
+    }
+    response.context_menu(|ui| {
+        if ui.button("Rename Terminal…").clicked() {
+            command = Some(Command::Rename(tab.id));
+            ui.close_menu();
+        }
+    });
+    response.on_hover_ui(|ui| {
+        ui.label(format!("{} · {}", name(tab), tab.id.as_u64()));
+        ui.weak(crate::ui::review::text(tab.session.shell()).into_owned());
+        if !tab.session.is_alive() {
+            ui.weak("Exited");
+        }
+    });
+    command
+}
+
+pub(super) fn title(state: &VsrAppState, ui: &Ui, right: &mut f32, y: f32) -> Option<Command> {
+    let tab = state.terminal_manager.active()?;
     let p = &state.palette;
-    let text =
-        ui.painter().layout_no_wrap(name(tab).to_owned(), FontId::proportional(13.0), p.foreground);
+    let text = ui.painter().layout_no_wrap(
+        name(tab).into_owned(),
+        FontId::proportional(13.0),
+        p.foreground,
+    );
     let width = text.size().x.min(95.0) + 32.0;
     *right -= width;
     let rect = Rect::from_min_size(pos2(*right, y - 11.0), vec2(width - 4.0, 22.0));
-    let button = ui.interact(rect, ui.id().with("terminal_title"), Sense::click());
+    let button = ui.interact(rect, ui.id().with(("terminal_title", tab.id)), Sense::click());
     if button.hovered() {
         ui.painter().rect_filled(rect, 5, p.list_hover_bg);
     }
     let center = rect.left_center() + vec2(11.0, 0.0);
     icons::codicon(ui.painter(), center, '\u{ea85}', 16.0, p.foreground);
     ui.painter_at(rect).galley(center + vec2(12.0, -text.size().y / 2.0), text, p.foreground);
-    button.on_hover_text(tab.session.shell()).clicked()
+    tab_action(button, tab)
 }
 
 pub(super) fn list(state: &VsrAppState, ui: &mut Ui) -> Option<Command> {
@@ -68,6 +89,9 @@ pub(super) fn list(state: &VsrAppState, ui: &mut Ui) -> Option<Command> {
 pub(super) fn menu(state: &VsrAppState, ui: &mut Ui) -> Option<Command> {
     let mut command = list(state, ui);
     if let Some(id) = state.terminal_manager.active_id() {
+        if ui.button("Rename Terminal…").clicked() {
+            command = Some(Command::Rename(id));
+        }
         if ui.button("Split Terminal").clicked() {
             command = Some(Command::Split(id));
         }
@@ -86,6 +110,7 @@ pub(super) fn execute(state: &mut VsrAppState, options: &mut PanelOptions, comma
         Command::Profile(profile) => return super::profiles::launch(state, profile),
         Command::DefaultProfile(change) => return change.apply(state),
         Command::New => state.spawn_terminal_tab(),
+        Command::Rename(id) => return navigation::rename(state, Some(id)),
         Command::Switch(id) => {
             state.terminal_manager.switch(id);
         }
@@ -149,7 +174,7 @@ pub(super) fn show(state: &mut VsrAppState, ui: &mut Ui, options: &mut PanelOpti
         let width = (rect.width() * 0.24).clamp(124.0, 190.0);
         let sidebar = rect.with_min_x(rect.right() - width);
         rect.max.x = sidebar.left();
-        if let Some(command) = tabs(state, ui, sidebar) {
+        if let Some(command) = tabs(state, ui, sidebar, options.selected_terminal) {
             execute(state, options, command);
         }
     }
@@ -187,74 +212,78 @@ pub(super) fn show(state: &mut VsrAppState, ui: &mut Ui, options: &mut PanelOpti
     }
 }
 
-fn tabs(state: &VsrAppState, ui: &mut Ui, rect: Rect) -> Option<Command> {
+fn tabs(
+    state: &VsrAppState,
+    ui: &mut Ui,
+    rect: Rect,
+    previous: Option<TerminalId>,
+) -> Option<Command> {
     let p = &state.palette;
     ui.painter().vline(rect.left() + 0.5, rect.y_range(), Stroke::new(1.0_f32, p.panel_border));
     let mut tabs = ui.new_child(egui::UiBuilder::new().id_salt("terminal_tabs").max_rect(rect));
     tabs.set_clip_rect(rect.intersect(ui.clip_rect()));
     let mut command = None;
-    ScrollArea::vertical().auto_shrink([false, false]).show_rows(
-        &mut tabs,
-        22.0,
-        state.terminal_manager.len(),
-        |ui, rows| {
-            for tab in &state.terminal_manager.tabs()[rows] {
-                let active = state.terminal_manager.active_id() == Some(tab.id);
-                let (rect, response) =
-                    ui.allocate_exact_size(vec2(ui.available_width(), 22.0), Sense::click());
-                let hovered = ui.rect_contains_pointer(rect);
-                let fg = if active { p.list_active_selection_fg } else { p.foreground };
-                if active {
-                    ui.painter().rect_filled(rect, 0, p.list_active_selection_bg);
-                    ui.painter().vline(
-                        rect.left() + 0.5,
-                        rect.y_range(),
-                        Stroke::new(1.0_f32, p.accent),
-                    );
-                } else if hovered {
-                    ui.painter().rect_filled(rect, 0, p.list_hover_bg);
-                }
-                let center = rect.left_center() + vec2(16.0, 0.0);
-                icons::codicon(ui.painter(), center, '\u{ea85}', 16.0, fg);
-                let right = if hovered { rect.right() - 46.0 } else { rect.right() - 4.0 };
-                ui.painter_at(rect.with_max_x(right)).text(
-                    center + vec2(13.0, 0.0),
-                    Align2::LEFT_CENTER,
-                    name(tab),
-                    FontId::proportional(13.0),
-                    fg,
+    let mut scroll = ScrollArea::vertical().auto_shrink([false, false]);
+    let current = state.terminal_manager.active_id();
+    if current != previous {
+        if let Some(row) =
+            state.terminal_manager.tabs().iter().position(|tab| current == Some(tab.id))
+        {
+            scroll = scroll
+                .vertical_scroll_offset(((row as f32 + 0.5) * 22.0 - rect.height() / 2.0).max(0.0));
+        }
+    }
+    scroll.show_rows(&mut tabs, 22.0, state.terminal_manager.len(), |ui, rows| {
+        for tab in &state.terminal_manager.tabs()[rows] {
+            let active = state.terminal_manager.active_id() == Some(tab.id);
+            let (_, rect) = ui.allocate_space(vec2(ui.available_width(), 22.0));
+            let response =
+                ui.interact(rect, ui.id().with(("terminal_tab", tab.id)), Sense::click());
+            let hovered = ui.rect_contains_pointer(rect);
+            let fg = if active { p.list_active_selection_fg } else { p.foreground };
+            if active {
+                ui.painter().rect_filled(rect, 0, p.list_active_selection_bg);
+                ui.painter().vline(
+                    rect.left() + 0.5,
+                    rect.y_range(),
+                    Stroke::new(1.0_f32, p.accent),
                 );
-                if response.clicked() {
-                    command = Some(Command::Switch(tab.id));
-                }
-                if response.middle_clicked() {
-                    command = Some(Command::Kill(tab.id));
-                }
-                if hovered {
-                    ui.push_id(tab.id, |ui| {
-                        let kill = Rect::from_center_size(
-                            rect.right_center() - vec2(13.0, 0.0),
-                            vec2(20.0, 20.0),
-                        );
-                        if icon(ui, p, kill, '\u{ea81}', "Kill Terminal").clicked() {
-                            command = Some(Command::Kill(tab.id));
-                        }
-                        if icon(
-                            ui,
-                            p,
-                            kill.translate(vec2(-22.0, 0.0)),
-                            '\u{eb56}',
-                            "Split Terminal",
-                        )
-                        .clicked()
-                        {
-                            command = Some(Command::Split(tab.id));
-                        }
-                    });
-                }
+            } else if hovered {
+                ui.painter().rect_filled(rect, 0, p.list_hover_bg);
             }
-        },
-    );
+            let center = rect.left_center() + vec2(16.0, 0.0);
+            icons::codicon(ui.painter(), center, '\u{ea85}', 16.0, fg);
+            let right = if hovered { rect.right() - 46.0 } else { rect.right() - 4.0 };
+            ui.painter_at(rect.with_max_x(right)).text(
+                center + vec2(13.0, 0.0),
+                Align2::LEFT_CENTER,
+                name(tab),
+                FontId::proportional(13.0),
+                fg,
+            );
+            if response.middle_clicked() {
+                command = Some(Command::Kill(tab.id));
+            } else if let Some(action) = tab_action(response, tab) {
+                command = Some(action);
+            }
+            if hovered {
+                ui.push_id(tab.id, |ui| {
+                    let kill = Rect::from_center_size(
+                        rect.right_center() - vec2(13.0, 0.0),
+                        vec2(20.0, 20.0),
+                    );
+                    if icon(ui, p, kill, '\u{ea81}', "Kill Terminal").clicked() {
+                        command = Some(Command::Kill(tab.id));
+                    }
+                    if icon(ui, p, kill.translate(vec2(-22.0, 0.0)), '\u{eb56}', "Split Terminal")
+                        .clicked()
+                    {
+                        command = Some(Command::Split(tab.id));
+                    }
+                });
+            }
+        }
+    });
     command
 }
 

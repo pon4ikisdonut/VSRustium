@@ -8,6 +8,24 @@ pub struct TerminalTab {
     pub id: TerminalId,
     pub title: String,
     pub session: TerminalSession,
+    launch_title: Option<String>,
+    use_shell_name: bool,
+}
+
+impl TerminalTab {
+    /// Only an automatically named shell uses its executable name. A task,
+    /// profile or user title can legitimately start with "Terminal ".
+    #[must_use]
+    pub fn display_title(&self) -> &str {
+        if self.use_shell_name {
+            std::path::Path::new(self.session.shell())
+                .file_name()
+                .and_then(|name| name.to_str())
+                .unwrap_or(&self.title)
+        } else {
+            &self.title
+        }
+    }
 }
 
 /// Manages multiple integrated terminal tabs (create, switch, rename, close, resize).
@@ -40,8 +58,13 @@ impl TerminalManager {
         let session = TerminalSession::spawn(opts)?;
         self.next_id += 1;
 
-        let tab_title = title.unwrap_or_else(|| format!("Terminal {}", id.as_u64()));
-        self.tabs.push(TerminalTab { id, title: tab_title, session });
+        self.tabs.push(TerminalTab {
+            id,
+            title: title.clone().unwrap_or_else(|| format!("Terminal {}", id.as_u64())),
+            session,
+            use_shell_name: title.is_none(),
+            launch_title: title,
+        });
         self.active = Some(id);
         Ok(id)
     }
@@ -117,10 +140,21 @@ impl TerminalManager {
     pub fn rename(&mut self, id: TerminalId, title: impl Into<String>) -> bool {
         if let Some(tab) = self.tabs.iter_mut().find(|t| t.id == id) {
             tab.title = title.into();
+            tab.use_shell_name = false;
             true
         } else {
             false
         }
+    }
+
+    /// Restore the original task/profile title or the shell's automatic name.
+    pub fn reset_title(&mut self, id: TerminalId) -> bool {
+        let Some(tab) = self.tabs.iter_mut().find(|t| t.id == id) else {
+            return false;
+        };
+        tab.use_shell_name = tab.launch_title.is_none();
+        tab.title = tab.launch_title.clone().unwrap_or_else(|| format!("Terminal {}", id.as_u64()));
+        true
     }
 
     /// Shuts down and removes the tab identified by `id`.

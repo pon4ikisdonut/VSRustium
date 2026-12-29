@@ -172,6 +172,16 @@ pub fn execute_command(state: &mut VsrAppState, ctx: &Context, command_id: &str)
         "workbench.action.terminal.new" => {
             state.spawn_terminal_tab();
         }
+        "workbench.action.terminal.focusNext" => {
+            crate::ui::panel::terminal_actions::focus(state, ctx, true)
+        }
+        "workbench.action.terminal.focusPrevious" => {
+            crate::ui::panel::terminal_actions::focus(state, ctx, false)
+        }
+        "workbench.action.terminal.rename" => {
+            let id = state.terminal_manager.active_id();
+            crate::ui::panel::terminal_actions::rename(state, id);
+        }
         "workbench.action.toggleFullScreen" => {
             state.full_screen = !state.full_screen;
             ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(state.full_screen));
