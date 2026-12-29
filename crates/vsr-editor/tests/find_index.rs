@@ -5,6 +5,44 @@ fn reference(hits: &[FindMatch], caret: usize) -> Option<usize> {
 }
 
 #[test]
+fn find_index_one_off_navigation_matches_the_full_non_overlapping_scan() -> Result<()> {
+    let b = TextBuffer::from_text("δδδ 🦀\r\nδδδ");
+    for query in ["δδ", "$", "^", r"\b", "🦀", "miss", ""] {
+        let opts = FindOptions { query: query.into(), use_regex: true, ..Default::default() };
+        let hits = FindEngine::find_all(&b, &opts)?;
+        for caret in (0..=b.len_chars()).chain([usize::MAX]) {
+            for wrap in [false, true] {
+                let next = hits.iter().find(|m| m.char_start >= caret).or_else(|| {
+                    if wrap {
+                        hits.first()
+                    } else {
+                        None
+                    }
+                });
+                let previous = hits.iter().rev().find(|m| m.char_start < caret).or_else(|| {
+                    if wrap {
+                        hits.last()
+                    } else {
+                        None
+                    }
+                });
+                assert_eq!(
+                    FindEngine::find_next(&b, &opts, caret, wrap)?.as_ref(),
+                    next,
+                    "{query} / {caret} / {wrap}"
+                );
+                assert_eq!(
+                    FindEngine::find_prev(&b, &opts, caret, wrap)?.as_ref(),
+                    previous,
+                    "{query} / {caret} / {wrap}"
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn find_index_agrees_with_materialized_results_across_checkpoints_and_unicode() -> Result<()> {
     let source = format!(
         "{}{}{}",

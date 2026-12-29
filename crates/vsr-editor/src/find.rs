@@ -66,21 +66,28 @@ impl FindEngine {
             return Ok(Vec::new());
         };
         let text = buffer.text();
-        let mut matches = Vec::new();
-        for m in re.find_iter(&text) {
-            let byte_start = m.start();
-            let byte_end = m.end();
-            let char_start = buffer.byte_to_char(byte_start);
-            let char_end = buffer.byte_to_char(byte_end);
-            matches.push(FindMatch {
-                byte_start,
-                byte_end,
-                char_start,
-                char_end,
-                range: buffer.char_range_to_range(char_start, char_end),
-            });
+        Ok(re.find_iter(&text).map(|hit| Self::resolve(buffer, hit)).collect())
+    }
+
+    fn resolve(buffer: &TextBuffer, hit: regex::Match<'_>) -> FindMatch {
+        let char_start = buffer.byte_to_char(hit.start());
+        let char_end = buffer.byte_to_char(hit.end());
+        FindMatch {
+            byte_start: hit.start(),
+            byte_end: hit.end(),
+            char_start,
+            char_end,
+            range: buffer.char_range_to_range(char_start, char_end),
         }
-        Ok(matches)
+    }
+
+    fn search_start(buffer: &TextBuffer, from_char: usize) -> usize {
+        // Preserve the distinction between EOF (which can match) and past EOF.
+        if from_char > buffer.len_chars() {
+            usize::MAX
+        } else {
+            buffer.char_to_byte(from_char)
+        }
     }
 
     /// Finds the next match whose start is at or after `from_char`.
@@ -90,18 +97,20 @@ impl FindEngine {
         from_char: usize,
         wrap: bool,
     ) -> Result<Option<FindMatch>> {
-        let matches = Self::find_all(buffer, options)?;
-        if matches.is_empty() {
-            return Ok(None);
+        let Some(re) = Self::compile(options)? else { return Ok(None) };
+        let text = buffer.text();
+        let start = Self::search_start(buffer, from_char);
+        let mut first = None;
+        // A search starting inside a match must not create overlapping matches.
+        for hit in re.find_iter(&text) {
+            if hit.start() >= start {
+                return Ok(Some(Self::resolve(buffer, hit)));
+            }
+            if wrap {
+                first.get_or_insert(hit);
+            }
         }
-        if let Some(found) = matches.iter().find(|m| m.char_start >= from_char) {
-            return Ok(Some(found.clone()));
-        }
-        if wrap {
-            Ok(matches.into_iter().next())
-        } else {
-            Ok(None)
-        }
+        Ok(first.map(|hit| Self::resolve(buffer, hit)))
     }
 
     /// Finds the previous match whose start is strictly before `from_char`.
@@ -111,18 +120,21 @@ impl FindEngine {
         from_char: usize,
         wrap: bool,
     ) -> Result<Option<FindMatch>> {
-        let matches = Self::find_all(buffer, options)?;
-        if matches.is_empty() {
-            return Ok(None);
+        let Some(re) = Self::compile(options)? else { return Ok(None) };
+        let text = buffer.text();
+        let start = Self::search_start(buffer, from_char);
+        let mut matches = re.find_iter(&text);
+        let mut result = None;
+        while let Some(hit) = matches.next() {
+            if hit.start() >= start {
+                if wrap && result.is_none() {
+                    result = matches.last().or(Some(hit));
+                }
+                break;
+            }
+            result = Some(hit);
         }
-        if let Some(found) = matches.iter().rev().find(|m| m.char_start < from_char) {
-            return Ok(Some(found.clone()));
-        }
-        if wrap {
-            Ok(matches.into_iter().last())
-        } else {
-            Ok(None)
-        }
+        Ok(result.map(|hit| Self::resolve(buffer, hit)))
     }
 
     /// Builds a single replacement op for `found_match`.
