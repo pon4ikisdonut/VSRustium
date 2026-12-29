@@ -40,12 +40,13 @@ enum Outbound {
 #[derive(Debug)]
 pub(super) enum Answer {
     Index(Option<usize>),
+    Indices(Option<Vec<usize>>),
     Value(Option<String>),
 }
 
 impl Answer {
     fn cancelled(&self) -> bool {
-        matches!(self, Self::Index(None) | Self::Value(None))
+        matches!(self, Self::Index(None) | Self::Indices(None) | Self::Value(None))
     }
 }
 
@@ -187,6 +188,9 @@ fn write_requests(mut writer: impl Write, requests: Receiver<Outbound>) -> Resul
                 let answer = match answer {
                     Answer::Index(index) => {
                         serde_json::json!({"seq":seq,"pick":pick,"index":index})
+                    }
+                    Answer::Indices(indices) => {
+                        serde_json::json!({"seq":seq,"pick":pick,"indices":indices})
                     }
                     Answer::Value(value) => {
                         serde_json::json!({"seq":seq,"pick":pick,"value":value})
@@ -355,6 +359,35 @@ mod tests {
             drop(send);
             assert!(write_requests(std::io::sink(), receive).is_err());
         }
+        Ok(())
+    }
+
+    #[test]
+    fn multi_pick_control_distinguishes_empty_from_cancel_and_rejects_late_answers() -> Result<()> {
+        use serde_json::json;
+        let (send, receive) = mpsc::channel();
+        send.send(Outbound::Request(json!({"command":"choose"})))?;
+        for (pick, indices) in
+            [(1, Some(vec![0, 127])), (2, Some(vec![])), (3, None), (4, Some(vec![1]))]
+        {
+            send.send(Outbound::Choice { seq: 1, pick, answer: Answer::Indices(indices) })?;
+        }
+        drop(send);
+        let mut bytes = Vec::new();
+        assert!(write_requests(&mut bytes, receive).is_err());
+        let frames = std::str::from_utf8(&bytes)?
+            .lines()
+            .skip(2)
+            .map(serde_json::from_str::<Value>)
+            .collect::<Result<Vec<_>, _>>()?;
+        assert_eq!(
+            frames,
+            [
+                json!([0, {"seq":1,"pick":1,"indices":[0,127]}]),
+                json!([0, {"seq":1,"pick":2,"indices":[]}]),
+                json!([0, {"seq":1,"pick":3,"indices":null}]),
+            ]
+        );
         Ok(())
     }
 

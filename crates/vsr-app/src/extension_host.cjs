@@ -151,7 +151,7 @@ function commandPicker(seq) {
     number++;
     let resolve;
     const done = new Promise(finish => { resolve = finish; });
-    pending = {resolve, done, count};
+    pending = {resolve, done, count, many:pick.many === true};
     send(line);
     return done;
   }
@@ -160,27 +160,46 @@ function commandPicker(seq) {
       if (closed) return;
       if (pending) throw Error('Another Quick Pick is already open');
       const count = Array.isArray(items) ? items.length : -1;
-      if (token || options?.canPickMany || options?.onDidSelectItem ||
+      const many = options?.canPickMany;
+      if (token || (many !== undefined && typeof many !== 'boolean') || options?.onDidSelectItem ||
           count < 0 || count > 128 || number >= 4)
-        throw Error('Quick Pick requires a single choice from up to 128 items (4 dialogs per command)');
+        throw Error('Quick Pick supports up to 128 items, boolean canPickMany and no callbacks or tokens (4 dialogs per command)');
       if (!count) return;
       const original = [], rows = [], strings = typeof items[0] === 'string';
-      for (let i = 0; i < count; ++i) {
-        const item = items[i];
+      const present = item => {
         if (strings !== (typeof item === 'string') || (!strings &&
             (!item || typeof item !== 'object' || Array.isArray(item) || item.kind === -1)))
           throw Error('Invalid Quick Pick item');
         const label = field(strings ? item : item.label, 256);
         if (!label.trim()) throw Error('Empty Quick Pick label');
+        const row = {label, description:field(strings ? '' : item.description ?? '', 512),
+          detail:field(strings ? '' : item.detail ?? '', 512)};
+        if (many && !strings) {
+          const picked = item.picked;
+          if (picked !== undefined && typeof picked !== 'boolean') throw Error('Expected boolean picked');
+          if (picked) row.picked = true;
+        }
+        return row;
+      };
+      for (let i = 0; i < count; ++i) {
+        const item = items[i];
         original.push(item);
-        rows.push({label, description:field(strings ? '' : item.description ?? '', 512),
-          detail:field(strings ? '' : item.detail ?? '', 512)});
+        rows.push(present(item));
       }
       const pick = {id:number + 1, items:rows, title:field(options?.title ?? '', 256),
         placeholder:field(options?.placeHolder ?? '', 256),
         descriptions:!!options?.matchOnDescription, details:!!options?.matchOnDetail};
-      const index = await ask(pick, original.length);
-      return index == null ? undefined : original[index];
+      if (many) pick.many = true;
+      const result = await ask(pick, original.length);
+      if (result == null) return;
+      if (!many) return original[result];
+      return result.map(i => {
+        const current = present(original[i]), shown = rows[i];
+        if (current.label !== shown.label || current.description !== shown.description ||
+            current.detail !== shown.detail || current.picked !== shown.picked)
+          throw Error('Quick Pick item changed');
+        return original[i];
+      });
     },
     async message(severity, text, items) {
       if (closed) return;
@@ -225,10 +244,16 @@ function commandPicker(seq) {
     },
     answer(reply) {
       if (!pending || reply?.seq !== seq || reply.pick !== number) return;
-      const result = pending.count ? reply.index : reply.value;
+      const result = pending.many ? reply.indices : pending.count ? reply.index : reply.value;
       if (result === null) closed = true;
-      else if (pending.count ? !Number.isInteger(result) || result < 0 || result >= pending.count
-                             : !plain(result)) return;
+      else if (pending.many) {
+        // A confirmed empty selection is distinct from cancellation. Never
+        // accept repeated, reordered or out-of-range indices.
+        if (!Array.isArray(result) || result.length > pending.count ||
+            result.some((index, i) => !Number.isInteger(index) || index < 0 ||
+              index >= pending.count || (i > 0 && result[i - 1] >= index))) return;
+      } else if (pending.count ? !Number.isInteger(result) || result < 0 || result >= pending.count
+                               : !plain(result)) return;
       const {resolve} = pending;
       pending = undefined;
       resolve(result);

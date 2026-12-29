@@ -8,6 +8,7 @@ use egui::Event;
 use std::{fs, thread};
 
 mod input_box;
+mod many;
 mod message;
 
 fn tap(key: Key) -> Vec<Event> {
@@ -42,11 +43,14 @@ fn quick_pick_escapes_text_and_filters_by_original_index_in_narrow_dialog() {
         placeholder: "one\ntwo".into(),
         details: true,
         descriptions: false,
+        many: false,
+        composing: false,
         items: ["first", "second"]
             .map(|detail| Item {
                 label: "A\u{200f}".into(),
                 description: "B\r".into(),
                 detail: detail.into(),
+                picked: false,
             })
             .into(),
     });
@@ -104,11 +108,14 @@ fn quick_pick_disambiguates_unavailable_glyphs_without_changing_the_filter() {
             placeholder: String::new(),
             descriptions: false,
             details: false,
+            many: false,
+            composing: false,
             items: ["Name \u{10fffe}", "Longer name \u{10ffff}"]
                 .map(|label| Item {
                     label: label.into(),
                     description: String::new(),
                     detail: String::new(),
+                    picked: false,
                 })
                 .into(),
         }),
@@ -168,11 +175,14 @@ fn quick_pick_restores_rows_and_keeps_cancel_visible_in_a_narrow_modal() {
             placeholder: "Pick a row".into(),
             details: false,
             descriptions: false,
+            many: false,
+            composing: false,
             items: (0..20)
                 .map(|i| Item {
                     label: if i == 19 { "Zebra".into() } else { format!("Row {i}") },
                     description: String::new(),
                     detail: String::new(),
+                    picked: false,
                 })
                 .collect(),
         }),
@@ -223,7 +233,7 @@ fn start(dir: &tempfile::TempDir, ctx: &Context) -> Result<VsrAppState> {
     Launch::prepare(&state.paths.data_dir, folder, None, None)?.start_approved(&mut state)?;
     wait(&mut state, ctx);
     assert_eq!(state.overlay, Overlay::None);
-    assert_eq!(state.host.commands.len(), 5, "{:?}", state.status_toast);
+    assert_eq!(state.host.commands.len(), 6, "{:?}", state.status_toast);
     Ok(state)
 }
 

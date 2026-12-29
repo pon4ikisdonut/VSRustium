@@ -9,10 +9,12 @@ const insert = text => v.window.activeTextEditor.edit(edit => edit.insert(new v.
 
 exports.activate = async () => {
   assert.equal(await pick(['during activation']), undefined);
+  assert.equal(await pick(['during activation'], {canPickMany:true}), undefined);
   assert.equal(await input({prompt:'during activation'}), undefined);
   assert.equal(await warn('activation notice', 'not interactive'), undefined);
   v.workspace.onDidChangeTextDocument(async () => {
     assert.equal(await pick(['during change']), undefined);
+    assert.equal(await pick(['during change'], {canPickMany:true}), undefined);
     assert.equal(await input(), undefined);
     assert.equal(await info('change notice', 'not interactive'), undefined);
   });
@@ -34,8 +36,42 @@ exports.activate = async () => {
     if (followup === undefined) return;
     await insert(item.secret + ':' + followup + ' ');
   });
+  v.commands.registerCommand('fixture.many', async () => {
+    const first = {label:'Same', description:'one', picked:true, secret:'first',
+      toJSON() { throw Error('QuickPickItem must stay in Node'); }};
+    const second = {label:'Same', description:'two', detail:'資料', secret:'second'};
+    const third = {label:'Other', description:'zeta', picked:true};
+    const items = [first, second, third];
+    const options = {canPickMany:true, matchOnDescription:true, matchOnDetail:true};
+    const pending = pick(items, {...options, title:'Select one and two'});
+    items.reverse();
+    await assert.rejects(input(), /already/);
+    const selected = await pending;
+    if (selected === undefined) {
+      assert.equal(await pick(['after cancel'], options), undefined);
+      await info('many cancelled');
+      return insert('must not apply ');
+    }
+    assert.equal(selected.length, 2);
+    assert.strictEqual(selected[0], first);
+    assert.strictEqual(selected[1], second);
+    assert.deepEqual(await pick(['x', 'dup', 'dup'], {...options, title:'Select first and last'}), ['x', 'dup']);
+    assert.deepEqual(await pick(['none'], {...options, title:'Accept empty'}), []);
+    const stale = {label:'Before', picked:true};
+    const changed = pick([stale], {...options, title:'Reject stale label'});
+    stale.label = 'After';
+    await assert.rejects(changed, /changed/);
+    await assert.rejects(pick(['fifth'], options), /4/);
+    await insert(selected[0].secret + ':' + selected[1].secret + ' ');
+  });
   v.commands.registerCommand('fixture.limits', async () => {
-    await assert.rejects(pick(['option'], {canPickMany:true}));
+    await assert.rejects(pick(['option'], {canPickMany:'true'}));
+    await assert.rejects(pick([{label:'x', picked:1}], {canPickMany:true}));
+    await assert.rejects(pick([{label:'x', kind:-1}], {canPickMany:true}));
+    await assert.rejects(pick(['x'], {canPickMany:true}, {}));
+    await assert.rejects(pick(['x'], {canPickMany:true, onDidSelectItem:() => {}}));
+    await assert.rejects(pick(Array(129).fill('opt'), {canPickMany:true}));
+    await assert.rejects(pick(Array(128).fill({label:'x', detail:'y'.repeat(512)}), {canPickMany:true}));
     await assert.rejects(pick(Promise.resolve(['async'])));
     await assert.rejects(pick(Array(129).fill('opt')));
     await assert.rejects(pick(['a'.repeat(257)]));

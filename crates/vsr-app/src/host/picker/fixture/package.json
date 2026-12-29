@@ -5,6 +5,9 @@
   "engines": { "vscode": "^1.91.0" },
   "main": "./index.cjs",
   "contributes": {
-    "commands": [{ "command": "fixture.pick", "title": "Pick an item" }]
+    "commands": [
+      { "command": "fixture.pick", "title": "Pick an item" },
+      { "command": "fixture.many", "title": "Pick several items" }
+    ]
   }
 }

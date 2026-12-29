@@ -38,6 +38,10 @@ pub(super) struct Pick {
     placeholder: String,
     descriptions: bool,
     details: bool,
+    #[serde(default)]
+    many: bool,
+    #[serde(skip)]
+    composing: bool,
     items: Vec<Item>,
 }
 
@@ -47,6 +51,8 @@ struct Item {
     label: String,
     description: String,
     detail: String,
+    #[serde(default)]
+    picked: bool,
 }
 
 impl Request {
@@ -77,10 +83,79 @@ impl Pick {
                 && self.items.iter().all(|i| !i.label.trim().is_empty()
                     && i.label.len() <= 256
                     && i.description.len() <= 512
+                    && (self.many || !i.picked)
                     && i.detail.len() <= 512),
             "Invalid Quick Pick items or limits"
         );
         Ok(())
+    }
+
+    fn indices(&self) -> Vec<usize> {
+        self.items.iter().enumerate().filter_map(|(i, item)| item.picked.then_some(i)).collect()
+    }
+
+    // Keep unmodified Space available to the filter. Ignore held keys from
+    // the previous dialog and Enter used to finish an IME composition.
+    fn multi_keys(&mut self, ui: &egui::Ui, field: Id) -> (Vec<Key>, bool) {
+        if !ui.memory(|m| m.has_focus(field)) {
+            self.composing = false;
+            return (Vec::new(), false);
+        }
+        ui.input_mut(|input| {
+            let mut keys = Vec::new();
+            let (mut accept, mut paired_space, mut ime) = (false, false, self.composing);
+            input.events.retain(|event| {
+                if std::mem::take(&mut paired_space)
+                    && matches!(event, egui::Event::Text(s) if s == " ")
+                {
+                    return false;
+                }
+                match event {
+                    // Enter can arrive between Preedit and Commit, on a
+                    // different frame from either event.
+                    egui::Event::Ime(event) => {
+                        ime = true;
+                        self.composing =
+                            matches!(event, egui::ImeEvent::Preedit(s) if !s.is_empty());
+                        true
+                    }
+                    egui::Event::Key {
+                        key: key @ (Key::ArrowUp | Key::ArrowDown),
+                        pressed: true,
+                        modifiers,
+                        ..
+                    } if *modifiers == Modifiers::NONE => {
+                        keys.push(*key);
+                        false
+                    }
+                    egui::Event::Key {
+                        key: Key::Space, pressed: true, repeat, modifiers, ..
+                    } if modifiers.ctrl
+                        && !modifiers.alt
+                        && !modifiers.shift
+                        && !modifiers.mac_cmd =>
+                    {
+                        if !repeat {
+                            keys.push(Key::Space);
+                        }
+                        paired_space = true;
+                        false
+                    }
+                    egui::Event::Key {
+                        key: Key::Enter, pressed: true, repeat, modifiers, ..
+                    } => {
+                        accept |= !repeat && *modifiers == Modifiers::NONE;
+                        false
+                    }
+                    _ => true,
+                }
+            });
+            if ime {
+                (Vec::new(), false)
+            } else {
+                (keys, accept)
+            }
+        })
     }
 }
 
@@ -218,7 +293,11 @@ fn answer(state: &mut VsrAppState, action: Action) -> Result<()> {
     let dialog = command.dialog.take().ok_or_else(|| anyhow!("Missing extension dialog"))?;
     command.cancelled = matches!(action, Action::Cancel);
     let reply = match (&dialog.request, action) {
-        (Request::Pick(pick), Action::Choose(i)) if i < pick.items.len() => Answer::Index(Some(i)),
+        (Request::Pick(pick), Action::Choose(i)) if !pick.many && i < pick.items.len() => {
+            Answer::Index(Some(i))
+        }
+        (Request::Pick(pick), Action::Submit) if pick.many => Answer::Indices(Some(pick.indices())),
+        (Request::Pick(pick), Action::Cancel) if pick.many => Answer::Indices(None),
         (Request::Message(message), Action::Choose(i)) if i < message.buttons.len() => {
             Answer::Index(Some(i))
         }
@@ -304,7 +383,7 @@ impl Dialog {
             ui.add(egui::Label::new(egui::RichText::new(&self.path).small()).truncate())
                 .on_hover_text(&self.path);
             ui.separator();
-            let Request::Pick(request) = &self.request else {
+            let Request::Pick(request) = &mut self.request else {
                 action = if matches!(self.request, Request::Message(_)) {
                     self.draw_message(ui)
                 } else {
@@ -330,19 +409,24 @@ impl Dialog {
                 ui.memory(|m| m.has_focus(field))
                     && ui.input_mut(|i| i.consume_key(Modifiers::NONE, k))
             };
-            let down = key(Key::ArrowDown);
-            let up = key(Key::ArrowUp);
+            let many = request.many;
+            let down = !many && key(Key::ArrowDown);
+            let up = !many && key(Key::ArrowUp);
+            let (keys, enter) = if many {
+                request.multi_keys(ui, field)
+            } else {
+                (Vec::new(), key(Key::Enter))
+            };
             // Before TextEdit's arrow-key filter takes effect, egui can move
             // focus to the first row at the end of the pass even though the
             // picker consumed Down. Reclaim it before processing the next key.
-            self.restore_filter = down || up;
-            let enter = key(Key::Enter);
+            self.restore_filter = down || up || !keys.is_empty();
             let filter = ui.add(
                 egui::TextEdit::singleline(&mut self.query)
                     .id(field)
                     .char_limit(128)
                     .desired_width(f32::INFINITY)
-                    .hint_text("Filter locally…"),
+                    .hint_text(if many { "Ctrl+Space toggles · Filter locally…" } else { "Filter locally…" }),
             );
             let needle = self.query.to_lowercase();
             let matches = |s: &str| text(s).to_lowercase().contains(&needle);
@@ -356,13 +440,29 @@ impl Dialog {
                         || (request.descriptions && matches(&item.description))
                         || (request.details && matches(&item.detail))
                 })
+                .map(|(index, _)| index)
                 .collect();
             if filter.changed() {
                 self.selected = 0;
             }
             self.selected = (self.selected.saturating_sub(usize::from(up)) + usize::from(down))
                 .min(rows.len().saturating_sub(1));
-            let available = (ctx.screen_rect().height() - 242.).clamp(40., 330.);
+            // A single OS batch may include multiple moves and toggles. Apply
+            // each to the highlighted original item at that point in the batch.
+            let moved = down || up || !keys.is_empty();
+            for key in keys {
+                match key {
+                    Key::ArrowUp => self.selected = self.selected.saturating_sub(1),
+                    Key::ArrowDown => self.selected = (self.selected + 1).min(rows.len().saturating_sub(1)),
+                    Key::Space if !self.first && !rows.is_empty() => {
+                        let item = &mut request.items[rows[self.selected]];
+                        item.picked = !item.picked;
+                    }
+                    _ => {}
+                }
+            }
+            let reserved = if !many { 242. } else if width < 200. { 292. } else { 266. };
+            let available = (ctx.screen_rect().height() - reserved).clamp(40., 330.);
             // Reserve the unfiltered list's footprint so filtering cannot
             // collapse the modal and leave it unable to expand again.
             let height = (request.items.len() as f32 * (22. + ui.spacing().item_spacing.y))
@@ -380,7 +480,8 @@ impl Dialog {
                 if rows.is_empty() {
                     ui.weak("No matches");
                 }
-                for (pos, &(index, item)) in rows.iter().enumerate() {
+                for (pos, &index) in rows.iter().enumerate() {
+                    let item = &mut request.items[index];
                     let mut line = format!("{}  {}", index + 1, text(&item.label));
                     for part in [&item.description, &item.detail] {
                         if !part.is_empty() {
@@ -399,25 +500,56 @@ impl Dialog {
                             ui.allocate_ui_with_layout(
                                 egui::vec2(ui.available_width(), 22.),
                                 layout,
-                                |ui| ui.selectable_label(selected, &line),
+                                |ui| {
+                                    if !many {
+                                        return ui.selectable_label(selected, &line);
+                                    }
+                                    if selected {
+                                        let colors = ui.visuals().selection;
+                                        ui.painter().rect_filled(ui.max_rect(), 3., colors.bg_fill);
+                                        ui.visuals_mut().override_text_color = Some(colors.stroke.color);
+                                    }
+                                    ui.add_enabled(!self.first, egui::Checkbox::new(&mut item.picked, &line))
+                                },
                             )
                             .inner
                         })
                         .inner
                         .on_hover_text(line);
-                    if selected && (down || up || filter.changed()) {
+                    if selected && (moved || filter.changed()) {
                         row.scroll_to_me(None);
                     }
-                    if !self.first && (row.clicked() || (selected && enter && filter.has_focus())) {
+                    if many && row.changed() {
+                        self.selected = pos;
+                        filter.request_focus();
+                        self.restore_filter = true;
+                    } else if !many && !self.first && (row.clicked() || (selected && enter && filter.has_focus())) {
                         action = Some(Action::Choose(index));
                     }
                 }
             });
+            if many {
+                let count = request.items.iter().filter(|item| item.picked).count();
+                let hidden = count - rows.iter().filter(|&&i| request.items[i].picked).count();
+                let summary = if hidden == 0 {
+                    format!("{count} selected")
+                } else if width < 185. {
+                    format!("{count} ({hidden} hidden)")
+                } else {
+                    format!("{count} selected · {hidden} hidden")
+                };
+                ui.add(egui::Label::new(summary).truncate())
+                    .on_hover_text("Up/Down moves the highlight. Ctrl+Space toggles a row. Enter accepts all checked rows, even those hidden by the filter.");
+            }
             ui.horizontal_wrapped(|ui| {
+                if many && (ui.add_enabled(!self.first, egui::Button::new("OK")).clicked()
+                    || (!self.first && enter && filter.has_focus())) {
+                    action = Some(Action::Submit);
+                }
                 if ui.button("Cancel").clicked() {
                     action = Some(Action::Cancel);
                 }
-                let stop = if width < 185. { "Stop" } else { "Stop Extension" };
+                let stop = if width < 185. || (many && width < 235.) { "Stop" } else { "Stop Extension" };
                 if ui.button(stop).on_hover_text("Stop Extension").clicked() {
                     action = Some(Action::Stop);
                 }
