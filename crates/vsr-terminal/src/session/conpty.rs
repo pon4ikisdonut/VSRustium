@@ -6,8 +6,6 @@ use std::os::windows::ffi::OsStrExt;
 use std::path::{Component, Path, Prefix};
 use std::sync::{Arc, Mutex};
 
-pub(super) type Writer = Arc<Mutex<Box<dyn Write + Send>>>;
-
 fn is_cmd(shell: &str) -> bool {
     Path::new(shell)
         .file_name()
