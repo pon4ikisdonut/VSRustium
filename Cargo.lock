@@ -4192,6 +4192,7 @@ dependencies = [
 name = "vsr-terminal"
 version = "0.2.3"
 dependencies = [
+ "filedescriptor",
  "portable-pty",
  "serde",
  "tempfile",

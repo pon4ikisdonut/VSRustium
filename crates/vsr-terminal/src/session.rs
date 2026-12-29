@@ -367,6 +367,19 @@ impl TerminalSession {
 
         let mut reader =
             pair.master.try_clone_reader().map_err(|e| TerminalError::PtyIo(e.to_string()))?;
+        // portable-pty's Unix writer sends a newline and EOF on drop. Closing a
+        // terminal must never press Enter on a partial command or a prompt.
+        // Duplicate the live master with close-on-exec and close it silently.
+        #[cfg(unix)]
+        let writer = {
+            let fd = pair
+                .master
+                .as_raw_fd()
+                .ok_or_else(|| TerminalError::PtyIo("missing PTY master descriptor".into()))?;
+            filedescriptor::FileDescriptor::dup(&fd)
+                .map_err(|e| TerminalError::PtyIo(e.to_string()))?
+        };
+        #[cfg(not(unix))]
         let writer = pair.master.take_writer().map_err(|e| TerminalError::PtyIo(e.to_string()))?;
         let writer = Arc::new(Mutex::new(writer));
         #[cfg(windows)]

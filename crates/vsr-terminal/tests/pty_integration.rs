@@ -105,6 +105,35 @@ fn interactive_write_and_clean_exit() {
 }
 
 #[test]
+fn terminal_input_shutdown_never_submits_a_partial_command() {
+    let dir = tempfile::tempdir().unwrap();
+    let opts = TerminalSpawnOptions::default()
+        .with_cwd(dir.path())
+        .with_shell("/bin/sh")
+        .with_args(["-c", "echo ready; read -r line || exit 19; printf %s \"$line\" > submitted"]);
+    let session = TerminalSession::spawn(opts).unwrap();
+    assert!(wait_for_text(&session, "ready", Duration::from_secs(5)).contains("ready"));
+    // Wait for the PTY to echo the text, without sending a line ending.
+    session.write_str("incomplete").unwrap();
+    assert!(wait_for_text(&session, "incomplete", Duration::from_secs(5)).contains("incomplete"));
+    session.shutdown().unwrap();
+    assert!(!dir.path().join("submitted").exists(), "Kill sent Enter on the user's behalf");
+}
+
+#[test]
+fn terminal_input_shutdown_does_not_confirm_an_empty_prompt() {
+    let dir = tempfile::tempdir().unwrap();
+    let opts = TerminalSpawnOptions::default()
+        .with_cwd(dir.path())
+        .with_shell("/bin/sh")
+        .with_args(["-c", "echo ready; read -r line && touch accepted"]);
+    let session = TerminalSession::spawn(opts).unwrap();
+    assert!(wait_for_text(&session, "ready", Duration::from_secs(5)).contains("ready"));
+    drop(session);
+    assert!(!dir.path().join("accepted").exists(), "closing an idle prompt sent a newline");
+}
+
+#[test]
 fn closing_a_terminal_with_a_background_job_returns_promptly() {
     let opts = TerminalSpawnOptions::default()
         .with_shell("/bin/sh")

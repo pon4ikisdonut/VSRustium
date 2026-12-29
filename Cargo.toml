@@ -56,6 +56,7 @@ dirs = "6"
 fs2 = "0.4"
 
 # Integrated terminal
+filedescriptor = "0.8"
 portable-pty = "0.9"
 vt100 = "0.15"
 
