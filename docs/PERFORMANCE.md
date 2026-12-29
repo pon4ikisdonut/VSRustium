@@ -83,6 +83,25 @@ Two local Linux release builds differed only by the checkpoint change and the me
 
 Typical latency remained around 9.5 ms. The 4 KiB insertion p95 rose about 4 ms. The largest improvement was in occasional long waits at the recovery interval. The revised build had no samples above 50 ms in these runs. This fixture has no breakpoints and does not measure closing a window, which can still wait for the writer. Repeat on native filesystems and Windows before generalizing.
 
+## Development checks on 2026-12-29
+
+The recovery, tab and notebook changes were tested with local 0.2.3 development builds. The SHA-256 prefixes of the Windows GNU and Linux executables were `77b018fcea6c8933` and `ddf958dc210bd7fb`. The host and measurement scripts are described above. These results also establish the baseline for further launch work.
+
+| Operation | Windows GNU | Debian 12 in WSL2 |
+| --- | ---: | ---: |
+| Open 8 MiB UTF-8 BOM, CRLF | 23.19 ms | 20.14 ms |
+| Insert text on a 32,768-character Unicode line | 4.50 µs | 4.02 µs |
+| Index 1,024 small files | 17.58 ms | 7.26 ms |
+| Search those files for a literal | 24.97 ms | 7.55 ms |
+| Rank `rs` over 100,000 paths with a full sort | 48.44 ms | 56.14 ms |
+| Rank `rs` over the same list keeping 100 matches | 24.35 ms | 24.09 ms |
+
+Values are medians. The [ranking benchmark](#quick-open-ranking) checks the selected results against a full sort. Filtering was much closer for `язык` on Linux at 23.73 and 23.27 ms. The two ranking algorithms share the same scoring pass.
+
+With recovery enabled, [the X11 input test](#text-on-screen) ran three launches and 60 insertions and deletions per file size. The 4 KiB file took 8.95 ms median and 9.50 ms p95 for visible insertion. At 8 MiB, insertion took 9.06 ms median and 9.62 ms p95. Backspace took 9.06 ms median and 10.37 ms p95. The slowest of the 240 key events took 15.60 ms. These measurements cover an already visible editor.
+
+Startup on this WSL2 installation was slower. With warm executable pages on ext4, a fresh empty window took 1,505 ms median and a project took 2,579 ms. Median resident memory was 114.3 and 118.4 MiB respectively. The virtual disk resided on an external drive. In a separate alternating comparison using memory-backed executable copies and fresh ext4 profiles, the public 0.2.3 Linux build took 1,490 ms for an empty window and the development build took 1,477 ms. Each median covers four launches. A system call trace of the development build found 639 file checks just for six undiscovered developer tools on the inherited 71-entry search path. Four language registrations searched for the same TypeScript server.
+
 ## Editor operations
 
 The [benchmark](../crates/vsr-app/examples/workbench_bench.rs) runs on a warm filesystem cache and discards one initial iteration. It records the median and nearest-rank 95th percentile. The Windows measurements bracket [the file loading and position changes](https://github.com/pon4ikisdonut/VSRustium/commit/9b4268e). The [initial harness](https://github.com/pon4ikisdonut/VSRustium/commit/ab43232) and the optimized run used the same inputs.

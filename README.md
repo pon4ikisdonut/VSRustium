@@ -102,14 +102,23 @@ The [development branch](https://github.com/pon4ikisdonut/VSRustium/tree/dev) st
 
 #### Work with two projects
 
-1. In a workspace with two or more folders, right-click a top-level folder and choose **Move Folder Up** or **Move Folder Down**. Save the workspace to keep that order. The command center shows the workspace name.
+1. In a workspace with two or more folders, right-click a top-level folder and choose **Move Folder Up** or **Move Folder Down**. In longer lists, use **Move Folder to Top** or **Move Folder to Bottom**. Save the workspace to keep that order. The command center shows the workspace name.
 2. With a file open, press `Ctrl+Shift+.` to search within its folder, or click a directory in the breadcrumb bar. In an empty search field, use Left and Right to walk along the path. Backspace returns to all files. Enter `main.rs:12:3` to jump to a location. Folder names with special characters work as literal paths. Settings include `breadcrumbs.filePath` (`on`, `last` or `off`) and `breadcrumbs.icons`.
-3. Drag a tab to the outer quarter of the editor to split the view. With two editors open, drag between them to swap. Escape cancels the drag. The current limit is two side-by-side editors.
-4. Choose the repository in Source Control, open the branch picker and select **Create New Branch…**. Check the directory and starting commit before **Create and Switch**. The merge editor also recognizes labeled Git conflict markers with widths from 3 to 128 characters.
+3. Drag a tab to the outer quarter of the editor to split the view. With two editors open, drag between them to swap. Escape cancels the drag. The current limit is two side-by-side editors. Choose **Pin Editor** from the tab menu to keep a tab at the start of their shared strip. Bulk close and middle-click skip pinned tabs. The close button and `Ctrl+W` still work. Session recovery remembers pins on restored files.
+4. Select a repository in Source Control. Click its branch in the sidebar or status bar to search local and cached branches. For **Create New Branch…**, check the directory and starting commit before **Create and Switch**. For **Track origin/name…**, review both commits and choose **Track and Switch**. This creates a local branch from the cached commit without fetching. Tracking requires a clean local worktree, a conventional fetch mapping and a free local name. Save drafts in that repository before switching branches.
+5. The merge editor recognizes labeled Git conflict markers from 3 to 128 characters wide. Review any partial block before accepting a merge.
+
+#### Open a file at a location
+
+Run `vsr-app -g src/main.rs:42:7` or `vsr-app --profile Work --goto "C:\My Project\notes.txt:12"`. Lines and UTF-16 columns start at one. Omit the column for the start of a line. The editor restores an existing draft before positioning the caret. Use `-g -- -notes.txt:3` for a leading dash. The command accepts one existing file. Extra colons in filenames are unsupported. `vsr-app --help` prints the full syntax without opening a window.
 
 #### Read code with a language server
 
-When an approved UTF-16 language server offers inlay hints, the active editor shows type and parameter labels after the code. Hover over a label to see its source column. The editor hides hints on lines without room. Set `"editor.inlayHints.enabled": "off"` to disable them. Semantic highlighting supports full, delta and range responses. These two features are limited to documents up to 512 KiB. Local language servers and debug adapters have up to 30 seconds to initialize. Stop cancels a pending launch.
+On a symbol, press `Alt+F12` for **Peek Definition**. The preview highlights the target and shows unsaved workspace text when available. Choose a result, press Enter to open it or Esc to keep your current location. `F12` jumps directly to a single definition. The preview is read-only and limited to workspace files up to 2 MiB.
+
+![Peek Definition shows an unsaved Rust function while the caller remains visible](docs/peek-definition.png)
+
+When an approved UTF-16 language server offers inlay hints, the active editor shows type and parameter labels after the code. Hover over a label to see its source column. The editor hides hints on lines without room. Set `"editor.inlayHints.enabled": "off"` to disable them. Semantic highlighting supports full, delta and range responses. These two features are limited to documents up to 512 KiB. A server can register hints for its routed files at runtime, optionally by language. Pattern and notebook selectors remain unsupported. Local language servers and debug adapters have up to 30 seconds to initialize. The debugger allows another 30 seconds for the program to start. Stop cancels a pending launch.
 
 ![Type and parameter hints for Rust code computing a moving average](docs/inlay-hints.png)
 
@@ -128,17 +137,36 @@ For example, the following User settings start a local Linux shell with a litera
 }
 ```
 
+With the terminal focused, `Ctrl+Shift+C` copies a selection. On Windows, `Ctrl+C` copies and clears selected text. With no selection, `Ctrl+C` interrupts the foreground program. On macOS, use `Cmd+C` to copy. Killing a terminal discards queued input without submitting the current line.
+
+#### Run a build
+
+- To start independent local prerequisites together, list two to four labels in `dependsOn` and set `"dependsOrder": "parallel"` in the same `tasks.json`. Review all commands before running. The final command waits for all prerequisites to succeed. **Tasks: Terminate Task** cancels the group. Use sequential steps for nested dependencies, problem matchers on child tasks or a pre-launch build.
+- For a named launch in a folder's `.vscode/launch.json`, `"preLaunchTask": "${defaultBuildTask}"` selects the single default build task in that folder. Review the resolved commands and debug target before approval.
+
 #### Review and run tests
 
 - Select **Python · pytest** or **Python · unittest** in Testing. **Python definitions** lists matching definitions from saved files without importing modules. Open a row to inspect the source. When ready, approve the folder and use **Discover** for runtime IDs, parameterized tests and runner-specific rules.
 - For an extension adapter in a multi-root workspace, first open a file from the intended folder. Under **Extension adapter**, verify the full path and choose **Installed extensions…** or **Load Folder Adapter…**. Review the package before **Trust and Load**. Test support is detected after loading. Select a controller, approve the folder and adapter, then use **Discover**. Choose a Run or Coverage profile to filter by test tag. In-progress status is provisional until the final report arrives.
 - The multi-root test process receives one folder and no editor text. Changing folders stops it and requires new approval. Node runs with your operating-system permissions. Only approve code you trust. For a contributed tree, go to **Extensions → Open Tree…**, review the extension and choose **Trust and Open View**. This opens a native tree without dispatching a command on an item.
+- In a coverage report, **Lowest %** lists files by the fraction of lines covered, starting with the least covered file.
+- In a single local folder, an installed extension can offer **Check Cargo.toml…** for `workspaceContains:Cargo.toml`. Review the matched file, root, profile and extension before **Trust and Activate**. Automatic activation, globs and container paths are excluded.
 
 ![Test Explorer lists four Python definitions before the folder is trusted](docs/python-preview.png)
 
 #### Edit a notebook
 
 Open an `.ipynb` file and choose **Open Notebook Editor**. **Cells** adds, moves or deletes code and Markdown cells. In Markdown, `Ctrl+Enter` switches between source and preview. In code, `Ctrl+Enter` runs the current cell. Review the interpreter, folder and source before the first local execution. `Shift+Enter` applies the edit and any existing result, then advances if another cell exists. Applying never reruns Python. Use `Alt+Up` or `Alt+Down` to move between clean cells. Each applied change can be undone in the document. Save the file separately.
+
+For several Python cells, choose **Run All…**. Review the code, interpreter and working directory before **Trust and Run All Locally**. The command needs a fresh kernel. Shut down any existing one first. It accepts up to 32 non-empty code cells totaling 128 KiB. Python runs with your account's permissions. Stopping at an error or pressing **Interrupt** leaves later cells untouched. Inspect the completed results and use **Apply Results** once, or discard them. Discarding output cannot undo side effects of executed code. **Cells → Clear All Outputs…** also resets execution counts. Both edits support one-step Undo.
+
+#### Share shortcuts between profiles
+
+In **Settings → User → Sync…**, choose **Keyboard Shortcuts**. Export selected rules to a new `*.vsrustium-shortcuts.json` file. Open it in the other profile, review differences and choose **File → User**. Import adds compatible bindings and leaves existing shortcuts in place. The file accepts up to 128 rules for 14 built-in commands, including Find, Quick Open and view controls. Clipboard combinations, arbitrary commands and terminal shortcuts stay local.
+
+#### Expand a numbered list
+
+In HTML, try `ul>.item$$*3>a[href='/post/$']{Post $}` with **Emmet: Expand Abbreviation**. The links use `/post/1` to `/post/3` and their enclosing `li` elements receive classes `item01` to `item03`. `$@-` counts down. `$@5` starts at five. One Undo restores the abbreviation.
 
 ### New in 0.2.3
 
@@ -282,7 +310,7 @@ Set `"update.mode": "manual"` in **User** settings for on-demand checks or `"non
 
 ![Profiles window with a saved workspace and the option to open a separate window](docs/profiles.png)
 
-**Manual settings sync** — In **Settings → User → Sync…**, choose **New Sync File…** to export to a new `*.vsrustium-settings.json` file in a folder you synchronize yourself. In another profile choose **Open Sync File…**, review differences, select individual preferences and choose **File → User** or **User → File**. A changed file requires a fresh preview. This transfers up to 13 editor preferences such as font size, indentation, wrapping and the minimap. Paths, commands, extensions, secrets, shortcuts and workspace settings are excluded. There is no integrated cloud account or background transfer.
+**Manual settings sync** — In **Settings → User → Sync…**, choose **New Sync File…** to export to a new `*.vsrustium-settings.json` file in a folder you synchronize yourself. In another profile choose **Open Sync File…**, review differences, select individual preferences and choose **File → User** or **User → File**. A changed file requires a fresh preview. This transfers up to 13 editor preferences such as font size, indentation, wrapping and the minimap. Paths, commands, extensions, secrets and workspace settings are excluded. On dev, [keyboard shortcuts use a separate file](#share-shortcuts-between-profiles). There is no integrated cloud account or background transfer.
 
 **Sticky Scroll** — Click a pinned scope to return to its declaration. The editor shows up to five lines using cached syntax information or a bounded indentation scan. Above 512 KiB it parses short excerpts for the viewport and each pinned declaration. Complex multiline constructs can lose context at the edges of an excerpt. Set `"editor.stickyScroll.enabled": false` for a specific folder. Use **Explorer → … → Sticky Scroll** or `"workbench.tree.enableStickyScroll": false` to control the parent folders shown at the top of the tree.
 
@@ -444,6 +472,7 @@ cargo build --workspace
 cargo run -p vsr-app -- .
 
 # Run CLI checks without requiring a display server
+cargo run -p vsr-app -- --help
 cargo run -p vsr-app -- --version
 cargo run -p vsr-app -- --smoke-test
 
@@ -531,7 +560,7 @@ Place `.json` or `.code-snippets` files in the snippets directory before startin
 | Insert line below / above | `Ctrl+Enter` / `Ctrl+Shift+Enter` |
 | Undo / redo | `Ctrl+Z` / `Ctrl+Y` |
 | Completion / parameter hints | `Ctrl+Space` / `Ctrl+Shift+Space` |
-| Definition / references / rename | `F12` / `Shift+F12` / `F2` |
+| Definition / peek on dev / references / rename | `F12` / `Alt+F12` / `Shift+F12` / `F2` |
 | Quick fix / format document | `Ctrl+.` / `Shift+Alt+F` |
 | Toggle terminal / new terminal | `` Ctrl+` `` / `` Ctrl+Shift+` `` |
 | Terminal copy / paste | `Ctrl+Shift+C` / `Ctrl+Shift+V` |

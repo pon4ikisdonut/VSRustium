@@ -73,6 +73,12 @@ Run `vsr-app --verify-update DIRECTORY` with a private, unchanged directory cont
 
 The client verifies the detached signature with [ed25519-dalek](https://docs.rs/ed25519-dalek/2.2.0/ed25519_dalek/struct.VerifyingKey.html#method.verify_strict) before parsing the manifest. It then checks the exact target list, version against the running version, commit format, runtime declarations, lengths, digests, recipe binding and both checksum files. A successful result prints the version and commit. Compare the commit with a trusted release record. This command checks the distribution set, including files for other platforms. It does not inspect the host OS for compatibility, unpack archives, run code, install files or establish trust for subsequent file changes.
 
+### Verify a single local package on dev
+
+Use `vsr-app --verify-update-asset FILE` when checking just the package for the running build. Keep its exact release filename. Put `update-manifest.json` and `update-manifest.json.sig` in the same private directory. The client authenticates the manifest against its compiled key, checks the complete signed target list and requires a newer release. It then checks the named package's OS, architecture, size and SHA-256. A renamed download, a symlink, an altered file or a package for a different build fails verification. The empty development pin rejects this command too.
+
+The result describes the bytes just read. The package type and runtime requirements are advisory. The client has yet to determine installation ownership or check the local system libraries. Neither CLI command extracts, executes or installs the file. Repeat verification before any later use. For release publication, keep the full-directory audit above.
+
 ## Rotation, revocation and recovery
 
 For planned rotation, authenticate the new public key independently and prepare a reviewed transition client before retiring the old key. Both schemas use the same single pin. Clients that do not yet trust the new key need a separately verified upgrade. Keep the tool and client pins consistent for each signing operation.

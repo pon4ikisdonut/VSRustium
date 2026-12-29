@@ -26,6 +26,7 @@ The goal is a fast native Rust editor for everyday use with familiar VS Code wor
 - [x] On dev, use a single version and source commit for all platforms. Verify all three platform builds and the clean Linux installations before publication.
 - [x] Audit a complete release directory before distribution. [Offline tooling](docs/update-signing.md) checks twelve files for 0.2.3 and later (eight for earlier versions), validates package contents, creates a canonical manifest and supports detached Ed25519 signatures. The Rust verifier checks signed fixtures and rejects missing, altered or unexpected files.
 - [ ] Enroll the maintainer's public key through a reviewed change. Rehearse recovery and rotation before using the offline signer for public releases. Publish the manifest and detached signature only after validating the exact final files. Keep private keys out of CI, the repository and the client.
+- [x] Check an individual local package against the signed manifest and the build OS and architecture. Test wrong targets, changed data, renamed files, missing signatures and the empty pin. Retain the strict full-directory verifier for publishers.
 - [ ] Match the authenticated installation channel, architecture and system requirements to the running client. Until then, keep the release link and manual checksums. The empty pin must continue to reject installation.
 
 ### U3 — Download, verify and stage
@@ -86,6 +87,7 @@ The goal is a fast native Rust editor for everyday use with familiar VS Code wor
 | Extensions | [x] Review a managed package for the active document language | Open a file without running code, reject a stale review and activate a Node extension without dispatching a command. |
 | Extensions | [x] Review extension activation in the workbench | Test approval, cancellation, a changed module, an editor switch and returning to Test Explorer. |
 | Extensions | [x] Explicit and implicit `onView` activation | Open a managed extension tree without an item command. Check cancellation, ambiguous IDs, missing providers and changed packages. |
+| Extensions | [x] Review a literal `workspaceContains` match in a single folder | Activate an installed package only after review. Replace the matched file, a parent or the package between preview and confirmation and require a fresh review. |
 | Extensions | [ ] More activation events, multiple hosts and more APIs | Run a documented fixture set with independent activation, crash recovery and explicit trust. |
 | Containers | [x] Verified Docker lifecycle and container tasks | Exercise shell, task, test selection, stop, start, reconnect and rebuild with a disposable project. |
 | Containers | [x] Run a language server in a pinned Linux Dev Container | Confirm the command and verify an unsaved edit, URI mapping, diagnostics, invalidation and explicit host fallback. |
@@ -114,22 +116,30 @@ The goal is a fast native Rust editor for everyday use with familiar VS Code wor
 - [ ] **Trust** — centralize per-folder trust and verify recovery across upgrades, crashes and network outages.
 - [x] **Editor** — add Sticky Scroll for the editor and Explorer and reduce the cost of Unicode input and file loading.
 - [x] **Editor** — drag to split or swap two editors. Check Escape and Undo with dirty buffers. Support keyboard breadcrumb search and file path visibility settings.
+- [x] **Editor** — pin tabs, revisit a workspace during a background checkpoint and preserve newer edits from a second window. Open a file at a UTF-16 location with `--goto`.
+- [x] **Terminals** — copy or interrupt once per desktop key event. Kill a Unix terminal with pending input and verify that no command is submitted.
 - [ ] **Editor** — arbitrary groups, drag between windows, large-file responsiveness, Unicode and IME behavior. Compare screenshots and keyboard navigation at multiple scales.
 - [x] **Language tools** — full semantic foreground tokens with stale response guards, refresh, Unicode and a live rust-analyzer regression.
 - [x] **Language tools** — apply semantic token deltas and request ranges on range-only servers. Check stale results and full refresh after invalid edits. Verify type and parameter hints with rust-analyzer.
-- [ ] **Language tools** — broaden real-server checks for actions, rename, hints and references across languages. Add dynamic hint providers and inline placement that preserves cursor geometry.
+- [x] **Language tools** — peek at unsaved definitions, cancel without navigating and open a target. Add and remove hint providers without showing results from an old registration.
+- [ ] **Language tools** — broaden real-server checks for actions, rename, hints and references across languages. Extend hint selectors and add inline placement that preserves cursor geometry.
 - [x] **Merges** — aligned Current, Incoming and diff3 Base comparisons, per-conflict drafts, keyboard navigation and safe save.
 - [x] **Git stashes** — review and save literal paths with optional untracked files, apply by object ID with the index, handle conflicts and retain the entry.
 - [x] **Git and merges** — review local branch creation against HEAD in the selected worktree. Check labeled custom marker widths, literal separators and the correct index base.
+- [x] **Git** — select a cached tracking branch from the status bar or Source Control. Check for local drafts, changed commits, conflicting names and worktree changes.
 - [ ] **Git and merges** — expand branch workflows, handle non-text conflicts and improve explicit staging across repositories.
 - [x] **Task diagnostics** — match GCC and TypeScript output, navigate from Problems and preserve unrelated diagnostics. Verify colored stderr and a clean rebuild with GCC.
 - [x] **Tasks** — same-source sequential dependencies with reviewed host and container commands, cancellation and rerun.
 - [x] **Saved breakpoints** — restore local markers by profile and workspace, verify closed files and require fresh approval for expressions. Check recovery, Undo and live removal with debugpy.
 - [x] **Debug** — conditional breakpoints, hit counts, logpoints and live removal. Test with debugpy.
 - [x] **Debug** — session Watch panel, selected frames, stepping, explicit refresh, inline errors and stale response handling.
-- [ ] **Debug and tasks** — attach, parallel tasks, multiline and remote problem matchers, and background prerequisites. Cover Windows quoting and cancellation.
+- [ ] **Debug and tasks** — attach, nested parallel tasks, multiline and remote problem matchers, and background prerequisites. Cover Windows quoting and cancellation.
 - [x] **Settings** — isolated local profiles and manual file sync with a strict settings allowlist and conflict detection.
 - [x] **Settings** — graphical shortcut editing, recording, conflicts, live menu hints and JSONC editing.
+- [x] **Tasks** — start independent reviewed local prerequisites in parallel. Cancel the group and try a failing child. Choose the active folder's default pre-launch build.
+- [x] **Settings** — exchange compatible shortcuts through a separate sync file. Preserve conflicts and reject shortcuts that intercept clipboard actions.
+- [x] **Notebooks** — review and run multiple code cells in order. Stop after an exception. Apply or clear outputs, keep metadata and undo one batch.
+- [x] **Workbench** — expand numbered Emmet lists with implicit elements and verify Undo on CRLF source.
 - [ ] **Settings** — profile management and optional account sync with reviewed conflict resolution.
 - [x] **Notebook interpreter** — choose a local Python executable, review the first launch, detect a changed target and preserve unapplied work on cancellation.
 - [x] **Notebook cells** — edit structure, preview Markdown, move with the keyboard, cancel Python launch and apply an output exactly once. Undo restores the original JSON.

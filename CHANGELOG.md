@@ -8,6 +8,13 @@ The [20-workflow estimate](docs/PARITY.md) remains **67.5%**. The changes below 
 
 ### Added
 
+- Pin an editor to keep it through bulk close, workspace changes and session recovery. Open a file at a line and optional UTF-16 column with `vsr-app -g path:line:column`.
+- Peek at a definition with `Alt+F12`. The read-only preview includes unsaved changes in open workspace files.
+- Select a local or cached remote branch from Source Control or the status bar. Review both commits before creating a local tracking branch.
+- Run two to four independent local prerequisites together with `"dependsOrder": "parallel"`. A debug configuration can select the default build task from its own folder.
+- Run a notebook in a fresh local Python kernel, inspect completed cells and apply their results together. Clear output for one cell or the entire notebook. Each operation has a single Undo step.
+- Exchange selected keyboard shortcuts between profiles through a separate sync file. Number repeated Emmet elements and attributes with `$`, `$$` or a starting index.
+- Review a local extension activation when the folder contains a matching literal file. Sort coverage by the lowest percentage in Test Explorer.
 - Search from a breadcrumb with `Ctrl+Shift+.`. Move up or down the path using Left and Right, or return to all files with Backspace. Reorder roots in Explorer and drag a tab into a second editor.
 - Choose a named terminal profile for one session or make it the default for new and split local terminals. Changing the default preserves the rest of the User JSONC file.
 - Create a local Git branch from the selected repository after checking its starting commit.
@@ -18,6 +25,13 @@ The [20-workflow estimate](docs/PARITY.md) remains **67.5%**. The changes below 
 
 ### Improved and fixed
 
+- Restore one copy of each live draft when revisiting an unchanged workspace checkpoint. Keep edits from a different window available. Protect tabs pinned during a pending bulk close.
+- Use `Alt+R` in Find without opening the Run menu. Keep menu mnemonics out of active inputs and dialogs. Display control characters and text direction overrides explicitly during review.
+- Keep syntax positions and breakpoints consistent through changes to CRLF, standalone carriage returns and Unicode line separators. Restore the viewport after Undo and Redo.
+- Send one interrupt for `Ctrl+C` without a terminal selection. Killing a Unix terminal no longer submits the partially typed command.
+- Preserve notebook metadata, selections and breakpoints around edited outputs. Stop Run All on the first failure.
+- Handle runtime registration and removal of named hint providers. Bound large language server responses and allow a slow debug launch its own startup interval.
+- Recheck file identity when starting tests and extensions. Check the selected repository for unsaved edits before switching branches.
 - Keep the working directory for Windows Command Prompt in projects with spaces or Unicode names. Resolve workspace titles and tab paths independently of folder order.
 - Handle custom Git conflict marker widths from 3 to 128 characters. Keep literal separators and reject ambiguous input.
 - Accept semantic token deltas and bounded range responses. Recover from an invalid delta with a fresh full request. Give slow language servers and debug adapters a separate initialization timeout and stop abandoned launches.
@@ -32,6 +46,7 @@ Quick Open keeps the best 100 matches and ranks large searches off the UI thread
 ### Updates
 
 - Check for Updates now shows the Apple Silicon or Intel ZIP size for the running Mac build. If the matching download is still pending, use **Check Again** in the notification.
+- On builds with a reviewed public key, `--verify-update-asset FILE` checks one local package against a signed manifest for the running OS and architecture. The separate full-directory check still requires the complete release.
 - The [offline audit](docs/update-signing.md) now checks the twelve ordinary release files, including both Mac bundles and their checksums. Verification fixtures cover both manifest versions. No project key is enrolled, so installation remains manual.
 - A manual CI run can choose an Intel Mac when the default runner is unavailable. Development packages are available from successful marked [Actions runs](https://github.com/pon4ikisdonut/VSRustium/actions/workflows/ci.yml?query=branch%3Adev). The current public release is [0.2.3](https://github.com/pon4ikisdonut/VSRustium/releases/tag/v0.2.3).
 
