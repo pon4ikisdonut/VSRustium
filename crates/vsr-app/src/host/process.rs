@@ -34,6 +34,7 @@ const BRIDGE: &str = concat!(
 enum Outbound {
     Request(Value),
     CancelTest,
+    Choice { seq: u64, pick: u8, index: Option<usize> },
 }
 
 pub(super) struct Process {
@@ -89,7 +90,7 @@ impl Process {
             .spawn()?;
         let writer = BufWriter::new(child.stdin.take().unwrap());
         let reader = BufReader::new(child.stdout.take().unwrap());
-        // One request at a time, plus its optional cancellation record.
+        // One request at a time, plus its optional control record.
         let (input, requests) = mpsc::sync_channel(2);
         let (results, output) = mpsc::sync_channel(1);
         let changes = Changes::default();
@@ -125,6 +126,12 @@ impl Process {
         self.input.try_send(Outbound::CancelTest).map_err(|_| anyhow::anyhow!("Host unavailable"))
     }
 
+    pub(super) fn choose(&self, seq: u64, pick: u8, index: Option<usize>) -> Result<()> {
+        self.input
+            .try_send(Outbound::Choice { seq, pick, index })
+            .map_err(|_| anyhow::anyhow!("Host unavailable"))
+    }
+
     pub fn take_changes(&self) -> Option<Catalog> {
         self.changes.lock().unwrap_or_else(|e| e.into_inner()).take()
     }
@@ -141,11 +148,13 @@ fn write_requests(mut writer: impl Write, requests: Receiver<Outbound>) -> Resul
     writer.write_all(b"\n")?;
     let mut seq = 0_u64;
     let mut test = false;
+    let mut choice = None;
     for message in requests {
         match message {
             Outbound::Request(mut request) => {
                 seq += 1;
                 test = request.get("test").is_some();
+                choice = request.get("command").and_then(Value::as_str).map(|_| 1_u8);
                 if matches!(
                     request.pointer("/test/action").and_then(Value::as_str),
                     Some("run" | "coverage")
@@ -159,6 +168,12 @@ fn write_requests(mut writer: impl Write, requests: Receiver<Outbound>) -> Resul
                 ensure!(test, "No test request to cancel");
                 test = false;
                 serde_json::to_writer(&mut writer, &(0, seq))?;
+            }
+            Outbound::Choice { seq: target, pick, index } => {
+                ensure!(target == seq && choice == Some(pick), "Stale Quick Pick answer");
+                choice = index.and_then(|_| pick.checked_add(1));
+                let answer = serde_json::json!({"seq":seq,"pick":pick,"index":index});
+                serde_json::to_writer(&mut writer, &(0, answer))?;
             }
         }
         writer.write_all(b"\n")?;
@@ -180,7 +195,27 @@ fn read_replies(
         reader.by_ref().take(16 * 1024 * 1024).read_line(&mut line)?;
         ensure!(line.ends_with('\n'), "Host stopped or exceeded response limit");
         let mut reply: Reply = serde_json::from_str(&line)?;
-        if let Some(progress) = reply.progress.take() {
+        if let Some(pick) = &reply.pick {
+            ensure!(
+                reply.seq == expected
+                    && line.len() <= 65536
+                    && reply.notice.is_none()
+                    && reply.views.is_none()
+                    && reply.tree.is_none()
+                    && reply.commands.is_empty()
+                    && reply.controllers.is_empty()
+                    && reply.tests.is_none()
+                    && reply.progress.is_none()
+                    && reply.messages.is_empty()
+                    && reply.edited.is_none()
+                    && reply.error.is_none(),
+                "Invalid Quick Pick event"
+            );
+            pick.validate()?;
+            if results.send(Ok(reply)).is_err() {
+                return Ok(());
+            }
+        } else if let Some(progress) = reply.progress.take() {
             ensure!(
                 reply.seq == 0
                     && reply.notice.is_none()
@@ -269,6 +304,81 @@ mod tests {
         assert_eq!(received.try_recv()??.messages, ["test"]);
         assert_eq!(received.try_recv()??.messages, ["command"]);
         assert!(received.try_recv().is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn quick_pick_control_preserves_command_sequence_and_rejects_replayed_answers() -> Result<()> {
+        use serde_json::json;
+        let command = json!({"command":"choose"});
+        let choice = || Outbound::Choice { seq: 1, pick: 1, index: Some(0) };
+        let (send, receive) = mpsc::channel();
+        send.send(Outbound::Request(command.clone()))?;
+        send.send(choice())?;
+        send.send(Outbound::Request(command.clone()))?;
+        drop(send);
+        let mut bytes = Vec::new();
+        write_requests(&mut bytes, receive)?;
+        let frames = std::str::from_utf8(&bytes)?
+            .lines()
+            .skip(1)
+            .map(serde_json::from_str::<Value>)
+            .collect::<Result<Vec<_>, _>>()?;
+        assert_eq!(
+            frames,
+            [json!([1, command]), json!([0,{"seq":1,"pick":1,"index":0}]), json!([2, command])]
+        );
+        for request in [command, json!({"test":{"action":"discover"}})] {
+            let (send, receive) = mpsc::channel();
+            send.send(Outbound::Request(request))?;
+            send.send(choice())?;
+            send.send(choice())?;
+            drop(send);
+            assert!(write_requests(std::io::sink(), receive).is_err());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn quick_pick_frames_cannot_skip_sequence_embed_edits_or_exceed_limits() -> Result<()> {
+        use serde_json::json;
+        let item = json!({"label":"ok", "description":"", "detail":""});
+        let event = json!({"seq":1,"pick":{"id":1,"title":"","placeholder":"",
+            "descriptions":false,"details":false,"items":[item]}});
+        let mut too_many = event.clone();
+        too_many["pick"]["items"] = json!(vec![item; 129]);
+        let mut oversized = event.clone();
+        oversized["pick"]["items"][0]["label"] = json!("x".repeat(257));
+        let mut mixed = event.clone();
+        mixed["edited"] = json!("discard");
+        let mut future = event.clone();
+        future["seq"] = 2.into();
+        for invalid in [too_many, oversized, mixed, future] {
+            let (sender, received) = mpsc::sync_channel(3);
+            let records = format!("{event}\n{invalid}\n");
+            let error = read_replies(
+                records.as_bytes(),
+                &sender,
+                &Changes::default(),
+                &Mailbox::default(),
+                &None,
+            )
+            .unwrap_err();
+            assert!(error.to_string().contains("Quick Pick"));
+            assert!(received.try_recv()??.pick.is_some() && received.try_recv().is_err());
+        }
+        let (sender, received) = mpsc::sync_channel(3);
+        let records = format!("{event}\n{{\"seq\":1}}\n{{\"seq\":2}}\n");
+        let _ = read_replies(
+            records.as_bytes(),
+            &sender,
+            &Changes::default(),
+            &Mailbox::default(),
+            &None,
+        );
+        assert!(received.try_recv()??.pick.is_some());
+        assert_eq!(received.try_recv()??.seq, 1);
+        assert_eq!(received.try_recv()??.seq, 2);
         Ok(())
     }
 

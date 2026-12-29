@@ -3,6 +3,7 @@ pub(crate) mod adapters;
 mod on_command;
 pub(crate) mod on_language;
 pub(crate) mod on_workspace;
+pub(crate) mod picker;
 mod process;
 pub(crate) mod review;
 mod selection;
@@ -51,6 +52,7 @@ pub(crate) fn review_path(path: &Path) -> String {
 #[serde(default)]
 struct Reply {
     seq: u64,
+    pick: Option<picker::Request>,
     notice: Option<trees::Catalog>,
     views: Option<trees::Catalog>,
     tree: Option<trees::Page>,
@@ -165,6 +167,7 @@ pub(crate) struct Host {
     pub trees: trees::Views,
     source: Option<PathBuf>,
     pending: Option<Pending>,
+    picker: Option<picker::Command>,
 }
 // Rust canonicalization returns extended-length Windows paths. CommonJS
 // module resolution expects ordinary drive or UNC paths instead.
@@ -568,6 +571,7 @@ fn registered(state: &mut VsrAppState, id: &str) -> Result<()> {
         "Extension did not register command {id:?}"
     );
     submit(state, json!({"command":id}))?;
+    state.host.picker = Some(picker::Command::new(id));
     state.request_repaint();
     Ok(())
 }
@@ -588,13 +592,20 @@ pub(crate) fn poll(state: &mut VsrAppState, ctx: &egui::Context) {
     if state.should_quit || ctx.input(|input| input.viewport().close_requested()) {
         state.host.checking = None;
         review::dismiss(state);
-        if state.host.pending.as_ref().is_some_and(|pending| pending.after_activation.is_some()) {
+        if state.host.pending.as_ref().is_some_and(|pending| pending.after_activation.is_some())
+            || picker::waiting(state)
+        {
             state.host = Host::default();
         }
+        picker::dismiss(state);
         return;
     }
     review::cancel_if_stale(state);
     poll_launch(state, ctx);
+    if let Err(error) = picker::check(state) {
+        picker::stop(state, error);
+        return;
+    }
     if let Some(catalog) = state
         .host
         .process
@@ -617,14 +628,31 @@ pub(crate) fn poll(state: &mut VsrAppState, ctx: &egui::Context) {
         return;
     };
     let timeout = if pending.test.is_some() { 120 } else { 20 };
-    let result = match process.output.try_recv() {
+    let mut result = match process.output.try_recv() {
         Ok(reply) => reply,
+        Err(mpsc::TryRecvError::Empty) if picker::waiting(state) => {
+            ctx.request_repaint_after(std::time::Duration::from_secs(1));
+            return;
+        }
         Err(mpsc::TryRecvError::Empty) if pending.started.elapsed().as_secs() < timeout => {
             ctx.request_repaint_after(std::time::Duration::from_millis(32));
             return;
         }
         _ => Err(anyhow::anyhow!("Extension disconnected or timed out")),
     };
+    if picker::waiting(state) {
+        picker::stop(state, anyhow::anyhow!("Extension disconnected or replied during Quick Pick"));
+        return;
+    }
+    if let Ok(reply) = &mut result {
+        if let Some(request) = reply.pick.take() {
+            if let Err(error) = picker::open(state, ctx, reply.seq, request) {
+                picker::stop(state, error);
+            }
+            return;
+        }
+    }
+    let picker = state.host.picker.take();
     let Some(pending) = state.host.pending.take() else { return };
     match result {
         Err(e) => {
@@ -715,7 +743,13 @@ pub(crate) fn poll(state: &mut VsrAppState, ctx: &egui::Context) {
                 return;
             }
             if let Some(text) = reply.edited {
-                if pending.target.is_some_and(|target| target.matches(state)) {
+                if picker.as_ref().is_some_and(|command| command.cancelled) {
+                    return;
+                }
+                let selection_current = picker.as_ref().is_none_or(|command| {
+                    command.count == 0 || pending.target == EditTarget::capture(state)
+                });
+                if selection_current && pending.target.is_some_and(|target| target.matches(state)) {
                     if let Some(doc) = state.active_doc_mut() {
                         doc.replace_all_text(&text);
                         state.invalidate_snippet_session();

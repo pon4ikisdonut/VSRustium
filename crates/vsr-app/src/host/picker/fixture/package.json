@@ -1,0 +1,10 @@
+{
+  "name": "picker",
+  "publisher": "fixture",
+  "version": "1.0.0",
+  "engines": { "vscode": "^1.91.0" },
+  "main": "./index.cjs",
+  "contributes": {
+    "commands": [{ "command": "fixture.pick", "title": "Pick an item" }]
+  }
+}

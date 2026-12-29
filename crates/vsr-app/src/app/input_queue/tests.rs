@@ -1002,6 +1002,7 @@ fn modal_shortcuts_preserve_pending_closes_and_file_dialogs() -> anyhow::Result<
     for overlay in [
         Overlay::ConfirmQuit,
         Overlay::ExtensionTrust,
+        Overlay::ExtensionQuickPick,
         Overlay::ConfirmCloseTab { tab_id: second, remaining: vec![first], bulk: true },
         Overlay::ConfirmDelete { path: path.clone(), is_dir: false },
         Overlay::CreateEntry { parent_dir: dir.path().to_owned(), is_dir: true },

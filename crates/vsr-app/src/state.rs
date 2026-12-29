@@ -95,6 +95,7 @@ pub enum Overlay {
         generation: u64,
     },
     ExtensionTrust,
+    ExtensionQuickPick,
     MergeEditor,
     LocalHistory,
     GoToLine,

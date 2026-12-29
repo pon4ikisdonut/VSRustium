@@ -76,11 +76,73 @@ function channel() {
   };
 }
 const active = channel(), changed = channel();
+// Keep object identity (including private fields) in this command. Only
+// bounded presentation strings cross the pipe, never the filter text.
+function commandPicker(seq) {
+  let number = 0, pending, closed = false;
+  const field = (value, limit) => {
+    if (typeof value !== 'string' || Buffer.byteLength(value) > limit)
+      throw Error('Invalid or oversized Quick Pick field');
+    return display(value);
+  };
+  return {
+    async show(items, options = {}, token) {
+      if (closed) return;
+      if (pending) throw Error('Another Quick Pick is already open');
+      const count = Array.isArray(items) ? items.length : -1;
+      if (token || options?.canPickMany || options?.onDidSelectItem ||
+          count < 0 || count > 128 || number >= 4)
+        throw Error('Quick Pick requires a single choice from up to 128 items (4 dialogs per command)');
+      if (!count) return;
+      const original = [], rows = [], strings = typeof items[0] === 'string';
+      for (let i = 0; i < count; ++i) {
+        const item = items[i];
+        if (strings !== (typeof item === 'string') || (!strings &&
+            (!item || typeof item !== 'object' || Array.isArray(item) || item.kind === -1)))
+          throw Error('Invalid Quick Pick item');
+        const label = field(strings ? item : item.label, 256);
+        if (!label.trim()) throw Error('Empty Quick Pick label');
+        original.push(item);
+        rows.push({label, description:field(strings ? '' : item.description ?? '', 512),
+          detail:field(strings ? '' : item.detail ?? '', 512)});
+      }
+      const pick = {id:number + 1, items:rows, title:field(options?.title ?? '', 256),
+        placeholder:field(options?.placeHolder ?? '', 256),
+        descriptions:!!options?.matchOnDescription, details:!!options?.matchOnDetail};
+      const line = JSON.stringify({seq, pick}) + '\n';
+      if (Buffer.byteLength(line) > 65536) throw Error('Quick Pick exceeds 64 KiB');
+      if (pending || closed || pick.id !== number + 1) throw Error('Stale Quick Pick');
+      number++;
+      let resolve;
+      const done = new Promise(finish => { resolve = finish; });
+      pending = {resolve, done, count:original.length};
+      send(line);
+      const index = await done;
+      return index == null ? undefined : original[index];
+    },
+    answer(reply) {
+      if (!pending || reply?.seq !== seq || reply.pick !== number) return;
+      const {index} = reply;
+      if (index !== null && (!Number.isInteger(index) || index < 0 || index >= pending.count)) return;
+      if (index === null) closed = true;
+      const {resolve} = pending;
+      pending = undefined;
+      resolve(index);
+    },
+    async close() {
+      closed = true;
+      await pending?.done;
+    }
+  };
+}
 const api = {
   Position, Range, Selection, Uri, EndOfLine, Disposable,
   window: {
     get activeTextEditor() { return calls.getStore()?.editor; },
     onDidChangeActiveTextEditor:active.subscribe,
+    async showQuickPick(items, options, token) {
+      return calls.getStore()?.picker?.show(items, options, token);
+    },
     showInformationMessage:notify, showWarningMessage:notify, showErrorMessage:notify
   },
   workspace: {
@@ -254,7 +316,7 @@ function verifyWorkspaceMarker(request) {
   if (!stat.isFile() || stat.nlink !== 1n || fs.realpathSync.native(file) !== file ||
       String(stat.size) !== marker.size || String(stat.mtimeNs) !== marker.modified) changed();
 }
-async function handle(request, token) {
+async function handle(request, token, picker) {
   verifyWorkspaceMarker(request);
   verifyTestFolder(request);
   const roots = request.folders?.length ? request.folders :
@@ -286,15 +348,20 @@ async function handle(request, token) {
         extension = require(request.entry);
         await extension.activate({subscriptions, extensionPath:folder, extensionUri:Uri.file(folder), asAbsolutePath:p => path.resolve(folder,p)});
       } else if (request.treeCommand) await trees.execute(request.treeCommand);
-      else await api.commands.executeCommand(request.command);
+      else {
+        call.picker = picker;
+        await api.commands.executeCommand(request.command);
+      }
     });
   } finally { call.canEdit = false; }
   return {messages:call.messages, edited:call.edited};
 }
-async function respond(seq, request, token) {
+async function respond(seq, request, token, picker) {
   let reply;
-  try { reply = await handle(request, token); }
+  try { reply = await handle(request, token, picker); }
   catch (error) { reply = {error:display(error)}; }
+  // Even a fire-and-forget call cannot leave a dialog for the next command.
+  if (picker) await picker.close();
   try { reply.controllers = testing.list(); }
   catch (error) { reply = {error:display(error)}; }
   reply.seq = seq;
@@ -306,10 +373,10 @@ return (async () => {
   let pending;
   for await (const line of requests) {
     const [seq, request] = JSON.parse(line);
-    // Only a cancellation record can bypass the serial request queue.
-    // A reply may already be in the pipe. Never affect the next test.
+    // Out-of-band answers and cancellations never start another command.
     if (seq === 0) {
-      if (pending?.seq === request) pending.cancel();
+      if (pending?.seq === request) pending.cancel?.();
+      else pending?.picker?.answer(request);
       continue;
     }
     if (pending) {
@@ -320,6 +387,9 @@ return (async () => {
       const source = testCancellation();
       pending = {seq, cancel:source.cancel,
         done:respond(seq, request, source.token).finally(source.close)};
+    } else if (typeof request.command === 'string' && extension) {
+      const picker = commandPicker(seq);
+      pending = {seq, picker, done:respond(seq, request, undefined, picker)};
     } else await respond(seq, request);
   }
   await pending?.done;
