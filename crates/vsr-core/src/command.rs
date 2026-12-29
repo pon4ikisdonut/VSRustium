@@ -312,6 +312,12 @@ pub fn builtin_commands() -> Vec<CommandDescriptor> {
             None
         ),
         cmd!("markdown.showPreview", "Open Preview", Some("Markdown"), Some("Ctrl+Shift+V")),
+        cmd!(
+            "markdown.showPreviewToSide",
+            "Open Preview to the Side",
+            Some("Markdown"),
+            Some("Ctrl+K V")
+        ),
         cmd!("extensions.marketplace", "Browse Marketplace...", Some("Extensions"), None),
         cmd!("workbench.view.testing", "Test Explorer", Some("Testing"), None),
         cmd!("remote.containers", "Dev Containers...", Some("Remote"), None),

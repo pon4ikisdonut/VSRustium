@@ -94,6 +94,88 @@ fn markdown_app(root: &Path) -> anyhow::Result<(VsrApp, Context)> {
 }
 
 #[test]
+fn markdown_side_chord_consumes_v_only_in_markdown_and_respects_user_rules() -> anyhow::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let (mut app, ctx) = markdown_app(dir.path())?;
+    let chord = |key, text: &str| {
+        vec![
+            shortcut(Key::K),
+            key_event(Key::K, false),
+            key_event(key, true),
+            Event::Text(text.into()),
+            key_event(key, false),
+        ]
+    };
+    let id = app.state.active_tab.unwrap();
+    run_batch(&mut app, &ctx, chord(Key::V, "v"));
+    assert_eq!(app.state.markdown_side.as_ref().unwrap().tab, id);
+    assert_eq!(app.state.overlay, Overlay::None);
+    assert_eq!(app.state.active_doc().unwrap().buffer.text(), "# Notes");
+    crate::preview::side::close(&mut app.state);
+    run_batch(&mut app, &ctx, chord(Key::U, "u"));
+    assert!(app.state.active_tab.is_none(), "Close Saved Editors still works");
+    app.state.new_untitled_tab();
+    run_batch(&mut app, &ctx, chord(Key::V, "v"));
+    assert!(app.state.markdown_side.is_none());
+    assert_eq!(app.state.active_doc().unwrap().buffer.text(), "v");
+    app.state.open_file(&dir.path().join("notes.md")).unwrap();
+    app.state
+        .keybindings
+        .extend_from_jsonc(r#"[{"key":"ctrl+k v","command":"markdown.showPreview"}]"#)?;
+    run_batch(&mut app, &ctx, chord(Key::V, "v"));
+    assert_eq!(app.state.overlay, Overlay::MarkdownPreview);
+    assert!(app.state.markdown_side.is_none());
+    Ok(())
+}
+
+#[test]
+fn markdown_side_focus_blocks_typing_paste_save_and_close_of_source() -> anyhow::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let (mut app, ctx) = markdown_app(dir.path())?;
+    app.state.settings.files_auto_save = vsr_config::AutoSave::OnFocusChange;
+    let checkpoint = |app: &mut VsrApp| {
+        let editor = crate::app::editor_area_focused(&app.state, &ctx);
+        app.autosave.update(&mut app.state, true, editor, std::time::Instant::now());
+    };
+    app.state.active_doc_mut().unwrap().insert_text("draft ");
+    checkpoint(&mut app);
+    crate::actions::execute_command(&mut app.state, &ctx, "markdown.showPreviewToSide");
+    let pos = egui::pos2(800., 160.);
+    run_batch(&mut app, &ctx, vec![Event::PointerMoved(pos)]);
+    for pressed in [true, false] {
+        run_batch(
+            &mut app,
+            &ctx,
+            vec![Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: egui::Modifiers::NONE,
+            }],
+        );
+        checkpoint(&mut app);
+    }
+    assert!(crate::preview::side::focused(&app.state));
+    run_batch(
+        &mut app,
+        &ctx,
+        vec![
+            Event::Text("x".into()),
+            Event::Paste("y".into()),
+            shortcut(Key::Z),
+            shortcut(Key::S),
+            shortcut(Key::W),
+        ],
+    );
+    assert!(app.state.markdown_side.is_none());
+    assert!(app.state.editor_focused && app.state.has_dirty_tabs());
+    assert_eq!(app.state.overlay, Overlay::None);
+    assert_eq!(app.state.active_doc().unwrap().buffer.text(), "draft # Notes");
+    assert_eq!(std::fs::read_to_string(dir.path().join("notes.md"))?, "# Notes");
+    Ok(())
+}
+
+#[test]
 fn markdown_release_opens_preview_only_for_an_unpaired_native_shortcut() -> anyhow::Result<()> {
     let dir = tempfile::tempdir()?;
     let (mut app, ctx) = markdown_app(dir.path())?;

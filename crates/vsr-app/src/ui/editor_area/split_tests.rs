@@ -16,14 +16,23 @@ fn window(dir: &Path) -> anyhow::Result<(Context, VsrAppState)> {
 }
 
 fn frame(ctx: &Context, state: &mut VsrAppState, width: f32, events: Vec<Event>) {
+    let _ = render(ctx, state, width, events);
+}
+
+fn render(
+    ctx: &Context,
+    state: &mut VsrAppState,
+    width: f32,
+    events: Vec<Event>,
+) -> egui::FullOutput {
     let input = RawInput {
         screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(width, 600.))),
         events,
         ..Default::default()
     };
-    let _ = ctx.run(input, |ctx| {
+    ctx.run(input, |ctx| {
         egui::CentralPanel::default().show(ctx, |ui| show(state, ui));
-    });
+    })
 }
 
 fn press(pos: Pos2, pressed: bool) -> Event {
@@ -50,6 +59,99 @@ fn ctrl_s(ctx: &Context, state: &mut VsrAppState) {
         state.keybindings.match_chords_with_context(&[key], &keys).unwrap().as_str().to_owned();
     assert_eq!(id, "workbench.action.files.save");
     execute_command(state, ctx, &id);
+}
+
+fn visible(output: &egui::FullOutput, text: &str) -> Option<Pos2> {
+    output.shapes.iter().find_map(|s| {
+        let egui::Shape::Text(t) = &s.shape else { return None };
+        let center = t.visual_bounding_rect().center();
+        (t.galley.text().trim_end() == text && s.clip_rect.contains(center)).then_some(center)
+    })
+}
+
+#[test]
+fn markdown_side_toolbar_live_edits_undo_and_narrow_close() -> anyhow::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let (ctx, mut state) = window(dir.path())?;
+    let file = dir.path().join("live.md");
+    fs::write(&file, "")?;
+    let id = state.open_file(&file).unwrap();
+    let click_at = |state: &mut VsrAppState, width, pos| {
+        frame(&ctx, state, width, vec![Event::PointerMoved(pos)]);
+        for down in [true, false] {
+            frame(&ctx, state, width, vec![press(pos, down)]);
+        }
+    };
+    let toolbar = render(&ctx, &mut state, 900., vec![]);
+    let button = visible(&toolbar, "\u{eb28}").expect("preview action");
+    click_at(&mut state, 900., button);
+    assert_eq!(state.markdown_side.as_ref().unwrap().tab, id);
+    let wide = render(&ctx, &mut state, 900., vec![Event::Text("# Draft".into())]);
+    assert!(visible(&wide, "Draft").unwrap().x > 450.);
+    assert_eq!(state.active_doc().unwrap().buffer.text(), "# Draft");
+    execute_command(&mut state, &ctx, "undo");
+    let empty = render(&ctx, &mut state, 300., vec![]);
+    assert!(visible(&empty, "Draft").is_none());
+    assert!(state.active_doc().unwrap().buffer.text().is_empty());
+    execute_command(&mut state, &ctx, "redo");
+    let narrow = render(&ctx, &mut state, 300., vec![]);
+    assert!(visible(&narrow, "Draft").unwrap().y > 300.);
+    let close = visible(&narrow, "×").expect("visible close button");
+    let before = crate::session::fingerprint(&state);
+    click_at(&mut state, 300., close);
+    assert!(state.markdown_side.is_none());
+    assert_eq!(crate::session::fingerprint(&state), before);
+    assert_eq!(state.active_tab, Some(id));
+    assert!(state.active_doc_mut().unwrap().undo());
+    assert!(fs::read_to_string(file)?.is_empty());
+    Ok(())
+}
+
+#[test]
+fn markdown_side_keeps_split_and_hot_exit_drafts_until_actual_source_close() -> anyhow::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let (ctx, mut state) = window(dir.path())?;
+    crate::session::begin(&mut state);
+    let file = dir.path().join("notes.md");
+    fs::write(&file, "disk")?;
+    let id = state.open_file(&file).unwrap();
+    state.active_doc_mut().unwrap().insert_text("# Draft\n");
+    state.toggle_split();
+    execute_command(&mut state, &ctx, "markdown.showPreviewToSide");
+    frame(&ctx, &mut state, 1100., vec![]);
+    assert_eq!(state.split_tabs(), Some([id, id]));
+    let other = state.new_untitled_tab();
+    state.active_doc_mut().unwrap().insert_text("Other draft");
+    for width in [1100., 300., 600., 1100.] {
+        let drawn = render(&ctx, &mut state, width, vec![]);
+        assert!(visible(&drawn, "Preview: notes.md").is_some());
+        assert_eq!(state.split_tabs(), Some([other, id]));
+        assert_eq!(state.active_tab, Some(other));
+    }
+    state.select_tab(id);
+    assert!(state.right_pane_active);
+    crate::session::save(&state)?;
+    execute_command(&mut state, &ctx, "workbench.action.closeActiveEditor");
+    assert!(matches!(state.overlay, Overlay::ConfirmCloseTab { tab_id, .. } if tab_id == id));
+    assert!(state.markdown_side.is_some());
+    state.overlay = Overlay::None;
+    state.select_tab(other);
+    state.close_tab(id);
+    assert!(state.markdown_side.is_none());
+    assert_eq!(state.active_tab, Some(other));
+    assert_ne!(state.open_file(&file), Some(id));
+    assert!(state.markdown_side.is_none());
+    drop(state);
+    let (_, mut restored) = window(dir.path())?;
+    crate::session::begin(&mut restored);
+    assert!(restored.markdown_side.is_none());
+    assert_eq!(restored.tabs.len(), 2);
+    assert!(restored.right_pane_active && restored.split_editor);
+    assert_eq!(restored.active_doc().unwrap().buffer.text(), "# Draft\ndisk");
+    restored.focus_other_pane();
+    assert_eq!(restored.active_doc().unwrap().buffer.text(), "Other draft");
+    assert_eq!(fs::read_to_string(&file)?, "disk");
+    Ok(())
 }
 
 #[test]

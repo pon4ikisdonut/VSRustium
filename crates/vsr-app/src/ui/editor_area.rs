@@ -11,6 +11,7 @@ use vsr_git::DiffLineKind;
 
 use crate::actions::execute_command;
 use crate::git_roots::hunk::{self, Preview};
+use crate::preview::side;
 use crate::state::quick_open::{tab_root, FolderScope};
 use crate::state::{EditorTab, TabContent, VsrAppState};
 use crate::theme::ThemePalette;
@@ -148,7 +149,7 @@ pub fn show(state: &mut VsrAppState, ui: &mut Ui) {
     if !state.tabs.is_empty() {
         show_tab_bar(state, ui, can_drag);
     }
-    let area = ui.available_rect_before_wrap();
+    let (area, markdown) = side::prepare(state, ui, ui.available_rect_before_wrap());
     let preview = tab_drop_preview(state, ui, area);
     if !area.is_positive() {
         return;
@@ -185,8 +186,15 @@ pub fn show(state: &mut VsrAppState, ui: &mut Ui) {
         }
         let separator = Rect::from_min_max(left.right_top(), right.left_bottom());
         ui.painter().rect_filled(separator, 0, state.palette.border);
+    } else if markdown.is_some() {
+        let mut child = ui.new_child(egui::UiBuilder::new().id_salt("source").max_rect(area));
+        child.shrink_clip_rect(area);
+        show_active_content(state, &mut child, state.active_tab, true);
     } else {
         show_active_content(state, ui, state.active_tab, true);
+    }
+    if let Some(rect) = markdown {
+        side::show(state, ui, rect);
     }
     if let Some(rect) = preview {
         let painter = ui.painter_at(rect);
@@ -267,7 +275,12 @@ fn show_tab_bar(state: &mut VsrAppState, ui: &mut Ui, can_drag: bool) {
     );
     let mut strip = bar;
     let show_split = bar.width() >= 140.0;
+    let show_markdown = bar.width() >= 190.0
+        && state.active_doc().is_some_and(|doc| doc.language == vsr_core::LanguageId::Markdown);
     strip.max.x -= if show_split { 56.0 } else { 30.0 };
+    if show_markdown {
+        strip.max.x -= 25.0;
+    }
     let titles: Vec<_> = state
         .tabs
         .iter()
@@ -457,6 +470,11 @@ fn show_tab_bar(state: &mut VsrAppState, ui: &mut Ui, can_drag: bool) {
         icons::codicon(&painter, r.center(), glyph, 16.0, p.foreground);
         resp
     };
+    if show_markdown
+        && tool(67.0, '\u{eb28}').on_hover_text("Open Preview to the Side (Ctrl+K V)").clicked()
+    {
+        action = Some(TabAction::Command("markdown.showPreviewToSide"));
+    }
     if show_split {
         let tip = if state.split_editor { "Join Editors" } else { "Split Editor Right (Ctrl+\\)" };
         if tool(42.0, '\u{eb56}').on_hover_text(tip).clicked() {

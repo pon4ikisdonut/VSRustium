@@ -461,6 +461,16 @@ pub(crate) fn editing_text_field(ctx: &Context) -> bool {
     ctx.memory(|m| m.focused()).is_some_and(|id| egui::TextEdit::load_state(ctx, id).is_some())
 }
 
+// Moving between the source and its live preview stays within the
+// editor area and must not trigger files.autoSave = onFocusChange.
+fn editor_area_focused(state: &VsrAppState, ctx: &Context) -> bool {
+    (state.editor_focused || crate::preview::side::focused(state))
+        && !state.terminal_focused
+        && !state.debug_console_focused
+        && !editing_text_field(ctx)
+        && state.active_doc().is_some()
+}
+
 /// Builds the context keys understood by VS Code-style `when` expressions.
 fn context_keys(state: &VsrAppState) -> ContextKeys {
     let lsp_picker_open = state.lsp_picker_open();
@@ -732,12 +742,7 @@ impl eframe::App for VsrApp {
         // editor really has focus even with the Debug Console tab open.
         self.state.debug_console_focused = derive_debug_console_focus(&self.state, ctx);
         let focused = ctx.input(|i| i.focused);
-        let editor = focused
-            && self.state.editor_focused
-            && !self.state.terminal_focused
-            && !self.state.debug_console_focused
-            && !editing_text_field(ctx)
-            && self.state.active_doc().is_some();
+        let editor = focused && editor_area_focused(&self.state, ctx);
         self.autosave.protected_tab = if self.state.overlay == Overlay::MergeEditor {
             crate::merge::protected_tab(ctx).or(self.state.active_tab)
         } else {

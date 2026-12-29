@@ -12,6 +12,7 @@ pub fn execute_command(state: &mut VsrAppState, ctx: &Context, command_id: &str)
     match command_id {
         "update.checkForUpdate" => crate::updates::request(ctx),
         "markdown.showPreview" => open_overlay(state, Overlay::MarkdownPreview),
+        "markdown.showPreviewToSide" => crate::preview::side::open(state, ctx),
         "extensions.marketplace" => open_overlay(state, Overlay::Marketplace),
         "workbench.view.testing" => open_overlay(state, Overlay::Testing),
         "remote.containers" => open_overlay(state, Overlay::Containers),
@@ -60,6 +61,8 @@ pub fn execute_command(state: &mut VsrAppState, ctx: &Context, command_id: &str)
                 crate::multi::guard::open(state, ctx, dir);
             }
         }
+        "workbench.action.files.save" | "workbench.action.files.saveAs"
+            if crate::preview::side::focused(state) => {}
         "workbench.action.files.save" => {
             if matches!(
                 state.active_tab_ref().map(|t| &t.content),
@@ -99,7 +102,9 @@ pub fn execute_command(state: &mut VsrAppState, ctx: &Context, command_id: &str)
             }
         }
         "workbench.action.closeActiveEditor" => {
-            if let Some(id) = state.active_tab {
+            if crate::preview::side::focused(state) {
+                crate::preview::side::close(state);
+            } else if let Some(id) = state.active_tab {
                 state.request_close_tab(id);
             }
         }

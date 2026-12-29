@@ -752,6 +752,8 @@ pub struct VsrAppState {
     /// The tab in the unfocused pane. Mirrors share an ID, buffer and undo history.
     pub secondary_tab: Option<u64>,
     pub split_editor: bool,
+    /// A read-only view of an open tab, separate from editor groups and Hot Exit.
+    pub(crate) markdown_side: Option<crate::preview::side::Side>,
     pub(crate) right_pane_active: bool,
     pub diff_side_by_side: bool,
     pub dragged_tab_id: Option<u64>,
@@ -984,6 +986,7 @@ impl VsrAppState {
             active_tab: None,
             secondary_tab: None,
             split_editor: false,
+            markdown_side: None,
             right_pane_active: false,
             diff_side_by_side: false,
             dragged_tab_id: None,
@@ -2061,6 +2064,9 @@ impl VsrAppState {
             return;
         };
         let removed = self.tabs.remove(pos);
+        if self.markdown_side.as_ref().is_some_and(|side| side.tab == tab_id) {
+            crate::preview::side::close(self);
+        }
         let pinned = self.pinned_tabs.remove(&tab_id);
         if let TabContent::Editor(doc) = removed.content {
             if self.debug.breakpoints.draft.as_ref().is_some_and(|draft| draft.id == doc.id) {

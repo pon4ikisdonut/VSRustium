@@ -5,6 +5,8 @@ use egui::{
 };
 use std::borrow::Cow;
 
+pub(crate) mod side;
+
 fn escaped(line: &str, at: usize) -> bool {
     line[..at].bytes().rev().take_while(|&b| b == b'\\').count() % 2 == 1
 }
@@ -117,6 +119,7 @@ impl Fence {
     }
 }
 
+#[derive(Clone)]
 enum Block<'a> {
     Text(LayoutJob),
     Code(String),
@@ -401,7 +404,11 @@ pub(crate) fn body(ui: &mut Ui, source: &str) {
         ui.label("Preview supports up to 128 KiB.");
         return;
     }
-    for (i, block) in render(source, ui.visuals()).into_iter().enumerate() {
+    paint(ui, render(source, ui.visuals()));
+}
+
+fn paint<'a>(ui: &mut Ui, blocks: impl IntoIterator<Item = Block<'a>>) {
+    for (i, block) in blocks.into_iter().enumerate() {
         match block {
             Block::Text(job) => paragraph(ui, job),
             Block::Code(code) => code_block(ui, code),

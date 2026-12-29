@@ -214,6 +214,11 @@ impl KeybindingMatcher {
                 Some("editorTextFocus && editorLangId == 'markdown'"),
             ),
             (
+                "ctrl+k v",
+                "markdown.showPreviewToSide",
+                Some("editorTextFocus && editorLangId == 'markdown'"),
+            ),
+            (
                 "ctrl+shift+b",
                 "workbench.action.tasks.build",
                 Some("!terminalFocus && !overlayVisible"),
