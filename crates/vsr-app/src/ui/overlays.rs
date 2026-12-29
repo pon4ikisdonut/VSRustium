@@ -380,6 +380,37 @@ fn show_confirm_delete(
     }
 }
 
+// Keep the parent visible for identically named editors, even when a long
+// common prefix would otherwise occupy the entire label. Never use the
+// displayed (escaped and possibly shortened) text as a Save As destination.
+fn review_document(ui: &mut Ui, tab: &crate::state::EditorTab, color: egui::Color32) {
+    let path = tab.file_path();
+    let full = path.map_or_else(|| tab.title(), |p| p.to_string_lossy().into_owned());
+    let full = review_text(&full);
+    let tail = path.and_then(|p| p.strip_prefix(p.parent()?.parent()?).ok());
+    let short = tail.filter(|_| {
+        full.len() > 512
+            || ui
+                .painter()
+                .layout_no_wrap(full.to_string(), egui::FontId::proportional(11.5), color)
+                .size()
+                .x
+                > ui.available_width()
+    });
+    let label = match short {
+        Some(path) => {
+            format!("…{}{}", std::path::MAIN_SEPARATOR, review_text(&path.to_string_lossy()))
+        }
+        None => full.to_string(),
+    };
+    ui.add(egui::Label::new(RichText::new(label).size(11.5).color(color)).truncate()).on_hover_ui(
+        |ui| {
+            ui.set_max_width((ui.ctx().screen_rect().width() - 48.).clamp(120., 520.));
+            ui.add(egui::Label::new(full.as_ref()).wrap());
+        },
+    );
+}
+
 fn show_confirm_close_tab(
     state: &mut VsrAppState,
     ctx: &Context,
@@ -387,12 +418,8 @@ fn show_confirm_close_tab(
     remaining: Vec<u64>,
 ) {
     let p = state.palette.clone();
-    let title = state
-        .tabs
-        .iter()
-        .find(|t| t.id == tab_id)
-        .map(|t| t.title())
-        .unwrap_or_else(|| "Untitled".to_owned());
+    let tab = state.tabs.iter().find(|t| t.id == tab_id);
+    let title = tab.map_or_else(|| "Untitled".to_owned(), |t| t.title());
 
     enum Decision {
         None,
@@ -402,13 +429,29 @@ fn show_confirm_close_tab(
     }
     let mut decision = Decision::None;
 
-    palette_window(ctx, &p, "confirm_close_tab", 420.0, |ui| {
-        ui.label(
-            RichText::new(format!("Do you want to save the changes you made to {title}?"))
-                .size(13.0)
-                .strong()
-                .color(p.foreground),
-        );
+    let width = (ctx.screen_rect().width() - 40.).clamp(180., 420.);
+    palette_window(ctx, &p, "confirm_close_tab", width, |ui| {
+        ui.set_width(width);
+        ScrollArea::vertical()
+            .id_salt(("close-title", tab_id))
+            .max_height((ctx.screen_rect().height() * 0.25).clamp(40., 100.))
+            .show(ui, |ui| {
+                ui.add(
+                    egui::Label::new(
+                        RichText::new(format!(
+                            "Do you want to save the changes you made to {}?",
+                            review_text(&title)
+                        ))
+                        .size(13.0)
+                        .strong()
+                        .color(p.foreground),
+                    )
+                    .wrap(),
+                );
+            });
+        if let Some(tab) = tab.filter(|t| t.file_path().is_some()) {
+            review_document(ui, tab, p.muted_fg);
+        }
         ui.add_space(4.0);
         ui.label(
             RichText::new("Your changes will be lost if you don't save them.")
@@ -416,7 +459,7 @@ fn show_confirm_close_tab(
                 .color(p.muted_fg),
         );
         ui.add_space(10.0);
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             if ui.button("Save").clicked() {
                 decision = Decision::Save;
             }
@@ -513,15 +556,22 @@ fn show_confirm_quit(state: &mut VsrAppState, ctx: &Context) {
     }
     let mut decision = Decision::None;
 
-    palette_window(ctx, &p, "confirm_quit", 420.0, |ui| {
+    let width = (ctx.screen_rect().width() - 40.).clamp(180., 420.);
+    palette_window(ctx, &p, "confirm_quit", width, |ui| {
+        ui.set_width(width);
         ui.label(
             RichText::new(format!("You have {dirty_count} unsaved file(s). Save before quitting?"))
                 .size(13.0)
                 .strong()
                 .color(p.foreground),
         );
+        ScrollArea::vertical().max_height(ctx.screen_rect().height() * 0.32).show(ui, |ui| {
+            for tab in state.tabs.iter().filter(|tab| tab.is_dirty()) {
+                review_document(ui, tab, p.muted_fg);
+            }
+        });
         ui.add_space(10.0);
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             if ui.button("Save All").clicked() {
                 decision = Decision::SaveAll;
             }
@@ -1003,10 +1053,146 @@ fn show_code_action_picker(state: &mut VsrAppState, ctx: &Context) {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use vsr_core::{Position, Range};
     use vsr_lsp::LspDocumentSymbol;
+
+    /// Read the actual confirmation and click a visible control in a narrow window.
+    pub(crate) fn click_confirmation(
+        state: &mut VsrAppState,
+        ctx: &Context,
+        height: f32,
+        buttons: &[&str],
+        target: &str,
+    ) -> String {
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(300., height));
+        let mut frame = |events| {
+            let input = egui::RawInput { screen_rect: Some(screen), events, ..Default::default() };
+            ctx.run(input, |ctx| show(state, ctx))
+        };
+        let _ = frame(vec![]);
+        let _ = frame(vec![]);
+        let output = frame(vec![]);
+        let labels = output
+            .shapes
+            .iter()
+            .filter_map(|s| match &s.shape {
+                egui::Shape::Text(t) => {
+                    Some((t.galley.text(), t.visual_bounding_rect().center(), s.clip_rect))
+                }
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        let visible = |name: &str| {
+            let (_, pos, clip) = labels
+                .iter()
+                .find(|(text, _, _)| *text == name)
+                .unwrap_or_else(|| panic!("missing control {name}: {labels:?}"));
+            assert!(screen.contains(*pos) && clip.contains(*pos), "clipped control {name}");
+            *pos
+        };
+        for name in buttons {
+            visible(name);
+        }
+        let pos = visible(target);
+        let _ = frame(vec![egui::Event::PointerMoved(pos)]);
+        for pressed in [true, false] {
+            let _ = frame(vec![egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: egui::Modifiers::NONE,
+            }]);
+        }
+        labels.into_iter().map(|(text, _, _)| text).collect::<Vec<_>>().join("\n")
+    }
+
+    #[test]
+    fn close_review_distinguishes_same_names_and_saves_only_the_confirmed_raw_path(
+    ) -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let root = dir.path();
+        let paths = vsr_core::AppPaths::from_root_dirs(
+            root.join("config"),
+            root.join("data"),
+            root.join("cache"),
+        );
+        let mut state = VsrAppState::new_with_paths(None, crate::LogBuffer::default(), paths)?;
+        let ctx = Context::default();
+        crate::fonts::install_fonts(&ctx, None);
+        ctx.style_mut(|style| style.animation_time = 0.);
+        let base = root.join("long-shared-prefix-".repeat(4));
+        let name = "雪\u{202e}.txt";
+        let first = base.join("one\u{2067}").join(name);
+        let second = base.join("two\u{061c}").join(name);
+        for path in [&first, &second] {
+            std::fs::create_dir_all(path.parent().expect("directory"))?;
+            std::fs::write(path, "disk")?;
+            state.open_file(path).expect("editor");
+            state.active_doc_mut().expect("editor").insert_text("draft ");
+        }
+        let selected = state.active_tab;
+        state.overlay = Overlay::ConfirmQuit;
+        let quit =
+            click_confirmation(&mut state, &ctx, 300., &["Save All", "Don't Save"], "Cancel");
+        assert!(quit.contains(r"one\u{2067}") && quit.contains(r"two\u{61c}"), "{quit}");
+        assert_eq!(state.overlay, Overlay::None);
+        assert_eq!(state.active_tab, selected);
+        state.close_unpinned_tabs();
+        let buttons = ["Save", "Don't Save", "Cancel"];
+        let save = click_confirmation(&mut state, &ctx, 300., &buttons, "Save");
+        assert!(save.contains(r"one\u{2067}") && !save.contains("two"), "{save}");
+        assert_eq!(std::fs::read_to_string(&first)?, "draft disk");
+        assert_eq!(state.active_tab, selected);
+        let cancel = click_confirmation(&mut state, &ctx, 300., &buttons, "Cancel");
+        assert!(cancel.contains(r"two\u{61c}") && !cancel.contains("one"), "{cancel}");
+        for shown in [&quit, &save, &cancel] {
+            assert!(shown.contains(r"雪\u{202e}.txt"), "{shown}");
+            assert!(!shown.contains(['\u{202e}', '\u{2067}', '\u{061c}']));
+            assert!(!shown.contains("long-shared-prefix"));
+        }
+        assert_eq!(state.active_tab, selected);
+        assert!(state.active_doc().expect("editor").is_dirty());
+        assert_eq!(std::fs::read_to_string(&second)?, "disk");
+        state.close_unpinned_tabs();
+        click_confirmation(&mut state, &ctx, 300., &buttons, "Don't Save");
+        assert_eq!(state.overlay, Overlay::None);
+        assert!(!state.has_dirty_tabs());
+        assert_eq!(std::fs::read_to_string(second)?, "disk");
+        Ok(())
+    }
+
+    #[test]
+    fn close_review_preserves_the_original_suggested_save_as_name() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let root = dir.path();
+        let paths = vsr_core::AppPaths::from_root_dirs(
+            root.join("config"),
+            root.join("data"),
+            root.join("cache"),
+        );
+        let mut state = VsrAppState::new_with_paths(None, crate::LogBuffer::default(), paths)?;
+        let ctx = Context::default();
+        crate::fonts::install_fonts(&ctx, None);
+        ctx.style_mut(|style| style.animation_time = 0.);
+        let id = state.new_untitled_tab();
+        let name = "Черновик\n\u{202e}.txt";
+        let doc = state.active_doc_mut().expect("draft");
+        doc.untitled_name = name.into();
+        doc.insert_text("original");
+        state.request_close_tab(id);
+        let shown = click_confirmation(&mut state, &ctx, 300., &["Save", "Don't Save"], "Cancel");
+        assert!(shown.contains(r"Черновик\u{a}\u{202e}.txt") && !shown.contains('\u{202e}'));
+        let dest = root.join("雪\u{200f}.txt");
+        assert!(save_before_close(&mut state, id, |suggested| {
+            assert_eq!(suggested, name);
+            Some(dest.clone())
+        }));
+        assert_eq!(std::fs::read_to_string(&dest)?, "original");
+        assert_eq!(state.active_tab, Some(id));
+        Ok(())
+    }
 
     #[test]
     fn review_escapes_paths_and_lsp_edits_without_changing_the_confirmed_operation() {

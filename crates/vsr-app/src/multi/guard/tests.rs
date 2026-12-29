@@ -23,6 +23,52 @@ fn decide(state: &mut VsrAppState, ctx: &Context, choice: Decision) -> Result<()
 }
 
 #[test]
+fn close_review_escapes_workspace_paths_and_labels_but_saves_the_originals() -> Result<()> {
+    use crate::ui::overlays::tests::click_confirmation;
+    let dir = tempfile::tempdir()?;
+    let root = dir.path().canonicalize()?;
+    let mut state = app(&root)?;
+    let ctx = Context::default();
+    crate::fonts::install_fonts(&ctx, None);
+    ctx.style_mut(|style| style.animation_time = 0.);
+    let workspace = root.join("team\u{2067}.code-workspace");
+    let folder = root.join("api\u{202e}");
+    let other = root.join("next\u{2066}");
+    fs::create_dir(&folder)?;
+    fs::create_dir(&other)?;
+    let original = r#"{"folders":[{"path":"api\u202e"},{"path":"next\u2066"}]}"#;
+    fs::write(&workspace, original)?;
+    assert!(state.open_workspace(&workspace));
+    let label = "Сервис\u{061c}";
+    state.rename_workspace_folder(&folder, label)?;
+    let local = folder.join(".vscode/settings.json");
+    let setting = r#"{"editor.tabSize":5}"#;
+    drafts::edit(&state, &ctx, &local, setting);
+    open(&mut state, &ctx, other.clone());
+    let buttons = ["Save Changes", "Discard Changes", "Cancel"];
+    let closed = click_confirmation(&mut state, &ctx, 900., &buttons, "Current folders (2)");
+    assert!(closed.contains(r"next\u{2066}"), "{closed}");
+    assert!(closed.contains(r"team\u{2067}.code-workspace"), "{closed}");
+    assert!(closed.contains(r"api\u{202e}") && closed.contains("settings.json"), "{closed}");
+    let expanded = click_confirmation(&mut state, &ctx, 900., &buttons, "Cancel");
+    assert!(expanded.contains(r"Сервис\u{61c}"), "{expanded}");
+    for shown in [&closed, &expanded] {
+        assert!(!shown.contains(['\u{202e}', '\u{2067}', '\u{2066}', '\u{061c}']));
+    }
+    assert_eq!(state.overlay, Overlay::None);
+    assert_eq!(state.workspace_id(), Some(&workspace));
+    assert_eq!(state.folders[0], (folder.clone(), label.to_owned()));
+    assert_eq!(fs::read_to_string(&workspace)?, original);
+    assert!(!local.exists());
+    open(&mut state, &ctx, other.clone());
+    click_confirmation(&mut state, &ctx, 900., &buttons, "Save Changes");
+    assert_eq!(state.workspace_id(), Some(&other));
+    assert_eq!(fs::read_to_string(local)?, setting);
+    assert_eq!(super::super::read(&workspace)?.0[0], (folder, label.to_owned()));
+    Ok(())
+}
+
+#[test]
 fn switch_saves_hidden_json_drafts_then_updates_the_same_workspace_in_place() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let root = dir.path().canonicalize()?;

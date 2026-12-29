@@ -1,6 +1,7 @@
 //! Protect the changes that editor hot exit cannot restore. A native close
 //! and the Quit command must reach the same decision after pending input.
 use super::{Folders, VsrAppState};
+use crate::ui::review::text as review_text;
 use crate::{state::Overlay, ui::settings_view::drafts};
 use anyhow::{ensure, Result};
 use egui::{Context, Id, ViewportCommand};
@@ -196,25 +197,29 @@ pub(crate) fn show(state: &mut VsrAppState, ctx: &Context) {
         let changes = &pending.changes;
         egui::ScrollArea::vertical().max_height(ctx.screen_rect().height() * 0.45).show(ui, |ui| {
             if let Some(path) = &pending.destination {
-                ui.label(format!("Opening {}", path.display()));
+                ui.label(format!("Opening {}", review_text(&path.to_string_lossy())));
             }
             if changes.changed_folders {
                 ui.strong("Workspace folders and names");
                 if let Some(path) = &changes.workspace {
-                    ui.label(path.display().to_string());
+                    ui.label(review_text(&path.to_string_lossy()).into_owned());
                 } else {
                     ui.label("Choose a workspace file when saving.");
                 }
                 ui.collapsing(format!("Current folders ({})", changes.folders.len()), |ui| {
                     for (root, label) in &changes.folders {
-                        ui.label(format!("{label} — {}", root.display()));
+                        ui.label(format!(
+                            "{} — {}",
+                            review_text(label),
+                            review_text(&root.to_string_lossy())
+                        ));
                     }
                 });
             }
             if !changes.settings.is_empty() {
                 ui.strong("Settings (JSON)");
                 for (path, _) in &changes.settings {
-                    ui.label(path.display().to_string());
+                    ui.label(review_text(&path.to_string_lossy()).into_owned());
                 }
             }
         });
