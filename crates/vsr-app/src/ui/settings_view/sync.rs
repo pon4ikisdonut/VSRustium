@@ -19,7 +19,7 @@ pub(super) use panel::{Outcome, Panel};
 
 const FORMAT: &str = "vsrustium.editor-settings.v1";
 const SUFFIX: &str = ".vsrustium-settings.json";
-pub(crate) const PROFILE_LIMIT: u64 = 1024 * 1024;
+pub(crate) const PROFILE_LIMIT: u64 = vsr_config::MAX_CONFIG_BYTES;
 const FILE_LIMIT: u64 = 16 * 1024;
 
 // No free-form strings, file operations, extensions, commands or paths.

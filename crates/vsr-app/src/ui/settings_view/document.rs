@@ -57,7 +57,7 @@ impl Document {
         match self.scope {
             Scope::Folder | Scope::Workspace => read_folder(&self.path),
             Scope::SavedWorkspace => read_workspace(&self.path),
-            Scope::User => match fs::read_to_string(&self.path) {
+            Scope::User => match vsr_config::read_config(&self.path) {
                 Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(String::new()),
                 result => Ok(result?),
             },
@@ -101,7 +101,9 @@ impl Document {
     }
 
     pub fn save(&mut self, user: &Path, text: String) -> Result<()> {
-        if self.scope != Scope::User {
+        if self.scope == Scope::User {
+            ensure!(text.len() as u64 <= super::sync::PROFILE_LIMIT, "User settings exceed 1 MiB.");
+        } else {
             validate_folder_size(&text)?;
         }
         let overrides = parse_jsonc_value(&text)?;
@@ -233,6 +235,21 @@ fn replace_settings(source: &str, text: &str, layer: &Value) -> Result<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn oversized_user_settings_are_neither_loaded_nor_saved() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("settings.json");
+        let mut doc = Document::open(path.clone(), &path, Scope::User, None);
+        let text = format!("{{}}{}", " ".repeat(vsr_config::MAX_CONFIG_BYTES as usize));
+        assert!(doc.save(&path, text.clone()).is_err());
+        assert!(!path.exists());
+        fs::write(&path, text)?;
+        let doc = Document::open(path.clone(), &path, Scope::User, None);
+        assert!(doc.error.is_some());
+        assert!(doc.draft.is_empty());
+        Ok(())
+    }
+
     #[test]
     fn settings_layers_preserve_jsonc_and_precedence() -> Result<()> {
         let dir = tempfile::tempdir()?;

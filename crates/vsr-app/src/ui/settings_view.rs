@@ -476,7 +476,7 @@ impl Page {
                     .on_hover_text(path.display().to_string())
                     .clicked()
                 {
-                    match std::fs::read_to_string(path) {
+                    match vsr_config::read_config(path) {
                         Ok(text) => self.doc.draft = text,
                         Err(err) => self.doc.error = Some(err.to_string()),
                     }
