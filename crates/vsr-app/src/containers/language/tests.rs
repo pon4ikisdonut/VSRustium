@@ -171,7 +171,6 @@ fn only_an_explicit_second_click_approves_the_current_route_and_document() {
             name: "fixture".into(),
             image: "debian".into(),
             state: "running".into(),
-            ports: String::new(),
             status: "ready".into(),
         }],
         Some(r),

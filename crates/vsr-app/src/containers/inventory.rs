@@ -8,7 +8,7 @@ use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncReadExt};
 use tokio::process::Command;
 
-const FORMAT: &str = r#"[{{json .ID}},{{json .Names}},{{json .Image}},{{json .State}},{{json .Status}},{{json .Ports}},{{json (.Label "devcontainer.local_folder")}},{{json (.Label "devcontainer.config_file")}}]"#;
+const FORMAT: &str = r#"[{{json .ID}},{{json .Names}},{{json .Image}},{{json .State}},{{json .Status}},{{json (.Label "devcontainer.local_folder")}},{{json (.Label "devcontainer.config_file")}}]"#;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct Container {
@@ -17,7 +17,6 @@ pub(super) struct Container {
     pub image: String,
     pub state: String,
     pub status: String,
-    pub ports: String,
 }
 
 impl Container {
@@ -39,7 +38,7 @@ fn display(value: &str) -> String {
 // Current devcontainer CLI lowercases a Windows drive letter in the labels.
 // Older versions may have stored an uppercase drive. Docker label filters are
 // exact, so query each spelling rather than listing unrelated projects.
-fn labels(path: &Path) -> Vec<PathBuf> {
+pub(super) fn labels(path: &Path) -> Vec<PathBuf> {
     let path = native(path);
     #[cfg(windows)]
     if let Some(raw) = path.to_str() {
@@ -60,7 +59,7 @@ fn parse(raw: &[u8], root: &Path, config: &Path) -> Result<Vec<Container>, Strin
     let configs = labels(config);
     let mut list = Vec::new();
     for line in raw.split(|&v| v == b'\n').filter(|s| !s.iter().all(u8::is_ascii_whitespace)) {
-        let [id, name, image, state, status, ports, folder, file]: [String; 8] =
+        let [id, name, image, state, status, folder, file]: [String; 7] =
             serde_json::from_slice(line)
                 .map_err(|_| "Docker returned an invalid container list")?;
         if !valid_id(&id) || name.trim().is_empty() {
@@ -82,7 +81,6 @@ fn parse(raw: &[u8], root: &Path, config: &Path) -> Result<Vec<Container>, Strin
             image: display(&image),
             state: display(&state),
             status: display(&status),
-            ports: display(&ports),
         });
     }
     list.sort_by(|l, r| l.name.cmp(&r.name).then_with(|| l.id.cmp(&r.id)));
@@ -110,7 +108,11 @@ async fn capped(stream: impl AsyncRead + Unpin, limit: u64) -> io::Result<Vec<u8
     Ok(bytes)
 }
 
-pub(super) async fn capture(mut cmd: Command) -> io::Result<Vec<u8>> {
+pub(super) async fn capture(cmd: Command) -> io::Result<Vec<u8>> {
+    capture_limited(cmd, 512 * 1024).await
+}
+
+pub(super) async fn capture_limited(mut cmd: Command, limit: u64) -> io::Result<Vec<u8>> {
     let mut child = cmd
         .kill_on_drop(true)
         .stdin(Stdio::null())
@@ -120,12 +122,24 @@ pub(super) async fn capture(mut cmd: Command) -> io::Result<Vec<u8>> {
     let out = child.stdout.take().ok_or_else(|| io::Error::other("No Docker output stream"))?;
     let err = child.stderr.take().ok_or_else(|| io::Error::other("No Docker error stream"))?;
     let (stdout, stderr, status) =
-        tokio::try_join!(capped(out, 512 * 1024), capped(err, 16 * 1024), child.wait())?;
+        tokio::try_join!(capped(out, limit), capped(err, 16 * 1024), child.wait())?;
     if !status.success() {
         let reason = display(String::from_utf8_lossy(&stderr).trim());
         return Err(io::Error::other(format!("{status} {reason}")));
     }
     Ok(stdout)
+}
+
+// Even an absolute PATH entry can be inside the workspace or a link into it.
+pub(super) fn check_cli(docker: &Path, root: &Path) -> Result<(), String> {
+    let resolved_root = root.canonicalize().map_err(|_| "Cannot verify the project folder.")?;
+    if !docker.is_absolute()
+        || native(docker).starts_with(native(root))
+        || !docker.canonicalize().is_ok_and(|p| p.is_file() && !p.starts_with(resolved_root))
+    {
+        return Err("Docker status unavailable. Select a Docker CLI outside the project.".into());
+    }
+    Ok(())
 }
 
 pub(super) async fn list(
@@ -134,6 +148,11 @@ pub(super) async fn list(
     config: &Path,
 ) -> Result<Vec<Container>, String> {
     let query = async {
+        let program = docker.to_owned();
+        let project = root.to_owned();
+        tokio::task::spawn_blocking(move || check_cli(&program, &project))
+            .await
+            .map_err(|_| "Cannot verify the Docker CLI.")??;
         let mut output = Vec::new();
         for folder in labels(root) {
             let cmd = list_command(docker, &folder)?;
@@ -161,16 +180,8 @@ mod tests {
         let file = root.join(r".devcontainer\devcontainer.json");
         let names = labels(root);
         assert_eq!(names, [Path::new(r"z:\dev & more\client"), Path::new(r"Z:\dev & more\client")]);
-        let sample = json!([
-            "a".repeat(64),
-            "web",
-            "dev:1",
-            "running",
-            "Up",
-            "",
-            names[0],
-            labels(&file)[0]
-        ]);
+        let sample =
+            json!(["a".repeat(64), "web", "dev:1", "running", "Up", names[0], labels(&file)[0]]);
         assert_eq!(parse(sample.to_string().as_bytes(), root, &file).unwrap().len(), 1);
         assert_eq!(labels(Path::new(r"\\server\project")).len(), 1);
     }
@@ -179,21 +190,20 @@ mod tests {
     fn exact_labels_and_full_ids_only() {
         let root = Path::new("folder ; echo x, Я");
         let file = root.join(".devcontainer/devcontainer.json");
-        let sample =
-            json!(["a".repeat(64), "api", "example:1", "running", "Up 1m", "8080/tcp", root, file]);
+        let sample = json!(["a".repeat(64), "api", "example:1", "running", "Up 1m", root, file]);
         let mut other = sample.clone();
-        other[6] = json!("foreign");
+        other[5] = json!("foreign");
         let mut sibling = sample.clone();
-        sibling[7] = json!("foreign/other.json");
+        sibling[6] = json!("foreign/other.json");
         let mut old = sample.clone();
         old[0] = json!("c".repeat(64));
         old[1] = json!("client");
-        old[7] = json!("");
+        old[6] = json!("");
         let output = format!("{other}\n{old}\n{sibling}\n{sample}\n");
         let list = parse(output.as_bytes(), root, &file).unwrap();
         assert_eq!(list.len(), 2);
         assert_eq!(list[0].label(), "api · aaaaaaaaaaaa · running");
-        assert_eq!(list[1].ports, "8080/tcp");
+        assert_eq!(list[1].status, "Up 1m");
         let cmd = list_command(Path::new("docker"), root).unwrap();
         let argv = cmd.as_std().get_args().collect::<Vec<_>>();
         assert_eq!(argv[5], "label=devcontainer.local_folder=folder ; echo x, Я");
@@ -205,6 +215,16 @@ mod tests {
         }
         assert!(parse(format!("{sample}\n{sample}").as_bytes(), root, &file).is_err());
         assert!(parse(b"not-json", root, &file).is_err());
+    }
+
+    #[test]
+    fn inventory_and_published_ports_reject_a_project_owned_docker_cli() {
+        let dir = tempfile::tempdir().unwrap();
+        let docker = dir.path().join("docker");
+        std::fs::write(&docker, "not a tool").unwrap();
+        assert!(check_cli(&docker, dir.path()).is_err());
+        assert!(check_cli(Path::new("docker"), dir.path()).is_err());
+        assert!(check_cli(&std::env::current_exe().unwrap(), dir.path()).is_ok());
     }
 
     #[tokio::test]

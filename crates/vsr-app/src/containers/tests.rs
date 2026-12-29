@@ -31,7 +31,6 @@ fn container(id: char, state: &str) -> Container {
         state: state.to_string(),
         name: "project".into(),
         image: "ubuntu".into(),
-        ports: "".into(),
         status: "Ready".into(),
     }
 }

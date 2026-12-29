@@ -77,6 +77,13 @@ async fn query(command: Command) -> Result<Vec<u8>, String> {
 }
 
 pub(in crate::containers) async fn endpoint(docker: &Path) -> Result<String, String> {
+    let host = configured_host(docker).await?;
+    local_socket(&host)?;
+    Ok(host)
+}
+
+/// Read the context only. Each caller must restrict transports before use.
+pub(in crate::containers) async fn configured_host(docker: &Path) -> Result<String, String> {
     if let Some(host) = std::env::var_os("DOCKER_HOST").filter(|v| !v.is_empty()) {
         if std::env::var_os("DOCKER_CONTEXT").is_some_and(|v| !v.is_empty()) {
             return Err(
@@ -84,13 +91,15 @@ pub(in crate::containers) async fn endpoint(docker: &Path) -> Result<String, Str
                     .into(),
             );
         }
-        return local_socket(host.to_str().unwrap_or_default()).map(str::to_owned);
+        return host.into_string().map_err(|_| "Invalid Docker endpoint".into());
     }
     let mut command = Command::new(docker);
+    #[cfg(windows)]
+    command.creation_flags(0x0800_0000);
     command.args(["context", "inspect", "--format", r#"{{(index .Endpoints "docker").Host}}"#]);
     let output = query(command).await?;
     let text = std::str::from_utf8(&output).map_err(|_| "Invalid Docker endpoint")?;
-    local_socket(text.trim_end_matches(['\r', '\n'])).map(str::to_owned)
+    Ok(text.trim_end_matches(['\r', '\n']).to_owned())
 }
 
 impl Route {

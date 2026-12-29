@@ -5,6 +5,7 @@ mod inventory;
 pub(crate) mod language;
 #[cfg(all(test, target_os = "linux"))]
 mod live;
+mod ports;
 mod tasks;
 #[cfg(test)]
 mod tests;
@@ -218,6 +219,7 @@ impl Action {
 enum Reply {
     Config(Option<Config>),
     Listed(Vec<Container>, Option<Action>),
+    Ports(Box<ports::Report>),
 }
 type ResultRx = oneshot::Receiver<Result<Reply, String>>;
 
@@ -227,6 +229,7 @@ struct Dialog {
     job: Option<ResultRx>,
     trust: bool,
     list: Option<Vec<Container>>,
+    ports: Option<Box<ports::Report>>,
     selected: Option<String>,
     confirm: Option<Action>,
     language_review: Option<language::Launch>,
@@ -240,6 +243,7 @@ impl Dialog {
         self.trust = false;
         self.job = None;
         self.list = None;
+        self.ports = None;
         self.confirm = None;
         self.error = None;
     }
@@ -266,6 +270,7 @@ impl Dialog {
             return;
         };
         self.confirm = None;
+        self.ports = None;
         self.language_review = None;
         self.error = None;
         let (mut tx, rx) = oneshot::channel();
@@ -303,12 +308,13 @@ impl Dialog {
             );
             self.selected = None;
         }
+        self.ports = None;
         self.list = Some(list);
     }
 
     // Consume a result only after the current frame's close and trust controls.
     // Dropping the receiver invalidates a late reply even for the same folder.
-    fn poll(&mut self, state: &mut VsrAppState, root: &Path) -> bool {
+    fn poll(&mut self, state: &mut VsrAppState, ctx: &Context, root: &Path) -> bool {
         let Some(rx) = self.job.as_mut() else { return false };
         let result = match rx.try_recv() {
             Ok(result) => result,
@@ -322,6 +328,7 @@ impl Dialog {
                 self.error = Some(error);
             }
             Ok(Reply::Config(config)) => self.config = config,
+            Ok(Reply::Ports(report)) => self.receive_ports(state, ctx, report),
             Ok(Reply::Listed(list, action))
                 if self.trust && state.active_root().is_some_and(|r| r == root) =>
             {
@@ -426,6 +433,7 @@ enum Intent {
     Edit(PathBuf),
     Reload,
     Refresh,
+    Ports(Option<usize>),
     Local,
     HostLanguage,
     Language(Box<language::Launch>),
@@ -560,6 +568,7 @@ impl Dialog {
                             .on_hover_text(&entry.id)
                             .clicked()
                         {
+                            self.ports = None;
                             self.selected = Some(entry.id.clone());
                             self.confirm = None;
                             self.language_review = None;
@@ -571,9 +580,6 @@ impl Dialog {
                 return;
             };
             ui.label(format!("{} · {}", entry.image, entry.status));
-            if !entry.ports.is_empty() {
-                ui.weak(format!("Ports: {}", entry.ports));
-            }
             if let Some(action) = self.confirm {
                 let warning = if action == Action::Stop {
                     "Stopping interrupts processes and open terminals. The container is kept."
@@ -608,6 +614,7 @@ impl Dialog {
                     }
                     if matches!(action, Action::Stop | Action::Rebuild) {
                         if ui.button(format!("{}…", action.title())).clicked() {
+                            self.ports = None;
                             self.confirm = Some(action);
                         }
                     } else if ui.button(action.title()).clicked() {
@@ -615,6 +622,10 @@ impl Dialog {
                     }
                 }
             });
+            if entry.state == "running" && self.confirm.is_none() && matches!(intent, Intent::None)
+            {
+                intent = ports::Report::controls(&mut self.ports, ui, &entry.id);
+            }
             if list.len() > 1 {
                 ui.weak("Rebuild is disabled when multiple containers share this configuration.");
             }
@@ -635,15 +646,26 @@ impl Dialog {
 pub(crate) fn show(state: &mut VsrAppState, ctx: &Context) {
     let root = state.active_root().cloned();
     let id = Id::new(("dev_container", &root));
+    // A folder switch must also drop pending copy requests for the old root.
+    let previous = ctx.data_mut(|d| {
+        d.get_temp_mut_or_default::<Option<Id>>(Id::new("active-dev-container")).replace(id)
+    });
+    let changed = previous.is_some_and(|old| old != id);
+    if let Some(old) = previous.filter(|old| *old != id) {
+        if let Some(dialog) = ctx.data(|d| d.get_temp::<Arc<Mutex<Dialog>>>(old)) {
+            dialog.lock().unwrap_or_else(|e| e.into_inner()).reset();
+        }
+    }
     let stored = ctx.data_mut(|d| d.get_temp_mut_or_default::<Arc<Mutex<Dialog>>>(id).clone());
     let mut dialog = stored.lock().unwrap_or_else(|e| e.into_inner());
-    if std::mem::take(&mut state.overlay_focus_requested) {
+    if std::mem::take(&mut state.overlay_focus_requested) || changed {
         if let Some(path) = &root {
             dialog.scan(state, ctx, path.clone(), false);
         }
     }
     let modal = egui::Modal::new(id).show(ctx, |ui| {
         ui.set_width((ctx.screen_rect().width() - 72.).clamp(200., 516.));
+        ui.set_max_height((ctx.screen_rect().height() - 48.).max(176.));
         ui.heading("Dev Containers");
         let intent = egui::ScrollArea::vertical()
             .id_salt("container-actions")
@@ -693,11 +715,12 @@ pub(crate) fn show(state: &mut VsrAppState, ctx: &Context) {
                     close = true;
                 }
                 Intent::Refresh => dialog.inspect(state, ctx, &root, None),
+                Intent::Ports(copy) => dialog.inspect_ports(state, ctx, &root, copy),
                 Intent::Run(action) => dialog.inspect(state, ctx, &root, Some(action)),
                 _ => (),
             }
             if !close && dialog.job.is_some() {
-                close = dialog.poll(state, &root);
+                close = dialog.poll(state, ctx, &root);
                 if dialog.job.is_none() {
                     ctx.request_repaint();
                 }

@@ -147,6 +147,9 @@ async fn disposable_docker_project() -> Result<()> {
     fixture.armed = true;
     fixture.run(&cli, Action::Up, None)?;
     let first = fixture.route(&cfg, "running").await?;
+    let published =
+        ports::inspect(&first.root, &cfg, &first.id).await.map_err(anyhow::Error::msg)?;
+    ensure!(published.rows.is_empty(), "A fixture without published ports reported a mapping");
     check_shell(&first).await?;
     crate::tasks::check_live_tasks(&first).await?;
     let route = first.clone();
@@ -170,6 +173,10 @@ async fn disposable_docker_project() -> Result<()> {
     fixture.run(&cli, Action::Stop, Some(&first.id))?;
     let stopped = fixture.route(&cfg, "exited").await?;
     ensure!(first == stopped);
+    ensure!(
+        ports::inspect(&first.root, &cfg, &first.id).await.is_err(),
+        "Stopped container returned ports"
+    );
     ensure!(first.task_folder().await.is_err(), "Task probe accepted a stopped container");
     ensure!(language.spawn(&session).await.is_err(), "LSP accepted a stopped container");
     let disconnected = exec(&first.root, Some(&first), "/bin/sh")?
