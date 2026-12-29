@@ -745,6 +745,15 @@ fn show_diff_view(state: &mut VsrAppState, ui: &mut Ui, tab: u64, diff: &Arc<Pre
                 .any(|t| t.id == tab && t.file_path() == Some(root.join(rel_path).as_path()))
         });
     let busy = state.git.current.mutation.try_lock().is_err();
+    // Refresh replaces the preview and can put another hunk under the pointer.
+    // egui counts clicks across widgets, so remember only the preceding click
+    // in the active diff, independently of the preview's widget IDs.
+    let slot = egui::Id::new("diff_hunk_click");
+    let previous = if selected && !busy && ui.input(|i| i.pointer.primary_clicked()) {
+        ui.data_mut(|d| d.remove_temp::<(u64, bool, egui::Pos2)>(slot))
+    } else {
+        None
+    };
     let mut clicked = None;
     let mut side_by_side = state.diff_side_by_side;
     let added_bg =
@@ -801,11 +810,23 @@ fn show_diff_view(state: &mut VsrAppState, ui: &mut Ui, tab: u64, diff: &Arc<Pre
                     ui.horizontal(|ui| {
                         if diff.problem().is_none() {
                             let label = if staged { "Unstage Hunk" } else { "Stage Hunk" };
-                            if ui
-                                .add_enabled(selected && !busy, egui::Button::new(label).small())
-                                .clicked()
-                            {
-                                clicked = Some(n);
+                            let response =
+                                ui.add_enabled(selected && !busy, egui::Button::new(label).small());
+                            if response.clicked() {
+                                if response.clicked_by(egui::PointerButton::Primary) {
+                                    let target = (tab, staged, response.rect.center());
+                                    ui.data_mut(|d| d.insert_temp(slot, target));
+                                }
+                                let repeat = (response.double_clicked()
+                                    || response.triple_clicked())
+                                    && previous.is_some_and(|(id, direction, pos)| {
+                                        id == tab
+                                            && direction == staged
+                                            && response.rect.contains(pos)
+                                    });
+                                if !repeat {
+                                    clicked = Some(n);
+                                }
                             }
                         }
                         ui.label(

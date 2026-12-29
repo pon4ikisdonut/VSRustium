@@ -110,73 +110,112 @@ fn inline_and_side_by_side_buttons_publish_and_refresh_only_the_selected_diff() 
     let tmp = tempfile::tempdir()?;
     let (mut app, ctx, a, b) = setup(tmp.path())?;
     let path = a.join(FILE);
-    fs::write(&path, "edited\n")?;
+    let gap = "unchanged\n".repeat(12);
+    let base = format!("one\n{gap}two\n{gap}three");
+    let saved = format!("ONE\n{gap}TWO\n{gap}THREE");
+    fs::write(&path, format!("{base}\n"))?;
+    run(&a, &["add", "--", FILE]);
+    run(&a, &["commit", "-m", "three separate hunks"]);
+    fs::write(&path, format!("{saved}\n"))?;
     let other = index(&b);
     app.spawn_git_status();
     crate::git_roots::stash::tests::wait(&mut app);
-    for (staged, label, expected) in
-        [(false, "Stage Hunk", "edited"), (true, "Unstage Hunk", "base")]
+    for (staged, label, expected) in [(false, "Stage Hunk", &saved), (true, "Unstage Hunk", &base)]
     {
         let preview = app.runtime.block_on(load(&a, FILE, staged, app.git.session()))?;
         assert_eq!(preview.problem(), None);
+        assert_eq!(preview.hunks.len(), 3);
         app.open_diff_tab(path.clone(), FILE.into(), staged, preview);
         app.diff_side_by_side = staged;
         let active = app.active_tab;
-        let mut frame = |events| {
+        let frame = |app: &mut VsrAppState, time, events| {
             ctx.run(
                 RawInput {
                     screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(760., 540.))),
+                    time: Some(time),
                     events,
                     ..RawInput::default()
                 },
                 |ctx| {
                     egui::CentralPanel::default()
-                        .show(ctx, |ui| crate::ui::editor_area::show(&mut app, ui));
+                        .show(ctx, |ui| crate::ui::editor_area::show(app, ui));
                 },
             )
         };
-        frame(vec![]);
-        let output = frame(vec![]);
-        let pos = output
-            .shapes
-            .iter()
-            .find_map(|s| match &s.shape {
-                egui::Shape::Text(t) if t.galley.text() == label => {
-                    Some(t.visual_bounding_rect().center())
-                }
-                _ => None,
-            })
-            .expect("hunk button");
-        for pressed in [true, false] {
-            frame(vec![
-                Event::PointerMoved(pos),
-                Event::PointerButton {
-                    pos,
-                    button: PointerButton::Primary,
-                    pressed,
-                    modifiers: Modifiers::NONE,
-                },
-            ]);
-        }
-        let until = Instant::now() + Duration::from_secs(30);
-        loop {
-            app.drain_async_messages();
-            if app.tabs.iter().any(|t| {
-                Some(t.id) == active
-                    && matches!(&t.content, TabContent::Diff { diff, .. } if diff.hunks.is_empty())
-            }) {
-                break;
+        let start = if staged { 5.0 } else { 1.0 };
+        let mut click = |time: f64, row: Option<usize>, remaining: Option<usize>| {
+            // Prime the newly refreshed widget IDs, then drive actual pointer
+            // events on egui's clock independently of the Git worker's speed.
+            frame(&mut app, start + time - 0.03, vec![]);
+            let output = frame(&mut app, start + time - 0.02, vec![]);
+            let pos = row.map_or(Pos2::new(700., 490.), |row| {
+                output
+                    .shapes
+                    .iter()
+                    .filter_map(|s| match &s.shape {
+                        egui::Shape::Text(t) if t.galley.text() == label => {
+                            Some(t.visual_bounding_rect().center())
+                        }
+                        _ => None,
+                    })
+                    .nth(row)
+                    .expect("hunk button")
+            });
+            for pressed in [true, false] {
+                frame(
+                    &mut app,
+                    start + time - if pressed { 0.01 } else { 0. },
+                    vec![
+                        Event::PointerMoved(pos),
+                        Event::PointerButton {
+                            pos,
+                            button: PointerButton::Primary,
+                            pressed,
+                            modifiers: Modifiers::NONE,
+                        },
+                    ],
+                );
             }
-            assert!(
-                Instant::now() < until,
-                "{}",
-                app.status_toast.as_ref().map_or(label, |t| &t.message)
-            );
-            std::thread::sleep(Duration::from_millis(10));
+            // The async reply retains the write lock until drained.
+            let Some(remaining) = remaining else {
+                assert!(app.git.current.mutation.try_lock().is_ok(), "{label} repeated at {time}");
+                return pos;
+            };
+            assert!(app.git.current.mutation.try_lock().is_err(), "{label} ignored at {time}");
+            let until = Instant::now() + Duration::from_secs(30);
+            loop {
+                app.drain_async_messages();
+                if app.tabs.iter().any(|t| {
+                    Some(t.id) == active
+                        && matches!(&t.content, TabContent::Diff { diff, .. } if diff.hunks.len() == remaining)
+                }) {
+                    break;
+                }
+                assert!(
+                    Instant::now() < until,
+                    "{}",
+                    app.status_toast.as_ref().map_or(label, |t| &t.message)
+                );
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            pos
+        };
+        let first = click(0., Some(0), Some(2));
+        assert_eq!(first, click(0.205, Some(0), None));
+        assert_eq!(first, click(0.350, Some(0), None));
+        if staged {
+            // The same spot works again after a pause or an unrelated click.
+            assert_eq!(first, click(1.0, Some(0), Some(1)));
+            click(1.6, None, None);
+            assert_eq!(first, click(1.7, Some(0), Some(0)));
+        } else {
+            // Rapid clicks on different rows are separate actions.
+            assert_ne!(first, click(0.48, Some(1), Some(1)));
+            assert_eq!(first, click(0.60, Some(0), Some(0)));
         }
         assert_eq!(app.active_tab, active);
-        assert_eq!(run(&a, &["show", ":note.txt"]), expected);
-        assert_eq!(fs::read_to_string(&path)?, "edited\n");
+        assert_eq!(run(&a, &["show", ":note.txt"]), *expected);
+        assert_eq!(fs::read_to_string(&path)?, format!("{saved}\n"));
         assert_eq!(index(&b), other);
         let status = &app.git.current.snapshot.status;
         assert_eq!(status.staged.is_empty(), staged);
