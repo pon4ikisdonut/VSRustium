@@ -6,7 +6,7 @@ use super::{
 };
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
-use std::fs::{self, File};
+use std::fs;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use vsr_workspace::FileSnapshot;
@@ -92,7 +92,11 @@ impl Entry {
         }
         *budget = budget.checked_sub(meta.len())?;
         let mut bytes = Vec::new();
-        File::open(path).ok()?.take(meta.len() + 1).read_to_end(&mut bytes).ok()?;
+        let file = crate::file_access::open_regular(path).ok()?;
+        if file.metadata().ok()?.len() != meta.len() {
+            return None;
+        }
+        file.take(meta.len() + 1).read_to_end(&mut bytes).ok()?;
         if !self.matches(FileSnapshot::from_bytes(&bytes, 0))
             || std::str::from_utf8(&bytes).is_err()
         {
@@ -232,4 +236,27 @@ impl Catalog {
         entry.status = if valid { Status::Verified } else { Status::Changed };
         valid
     }
+}
+
+#[cfg(all(test, unix))]
+#[test]
+fn saved_breakpoint_sources_must_be_regular_and_match_the_saved_revision() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let path = root.join("source.py");
+    let saved = b"one\ntwo";
+    let entry = Entry::loaded(FileSnapshot::from_bytes(saved, 0), Breakpoints::default());
+    let check = || entry.check_source(&path, &mut { MAX_SOURCE });
+    fs::write(&path, saved).unwrap();
+    assert!(check().is_some());
+    fs::write(&path, b"one\ntee").unwrap();
+    assert!(check().is_none());
+    fs::remove_file(&path).unwrap();
+    let target = root.join("other.py");
+    fs::write(&target, saved).unwrap();
+    std::os::unix::fs::symlink(&target, &path).unwrap();
+    assert!(check().is_none());
+    fs::remove_file(&path).unwrap();
+    rustix::fs::mkfifoat(rustix::fs::CWD, &path, rustix::fs::Mode::RUSR).unwrap();
+    assert!(check().is_none());
 }
