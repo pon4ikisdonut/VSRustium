@@ -1,4 +1,5 @@
 mod breakpoints;
+mod variables;
 mod watches;
 
 use egui::{Align2, ComboBox, FontId, Response, TextEdit, UiBuilder};
@@ -55,10 +56,28 @@ pub(super) fn show_debug(state: &mut VsrAppState, ui: &mut Ui) {
             super::panel_message(ui, &state.debug.status_message);
             watches::list(state, ui, &p);
             if section(ui, &p, "VARIABLES", 0.0).0 {
-                for scope in &state.debug.scopes {
-                    if variable(ui, state, &p, 0, &scope.name, scope.variables_reference) {
-                        children(ui, state, &p, scope.variables_reference, 1);
-                    }
+                let complete = variables::walk(
+                    &state.debug.scopes,
+                    &state.debug.variables,
+                    |depth, text, reference| {
+                        if let Some(reference) = reference {
+                            return variable(ui, state, &p, depth, text, reference);
+                        }
+                        let (rect, response) =
+                            ui.allocate_exact_size(vec2(ui.available_width(), ROW), Sense::hover());
+                        ui.painter_at(rect).text(
+                            rect.left_center() + vec2(25.0 + depth as f32 * INDENT * 2.0, 0.0),
+                            Align2::LEFT_CENTER,
+                            text,
+                            FontId::proportional(13.0),
+                            p.side_bar_fg,
+                        );
+                        response.on_hover_text(text);
+                        false
+                    },
+                );
+                if !complete {
+                    ui.weak("Variable limit reached. Collapse other branches to see more.");
                 }
             }
             if section(ui, &p, "CALL STACK", 0.0).0 {
@@ -402,27 +421,4 @@ fn variable(
         }
     }
     expanded
-}
-
-fn children(ui: &mut Ui, state: &VsrAppState, p: &ThemePalette, reference: i64, depth: usize) {
-    let Some(vars) = state.debug.variables.get(&reference) else { return };
-    for var in vars {
-        let text = format!("{} = {}", var.name, var.value);
-        if var.variables_reference > 0 && depth < 12 {
-            if variable(ui, state, p, depth, &text, var.variables_reference) {
-                children(ui, state, p, var.variables_reference, depth + 1);
-            }
-        } else {
-            let (rect, response) =
-                ui.allocate_exact_size(vec2(ui.available_width(), ROW), Sense::hover());
-            ui.painter_at(rect).text(
-                rect.left_center() + vec2(25.0 + depth as f32 * INDENT * 2.0, 0.0),
-                Align2::LEFT_CENTER,
-                &text,
-                FontId::proportional(13.0),
-                p.side_bar_fg,
-            );
-            response.on_hover_text(text);
-        }
-    }
 }
