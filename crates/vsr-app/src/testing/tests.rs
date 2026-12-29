@@ -353,6 +353,61 @@ pub(super) fn click(ctx: &Context, app: &mut VsrAppState, label: &str) {
 }
 
 #[test]
+fn testing_dialog_keeps_the_filter_and_results_visible_after_discovery() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().canonicalize().unwrap();
+    let ctx = egui::Context::default();
+    crate::fonts::install_fonts(&ctx, None);
+    let paths = vsr_core::AppPaths::from_root_dirs(
+        root.join("config"),
+        root.join("data"),
+        root.join("cache"),
+    );
+    let mut app = VsrAppState::new_with_paths(None, crate::LogBuffer::default(), paths).unwrap();
+    app.workspace_root = Some(root.clone());
+    app.overlay = Overlay::Testing;
+    let stored = Arc::new(Mutex::new(Explorer {
+        provider: Provider::Python,
+        auto: auto::Auto::new(false),
+        ..Explorer::new(root)
+    }));
+    ctx.data_mut(|d| d.insert_temp(egui::Id::new("test-explorer"), stored.clone()));
+    let mut draw = |width, height| {
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(width, height));
+        let mut frame = || {
+            ctx.run(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ctx| {
+                show(&mut app, ctx)
+            })
+        };
+        // Settle the modal's measurement and positioning passes.
+        frame();
+        frame();
+        frame()
+    };
+    draw(1360., 840.);
+    let cases = ["period", "radius", "speed", "tilt"].into_iter().map(|name| {
+        (
+            python_test(&format!("test_orbit.TestOrbit.test_{name}")),
+            Case { status: Status::Passed, ..Case::default() },
+        )
+    });
+    stored.lock().unwrap().receive(
+        Action::All,
+        Report { status: "Finished", tests: cases.collect(), ..Report::default() },
+    );
+    for (width, height) in [(1360., 840.), (620., 650.), (1100., 780.)] {
+        let frame = draw(width, height);
+        for label in ["Filter tests · @failed", "test_period", "test_tilt", "Output"] {
+            let visible = frame.shapes.iter().any(|s| {
+                matches!(&s.shape, egui::Shape::Text(t)
+                    if t.galley.text() == label && s.clip_rect.contains_rect(t.visual_bounding_rect()))
+            });
+            assert!(visible, "{label} clipped at {width} x {height}");
+        }
+    }
+}
+
+#[test]
 fn sidebar_status_filter_tracks_reports_without_starting_or_retargeting_tests() {
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path().canonicalize().unwrap();

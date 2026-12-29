@@ -577,9 +577,13 @@ fn render(state: &mut VsrAppState, ctx: &Context, panel: Option<&mut Ui>) {
     }
     let dialog = egui::Modal::new(id).show(ctx, |ui| {
         ui.set_width((ctx.screen_rect().width() - 70.).clamp(240., 900.));
+        // Keep the controls in place when results arrive or a filter hides
+        // rows. Otherwise the modal remembers the small, empty first frame.
+        if state.active_root().is_some() {
+            ui.set_height((ctx.screen_rect().height() - 64.).clamp(100., 720.));
+        }
         ScrollArea::vertical()
             .id_salt(("testing-dialog", model.history.visible()))
-            .max_height((ctx.screen_rect().height() - 64.).max(180.))
             .show(ui, |ui| draw(ui, state, &mut model))
             .inner
     });
