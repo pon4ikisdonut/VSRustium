@@ -231,8 +231,20 @@ impl Execution {
         }
     }
 
-    pub(super) fn controls(&mut self, ui: &mut egui::Ui, code: &str) {
+    pub(super) fn request_run(&mut self, code: &str) {
+        if self.busy() || self.prompt_open() || code.len() > MAX_CELL {
+            return;
+        }
+        if self.kernel.is_some() {
+            self.run(code);
+        } else {
+            self.selection.review();
+        }
+    }
+
+    pub(super) fn controls(&mut self, ui: &mut egui::Ui, code: &str) -> bool {
         let valid = code.len() <= MAX_CELL;
+        let mut run = false;
         ui.horizontal_wrapped(|ui| {
             if let Some(running) = self.running {
                 ui.spinner();
@@ -244,12 +256,11 @@ impl Execution {
                         self.interrupt();
                     }
                 }
-            } else if ui.add_enabled(valid, egui::Button::new("Run Cell")).clicked() {
-                if self.kernel.is_some() {
-                    self.run(code);
-                } else {
-                    self.selection.review();
-                }
+            } else {
+                run = ui
+                    .add_enabled(valid, egui::Button::new("Run Cell"))
+                    .on_hover_text("Ctrl+Enter runs in place. Apply Cell keeps the result.")
+                    .clicked();
             }
             if self.kernel.is_none() {
                 let button = ui.button("Select Python");
@@ -271,6 +282,7 @@ impl Execution {
         if self.busy() {
             ui.ctx().request_repaint_after(Duration::from_millis(80));
         }
+        run
     }
 
     pub(super) fn shutdown_control(&mut self, ui: &mut egui::Ui) {

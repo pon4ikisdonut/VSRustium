@@ -73,7 +73,7 @@ impl Interpreter {
 #[derive(Clone)]
 enum Prompt {
     Choose { path: String, error: Option<&'static str>, focus: bool },
-    Review(Result<Interpreter, &'static str>),
+    Review { python: Result<Interpreter, &'static str>, first_frame: bool },
 }
 
 #[derive(Clone, Default)]
@@ -108,7 +108,7 @@ impl Selection {
                 Interpreter::discover(configured.as_deref().map(Path::new))
             }
         };
-        self.prompt = Some(Prompt::Review(python));
+        self.prompt = Some(Prompt::Review { python, first_frame: true });
     }
 
     pub(super) fn show(
@@ -160,7 +160,7 @@ impl Selection {
                     ui.weak("Requires jupyter_client and ipykernel. Use Default restores VSRUSTIUM_JUPYTER_PYTHON or PATH.");
                 }
             }
-            Prompt::Review(python) => {
+            Prompt::Review { python, first_frame } => {
                 let height = (ui.available_height() - 56.).max(40.);
                 egui::ScrollArea::vertical().id_salt("notebook-review").max_height(height).show(ui, |ui| {
                     ui.colored_label(
@@ -182,10 +182,15 @@ impl Selection {
                         }
                     }
                 });
-                if ui.button("Cancel").clicked() {
+                let cancel = ui.button("Cancel");
+                let first = std::mem::take(first_frame);
+                if first {
+                    cancel.request_focus();
+                }
+                if cancel.clicked() {
                     self.cancel();
                 } else if let Ok(python) = python {
-                    if ui.button("Trust and Run Locally").clicked() {
+                    if ui.button("Trust and Run Locally").clicked() && !first {
                         return Some(python.clone());
                     }
                 } else if ui.button("Select Python").clicked() {

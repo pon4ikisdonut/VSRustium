@@ -1,6 +1,7 @@
 use super::bridge::{Kernel, Request};
 mod cells;
 mod markdown;
+mod shortcuts;
 use super::interpreter::Interpreter;
 use super::output::plain;
 use super::*;
