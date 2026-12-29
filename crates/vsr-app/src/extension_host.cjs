@@ -76,6 +76,53 @@ function channel() {
   };
 }
 const active = channel(), changed = channel();
+
+// Keep even retained sections (e.g. config.get('minimap')) bound to this
+// invocation. Listeners fire before installation and use a separate store.
+function commandSettings(editor, file) {
+  const config = {file};
+  const section = source => {
+    const result = Object.create(null);
+    for (const [name, raw] of Object.entries(source)) {
+      const value = typeof raw === 'object' ? section(raw) : raw;
+      Object.defineProperty(result, name, {
+        enumerable:true,
+        get:() => calls.getStore()?.configuration === config ? value : undefined
+      });
+    }
+    return Object.freeze(result);
+  };
+  config.root = section({editor});
+  return config;
+}
+
+function getConfiguration(section = '', scope) {
+  const config = calls.getStore()?.configuration;
+  const matches = config && (scope === undefined ||
+    (config.file && scope?.scheme === 'file' && scope.fsPath === config.file &&
+      scope.path === config.file && !scope.authority && !scope.query && !scope.fragment));
+  const lookup = (object, key) => {
+    if (typeof key !== 'string' || !key || key.length > 128) return;
+    for (const part of key.split('.')) {
+      // Only the null-prototype sections above can be traversed. Never index
+      // strings, follow a prototype or treat a missing scope as the active one.
+      if (!object || typeof object !== 'object' || !Object.hasOwn(object, part)) return;
+      object = object[part];
+    }
+    return object;
+  };
+  const root = matches ? config.root : undefined;
+  const branch = section === '' ? root : lookup(root, section);
+  const view = Object.create(null);
+  if (branch && typeof branch === 'object')
+    Object.defineProperties(view, Object.getOwnPropertyDescriptors(branch));
+  // No update, inspect or change events: there is no settings store here.
+  return Object.freeze(Object.assign(view, {
+    has:key => lookup(branch, key) !== undefined,
+    get:(key, fallback) => lookup(branch, key) ?? fallback
+  }));
+}
+
 // Keep object identity (including private fields) in this command. Only
 // bounded presentation strings cross the pipe, never the filter text.
 function commandPicker(seq) {
@@ -171,6 +218,7 @@ const api = {
     showInformationMessage:notify, showWarningMessage:notify, showErrorMessage:notify
   },
   workspace: {
+    getConfiguration,
     get workspaceFolders() { return calls.getStore()?.folders; },
     onDidChangeTextDocument:changed.subscribe,
     getWorkspaceFolder(uri) {
@@ -375,10 +423,15 @@ async function handle(request, token, picker) {
       } else if (request.treeCommand) await trees.execute(request.treeCommand);
       else {
         call.picker = picker;
+        if (call.editor && request.editorSettings)
+          call.configuration = commandSettings(request.editorSettings, request.doc.path);
         await api.commands.executeCommand(request.command);
       }
     });
-  } finally { call.canEdit = false; }
+  } finally {
+    call.canEdit = false;
+    delete call.configuration;
+  }
   return {messages:call.messages, edited:call.edited};
 }
 async function respond(seq, request, token, picker) {

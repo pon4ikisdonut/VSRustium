@@ -163,6 +163,109 @@ fn run_fixture(state: &mut VsrAppState, ctx: &egui::Context, dir: &Path) -> Resu
 }
 
 #[test]
+fn configuration_shares_only_resolved_values_for_ordinary_editor_commands() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let root = dir.path().canonicalize()?;
+    let mut state = isolated(&root)?;
+    assert!(configuration::snapshot(&state).is_none());
+    state.settings.editor_font_family = Some("private font".into());
+    state.settings.terminal_integrated_shell = Some("private shell".into());
+    state.settings.extra.insert("editor.unknown".into(), json!({"command":"private"}));
+    state.settings.extra.insert("editor.inlayHints.enabled".into(), "private".into());
+    state.settings.extra.insert("editor.semanticHighlighting.enabled".into(), "private".into());
+    state.new_untitled_tab();
+    let doc = state.active_doc_mut().unwrap();
+    doc.tab_size = 3;
+    doc.insert_spaces = false;
+    doc.path = Some(root.join("private filename.txt"));
+    let values = configuration::snapshot(&state).unwrap();
+    assert_eq!(values["tabSize"], 3);
+    assert_eq!(values["insertSpaces"], false);
+    assert_eq!(values["inlayHints"]["enabled"], "on");
+    assert_eq!(values["semanticHighlighting"]["enabled"], "configuredByTheme");
+    assert!(!values.to_string().contains("private"));
+    assert_eq!(values.as_object().unwrap().len(), 12);
+    for request in [
+        json!({"entry":"activate"}),
+        json!({"entry":"activate", "activateOnly":true}),
+        json!({"treeCommand":{"id":"item"}}),
+    ] {
+        let (payload, _) = payload(&state, request, None)?;
+        assert!(payload.get("editorSettings").is_none());
+    }
+    state.workspace_root = Some(root.join("project"));
+    state.active_doc_mut().unwrap().path = Some(root.join("outside.txt"));
+    assert!(configuration::snapshot(&state).is_none());
+    Ok(())
+}
+
+#[test]
+fn configuration_follows_active_folder_expires_and_rejects_stale_edits() -> Result<()> {
+    if !with_node() {
+        return Ok(());
+    }
+    let dir = tempfile::tempdir()?;
+    let root = dir.path().canonicalize()?;
+    let ctx = egui::Context::default();
+    let mut state = isolated(&root)?;
+    let first = root.join("first");
+    let second = root.join("второй проект");
+    for folder in [&first, &second] {
+        fs::create_dir_all(folder.join(".vscode"))?;
+        fs::write(folder.join("example.txt"), "hello")?;
+    }
+    fs::write(
+        first.join(".vscode/settings.json"),
+        r#"{"editor.tabSize":2,"editor.insertSpaces":true}"#,
+    )?;
+    fs::write(
+        second.join(".vscode/settings.json"),
+        r#"{
+          "editor.tabSize":6,"editor.insertSpaces":false,"editor.wordWrap":"on",
+          "editor.minimap.enabled":false,"editor.semanticHighlighting.enabled":false,
+          "editor.inlayHints.enabled":"off","editor.unknown":"private"
+        }"#,
+    )?;
+    state.workspace_root = Some(first.clone());
+    state.folders = vec![(first.clone(), "A".into()), (second.clone(), "B".into())];
+    state.apply_resource_settings();
+    state.open_file(&second.join("example.txt")).unwrap();
+    let fixture = root.join("extension");
+    fs::create_dir(&fixture)?;
+    fs::write(fixture.join("package.json"), include_str!("configuration/fixture/package.json"))?;
+    fs::write(fixture.join("index.cjs"), include_str!("configuration/fixture/index.cjs"))?;
+    state.host = Host {
+        process: Some(Process::spawn()?),
+        workspace: Some(Workspace::capture(&state)),
+        ..Host::default()
+    };
+    submit(&mut state, activation(&fixture)?.0)?;
+    wait(&mut state, &ctx);
+    let run = |state: &mut VsrAppState, id, expected: &str| -> Result<()> {
+        registered(state, id)?;
+        wait(state, &ctx);
+        assert_eq!(state.status_toast.as_ref().unwrap().message, expected);
+        assert!(state.host.command_settings.is_none());
+        Ok(())
+    };
+    run(&mut state, "settings.read", "settings reviewed")?;
+    state.open_file(&first.join("example.txt")).unwrap();
+    run(&mut state, "settings.changed", "settings refreshed")?;
+    registered(&mut state, "settings.edit")?;
+    state.active_doc_mut().unwrap().tab_size = 3;
+    wait(&mut state, &ctx);
+    assert_eq!(state.active_doc().unwrap().buffer.text(), "hello");
+    assert!(state.status_toast.as_ref().unwrap().message.contains("settings changed"));
+    run(&mut state, "settings.edit", "settings edit")?;
+    assert_eq!(state.active_doc().unwrap().buffer.text(), "3hello");
+    assert!(state.active_doc_mut().unwrap().undo());
+    assert_eq!(state.active_doc().unwrap().buffer.text(), "hello");
+    state.open_settings_tab();
+    run(&mut state, "settings.empty", "no editor settings")?;
+    Ok(())
+}
+
+#[test]
 fn command_replies_require_the_same_document_revision_path_and_workspace() -> Result<()> {
     if !with_node() {
         return Ok(());

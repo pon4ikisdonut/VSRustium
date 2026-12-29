@@ -1,5 +1,6 @@
 //! One explicitly trusted local Node extension per window.
 pub(crate) mod adapters;
+mod configuration;
 mod on_command;
 pub(crate) mod on_language;
 pub(crate) mod on_workspace;
@@ -168,6 +169,7 @@ pub(crate) struct Host {
     source: Option<PathBuf>,
     pending: Option<Pending>,
     picker: Option<picker::Command>,
+    command_settings: Option<Value>,
 }
 // Rust canonicalization returns extended-length Windows paths. CommonJS
 // module resolution expects ordinary drive or UNC paths instead.
@@ -294,8 +296,8 @@ impl Launch {
         let access = match &self.test_folder {
             Some(folder) => folder.description(),
             None if matches!(self.selection.as_ref().map(|s| &s.trigger), Some(Trigger::Workspace(_))) =>
-                "Activation sends the workspace folder name and path without file contents or editor text. Running a command later shares the active editor, including unsaved text, up to 2 MiB.".to_owned(),
-            None => "It receives workspace folder names and paths, plus the active editor (up to 2 MiB, including unsaved text) now and when you run its commands.".to_owned(),
+                "Activation sends the workspace folder name and path without file contents or editor text. Running a command later shares the active editor, including unsaved text up to 2 MiB, indentation and display settings.".to_owned(),
+            None => "It receives workspace folder names and paths, plus the active editor (up to 2 MiB, including unsaved text) now and when you run its commands. Commands also receive the active editor’s indentation and display settings.".to_owned(),
         };
         format!(
             "{selected}Extension folder: {}\n\nThis runs unsandboxed JavaScript with your permissions, including file and network access and the ability to start processes.\n\n{access} Only continue if you trust this folder.{replace}{note}",
@@ -570,7 +572,13 @@ fn registered(state: &mut VsrAppState, id: &str) -> Result<()> {
         state.host.commands.iter().any(|(name, _)| name == id),
         "Extension did not register command {id:?}"
     );
-    submit(state, json!({"command":id}))?;
+    let settings = configuration::snapshot(state);
+    let mut request = json!({"command":id});
+    if let Some(editor) = &settings {
+        request["editorSettings"] = editor.clone();
+    }
+    submit(state, request)?;
+    state.host.command_settings = settings;
     state.host.picker = Some(picker::Command::new(id));
     state.request_repaint();
     Ok(())
@@ -653,6 +661,7 @@ pub(crate) fn poll(state: &mut VsrAppState, ctx: &egui::Context) {
         }
     }
     let picker = state.host.picker.take();
+    let command_settings = state.host.command_settings.take();
     let Some(pending) = state.host.pending.take() else { return };
     match result {
         Err(e) => {
@@ -744,6 +753,13 @@ pub(crate) fn poll(state: &mut VsrAppState, ctx: &egui::Context) {
             }
             if let Some(text) = reply.edited {
                 if picker.as_ref().is_some_and(|command| command.cancelled) {
+                    return;
+                }
+                if picker.is_some() && command_settings != configuration::snapshot(state) {
+                    state.toast(
+                        NotificationLevel::Warning,
+                        "Editor settings changed. Extension edit skipped.",
+                    );
                     return;
                 }
                 let selection_current = picker.as_ref().is_none_or(|command| {
