@@ -4,7 +4,9 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use vsr_terminal::{TerminalColor, TerminalManager, TerminalSession, TerminalSpawnOptions};
+use vsr_terminal::{
+    TerminalColor, TerminalError, TerminalManager, TerminalSession, TerminalSpawnOptions,
+};
 
 fn wait_for_text(session: &TerminalSession, needle: &str, timeout: Duration) -> String {
     let deadline = Instant::now() + timeout;
@@ -168,6 +170,18 @@ fn tracks_bracketed_paste_application_cursor_and_bell() {
     assert!(session.bell_count() >= 1);
 
     let _ = session.shutdown();
+}
+
+#[test]
+fn terminal_input_rejects_the_first_write_after_natural_exit() {
+    let opts = TerminalSpawnOptions::default().with_shell("/bin/sh").with_args(["-c", "exit 0"]);
+    let session = TerminalSession::spawn(opts).expect("spawn shell");
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while session.exit_status().is_none() {
+        assert!(Instant::now() < deadline, "shell did not exit");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(matches!(session.write_bytes(b"a"), Err(TerminalError::Closed)));
 }
 
 #[test]

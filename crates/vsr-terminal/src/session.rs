@@ -1,10 +1,9 @@
 use std::fmt;
-use std::io::{Read, Write};
+use std::io::Read;
 #[cfg(unix)]
 use std::path::Path;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::mpsc::{sync_channel, SyncSender, TrySendError};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
@@ -18,6 +17,7 @@ use crate::error::TerminalError;
 
 #[cfg(windows)]
 mod conpty;
+mod input;
 
 const DEFAULT_ROWS: u16 = 24;
 const DEFAULT_COLS: u16 = 80;
@@ -308,8 +308,6 @@ pub fn default_shell() -> String {
 
 struct PtyHandles {
     master: Option<Box<dyn MasterPty + Send>>,
-    writer: Option<SyncSender<Vec<u8>>>,
-    queued: Arc<AtomicUsize>,
     child: Option<Box<dyn Child + Send + Sync>>,
     reader_thread: Option<JoinHandle<()>>,
 }
@@ -319,6 +317,7 @@ pub struct TerminalSession {
     shell: String,
     parser: Arc<Mutex<vt100::Parser>>,
     handles: Mutex<PtyHandles>,
+    input: Arc<input::Queue>,
     size: Mutex<(u16, u16)>,
     resize_lock: Mutex<()>,
     alive: Arc<AtomicBool>,
@@ -369,31 +368,13 @@ impl TerminalSession {
         let mut reader =
             pair.master.try_clone_reader().map_err(|e| TerminalError::PtyIo(e.to_string()))?;
         let writer = pair.master.take_writer().map_err(|e| TerminalError::PtyIo(e.to_string()))?;
-        #[cfg(windows)]
         let writer = Arc::new(Mutex::new(writer));
         #[cfg(windows)]
         let mut initial_cursor = conpty::initial_cursor(&writer);
 
-        // Never wait on a full PTY from a UI or lifecycle operation.
-        let (input, pending) = sync_channel::<Vec<u8>>(256);
-        let queued = Arc::new(AtomicUsize::new(0));
-        let outstanding = Arc::clone(&queued);
-        std::thread::Builder::new()
-            .name("vsr-pty-writer".into())
-            .spawn(move || {
-                #[cfg(not(windows))]
-                let mut writer = writer;
-                while let Ok(bytes) = pending.recv() {
-                    #[cfg(windows)]
-                    let mut writer = lock_unpoisoned(&writer);
-                    if let Err(error) = writer.write_all(&bytes).and_then(|_| writer.flush()) {
-                        tracing::warn!(%error, "Terminal input closed");
-                        break;
-                    }
-                    outstanding.fetch_sub(bytes.len(), Ordering::Relaxed);
-                }
-            })
-            .map_err(|err| TerminalError::PtyIo(err.to_string()))?;
+        // A blocked write may outlive the session. Never join it on the UI thread.
+        let (input, _) = input::Queue::spawn(writer)?;
+        let reader_input = Arc::clone(&input);
 
         let parser = Arc::new(Mutex::new(vt100::Parser::new(rows, cols, scrollback)));
         let alive = Arc::new(AtomicBool::new(true));
@@ -445,6 +426,7 @@ impl TerminalSession {
                         }
                     }
                 }
+                reader_input.close();
                 if let Some(tap) = &tap {
                     tap(None);
                 }
@@ -469,10 +451,9 @@ impl TerminalSession {
         Ok(Self {
             shell,
             parser,
+            input,
             handles: Mutex::new(PtyHandles {
                 master: Some(pair.master),
-                writer: Some(input),
-                queued,
                 child: Some(child),
                 reader_thread: Some(reader_thread),
             }),
@@ -526,26 +507,7 @@ impl TerminalSession {
     /// Enqueue one complete input event without waiting for the child to read it.
     /// Reject the whole event on backpressure, never half a bracketed paste.
     pub fn write_bytes(&self, bytes: &[u8]) -> Result<(), TerminalError> {
-        const MAX_PENDING: usize = 4 * 1024 * 1024;
-        let full = || {
-            TerminalError::Write(std::io::Error::new(
-                std::io::ErrorKind::WouldBlock,
-                "Terminal input queue full (4 MiB or 256 events)",
-            ))
-        };
-        let handles = lock_unpoisoned(&self.handles);
-        let writer = handles.writer.as_ref().ok_or(TerminalError::Closed)?;
-        if bytes.len() > MAX_PENDING.saturating_sub(handles.queued.load(Ordering::Relaxed)) {
-            return Err(full());
-        }
-        handles.queued.fetch_add(bytes.len(), Ordering::Relaxed);
-        writer.try_send(bytes.to_vec()).map_err(|error| {
-            handles.queued.fetch_sub(bytes.len(), Ordering::Relaxed);
-            match error {
-                TrySendError::Full(_) => full(),
-                TrySendError::Disconnected(_) => TerminalError::Closed,
-            }
-        })
+        self.input.send(bytes)
     }
 
     /// Writes a UTF-8 string to the PTY stdin.
@@ -682,18 +644,12 @@ impl TerminalSession {
     /// Gracefully shuts down the terminal session, closing the PTY master, terminating the child
     /// if it does not exit within a short grace period, and reaping it.
     pub fn shutdown(&self) -> Result<Option<TerminalExitStatus>, TerminalError> {
-        let (writer, master, mut child, reader_thread) = {
+        self.input.close();
+        let (master, mut child, reader_thread) = {
             let mut handles = lock_unpoisoned(&self.handles);
-            (
-                handles.writer.take(),
-                handles.master.take(),
-                handles.child.take(),
-                handles.reader_thread.take(),
-            )
+            (handles.master.take(), handles.child.take(), handles.reader_thread.take())
         };
 
-        // Close stdin writer first so shells waiting on EOF exit naturally.
-        drop(writer);
         drop(master);
 
         let mut observed_status = None;
@@ -760,6 +716,7 @@ impl TerminalSession {
         match child.try_wait() {
             Ok(Some(status)) => {
                 let converted = convert_exit_status(status);
+                self.input.close();
                 *lock_unpoisoned(&self.exit_status) = Some(converted.clone());
                 self.alive.store(false, Ordering::Release);
                 handles.child.take();
