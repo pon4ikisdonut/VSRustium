@@ -104,7 +104,12 @@ impl Drop for Fixture {
 }
 
 fn wait(app: &mut VsrAppState, done: impl Fn(&VsrAppState) -> bool) -> Result<()> {
-    let deadline = Instant::now() + Duration::from_secs(35);
+    // Let a cold adapter and a second cold Python process report their
+    // independent startup errors before the fixture guard expires.
+    let deadline = Instant::now()
+        + vsr_lsp::dap::INITIALIZE_TIMEOUT
+        + vsr_lsp::dap::LAUNCH_TIMEOUT
+        + Duration::from_secs(5);
     loop {
         app.drain_dap_messages();
         if done(app) {

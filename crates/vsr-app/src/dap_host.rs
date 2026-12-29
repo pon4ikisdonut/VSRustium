@@ -297,7 +297,7 @@ impl DapHost {
                         if session.state().await == DapState::Initializing {
                             let _ = tx.send(DapHostMessage::Status {
                                 generation,
-                                message: "Waiting for the debug adapter to initialize. Use Stop (Shift+F5) to cancel.",
+                                message: "Waiting for the debug adapter and program to start. Use Stop (Shift+F5) to cancel.",
                             });
                         }
                     }
@@ -725,13 +725,21 @@ async fn configure_session(
             Some(code) => session.launch_python_code(&config, code).await,
             None => session.launch(&config).await,
         }
-        .map_err(|err| format!("launch failed: {err}"))
+        .map_err(|err| match err {
+            vsr_lsp::LspError::Timeout(ms) => format!(
+                "The debug adapter did not answer launch within {} seconds. Check whether the program started before trying again.",
+                ms / 1_000
+            ),
+            _ => format!("launch failed: {err}"),
+        })
     };
     let configure = async {
         if !supports_done && !requests.merge_pending() {
             return Ok(());
         }
-        tokio::time::timeout(std::time::Duration::from_secs(10), initialized)
+        // The initialized event and launch response are awaited concurrently.
+        // An adapter may start the program before sending either message.
+        tokio::time::timeout(vsr_lsp::dap::LAUNCH_TIMEOUT, initialized)
             .await
             .map_err(|_| "Timed out waiting for the adapter's initialized event".to_owned())?
             .map_err(|_| "Adapter disconnected during initialization".to_owned())?;
@@ -770,6 +778,16 @@ mod tests {
 
     #[test]
     fn launch_waits_for_configuration_done_and_preserves_early_stop() {
+        configured_launch(false);
+    }
+
+    #[test]
+    #[ignore = "real-time regression for a cold debuggee after adapter initialization"]
+    fn cold_launch_outlasts_the_interactive_request_budget() {
+        configured_launch(true);
+    }
+
+    fn configured_launch(cold: bool) {
         const ADAPTER: &str = r#"
 import json, sys
 def read(command):
@@ -786,6 +804,9 @@ def respond(req, body={}):
     send(type='response', success=True, request_seq=req['seq'], body=body)
 respond(read('initialize'), {'supportsConfigurationDoneRequest': True})
 launch = read('launch')
+if sys.argv[1:] == ['cold']:
+    import time
+    time.sleep(11)
 assert launch['arguments']['args'] == ['a b']
 assert launch['arguments']['env'] == {'K': 'V'}
 assert launch['arguments']['stopOnEntry']
@@ -804,7 +825,11 @@ respond(read('disconnect'))
             // Windows installations expose python.exe directly. Avoid the
             // python3 Store alias and keep the mock independent of site packages.
             command: if cfg!(windows) { "python" } else { "python3" },
-            args: &["-I", "-S", "-u", "-c", ADAPTER],
+            args: if cold {
+                &["-I", "-S", "-u", "-c", ADAPTER, "cold"]
+            } else {
+                &["-I", "-S", "-u", "-c", ADAPTER]
+            },
             languages: &[],
         };
         let (tx, mut rx) = mpsc::unbounded_channel();
@@ -827,7 +852,9 @@ respond(read('disconnect'))
             let mut configured = false;
             let mut launched = false;
             // Let the protocol report a cold-start failure before this outer guard fires.
-            let deadline = vsr_lsp::dap::INITIALIZE_TIMEOUT + std::time::Duration::from_secs(15);
+            let deadline = vsr_lsp::dap::INITIALIZE_TIMEOUT
+                + vsr_lsp::dap::LAUNCH_TIMEOUT
+                + std::time::Duration::from_secs(5);
             tokio::time::timeout(deadline, async {
                 while let Some(message) = rx.recv().await {
                     match message {

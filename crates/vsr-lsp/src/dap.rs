@@ -24,11 +24,16 @@ const DEFAULT_DAP_TIMEOUT: Duration = Duration::from_secs(10);
 /// Time allowed for the first DAP request, including a cold adapter start.
 pub const INITIALIZE_TIMEOUT: Duration = Duration::from_secs(30);
 
-// The first request includes interpreter startup and cold module imports.
-// Never retry it. All later requests keep the interactive deadline.
+/// A debuggee starts after the adapter has initialized. Starting an interpreter
+/// inside a container can take longer than an interactive debugger request.
+pub const LAUNCH_TIMEOUT: Duration = Duration::from_secs(30);
+
+// Neither startup request can be safely retried. Stepping, inspecting,
+// breakpoint edits and stopping keep the interactive deadline.
 fn request_timeout(command: &str) -> Duration {
     match command {
         "initialize" => INITIALIZE_TIMEOUT,
+        "launch" => LAUNCH_TIMEOUT,
         _ => DEFAULT_DAP_TIMEOUT,
     }
 }
@@ -925,9 +930,10 @@ mod tests {
     use super::*;
 
     #[test]
-    fn only_initialize_gets_the_cold_start_deadline() {
+    fn only_initialize_and_launch_get_cold_start_deadlines() {
         assert_eq!(request_timeout("initialize"), Duration::from_secs(30));
-        for request in ["launch", "configurationDone", "threads", "next", "disconnect"] {
+        assert_eq!(request_timeout("launch"), Duration::from_secs(30));
+        for request in ["setBreakpoints", "configurationDone", "threads", "next", "disconnect"] {
             assert_eq!(request_timeout(request), Duration::from_secs(10));
         }
     }
