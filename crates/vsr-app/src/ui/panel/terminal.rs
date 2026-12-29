@@ -12,6 +12,7 @@ use crate::ui::icons;
 pub(super) enum Command {
     New,
     Profile(super::profiles::Profile),
+    DefaultProfile(Box<super::profiles::Change>),
     Kill(TerminalId),
     Split(TerminalId),
     Switch(TerminalId),
@@ -81,6 +82,7 @@ pub(super) fn menu(state: &VsrAppState, ui: &mut Ui) -> Option<Command> {
 pub(super) fn execute(state: &mut VsrAppState, options: &mut PanelOptions, command: Command) {
     match command {
         Command::Profile(profile) => return super::profiles::launch(state, profile),
+        Command::DefaultProfile(change) => return change.apply(state),
         Command::New => state.spawn_terminal_tab(),
         Command::Switch(id) => {
             state.terminal_manager.switch(id);

@@ -35,6 +35,88 @@ pub(crate) fn discard(state: &VsrAppState, ctx: &UiContext) {
     ctx.data_mut(|data| data.remove::<Page>(id));
 }
 
+/// Keep the Settings page, any plain text editor and the User file on the
+/// same revision. Only patch the platform-specific terminal preference.
+pub(crate) fn set_terminal_profile(
+    state: &mut VsrAppState,
+    ctx: &UiContext,
+    expected: &super::sync::Snapshot,
+    profiles: &str,
+    key: &str,
+    name: Option<&str>,
+) -> Result<()> {
+    use super::{
+        sync::{Snapshot, PROFILE_LIMIT},
+        Document,
+    };
+    use crate::jsonc::member_range;
+    use serde_json::Value;
+    let scopes = Scopes::for_state(state);
+    let user = scopes.user.clone();
+    let id = scopes.id();
+    ensure!(user == expected.requested, "User profile changed. Open the menu again.");
+    ensure!(
+        !super::user_draft_pending(state, ctx)
+            && !state.tabs.iter().any(|tab| tab.is_dirty()
+                && tab.file_path().is_some_and(|p| p == user || p == expected.path)),
+        "Save or revert the open User settings draft first."
+    );
+    let (current, bytes) = Snapshot::read(&user, PROFILE_LIMIT)?;
+    ensure!(&current == expected, "User settings changed. Open the menu again.");
+    let source = String::from_utf8(bytes.unwrap_or_default())?;
+    let overrides = vsr_config::parse_jsonc_value(&source)?;
+    ensure!(overrides.is_object(), "Expected an object in User settings.");
+    if !vsr_config::strip_jsonc(&source).trim().is_empty() {
+        member_range(&source, key)?;
+        member_range(&source, "terminal.integrated.shell")?;
+        if let Some(span) = member_range(&source, profiles)? {
+            if let Some(name) = name {
+                member_range(&source[span], name)?;
+            }
+        }
+    }
+    ensure!(
+        overrides.get(key).is_none_or(|v| v.is_string() || v.is_null()),
+        "Unexpected default profile value. Edit User settings directly."
+    );
+    let settings = vsr_config::Settings::from_jsonc(&source)?;
+    ensure!(
+        settings.extra.get(profiles) == state.settings.extra.get(profiles)
+            && settings.extra.get(key) == state.settings.extra.get(key)
+            && settings.terminal_integrated_shell == state.settings.terminal_integrated_shell,
+        "Terminal settings changed. Reload User settings first."
+    );
+    let doc = Document {
+        path: user.clone(),
+        scope: Scope::User,
+        draft: source.clone(),
+        source,
+        overrides,
+        ..Document::default()
+    };
+    let value = name.map_or(Value::Null, |s| Value::String(s.into()));
+    let mut next = doc.edit_user_keys(&[(key.to_owned(), value.clone())].into_iter().collect())?;
+    ensure!(next.source.len() as u64 <= PROFILE_LIMIT, "User settings exceed 1 MiB.");
+    let writer = vsr_workspace::EditorWrite::try_begin(&expected.path)?;
+    ensure!(
+        Snapshot::read(&user, PROFILE_LIMIT)?.0 == current,
+        "User settings changed. Open the menu again."
+    );
+    expected.commit(writer, next.source.as_bytes())?;
+    ctx.data_mut(|data| {
+        let page = data.get_temp_mut_or_default::<Page>(id);
+        page.drafts.remove(&user);
+        if page.doc.path == user {
+            next.raw = page.doc.raw;
+            page.doc = next;
+            page.sync = None;
+        }
+    });
+    state.settings.extra.insert(key.to_owned(), value);
+    state.reload_clean_buffer(&user);
+    Ok(())
+}
+
 pub(crate) fn save(state: &mut VsrAppState, ctx: &UiContext, drafts: &Drafts) -> Result<()> {
     if drafts.is_empty() {
         return Ok(());

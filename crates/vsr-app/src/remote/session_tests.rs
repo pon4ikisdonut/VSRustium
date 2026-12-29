@@ -63,6 +63,27 @@ fn refuses_unsaved_folders_and_changed_or_dirty_windows_during_connect() -> anyh
 }
 
 #[test]
+fn mounted_workspace_cannot_run_a_named_local_terminal_profile() -> anyhow::Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let root = tmp.path().canonicalize()?;
+    let mut state = setup(&root)?;
+    let mount = fixture(&state, &root);
+    let local = mount.local.clone();
+    state.remote.mounted = Some(mount);
+    state.open_folder(&local);
+    for platform in ["linux", "osx", "windows"] {
+        state.settings.extra.insert(
+            format!("terminal.integrated.defaultProfile.{platform}"),
+            serde_json::json!("Configured Shell"),
+        );
+    }
+    state.spawn_terminal_tab();
+    assert!(state.terminal_manager.is_empty());
+    assert!(state.status_toast.as_ref().unwrap().message.contains("Local terminal profiles"));
+    Ok(())
+}
+
+#[test]
 fn disconnect_restores_the_named_workspace_and_keeps_unrelated_settings_edits() -> anyhow::Result<()>
 {
     let tmp = tempfile::tempdir()?;

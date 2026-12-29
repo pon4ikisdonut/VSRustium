@@ -484,6 +484,47 @@ mod tests {
     }
 
     #[test]
+    fn terminal_profile_menu_sets_and_resets_the_default_without_spawning() {
+        let ctx = egui::Context::default();
+        crate::fonts::install_fonts(&ctx, None);
+        ctx.style_mut(|style| style.animation_time = 0.);
+        let dir = tempfile::tempdir().unwrap();
+        let paths = vsr_core::AppPaths::from_root_dirs(
+            dir.path().join("c"),
+            dir.path().join("d"),
+            dir.path().join("u"),
+        );
+        let user = paths.settings_path();
+        let mut state =
+            VsrAppState::new_with_paths(None, crate::LogBuffer::default(), paths).unwrap();
+        state.panel_visible = true;
+        state.active_panel_tab = PanelTab::Terminal;
+        let open = |state: &mut VsrAppState| {
+            let output = frame(&ctx, state, 900., vec![]);
+            click(&ctx, state, label(&output, "\u{eab4}"));
+            frame(&ctx, state, 900., vec![]);
+            frame(&ctx, state, 900., vec![])
+        };
+        let output = open(&mut state);
+        let set = label(&output, "Set default");
+        frame(&ctx, &mut state, 900., vec![Event::PointerMoved(set)]);
+        click(&ctx, &mut state, set);
+        assert!(state.terminal_manager.is_empty());
+        let raw = std::fs::read_to_string(&user).unwrap();
+        let values = vsr_config::parse_jsonc_value(&raw).unwrap();
+        let (key, name) = values.as_object().unwrap().iter().next().unwrap();
+        assert!(key.starts_with("terminal.integrated.defaultProfile."));
+        assert_eq!(state.settings.extra.get(key), Some(name));
+        let output = open(&mut state);
+        label(&output, &format!("Default · {}", name.as_str().unwrap()));
+        let reset = label(&output, "Reset");
+        frame(&ctx, &mut state, 900., vec![Event::PointerMoved(reset)]);
+        click(&ctx, &mut state, reset);
+        assert!(state.terminal_manager.is_empty());
+        assert_eq!(state.settings.extra.get(key), Some(&serde_json::Value::Null));
+    }
+
+    #[test]
     fn terminal_profile_menu_waits_for_a_choice_and_keeps_the_default() {
         let ctx = egui::Context::default();
         crate::fonts::install_fonts(&ctx, None);

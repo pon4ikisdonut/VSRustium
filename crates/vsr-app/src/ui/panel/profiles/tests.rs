@@ -29,6 +29,7 @@ fn profiles_are_user_only_and_never_resolve_from_path_or_the_project() {
     let mut state = app(dir.path());
     let injected = json!({
         "terminal.integrated.shell": shell(),
+        (DEFAULT_PROFILE): "Injected",
         (PROFILES): {"Injected": {"path": shell(), "args":["--unwanted"]}},
         "terminal.integrated.env.windows":{"PATH":"."},
         "terminal.integrated.env.linux":{"PATH":"."},
@@ -37,6 +38,7 @@ fn profiles_are_user_only_and_never_resolve_from_path_or_the_project() {
     for scope in [Scope::Workspace, Scope::SavedWorkspace, Scope::Folder] {
         scope.apply(&mut state.settings, injected.clone()).unwrap();
         assert!(state.settings.terminal_integrated_shell.is_none());
+        assert!(preference(&state).is_none());
         assert!(!state.settings.extra.contains_key(PROFILES));
         assert!(!state.settings.extra.keys().any(|k| k.starts_with("terminal.integrated.env.")));
     }
@@ -76,9 +78,104 @@ fn stale_settings_or_container_routes_cannot_start_a_local_shell() {
     let selected = discover(&state).pop().unwrap();
     state.container_shell = Some(crate::containers::fixture_route(dir.path()));
     assert!(discover(&state).is_empty());
+    state.settings.extra.insert(DEFAULT_PROFILE.into(), json!(&selected.name));
+    state.spawn_terminal_tab();
     launch(&mut state, selected);
     assert!(state.terminal_manager.is_empty());
     assert!(!state.terminal_focused);
+}
+
+#[test]
+fn named_default_never_falls_back_to_a_disabled_namesake_or_legacy_shell() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut state = app(dir.path());
+    let named = discover(&state).pop().unwrap().name;
+    state.settings.terminal_integrated_shell = Some(shell().to_str().unwrap().into());
+    state.settings.extra.insert(PROFILES.into(), json!({ (named.clone()): null }));
+    for bad in [json!(&named), json!("Not installed"), json!(42), json!("")] {
+        state.settings.extra.insert(DEFAULT_PROFILE.into(), bad);
+        state.spawn_terminal_tab();
+        assert!(state.terminal_manager.is_empty());
+        assert!(state.status_toast.as_ref().unwrap().message.contains(DEFAULT_PROFILE));
+    }
+    state.settings.extra.insert(DEFAULT_PROFILE.into(), Value::Null);
+    state.spawn_terminal_tab();
+    assert_eq!(state.terminal_manager.active().unwrap().session.shell(), shell().to_str().unwrap());
+    state.terminal_manager.close_all();
+}
+
+fn change(state: &VsrAppState, ctx: &egui::Context, choice: Option<Profile>) -> Change {
+    let file = Snapshot::read(&state.paths.settings_path(), PROFILE_LIMIT).unwrap().0;
+    Change { file, choice, ctx: ctx.clone() }
+}
+
+#[test]
+fn terminal_default_patches_only_the_local_user_key_and_reloads_after_restart() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut state = app(dir.path());
+    let ctx = egui::Context::default();
+    let user = state.paths.settings_path();
+    let raw = format!(
+        "\u{feff}{{ // keep\r\n \"{DEFAULT_PROFILE}\" /* name */ : \"Old\",\r\n \"{PROFILES}\":{{\"Mine\":{{\"path\":{}}}}},\r\n \"unknown\": {{\"x\":[1,2,]}},\r\n}}\r\n",
+        json!(shell())
+    );
+    std::fs::write(&user, &raw).unwrap();
+    state.reload_workspace_settings();
+    state.open_file(&user).unwrap();
+    let mine = discover(&state).into_iter().find(|p| p.name == "Mine").unwrap();
+    change(&state, &ctx, Some(mine)).apply(&mut state);
+    assert!(state.terminal_manager.is_empty());
+    assert_eq!(default_label(&state), "Mine");
+    let expected = raw.replace("\"Old\"", "\"Mine\"");
+    assert_eq!(std::fs::read_to_string(&user).unwrap(), expected);
+    assert!(state.active_doc().unwrap().buffer.text().contains("\"Mine\""));
+    assert!(!state.active_doc().unwrap().is_dirty());
+    drop(state);
+    let mut reopened = app(dir.path());
+    assert_eq!(default_label(&reopened), "Mine");
+    change(&reopened, &ctx, None).apply(&mut reopened);
+    assert_eq!(default_label(&reopened), "System shell");
+    assert_eq!(std::fs::read_to_string(user).unwrap(), raw.replace("\"Old\"", "null"));
+}
+
+#[test]
+fn terminal_default_refuses_stale_dirty_invalid_and_ambiguous_user_settings() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut state = app(dir.path());
+    let ctx = egui::Context::default();
+    let user = state.paths.settings_path();
+    let choice = discover(&state).pop().unwrap();
+    let absent = change(&state, &ctx, Some(choice.clone()));
+    std::fs::write(&user, "{}").unwrap();
+    absent.apply(&mut state);
+    assert_eq!(std::fs::read_to_string(&user).unwrap(), "{}");
+    for raw in [
+        "{".into(),
+        format!(r#"{{"{DEFAULT_PROFILE}":{{"unknown":true}}}}"#),
+        format!(r#"{{"{DEFAULT_PROFILE}":"a","{DEFAULT_PROFILE}":"b"}}"#),
+    ] {
+        std::fs::write(&user, &raw).unwrap();
+        state.reload_workspace_settings();
+        change(&state, &ctx, Some(choice.clone())).apply(&mut state);
+        assert_eq!(std::fs::read_to_string(&user).unwrap(), raw);
+    }
+    std::fs::write(&user, "{}").unwrap();
+    state.reload_workspace_settings();
+    let before = change(&state, &ctx, Some(choice.clone()));
+    std::fs::write(&user, "{} // elsewhere").unwrap();
+    before.apply(&mut state);
+    let current = change(&state, &ctx, Some(choice));
+    drafts::edit(&state, &ctx, &user, "{");
+    current.apply(&mut state);
+    assert!(crate::ui::settings_view::user_draft_pending(&state, &ctx));
+    assert_eq!(std::fs::read_to_string(&user).unwrap(), "{} // elsewhere");
+    drafts::discard(&state, &ctx);
+    state.open_file(&user).unwrap();
+    state.active_doc_mut().unwrap().insert_text("draft");
+    current.apply(&mut state);
+    assert!(state.active_doc().unwrap().is_dirty());
+    assert_eq!(std::fs::read_to_string(&user).unwrap(), "{} // elsewhere");
+    assert!(preference(&state).is_none());
 }
 
 #[test]
@@ -116,27 +213,40 @@ fn selected_profile_runs_in_a_real_pty_with_separate_arguments() {
     assert!(state.terminal_manager.is_empty());
     launch(&mut state, selected);
     assert!(state.terminal_focused && state.panel_visible && !state.editor_focused);
-    let tab = state.terminal_manager.active().unwrap();
-    assert_eq!(tab.title, "Test shell");
-    assert_eq!(tab.session.shell(), path.to_str().unwrap());
-    let deadline = Instant::now() + Duration::from_secs(8);
-    loop {
-        if let Some(status) = tab.session.exit_status() {
+    let explicit = state.terminal_manager.active_id().unwrap();
+    state.settings.terminal_integrated_shell = Some("unavailable".into());
+    state.settings.extra.insert(DEFAULT_PROFILE.into(), json!("Test shell"));
+    state.spawn_terminal_tab();
+    let new = state.terminal_manager.active_id().unwrap();
+    assert_ne!(explicit, new);
+    let mut options = super::super::PanelOptions::default();
+    terminal::execute(&mut state, &mut options, Command::Split(new));
+    let split = state.terminal_manager.active_id().unwrap();
+    assert_ne!(new, split);
+    assert_eq!(options.splits, [vec![new, split]]);
+    for id in [explicit, new, split] {
+        let tab = state.terminal_manager.get(id).unwrap();
+        assert_eq!(tab.title, "Test shell");
+        assert_eq!(tab.session.shell(), path.to_str().unwrap());
+        let deadline = Instant::now() + Duration::from_secs(8);
+        loop {
+            if let Some(status) = tab.session.exit_status() {
+                assert!(
+                    status.success(),
+                    "Profile failed in {folder:?}: {status:?}\n{}",
+                    tab.session.plain_text()
+                );
+                if tab.session.plain_text().contains("PROFILE_PTY_OK") {
+                    break;
+                }
+            }
             assert!(
-                status.success(),
-                "Profile failed in {folder:?}: {status:?}\n{}",
+                Instant::now() < deadline,
+                "Missing fixture output in {folder:?}: {}",
                 tab.session.plain_text()
             );
-            if tab.session.plain_text().contains("PROFILE_PTY_OK") {
-                break;
-            }
+            std::thread::sleep(Duration::from_millis(15));
         }
-        assert!(
-            Instant::now() < deadline,
-            "Missing fixture output in {folder:?}: {}",
-            tab.session.plain_text()
-        );
-        std::thread::sleep(Duration::from_millis(15));
     }
     state.terminal_manager.close_all();
 }

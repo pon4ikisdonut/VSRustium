@@ -3983,16 +3983,7 @@ impl VsrAppState {
             }
             return;
         }
-        let mut opts = vsr_terminal::TerminalSpawnOptions::default();
-        if let Some(shell) = &self.settings.terminal_integrated_shell {
-            if !shell.trim().is_empty() {
-                opts = opts.with_shell(shell.clone());
-            }
-        }
-        if let Some(root) = self.active_root() {
-            opts = opts.with_cwd(root.clone());
-        }
-        self.start_terminal(opts, None);
+        self.spawn_local_terminal();
     }
 
     pub(crate) fn start_terminal(
