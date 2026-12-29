@@ -73,11 +73,15 @@ fn host_command(path: &std::path::Path) -> Command {
 impl Process {
     #[cfg(test)]
     pub fn spawn() -> Result<Self> {
-        Self::start(None)
+        Self::start(None, None)
     }
 
-    pub fn start(repaint: Repaint) -> Result<Self> {
-        let mut child = node_command()?
+    pub fn start(repaint: Repaint, cwd: Option<&std::path::Path>) -> Result<Self> {
+        let mut command = node_command()?;
+        if let Some(root) = cwd {
+            command.current_dir(root);
+        }
+        let mut child = command
             .args(["-e", LOADER])
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())

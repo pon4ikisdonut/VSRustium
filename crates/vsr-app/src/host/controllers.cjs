@@ -33,6 +33,52 @@ function testCancellation() {
   };
 }
 
+// A multi-root test process receives one folder from its first activation.
+// This guards against accidental scope changes, not malicious Node code.
+let testFolder;
+function verifyTestFolder(request) {
+  if (!testFolder && !request.testFolder && !request.test?.scoped) return;
+  const fs = require('node:fs');
+  const root = request.folders?.[0]?.[0];
+  if (!root || request.folders.length !== 1 || request.doc || request.command || request.tree ||
+      (testFolder ? !request.test?.scoped || root !== testFolder.root :
+        !request.testFolder || !request.activateOnly || !request.entry) ||
+      path.relative(root, process.cwd()) || path.relative(root, fs.realpathSync.native(root)))
+    throw Error('Expected only the approved test folder. Reload the adapter.');
+  const id = name => {
+    const stat = fs.statSync(name, {bigint:true});
+    return [stat.dev, stat.ino].join('/');
+  };
+  const stamp = id(root);
+  if (stamp !== id('.') || (testFolder && stamp !== testFolder.stamp))
+    throw Error('Test folder changed. Reload the adapter.');
+  testFolder = {root, stamp};
+}
+
+function checkTestPath(uri, checked) {
+  if (!testFolder) return;
+  const file = uri?.fsPath;
+  if (uri?.scheme !== 'file' || typeof file !== 'string' || file.length > 4096 || !path.isAbsolute(file) ||
+      file.split(/[\\/]/).includes('..') || /^[\\/]{2}/.test(file) ||
+      (process.platform === 'win32' && (!/^[a-z]:[\\/]/i.test(file) || file.slice(2).includes(':'))))
+    throw Error('Each test needs a local file in the approved folder, directly or through its parent.');
+  if (checked?.has(file)) return;
+  const rel = path.relative(testFolder.root, file), parts = rel.split(path.sep);
+  if (path.isAbsolute(rel) || parts[0] === '..' || parts.length > 64)
+    throw Error('Test path outside the approved folder or through a link.');
+  // Reject junctions and symlinks before following any intermediate path.
+  const fs = require('node:fs');
+  let current = testFolder.root;
+  for (const part of parts) {
+    current = path.join(current, part);
+    if (fs.lstatSync(current).isSymbolicLink())
+      throw Error('Links are not supported in folder tests.');
+  }
+  if (path.relative(file, fs.realpathSync.native(file)))
+    throw Error('Test path changed. Discover again.');
+  checked?.add(file);
+}
+
 function installTesting(api) {
   const controllers = new Map(), owner = new WeakMap();
   let sequence = 0;
@@ -43,8 +89,9 @@ function installTesting(api) {
       throw Error('Expected a single-line test ID or label (1–512 bytes)');
     return value;
   }
-  function source(uri, range) {
+  function source(uri, range, checked) {
     if (!uri) return;
+    checkTestPath(uri, checked);
     if (uri.scheme !== 'file' || !path.isAbsolute(uri.fsPath))
       throw Error('Tests require local file URIs');
     return {path:uri.fsPath, line:(range?.start?.line ?? 0) + 1};
@@ -170,6 +217,7 @@ function installTesting(api) {
           throw Error('Test handler changed. Discover again.');
       }
       const eligible = eligibility(current.registered);
+      const verified = new Set();
       for (const {entry, item, range} of current.entries.values()) {
         // Replay the bounded discovery path. A leaf may inherit the URI
         // from any suite, and labels and ranges can change in place.
@@ -178,12 +226,13 @@ function installTesting(api) {
           node = items.get(entry.ids[i]);
           if (!node || node.label !== entry.labels[i])
             throw Error('Test tree or labels changed. Discover again.');
+          if (node.uri) checkTestPath(node.uri, verified);
           uri = node.uri || uri;
           items = node.children;
         }
         if (node !== item || item.children.size || item.canResolveChildren)
           throw Error('Test tree changed. Discover again.');
-        const location = source(uri, item.range), actual = coordinates(item.range);
+        const location = source(uri, item.range, verified), actual = coordinates(item.range);
         if (location?.path !== entry.source?.path || location?.line !== entry.source?.line ||
             actual.length !== range.length || actual.some((value, i) => value !== range[i]))
           throw Error('Test location changed. Discover again.');
@@ -204,6 +253,7 @@ function installTesting(api) {
         if (visited.has(item) || visited.size >= 4096 || ids.length >= 16)
           throw Error('Test tree exceeds 4096 nodes or 16 levels');
         visited.add(item);
+        if (item.uri) checkTestPath(item.uri);
         if (item.canResolveChildren && !item.children.size && ctrl.resolveHandler)
           await ctrl.resolveHandler(item, token);
         if (token.isCancellationRequested) throw Error('Discovery cancelled');
@@ -216,6 +266,7 @@ function installTesting(api) {
         if (item.children.size) {
           for (const [,child] of item.children) await visit(child, ids, labels, uri);
         } else {
+          if (testFolder && !uri) throw Error('A folder test is missing its file. Open this folder separately.');
           const entry = {ids, labels, source:source(uri, item.range), status:'ready',
             profiles:eligible(item)};
           const key = JSON.stringify(ids);

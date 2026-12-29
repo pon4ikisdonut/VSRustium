@@ -8,6 +8,16 @@ exports.activate = ({subscriptions}) => {
   const controller = v.tests.createTestController('fixture.math', 'Fixture');
   subscriptions.push(controller);
   const uri = v.Uri.joinPath(v.workspace.workspaceFolders[0].uri, 'задачи maths.txt');
+  const flag = name => fs.existsSync(uri.fsPath + '.' + name);
+  const scoped = flag('scoped');
+  function verifyFolder() {
+    if (!scoped) return;
+    assert.equal(v.window.activeTextEditor, undefined);
+    assert.equal(v.workspace.workspaceFolders.length, 1);
+    assert.equal(v.workspace.workspaceFolders[0].uri.fsPath, process.cwd());
+    assert.equal(require('node:path').dirname(uri.fsPath), process.cwd());
+  }
+  verifyFolder();
   const rows = () => fs.readFileSync(uri.fsPath, 'utf8').trimEnd().split(/\r?\n/);
   let refreshes = 0, mode, observed;
   async function pause(token) {
@@ -37,6 +47,7 @@ exports.activate = ({subscriptions}) => {
   }
 
   controller.refreshHandler = async token => {
+    verifyFolder();
     assert.equal(v.window.activeTextEditor, undefined);
     assert.equal(token.isCancellationRequested, false);
     if (mode === 'cancelRefresh') return pause(token);
@@ -51,6 +62,16 @@ exports.activate = ({subscriptions}) => {
     other.canResolveChildren = true;
     const empty = controller.createTestItem('empty', 'Lazy group without children');
     empty.canResolveChildren = true;
+    if (scoped && flag('escape')) {
+      const outside = controller.createTestItem('outside', 'Outside', v.Uri.joinPath(uri, '..', '..'));
+      outside.children.add(test('inside', 'Local child', 1));
+      controller.items.replace([outside]);
+      return;
+    }
+    if (scoped && flag('missing')) {
+      controller.items.replace([test('x', 'No file', 1)]);
+      return;
+    }
     controller.items.replace([first, other, empty]);
   };
   controller.resolveHandler = async item => {
@@ -69,6 +90,7 @@ exports.activate = ({subscriptions}) => {
     }
   }
   async function runProfile(request, token) {
+    verifyFolder();
     assert.equal(v.window.activeTextEditor, undefined);
     assert.equal(request.continuous, false);
     assert.equal(token.isCancellationRequested, false);
@@ -88,7 +110,7 @@ exports.activate = ({subscriptions}) => {
     }
     const run = controller.createTestRun(request);
     const text = rows(), visited = new Set();
-    const stream = mode === 'stream';
+    const stream = mode === 'stream' || (scoped && flag('stream'));
     if (stream) mode = undefined;
     let step = 0;
     try {
@@ -111,6 +133,7 @@ exports.activate = ({subscriptions}) => {
         if (stream && ++step > 1) {
           await gate(step, token);
           if (token.isCancellationRequested) {
+            verifyFolder();
             run.appendOutput('late output');
             run.failed(item, new v.TestMessage('late failure'));
             return;
@@ -150,6 +173,7 @@ exports.activate = ({subscriptions}) => {
   controller.createRunProfile('Check', v.TestRunProfileKind.Run, runProfile, true);
   const profile = controller.createRunProfile('Lines', v.TestRunProfileKind.Coverage, runProfile, true);
   profile.loadDetailedCoverage = async (run, file, token) => {
+    verifyFolder();
     assert.equal(run.token, token);
     if (mode === 'cancelDetails') await pause(token);
     return details.get(file);

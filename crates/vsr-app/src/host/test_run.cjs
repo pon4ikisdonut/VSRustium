@@ -31,6 +31,7 @@ async function readCoverage(files, profile, run, token) {
     if (token.isCancellationRequested) throw Error('Coverage cancelled');
     if (file.uri?.scheme !== 'file' || !path.isAbsolute(file.uri.fsPath))
       throw Error('Expected a local coverage file');
+    checkTestPath(file.uri);
     const details = profile.loadDetailedCoverage
       ? await profile.loadDetailedCoverage(run, file, token) : coverageDetails.get(file);
     if (!Array.isArray(details)) throw Error('The adapter did not provide statement locations');
@@ -60,6 +61,7 @@ function verifyTestSources(input) {
   let budget = 32 * 1024 * 1024;
   for (const [name, digest] of Object.entries(input.sources)) {
     const file = path.resolve(root, name), rel = path.relative(root, file);
+    checkTestPath({scheme:'file', fsPath:file});
     const fail = () => { throw Error('Test source changed. Discover again.'); };
     if (!rel || path.isAbsolute(rel) || rel === '..' || rel.startsWith('..' + path.sep) ||
         path.relative(file, fs.realpathSync.native(file)) || !fs.statSync(file).isFile()) fail();

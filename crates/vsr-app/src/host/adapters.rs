@@ -9,6 +9,9 @@ use std::sync::Arc;
 use std::time::Instant;
 use vsr_core::NotificationLevel;
 
+mod folder;
+pub(super) use folder::Folder;
+pub(crate) use folder::{installed, load, load_installed, selected};
 mod stream;
 pub(super) use stream::Mailbox;
 pub(crate) use stream::Progress;
@@ -70,9 +73,11 @@ pub(super) fn update(host: &mut Host, registrations: Vec<Controller>) -> Result<
 }
 
 pub(crate) fn available(state: &VsrAppState) -> &[Arc<Controller>] {
-    if !state.remote.is_mounted()
-        && state.folders.len() == 1
-        && state.workspace_root.as_ref() == Some(&state.folders[0].0)
+    let approved = match &state.host.test_folder {
+        Some(folder) => folder.check(state).is_ok(),
+        None => state.folders.len() == 1 && selected(state).is_ok(),
+    };
+    if approved
         && state.host.workspace.as_ref().is_some_and(|w| w.matches(state))
         && state.host.process.is_some()
     {
@@ -90,6 +95,17 @@ pub(crate) fn busy(state: &VsrAppState) -> bool {
     state.host.busy()
 }
 
+pub(crate) fn reload_candidate(state: &VsrAppState) -> Option<&std::path::Path> {
+    let host = &state.host;
+    if host.test_folder.is_none()
+        && !host.controllers.is_empty()
+        && host.workspace.as_ref().is_some_and(|w| w.matches(state))
+    {
+        return host.source.as_deref();
+    }
+    None
+}
+
 pub(crate) fn submit(
     state: &mut VsrAppState,
     controller: &Arc<Controller>,
@@ -98,7 +114,10 @@ pub(crate) fn submit(
 ) -> Result<()> {
     ensure!(!busy(state), "Extension host is busy");
     ensure!(current(state, controller), "Test controller changed. Select an adapter again.");
-    let (root, label) = &state.folders[0];
+    let (root, label) = selected(state).map_err(anyhow::Error::msg)?;
+    if state.host.test_folder.is_some() {
+        test["scoped"] = json!(true);
+    }
     test["id"] = json!(controller.id);
     test["serial"] = json!(controller.serial);
     let request = json!({"folders":[[node_path(root)?, label]], "test":test});
@@ -123,8 +142,22 @@ pub(crate) fn submit(
 }
 
 pub(super) fn cancel_if_requested(state: &mut VsrAppState) {
+    // Revoke immediately, even when the user returns to this folder before
+    // the adapter has acknowledged cancellation.
+    let revoked = state.host.test_folder.as_ref().is_some_and(|f| f.check(state).is_err());
+    if revoked {
+        if !state.host.pending.as_ref().is_some_and(|p| p.test.is_some()) {
+            super::review::dismiss(state);
+            state.host = Host { checking: state.host.checking.take(), ..Host::default() };
+            state.toast(NotificationLevel::Info, "Test folder changed. Adapter stopped.");
+            return;
+        }
+        if let Some(folder) = &mut state.host.test_folder {
+            folder.revoked = true;
+        }
+    }
     let Some(job) = state.host.pending.as_mut().and_then(|p| p.test.as_mut()) else { return };
-    if !job.cancelled() {
+    if !revoked && !job.cancelled() {
         return;
     }
     if let Some(sent) = job.cancel_sent {
@@ -141,6 +174,10 @@ pub(super) fn cancel_if_requested(state: &mut VsrAppState) {
 }
 
 pub(super) fn finish(state: &mut VsrAppState, ctx: &egui::Context, mut job: Job, reply: Reply) {
+    if state.host.test_folder.as_ref().is_some_and(|f| f.revoked) {
+        state.host = Host::default();
+        return;
+    }
     state.host.commands = reply.commands;
     // Keep the live registrations, but never publish stale output after Cancel.
     if job.cancelled() {

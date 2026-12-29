@@ -34,7 +34,7 @@ const MAX_EDITOR_BYTES: usize = 2 * 1024 * 1024;
 
 // Keep file names from inserting extra lines or directional controls into a
 // trust dialog while preserving ordinary Windows separators.
-fn review_path(path: &Path) -> String {
+pub(crate) fn review_path(path: &Path) -> String {
     let mut label = String::new();
     for ch in path.to_string_lossy().chars() {
         if matches!(ch, '\\' | '\'' | '"') {
@@ -151,6 +151,7 @@ struct Pending {
 #[derive(Default)]
 pub(crate) struct Host {
     process: Option<Process>,
+    test_folder: Option<adapters::Folder>,
     // Drop the child before releasing its installed packages for replacement.
     package_locks: Vec<PackageLock>,
     workspace: Option<Workspace>,
@@ -208,6 +209,7 @@ struct Launch {
     requires_code: bool,
     owner: Option<String>,
     selection: Option<Selection>,
+    test_folder: Option<adapters::Folder>,
 }
 
 impl Launch {
@@ -253,7 +255,16 @@ impl Launch {
             scope.check_host(data, &mut locks)?;
         }
         let requires_code = report.required.iter().any(|entry| entry.status == Status::Code);
-        Ok(Self { folder, request, source, locks, requires_code, owner, selection })
+        Ok(Self {
+            folder,
+            request,
+            source,
+            locks,
+            requires_code,
+            owner,
+            selection,
+            test_folder: None,
+        })
     }
 
     fn description(&self, state: &VsrAppState) -> String {
@@ -268,8 +279,12 @@ impl Launch {
         } else {
             ""
         };
+        let access = match &self.test_folder {
+            Some(folder) => folder.description(),
+            None => "It receives workspace folder names and paths, plus the active editor (up to 2 MiB, including unsaved text) now and when you run its commands.".to_owned(),
+        };
         format!(
-            "{selected}Extension folder: {}\n\nThis runs unsandboxed JavaScript with your permissions, including file and network access and the ability to start processes.\n\nIt receives workspace folder names and paths, plus the active editor (up to 2 MiB, including unsaved text) now and when you run its commands. Only continue if you trust this folder.{replace}{note}",
+            "{selected}Extension folder: {}\n\nThis runs unsandboxed JavaScript with your permissions, including file and network access and the ability to start processes.\n\n{access} Only continue if you trust this folder.{replace}{note}",
             review_path(&self.folder)
         )
     }
@@ -278,12 +293,19 @@ impl Launch {
         // Files can change during review. Hold the original locks until
         // the second worker has acquired its own and verified the launch.
         let scope = Scope::capture(state).ok();
+        if let Some(folder) = &self.test_folder {
+            folder.check(state)?;
+        }
         if let Some(selection) = &self.selection {
             selection.check_current(state)?;
         }
         let data = state.paths.data_dir.clone();
         schedule(state, Next::StartApproved, move || {
-            let checked = Self::prepare(&data, self.folder, scope.as_ref(), self.selection)?;
+            let mut checked = Self::prepare(&data, self.folder, scope.as_ref(), self.selection)?;
+            if let Some(mut folder) = self.test_folder {
+                folder.verify()?;
+                checked.test_folder = Some(folder);
+            }
             ensure!(
                 self.request == checked.request
                     && self.source == checked.source
@@ -308,6 +330,10 @@ impl Launch {
         let mut request = self.request;
         let mut opening = None;
         let (command, activation_only) = match self.selection.map(|selection| selection.trigger) {
+            Some(Trigger::FolderTests) => {
+                ensure!(self.test_folder.is_some(), "Review a test folder before loading.");
+                (None, true)
+            }
             Some(Trigger::Command(id)) => (Some(id), false),
             Some(Trigger::View(view)) => {
                 opening = Some(view);
@@ -321,12 +347,19 @@ impl Launch {
             None => (None, false),
         };
         // Validate and capture the exact editor input before replacing an existing host.
-        let (request, mut pending) = payload(state, request, command)?;
+        let (request, mut pending) = match &self.test_folder {
+            Some(folder) => folder.activate(state, request)?,
+            None => payload(state, request, command)?,
+        };
         if activation_only {
             pending.target = None;
         }
         state.host = Host {
-            process: Some(Process::start(state.repaint_cb.clone())?),
+            process: Some(Process::start(
+                state.repaint_cb.clone(),
+                self.test_folder.as_ref().map(|f| f.path.as_path()),
+            )?),
+            test_folder: self.test_folder,
             source: Some(self.folder),
             package_locks: self.locks,
             owner: self.owner,
@@ -497,6 +530,9 @@ impl Host {
     }
 
     fn send(&mut self, request: Value, pending: Pending) -> Result<()> {
+        if let Some(folder) = &self.test_folder {
+            folder.check_request(&request, &pending)?;
+        }
         let process = self.process.as_ref().ok_or_else(|| anyhow::anyhow!("Extension stopped"))?;
         process.send(request)?;
         self.trees.cancel_review();
@@ -542,7 +578,13 @@ pub(crate) fn poll(state: &mut VsrAppState, ctx: &egui::Context) {
     }
     review::cancel_if_stale(state);
     poll_launch(state, ctx);
-    if let Some(catalog) = state.host.process.as_ref().and_then(Process::take_changes) {
+    if let Some(catalog) = state
+        .host
+        .process
+        .as_ref()
+        .and_then(Process::take_changes)
+        .filter(|_| state.host.test_folder.is_none())
+    {
         if let Err(error) = state.host.trees.update(catalog) {
             state.host = Host::default();
             state.toast(NotificationLevel::Error, error.to_string());
@@ -573,6 +615,10 @@ pub(crate) fn poll(state: &mut VsrAppState, ctx: &egui::Context) {
             state.toast(NotificationLevel::Error, e.to_string());
         }
         Ok(mut reply) => {
+            if state.host.test_folder.is_some() {
+                reply.commands.clear();
+                reply.views = None;
+            }
             if let Some(catalog) = reply.views.take() {
                 if let Err(error) = state.host.trees.update(catalog) {
                     state.host = Host::default();
@@ -609,6 +655,14 @@ pub(crate) fn poll(state: &mut VsrAppState, ctx: &egui::Context) {
                 && pending.after_activation.is_none()
                 && state.host.trees.opening.is_none()
             {
+                if state.host.test_folder.is_some() && state.host.controllers.is_empty() {
+                    let name = state.host.owner.as_deref().unwrap_or("This extension");
+                    let message =
+                        format!("{name} did not register a test controller. Extension stopped.");
+                    state.host = Host::default();
+                    state.toast(NotificationLevel::Warning, message);
+                    return;
+                }
                 state.toast(
                     NotificationLevel::Info,
                     format!(

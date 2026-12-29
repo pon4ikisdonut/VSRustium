@@ -50,16 +50,66 @@ impl Binding {
     }
 }
 
-pub(super) fn settings(ui: &mut Ui, state: &mut VsrAppState, model: &mut Explorer) {
-    if state.remote.is_mounted() || state.folders.len() != 1 {
-        ui.weak("Extension tests require a single local workspace folder.");
+fn installed_picker(ui: &mut Ui, state: &mut VsrAppState) {
+    let packages = adapters::installed(state);
+    if packages.is_empty() {
         return;
+    }
+    let mut selected = None;
+    ui.add_enabled_ui(!adapters::busy(state), |ui| {
+        egui::ComboBox::from_id_salt(("folder-test-extensions", state.active_root()))
+            .selected_text("Installed extensions…")
+            .width(ui.available_width().min(300.))
+            .show_ui(ui, |ui| {
+                ui.weak("Test support is checked after loading.");
+                for ext in packages {
+                    if ui.selectable_label(false, &ext.id).clicked() {
+                        selected = Some(ext.clone());
+                    }
+                }
+            });
+    });
+    if let Some(ext) = selected {
+        adapters::load_installed(state, ext);
+    }
+}
+
+pub(super) fn settings(ui: &mut Ui, state: &mut VsrAppState, model: &mut Explorer) {
+    let (root, _) = match adapters::selected(state) {
+        Ok(folder) => folder,
+        Err(reason) => {
+            ui.weak(reason);
+            return;
+        }
+    };
+    let multi = state.folders.len() > 1;
+    if multi {
+        ui.strong("Test folder");
+        ui.add(egui::Label::new(crate::host::review_path(root)).wrap());
+        ui.weak("Only this folder is sent to the adapter. Switching folders stops it.");
+        installed_picker(ui, state);
     }
     let controllers = adapters::available(state);
     if controllers.is_empty() {
         ui.weak("Load a trusted CommonJS extension that registers test controllers.");
-        if ui.add_enabled(!adapters::busy(state), egui::Button::new("Load Extension…")).clicked()
-        {
+        let enabled = !adapters::busy(state);
+        if multi {
+            if let Some(package) = adapters::reload_candidate(state).map(Path::to_owned) {
+                if ui.add_enabled(enabled, egui::Button::new("Reload for This Folder…")).clicked()
+                {
+                    adapters::load(state, package);
+                    return;
+                }
+            }
+            if ui.add_enabled(enabled, egui::Button::new("Load Folder Adapter…")).clicked() {
+                if let Some(folder) = rfd::FileDialog::new()
+                    .set_title("Select unpacked Node test extension")
+                    .pick_folder()
+                {
+                    adapters::load(state, folder);
+                }
+            }
+        } else if ui.add_enabled(enabled, egui::Button::new("Load Extension…")).clicked() {
             crate::host::pick(state);
         }
         return;
@@ -181,6 +231,7 @@ fn submit(
     let mut review = Review {
         controller: controller.clone(),
         root: model.root.clone(),
+        scoped: state.folders.len() > 1,
         expected: BTreeMap::new(),
         sources: BTreeMap::new(),
         generation: None,

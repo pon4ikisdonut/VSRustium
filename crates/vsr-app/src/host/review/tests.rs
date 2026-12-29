@@ -34,7 +34,7 @@ fn request(root: &Path, state: &mut VsrAppState, ctx: &Context) {
     assert!(state.host.busy());
 }
 
-fn press(state: &mut VsrAppState, ctx: &Context, action: &str) {
+pub(crate) fn press(state: &mut VsrAppState, ctx: &Context, action: &str) {
     let screen = Rect::from_min_size(Pos2::ZERO, egui::vec2(306., 300.));
     let mut frame = |events| {
         ctx.run(RawInput { screen_rect: Some(screen), events, ..Default::default() }, |cx| {

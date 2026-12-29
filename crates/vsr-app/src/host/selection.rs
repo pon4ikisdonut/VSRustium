@@ -54,6 +54,7 @@ pub(super) fn eligible(state: &VsrAppState) -> impl Iterator<Item = &InstalledEx
 
 #[derive(Debug)]
 pub(super) enum Trigger {
+    FolderTests,
     Command(String),
     Language(Box<on_language::Document>),
     View(Box<activation::View>),
@@ -87,6 +88,10 @@ impl Selection {
             "Editor or selection changed. Try again."
         );
         match &self.trigger {
+            Trigger::FolderTests => ensure!(
+                eligible(state).any(|ext| ext == &self.extension),
+                "Test extension changed or is disabled. Refresh Extensions and choose it again."
+            ),
             Trigger::Command(command) => ensure!(
                 on_command::offers(state)
                     .iter()
@@ -101,6 +106,9 @@ impl Selection {
 
     pub(super) fn description(&self) -> String {
         let event = match &self.trigger {
+            Trigger::FolderTests => {
+                "Test Explorer will check for a registered test controller.".to_owned()
+            }
             Trigger::Language(doc) => doc.description(),
             Trigger::View(view) => view.description(self.target.as_ref()),
             Trigger::Command(command) => {

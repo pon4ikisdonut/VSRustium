@@ -132,6 +132,171 @@ impl Fixture {
         crate::host::execute(&mut self.state, id);
         self.wait();
     }
+
+    fn second_root(&mut self) -> Result<PathBuf> {
+        let base = self.root.parent().unwrap();
+        let other = base.join("second проект");
+        fs::create_dir(&other)?;
+        let source = other.join(FILE);
+        fs::copy(self.root.join(FILE), &source)?;
+        fs::write(other.join(format!("{FILE}.scoped")), "")?;
+        let workspace = base.join("both.code-workspace");
+        fs::write(&workspace, "{}")?;
+        self.state.workspace_file = Some(workspace);
+        self.state.folders.push((other.clone(), "Exercises".into()));
+        assert!(self.state.open_file(&source).is_some());
+        crate::host::poll(&mut self.state, &self.ctx);
+        poll(&mut self.state, &self.ctx);
+        Ok(other)
+    }
+
+    fn wait_review(&mut self) {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while self.state.overlay != crate::state::Overlay::ExtensionTrust {
+            assert!(adapters::busy(&self.state) && Instant::now() < deadline);
+            crate::host::poll(&mut self.state, &self.ctx);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+}
+
+#[test]
+fn multi_root_installed_picker_reviews_the_exact_package_before_loading() -> Result<()> {
+    if std::env::var("VSRUSTIUM_TEST_NODE").as_deref() != Ok("1") {
+        return Ok(());
+    }
+    let mut live = Fixture::new()?;
+    assert!(adapters::installed(&live.state).is_empty());
+    live.second_root()?;
+    let package = live.root.parent().unwrap().join("no-tests");
+    fs::create_dir(&package)?;
+    fs::write(
+        package.join("package.json"),
+        r#"{"publisher":"fixture","name":"empty","version":"1.0.0","main":"index.cjs"}"#,
+    )?;
+    fs::write(package.join("index.cjs"), "exports.activate = () => {};")?;
+    let installed =
+        crate::install::install_folder(&package, &live.state.paths.data_dir, None, None)?
+            .package
+            .unwrap();
+    live.state.refresh_extensions();
+    let choose = |live: &mut Fixture, id: &str| {
+        live.click("Installed extensions…");
+        assert!(live.state.host.owner.is_none() && !adapters::busy(&live.state));
+        live.click(id);
+        live.wait_review();
+        assert!(live.state.host.owner.is_none());
+    };
+    let approve = |live: &mut Fixture| {
+        crate::host::review::tests::press(&mut live.state, &live.ctx, "Trust and Load");
+        live.wait();
+    };
+    choose(&mut live, "fixture.math");
+    live.state.extensions.set_workspace_disabled([live.package.clone()].into());
+    approve(&mut live);
+    assert!(live.state.host.owner.is_none());
+    assert!(adapters::installed(&live.state).iter().all(|ext| ext.id != "fixture.math"));
+    live.state.refresh_extensions();
+    choose(&mut live, "fixture.empty");
+    fs::write(installed.path.join("index.cjs"), "exports.activate = () => { return 1; };")?;
+    approve(&mut live);
+    assert!(live.state.status_toast.as_ref().unwrap().message.contains("changed"));
+    assert!(live.state.host.owner.is_none());
+    choose(&mut live, "fixture.empty");
+    approve(&mut live);
+    assert!(live
+        .state
+        .status_toast
+        .as_ref()
+        .unwrap()
+        .message
+        .contains("did not register a test controller"));
+    assert!(live.state.host.owner.is_none());
+    choose(&mut live, "fixture.math");
+    approve(&mut live);
+    assert_eq!(live.state.host.owner.as_deref(), Some("fixture.math"));
+    assert_eq!(adapters::available(&live.state).len(), 1);
+    let model = live.stored.lock().unwrap();
+    assert!(!model.trusted && model.tests.is_empty());
+    Ok(())
+}
+
+#[test]
+fn multi_root_adapter_requires_fresh_approval_and_revokes_a_running_group_on_switch() -> Result<()>
+{
+    if std::env::var("VSRUSTIUM_TEST_NODE").as_deref() != Ok("1") {
+        return Ok(());
+    }
+    let mut live = Fixture::new()?;
+    let previous = adapters::available(&live.state)[0].clone();
+    let other = live.second_root()?;
+    let source = other.join(FILE);
+    // A normal extension retains the first root from activation. Its
+    // registrations can never run as a scoped adapter in the second root.
+    adapters::approve_fixture(&mut live.state, &live.package)?;
+    live.wait();
+    assert!(adapters::available(&live.state).is_empty());
+    assert!(adapters::reload_candidate(&live.state).is_some());
+    for button in ["Cancel", "Trust and Load"] {
+        live.click("Reload for This Folder…");
+        live.wait_review();
+        crate::host::review::tests::press(&mut live.state, &live.ctx, button);
+        live.wait();
+        if button == "Cancel" {
+            assert!(adapters::available(&live.state).is_empty());
+            assert!(!live.state.host.commands.is_empty());
+        }
+    }
+    assert!(live.state.host.commands.is_empty());
+    let controller = adapters::available(&live.state)[0].clone();
+    assert!(!adapters::current(&live.state, &previous));
+    live.click("Choose a controller");
+    live.click("Fixture · fixture.math");
+    live.click("Discover");
+    assert!(!adapters::busy(&live.state));
+    live.click(TRUST);
+    for (flag, expected) in
+        [("missing", "missing its file"), ("escape", "outside the approved folder")]
+    {
+        let marker = other.join(format!("{FILE}.{flag}"));
+        fs::write(&marker, "")?;
+        live.click("Discover");
+        live.wait();
+        fs::remove_file(marker)?;
+        let model = live.stored.lock().unwrap();
+        assert!(model.tests.is_empty() && model.output.contains(expected), "{}", model.output);
+    }
+    live.click("Discover");
+    live.wait();
+    {
+        let model = live.stored.lock().unwrap();
+        assert_eq!(model.tests.len(), 5, "{}", model.output);
+        assert!(model.tests.values().all(|c| c.source.as_ref().unwrap().path == source));
+    }
+    fs::write(other.join(format!("{FILE}.stream")), "")?;
+    live.click("Run · Check");
+    live.click("Suite · math");
+    live.click("Arithmetic (3)");
+    let plan = coverage::Selection::capture(&live.stored.lock().unwrap(), &live.state)
+        .map_err(anyhow::Error::msg)?;
+    live.click("Run All");
+    live.preview(["Passed", "Running", "Queued"]);
+    assert!(live.state.open_file(&live.root.join(FILE)).is_some());
+    assert!(!adapters::current(&live.state, &controller));
+    assert!(!plan.current(&live.stored.lock().unwrap(), &live.state));
+    crate::host::poll(&mut live.state, &live.ctx);
+    poll(&mut live.state, &live.ctx);
+    // Returning before the cancellation reply cannot reuse either the
+    // approval or the matching controller IDs of the previous process.
+    assert!(live.state.open_file(&source).is_some());
+    assert!(!adapters::current(&live.state, &controller));
+    live.wait();
+    let model = live.stored.lock().unwrap();
+    assert!(adapters::available(&live.state).is_empty() && live.state.host.owner.is_none());
+    assert!(model.live.is_none() && model.pending.is_none() && !model.trusted);
+    assert!(model.tests.is_empty() && model.output.is_empty() && model.history.is_empty());
+    assert!(live.state.workspace_diagnostics.is_empty());
+    Ok(())
 }
 
 #[test]

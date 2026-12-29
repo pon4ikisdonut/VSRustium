@@ -226,6 +226,7 @@ function observe(doc, call) {
   }
 }
 async function handle(request, token) {
+  verifyTestFolder(request);
   const roots = request.folders?.length ? request.folders :
     request.root ? [[request.root, path.basename(request.root)]] : undefined;
   const call = {

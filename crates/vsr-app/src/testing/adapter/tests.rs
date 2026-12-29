@@ -8,6 +8,7 @@ use std::fs;
 fn review(root: &Path) -> Review {
     Review {
         root: root.to_owned(),
+        scoped: false,
         controller: Arc::new(
             serde_json::from_value(json!({
                 "id":"math", "label":"Arithmetic", "serial":1,
@@ -87,6 +88,11 @@ fn registration_limits_duplicates_and_unsafe_sources_are_rejected() -> Result<()
     let discover = |rows: Value| validate(review(&root), json!({"generation":2, "items":rows}));
     let report = discover(json!([good]))?;
     assert_eq!(report.tests.len(), 1);
+    let mut scoped = review(&root);
+    scoped.scoped = true;
+    let mut missing = good.clone();
+    missing["source"] = Value::Null;
+    assert!(validate(scoped, json!({"generation":2,"items":[missing]})).is_err());
     assert!(discover(json!([good, good])).is_err());
     assert!(discover(json!(vec![good.clone(); 2049])).is_err());
     for (key, bad) in [

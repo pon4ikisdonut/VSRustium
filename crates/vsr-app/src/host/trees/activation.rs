@@ -147,7 +147,7 @@ impl fmt::Debug for View {
     }
 }
 
-fn identity(path: &Path) -> Result<(u64, u64)> {
+pub(in crate::host) fn identity(path: &Path) -> Result<(u64, u64)> {
     let meta = path.symlink_metadata()?;
     ensure!(
         meta.is_dir() && node_path(&path.canonicalize()?)? == node_path(path)?,

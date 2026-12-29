@@ -51,7 +51,7 @@ pub(super) fn open(state: &mut VsrAppState, launch: Launch) -> Result<()> {
     let mut description = launch.description(state);
     if let Some(selection) = &launch.selection {
         selection.check_current(state)?;
-    } else {
+    } else if launch.test_folder.is_none() {
         let editor = match state.active_doc() {
             None => "No active text editor".to_owned(),
             Some(doc) => doc.path.as_deref().map_or_else(|| "Untitled".to_owned(), review_path),
@@ -106,6 +106,10 @@ impl Dialog {
             }
             Some(Trigger::Command(_)) => ("Run extension command?", "Trust and Run Command"),
             Some(Trigger::View(_)) => ("Open extension tree view?", "Trust and Open View"),
+            None if self.launch.test_folder.is_some() => {
+                ("Load folder test adapter?", "Trust and Load")
+            }
+            Some(Trigger::FolderTests) => ("Load extension for folder tests?", "Trust and Load"),
             None => ("Run local extension?", "Trust and Run"),
         };
         let response = Modal::new(Id::new("extension-host-review")).show(ctx, |ui| {
@@ -163,4 +167,4 @@ pub(crate) fn show(state: &mut VsrAppState, ctx: &Context) {
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

@@ -10,6 +10,7 @@ use std::sync::Arc;
 
 pub(super) struct Review {
     pub root: PathBuf,
+    pub scoped: bool,
     pub controller: Arc<Controller>,
     pub expected: BTreeMap<TestId, Option<Source>>,
     pub sources: BTreeMap<PathBuf, String>,
@@ -89,6 +90,10 @@ impl Review {
             };
             labels.insert(0, self.controller.label.clone());
             case.adapter_labels = Some(labels.into());
+            ensure!(
+                !self.scoped || case.source.is_some(),
+                "Folder tests need a local test source."
+            );
             if let Some(source) = &mut case.source {
                 let digest = sources.check(source)?;
                 checked.insert(source.path.strip_prefix(&self.root)?.to_owned(), digest.to_owned());
