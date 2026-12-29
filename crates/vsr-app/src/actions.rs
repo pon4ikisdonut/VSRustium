@@ -386,10 +386,11 @@ pub fn execute_command(state: &mut VsrAppState, ctx: &Context, command_id: &str)
         | "editor.action.smartSelect.expand"
         | "editor.action.smartSelect.shrink"
         | "editor.fold"
-        | "editor.unfold"
-        | "editor.foldAll"
-        | "editor.unfoldAll" => {
+        | "editor.unfold" => {
             crate::ui::code_editor::commands::request(state, ctx, command_id);
+        }
+        id if crate::ui::code_editor::commands::is_fold_chord(id) => {
+            crate::ui::code_editor::commands::request(state, ctx, id);
         }
         "editor.action.selectLine" => {
             if let Some(doc) = state.active_doc_mut() {

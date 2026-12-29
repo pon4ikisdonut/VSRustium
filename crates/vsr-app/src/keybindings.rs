@@ -82,13 +82,19 @@ pub(crate) fn hint(
     let rules = matcher.rules();
     let mut best = None;
     for (i, rule) in rules.iter().enumerate().rev().filter(|(_, r)| r.command.as_str() == id) {
-        // A later matching rule wins. A shorter active chord also consumes
-        // the first key before a longer sequence can finish.
+        // A later exact match wins. For overlapping sequences, mirror
+        // dispatch's priority for longer bindings over folding defaults.
         if rules.iter().enumerate().any(|(j, r)| {
-            let masks = r.when.is_none() || r.when == rule.when;
-            masks
-                && ((i < j && rule.chords == r.chords)
-                    || (r.chords.len() < rule.chords.len() && rule.chords.starts_with(&r.chords)))
+            if r.when.is_some() && r.when != rule.when {
+                return false;
+            }
+            if rule.chords == r.chords {
+                return i < j;
+            }
+            if rule.chords.starts_with(&r.chords) {
+                return !crate::app::prefers_longer_chord(r.command.as_str());
+            }
+            r.chords.starts_with(&rule.chords) && crate::app::prefers_longer_chord(id)
         }) {
             continue;
         }
@@ -98,8 +104,8 @@ pub(crate) fn hint(
         }
         // The shared Ctrl+K prefix also handles Cmd+K on macOS. Advertise
         // that native spelling without changing user-defined shortcuts.
-        if cfg!(target_os = "macos") && id == crate::app::zen::TOGGLE {
-            return Some("Cmd+K Z".into());
+        if cfg!(target_os = "macos") && crate::app::prefers_longer_chord(id) {
+            return short_hint(text.replace("Ctrl+", "Cmd+"));
         }
         if text.eq_ignore_ascii_case(printed) {
             return short_hint(text);

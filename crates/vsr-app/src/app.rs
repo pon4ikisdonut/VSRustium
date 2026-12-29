@@ -353,6 +353,12 @@ enum Dispatch {
     Prefix(Vec<KeyEventSpec>),
 }
 
+/// These defaults must not preempt longer user bindings. The menu and
+/// palette also consult this rule before advertising the shorter binding.
+pub(crate) fn prefers_longer_chord(command: &str) -> bool {
+    command == zen::TOGGLE || crate::ui::code_editor::commands::is_fold_chord(command)
+}
+
 /// Finds an exact binding or an active prefix for the current chord candidates.
 ///
 /// A pending prefix is tried first. If it cannot be completed, the current chord is
@@ -366,8 +372,7 @@ fn find_dispatch(
     for candidate in candidates {
         let sequence = chord_sequence(pending, candidate);
         if let Some(command) = matched_command(matcher, &sequence, context) {
-            if matches!(command.as_str(), "editor.foldAll" | "editor.unfoldAll" | zen::TOGGLE)
-                && matcher.has_prefix_with_context(&sequence, context)
+            if prefers_longer_chord(&command) && matcher.has_prefix_with_context(&sequence, context)
             {
                 return Some(Dispatch::Prefix(sequence));
             }

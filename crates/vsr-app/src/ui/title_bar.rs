@@ -164,7 +164,21 @@ const MENUS: &[(&str, Key, &[Item])] = &[
                 &[
                     Command("Fold", "editor.fold", "Ctrl+Shift+["),
                     Command("Unfold", "editor.unfold", "Ctrl+Shift+]"),
+                    Command("Fold Recursively", "editor.foldRecursively", "Ctrl+K Ctrl+["),
+                    Command("Unfold Recursively", "editor.unfoldRecursively", "Ctrl+K Ctrl+]"),
                     Separator,
+                    Submenu(
+                        "Fold Level",
+                        &[
+                            Command("Fold Level 1", "editor.foldLevel1", "Ctrl+K Ctrl+1"),
+                            Command("Fold Level 2", "editor.foldLevel2", "Ctrl+K Ctrl+2"),
+                            Command("Fold Level 3", "editor.foldLevel3", "Ctrl+K Ctrl+3"),
+                            Command("Fold Level 4", "editor.foldLevel4", "Ctrl+K Ctrl+4"),
+                            Command("Fold Level 5", "editor.foldLevel5", "Ctrl+K Ctrl+5"),
+                            Command("Fold Level 6", "editor.foldLevel6", "Ctrl+K Ctrl+6"),
+                            Command("Fold Level 7", "editor.foldLevel7", "Ctrl+K Ctrl+7"),
+                        ],
+                    ),
                     Command("Fold All", "editor.foldAll", "Ctrl+K Ctrl+0"),
                     Command("Unfold All", "editor.unfoldAll", "Ctrl+K Ctrl+J"),
                 ],
@@ -766,12 +780,13 @@ fn show_items(ui: &mut Ui, state: &VsrAppState, items: &[Item], pending: &mut Pe
                     | "workbench.action.debug.stepOver"
                     | "workbench.action.debug.stepInto"
                     | "workbench.action.debug.stepOut" => paused,
+                    id if super::code_editor::commands::is_fold_chord(id) => state
+                        .active_doc()
+                        .is_some_and(|doc| id == "editor.unfoldAll" || doc.cursors.len() == 1),
                     "workbench.action.files.save"
                     | "workbench.action.files.saveAs"
                     | "editor.fold"
                     | "editor.unfold"
-                    | "editor.foldAll"
-                    | "editor.unfoldAll"
                     | "editor.action.showCodeLenses"
                     | "editor.action.marker.nextInFiles"
                     | "editor.action.marker.prevInFiles"

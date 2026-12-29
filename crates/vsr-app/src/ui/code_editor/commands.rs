@@ -19,8 +19,29 @@ pub(super) enum Action {
     Bracket(bool),
     Fold,
     Unfold,
+    FoldRecursively,
+    UnfoldRecursively,
+    FoldLevel(usize),
     FoldAll,
     UnfoldAll,
+}
+
+// Multi-stroke folding defaults may also be prefixes of a user's longer binding.
+fn fold_chord(id: &str) -> Option<Action> {
+    match id {
+        "editor.foldAll" => Some(Action::FoldAll),
+        "editor.unfoldAll" => Some(Action::UnfoldAll),
+        "editor.foldRecursively" => Some(Action::FoldRecursively),
+        "editor.unfoldRecursively" => Some(Action::UnfoldRecursively),
+        _ => match id.strip_prefix("editor.foldLevel")?.as_bytes() {
+            [level @ b'1'..=b'7'] => Some(Action::FoldLevel(usize::from(*level - b'0'))),
+            _ => None,
+        },
+    }
+}
+
+pub(crate) fn is_fold_chord(id: &str) -> bool {
+    fold_chord(id).is_some()
 }
 
 const WAITING: &str = "Finding folding ranges…";
@@ -39,7 +60,12 @@ fn slot() -> Id {
 }
 
 pub(crate) fn request(state: &mut VsrAppState, ctx: &Context, id: &str) {
-    let Some(doc) = state.active_doc() else { return };
+    let Some(doc) = state.active_doc() else {
+        if is_fold_chord(id) {
+            state.toast(NotificationLevel::Info, "Open a text editor to fold or unfold blocks.");
+        }
+        return;
+    };
     let action = match id {
         "editor.action.smartSelect.expand" => return smart_select::change(state, ctx, true),
         "editor.action.smartSelect.shrink" => return smart_select::change(state, ctx, false),
@@ -47,9 +73,10 @@ pub(crate) fn request(state: &mut VsrAppState, ctx: &Context, id: &str) {
         "editor.action.selectToBracket" => Action::Bracket(true),
         "editor.fold" => Action::Fold,
         "editor.unfold" => Action::Unfold,
-        "editor.foldAll" => Action::FoldAll,
-        "editor.unfoldAll" => Action::UnfoldAll,
-        _ => return,
+        _ => {
+            let Some(action) = fold_chord(id) else { return };
+            action
+        }
     };
     if doc.cursors.len() != 1 && action != Action::UnfoldAll {
         if !matches!(action, Action::Bracket(_)) {
@@ -175,12 +202,20 @@ fn pending_large_fold_waits_for_the_painted_ranges_and_rejects_stale_results() -
             egui::CentralPanel::default().show(ctx, |ui| apply(state, ui, pane, 0, true, 30));
         });
     };
-    for edit in [true, false] {
+    for (command, edit) in [
+        ("editor.fold", true),
+        ("editor.foldRecursively", true),
+        ("editor.foldRecursively", false),
+        ("editor.fold", false),
+    ] {
+        let doc = state.active_doc_mut().unwrap();
+        doc.folded_lines.clear();
+        doc.set_cursor_position(vsr_core::Position::new(1, 0));
         // Simulate the worker writing to the same cache used by the gutter.
         let key = Id::new(version(state.active_doc().unwrap()));
         let pending = Arc::new(OnceLock::new());
         ctx.data_mut(|d| d.insert_temp(pane.with("folds"), (key, pending.clone())));
-        request(&mut state, &ctx, "editor.fold");
+        request(&mut state, &ctx, command);
         paint(&mut state);
         assert_eq!(state.status_toast.as_ref().unwrap().message, WAITING);
         let doc = state.active_doc_mut().unwrap();

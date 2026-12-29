@@ -25,6 +25,126 @@ fn folded(app: &VsrApp) -> Vec<usize> {
     app.state.active_doc().unwrap().folded_lines.iter().copied().collect()
 }
 
+fn palette(app: &mut VsrApp, ctx: &Context, name: &str) {
+    run_batch(
+        app,
+        ctx,
+        vec![
+            key_event(Key::F1, true),
+            Event::Text(name.into()),
+            key_event(Key::Enter, true),
+            key_event(Key::Enter, false),
+        ],
+    );
+    assert_eq!(app.state.overlay, Overlay::None);
+}
+
+#[test]
+fn recursive_chords_preserve_children_siblings_and_the_previous_undo() -> anyhow::Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let (mut app, ctx) = editor(tmp.path())?;
+    let doc = app.state.active_doc_mut().unwrap();
+    doc.insert_text("草");
+    let draft = doc.buffer.text();
+    let version = doc.version;
+    doc.set_cursor_position(Position::new(4, 3));
+    doc.folded_lines.insert(6);
+    run_batch(&mut app, &ctx, vec![shortcut(Key::K), shortcut(Key::OpenBracket)]);
+    assert_eq!(folded(&app), [0, 1, 6]);
+    assert_eq!(app.state.active_doc().unwrap().cursor_position(), Position::zero());
+    run_batch(&mut app, &ctx, vec![key(Key::CloseBracket, None)]);
+    assert_eq!(folded(&app), [1, 6]);
+    // The parent is open. Recursive unfold must still reach the folded child.
+    run_batch(&mut app, &ctx, vec![shortcut(Key::K), shortcut(Key::CloseBracket)]);
+    assert_eq!(folded(&app), [6]);
+    palette(&mut app, &ctx, "Fold Recursively");
+    assert_eq!(folded(&app), [0, 1, 6]);
+    palette(&mut app, &ctx, "Unfold Recursively");
+    assert_eq!(folded(&app), [6]);
+    let doc = app.state.active_doc_mut().unwrap();
+    assert_eq!(doc.version, version);
+    assert_eq!(doc.buffer.text(), draft);
+    assert!(doc.is_dirty() && doc.undo());
+    assert_eq!(doc.buffer.text(), TEXT);
+    assert_eq!(doc.cursor_position(), Position::new(2, 5));
+    assert!(!doc.history.can_undo());
+    Ok(())
+}
+
+#[test]
+fn fold_levels_use_exact_depth_and_keep_the_current_block_open() -> anyhow::Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let (mut app, ctx) = editor(tmp.path())?;
+    let doc = app.state.active_doc_mut().unwrap();
+    let source = format!("here\r\n{}value\r\n{}", "{\r\n".repeat(7), "}\r\n".repeat(7));
+    *doc = EditorDocument::from_text(doc.id, None, LanguageId::Rust, &source);
+    for (i, digit) in [Key::Num1, Key::Num2, Key::Num3, Key::Num4, Key::Num5, Key::Num6, Key::Num7]
+        .into_iter()
+        .enumerate()
+    {
+        run_batch(&mut app, &ctx, vec![shortcut(Key::K), shortcut(digit)]);
+        assert_eq!(folded(&app), [i + 1]);
+        run_batch(&mut app, &ctx, vec![shortcut(Key::K), shortcut(Key::J)]);
+    }
+    let doc = app.state.active_doc_mut().unwrap();
+    assert_eq!(doc.cursor_position(), Position::zero());
+    assert_eq!(doc.buffer.text(), source);
+    assert!(!doc.history.can_undo());
+    doc.set_cursor_position(Position::new(2, 0));
+    palette(&mut app, &ctx, "Fold Level 2");
+    assert!(folded(&app).is_empty());
+    palette(&mut app, &ctx, "Fold Level 3");
+    assert_eq!(folded(&app), [3]);
+    palette(&mut app, &ctx, "Fold Level 7");
+    assert_eq!(folded(&app), [3, 7]);
+    assert_eq!(app.state.active_doc().unwrap().cursor_position(), Position::new(2, 0));
+    Ok(())
+}
+
+#[test]
+fn recursive_and_level_chords_respect_user_bindings_and_multiple_carets() -> anyhow::Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let (mut app, ctx) = editor(tmp.path())?;
+    let mut mac = vec![shortcut(Key::K), shortcut(Key::OpenBracket)];
+    for event in &mut mac {
+        if let Event::Key { modifiers, .. } = event {
+            modifiers.mac_cmd = true;
+            modifiers.ctrl = false;
+        }
+    }
+    run_batch(&mut app, &ctx, mac);
+    assert_eq!(folded(&app), [1]);
+    run_batch(&mut app, &ctx, vec![shortcut(Key::K), shortcut(Key::J)]);
+    app.state.active_doc_mut().unwrap().set_cursor_position(Position::new(2, 5));
+    app.state.keybindings.extend_from_jsonc(
+        r#"[
+        {"key":"ctrl+k ctrl+[","command":"-editor.foldRecursively"},
+        {"key":"ctrl+k ctrl+1","command":"editor.foldRecursively"},
+        {"key":"ctrl+k ctrl+2 ctrl+g","command":"editor.unfoldRecursively","when":"editorTextFocus"}
+    ]"#,
+    )?;
+    let hint = |id| crate::keybindings::hint(&app.state.keybindings, id, "");
+    assert_eq!(hint("editor.foldLevel1"), None);
+    assert_eq!(hint("editor.foldLevel2"), None);
+    assert_eq!(hint("editor.foldRecursively").as_deref(), Some("Ctrl+K Ctrl+1"));
+    assert_eq!(hint("editor.unfoldRecursively").as_deref(), Some("Ctrl+K Ctrl+2 Ctrl+G"));
+    run_batch(&mut app, &ctx, vec![shortcut(Key::K), shortcut(Key::OpenBracket)]);
+    assert!(folded(&app).is_empty());
+    run_batch(&mut app, &ctx, vec![shortcut(Key::K), shortcut(Key::Num1)]);
+    assert_eq!(folded(&app), [1]);
+    run_batch(&mut app, &ctx, vec![shortcut(Key::K), shortcut(Key::Num2), shortcut(Key::G)]);
+    assert!(folded(&app).is_empty());
+    assert!(!app.state.split_editor);
+    assert_eq!(app.state.overlay, Overlay::None);
+    let doc = app.state.active_doc_mut().unwrap();
+    doc.add_cursor_char(0);
+    let cursors = doc.cursors.clone();
+    run_batch(&mut app, &ctx, vec![shortcut(Key::K), shortcut(Key::Num1)]);
+    assert!(folded(&app).is_empty());
+    assert_eq!(app.state.active_doc().unwrap().cursors, cursors);
+    Ok(())
+}
+
 #[test]
 fn nested_folds_use_real_shifted_keys_and_ctrl_k_without_edits() -> anyhow::Result<()> {
     let tmp = tempfile::tempdir()?;
@@ -68,17 +188,7 @@ fn palette_preserves_selection_and_only_folds_the_active_split_editor() -> anyho
     doc.set_selection(Position::new(2, 6), Position::new(2, 2));
     let selection = doc.primary_cursor();
     for (name, expected) in [("Fold All", vec![6]), ("Unfold All", vec![])] {
-        run_batch(
-            &mut app,
-            &ctx,
-            vec![
-                key_event(Key::F1, true),
-                Event::Text(name.into()),
-                key_event(Key::Enter, true),
-                key_event(Key::Enter, false),
-            ],
-        );
-        assert_eq!(app.state.overlay, Overlay::None);
+        palette(&mut app, &ctx, name);
         assert_eq!(folded(&app), expected);
         assert_eq!(app.state.active_doc().unwrap().primary_cursor(), selection);
         assert_eq!(app.state.split_tabs(), Some([left, right]));
