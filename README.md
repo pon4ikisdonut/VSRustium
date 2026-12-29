@@ -139,6 +139,10 @@ Select one line of text in the editor and press `Ctrl+Shift+F`. VSRustium uses u
 
 `Ctrl+Shift+H` opens **Replace in Files**. If the search is empty, type the query first. Otherwise you can type the replacement immediately. Changing the query discards an old preview and keeps the filters and replacement text. Review the new preview before applying it.
 
+To narrow a search, right-click a local folder in Explorer and choose **Find in Folder…**. The palette uses the selected Explorer folder or the active file’s parent. Check the root number and path above the query, especially when two folders have the same name. `Ctrl+Shift+H` keeps this scope. The include and exclude patterns still use paths relative to the workspace root. Choose **×** beside the path to search all roots again.
+
+![Replace preview limited to src in the second of two folders named Same](docs/find-in-folder.png)
+
 #### Copy a whole line
 
 With one cursor and no selection, press `Ctrl+C` or `Ctrl+X`. Paste in the same window with no selection to insert the line above the current one. The editor keeps the cursor column and uses the destination line ending. Switching away from the window or copying other text ends this special paste behavior. To disable it, turn off **Editor: Empty Selection Clipboard** in User settings.
@@ -156,6 +160,14 @@ Choose **File → Compare Active File with Saved** on a modified local text file
 If another program changes the file, the warning above the editor offers **Compare** for an eligible draft. **Dismiss** leaves the next save check in place. **Overwrite anyway** permits the next save, including Auto Save, to replace that disk revision. If it changes again, you will need to review the newer version. A clean file can be reloaded.
 
 ![A draft compared with the disk version after another program changed a UTF-8 file](docs/compare-saved.png)
+
+#### Compare the editor with a local branch
+
+Select the file’s repository in Source Control. Open a file and run **Git: Compare Active File with Branch…** from the palette. Type part of the branch name, check the commit ID and press Enter. The comparison includes unsaved edits. Use `F7` or `Shift+F7` to navigate and **Branches…** to choose another snapshot. Esc returns to the editor. Your branch, staged changes and working files stay in place.
+
+This view reads a regular file at the same path in a local commit. It uses Git’s stored bytes, so line endings may differ from a checked-out copy. Each side must be UTF-8 and at most 1 MiB. The picker supports up to 1,024 local branches.
+
+![A draft on wip compared with the stored Orbit and Duration lines on topic/stable](docs/compare-branch.png)
 
 Each side accepts UTF-8 with or without a BOM, up to 1 MiB, 20,000 lines and 4 KiB per line. Large differences can appear as a single block with a warning.
 
@@ -271,7 +283,9 @@ Use one to six patterns. Capture the file, line and message once each across the
 
 Select **Extensions → More Actions → Review Workspace Recommendations** or enter `@recommended:workspace` in the Extensions search box. Expand **CONFLICTS** and select an extension ID to see which workspace file or folders requested it and which excluded it. Hover over a path to read it in full. An exclusion takes priority. The review uses local files only.
 
-A trusted Node command can ask you to choose one item with `vscode.window.showQuickPick`. Check the extension and command at the top. Filter the list, use the arrow keys and press Enter, or click a row. **Cancel** or Escape returns no selection. **Stop Extension** ends the host. This subset accepts arrays of strings or labeled objects with descriptions and details. It supports up to 128 choices, four prompts per command and five minutes per visible prompt.
+A trusted Node command can offer a list with `vscode.window.showQuickPick`. Check the extension and command at the top. Filter the list, use the arrow keys and press Enter, or click a row. **Cancel** or Escape returns no selection. **Stop Extension** ends the host. This subset accepts arrays of strings or labeled objects with descriptions and details. It supports up to 128 choices, four prompts per command and five minutes per visible prompt.
+
+When `canPickMany` is enabled, check rows with the mouse or use the arrow keys and `Ctrl+Space`. Some rows may already be checked. The filter keeps those choices and shows how many are hidden. **OK** or Enter returns all checked items in list order, including hidden ones. Confirming with no checks returns an empty list. Escape cancels the command’s pending edits.
 
 The same trusted command can ask for plain text with `vscode.window.showInputBox`. Check the package and command before sending. Press Enter or **Send** to return the exact text, including spaces or an empty string. Escape cancels the prompt and blocks editor changes from that command. Input is visible, limited to 256 characters and unsuitable for secrets. Passwords and validation callbacks are unsupported. The four-prompt limit includes lists, text boxes and message actions.
 

@@ -67,6 +67,7 @@ The goal is a fast native Rust editor for everyday use with familiar VS Code wor
 | Multi-root | [x] Per-root Git discovery, source control selector and settings | Two repositories with different remotes and formatting rules. Stage in the second without modifying the first. |
 | Multi-root | [x] Folder-qualified tasks and launch configurations, workspace edits and LSP reconnection | Save, rename and reopen named roots. Preserve unrelated JSONC settings and check stale launch previews. |
 | Multi-root | [x] Keep surviving folder objects and refuse stale workspace saves | Edit a folder label, remove a sibling and save elsewhere. Check comments, extra fields and both open and external edits. |
+| Multi-root | [x] Limit search and replacement to an Explorer folder | Use identical root names and paths. Keep the scope through replacement, check ignored ancestors and invalidate the selection when a root disappears. |
 | Multi-root | [x] Folder-specific file exclusions | Check directory pruning, explicit false values, Quick Open, replacement previews and filter changes. |
 | Multi-root | [x] Conditional sibling exclusions | Match the same folder entry in Explorer, Quick Open, search and preview. Refuse newly hidden targets when applying a preview. |
 | Multi-root | [x] Route single-folder language servers | Resolve different local headers of the same name in separate roots and restart one server with an unsaved buffer. |
@@ -102,6 +103,7 @@ The goal is a fast native Rust editor for everyday use with familiar VS Code wor
 | Extensions | [x] Explicit and implicit `onView` activation | Open a managed extension tree without an item command. Check cancellation, ambiguous IDs, missing providers and changed packages. |
 | Extensions | [x] Review a literal `workspaceContains` match in a single folder | Activate an installed package only after review. Replace the matched file, a parent or the package between preview and confirmation and require a fresh review. |
 | Extensions | [ ] More activation events, multiple hosts and more APIs | Run a documented fixture set with independent activation, crash recovery and explicit trust. |
+| Extensions | [x] Check multiple Quick Pick rows in a reviewed Node command | Preserve hidden checks while filtering and distinguish an empty list from cancellation. Validate object identity for duplicate labels. |
 | Extensions | [x] Native single-choice input during a reviewed Node command | Filter duplicate labels, preserve the original choice object, cancel and change the editor while waiting. |
 | Extensions | [x] Review conflicting workspace recommendations | Compare two folders and the workspace file. Show both sources, keep exclusions out of installation actions and avoid network requests on review. |
 | Containers | [x] Verified Docker lifecycle and container tasks | Exercise shell, task, test selection, stop, start, reconnect and rebuild with a disposable project. |
@@ -184,6 +186,7 @@ The goal is a fast native Rust editor for everyday use with familiar VS Code wor
 - [x] **Git** — overlap a watcher status read with a reviewed hunk write, switch repositories and verify both staged and unrelated paths in the late reply.
 - [x] **Editor** — switch recent tabs with Ctrl+Tab, disambiguate identical names across roots and cancel the preview without a focus-change save.
 - [x] **Editor** — add or remove a line-comment layer on mixed selections. Preserve Copy outside the chord, CRLF and Undo.
+- [x] **Git** — compare the active text with a local branch without switching branches. Preserve unsaved changes, Undo and the index. Check changed refs and a different selected repository.
 - [x] **Editor** — compare an unsaved file against its current disk copy. Protect the draft during comparison. Test external changes, narrow conflict actions and a new revision between pointer press and release.
 - [x] **Terminals** — search retained output across soft wraps. Check deep history, case, wide cells, resize, a shell command after Escape and full-screen terminal programs.
 - [x] **Notebooks** — run two kernels concurrently and verify independent in-memory histories, counters and variables.

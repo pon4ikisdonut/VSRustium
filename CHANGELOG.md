@@ -33,6 +33,8 @@ The [20-workflow estimate](docs/PARITY.md) remains **67.5%**. The changes below 
 - Enter plain text in a trusted Node extension command. Lists and text inputs share a limit of four prompts per command.
 - Check a signed package against the local Windows, glibc or macOS version with `--verify-update-host`. The project still needs a reviewed signing key before any package can pass verification.
 
+- Search and replace inside one Explorer folder. Check the displayed root and path, then clear the scope to search the workspace again.
+- Compare the active editor, including a draft, with the same path on a local Git branch. Moving between changes keeps the controls in place.
 - Compare a local draft with the saved file. Navigate changes with `F7` and `Shift+F7` or refresh the disk snapshot. The warning for an external change now wraps actions in narrow panes and offers the same comparison.
 - Search the active terminal's screen and scrollback. Enter and Shift+Enter navigate across wrapped lines. The terminal parser now supports scrolling more than one screen into history in debug builds.
 - Run the discovered unittest method or pytest function under the cursor. A parameterized function runs all its discovered cases.
@@ -41,7 +43,7 @@ The [20-workflow estimate](docs/PARITY.md) remains **67.5%**. The changes below 
 - Hold `Ctrl+Tab` to choose a recent editor. Reverse with Shift and cancel with Escape. The picker shows unsaved changes and workspace folder labels.
 - Run the discovered unittest, pytest or node:test cases in the current saved file, including tests hidden by the view filter.
 - Parse multiline diagnostics from local tasks. A repeated final pattern can report multiple problems under one filename.
-- Review conflicting extension recommendations from a workspace and its folders. Approved Node commands can now present native single-choice lists through `showQuickPick`.
+- Review conflicting extension recommendations from a workspace and its folders. Approved Node commands can now present native single- and multiple-choice lists through `showQuickPick`.
 - Inspect published ports for the selected local Docker container. Copy a loopback address after checking that the endpoint and bindings still match.
 - Stage or unstage a group of changes from the inline or side-by-side Git diff. Both open comparisons update without rewriting the file.
 - Press `Ctrl+K V` to preview unsaved Markdown beside the editor. On narrow windows the live preview moves below the text.
