@@ -34,7 +34,27 @@ fn save_as_uses_profile_rules_outside_the_destination_workspace() -> anyhow::Res
     let contents = "\u{feff}строка   \r\ntext  ";
     fs::write(&original, contents)?;
     let id = state.open_file(&original).unwrap();
+    state.completion_popup.open = true;
+    state.completion_popup.path = Some(original.clone());
+    state.hover_popup = Some(crate::state::HoverPopupState {
+        path: original.clone(),
+        pos: Default::default(),
+        text: "old".into(),
+    });
+    state.pending_lsp_requests.insert(
+        7,
+        crate::state::PendingLspRequest {
+            request_id: 7,
+            kind: crate::state::LspRequestKind::DocumentSymbol,
+            path: inside.clone(),
+            document_version: 0,
+            expected_versions: state.open_document_versions(),
+            new_name: None,
+        },
+    );
     assert!(state.save_tab_as(id, outside.clone()));
+    assert!(!state.completion_popup.open && state.hover_popup.is_none());
+    assert!(state.pending_lsp_requests.is_empty());
     assert_eq!(fs::read_to_string(&outside)?, "\u{feff}строка\r\ntext");
     assert_eq!(fs::read_to_string(&original)?, contents);
 

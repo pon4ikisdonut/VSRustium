@@ -630,11 +630,11 @@ fn show_references_picker(state: &mut VsrAppState, ctx: &Context) {
                 for (idx, loc) in picker.locations.iter().enumerate() {
                     let selected = idx == selected_idx;
                     let file_name = uri_display_name(&loc.uri);
-                    let label = format!("{}:{}", file_name, loc.range.start.line + 1);
+                    let label = format!("{}:{}", file_name, loc.range.start.line.saturating_add(1));
                     let detail = format!(
                         "  line {}, col {}",
-                        loc.range.start.line + 1,
-                        loc.range.start.character + 1
+                        loc.range.start.line.saturating_add(1),
+                        loc.range.start.character.saturating_add(1)
                     );
                     let row = ui.horizontal(|ui| {
                         let resp = ui.selectable_label(
@@ -673,10 +673,19 @@ fn flatten_symbols<'a>(
     depth: usize,
     out: &mut Vec<(usize, &'a vsr_lsp::LspDocumentSymbol)>,
 ) {
-    for symbol in symbols {
-        out.push((depth, symbol));
-        if !symbol.children.is_empty() {
-            flatten_symbols(&symbol.children, depth + 1, out);
+    // Keep both traversal memory and the picker size independent of server input.
+    let mut stack = vec![symbols.iter()];
+    while let Some(level) = stack.last_mut() {
+        let Some(symbol) = level.next() else {
+            stack.pop();
+            continue;
+        };
+        if out.len() >= 10_000 {
+            break;
+        }
+        out.push((depth.saturating_add(stack.len() - 1), symbol));
+        if stack.len() < 64 && !symbol.children.is_empty() {
+            stack.push(symbol.children.iter());
         }
     }
 }
@@ -819,7 +828,7 @@ fn show_rename_picker(state: &mut VsrAppState, ctx: &Context) {
                                 ui.label(
                                     RichText::new(format!(
                                         "    line {}: replace '{}' with '{}'",
-                                        edit_item.range.start.line + 1,
+                                        edit_item.range.start.line.saturating_add(1),
                                         old_text,
                                         edit_item.new_text
                                     ))
@@ -1092,6 +1101,15 @@ mod tests {
         assert_eq!(flat[0].1.name, "parent_fn");
         assert_eq!(flat[1].0, 1); // depth 1
         assert_eq!(flat[1].1.name, "child_fn");
+        let mut deep = tree[0].clone();
+        for _ in 0..80 {
+            deep = LspDocumentSymbol { children: vec![deep], ..tree[0].clone() };
+        }
+        let nested = [deep];
+        let mut limited = Vec::new();
+        flatten_symbols(&nested, 0, &mut limited);
+        assert_eq!(limited.len(), 64);
+        assert_eq!(limited.last().unwrap().0, 63);
     }
 
     #[test]

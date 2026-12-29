@@ -78,9 +78,11 @@ impl Item {
                 }
             }
             Action::Tab(id) => state.select_tab(id),
-            Action::File(path, Some(pos)) => {
-                state.open_file_at(&path, pos.line + 1, pos.character + 1)
-            }
+            Action::File(path, Some(pos)) => state.open_file_at(
+                &path,
+                pos.line.saturating_add(1),
+                pos.character.saturating_add(1),
+            ),
             Action::File(path, None) => {
                 state.open_file(&path);
             }
@@ -311,7 +313,11 @@ fn results<'a>(state: &VsrAppState, query: &'a str) -> Results<'a> {
             pos.line = pos.line.min(lines.saturating_sub(1));
             pos.character = pos.character.min(doc.buffer.line_len_chars(pos.line));
             out.items.push(Item::new(
-                format!("Go to line {} and character {}.", pos.line + 1, pos.character + 1),
+                format!(
+                    "Go to line {} and character {}.",
+                    pos.line.saturating_add(1),
+                    pos.character.saturating_add(1)
+                ),
                 Action::Line(pos),
             ));
         } else {

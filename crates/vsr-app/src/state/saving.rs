@@ -115,7 +115,18 @@ impl VsrAppState {
                 doc.breakpoints.require_review();
                 doc.history.review_hidden_breakpoints();
                 self.lsp_host.did_close(&previous, doc.language);
-                self.pending_lsp_requests.retain(|_, request| request.path != previous);
+                self.pending_lsp_requests.retain(|_, request| {
+                    request.path != previous && !request.expected_versions.contains_key(&previous)
+                });
+                if self.completion_popup.path.as_ref() == Some(&previous) {
+                    self.completion_popup = Default::default();
+                }
+                if self.hover_popup.as_ref().is_some_and(|popup| popup.path == previous) {
+                    self.hover_popup = None;
+                }
+                if self.signature_help.as_ref().is_some_and(|popup| popup.path == previous) {
+                    self.signature_help = None;
+                }
                 self.file_snapshots.remove(&previous);
                 self.conflict_states.remove(&previous);
             }

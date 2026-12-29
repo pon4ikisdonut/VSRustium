@@ -250,8 +250,8 @@ pub(super) fn problems(state: &mut VsrAppState, ui: &mut Ui, options: &mut Probl
                             "{}{} [Ln {}, Col {}]",
                             d.source.as_deref().unwrap_or_default(),
                             d.code.as_ref().map_or_else(String::new, |code| format!("({code})")),
-                            pos.line + 1,
-                            pos.character + 1
+                            pos.line.saturating_add(1),
+                            pos.character.saturating_add(1)
                         );
                         painter.text(
                             text.right_center() + vec2(8.0, 0.0),
@@ -298,7 +298,7 @@ pub(super) fn problems(state: &mut VsrAppState, ui: &mut Ui, options: &mut Probl
             if task_problem && !crate::tasks::problems::can_jump(state, &path) {
                 return;
             }
-            state.open_file_at(&path, pos.line + 1, pos.character + 1);
+            state.open_file_at(&path, pos.line.saturating_add(1), pos.character.saturating_add(1));
         } else if let Some(tab) = tab {
             state.select_tab(tab);
             if let Some(doc) = state.active_doc_mut() {
