@@ -279,6 +279,8 @@ impl KeybindingMatcher {
             ("alt+up", "editor.action.moveLinesUpAction", Some("editorTextFocus")),
             ("alt+down", "editor.action.moveLinesDownAction", Some("editorTextFocus")),
             (selection_keys::COPY_UP, "editor.action.copyLinesUpAction", Some("editorTextFocus")),
+            (selection_keys::EXPAND, "editor.action.smartSelect.expand", Some("editorTextFocus")),
+            (selection_keys::SHRINK, "editor.action.smartSelect.shrink", Some("editorTextFocus")),
             (
                 selection_keys::COPY_DOWN,
                 "editor.action.copyLinesDownAction",

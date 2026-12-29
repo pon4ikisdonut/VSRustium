@@ -178,6 +178,49 @@ impl<T> BracketStack<T> {
     }
 }
 
+/// Smallest strictly larger pair around each normalized selection, including
+/// the delimiters. Scan once for all carets. Callers bound the document size.
+pub fn enclosing_brackets(
+    buffer: &TextBuffer,
+    cursors: &[crate::Cursor],
+) -> Vec<Option<std::ops::Range<usize>>> {
+    let mut pending: std::collections::BTreeMap<_, _> =
+        cursors.iter().enumerate().map(|(i, c)| (c.start(), i)).collect();
+    let mut pairs = vec![None; cursors.len()];
+    let mut stack = BracketStack::default();
+    scan_rope_range(
+        buffer.rope(),
+        0,
+        buffer.len_chars(),
+        &mut ScanState::default(),
+        |at, kind, open| {
+            if pending.is_empty() {
+                return;
+            }
+            if open {
+                stack.push(kind, at);
+                return;
+            }
+            let Some(left) = stack.close(kind) else { return };
+            // Inner pairs close first. A selection extending past this pair
+            // also rules out all later starts because cursors don't overlap.
+            while let Some((&start, &i)) = pending.range(left..=at + 1).next() {
+                let end = cursors[i].end();
+                if end > at + 1 || (start == left && end == at + 1) {
+                    break;
+                }
+                // At a shared boundary prefer the opening under the caret.
+                if start == at + 1 && matches!(buffer.char_at(start), Some('(' | '[' | '{')) {
+                    break;
+                }
+                pairs[i] = Some(left..at + 1);
+                pending.remove(&start);
+            }
+        },
+    );
+    pairs
+}
+
 /// Computes rainbow bracket depths for all brackets visible in `start_line..end_line`.
 ///
 /// Streams directly over the rope through `end_line` (plus a bounded lookahead
@@ -380,6 +423,26 @@ impl ScanState {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn enclosing_brackets_skip_trivia_and_already_selected_pairs_for_multiple_carets() {
+        use crate::Cursor;
+        let b = TextBuffer::from_text("{[🌐x] \"()\" /*[]*/\r\n(abc)}");
+        let cursors = [2, 4, 8, 14, 21].map(Cursor::collapsed);
+        assert_eq!(
+            enclosing_brackets(&b, &cursors),
+            [Some(1..5), Some(1..5), Some(0..25), Some(0..25), Some(19..24)]
+        );
+        assert_eq!(enclosing_brackets(&b, &[Cursor::selection(5, 1)]), [Some(0..25)]);
+        assert_eq!(enclosing_brackets(&b, &[Cursor::selection(0, 25)]), [None]);
+        let crossed = TextBuffer::from_text("([)]");
+        assert_eq!(enclosing_brackets(&crossed, &[Cursor::collapsed(2)]), [None]);
+        let adjacent = TextBuffer::from_text("()[]");
+        assert_eq!(
+            enclosing_brackets(&adjacent, &[Cursor::collapsed(2), Cursor::collapsed(4)]),
+            [Some(2..4), Some(2..4)]
+        );
+    }
 
     #[test]
     fn crossed_pairs_are_unmatched_in_both_directions_and_across_viewports() {

@@ -192,6 +192,7 @@ impl OrderedInput {
     /// Check for dirty documents after this frame's edits. A native window
     /// close can arrive in the same batch as the final keystrokes.
     pub(super) fn finish(&mut self, ctx: &Context, state: &mut VsrAppState) {
+        crate::ui::code_editor::commands::discard_stale_selection(state, ctx);
         let close = ctx.input(|i| i.viewport().close_requested()) && !state.should_quit;
         if !self.pending.is_empty() {
             ctx.request_repaint();

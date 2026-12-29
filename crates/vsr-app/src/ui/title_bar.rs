@@ -125,6 +125,8 @@ const MENUS: &[(&str, Key, &[Item])] = &[
             Command("Select All", "editor.action.selectAll", "Ctrl+A"),
             Command("Select Line", "editor.action.selectLine", "Ctrl+L"),
             Command("Select to Bracket", "editor.action.selectToBracket", ""),
+            Command("Expand Selection", "editor.action.smartSelect.expand", selection_keys::EXPAND),
+            Command("Shrink Selection", "editor.action.smartSelect.shrink", selection_keys::SHRINK),
             Separator,
             Command("Copy Line Up", "editor.action.copyLinesUpAction", selection_keys::COPY_UP),
             Command(

@@ -79,6 +79,10 @@ macro_rules! cmd {
 /// Linux desktops often reserve Ctrl+Alt+Arrow. Keep the menu, palette
 /// and keyboard matcher in sync when switching the two pairs of defaults.
 pub mod selection_keys {
+    pub const EXPAND: &str =
+        if cfg!(target_os = "macos") { "Ctrl+Cmd+Shift+Right" } else { "Shift+Alt+Right" };
+    pub const SHRINK: &str =
+        if cfg!(target_os = "macos") { "Ctrl+Cmd+Shift+Left" } else { "Shift+Alt+Left" };
     pub const ABOVE: &str = if cfg!(target_os = "linux") {
         "Shift+Alt+Up"
     } else if cfg!(target_os = "macos") {
@@ -360,6 +364,18 @@ pub fn builtin_commands() -> Vec<CommandDescriptor> {
         cmd!("editor.action.sortLinesDescending", "Sort Lines Descending", None, None),
         cmd!("editor.action.removeDuplicateLines", "Delete Duplicate Lines", None, None),
         cmd!("editor.action.selectToBracket", "Select to Bracket", Some("Selection"), None),
+        cmd!(
+            "editor.action.smartSelect.expand",
+            "Expand Selection",
+            Some("Selection"),
+            Some(selection_keys::EXPAND)
+        ),
+        cmd!(
+            "editor.action.smartSelect.shrink",
+            "Shrink Selection",
+            Some("Selection"),
+            Some(selection_keys::SHRINK)
+        ),
         cmd!(
             "editor.action.selectLine",
             "Expand Line Selection",

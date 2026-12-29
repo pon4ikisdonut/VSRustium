@@ -365,6 +365,8 @@ pub fn execute_command(state: &mut VsrAppState, ctx: &Context, command_id: &str)
         }
         "editor.action.jumpToBracket"
         | "editor.action.selectToBracket"
+        | "editor.action.smartSelect.expand"
+        | "editor.action.smartSelect.shrink"
         | "editor.fold"
         | "editor.unfold"
         | "editor.foldAll"

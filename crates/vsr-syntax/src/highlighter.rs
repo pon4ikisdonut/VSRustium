@@ -119,6 +119,30 @@ impl SyntaxHighlighter {
         language: LanguageId,
         byte: usize,
     ) -> Option<Vec<std::ops::Range<usize>>> {
+        self.enclosing_nodes(doc_id, version, language, byte, true)
+    }
+
+    /// Named syntax nodes for smart selection, outermost first. Only inspect
+    /// the exact cached revision, never start a parse on the command path.
+    #[must_use]
+    pub fn selection_ranges(
+        &self,
+        doc_id: DocumentId,
+        version: u64,
+        language: LanguageId,
+        byte: usize,
+    ) -> Option<Vec<std::ops::Range<usize>>> {
+        self.enclosing_nodes(doc_id, version, language, byte, false)
+    }
+
+    fn enclosing_nodes(
+        &self,
+        doc_id: DocumentId,
+        version: u64,
+        language: LanguageId,
+        byte: usize,
+        scopes_only: bool,
+    ) -> Option<Vec<std::ops::Range<usize>>> {
         let cached = self.trees.get(&doc_id)?;
         if (cached.version, cached.language) != (version, language) {
             return None;
@@ -133,6 +157,12 @@ impl SyntaxHighlighter {
             let node = cursor.node();
             if !node.byte_range().contains(&byte) {
                 break;
+            }
+            if !scopes_only {
+                if node.is_named() && !node.is_error() && !node.is_missing() {
+                    scopes.push(node.byte_range());
+                }
+                continue;
             }
             // Prefer declarations to their blocks: a Python suite starts on
             // its first statement, and an Allman brace may occupy its own line.
@@ -370,6 +400,24 @@ mod scope_tests {
                 highlighter.highlight_document_range(id, 2, lang, updated, 0, updated.len());
             assert_eq!(actual, expected);
         }
+    }
+
+    #[test]
+    fn selection_ranges_require_the_same_cached_revision_and_language() {
+        let mut highlighter = SyntaxHighlighter::new();
+        let id = DocumentId::new(4);
+        let lang = LanguageId::Rust;
+        let text = "fn run() {\r\n    /* 🌍 */ let x = 2 * значение + 3;\r\n}";
+        let byte = text.find("значение").expect("identifier");
+        assert_eq!(highlighter.selection_ranges(id, 4, lang, byte), None);
+        highlighter.reparse(id, 4, lang, text, None).expect("parse");
+        let nodes = highlighter.selection_ranges(id, 4, lang, byte).expect("cached");
+        let mut inner = nodes.into_iter().rev().map(|range| &text[range]);
+        assert_eq!(inner.next(), Some("значение"));
+        assert_eq!(inner.next(), Some("2 * значение"));
+        assert_eq!(inner.next(), Some("2 * значение + 3"));
+        assert_eq!(highlighter.selection_ranges(id, 5, lang, byte), None);
+        assert_eq!(highlighter.selection_ranges(id, 4, LanguageId::Go, byte), None);
     }
 
     #[test]

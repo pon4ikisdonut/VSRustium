@@ -11,6 +11,7 @@ mod find_files;
 mod folding;
 mod insert_cursor;
 mod navigation;
+mod smart_select;
 mod zen;
 
 fn key_event(key: Key, pressed: bool) -> Event {

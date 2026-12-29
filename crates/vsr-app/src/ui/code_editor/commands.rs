@@ -7,6 +7,9 @@ use vsr_editor::{Cursor, EditorDocument};
 use super::{bracket, folding};
 use crate::state::{TabContent, VsrAppState};
 
+mod smart_select;
+pub(crate) use smart_select::discard_stale_selection;
+
 fn version(doc: &EditorDocument) -> (DocumentId, u64, LanguageId) {
     (doc.id, doc.version, doc.language)
 }
@@ -38,6 +41,8 @@ fn slot() -> Id {
 pub(crate) fn request(state: &mut VsrAppState, ctx: &Context, id: &str) {
     let Some(doc) = state.active_doc() else { return };
     let action = match id {
+        "editor.action.smartSelect.expand" => return smart_select::change(state, ctx, true),
+        "editor.action.smartSelect.shrink" => return smart_select::change(state, ctx, false),
         "editor.action.jumpToBracket" => Action::Bracket(false),
         "editor.action.selectToBracket" => Action::Bracket(true),
         "editor.fold" => Action::Fold,
