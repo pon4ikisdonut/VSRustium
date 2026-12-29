@@ -1,11 +1,35 @@
 //! Cached, virtualized test hierarchy. Filtering only changes the visible selection.
-use super::{Case, Cases, Provider, Source, Status, Target, TestId};
+mod filter;
+use super::{adapter::Live, Case, Cases, Provider, Source, Status, Target, TestId};
 use crate::theme::ThemePalette;
 use crate::ui::icons;
 use egui::{Align, Button, Layout, RichText, ScrollArea, Ui};
+use filter::Filter;
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
+
+// Queued and running belong to the extension preview, never to saved Cases.
+#[derive(Clone, Copy, PartialEq)]
+pub(super) enum Badge {
+    Result(Status),
+    Queued,
+    Running,
+}
+
+impl Badge {
+    pub(super) fn style(self, palette: &ThemePalette) -> (&'static str, egui::Color32) {
+        match self {
+            Self::Running => ("Running", palette.accent),
+            Self::Queued => ("Queued", palette.muted_fg),
+            Self::Result(Status::Ready) => ("Ready", palette.muted_fg),
+            Self::Result(Status::Passed) => ("Passed", palette.git_added),
+            Self::Result(Status::Failed) => ("Failed", palette.error_fg),
+            Self::Result(Status::Skipped) => ("Skipped", palette.warning_fg),
+            Self::Result(Status::Missing) => ("No result", palette.muted_fg),
+        }
+    }
+}
 
 // Ancestors share the leaf's names. Identify them by the prefix alone, so
 // filtering out the first child cannot change the selection or collapse state.
@@ -56,12 +80,15 @@ struct Row {
 #[derive(Default)]
 pub(super) struct Tree {
     pub filter: String,
+    query: Filter,
     pub failed: Vec<TestId>,
     pub matched: usize,
     rows: Vec<Row>,
     visible: Vec<usize>,
     collapsed: BTreeSet<Key>,
     selected: Option<usize>,
+    // A provisional badge can hide a selection until the run is validated.
+    suspended: Option<Key>,
 }
 
 type Groups = BTreeMap<Arc<str>, BTreeMap<Arc<[String]>, Vec<(TestId, String)>>>;
@@ -107,25 +134,47 @@ fn module_path(provider: Provider, id: &TestId) -> (String, Option<String>, Stri
 
 impl Tree {
     pub fn rebuild(&mut self, provider: Provider, tests: &Cases) {
-        let filter = self.filter.to_lowercase();
-        let selection = self.selected.map(|index| self.rows[index].key.clone());
+        self.query = Filter::parse(&self.filter);
+        self.build(provider, tests, None);
+    }
+
+    pub(super) fn refilter(&mut self, provider: Provider, tests: &Cases, live: Option<&Live>) {
+        // Never revive a hidden selection after a deliberate query change.
+        self.suspended = None;
+        self.query = Filter::parse(&self.filter);
+        self.build(provider, tests, live);
+        self.suspended = None;
+    }
+
+    pub(super) fn progress(&mut self, provider: Provider, tests: &Cases, live: Option<&Live>) {
+        if self.query.by_status() {
+            self.build(provider, tests, live);
+        }
+    }
+
+    fn build(&mut self, provider: Provider, tests: &Cases, live: Option<&Live>) {
+        let filter = &self.query;
+        let selection =
+            self.selected.map(|index| self.rows[index].key.clone()).or(self.suspended.take());
         self.rows.clear();
         self.failed.clear();
         self.matched = 0;
         let mut groups = Groups::new();
         for (id, case) in tests {
+            // Rerun Failed uses every validated failure, regardless of filter,
+            // collapse or a provisional status reported by an adapter.
             if case.status == Status::Failed {
                 self.failed.push(id.clone());
             }
-            let (group, suite, label) = path(provider, id, case);
-            if !filter.is_empty()
-                && !id.name.to_lowercase().contains(&filter)
-                && !group.to_lowercase().contains(&filter)
-                && !suite.join(" › ").to_lowercase().contains(&filter)
-                && !case.adapter_labels.as_ref().is_some_and(|labels| {
-                    labels.iter().any(|label| label.to_lowercase().contains(&filter))
-                })
+            if filter.by_status()
+                && !filter.accepts(
+                    live.and_then(|run| run.state(id)).unwrap_or(Badge::Result(case.status)),
+                )
             {
+                continue;
+            }
+            let (group, suite, label) = path(provider, id, case);
+            if !filter.matches(id, case, &group, &suite) {
                 continue;
             }
             self.matched += 1;
@@ -171,7 +220,11 @@ impl Tree {
                 self.rows[index].label.push_str(&format!(" ({count})"));
             }
         }
-        self.selected = selection.and_then(|key| self.rows.iter().position(|row| row.key == key));
+        self.selected =
+            selection.as_ref().and_then(|key| self.rows.iter().position(|row| &row.key == key));
+        if self.selected.is_none() && live.is_some() {
+            self.suspended = selection;
+        }
         self.update_visible();
     }
 
@@ -270,12 +323,8 @@ impl Tree {
                                         let case = &tests[id];
                                         let (status, color) = live
                                             .and_then(|run| run.badge(id, palette))
-                                            .unwrap_or(match case.status {
-                                                Status::Ready => ("Ready", palette.muted_fg),
-                                                Status::Passed => ("Passed", palette.git_added),
-                                                Status::Failed => ("Failed", palette.error_fg),
-                                                Status::Skipped => ("Skipped", palette.warning_fg),
-                                                Status::Missing => ("No result", palette.muted_fg),
+                                            .unwrap_or_else(|| {
+                                                Badge::Result(case.status).style(palette)
                                             });
                                         ui.label(RichText::new(status).size(11.).color(color));
                                         ui.selectable_label(selected, &row.label)
@@ -284,6 +333,7 @@ impl Tree {
                                 };
                                 if response.clicked() {
                                     self.selected = Some(index);
+                                    self.suspended = None;
                                 }
                                 if response.double_clicked() {
                                     match &row.key {
@@ -311,6 +361,44 @@ impl Tree {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn status_filter_keeps_matching_group_identity_and_the_complete_failure_set() {
+        let test = |name: &str| TestId { target: Target::Python, name: name.into() };
+        let first = test("file.py::Pair::test_a[case @failed]");
+        let second = test("file.py::Pair::test_b");
+        let third = test("file.py::Pair::test_c");
+        let other = test("file.py::Other::test_a");
+        let case = |status| Case { status, ..Case::default() };
+        let mut tests = BTreeMap::from([
+            (first.clone(), case(Status::Failed)),
+            (second.clone(), case(Status::Skipped)),
+            (third, case(Status::Passed)),
+            (other.clone(), case(Status::Failed)),
+        ]);
+        let mut tree = Tree::default();
+        tree.rebuild(Provider::Pytest, &tests);
+        tree.selected = tree.rows.iter().position(|row| row.label == "Pair (3)");
+        tree.collapsed.insert(tree.rows[tree.selected.unwrap()].key.clone());
+        tree.filter = "@SKIPPED pair @failed !@passed".into();
+        tree.rebuild(Provider::Pytest, &tests);
+        assert_eq!(tree.visible.len(), 2);
+        assert_eq!(tree.rows[tree.selected.unwrap()].label, "Pair (2)");
+        assert_eq!(tree.selected_ids(), [first.clone(), second.clone()]);
+        assert_eq!(tree.failed, [other.clone(), first.clone()]);
+        tests.get_mut(&first).unwrap().status = Status::Passed;
+        tree.rebuild(Provider::Pytest, &tests);
+        assert_eq!(tree.selected_ids(), [second]);
+        assert_eq!(tree.failed, [other]);
+        tree.filter = "pair @failed".into();
+        tree.rebuild(Provider::Pytest, &tests);
+        assert_eq!(tree.matched, 0);
+        assert!(!tree.has_selection());
+        tree.filter = "@failed]".into();
+        tree.rebuild(Provider::Pytest, &tests);
+        assert_eq!(tree.matched, 1);
+        assert!(tree.selected_ids().is_empty());
+    }
 
     #[test]
     fn node_groups_keep_distinct_files_and_filter_on_nested_suite_names() {

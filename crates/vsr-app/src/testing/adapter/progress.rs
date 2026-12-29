@@ -1,7 +1,10 @@
 //! Previews never enter Cases, history, diagnostics or coverage. Discarding
 //! the preview restores the exact last validated results, including failures.
 use super::{adapters, Binding, Index, Ui, VsrAppState};
-use crate::{testing::TestId, theme::ThemePalette};
+use crate::{
+    testing::{tree::Badge, Status, TestId},
+    theme::ThemePalette,
+};
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
@@ -26,24 +29,29 @@ impl Live {
         }
     }
 
+    // None invalidates this preview. Output-only updates don't change filtering.
     pub(in crate::testing) fn poll(
         &mut self,
         state: &VsrAppState,
         binding: &Binding,
         coverage: bool,
-    ) -> bool {
-        let Some(controller) = binding.controller.as_ref() else { return false };
+    ) -> Option<bool> {
+        let controller = binding.controller.as_ref()?;
         if !binding.index.as_ref().is_some_and(|index| Arc::ptr_eq(index, &self.index))
             || binding.profile(coverage).map(|p| p.serial) != Some(self.profile)
         {
-            return false;
+            return None;
         }
-        let Some(update) = adapters::progress(state, controller) else { return true };
+        let Some(update) = adapters::progress(state, controller) else { return Some(false) };
         if update.generation != self.index.generation
             || update.profile != self.profile
             || update.states.len() != self.slots.len()
         {
-            return false;
+            return None;
+        }
+        self.output = update.output;
+        if self.states == update.states {
+            return Some(false);
         }
         self.counts = [0; 3];
         for byte in update.states.bytes() {
@@ -55,12 +63,21 @@ impl Live {
             }
         }
         self.states = update.states;
-        self.output = update.output;
-        true
+        Some(true)
     }
 
     pub(in crate::testing) fn includes(&self, id: &TestId) -> bool {
         self.slots.contains_key(id)
+    }
+
+    pub(in crate::testing) fn state(&self, id: &TestId) -> Option<Badge> {
+        Some(match self.states.as_bytes()[*self.slots.get(id)?] {
+            b'r' => Badge::Running,
+            b'p' => Badge::Result(Status::Passed),
+            b'f' => Badge::Result(Status::Failed),
+            b's' => Badge::Result(Status::Skipped),
+            _ => Badge::Queued,
+        })
     }
 
     pub(in crate::testing) fn badge(
@@ -68,13 +85,7 @@ impl Live {
         id: &TestId,
         palette: &ThemePalette,
     ) -> Option<(&'static str, egui::Color32)> {
-        Some(match self.states.as_bytes()[*self.slots.get(id)?] {
-            b'r' => ("Running", palette.accent),
-            b'p' => ("Passed", palette.git_added),
-            b'f' => ("Failed", palette.error_fg),
-            b's' => ("Skipped", palette.warning_fg),
-            _ => ("Queued", palette.muted_fg),
-        })
+        self.state(id).map(|status| status.style(palette))
     }
 
     pub(in crate::testing) fn show(&self, ui: &mut Ui) {

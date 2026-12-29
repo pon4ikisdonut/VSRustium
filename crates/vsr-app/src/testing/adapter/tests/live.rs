@@ -100,6 +100,12 @@ impl Fixture {
         click(&self.ctx, &mut self.state, label);
     }
 
+    fn filter(&self, query: &str) {
+        let model = &mut *self.stored.lock().unwrap();
+        model.tree.filter = query.into();
+        model.tree.refilter(model.provider, &model.tests, model.live.as_ref());
+    }
+
     fn preview(&mut self, statuses: [&str; 3]) {
         let deadline = Instant::now() + Duration::from_secs(10);
         loop {
@@ -323,16 +329,30 @@ fn live_test_progress_is_provisional_and_cannot_cross_cancel_or_rerun() -> Resul
         for expected in ["1 / 3 completed", "Passed", "Running", "Queued"] {
             assert!(labels.contains(&expected), "{expected}: {labels:?}");
         }
+        live.filter("@queued");
+        assert_eq!(live.stored.lock().unwrap().tree.matched, 1);
+        live.filter("@failed @running");
+        assert_eq!(live.stored.lock().unwrap().tree.matched, 1);
         let gate = live.root.join(format!("{FILE}.continue-2"));
         fs::write(&gate, "")?;
         live.preview(["Passed", "Failed", "Running"]);
+        {
+            let model = live.stored.lock().unwrap();
+            assert_eq!(model.tree.matched, 2);
+            assert!(model.tree.failed.is_empty());
+        }
         fs::remove_file(gate)?;
+        live.filter("@failed");
+        live.click("Fail");
+        assert!(live.stored.lock().unwrap().tree.selected_test().is_some());
         if cancel {
             live.click("Cancel");
             assert!(live.stored.lock().unwrap().live.is_none());
             live.wait();
             let model = live.stored.lock().unwrap();
             assert_eq!(model.status, "Cancelled");
+            assert_eq!(model.tree.matched, 0);
+            assert!(!model.tree.has_selection());
             assert!(model.live.is_none() && model.output.is_empty() && model.history.is_empty());
             assert!(model.last.is_none() && model.tree.failed.is_empty());
             assert!(live.state.workspace_diagnostics.is_empty());
@@ -344,10 +364,13 @@ fn live_test_progress_is_provisional_and_cannot_cross_cancel_or_rerun() -> Resul
             assert!(model.live.is_none());
             assert_eq!(model.history.len(), 1);
             assert_eq!(model.tree.failed.len(), 1);
+            assert_eq!(model.tree.matched, 1);
+            assert_eq!(model.tree.selected_test(), model.tree.failed.first());
             assert_eq!(model.output.lines().collect::<Vec<_>>(), ["a/b → x", "a/b → y", "a/b → z"]);
             assert_eq!(model.tests.values().filter(|case| case.status == Status::Ready).count(), 2);
             assert!(live.state.workspace_diagnostics.contains_key(&live.root.join(FILE)));
         }
+        live.filter("");
     }
     Ok(())
 }
@@ -490,6 +513,10 @@ fn tagged_profiles_filter_groups_coverage_and_reruns_without_changing_test_ids()
         assert!(!old.current(&model, &live.state));
         assert!(model.last.is_none());
     }
+    // The queued badge hides x while coverage is running. It must not
+    // invalidate the capture checked against the original tagged selection.
+    live.filter("Arithmetic @ready");
+    assert_eq!(live.stored.lock().unwrap().tree.selected_ids().len(), 3);
     live.click("Run with Coverage");
     live.wait();
     {
@@ -500,6 +527,8 @@ fn tagged_profiles_filter_groups_coverage_and_reruns_without_changing_test_ids()
     }
     live.click("Run · Fast · quick");
     live.click("Suite · math");
+    live.filter("@passed");
+    assert_eq!(live.stored.lock().unwrap().tree.matched, 0);
     live.click("Run All");
     live.wait();
     assert_eq!(

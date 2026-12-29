@@ -353,6 +353,87 @@ pub(super) fn click(ctx: &Context, app: &mut VsrAppState, label: &str) {
 }
 
 #[test]
+fn sidebar_status_filter_tracks_reports_without_starting_or_retargeting_tests() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().canonicalize().unwrap();
+    let ctx = egui::Context::default();
+    crate::fonts::install_fonts(&ctx, None);
+    let paths = vsr_core::AppPaths::from_root_dirs(
+        root.join("config"),
+        root.join("data"),
+        root.join("cache"),
+    );
+    let mut app = VsrAppState::new_with_paths(None, crate::LogBuffer::default(), paths).unwrap();
+    app.workspace_root = Some(root.clone());
+    let chosen = python_test("test_ui.Pair.test_bad");
+    let hidden = python_test("test_ui.Other.test_bad");
+    let good = python_test("test_ui.Pair.test_good");
+    let case = |status| Case { status, ..Case::default() };
+    let mut model = Explorer {
+        provider: Provider::Python,
+        auto: auto::Auto::new(false),
+        ..Explorer::new(root)
+    };
+    model.receive(
+        Action::All,
+        Report {
+            status: "Failed",
+            tests: Cases::from([
+                (chosen.clone(), case(Status::Failed)),
+                (hidden.clone(), case(Status::Failed)),
+                (good, case(Status::Passed)),
+            ]),
+            ..Report::default()
+        },
+    );
+    let stored = Arc::new(Mutex::new(model));
+    ctx.data_mut(|d| d.insert_temp(egui::Id::new("test-explorer"), stored.clone()));
+    click(&ctx, &mut app, "Pair (2)");
+    click(&ctx, &mut app, "Filter tests · @failed");
+    frame(&ctx, &mut app, vec![egui::Event::Paste("@FAILED pair".into())]);
+    {
+        let model = stored.lock().unwrap();
+        assert_eq!(model.tree.matched, 1);
+        assert_eq!(model.tree.selected_ids(), std::slice::from_ref(&chosen));
+        assert_eq!(model.tree.failed.len(), 2);
+    }
+    click(&ctx, &mut app, "test_bad");
+    {
+        let mut model = stored.lock().unwrap();
+        assert_eq!(model.tree.selected_test(), Some(&chosen));
+        model.receive(
+            Action::Selected(vec![chosen.clone()]),
+            Report {
+                status: "Finished",
+                tests: Cases::from([(chosen.clone(), case(Status::Passed))]),
+                ..Report::default()
+            },
+        );
+        assert_eq!(model.tree.matched, 0);
+        assert_eq!(model.tree.failed, [hidden]);
+        assert!(!model.tree.has_selection());
+        model.receive(
+            Action::Selected(vec![chosen.clone()]),
+            Report { status: "Finished", ..Report::default() },
+        );
+        assert_eq!(model.tests[&chosen].status, Status::Missing);
+        model.receive(
+            Action::Selected(vec![chosen.clone()]),
+            Report {
+                status: "Failed",
+                tests: Cases::from([(chosen, case(Status::Failed))]),
+                ..Report::default()
+            },
+        );
+        assert_eq!(model.tree.matched, 1);
+        assert!(model.tree.selected_ids().is_empty());
+    }
+    click(&ctx, &mut app, "Rerun Failed");
+    let model = stored.lock().unwrap();
+    assert!(!model.trusted && model.pending.is_none());
+}
+
+#[test]
 fn sidebar_discovers_runs_a_group_and_reruns_only_failures() {
     if !python_available(Provider::Python) {
         return;
@@ -405,10 +486,14 @@ class Other(unittest.TestCase):
     assert_eq!(stored.lock().unwrap().tree.failed, [python_test("test_ui.Pair.test_bad")]);
     assert_eq!(app.workspace_diagnostics[&file][0].range.start.line, 4);
     fs::write(root.join("fixed"), "").unwrap();
+    click(&ctx, &mut app, "Filter tests · @failed");
+    frame(&ctx, &mut app, vec![egui::Event::Paste("@passed".into())]);
+    assert_eq!(stored.lock().unwrap().tree.matched, 1);
     click(&ctx, &mut app, "Rerun Failed");
     wait(&mut app);
     let model = stored.lock().unwrap();
     assert!(model.tree.failed.is_empty());
+    assert_eq!(model.tree.matched, 2);
     assert_eq!(model.tests[&python_test("test_ui.Pair.test_good")].status, Status::Passed);
     assert_eq!(model.tests[&python_test("test_ui.Other.test_other")].status, Status::Ready);
     assert!(!app.workspace_diagnostics.contains_key(&file));

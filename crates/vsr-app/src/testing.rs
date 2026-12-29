@@ -275,8 +275,15 @@ impl Explorer {
         }
     }
 
+    fn clear_preview(&mut self) {
+        // Restore the committed selection before validating a coverage reply.
+        if self.live.take().is_some() {
+            self.tree.progress(self.provider, &self.tests, None);
+        }
+    }
+
     fn stop(&mut self) {
-        self.live = None;
+        self.clear_preview();
         self.auto.pause();
         self.debug_review = None;
         if let Some(cancel) = self.pending.as_mut().and_then(|p| p.cancel.take()) {
@@ -410,12 +417,19 @@ impl Explorer {
             && pending.cancel.is_some()
         {
             if let Some(live) = &mut self.live {
-                if !live.poll(state, &self.adapter, matches!(pending.action, Action::Coverage(_))) {
-                    self.live = None;
+                match live.poll(state, &self.adapter, matches!(pending.action, Action::Coverage(_)))
+                {
+                    Some(true) => self.tree.progress(self.provider, &self.tests, Some(live)),
+                    Some(false) => {}
+                    None => self.clear_preview(),
                 }
             }
-        } else {
-            self.live = None;
+        } else if pending.changed
+            || pending.cancel.is_none()
+            || result.is_err()
+            || matches!(pending.action, Action::Coverage(_))
+        {
+            self.clear_preview();
         }
         match result {
             Ok(report) => {
@@ -477,8 +491,12 @@ impl Explorer {
             start += line.len();
         }
         if self.status == "Cancelled" || self.status == "Could not run tests" {
+            self.clear_preview();
             return;
         }
+        // Rebuild directly from the reply. A user may already have selected
+        // a newly failed test which was hidden before the preview.
+        self.live = None;
         if self.provider == Provider::Extension && matches!(action, Action::Discover) {
             self.adapter.index = report.adapter_index;
             // Same IDs can now belong to different tagged profiles.
@@ -662,7 +680,9 @@ fn actions(ui: &mut Ui, state: &mut VsrAppState, model: &mut Explorer) {
         if ui.add_enabled(discover, Button::new("Discover")).clicked() {
             action = Some(Action::Discover);
         }
-        if ui.add_enabled(enabled, Button::new("Run All")).clicked() {
+        if ui.add_enabled(enabled, Button::new("Run All"))
+            .on_hover_text("Run all tests supported by this profile, including hidden tests")
+            .clicked() {
             action = Some(Action::All);
         }
         let group = model.tree.has_selection() && model.tree.selected_test().is_none();
@@ -759,6 +779,25 @@ fn draw(ui: &mut Ui, state: &mut VsrAppState, model: &mut Explorer) -> bool {
         return close;
     }
     settings(ui, state, model);
+    let measuring = matches!(model.pending.as_ref().map(|p| &p.action), Some(Action::Coverage(_)));
+    if ui
+        .add_enabled(
+            !measuring,
+            egui::TextEdit::singleline(&mut model.tree.filter)
+                .hint_text("Filter tests · @failed")
+                .desired_width(ui.available_width()),
+        )
+        .on_hover_text(
+            "Search a test, file or suite name. Try @failed login.\n\
+             @failed  @passed  @skipped  @ready  @missing (no result)\n\
+             Live adapters also support @queued and @running.\n\
+             @failed @skipped matches either. !@skipped excludes skipped tests.\n\
+             Use \\@failed for a literal name. Run All and Rerun Failed ignore this filter.",
+        )
+        .changed()
+    {
+        model.tree.refilter(model.provider, &model.tests, model.live.as_ref());
+    }
     actions(ui, state, model);
     if let Some(live) = &model.live {
         live.show(ui);
@@ -771,21 +810,10 @@ fn draw(ui: &mut Ui, state: &mut VsrAppState, model: &mut Explorer) -> bool {
     }
     let measuring = matches!(model.pending.as_ref().map(|p| &p.action), Some(Action::Coverage(_)));
     let coverage_source = model.coverage.show(ui, state, &model.root, measuring);
-    if ui
-        .add_enabled(
-            !measuring,
-            egui::TextEdit::singleline(&mut model.tree.filter)
-                .hint_text("Filter tests")
-                .desired_width(ui.available_width()),
-        )
-        .changed()
-    {
-        model.tree.rebuild(model.provider, &model.tests);
-    }
     let height = ((ui.ctx().screen_rect().height() - 330.) * 0.5).clamp(72., 480.);
     if model.live.is_none() {
         ui.weak(format!(
-            "{} of {} tests · {} failed",
+            "{} of {} tests · {} failed total",
             model.tree.matched,
             model.tests.len(),
             model.tree.failed.len()

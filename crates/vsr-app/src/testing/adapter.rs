@@ -332,6 +332,9 @@ pub(super) fn start(model: &mut Explorer, state: &mut VsrAppState, action: Actio
             model.output.clear();
             model.lines.clear();
             model.live = live;
+            if let Some(preview) = &model.live {
+                model.tree.progress(model.provider, &model.tests, Some(preview));
+            }
             model.pending = Some(pending);
         }
     }
