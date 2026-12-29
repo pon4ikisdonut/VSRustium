@@ -1,68 +1,233 @@
 //! Read-only Markdown preview. Raw HTML, images and links never initiate requests.
 use crate::state::{Overlay, VsrAppState};
-use egui::{text::LayoutJob, FontId, TextFormat, Visuals};
+use egui::{
+    text::LayoutJob, vec2, Color32, FontId, Frame, Margin, Rect, Stroke, TextFormat, Ui, Visuals,
+};
+use std::borrow::Cow;
 
-fn inline(job: &mut LayoutJob, mut line: &str, body: &TextFormat, visuals: &Visuals) {
-    while let Some(index) = line.find(['*', '`']) {
+fn escaped(line: &str, at: usize) -> bool {
+    line[..at].bytes().rev().take_while(|&b| b == b'\\').count() % 2 == 1
+}
+
+fn emphasis(job: &mut LayoutJob, line: &str, body: &TextFormat, visuals: &Visuals) {
+    // Escaped backticks in prose are literal. Code itself bypasses this step.
+    let unescaped;
+    let mut line = if line.contains(r"\`") {
+        unescaped = line.replace(r"\`", "`");
+        &unescaped[..]
+    } else {
+        line
+    };
+    while let Some(index) = line.find('*') {
         job.append(&line[..index], 0.0, body.clone());
         line = &line[index..];
-        let marker = if line.starts_with("**") { "**" } else { &line[..1] };
+        let marker = if line.starts_with("**") { "**" } else { "*" };
         line = &line[marker.len()..];
         let Some(end) = line.find(marker) else {
             job.append(marker, 0.0, body.clone());
             continue;
         };
         let mut style = body.clone();
-        match marker {
-            "`" => {
-                style.font_id = FontId::monospace(body.font_id.size);
-                style.background = visuals.code_bg_color;
-            }
-            "**" => style.color = visuals.strong_text_color(),
-            _ => style.italics = true,
+        if marker == "**" {
+            style.color = visuals.strong_text_color();
+        } else {
+            style.italics = true;
         }
         job.append(&line[..end], 0.0, style);
         line = &line[end + marker.len()..];
     }
-    job.append(line, 0.0, body.clone());
+    if !line.is_empty() {
+        job.append(line, 0.0, body.clone());
+    }
+}
+
+fn inline(job: &mut LayoutJob, line: &str, body: &TextFormat, visuals: &Visuals) {
+    // Match whole runs by length. Index from the right so unmatched runs
+    // of many different lengths never rescan the rest of a long line.
+    let mut next = Vec::new();
+    let mut candidates = Vec::new();
+    let mut end = line.len();
+    while let Some(last) = line[..end].rfind('`') {
+        let width = line[..=last].bytes().rev().take_while(|&b| b == b'`').count();
+        let start = last + 1 - width;
+        let skip = usize::from(escaped(line, start));
+        if next.len() <= width {
+            next.resize(width + 1, None);
+        }
+        if let Some(close) = next[width - skip] {
+            candidates.push((start + skip, width - skip, close));
+        }
+        // Inside code, a backslash cannot escape the closing delimiter.
+        next[width] = Some(start);
+        end = start;
+    }
+    let mut from = 0;
+    for (start, width, close) in candidates.into_iter().rev() {
+        if start < from {
+            continue;
+        }
+        emphasis(job, &line[from..start], body, visuals);
+        let mut code = &line[start + width..close];
+        if code.starts_with(' ') && code.ends_with(' ') && !code.trim_matches(' ').is_empty() {
+            code = &code[1..code.len() - 1];
+        }
+        let mut style = body.clone();
+        style.font_id = FontId::monospace(body.font_id.size);
+        style.background = visuals.code_bg_color;
+        job.append(code, 0.0, style);
+        from = close + width;
+    }
+    emphasis(job, &line[from..], body, visuals);
+}
+
+struct Fence {
+    marker: u8,
+    width: usize,
+    indent: usize,
+}
+
+impl Fence {
+    fn run(raw: &str) -> Option<(Self, &str)> {
+        let line = raw.trim_start_matches(' ');
+        let indent = raw.len() - line.len();
+        let marker = *line.as_bytes().first()?;
+        if indent > 3 || !matches!(marker, b'`' | b'~') {
+            return None;
+        }
+        let width = line.bytes().take_while(|&b| b == marker).count();
+        (width >= 3).then_some((Self { marker, width, indent }, &line[width..]))
+    }
+
+    fn open(raw: &str) -> Option<Self> {
+        let (run, info) = Self::run(raw)?;
+        (run.marker != b'`' || !info.contains('`')).then_some(run)
+    }
+
+    fn closes(&self, raw: &str) -> bool {
+        Self::run(raw).is_some_and(|(run, rest)| {
+            run.marker == self.marker
+                && run.width >= self.width
+                && rest.trim_matches([' ', '\t']).is_empty()
+        })
+    }
+
+    fn content<'a>(&self, raw: &'a str) -> &'a str {
+        let skip = raw.bytes().take(self.indent).take_while(|&b| b == b' ').count();
+        &raw[skip..]
+    }
 }
 
 enum Block<'a> {
     Text(LayoutJob),
-    Table(Vec<Vec<&'a str>>),
+    Code(String),
+    Table(Vec<Vec<Cow<'a, str>>>),
 }
 
-fn cells(line: &str) -> Option<Vec<&str>> {
+fn cells(line: &str) -> Option<Vec<Cow<'_, str>>> {
+    fn cell(value: &str) -> Cow<'_, str> {
+        let value = value.trim();
+        if value.contains(r"\|") {
+            Cow::Owned(value.replace(r"\|", "|"))
+        } else {
+            Cow::Borrowed(value)
+        }
+    }
+
     if !line.contains('|') {
         return None;
     }
     let line = line.trim();
-    let line = line.strip_prefix('|').unwrap_or(line);
-    let line = line.strip_suffix('|').unwrap_or(line);
-    let cells: Vec<_> = line.split('|').take(13).map(str::trim).collect();
-    (cells.len() <= 12).then_some(cells)
+    let mut cells = Vec::new();
+    let mut start = 0;
+    for (index, _) in line.match_indices('|') {
+        if escaped(line, index) {
+            continue;
+        }
+        if index != 0 {
+            if cells.len() == 12 {
+                return None;
+            }
+            cells.push(cell(&line[start..index]));
+        }
+        start = index + 1;
+    }
+    if start == 0 {
+        return None;
+    }
+    if start < line.len() {
+        cells.push(cell(&line[start..]));
+    }
+    (1..=12).contains(&cells.len()).then_some(cells)
+}
+
+// Only render task markers after a list prefix. Bracketed prose and links
+// outside a list remain literal, and a task never becomes an input widget.
+fn list_item<'a>(
+    job: &mut LayoutJob,
+    line: &'a str,
+    indent: usize,
+    style: &TextFormat,
+) -> Option<&'a str> {
+    let digits = line.bytes().take_while(u8::is_ascii_digit).count();
+    let marker = match line.as_bytes().get(digits) {
+        Some(b'-' | b'+' | b'*') if digits == 0 => "•",
+        Some(b'.' | b')') if (1..=9).contains(&digits) => &line[..=digits],
+        _ => return None,
+    };
+    let rest = &line[digits + 1..];
+    if !rest.starts_with([' ', '\t']) {
+        return None;
+    }
+    let item = rest.trim_start_matches([' ', '\t']);
+    let task = match item.get(..3) {
+        Some("[x]" | "[X]") => Some("[x]"),
+        Some("[ ]" | "[\t]") => Some("[ ]"),
+        _ => None,
+    };
+    let mut pad = 12.0 + indent.min(8) as f32 * 5.0;
+    if let Some(task) = task.filter(|_| item[3..].starts_with([' ', '\t'])) {
+        if digits != 0 {
+            job.append(marker, pad, style.clone());
+            job.append(" ", 0.0, style.clone());
+            pad = 0.0;
+        }
+        let mut checkbox = style.clone();
+        // Preserve the text for selection and accessibility. Paint a native
+        // check mark over its reserved space after wrapping the paragraph.
+        checkbox.font_id = FontId::monospace(12.);
+        checkbox.line_height = Some(23.);
+        checkbox.color = Color32::TRANSPARENT;
+        job.append(task, pad, checkbox);
+        job.append("  ", 0.0, style.clone());
+        Some(item[3..].trim_start_matches([' ', '\t']))
+    } else {
+        job.append(marker, pad, style.clone());
+        job.append("  ", 0.0, style.clone());
+        Some(item)
+    }
 }
 
 fn render<'a>(source: &'a str, visuals: &Visuals) -> Vec<Block<'a>> {
     let mut blocks = Vec::new();
     let mut job = LayoutJob::default();
-    let mut fence = None;
     let mut lines = source.lines().peekable();
     while let Some(raw) = lines.next() {
         let line = raw.trim_start();
-        if let Some(marker) = fence {
-            if line.trim_end() == marker {
-                fence = None;
-            } else {
-                let mut code = TextFormat::simple(FontId::monospace(14.0), visuals.text_color());
-                code.background = visuals.code_bg_color;
-                job.append(raw, 0.0, code.clone());
-                job.append("\n", 0.0, code);
+        if let Some(marker) = Fence::open(raw) {
+            if !job.text.is_empty() {
+                blocks.push(Block::Text(std::mem::take(&mut job)));
             }
-            continue;
-        }
-        if line.starts_with("```") || line.starts_with("~~~") {
-            fence = Some(&line[..3]);
+            let mut code = String::new();
+            for row in lines.by_ref() {
+                if marker.closes(row) {
+                    break;
+                }
+                code.push_str(marker.content(row));
+                code.push('\n');
+            }
+            if !code.is_empty() {
+                blocks.push(Block::Code(code));
+            }
             continue;
         }
         if let Some(header) = cells(line) {
@@ -78,8 +243,11 @@ fn render<'a>(source: &'a str, visuals: &Visuals) -> Vec<Block<'a>> {
                 }
                 lines.next();
                 let mut rows = vec![header];
-                while let Some(row) =
-                    lines.peek().and_then(|next| cells(next)).filter(|r| r.len() == rows[0].len())
+                while let Some(row) = lines
+                    .peek()
+                    .filter(|next| Fence::open(next).is_none())
+                    .and_then(|next| cells(next))
+                    .filter(|r| r.len() == rows[0].len())
                 {
                     rows.push(row);
                     lines.next();
@@ -99,18 +267,14 @@ fn render<'a>(source: &'a str, visuals: &Visuals) -> Vec<Block<'a>> {
             style.color = visuals.weak_text_color();
             job.append("│  ", 0.0, style.clone());
             quote
-        } else if let Some(item) = ["- ", "* ", "+ "].iter().find_map(|m| line.strip_prefix(m)) {
-            let (bullet, item) = match item.get(..4) {
-                Some("[ ] ") => ("[ ]  ", &item[4..]),
-                Some("[x] " | "[X] ") => ("[x]  ", &item[4..]),
-                _ => ("•  ", item),
-            };
-            job.append(bullet, 12.0, style.clone());
+        } else if let Some(item) = list_item(&mut job, line, raw.len() - line.len(), &style) {
             item
         } else {
             line
         };
         inline(&mut job, text, &style, visuals);
+        // A blank line after a heading should not inherit the heading size.
+        style.line_height = Some(8.);
         job.append("\n", 0.0, style);
     }
     if !job.text.is_empty() {
@@ -119,43 +283,129 @@ fn render<'a>(source: &'a str, visuals: &Visuals) -> Vec<Block<'a>> {
     blocks
 }
 
-// Both notebook drafts and Markdown documents use plain egui text. Never
-// resolve an image, attachment, hyperlink or raw HTML as an external resource.
-pub(crate) fn body(ui: &mut egui::Ui, source: &str) {
+fn paragraph(ui: &mut Ui, mut job: LayoutJob) {
+    if !job.sections.iter().any(|part| part.format.color == Color32::TRANSPARENT) {
+        ui.add(egui::Label::new(job).wrap());
+        return;
+    }
+    job.wrap.max_width = ui.available_width();
+    let galley = ui.painter().layout_job(job);
+    let response = ui.add(egui::Label::new(galley.clone()));
+    let origin = response.rect.min;
+    let painter = ui.painter();
+    let visuals = ui.visuals();
+    for row in &galley.rows {
+        if !ui.is_rect_visible(row.rect.translate(origin.to_vec2())) {
+            continue;
+        }
+        let Some(glyph) = row.glyphs.iter().find(|g| {
+            g.chr == '['
+                && galley.job.sections[g.section_index as usize].format.color
+                    == Color32::TRANSPARENT
+        }) else {
+            continue;
+        };
+        let section = &galley.job.sections[glyph.section_index as usize];
+        let checked = &galley.job.text[section.byte_range.clone()] == "[x]";
+        let center = origin + vec2(glyph.pos.x + 10., row.rect.center().y);
+        let rect = Rect::from_center_size(center, vec2(15., 15.));
+        if checked {
+            painter.rect_filled(rect, 3, visuals.selection.bg_fill);
+            let stroke = Stroke::new(1.8_f32, visuals.selection.stroke.color);
+            let joint = center + vec2(-1., 3.);
+            painter.line_segment([center + vec2(-4., 0.), joint], stroke);
+            painter.line_segment([joint, center + vec2(4., -3.)], stroke);
+        } else {
+            painter.rect_stroke(
+                rect,
+                3,
+                Stroke::new(1.2_f32, visuals.weak_text_color()),
+                egui::StrokeKind::Inside,
+            );
+        }
+    }
+}
+
+fn code_block(ui: &mut Ui, mut code: String) {
+    // Drop the synthetic final newline, retaining actual blank lines.
+    code.pop();
+    Frame::new()
+        .fill(ui.visuals().extreme_bg_color)
+        .stroke(ui.visuals().widgets.noninteractive.bg_stroke)
+        .corner_radius(4)
+        .inner_margin(Margin::symmetric(12, 9))
+        .show(ui, |ui| {
+            ui.set_min_width(ui.available_width());
+            ui.add(egui::Label::new(egui::RichText::new(code).monospace().size(14.)).wrap());
+        });
+}
+
+fn table(ui: &mut Ui, index: usize, rows: Vec<Vec<Cow<'_, str>>>) {
+    let count = rows[0].len();
+    let gap = vec2(18., 9.);
+    let width = ((ui.available_width() - 24. + gap.x) / count as f32 - gap.x).floor().max(64.);
+    let total = (width + gap.x) * count as f32 - gap.x;
+    let border = ui.visuals().widgets.noninteractive.bg_stroke;
+    // Keep wrapping within each column, scrolling only the table if the
+    // columns no longer fit at a readable width.
+    egui::ScrollArea::horizontal().id_salt(("markdown-scroll", index)).show(ui, |ui| {
+        Frame::new().stroke(border).corner_radius(4).inner_margin(Margin::symmetric(9, 6)).show(
+            ui,
+            |ui| {
+                ui.set_min_width(total);
+                let left = ui.cursor().left();
+                let grid = egui::Grid::new(("markdown-table", index))
+                    .min_col_width(width)
+                    .max_col_width(width)
+                    .spacing(gap)
+                    .with_row_color(|row, style| match row {
+                        0 => Some(style.visuals.extreme_bg_color),
+                        n if n.is_multiple_of(2) => Some(style.visuals.faint_bg_color),
+                        _ => None,
+                    })
+                    .show(ui, |ui| {
+                        for (r, row) in rows.iter().enumerate() {
+                            let color = if r == 0 {
+                                ui.visuals().strong_text_color()
+                            } else {
+                                ui.visuals().text_color()
+                            };
+                            let style = TextFormat::simple(FontId::proportional(15.), color);
+                            for cell in row {
+                                let mut job = LayoutJob::default();
+                                inline(&mut job, cell, &style, ui.visuals());
+                                ui.add(egui::Label::new(job).wrap());
+                            }
+                            ui.end_row();
+                            if r == 0 && rows.len() > 1 {
+                                ui.painter().hline(
+                                    left..=left + total,
+                                    ui.cursor().top() - gap.y * 0.5,
+                                    border,
+                                );
+                            }
+                        }
+                    });
+                for col in 1..count {
+                    let x = left + col as f32 * (width + gap.x) - gap.x * 0.5;
+                    ui.painter().vline(x, grid.response.rect.y_range(), border);
+                }
+            },
+        );
+    });
+}
+
+// Never resolve an image, attachment, hyperlink or raw HTML as an external resource.
+pub(crate) fn body(ui: &mut Ui, source: &str) {
     if source.len() > 128 * 1024 {
         ui.label("Preview supports up to 128 KiB.");
         return;
     }
     for (i, block) in render(source, ui.visuals()).into_iter().enumerate() {
         match block {
-            Block::Text(job) => {
-                ui.add(egui::Label::new(job).wrap());
-            }
-            Block::Table(rows) => {
-                // Keep wide tables inside the modal, even on a narrow screen.
-                let width = (ui.available_width() / rows[0].len() as f32 - 10.).max(40.);
-                egui::ScrollArea::horizontal().id_salt(("markdown-scroll", i)).show(ui, |ui| {
-                    egui::Grid::new(("markdown-table", i)).striped(true).max_col_width(width).show(
-                        ui,
-                        |ui| {
-                            for (r, row) in rows.iter().enumerate() {
-                                let color = if r == 0 {
-                                    ui.visuals().strong_text_color()
-                                } else {
-                                    ui.visuals().text_color()
-                                };
-                                let style = TextFormat::simple(FontId::proportional(15.), color);
-                                for cell in row {
-                                    let mut job = LayoutJob::default();
-                                    inline(&mut job, cell, &style, ui.visuals());
-                                    ui.add(egui::Label::new(job).wrap());
-                                }
-                                ui.end_row();
-                            }
-                        },
-                    );
-                });
-            }
+            Block::Text(job) => paragraph(ui, job),
+            Block::Code(code) => code_block(ui, code),
+            Block::Table(rows) => table(ui, i, rows),
         }
     }
 }
@@ -187,43 +437,4 @@ pub(crate) fn show(state: &mut VsrAppState, ctx: &egui::Context) {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn tables_preserve_surrounding_text_and_fenced_code() {
-        let blocks = render(
-            "Hi\n| A | B |\n| :--- | ---: |\n猫 | **OK**\n~~~\nA|B\n---|---\n~~~",
-            &Visuals::dark(),
-        );
-        let [Block::Text(before), Block::Table(rows), Block::Text(after)] = blocks.as_slice()
-        else {
-            panic!()
-        };
-        assert_eq!(before.text, "Hi\n");
-        assert_eq!(rows, &[["A", "B"], ["猫", "**OK**"]]);
-        assert_eq!(after.text, "A|B\n---|---\n");
-    }
-
-    #[test]
-    fn headings_lists_and_inline_text() {
-        let Block::Text(job) =
-            render("# Привіт\r\n- **Hello** *world* `a*b`\n> Ω", &Visuals::dark()).remove(0)
-        else {
-            panic!()
-        };
-        assert_eq!(job.text, "Привіт\n•  Hello world a*b\n│  Ω\n");
-        assert_eq!(job.sections[0].format.font_id.size, 30.);
-        assert!(job.sections.iter().any(|s| s.format.italics));
-    }
-
-    #[test]
-    fn code_preserves_indentation_and_markers() {
-        let Block::Text(job) =
-            render("~~~rust\n  # **abc**\n~~~\n#tag\n*unfinished", &Visuals::light()).remove(0)
-        else {
-            panic!()
-        };
-        assert_eq!(job.text, "  # **abc**\n#tag\n*unfinished\n");
-    }
-}
+mod tests;
