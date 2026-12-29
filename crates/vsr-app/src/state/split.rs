@@ -110,6 +110,8 @@ impl VsrAppState {
             self.hover_popup = None;
             self.signature_help = None;
             self.lsp_host.clear_inlay_hints();
+            self.definition_picker = None;
+            self.reveal_target = None;
             self.active_tab = Some(id);
         }
         self.editor_focused = self.active_doc().is_some();

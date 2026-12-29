@@ -493,6 +493,11 @@ fn advanced_lsp_default_keybindings_use_editor_context() {
         ContextKeys::new().with_bool("editorTextFocus", false).with_bool("terminalFocus", true);
     let cases = [
         (KeyEventSpec::new(Modifiers::none(), "f2"), "editor.action.rename"),
+        (KeyEventSpec::new(Modifiers::none(), "f12"), "editor.action.revealDefinition"),
+        (
+            KeyEventSpec::new(Modifiers { alt: true, ..Modifiers::none() }, "f12"),
+            "editor.action.peekDefinition",
+        ),
         (
             KeyEventSpec::new(Modifiers { ctrl: true, ..Modifiers::none() }, "."),
             "editor.action.quickFix",

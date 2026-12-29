@@ -1,6 +1,7 @@
 //! Floating overlays: Command Palette, Quick Open, Theme Picker, Go To Line, About, FS modals,
 //! and LSP pickers (References, Document Symbols, Rename, Code Actions).
 
+mod definition;
 mod quick_input;
 
 use egui::{Align2, Context, CornerRadius, Key, RichText, ScrollArea, Stroke, Ui};
@@ -32,6 +33,10 @@ pub fn show(state: &mut VsrAppState, ctx: &Context) {
         return;
     }
     // LSP pickers take priority over the generic overlay system
+    if state.definition_picker.is_some() {
+        definition::show(state, ctx);
+        return;
+    }
     if state.references_picker.is_some() {
         show_references_picker(state, ctx);
         return;

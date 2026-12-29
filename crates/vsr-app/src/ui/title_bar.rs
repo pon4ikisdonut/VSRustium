@@ -221,6 +221,7 @@ const MENUS: &[(&str, Key, &[Item])] = &[
             Command("Go to Line/Column...", "workbench.action.gotoLine", "Ctrl+G"),
             Separator,
             Command("Go to Definition", "editor.action.revealDefinition", "F12"),
+            Command("Peek Definition", "editor.action.peekDefinition", "Alt+F12"),
             Command("Go to References", "editor.action.findReferences", "Shift+F12"),
         ],
     ),

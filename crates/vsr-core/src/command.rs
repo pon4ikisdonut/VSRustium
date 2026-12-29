@@ -286,6 +286,7 @@ pub fn builtin_commands() -> Vec<CommandDescriptor> {
         cmd!("editor.action.moveLinesDownAction", "Move Line Down", None, Some("Alt+Down")),
         cmd!("editor.action.copyLinesDownAction", "Copy Line Down", None, Some("Shift+Alt+Down")),
         cmd!("editor.action.revealDefinition", "Go to Definition", Some("Go"), Some("F12")),
+        cmd!("editor.action.peekDefinition", "Peek Definition", Some("Go"), Some("Alt+F12")),
         cmd!("workbench.action.tasks.runTask", "Run Task...", Some("Tasks"), None),
         cmd!("workbench.action.tasks.build", "Run Build Task", Some("Tasks"), Some("Ctrl+Shift+B")),
         cmd!("workbench.action.tasks.reRunTask", "Rerun Last Task...", Some("Tasks"), None),

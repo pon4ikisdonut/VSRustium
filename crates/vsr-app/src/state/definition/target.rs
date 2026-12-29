@@ -1,0 +1,287 @@
+use std::io::Read;
+use std::path::{Component, Path, PathBuf};
+use std::time::UNIX_EPOCH;
+
+use super::Preview;
+use crate::lsp_host::{file_uri_to_path, range_from_lsp};
+use vsr_core::{Position, Range};
+use vsr_editor::TextBuffer;
+use vsr_lsp::LspLocation;
+use vsr_workspace::snapshot::{open_regular_nofollow, regular_metadata, FileSnapshot};
+
+const PREVIEW_LIMIT: u64 = 2 * 1024 * 1024;
+const DIRECT_LIMIT: u64 = 16 * 1024 * 1024;
+
+#[derive(Clone)]
+pub(crate) struct Target {
+    pub(crate) path: PathBuf,
+    pub(crate) range: Range,
+    pub(crate) label: String,
+    root: Option<PathBuf>,
+    direct: bool,
+}
+
+pub(super) enum Loaded {
+    Preview(Preview),
+    Jump(Position, Option<(PathBuf, Vec<u8>, FileSnapshot)>),
+}
+
+// The editor stores canonical Windows paths with the extended prefix. LSP
+// file URIs normally omit it and may lowercase the drive letter.
+pub(super) fn key(path: &Path) -> PathBuf {
+    #[cfg(windows)]
+    if let Some(text) = path.to_str() {
+        let mut path = vsr_lsp::client::normalize_extended_windows_path(text).replace('/', "\\");
+        if path.as_bytes().get(1) == Some(&b':') {
+            path[..1].make_ascii_uppercase();
+        }
+        return PathBuf::from(path);
+    }
+    path.to_owned()
+}
+
+fn local_path(uri: &str) -> Option<PathBuf> {
+    if uri.contains(['?', '#', '\\']) {
+        return None;
+    }
+    let path = file_uri_to_path(uri)?;
+    if !path.is_absolute() || path.components().any(|c| matches!(c, Component::ParentDir)) {
+        return None;
+    }
+    for name in
+        path.components().filter_map(|c| if let Component::Normal(n) = c { Some(n) } else { None })
+    {
+        let name = name.to_str()?;
+        if name.chars().any(char::is_control) || name.contains('\\') {
+            return None;
+        }
+        #[cfg(windows)]
+        if name.contains(':') || name.ends_with([' ', '.']) {
+            return None;
+        }
+    }
+    Some(key(&path))
+}
+
+impl Target {
+    pub(super) fn from_location(
+        location: LspLocation,
+        roots: &[(PathBuf, String)],
+        direct: bool,
+    ) -> Option<Self> {
+        let path = local_path(&location.uri)?;
+        let range = location.range;
+        if range.end < range.start {
+            return None;
+        }
+        let root = roots
+            .iter()
+            .map(|(root, _)| key(root))
+            .filter(|r| path.starts_with(r))
+            .max_by_key(|r| r.components().count());
+        // Only a direct single-result F12 can follow a local dependency
+        // outside the workspace. No preview probes a path outside the roots.
+        if !direct && root.is_none() {
+            return None;
+        }
+        let label = match &root {
+            Some(root) if roots.len() == 1 => path.strip_prefix(root).ok()?.display().to_string(),
+            _ => path.display().to_string(),
+        };
+        Some(Self { path, range, label, root, direct })
+    }
+
+    fn read(&self, open: bool) -> Result<(PathBuf, Vec<u8>, FileSnapshot), String> {
+        if self.root.is_none() && !(self.direct && open) {
+            return Err("Definition outside the workspace".into());
+        }
+        let invalid = || "Expected a regular local file without symbolic links".to_owned();
+        // Check from the root down so no metadata request traverses a link.
+        for component in self.path.ancestors().collect::<Vec<_>>().into_iter().rev() {
+            if self.root.as_ref().is_some_and(|root| !component.starts_with(root)) {
+                continue;
+            }
+            let metadata = component.symlink_metadata().map_err(|_| invalid())?;
+            if !regular_metadata(&metadata, component != self.path) {
+                return Err(invalid());
+            }
+        }
+        let canonical = self.path.canonicalize().map_err(|_| invalid())?;
+        if key(&canonical) != self.path {
+            return Err(invalid());
+        }
+        let file = open_regular_nofollow(&canonical).map_err(|_| invalid())?;
+        let meta = file.metadata().map_err(|_| invalid())?;
+        let limit = if self.direct && open { DIRECT_LIMIT } else { PREVIEW_LIMIT };
+        if meta.len() > limit {
+            return Err("Definition file too large".into());
+        }
+        let mut bytes = Vec::new();
+        file.take(limit + 1).read_to_end(&mut bytes).map_err(|e| e.to_string())?;
+        if bytes.len() as u64 != meta.len() || bytes.contains(&0) {
+            return Err("Expected a stable UTF-8 text file".into());
+        }
+        let mtime = meta
+            .modified()
+            .ok()
+            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+            .map_or(0, |t| t.as_nanos());
+        let snapshot = FileSnapshot::from_bytes(&bytes, mtime);
+        Ok((canonical, bytes, snapshot))
+    }
+
+    pub(super) fn load(
+        &self,
+        memory: Option<(TextBuffer, bool)>,
+        expected: Option<FileSnapshot>,
+        open: bool,
+    ) -> Result<Loaded, String> {
+        let (buffer, dirty, disk) = if let Some((buffer, dirty)) = memory {
+            (buffer, dirty, None)
+        } else {
+            let (path, bytes, snapshot) = self.read(open)?;
+            if expected.is_some_and(|old| old != snapshot) {
+                return Err("Definition changed on disk. Request definitions again.".into());
+            }
+            let text = std::str::from_utf8(&bytes).map_err(|_| "Expected UTF-8 text")?;
+            let buffer = TextBuffer::from_text(text.strip_prefix('\u{feff}').unwrap_or(text));
+            (buffer, false, Some((path, bytes, snapshot)))
+        };
+        let position =
+            range_from_lsp(&buffer, self.range).ok_or("Invalid UTF-16 definition range")?.start;
+        if open {
+            return Ok(Loaded::Jump(position, disk));
+        }
+        let mut prefix = String::new();
+        let lines = (position.line.saturating_sub(3)..(position.line + 5).min(buffer.len_lines()))
+            .map(|line| {
+                let len = buffer.line_len_chars(line);
+                let start =
+                    if line == position.line { position.character.saturating_sub(48) } else { 0 };
+                let end = (start + 160).min(len);
+                let base = buffer.line_to_char(line);
+                let mut text = String::new();
+                if start > 0 {
+                    text.push('…');
+                }
+                let mut from = start;
+                if line == position.line {
+                    text.push_str(
+                        &buffer
+                            .slice_chars(base + start, base + position.character)
+                            .replace('\t', "    "),
+                    );
+                    prefix.clone_from(&text);
+                    from = position.character;
+                }
+                text.push_str(&buffer.slice_chars(base + from, base + end).replace('\t', "    "));
+                if end < len {
+                    text.push('…');
+                }
+                (line, text)
+            })
+            .collect();
+        Ok(Loaded::Preview(Preview {
+            lines,
+            prefix,
+            position,
+            dirty,
+            snapshot: disk.map(|(_, _, s)| s),
+        }))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+    use vsr_lsp::path_to_file_uri;
+
+    fn location(path: &Path) -> LspLocation {
+        LspLocation { uri: path_to_file_uri(path), range: Range::empty_at(Position::zero()) }
+    }
+
+    #[test]
+    fn peek_definition_anchors_the_visible_prefix_after_tabs_clipping_and_utf16() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let src = root.join("source.rs");
+        for (padding, shown) in [(32, 32), (70, 43)] {
+            let before = format!("{}字😀fn ", "\t".repeat(padding));
+            let buffer = TextBuffer::from_text(&format!("first\n{before}foo() {{}}\n"));
+            let mut item = location(&src);
+            item.range = Range::empty_at(Position::new(1, before.encode_utf16().count()));
+            let target =
+                Target::from_location(item, &[(root.clone(), "project".into())], false).unwrap();
+            let Loaded::Preview(preview) = target.load(Some((buffer, true)), None, false).unwrap()
+            else {
+                panic!("no preview")
+            };
+            let ellipsis = if padding > 48 { "…" } else { "" };
+            assert_eq!(preview.prefix, format!("{ellipsis}{}字😀fn ", "    ".repeat(shown)));
+            assert_eq!(preview.lines[1].1.strip_prefix(&preview.prefix), Some("foo() {}"));
+            assert_eq!(preview.position.character, before.chars().count());
+        }
+    }
+
+    #[test]
+    fn peek_definition_confines_disk_reads_and_preserves_a_direct_dependency_jump() {
+        let temp = tempfile::tempdir().unwrap();
+        let base = temp.path().canonicalize().unwrap();
+        let root = base.join("project");
+        fs::create_dir(&root).unwrap();
+        let roots = [(root.clone(), "project".to_owned())];
+        let dependency = base.join("dependency.rs");
+        fs::write(&dependency, "fn dep() {}").unwrap();
+        assert!(Target::from_location(location(&dependency), &roots, false).is_none());
+        let direct = Target::from_location(location(&dependency), &roots, true).unwrap();
+        assert!(direct.load(None, None, false).is_err());
+        assert!(matches!(direct.load(None, None, true), Ok(Loaded::Jump(_, Some(_)))));
+        let traversal = root.join("..").join("dependency.rs");
+        assert!(Target::from_location(location(&traversal), &roots, false).is_none());
+        for uri in [
+            "https://example.test/a",
+            "file://host/a",
+            "file:////host/a",
+            "file:///a%00b",
+            "file:///a?b",
+            "file:///a#b",
+        ] {
+            assert!(local_path(uri).is_none());
+        }
+        let file = root.join("модуль 😀.rs");
+        let mut target = Target::from_location(location(&file), &roots, false).unwrap();
+        for bytes in [&[0xff][..], b"a\0b"] {
+            fs::write(&file, bytes).unwrap();
+            assert!(target.load(None, None, false).is_err());
+        }
+        fs::File::create(&file).unwrap().set_len(PREVIEW_LIMIT + 1).unwrap();
+        assert!(target.load(None, None, false).is_err());
+        fs::write(&file, "\u{feff}😀a\r\nb").unwrap();
+        target.range = Range::empty_at(Position::new(0, 1));
+        assert!(target.load(None, None, false).is_err());
+        target.range = Range::empty_at(Position::new(0, 2));
+        let Loaded::Preview(preview) = target.load(None, None, false).unwrap() else { panic!() };
+        assert_eq!(preview.position, Position::new(0, 1));
+        assert_eq!(preview.lines[0].1, "😀a");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn peek_definition_rejects_symbolic_files_and_parent_directories() {
+        use std::os::unix::fs::symlink;
+        let temp = tempfile::tempdir().unwrap();
+        let base = temp.path().canonicalize().unwrap();
+        let root = base.join("project");
+        fs::create_dir(&root).unwrap();
+        let roots = [(root.clone(), "project".to_owned())];
+        fs::write(base.join("outside"), "hidden").unwrap();
+        symlink(base.join("outside"), root.join("link")).unwrap();
+        symlink(&base, root.join("dir")).unwrap();
+        for file in ["link", "dir/outside"] {
+            let target = Target::from_location(location(&root.join(file)), &roots, false).unwrap();
+            assert!(target.load(None, None, false).is_err());
+            assert!(target.load(None, None, true).is_err());
+        }
+    }
+}

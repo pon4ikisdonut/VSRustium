@@ -200,6 +200,7 @@ impl VsrAppState {
     /// Retire the token before scheduling shutdown. Preserve negotiated folder
     /// routing so reopening a file never sends it to a surviving sibling.
     pub(super) fn detach_lsp_session(&mut self, session: &LspSession) {
+        self.definition_picker.take_if(|p| p.session.token.ptr_eq(&session.token));
         let key = session.key();
         self.lsp_host.sessions.remove(&key);
         self.lsp_host.starting.remove(&key);

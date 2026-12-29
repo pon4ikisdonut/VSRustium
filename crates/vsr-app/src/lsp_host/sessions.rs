@@ -85,10 +85,12 @@ fn renamed_root_rejects_queued_messages_and_keeps_other_diagnostics() {
         },
         AsyncMessage::LspGotoDefReady {
             session: old.clone(),
-            location: Some(LspLocation {
+            request_id: 1,
+            path: path.clone(),
+            result: Ok(vec![LspLocation {
                 uri: path_to_file_uri(&a.join("test.txt")),
                 range: Range::empty_at(Position::zero()),
-            }),
+            }]),
         },
         formatting(&state, &old),
     ] {

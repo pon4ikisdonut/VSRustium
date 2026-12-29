@@ -3,6 +3,7 @@
 use super::*;
 use serde_json::json;
 
+mod definition;
 mod idle;
 
 const RECORDER: &str = r#"
@@ -25,6 +26,7 @@ while True:
     m = msg['method']
     if m == 'initialize':
         p = msg['params']
+        assert p['capabilities']['textDocument']['definition']['linkSupport']
         info = [p['rootUri'], [w['uri'] for w in p['workspaceFolders']]]
         folders = {'supported': sys.argv[1] == 'multi'}
         send(msg['id'], dict(capabilities=dict(workspace=dict(workspaceFolders=folders), textDocumentSync=1)))
@@ -33,6 +35,12 @@ while True:
         d = p['textDocument']
         text = d.get('text') if 'contentChanges' not in p else p['contentChanges'][0]['text']
         events.append([m.split('/')[-1], d['uri'], text])
+    elif m == 'test/definitions':
+        definitions = msg['params']
+        send(msg['id'], None)
+    elif m == 'textDocument/definition':
+        assert msg['params'] == definitions['query']
+        send(msg['id'], definitions['result'])
     elif m == 'test/dump': send(msg['id'], [info, events])
     elif m == 'shutdown': send(msg['id'], None)
     elif m == 'exit': break

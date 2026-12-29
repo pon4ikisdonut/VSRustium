@@ -1,0 +1,264 @@
+//! F12 and Peek share the same source identity, target checks and navigation.
+//! Only the selected row can initiate a disk read. A new selection drops the
+//! old receiver, so a delayed preview can never navigate to the previous row.
+mod target;
+
+use super::*;
+use crate::lsp_host::{position_to_lsp, LspSession};
+use target::{key, Loaded, Target};
+use tokio::sync::{oneshot, Semaphore};
+use vsr_lsp::client::MAX_DEFINITIONS;
+
+type Version = (DocumentId, u64);
+
+pub(crate) struct Picker {
+    pub(crate) session: LspSession,
+    source: PathBuf,
+    version: Version,
+    pub(crate) request: u64,
+    peek: bool,
+    expected: HashMap<PathBuf, Version>,
+    pub(crate) targets: Vec<Target>,
+    pub(crate) truncated: bool,
+    pub(crate) selected: usize,
+    pub(crate) preview: Option<Preview>,
+    pub(crate) error: Option<String>,
+    opening: bool,
+    pending: Option<oneshot::Receiver<Result<Loaded, String>>>,
+    gate: Arc<Semaphore>,
+}
+
+pub(crate) struct Preview {
+    pub(crate) lines: Vec<(usize, String)>,
+    // Display text before the target, including clipping and expanded tabs.
+    pub(crate) prefix: String,
+    pub(crate) position: Position,
+    pub(crate) dirty: bool,
+    snapshot: Option<FileSnapshot>,
+}
+
+impl Picker {
+    fn current(&self, state: &VsrAppState) -> bool {
+        state.active_doc().is_some_and(|doc| {
+            doc.path.as_ref() == Some(&self.source)
+                && (doc.id, doc.version) == self.version
+                && doc.language == self.session.language
+        }) && state.lsp_host.definition_current(&self.session, &self.source)
+    }
+
+    fn target_current(&self, state: &VsrAppState, target: &Target) -> bool {
+        let current = state.definition_tab(&target.path).map(|(_, doc)| (doc.id, doc.version));
+        current == self.expected.get(&target.path).copied()
+    }
+}
+
+impl VsrAppState {
+    pub(crate) fn request_definition(&mut self, peek: bool) {
+        let Some(id) = self.active_tab else { return };
+        let Some(TabContent::Editor(doc)) =
+            self.tabs.iter_mut().find(|t| t.id == id).map(|t| &mut t.content)
+        else {
+            return;
+        };
+        let Some(path) = doc.path.clone() else { return };
+        let Some(pos) = position_to_lsp(&doc.buffer, doc.cursor_position()) else { return };
+        // A prior command in this input batch may not have painted yet.
+        if doc.has_journal() && self.lsp_host.document_client(&path, doc.language).is_some() {
+            let edits = doc
+                .take_journal()
+                .into_iter()
+                .map(|edit| {
+                    vsr_lsp::LspTextEdit::new(
+                        vsr_lsp::LspRange {
+                            start: edit.start_pos_utf16.into(),
+                            end: edit.end_pos_utf16.into(),
+                        },
+                        edit.new_text,
+                    )
+                })
+                .collect();
+            self.lsp_host.did_change_lazy(
+                &path,
+                doc.language,
+                Self::wire_version(doc.version),
+                edits,
+                || doc.buffer.text(),
+            );
+        }
+        let version = (doc.id, doc.version);
+        let Some((request, session)) =
+            self.lsp_host.request_goto_definition(&path, doc.language, pos)
+        else {
+            self.toast(NotificationLevel::Info, "No running LSP server for this language");
+            return;
+        };
+        let expected = self
+            .tabs
+            .iter()
+            .filter_map(|tab| {
+                let TabContent::Editor(doc) = &tab.content else { return None };
+                Some((key(doc.path.as_deref()?), (doc.id, doc.version)))
+            })
+            .collect();
+        self.hover_popup = None;
+        self.completion_popup = Default::default();
+        self.signature_help = None;
+        self.definition_picker = Some(Picker {
+            session,
+            source: path,
+            version,
+            request,
+            peek,
+            expected,
+            targets: vec![],
+            truncated: false,
+            selected: 0,
+            preview: None,
+            error: None,
+            opening: false,
+            pending: None,
+            gate: Arc::new(Semaphore::new(1)),
+        });
+    }
+
+    fn definition_tab(&self, path: &Path) -> Option<(u64, &EditorDocument)> {
+        self.tabs.iter().find_map(|tab| {
+            let TabContent::Editor(doc) = &tab.content else { return None };
+            (key(doc.path.as_deref()?) == path).then_some((tab.id, doc.as_ref()))
+        })
+    }
+
+    pub(super) fn receive_definitions(
+        &mut self,
+        request: u64,
+        source: &Path,
+        result: Result<Vec<LspLocation>, String>,
+    ) {
+        let Some(picker) = &self.definition_picker else { return };
+        if picker.request != request || picker.source != source || !picker.targets.is_empty() {
+            return;
+        }
+        if !picker.current(self) {
+            self.definition_picker = None;
+            return;
+        }
+        let mut picker = self.definition_picker.take().expect("checked above");
+        let locations = match result {
+            Ok(locations) if locations.is_empty() => {
+                self.toast(NotificationLevel::Info, "No definition found");
+                return;
+            }
+            Ok(locations) => locations,
+            Err(error) => {
+                self.toast(
+                    NotificationLevel::Error,
+                    format!("Definition: {}", error.chars().take(240).collect::<String>()),
+                );
+                return;
+            }
+        };
+        let direct = !picker.peek && locations.len() == 1;
+        picker.truncated = locations.len() > MAX_DEFINITIONS;
+        for loc in locations.into_iter().take(MAX_DEFINITIONS) {
+            let Some(target) = Target::from_location(loc, &self.folders, direct) else { continue };
+            if !picker.targets.iter().any(|t| t.path == target.path && t.range == target.range) {
+                picker.targets.push(target);
+            }
+        }
+        if picker.targets.is_empty() {
+            self.toast(
+                NotificationLevel::Warning,
+                "No local definition available in this workspace",
+            );
+            return;
+        }
+        self.definition_picker = Some(picker);
+        self.select_definition(0, direct);
+    }
+
+    pub(crate) fn select_definition(&mut self, index: usize, open: bool) {
+        let Some(mut picker) = self.definition_picker.take() else { return };
+        let Some(target) = picker.targets.get(index).cloned() else { return };
+        if !picker.current(self) || !picker.target_current(self, &target) {
+            return;
+        }
+        // Repeated Enter while verifying the reviewed bytes must not
+        // replace a checked open with a second, unchecked one.
+        if picker.opening && index == picker.selected {
+            self.definition_picker = Some(picker);
+            return;
+        }
+        let expected = picker
+            .preview
+            .as_ref()
+            .filter(|_| open && index == picker.selected)
+            .and_then(|p| p.snapshot);
+        let memory =
+            self.definition_tab(&target.path).map(|(_, doc)| (doc.buffer.clone(), doc.is_dirty()));
+        picker.selected = index;
+        picker.opening = open;
+        picker.error = None;
+        picker.preview = None;
+        let (mut tx, rx) = oneshot::channel();
+        picker.pending = Some(rx);
+        let gate = Arc::clone(&picker.gate);
+        self.definition_picker = Some(picker);
+        let repaint = self.repaint_cb.clone();
+        self.runtime.spawn(async move {
+            let permit = tokio::select! {
+                biased;
+                _ = tx.closed() => return,
+                permit = gate.acquire_owned() => permit,
+            };
+            let result = tokio::task::spawn_blocking(move || {
+                let _permit = permit;
+                target.load(memory, expected, open)
+            })
+            .await
+            .unwrap_or_else(|_| Err("Definition preview interrupted".into()));
+            if tx.send(result).is_ok() {
+                if let Some(cb) = repaint {
+                    cb();
+                }
+            }
+        });
+    }
+
+    /// Escape is checked before polling, even when a direct jump completes in
+    /// the very same frame. Only validated bytes can create a new editor.
+    pub(crate) fn poll_definition(&mut self) {
+        let Some(mut picker) = self.definition_picker.take() else { return };
+        if !picker.current(self) {
+            return;
+        }
+        if let Some(target) = picker.targets.get(picker.selected) {
+            if !picker.target_current(self, target) {
+                return;
+            }
+        }
+        if let Some(mut pending) = picker.pending.take() {
+            match pending.try_recv() {
+                Ok(Ok(Loaded::Preview(preview))) => picker.preview = Some(preview),
+                Ok(Ok(Loaded::Jump(position, file))) => {
+                    if let Some((path, bytes, snapshot)) = file {
+                        self.register_file(path, &bytes, snapshot);
+                    } else if let Some((id, _)) =
+                        self.definition_tab(&picker.targets[picker.selected].path)
+                    {
+                        self.select_tab(id);
+                    } else {
+                        return;
+                    }
+                    self.navigate_to(position);
+                    return;
+                }
+                Ok(Err(err)) => picker.error = Some(err),
+                Err(oneshot::error::TryRecvError::Empty) => picker.pending = Some(pending),
+                Err(oneshot::error::TryRecvError::Closed) => {
+                    picker.error = Some("Definition preview interrupted".into())
+                }
+            }
+        }
+        self.definition_picker = Some(picker);
+    }
+}

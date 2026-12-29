@@ -31,6 +31,7 @@ pub mod workspace;
 use workspace::WorkspaceMap;
 
 const DEFAULT_REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
+pub const MAX_DEFINITIONS: usize = 32;
 const DEFAULT_SHUTDOWN_GRACE: Duration = Duration::from_secs(2);
 const DEFAULT_KILL_WAIT: Duration = Duration::from_secs(2);
 const WRITER_QUEUE_DEPTH: usize = 64;
@@ -93,6 +94,7 @@ pub struct LspClient {
     status: Arc<AtomicU8>,
     sync_kind: AtomicU8,
     signature_triggers: OnceLock<SignatureTriggers>,
+    utf16_positions: OnceLock<bool>,
     semantic_legend: OnceLock<semantic::Legend>,
     semantic_refresh: watch::Receiver<u64>,
     inlay_provider: OnceLock<bool>,
@@ -315,6 +317,7 @@ impl LspClient {
             status,
             sync_kind: AtomicU8::new(TextDocumentSyncKind::Full as u8),
             signature_triggers: OnceLock::new(),
+            utf16_positions: OnceLock::new(),
             semantic_legend: OnceLock::new(),
             semantic_refresh,
             inlay_provider: OnceLock::new(),
@@ -428,6 +431,7 @@ impl LspClient {
                 "textDocument": {
                     "semanticTokens": semantic::capabilities(),
                     "inlayHint": { "dynamicRegistration": false },
+                    "definition": { "linkSupport": true },
                     "synchronization": {
                         "didSave": true,
                         "dynamicRegistration": false
@@ -451,6 +455,9 @@ impl LspClient {
             == Some(true);
         let _ = self.folder_support.set(supported);
         let detected = TextDocumentSyncKind::from_initialize_result(&caps);
+        let _ = self
+            .utf16_positions
+            .set(caps["capabilities"].get("positionEncoding").is_none_or(|v| v == "utf-16"));
         let _ = self.inlay_provider.set(inlay::supported(&caps));
         if let Some(legend) = semantic::Legend::from_initialize_result(&caps) {
             let _ = self.semantic_legend.set(legend);
@@ -618,6 +625,9 @@ impl LspClient {
         uri: &str,
         position: Position,
     ) -> Result<Vec<LspLocation>, LspError> {
+        if self.utf16_positions.get() == Some(&false) {
+            return Err(LspError::Protocol("Definition requires UTF-16 positions".into()));
+        }
         let span = tracing::debug_span!("lsp_definition", server = %self.server_cmd, %uri);
         let value = self
             .request(
@@ -630,7 +640,21 @@ impl LspClient {
             )
             .instrument(span)
             .await?;
-        Ok(LspLocation::list_from_json(&value))
+        // Keep one overflow entry so the picker can report truncation. Never
+        // turn a partial or malformed list into an automatic jump.
+        if value.is_null() {
+            return Ok(Vec::new());
+        }
+        let items = value.as_array().map_or(std::slice::from_ref(&value), Vec::as_slice);
+        items
+            .iter()
+            .take(MAX_DEFINITIONS + 1)
+            .map(|item| {
+                crate::types::parse_single_location(item)
+                    .filter(|loc| !loc.uri.is_empty() && loc.uri.len() <= 8192)
+                    .ok_or_else(|| LspError::Protocol("Invalid definition location".into()))
+            })
+            .collect()
     }
 
     /// Sends `textDocument/formatting` and parses edits into `vsr_core::TextEdit`.

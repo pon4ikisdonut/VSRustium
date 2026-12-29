@@ -108,10 +108,12 @@ fn stopping_a_secondary_drops_only_its_diagnostics_requests_and_late_results() {
         },
         AsyncMessage::LspGotoDefReady {
             session: two.clone(),
-            location: Some(LspLocation {
+            request_id: 1,
+            path: second.clone(),
+            result: Ok(vec![LspLocation {
                 uri: path_to_file_uri(&first),
                 range: Range::empty_at(Position::zero()),
-            }),
+            }]),
         },
         AsyncMessage::LspStateChanged {
             session: two.clone(),

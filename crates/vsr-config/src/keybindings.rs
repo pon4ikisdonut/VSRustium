@@ -250,6 +250,7 @@ impl KeybindingMatcher {
             ("ctrl+shift+space", "editor.action.triggerSignatureHelp", Some("editorTextFocus")),
             ("ctrl+.", "editor.action.quickFix", Some("editorTextFocus")),
             ("f12", "editor.action.revealDefinition", Some("editorTextFocus")),
+            ("alt+f12", "editor.action.peekDefinition", Some("editorTextFocus")),
             ("f2", "editor.action.rename", Some("editorTextFocus")),
             ("shift+f12", "editor.action.findReferences", Some("editorTextFocus")),
             ("shift+alt+f", "editor.action.formatDocument", Some("editorTextFocus")),

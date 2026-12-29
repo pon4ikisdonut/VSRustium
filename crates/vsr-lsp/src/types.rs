@@ -243,7 +243,7 @@ impl LspLocation {
     }
 }
 
-fn parse_single_location(value: &Value) -> Option<LspLocation> {
+pub(crate) fn parse_single_location(value: &Value) -> Option<LspLocation> {
     if let (Some(uri), Some(range_val)) =
         (value.get("uri").and_then(Value::as_str), value.get("range"))
     {

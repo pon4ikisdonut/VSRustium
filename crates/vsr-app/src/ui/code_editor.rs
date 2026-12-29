@@ -306,14 +306,38 @@ pub fn show(state: &mut VsrAppState, ui: &mut Ui, tab_idx: usize, is_primary: bo
         cell: char_width,
         wrap_cols,
     };
-    let first_line = doc.scroll.first_visible_line.min(total_lines - 1);
+    let mut first_line = doc.scroll.first_visible_line.min(total_lines - 1);
     let (doc_id, doc_ver, doc_lang) = (doc.id, doc.version, doc.language);
 
     // Mouse wheel scroll inside editor
     if let Some(TabContent::Editor(doc)) = state.tabs.get_mut(tab_idx).map(|t| &mut t.content) {
+        // Consume an explicit navigation before applying any manual input.
+        // Neither the idle repaint nor pointer motion should re-center the caret.
+        if is_primary
+            && state.reveal_target.take().is_some_and(|(id, version, pos)| {
+                id == doc.id && version == doc.version && pos == doc.cursor_position()
+            })
+        {
+            let pos = doc.cursor_position();
+            rows::request_unfold(ui, pane, doc);
+            doc.scroll.first_visible_line =
+                pos.line.saturating_sub(5.min(geometry.page_rows() - 1));
+            if wrap_cols == usize::MAX {
+                reveal_column(doc, editor_rect.width() - gutter_w - 12., char_width, tab_size);
+            } else {
+                rows::reveal_wrapped(ui, pane, doc, geometry);
+            }
+            first_line = doc.scroll.first_visible_line;
+            doc.scroll.offset_y = first_line as f32 * line_height;
+        } else if wrap_cols != usize::MAX {
+            rows::restore_wrapped(ui, pane, doc, geometry);
+            first_line = doc.scroll.first_visible_line.min(total_lines - 1);
+        }
         if ui.rect_contains_pointer(avail_rect) {
             let scroll_delta = ui.input(|i| i.smooth_scroll_delta);
             if scroll_delta.y.abs() > 0.1 || scroll_delta.x.abs() > 0.1 {
+                // Only a change of logical line invalidates a wrapped origin.
+                // A tiny wheel movement on a single-line file must keep it.
                 let max_offset = (total_lines.saturating_sub(1) as f32) * line_height;
                 if (doc.scroll.offset_y / line_height).floor() as usize != first_line {
                     doc.scroll.offset_y = first_line as f32 * line_height;
@@ -358,6 +382,7 @@ pub fn show(state: &mut VsrAppState, ui: &mut Ui, tab_idx: usize, is_primary: bo
             handle_hint_keys(state, ui);
         }
     }
+    let mut wrapped_before = None;
     // Pointer movement after scrolling must not reveal the caret and undo the scroll.
     if has_focus
         && ui.input(|i| {
@@ -373,6 +398,11 @@ pub fn show(state: &mut VsrAppState, ui: &mut Ui, tab_idx: usize, is_primary: bo
             })
         })
     {
+        if wrap_cols != usize::MAX {
+            if let Some(TabContent::Editor(doc)) = state.tabs.get(tab_idx).map(|t| &t.content) {
+                wrapped_before = Some(rows::WrappedOrigin::capture(ui, pane, doc, geometry));
+            }
+        }
         handle_keyboard_input(state, ui, &ctx, tab_idx, geometry.page_rows());
         if let Some(TabContent::Editor(doc)) = state.tabs.get_mut(tab_idx).map(|t| &mut t.content) {
             if matches!(resource.editor_word_wrap, WordWrap::Off) {
@@ -399,6 +429,9 @@ pub fn show(state: &mut VsrAppState, ui: &mut Ui, tab_idx: usize, is_primary: bo
     let pending_syntax_edits = doc.take_pending_syntax_edits();
     let journal = doc.take_journal();
     let post_ver = doc.version;
+    if let Some(before) = wrapped_before.filter(|_| doc.id == doc_id) {
+        before.after_input(ui, pane, doc, geometry, &journal);
+    }
     // The journal may also contain commands handled before this frame's keyboard input.
     if let Some(path) = doc.path.as_deref() {
         if state.lsp_host.document_client(path, doc_lang).is_some() {
@@ -2244,6 +2277,87 @@ mod input_tests {
     }
 
     #[test]
+    fn definition_navigation_unfolds_only_ancestors_once() {
+        let (ctx, mut state) = editor();
+        let doc = state.active_doc_mut().unwrap();
+        doc.language = LanguageId::Rust;
+        doc.replace_all_text(
+            "fn a() {\r\n  if ok {\r\n    target();\r\n  }\r\n}\r\nfn b() {\r\n  other();\r\n}",
+        );
+        doc.folded_lines.extend([0, 1, 5]);
+        let target = vsr_core::Position::new(2, 4);
+        doc.set_cursor_position(target);
+        state.reveal_target = Some((doc.id, doc.version, target));
+        frame(&ctx, &mut state, vec![]);
+        let doc = state.active_doc_mut().unwrap();
+        assert_eq!(doc.cursor_position(), target);
+        assert_eq!(doc.folded_lines.iter().copied().collect::<Vec<_>>(), [5]);
+        doc.folded_lines.insert(1);
+        frame(&ctx, &mut state, vec![]);
+        assert!(state.active_doc().unwrap().folded_lines.contains(&1));
+    }
+
+    #[test]
+    fn definition_navigation_keeps_a_wrapped_jump_on_small_scroll_and_reveals_after_motion() {
+        let (ctx, mut state) = editor();
+        state.settings.editor_word_wrap = WordWrap::On;
+        state.settings.editor_sticky_scroll_enabled = false;
+        let prefix = "🌍Ж\t".repeat(2800);
+        let col = prefix.chars().count();
+        let doc = state.active_doc_mut().unwrap();
+        doc.replace_all_text(&format!("{prefix}target"));
+        let target = vsr_core::Position::new(0, col);
+        doc.set_cursor_position(target);
+        state.reveal_target = Some((doc.id, doc.version, target));
+
+        let draw_at = |state: &mut VsrAppState, width, events| {
+            let input = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(width, 600.))),
+                events,
+                ..Default::default()
+            };
+            let mut start = None;
+            let _ = ctx.run(input, |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    let id = state.active_doc().unwrap().id;
+                    let slot = ui.id().with("editor-pane").with(("wrapped-start", id));
+                    let idx =
+                        state.tabs.iter().position(|t| Some(t.id) == state.active_tab).unwrap();
+                    show(state, ui, idx, true);
+                    start = ui.data(|d| d.get_temp::<rows::WrappedStart>(slot));
+                });
+            });
+            start.map_or(0, |anchor| anchor.start)
+        };
+
+        let draw = |state: &mut VsrAppState, events| draw_at(state, 850., events);
+        let start = draw(&mut state, vec![]);
+        assert!(start > col / 2 && start < col);
+        let original = state.active_tab.unwrap();
+        state.new_untitled_tab();
+        assert_eq!(draw(&mut state, vec![]), 0);
+        state.select_tab(original);
+        assert_eq!(draw(&mut state, vec![]), start);
+        assert!(draw_at(&mut state, 480., vec![]) > col / 2);
+        assert_eq!(draw(&mut state, vec![]), start);
+        assert_eq!(state.active_doc().unwrap().cursor_position(), target);
+        let wheel = Event::MouseWheel {
+            unit: egui::MouseWheelUnit::Point,
+            delta: egui::vec2(0., -2.),
+            modifiers: Modifiers::NONE,
+        };
+        assert_eq!(draw(&mut state, vec![Event::PointerMoved(pos2(200., 120.)), wheel]), start);
+        assert_eq!(draw(&mut state, vec![key(Key::ArrowRight, Modifiers::NONE)]), start);
+        assert_eq!(state.active_doc().unwrap().cursor_position().character, col + 1);
+        assert_eq!(draw(&mut state, vec![Event::Text("Ж".into())]), start);
+        assert_eq!(state.active_doc().unwrap().cursor_position().character, col + 2);
+        // Reveal a distant cursor even when the previous origin is already gone.
+        assert_eq!(draw(&mut state, vec![key(Key::Home, Modifiers::NONE)]), 0);
+        assert!(draw(&mut state, vec![key(Key::End, Modifiers::NONE)]) > col / 2);
+        assert_eq!(state.active_doc().unwrap().cursor_position().character, col + 7);
+    }
+
+    #[test]
     fn secondary_gutter_click_edits_the_painted_line_without_toggling() {
         let (ctx, mut state) = editor();
         state.settings.editor_font_size = 14.;
@@ -2342,6 +2456,41 @@ mod input_tests {
         click(&ctx, &mut state, pos2(54., 36.));
         let pos = state.active_doc().unwrap().cursor_position();
         assert_eq!((pos.line, pos.character), (3, 10));
+    }
+
+    #[test]
+    fn definition_navigation_reveals_unicode_column_once_and_preserves_manual_scroll() {
+        let (ctx, mut state) = editor();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("jump.txt");
+        let prefix = "Ж🌍\t".repeat(900);
+        std::fs::write(&path, format!("header\r\n{prefix}target")).unwrap();
+        let doc = state.active_doc_mut().unwrap();
+        doc.path = Some(path.canonicalize().unwrap());
+        doc.replace_all_text(&format!("header\r\n{prefix}target"));
+        state.settings.editor_word_wrap = WordWrap::Off;
+        let col = prefix.chars().count();
+        state.open_file_at(&path, 2, col + 1);
+        frame(&ctx, &mut state, vec![]);
+        let doc = state.active_doc().unwrap();
+        assert_eq!(doc.cursor_position(), vsr_core::Position::new(1, col));
+        let font = FontId::monospace(state.tab_options(0).editor_font_size.clamp(9., 36.));
+        let cell = ctx.fonts(|f| {
+            let ppp = f.pixels_per_point();
+            (f.glyph_width(&font, 'M') * ppp).round().max(1.) / ppp
+        });
+        let target_x = visual_col_offset(&prefix, col, doc.tab_size.max(1)) * cell;
+        assert!((0.0..850.).contains(&(target_x - doc.scroll.offset_x)));
+        state.active_doc_mut().unwrap().scroll.offset_x = 31.;
+        frame(&ctx, &mut state, vec![Event::PointerMoved(pos2(200., 120.))]);
+        assert_eq!(state.active_doc().unwrap().scroll.offset_x, 31.);
+        state.settings.editor_word_wrap = WordWrap::On;
+        state.open_file_at(&path, 2, col + 1);
+        frame(&ctx, &mut state, vec![]);
+        let doc = state.active_doc().unwrap();
+        assert_eq!(doc.scroll.offset_x, 0.);
+        assert_eq!(doc.scroll.first_visible_line, 1);
+        assert_eq!(doc.cursor_position(), vsr_core::Position::new(1, col));
     }
 
     #[test]

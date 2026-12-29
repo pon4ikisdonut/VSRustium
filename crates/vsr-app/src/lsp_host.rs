@@ -209,6 +209,7 @@ impl LspHost {
         match msg {
             AsyncMessage::LspHoverReady { path, .. }
             | AsyncMessage::LspCompletionReady { path, .. }
+            | AsyncMessage::LspGotoDefReady { path, .. }
             | AsyncMessage::LspFormattingReady { path, .. }
                 if !self.tracks(path, session.language) || !self.owns(session, path) =>
             {
@@ -576,17 +577,37 @@ impl LspHost {
     }
 
     /// Requests go-to-definition at `pos` for `path`.
-    pub fn request_goto_definition(&self, path: &Path, lang: LanguageId, pos: Position) {
-        let (Some(client), Some(session)) =
-            (self.document_client(path, lang), self.document_session(path, lang))
-        else {
-            return;
-        };
+    pub(crate) fn request_goto_definition(
+        &self,
+        path: &Path,
+        lang: LanguageId,
+        pos: Position,
+    ) -> Option<(u64, LspSession)> {
+        let client = self.document_client(path, lang)?;
+        let session = self.document_session(path, lang)?;
+        if client.status() != vsr_lsp::LspStatus::Ready {
+            return None;
+        }
+        let request_id = self.allocate_request_id();
         let uri = path_to_file_uri(path);
+        let path = path.to_owned();
+        let launch = session.clone();
         self.after_notifications(async move {
-            let location = client.goto_definition(&uri, pos).await.ok()?.into_iter().next();
-            Some(AsyncMessage::LspGotoDefReady { session, location })
+            if launch.token.strong_count() == 0 {
+                return None;
+            }
+            let result = client.goto_definition(&uri, pos).await.map_err(|e| e.to_string());
+            Some(AsyncMessage::LspGotoDefReady { session: launch, request_id, path, result })
         });
+        Some((request_id, session))
+    }
+
+    pub(crate) fn definition_current(&self, session: &LspSession, path: &Path) -> bool {
+        self.document_session(path, session.language)
+            .is_some_and(|s| s.token.ptr_eq(&session.token))
+            && self
+                .document_client(path, session.language)
+                .is_some_and(|c| c.status() == vsr_lsp::LspStatus::Ready)
     }
 
     /// Requests document formatting via LSP and returns edits asynchronously.
@@ -811,6 +832,7 @@ impl LspHost {
 
 impl VsrAppState {
     fn clear_lsp_interactions(&mut self) {
+        self.definition_picker = None;
         self.pending_lsp_requests.clear();
         self.signature_help = None;
         self.rename_picker = None;
@@ -845,6 +867,7 @@ impl VsrAppState {
     }
 
     pub(crate) fn lsp_server_failed(&mut self, lang: LanguageId) {
+        self.definition_picker.take_if(|p| p.session.language == lang);
         self.lsp_host.semantic.remove_language(lang);
         self.lsp_host.inlay.remove_language(lang);
         self.lsp_host.sessions.retain(|(language, _), _| *language != lang);

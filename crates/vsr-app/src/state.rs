@@ -36,6 +36,7 @@ use crate::theme::ThemePalette;
 
 pub(crate) mod breakpoints;
 mod debug_console;
+pub(crate) mod definition;
 pub(crate) mod quick_open;
 pub use debug_console::DebugConsole;
 mod rename;
@@ -390,7 +391,9 @@ pub enum AsyncMessage {
     },
     LspGotoDefReady {
         session: crate::lsp_host::LspSession,
-        location: Option<vsr_lsp::LspLocation>,
+        request_id: u64,
+        path: PathBuf,
+        result: Result<Vec<LspLocation>, String>,
     },
     LspFormattingReady {
         session: crate::lsp_host::LspSession,
@@ -807,6 +810,9 @@ pub struct VsrAppState {
     /// Pending advanced LSP requests, keyed by the host-generated request ID.
     pub pending_lsp_requests: HashMap<u64, PendingLspRequest>,
     pub signature_help: Option<SignatureHelpState>,
+    pub(crate) definition_picker: Option<definition::Picker>,
+    /// One-shot navigation. Only the painted pane knows the actual cell and viewport widths.
+    pub(crate) reveal_target: Option<(DocumentId, u64, Position)>,
     pub references_picker: Option<ReferencesPickerState>,
     pub rename_picker: Option<RenamePickerState>,
     pub code_action_picker: Option<CodeActionPickerState>,
@@ -1021,6 +1027,8 @@ impl VsrAppState {
             hover_popup: None,
             pending_lsp_requests: HashMap::new(),
             signature_help: None,
+            definition_picker: None,
+            reveal_target: None,
             references_picker: None,
             rename_picker: None,
             code_action_picker: None,
@@ -1861,9 +1869,15 @@ impl VsrAppState {
             }
         };
 
+        Some(self.register_file(canonical, &bytes, snapshot))
+    }
+
+    // Both open paths supply bytes and the conflict baseline from the same
+    // handle, after checking that no editor already owns the target path.
+    fn register_file(&mut self, canonical: PathBuf, bytes: &[u8], snapshot: FileSnapshot) -> u64 {
         let doc_id = DocumentId(self.next_doc_id);
         self.next_doc_id += 1;
-        let mut doc = EditorDocument::from_bytes(doc_id, Some(canonical.clone()), &bytes);
+        let mut doc = EditorDocument::from_bytes(doc_id, Some(canonical.clone()), bytes);
         self.resource_options(&canonical).apply(&mut doc);
         self.debug.breakpoints.catalog.attach(&mut doc, snapshot);
         crate::tasks::problems::opened(self, &canonical, &snapshot);
@@ -1887,25 +1901,27 @@ impl VsrAppState {
         self.file_snapshots.insert(canonical.clone(), snapshot);
         self.conflict_states.remove(&canonical);
         self.spawn_git_gutter(&canonical);
-        Some(tab_id)
+        tab_id
     }
 
     /// Opens a file and places the cursor on a 1-based `(line, column)`.
     pub fn open_file_at(&mut self, path: &Path, line_1based: usize, col_1based: usize) {
-        if let Some(tab_id) = self.open_file(path) {
-            if let Some(TabContent::Editor(doc)) =
-                self.tabs.iter_mut().find(|t| t.id == tab_id).map(|t| &mut t.content)
-            {
-                let target_line =
-                    line_1based.saturating_sub(1).min(doc.buffer.len_lines().saturating_sub(1));
-                let target_col = col_1based.saturating_sub(1);
-                let char_idx = doc
-                    .buffer
-                    .pos_to_char(vsr_core::Position { line: target_line, character: target_col });
-                doc.cursors = vec![vsr_editor::Cursor::collapsed(char_idx)];
-                doc.scroll.first_visible_line = target_line.saturating_sub(5);
-            }
+        if self.open_file(path).is_some() {
+            self.navigate_to(Position::new(
+                line_1based.saturating_sub(1),
+                col_1based.saturating_sub(1),
+            ));
         }
+    }
+
+    fn navigate_to(&mut self, pos: Position) {
+        let Some(doc) = self.active_doc_mut() else { return };
+        let pos = doc.buffer.clamp_position(pos);
+        doc.set_cursor_position(pos);
+        doc.scroll.first_visible_line = pos.line.saturating_sub(5);
+        doc.scroll.offset_x = 0.;
+        self.reveal_target = Some((doc.id, doc.version, pos));
+        self.request_repaint();
     }
 
     /// Called once by the desktop shell, after opening any command-line file.
@@ -2009,6 +2025,7 @@ impl VsrAppState {
         }
         if self.active_tab == Some(tab_id) {
             // On close, prefer the currently visible neighbor.
+            self.definition_picker = None;
             let other = self.secondary_tab.filter(|id| self.split_editor && *id != tab_id);
             self.join_editors();
             if let Some(next) =
@@ -2355,7 +2372,8 @@ impl VsrAppState {
 
     /// Signature help is non-modal. The other pickers own keyboard input while visible.
     pub fn lsp_picker_open(&self) -> bool {
-        self.references_picker.is_some()
+        self.definition_picker.is_some()
+            || self.references_picker.is_some()
             || self.rename_picker.is_some()
             || self.code_action_picker.is_some()
             || self.document_symbol_picker.is_some()
@@ -3230,24 +3248,8 @@ impl VsrAppState {
                     self.completion_popup =
                         CompletionPopupState { open: true, path: Some(path), items, selected: 0 };
                 }
-                AsyncMessage::LspGotoDefReady { location: Some(loc), .. } => {
-                    if let Some(path) = crate::lsp_host::file_uri_to_path(&loc.uri) {
-                        if let Some(converted) = self.location_from_lsp_for_path(&loc) {
-                            self.open_file_at(
-                                &path,
-                                converted.range.start.line.saturating_add(1),
-                                converted.range.start.character.saturating_add(1),
-                            );
-                        } else {
-                            self.toast(
-                                NotificationLevel::Error,
-                                "Definition returned an invalid target range",
-                            );
-                        }
-                    }
-                }
-                AsyncMessage::LspGotoDefReady { location: None, .. } => {
-                    self.toast(NotificationLevel::Info, "No definition found");
+                AsyncMessage::LspGotoDefReady { request_id, path, result, .. } => {
+                    self.receive_definitions(request_id, &path, result);
                 }
                 AsyncMessage::LspFormattingReady {
                     session,
