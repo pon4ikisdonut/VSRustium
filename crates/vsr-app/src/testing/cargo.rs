@@ -79,8 +79,28 @@ pub(super) fn targets(raw: &str, root: &Path, in_container: bool) -> io::Result<
         .ok_or_else(|| io::Error::other("Invalid Cargo metadata."))?;
     let workspace = if in_container { root.to_path_buf() } else { metadata.workspace_root.clone() };
     let workspace = workspace.canonicalize().unwrap_or(workspace);
+    // Cargo may retain the caller's spelling (e.g. RUNNER~1 or different
+    // casing) while the active folder uses its canonical name. Rebase only
+    // the workspace prefix. Keep every descendant for inspect_local to
+    // check, including links. Never resolve a supplied source up front.
+    let local_path = |path: PathBuf| {
+        if in_container || metadata.workspace_root.is_absolute() {
+            if let Ok(relative) = path.strip_prefix(&metadata.workspace_root) {
+                if relative.components().all(|c| matches!(c, std::path::Component::Normal(_))) {
+                    return workspace.join(relative);
+                }
+                return PathBuf::new();
+            }
+        }
+        if in_container {
+            PathBuf::new()
+        } else {
+            path
+        }
+    };
     let mut result = Vec::new();
     for package in metadata.packages {
+        let manifest = local_path(package.manifest_path);
         for target in package.targets {
             let Some(flag) = target.kind.iter().find_map(|kind| match kind.as_str() {
                 "lib" | "rlib" | "proc-macro" | "dylib" | "cdylib" | "staticlib" => Some("--lib"),
@@ -92,15 +112,7 @@ pub(super) fn targets(raw: &str, root: &Path, in_container: bool) -> io::Result<
             }) else {
                 continue;
             };
-            let source = if in_container {
-                target
-                    .src_path
-                    .strip_prefix(&metadata.workspace_root)
-                    .map(|path| workspace.join(path))
-                    .unwrap_or_default()
-            } else {
-                target.src_path
-            };
+            let source = local_path(target.src_path);
             for flag in [target.test.then_some(flag), target.doctest.then_some("--doc")]
                 .into_iter()
                 .flatten()
@@ -112,7 +124,7 @@ pub(super) fn targets(raw: &str, root: &Path, in_container: bool) -> io::Result<
                     name: target.name.clone(),
                     workspace: workspace.clone(),
                     source: source.clone(),
-                    manifest: package.manifest_path.clone(),
+                    manifest: manifest.clone(),
                     optional: !target.required_features.is_empty(),
                 });
             }

@@ -18,6 +18,10 @@ fn listing(root: &Path, doc: bool, pin: bool) -> Report {
 }
 
 fn listing_kind(root: &Path, doc: bool, pin: bool, kind: &str) -> Report {
+    listing_from(root, root, doc, pin, kind)
+}
+
+fn listing_from(active: &Path, root: &Path, doc: bool, pin: bool, kind: &str) -> Report {
     let source = match kind {
         "bin" => "src/main.rs",
         "test" => "tests/fixture.rs",
@@ -34,12 +38,52 @@ fn listing_kind(root: &Path, doc: bool, pin: bool, kind: &str) -> Report {
         }]
     });
     let mut report = Report { status: "Finished", ..Report::default() };
-    for target in cargo::targets(&metadata.to_string(), root, false).unwrap() {
+    for target in cargo::targets(&metadata.to_string(), active, false).unwrap() {
         let text = if target.is_doc() { "src/cases.rs - (line 1): test\n" } else { LIST };
         assert!(cargo::parse(&Arc::new(target), text, true, &mut report.tests));
     }
-    cargo::locate(root, &mut report.tests, pin);
+    cargo::locate(active, &mut report.tests, pin);
     report
+}
+
+#[cfg(any(windows, unix))]
+#[test]
+fn cargo_metadata_can_spell_the_workspace_differently_but_cannot_hide_a_link_inside() {
+    let temp = tempfile::tempdir().unwrap();
+    let project_dir = temp.path().join("CargoFixture");
+    fs::create_dir(&project_dir).unwrap();
+    let active = project_dir.canonicalize().unwrap();
+    project(&active);
+    #[cfg(unix)]
+    let alias = {
+        let alias = temp.path().join("alias");
+        std::os::unix::fs::symlink(&active, &alias).unwrap();
+        alias
+    };
+    #[cfg(windows)]
+    let alias = {
+        let alias = temp.path().join("cargofixture");
+        if !alias.exists() {
+            return; // A case-sensitive directory has no case-folded alias.
+        }
+        alias
+    };
+    assert_eq!(alias.canonicalize().unwrap(), active);
+    let report = listing_from(&active, &alias, false, true, "lib");
+    assert_eq!(report.tests.len(), 2);
+    for case in report.tests.values() {
+        assert_eq!(case.source.as_ref().unwrap().path, active.join("src/cases.rs"));
+        assert!(case.cargo_catalog.as_ref().unwrap().unchanged(&active));
+    }
+    #[cfg(unix)]
+    {
+        let source = active.join("src/lib.rs");
+        let sibling = active.join("src/other.rs");
+        fs::rename(&source, &sibling).unwrap();
+        std::os::unix::fs::symlink(sibling, source).unwrap();
+        let report = listing_from(&active, &alias, false, true, "lib");
+        assert!(report.tests.values().all(|c| c.source.is_none() && c.cargo_catalog.is_none()));
+    }
 }
 
 fn place(state: &mut VsrAppState, marker: &str) {

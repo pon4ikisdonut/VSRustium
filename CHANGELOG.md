@@ -63,6 +63,7 @@ The [20-workflow estimate](docs/PARITY.md) remains **67.5%**. The changes below 
 
 ### Improved and fixed
 
+- Keep Cargo test links and exact file selection when Cargo reports a different spelling of the same workspace path on Windows or a directory alias on Unix.
 - Restore a selection with one Undo after typing a replacement word. A long typing burst no longer rescans all prior keystrokes. See the [21-sample history timings](docs/PERFORMANCE.md#grouping-a-burst-of-typed-characters).
 - Keep crossed brackets out of the matched-pair highlight. Valid enclosing pairs remain available.
 - Check the authenticated Windows portable ZIP snapshot for unexpected paths, conflicting headers, bad CRCs and the expected executable architecture and version. The signing key remains unenrolled.
