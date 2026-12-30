@@ -19,6 +19,62 @@ fn alt(key: Key) -> Event {
 }
 
 #[test]
+fn implementation_shortcuts_respect_user_chords_and_removals() -> anyhow::Result<()> {
+    use vsr_core::command::navigation_keys::{IMPLEMENTATION, PEEK_IMPLEMENTATION};
+    for (shift, binding, action) in [
+        (false, IMPLEMENTATION, "editor.action.goToImplementation"),
+        (true, PEEK_IMPLEMENTATION, "editor.action.peekImplementation"),
+    ] {
+        let tmp = tempfile::tempdir()?;
+        let (mut app, ctx) = editing_app(tmp.path())?;
+        let first = app.state.new_untitled_tab();
+        let before = app.state.tabs.len();
+        let mut f12 = shortcut(Key::F12);
+        if let Event::Key { modifiers, .. } = &mut f12 {
+            modifiers.mac_cmd = cfg!(target_os = "macos");
+            modifiers.ctrl = !modifiers.mac_cmd;
+            modifiers.shift = shift;
+        }
+        let hint = |app: &crate::app::VsrApp| {
+            crate::keybindings::hint(&app.state.keybindings, action, binding)
+        };
+        assert_eq!(hint(&app).as_deref(), Some(binding));
+        run_batch(&mut app, &ctx, vec![f12.clone(), key_event(Key::F12, false)]);
+        // The native shortcut ran without needing a live language server.
+        assert!(app.state.status_toast.take().unwrap().message.contains("Open a file"));
+
+        app.state.keybindings.extend_from_jsonc(&format!(
+            r#"[{{"key":"{binding} x","command":"workbench.action.files.newUntitledFile","when":"editorTextFocus"}}]"#
+        ))?;
+        assert_eq!(hint(&app), None);
+        run_batch(&mut app, &ctx, vec![f12.clone(), key_event(Key::F12, false)]);
+        assert!(app.state.status_toast.is_none());
+        assert_eq!(app.state.active_tab, Some(first));
+        run_batch(
+            &mut app,
+            &ctx,
+            vec![key_event(Key::X, true), Event::Text("x".into()), key_event(Key::X, false)],
+        );
+        assert_eq!(app.state.tabs.len(), before + 1);
+        assert_ne!(app.state.active_tab, Some(first));
+        assert!(app.state.active_doc().unwrap().buffer.is_empty());
+
+        app.state.keybindings.extend_from_jsonc(&format!(
+            r#"[
+                {{"key":"{binding} x","command":"-workbench.action.files.newUntitledFile"}},
+                {{"key":"{binding}","command":"-{action}"}}
+            ]"#
+        ))?;
+        assert_eq!(hint(&app), None);
+        run_batch(&mut app, &ctx, vec![f12, key_event(Key::X, true), Event::Text("x".into())]);
+        assert!(app.state.status_toast.is_none());
+        assert_eq!(app.state.tabs.len(), before + 1);
+        assert_eq!(app.state.active_doc().unwrap().buffer.text(), "x");
+    }
+    Ok(())
+}
+
+#[test]
 fn go_to_line_alt_and_palette_round_trip_unicode_selection_without_edits() -> anyhow::Result<()> {
     let tmp = tempfile::tempdir()?;
     let (mut app, ctx) = editing_app(tmp.path())?;

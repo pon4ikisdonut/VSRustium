@@ -83,7 +83,7 @@ pub(crate) fn hint(
     let mut best = None;
     for (i, rule) in rules.iter().enumerate().rev().filter(|(_, r)| r.command.as_str() == id) {
         // A later exact match wins. For overlapping sequences, mirror
-        // dispatch's priority for longer bindings over folding defaults.
+        // dispatch's priority for longer bindings over built-in defaults.
         if rules.iter().enumerate().any(|(j, r)| {
             if r.when.is_some() && r.when != rule.when {
                 return false;
@@ -102,9 +102,12 @@ pub(crate) fn hint(
         if !DEFAULTS.rules().contains(rule) {
             return short_hint(text);
         }
-        // The shared Ctrl+K prefix also handles Cmd+K on macOS. Advertise
-        // that native spelling without changing user-defined shortcuts.
+        // Keep native defaults such as Cmd+Shift+F12 in their advertised
+        // order. The shared Ctrl+K prefix also handles Cmd+K on macOS.
         if cfg!(target_os = "macos") && crate::app::prefers_longer_chord(id) {
+            if KeyChord::parse_sequence(printed).is_ok_and(|keys| keys == rule.chords) {
+                return short_hint(printed.replace("Ctrl+", "Cmd+"));
+            }
             return short_hint(text.replace("Ctrl+", "Cmd+"));
         }
         if text.eq_ignore_ascii_case(printed) {

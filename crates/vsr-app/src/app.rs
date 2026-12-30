@@ -356,8 +356,10 @@ enum Dispatch {
 /// These defaults must not preempt longer user bindings. The menu and
 /// palette also consult this rule before advertising the shorter binding.
 pub(crate) fn prefers_longer_chord(command: &str) -> bool {
-    command == zen::TOGGLE
-        || crate::ui::code_editor::commands::is_fold_chord(command)
+    matches!(
+        command,
+        zen::TOGGLE | "editor.action.goToImplementation" | "editor.action.peekImplementation"
+    ) || crate::ui::code_editor::commands::is_fold_chord(command)
         || vsr_core::command::editor_groups::has_chord(command)
 }
 
@@ -374,14 +376,16 @@ fn find_dispatch(
     for candidate in candidates {
         let sequence = chord_sequence(pending, candidate);
         if let Some(command) = matched_command(matcher, &sequence, context) {
-            if prefers_longer_chord(&command) && matcher.has_prefix_with_context(&sequence, context)
+            let longer = prefers_longer_chord(&command);
+            if !pending.is_empty() && longer && matcher.has_prefix_with_context(&sequence, context)
             {
                 return Some(Dispatch::Prefix(sequence));
             }
             // Existing user chords can predate these single-key defaults.
             // On macOS a Cmd+F event may start a binding spelled Ctrl+F.
             if pending.is_empty()
-                && ((candidate.key == "tab" && mru::command(&command))
+                && (longer
+                    || (candidate.key == "tab" && mru::command(&command))
                     || matches!(
                         (candidate.key.as_str(), command.as_str()),
                         ("\\", "editor.action.jumpToBracket")

@@ -1,7 +1,7 @@
 //! A single verified POSIX bind mount. The editor always sees local URIs.
 //! Translate only protocol fields, never source text, edits or hover strings.
 
-use super::{path_to_file_uri, LspError, Path, Value};
+use super::{path_to_file_uri, LspError, Path, Value, MAX_DEFINITIONS};
 use std::path::PathBuf;
 use std::sync::Weak;
 
@@ -219,6 +219,11 @@ impl WorkspaceMap {
             | "textDocument/typeDefinition"
             | "textDocument/references" => {
                 if let Some(items) = value.as_array_mut() {
+                    if method != "textDocument/references" {
+                        // Keep the overflow marker used by goto_target. Discard
+                        // the tail before probing the filesystem for each URI.
+                        items.truncate(MAX_DEFINITIONS + 1);
+                    }
                     for item in items {
                         self.location(item)?;
                     }
@@ -315,6 +320,34 @@ mod tests {
             let mut outside = json!({"targetUri":"file:///not-mounted/lib.rs"});
             assert!(map.response(method, &mut outside).is_err());
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn mapped_navigation_checks_only_retained_locations_including_overflow() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let file = root.join("local.rs");
+        std::fs::write(&file, "fn f() {}").unwrap();
+        let owner = std::sync::Arc::new(());
+        let map = WorkspaceMap::new(&root, "/src", std::sync::Arc::downgrade(&owner)).unwrap();
+        let local = path_to_file_uri(&file);
+        let mut reply = vec![json!({"targetUri":"file:///src/local.rs"}); MAX_DEFINITIONS + 1];
+        reply.push(json!({"targetUri":"file:///outside/lib.rs"}));
+        for method in [
+            "textDocument/definition",
+            "textDocument/implementation",
+            "textDocument/typeDefinition",
+        ] {
+            let mut locations = Value::Array(reply.clone());
+            map.response(method, &mut locations).unwrap();
+            let mapped = locations.as_array().unwrap();
+            assert_eq!(mapped.len(), MAX_DEFINITIONS + 1);
+            assert!(mapped.iter().all(|item| item["targetUri"] == local));
+            let mut outside = Value::Array(reply[1..].to_vec());
+            assert!(map.response(method, &mut outside).is_err());
+        }
+        assert!(map.response("textDocument/references", &mut Value::Array(reply)).is_err());
     }
 
     #[cfg(unix)]
