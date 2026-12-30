@@ -6,13 +6,17 @@ Use an absolute `VSRUSTIUM_USER_DATA_DIR` for isolated GUI and test runs on ever
 
 ## Release 0.2.4
 
-The [integration check](https://github.com/pon4ikisdonut/VSRustium/actions/runs/52675641442) passed on `7577a47` after merging the repository guidelines from main. This release includes the editor, debugging, task, extension, notebook, remote, profile and multi-root work described below. The [coverage estimate](docs/PARITY.md) is 70% after promoting local multi-root workspaces to everyday use. Verify all twelve files with the [release audit](docs/update-signing.md) before publishing. Pin the Arch recipe to the final Debian artifact.
+[v0.2.4](https://github.com/pon4ikisdonut/VSRustium/releases/tag/v0.2.4) was published from signed tag `566cd75051c57c290db46784b43136df5cc00e75` after a fast-forward from dev to main. All 39 issues #54–92 were closed with replies. The [main checks](https://github.com/pon4ikisdonut/VSRustium/actions/runs/52678092033) and the [full ten-job release build](https://github.com/pon4ikisdonut/VSRustium/actions/runs/52677344243) passed on that commit. The [coverage estimate](docs/PARITY.md) is 70% after promoting local multi-root workspaces to everyday use.
+
+Use the full build above for artifact provenance. The separate [tag run](https://github.com/pon4ikisdonut/VSRustium/actions/runs/52678066072) initially timed out waiting for an Apple Silicon runner. Both published Mac archives came from the Intel runner. Intel passed a smoke test. ARM64 passed static checks only. Neither app has Apple notarization. Debian 12, Ubuntu 24.04, Arch Linux and Artix Linux passed installation checks.
+
+All twelve public assets matched the staged bytes and GitHub SHA-256 digests. The [offline audit](docs/update-signing.md) passed on both copies using Debian 12 squashfs-tools. The update comparison test matched all seven binary downloads to the actual release API response. There is no signed update manifest. The checked-in Arch recipe now pins the published Debian package. To repeat the audit, check out the signed release tag and use 0.2.3 as the previous version.
 
 ### Artix verification on 2026-12-30
 
 The workspace suite passed 1,707 Rust tests with 3 ignored by default. Live opt-ins covered local Jupyter, debugpy, Python coverage, Node, GCC and Cargo. Two ignored cold-start checks passed separately. A separate online run installed a theme in a temporary profile and queried Open VSX versions and GitHub release metadata. The ignored release-mode ranking benchmark was not part of this run. Git fixtures disable tag signing only for temporary test commands. The real repository keeps its signing preferences. The headless smoke run reported 10 themes, 183 commands and 9 LSP specifications.
 
-The isolated X11 desktop check covered BOM and CRLF preservation, Unicode paths, draft recovery after interruption, Quick Open, split editors, Save All, keybinding edits and Quit with Hot Exit enabled and disabled. In a separate saved two-root workspace, Quick Open plus Ctrl+Tab correctly routed saves to two files named main.txt. No live Docker or SSHFS session was used. See the checklist for the remaining workflow limits.
+Live rust-analyzer checks passed for hints, secondary-root draft recovery and Rust implementation lenses. The isolated X11 desktop check covered BOM and CRLF preservation, Unicode paths, draft recovery after interruption, Quick Open, split editors, Save All, keybinding edits and Quit with Hot Exit enabled and disabled. In a separate saved two-root workspace, Quick Open plus Ctrl+Tab correctly routed saves to two files named main.txt. The published Linux executable also passed the two-root test. No live Docker or SSHFS session was used. See the checklist for the remaining workflow limits.
 
 ## Development after 0.2.3
 
@@ -411,8 +415,8 @@ The product is a native Rust workbench inspired by VS Code, designed for respons
 
 | Baseline | Verified state |
 | --- | --- |
-| Latest stable release | [v0.2.3](https://github.com/pon4ikisdonut/VSRustium/releases/tag/v0.2.3) at [4412301](https://github.com/pon4ikisdonut/VSRustium/commit/4412301386d03cddd9a0aaa922776a14719cfa5c). See the release checks above. |
-| Previous stable release | [v0.2.2](https://github.com/pon4ikisdonut/VSRustium/releases/tag/v0.2.2) at [782ed71](https://github.com/pon4ikisdonut/VSRustium/commit/782ed71fa2dfb808f517a4abb9e544d5af80a76e). The [tag workflow](https://github.com/pon4ikisdonut/VSRustium/actions/runs/52242293709) passed. All eight public downloads matched the GitHub asset digests. Both checksum files matched the payloads. The Windows ZIP and Linux executable passed clean-profile smoke tests. The Debian, pacman and AppImage packages contained that same Linux executable. These checks do not authenticate the publisher. |
+| Latest stable release | [v0.2.4](https://github.com/pon4ikisdonut/VSRustium/releases/tag/v0.2.4) at [566cd75](https://github.com/pon4ikisdonut/VSRustium/commit/566cd75051c57c290db46784b43136df5cc00e75). See the 0.2.4 release checks above. |
+| Previous stable release | [v0.2.3](https://github.com/pon4ikisdonut/VSRustium/releases/tag/v0.2.3) at [4412301](https://github.com/pon4ikisdonut/VSRustium/commit/4412301386d03cddd9a0aaa922776a14719cfa5c). See the release checks above. |
 | Withheld tag | Keep [v0.2.0](https://github.com/pon4ikisdonut/VSRustium/tree/v0.2.0) at 718b766 for history only. A post-tag regression test caught an unreviewed cross-line replacement. No release was published for that tag. Version 0.2.1 limits replacements to the previewed rows and rechecks the file under the write lock. |
 | Development package | The [ee00fd4 snapshot](https://github.com/pon4ikisdonut/VSRustium/actions/runs/52190996215) passed ten CI jobs. Local runs passed 687 Windows GNU and 705 Linux tests. The Linux rerun used one test thread after four processes timed out during unrelated disk activity. The extracted Windows executable and Linux standalone file passed clean-profile smoke tests. The Linux AppImage, Debian and pacman packages contained the same executable. This artifact predates sibling exclusions, extension test adapters, split language servers, restored breakpoints and the Stashes view. Both this build and the public release report version 0.2.1. |
 | Release coverage | 0.2.4 covers 70% of the [20 non-AI workflows](docs/PARITY.md), up 17.5 percentage points from 0.1.6. Eight are usable for everyday work and twelve remain partial. Profiles and manual file sync are two of the partial workflows. |
@@ -435,7 +439,7 @@ The Search sidebar uses workspace names for display only. Duplicate names have a
 
 ## Development and verification
 
-Use the Git SHA to distinguish a development package from the stable 0.2.3 files. Check the [dev workflow](https://github.com/pon4ikisdonut/VSRustium/actions/workflows/ci.yml?query=branch%3Adev) for the current build. Do not redistribute an artifact as a stable release. GitHub sometimes cancels macOS arm64 jobs before assigning a runner. Check the job annotations and retry a capacity failure separately from a compilation or test failure.
+Use the Git SHA to distinguish a development package from the stable 0.2.4 files. Check the [dev workflow](https://github.com/pon4ikisdonut/VSRustium/actions/workflows/ci.yml?query=branch%3Adev) for the current build. Do not redistribute an artifact as a stable release. GitHub sometimes cancels macOS arm64 jobs before assigning a runner. Check the job annotations and retry a capacity failure separately from a compilation or test failure.
 
 Manual Linux desktop checks reproduced two identical filenames in separate roots. Rename kept the dirty buffer, Save wrote the new path, Undo restored the original UTF-8 BOM and CRLF, and the second root did not change. Saving a renamed workspace folder and a hidden User JSON draft on exit preserved comments and root metadata. Discard left both files intact. The updated native close tests passed on Windows and Linux.
 
@@ -478,7 +482,7 @@ git status -sb
 git remote -v
 git fetch origin --tags
 git log -10 --oneline --decorate
-git diff --stat v0.2.3..HEAD
+git diff --stat v0.2.4..HEAD
 rustc --version
 cargo --version
 gh auth status
