@@ -163,6 +163,8 @@ With an entry selected, press `F2` for **Explorer → Rename File or Folder…**
 
 Use **View → Editor Layout → Split Down** for stacked panes or **Split Right** for columns. A new group takes focus. Use `Ctrl+P` to open a second file there. Drag the divider to resize the panes. Double-click it to return to an equal split. With the editor focused, press `Shift+Alt+0` (`Cmd+Alt+0` on Mac) to rotate the pair. If both panes cannot fit, the focused one stays visible until there is room again.
 
+**View → Editor Layout** can move either group, change its size or temporarily hide its neighbor. Press `Ctrl+K`, then the arrow toward the other group, to swap them. The files, selections and unsaved changes move with each group. Use `Ctrl+K`, then `Ctrl+M` to maximize or restore the active group. **Expand Editor Group** keeps both visible. Press `Ctrl+K`, then `=` for equal sizes.
+
 Press `Ctrl+1` for the left or upper editor and `Ctrl+2` for the right or lower editor. Use `Ctrl+P` to open a file in that group. The two groups share a tab strip. Two views of one document also share its cursors, scrolling and Undo history. Other documents keep independent edits.
 
 Choose **View → Appearance → Zen Mode** or press `Ctrl+K` then `Z` (`Cmd+K` then `Z` on Mac). The window requests full screen and hides the sidebar, activity bar, bottom panel, status bar and minimap. You can reopen the sidebar or panel temporarily. Choose **Exit Zen Mode**, repeat the shortcut, or press Escape twice in the editor after dismissing any active controls. The original panels return. A manual F11 change takes precedence over automatic full-screen restoration.
@@ -287,9 +289,13 @@ In Rust, a title such as **2 implementations** can open a list of local referenc
 
 ![Two local implementations in Rust with the selected line highlighted](docs/rust-references.png)
 
-On a symbol, press `Alt+F12` for **Peek Definition**. The preview highlights the target and shows unsaved workspace text when available. Choose a result, press Enter to open it or Esc to keep your current location. `F12` jumps directly to a single definition. The preview is read-only and limited to workspace files up to 2 MiB.
+On a symbol, press `Alt+F12` for **Peek Definition**. The preview highlights the target and shows unsaved workspace text when available. Choose a result, press Enter to open it or Esc to keep your current location. `F12` jumps directly to a single definition. Previews are read-only and restricted to workspace files. Unopened targets are read from disk up to 2 MiB.
 
 ![Peek Definition shows an unsaved Rust function while the caller remains visible](docs/peek-definition.png)
+
+Place the cursor on a trait or interface and press `Ctrl+F12` for **Go to Implementations**. To inspect the targets without leaving your code, press `Ctrl+Shift+F12`. On a variable, try **Go → Go to Type Definition** or **Go → Peek → Peek Type Definition**. The language server must advertise the corresponding UTF-16 provider. The preview lists up to 32 workspace targets. If the server is still loading the project, repeat the command once it finishes.
+
+![Peek shows the two implementations of Orbit and highlights Planet in the source preview.](docs/peek-implementations.png)
 
 When an approved UTF-16 language server offers inlay hints, the active editor shows type and parameter labels after the code. Hover over a label to see its source column. The editor hides hints on lines without room. Set `"editor.inlayHints.enabled": "off"` to disable them. Semantic highlighting supports full, delta and range responses. These two features are limited to documents up to 512 KiB. A server can limit hints by language or local file pattern, for example `**/src/**/*.rs` or `**/*.{js,jsx,ts}`. Matching is case sensitive. In 0.2.4, a server can also supply a relative pattern such as `src/**/*.rs` with a local `file:` base URI or a workspace folder. The same pattern in an adjacent folder will not match. Notebook selectors and path patterns in mapped containers remain unsupported.
 
@@ -356,11 +362,50 @@ Use one to six patterns. Capture the file, line and message once each across the
 
 ![A task reports a warning and an error for two lines in the same file](docs/task-problems.png)
 
+#### Wait for a background task
+
+A local process can announce when it is ready for one foreground task. This example for Linux or macOS goes in `.vscode/tasks.json`. Run **Run Build Task**, review both commands and approve the plan. The terminal prints `Foreground started` only after the first process prints `Ready`. Press Enter to finish or choose **Terminate Task** to cancel. Both actions stop the background process.
+
+```json
+{
+  "version": "2.0.0",
+  "tasks": [
+    {
+      "label": "Local service",
+      "type": "process",
+      "command": "/bin/sh",
+      "args": ["-c", "echo Starting; sleep 2; echo Ready; exec sleep 60"],
+      "isBackground": true,
+      "problemMatcher": {
+        "pattern": { "regexp": "(?!)" },
+        "background": {
+          "activeOnStart": false,
+          "beginsPattern": "^Starting$",
+          "endsPattern": "^Ready$"
+        }
+      }
+    },
+    {
+      "label": "Check service",
+      "type": "process",
+      "command": "/bin/sh",
+      "args": ["-c", "echo 'Foreground started'; read reply; echo Done"],
+      "group": "build",
+      "dependsOn": "Local service"
+    }
+  ]
+}
+```
+
+On Windows, use local executables that print the same lines. The background process must keep standard output open and announce readiness within 30 seconds. Standard input is closed and standard error is discarded. Use two different exact lines enclosed in `^` and `$`. Set `activeOnStart` to `true` to skip waiting for the first line. A new start after readiness, an early exit or more than 8 KiB per line or 2 MiB in total stops the plan. This two-step mode excludes containers, parallel plans and `preLaunchTask`.
+
 #### Run tests when you save a file
 
 Open one trusted local Python test file. In the **Testing** sidebar, choose **unittest** or **pytest**, approve the folder, clear the filter and run **Discover**. Choose **Continuous Run…**. Check the interpreter, path, test names and line numbers before choosing **Enable on Save**. Imports, fixtures and hooks can execute project code.
 
-Keep that file and the Testing sidebar active. Edit the file and save it manually. Each successful save of changes reruns the reviewed cases. Auto Save, Save All and saving unchanged text do not start a run. Use **Turn Off** to cancel. Switching files or changing the test selection stops this mode. If IDs or line numbers change, discover and review again. The choice lasts only for this session and covers up to 128 cases in a file up to 1 MiB.
+For JavaScript or TypeScript, choose **node:test** with Node.js 22.18 or later. Run **Discover** with the filter empty. Select a test or group in the open file, choose **Continuous Run…** and review the exact names and Node executable. Choose **Enable on Save**. Only unambiguous calls with literal names qualify. Loading the module can execute other top-level code and hooks. Changing the discovered cases or replacing the Node executable requires a fresh review.
+
+Keep that file and the Testing sidebar active. Edit the file and save it manually. Each successful save of changes reruns the reviewed cases. Auto Save, Save All and saving unchanged text do not start a run. Use **Turn Off** to cancel. Editing again during a run cancels it and turns off Continuous Run. Switching files or changing the test selection also stops this mode. If IDs or line numbers change, discover and review again. The choice lasts only for this session and covers up to 128 cases in a file up to 1 MiB.
 
 ![Run on Save enabled for two passing unittest cases after a second manual save](docs/testing-saved.png)
 
@@ -503,7 +548,7 @@ In **Compare to**, choose an earlier local run from the same folder and provider
 
 **Review launch settings** — Both debug confirmations show all environment overrides. Use absolute directories in `PATH` for language servers, debug adapters and Node. The extension host ignores `NODE_OPTIONS` and `NODE_PATH`.
 
-**Build errors in Problems** — Add `"problemMatcher": "$gcc"` or `"problemMatcher": "$tsc"` to an executable step in a local task. Check the matcher in the task preview. After the plan finishes or a compiler exits with an error, open **Problems** with **Ctrl+Shift+M**. Click a message to jump to its location. Editing the file clears outdated task markers. On Windows the terminal inherits PATH from the process that launched the editor. A task can override it in `options.env`. Use `[]` to disable a matcher. Custom patterns can match one line of output. Remote and container matching, background tasks and multiline patterns are unavailable.
+**Build errors in Problems** — Add `"problemMatcher": "$gcc"` or `"problemMatcher": "$tsc"` to an executable step in a local task. Check the matcher in the task preview. After the plan finishes or a compiler exits with an error, open **Problems** with **Ctrl+Shift+M**. Click a message to jump to its location. Editing the file clears outdated task markers. On Windows the terminal inherits PATH from the process that launched the editor. A task can override it in `options.env`. Use `[]` to disable a matcher. A local matcher can use up to six lines and repeat the final pattern. Remote and container matching remain unavailable.
 
 **Extension Views** — Start a trusted local CommonJS extension that registers a tree data provider. Open **Extension Views** in the Activity Bar or use **Extensions → More Actions → Show Extension Views**. Choose a view, expand an item to load its children and select **Refresh** to reload the visible tree. Stable item IDs preserve expansion. For a command, choose **Run…**, check its ID and argument count, then select **Run Command**. Only commands registered by the active extension are available. Expanding a node calls the provider code with your account permissions. It does not send the editor text. No webviews, checkboxes or drag and drop are provided.
 
@@ -577,7 +622,11 @@ The extension runs with your permissions. Activation can share the active editor
 
 **Git stashes** — In **Source Control**, select a repository and open **Stashes → Stash Changes…**. Enter an optional message, choose whether to include untracked files, then select **Review Changes → Save Stash**. The review lists the branch, commit and paths. Ignored files stay on disk. To restore a saved entry, start with clean tracked files and choose **Apply… → Apply Stash**. This also restores the index and keeps the stash. Check **Changes → Merge Changes** if Git reports conflicts. Use the Git CLI for staged deletions, submodules, links or entries beyond the review limits. The list shows up to 100 recent entries.
 
-**Merge Editor** — Open **Merge Changes** in Source Control. Compare aligned Current and Incoming lines, or compare either side with Base when the file has diff3 markers. Toggle sides, reverse their order or edit the result. Use **F7** and **Shift+F7** to move between conflicts while keeping separate drafts. Apply each result and inspect the complete text before **Save and Finish**. Stage the file separately. Unapplied drafts live only in this window. Auto Save skips this file while you review it. Closing the dialog leaves applied changes in the editor and restores the normal save policy. Files without text conflicts, inputs with NUL bytes and files with malformed UTF-8 cannot be saved through this dialog.
+**Merge Editor** — Open **Merge Changes** in Source Control. Compare aligned Current and Incoming lines, or compare either side with Base when the file has diff3 markers. Toggle sides, reverse their order or edit the result. Use **F7** and **Shift+F7** to move between conflicts while keeping separate drafts. Apply each result and inspect the complete text. **Save and Finish** saves the file and leaves staging to you. Unapplied drafts live only in this window. Auto Save skips this file while you review it. Closing the dialog leaves applied changes in the editor and restores the normal save policy. Files without text conflicts, inputs with NUL bytes and files with malformed UTF-8 cannot be saved through this dialog.
+
+To stage the result in a local two-branch merge, choose **Save Result**, then **Complete Merge…**. Check the repository, path, commit IDs and saved text. **Stage Resolution** updates the index for this file only. Other conflicts stay open and you still need to commit. Esc cancels the review without staging. The three index stages must be regular, non-executable files. Use UTF-8 text up to 512 KiB without conversion filters. Keep line endings consistent. A CRLF result must end with a newline. With LF, check the final newline indicator before staging.
+
+![Review the saved file, both branch tips and the three Git stages before staging one resolution.](docs/stage-resolution.png)
 
 **Switching projects** — Open files outside the active roots follow your User settings for Auto Save, trailing whitespace and the final newline. Save As uses the rules of the destination. Settings for the new folder can still change how the window looks.
 
@@ -650,6 +699,10 @@ Choose **Versions…** on an Open VSX result to pick a specific stable version. 
 Select a VSRustium-managed extension to **Disable**, **Enable**, **Uninstall** or **Check for Updates**. Review replacements before applying. Stop an active extension host in every window before changing its package. An update keeps a disabled package disabled. The original directory is restored if the replacement cannot be moved into place, with a recovery path reported if restoration itself fails. External VS Code installations are read-only. Running CommonJS code always requires separate approval and uses your account permissions. Review required dependencies separately from optional extension packs. Missing, disabled or cyclic requirements can block activation. In 0.2.4, choose **Show Extension** to inspect an installed requirement, or **Search Open VSX** to look up a missing one by its exact ID. Review and install each package separately. Choose **Back to** followed by the original extension ID to recheck the list. Viewing the list makes no registry request.
 
 **Dev Containers** — Install Docker and the Dev Container CLI (`npm install -g @devcontainers/cli`). Put both on PATH and start Docker. In **Terminal → Dev Containers**, review the folder configuration before confirming trust. Configuration scripts can run on the host. Choose **Start Container** and check terminal output. Reopen the panel to inspect matching containers, status and published ports. Select a running container and choose **Open Container Terminal** for a single shell or **Use for New Terminals** for this folder. Test Explorer requires a separate **Run in Dev Container** choice and trust confirmation. Changing the selected container resets the test session.
+
+To investigate a failed start, select a local project container and choose **Check Startup**. Check the exit code, health, restarts and memory status. **Show Recent Logs** can expose secrets on screen. It shows up to 80 lines of output for this start. If the first lines are missing, **Include 1 Second Before Start** marks older lines as `[before start]`. Some may belong to a previous run. **Refresh Recent Logs** restores the original time range. The snapshot disappears after a minute or when you dismiss it.
+
+![A stopped project container with exit code 7 and four lines recorded just before the start time.](docs/container-startup.png)
 
 To reconnect, start the stopped container and open a fresh terminal. **Use Local Terminals** switches future terminals back to the host. Rebuilding can discard changes inside the container and creates a new ID. Select the new container again. Editing and the Source Control panel use the host. A separate [container status check](#check-git-in-a-dev-container) is available. See the language server and Python debugging instructions above to run those tools inside a pinned container.
 

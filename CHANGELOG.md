@@ -1,5 +1,16 @@
 # Changelog
 
+## [Unreleased](https://github.com/pon4ikisdonut/VSRustium/compare/v0.2.4...dev)
+
+### Added
+
+- Open or preview implementations and type definitions with an approved language server. If indexing is still in progress, an empty reply suggests trying again later.
+- Review a saved result in Merge Editor and stage only that file. Cancelling leaves the Git index unchanged.
+- Start a local foreground task after one background process reports readiness. The plan stops the process when the foreground task ends.
+- Rerun a selected JavaScript or TypeScript `node:test` group after a manual save. Review the selection again if the list of tests changes.
+- Inspect a local project container’s exit status and request recent logs, including early messages recorded just before startup.
+- Move, expand, maximize and restore two editor groups without losing their drafts.
+
 ## [0.2.4](https://github.com/pon4ikisdonut/VSRustium/compare/v0.2.3...v0.2.4) — 2026-12-30
 
 ### Downloads

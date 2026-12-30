@@ -1,8 +1,12 @@
 # VSRustium engineering handoff
 
-Updated **2026-12-30**. Repository [pon4ikisdonut/VSRustium](https://github.com/pon4ikisdonut/VSRustium). Work on the `dev` branch and track `origin/dev`. Read [TODO.md](TODO.md) for acceptance criteria, [README.md](README.md) for end-user controls and [CHANGELOG.md](CHANGELOG.md) for release history.
+Updated **2026-12-31**. Repository [pon4ikisdonut/VSRustium](https://github.com/pon4ikisdonut/VSRustium). Work on the `dev` branch and track `origin/dev`. Read [TODO.md](TODO.md) for acceptance criteria, [README.md](README.md) for end-user controls and [CHANGELOG.md](CHANGELOG.md) for release history.
 
 Use an absolute `VSRUSTIUM_USER_DATA_DIR` for isolated GUI and test runs on every platform. This cycle started from [8cc3c02](https://github.com/pon4ikisdonut/VSRustium/commit/8cc3c02) on `main`. The current development branch is `dev`. Check for concurrent upstream changes before integrating.
+
+## Development after 0.2.4
+
+The current series builds on [b414149](https://github.com/pon4ikisdonut/VSRustium/commit/b414149dd462698c1f38ba8cbdfc183efeac5801). Keep the maintainer's completion ranking, stale-result checks, Git signing isolation and Arch pin. The dev build still reports 0.2.4. Use the commit ID when comparing binaries. The [coverage assessment](docs/PARITY.md) remains at 14 out of 20 points (70%). The new paths extend existing workflows.
 
 ## Release 0.2.4
 
@@ -18,11 +22,18 @@ The workspace suite passed 1,707 Rust tests with 3 ignored by default. Live opt-
 
 Live rust-analyzer checks passed for hints, secondary-root draft recovery and Rust implementation lenses. The isolated X11 desktop check covered BOM and CRLF preservation, Unicode paths, draft recovery after interruption, Quick Open, split editors, Save All, keybinding edits and Quit with Hot Exit enabled and disabled. In a separate saved two-root workspace, Quick Open plus Ctrl+Tab correctly routed saves to two files named main.txt. The published Linux executable also passed the two-root test. No live Docker or SSHFS session was used. See the checklist for the remaining workflow limits.
 
-## Development after 0.2.3
+## Integration history and regression checks
 
 The maintainer's [second dev series](https://github.com/pon4ikisdonut/VSRustium/compare/1e60f14...81fefd5) includes fixes for the December issue sweep, coverage sorting, default pre-launch tasks, root ordering and profile filtering. Keep those changes on integration. [The next series](https://github.com/pon4ikisdonut/VSRustium/compare/81fefd5...30509e9) includes the fixes for [#85](https://github.com/pon4ikisdonut/VSRustium/issues/85), [#86](https://github.com/pon4ikisdonut/VSRustium/issues/86) and [#91](https://github.com/pon4ikisdonut/VSRustium/issues/91). Recheck issue status on GitHub independently of the commit messages. [CI on deeb8f5](https://github.com/pon4ikisdonut/VSRustium/actions/runs/52435596657) passed on Windows, Linux, macOS and Rust 1.91.
 
 ### Regression checks for the current development branch
+
+- **Language navigation.** Ask a trusted Rust server about a trait with two local implementations and a variable of that type. Keep the original cursor on Escape. Exercise an overriding two-key sequence starting with Ctrl+F12. A mapped reply checks at most 32 visible locations and one overflow location. Reject invalid paths inside the retained set.
+- **Merge Editor.** Prepare two conflicts and an unrelated staged file. Save one resolution, cancel the staging review and check the unmerged index entries. Confirm again. Verify only the chosen file was staged, the second is unresolved and `MERGE_HEAD` remains. Test a disk edit between review and confirmation.
+- **Task readiness.** The prerequisite must stay alive and print the exact begin and end lines on stdout. An early exit must never launch the parent. Exercise cancellation, failure and normal completion. Confirm the editor's owned process group is gone while a separate user terminal survives. On Linux and macOS the foreground PTY group is managed only for the two-step plan. Detached processes are outside that guarantee.
+- **Testing.** Enable manual saves for one JavaScript suite containing a leaf with a name shared by a different suite. Verify the exact selected IDs on two saves. Revoke on a changed catalogue. Truncated output stops repetition but preserves the Run on Save history label. A manual rerun gets its own label.
+- **Containers.** Select the exact project, inspect an exited container and request logs separately. The optional earlier second may include another run. Check the prefix and escape handling, then refresh. Never log the raw stream to persistent application logs.
+- **Editor groups.** Swap independent CRLF drafts, maximize, switch axes, restore, cancel a drag and save each file separately. Also check a shared tab in both groups. The layout supports two groups.
 
 - **Folder choice.** Start Quick Open with no active tab and two roots with identical labels. Test `@main.txt:2:3`, Escape and Backspace. A changed root list invalidates the choice. Never interpret a literal filename in a scoped search as a command.
 - **Test comparison.** Pair full structured IDs within a workspace session, root and provider. Use the Python selection or extension controller and profile where applicable. Hash before truncating display strings. Enforce the 4 MiB identity budget. Do not infer success from absent, duplicated or skipped entries.
@@ -114,6 +125,14 @@ The maintainer's [second dev series](https://github.com/pon4ikisdonut/VSRustium/
 - **Shell and debugging.** Test interrupt with an empty selection and copy with a selection. On Unix kill a terminal with an unsubmitted command. The write handle must close without injecting input. In the parallel task fixture, cancel while a child waits for input. Retry and verify the parent runs once. A DAP adapter and its launch each get a separate 30-second startup budget. The ignored `cold_initialize_outlasts` and `cold_launch_outlasts` tests each exercise an 11-second delay.
 - **Notebook.** Run a reviewed Python batch in a fresh kernel. Let a second cell use a variable from the first and force an exception before a final sentinel. Apply the completed responses once. `notebook/output_edits.rs` limits each edit to output fields and execution counts. Check unknown metadata, selections, breakpoint positions and byte-exact Undo on CRLF.
 - **Git and settings.** Open the cached branch picker from both entry points. Cancel once, then track a remote branch without fetching. Check the upstream, worktree and open documents. Repeat with an unsaved file. For shortcut sync review selected rules in two disposable profiles and try importing a conflict and a clipboard chord.
+
+### Validation of language navigation, task readiness, merge review, group layout, JavaScript and Docker
+
+Windows GNU passed 1,659 tests and Debian 12 passed 1,738. Both passed formatting, strict Clippy, the two separate cold-start tests and 20 CLI checks. Release smoke registered 194 Windows and 195 Linux commands. The Linux build also passed Rust 1.91, X11 and Wayland. Four initial debugpy, clangd and rust-analyzer checks timed out on a busy builder. All four passed in isolation and the full suite passed on the same sources. Rechecked SSHFS save, undo and recovery, live Open VSX and the published 0.2.4 metadata.
+
+In X11, rust-analyzer found two implementations of one trait and the type of a local binding. A failed background prerequisite blocked its dependent. Terminating a ready plan stopped both processes. Stage Resolution updated just one entry of a real two-conflict merge. The other conflict and `MERGE_HEAD` remained intact. Reordering two editor groups and saving preserved both CRLF drafts. A Node save ran the chosen leaf and stopped following it when the catalog changed. A stopped Docker fixture reported exit 7. Opting into earlier logs exposed four marked records and refreshing restored the current interval.
+
+The twelve files from the maintainer's [0.2.4 release](https://github.com/pon4ikisdonut/VSRustium/releases/tag/v0.2.4) matched the published sizes and SHA-256 values and passed offline package inspection. No production update key was added.
 
 ### Validation of workspace folder search, local Outline and run comparisons
 

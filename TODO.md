@@ -1,6 +1,6 @@
 # VSRustium development backlog
 
-Updated 2026-12-29 for `dev`. Read [HANDOFF.md](HANDOFF.md) for the architecture and verification commands. [CHANGELOG.md](CHANGELOG.md) records completed work. [PARITY.md](docs/PARITY.md) explains which workflows remain partial.
+Updated 2026-12-31 for `dev`. Read [HANDOFF.md](HANDOFF.md) for the architecture and verification commands. [CHANGELOG.md](CHANGELOG.md) records completed work. [PARITY.md](docs/PARITY.md) explains which workflows remain partial.
 
 The goal is a fast native Rust editor for everyday use with familiar VS Code workflows. Keep AI features out of the product. Priorities reflect the next development pass. Check off work only when the user path works, tests cover failures and the limitations are documented.
 
@@ -179,6 +179,7 @@ The goal is a fast native Rust editor for everyday use with familiar VS Code wor
 - [x] **Editor** — follow enclosing declarations in the breadcrumb bar. Open the picker at an unsaved symbol and go back. Verify all three modes without new language requests.
 - [x] **Editor** — fold and expand a subtree, fold levels 1–7 and keep the caret visible. Filter and group the current file’s declarations without starting a server.
 - [x] **Editor** — limit Find and Replace to a forward or backward selection. Keep the range through replacements, check real word boundaries, tab between fields and pause after unrelated edits.
+- [x] **Editor** — move, expand, maximize and restore a pair of groups. Check both orientations, cancel a close and save each draft independently.
 - [ ] **Editor** — arbitrary groups, drag between windows, large-file responsiveness, Unicode and IME behavior. Compare screenshots and keyboard navigation at multiple scales.
 - [x] **Language tools** — full semantic foreground tokens with stale response guards, refresh, Unicode and a live rust-analyzer regression.
 - [x] **Language tools** — apply semantic token deltas and request ranges on range-only servers. Check stale results and full refresh after invalid edits. Verify type and parameter hints with rust-analyzer.
@@ -187,6 +188,7 @@ The goal is a fast native Rust editor for everyday use with familiar VS Code wor
 - [x] **Language tools** — match local file patterns on static and dynamic inlay providers. Handle an empty result during indexing, refresh once when loading finishes and leave idle editors alone.
 - [x] **Language tools** — search folder symbols with Ctrl+T. Review local Rust implementations in the Peek window and test the same URI with different punctuation escaping and drive-letter casing.
 - [x] **Language tools** — match local relative URI and workspace-folder patterns on static and dynamic inlay hint registrations.
+- [x] **Language tools** — use static UTF-16 providers to navigate to implementations and types. Test two implementation previews, a direct jump to a type and recovery from an early empty response.
 - [ ] **Language tools** — broaden real-server checks for actions, rename, hints and references across languages. Extend selector coverage to notebook cells and add inline placement that preserves cursor geometry.
 - [x] **Merges** — aligned Current, Incoming and diff3 Base comparisons, per-conflict drafts, keyboard navigation and safe save.
 - [x] **Git stashes** — review and save literal paths with optional untracked files, apply by object ID with the index, handle conflicts and retain the entry.
@@ -194,6 +196,7 @@ The goal is a fast native Rust editor for everyday use with familiar VS Code wor
 - [x] **Git** — select a cached tracking branch from the status bar or Source Control. Check for local drafts, changed commits, conflicting names and worktree changes.
 - [x] **Git** — compare a Timeline commit with a draft, including a previous name traced through Git history.
 - [x] **Git stashes** — compare the saved working copy, index and untracked versions from the selected repository. Review with a dirty file. Invalidate the selection if the stash list changes.
+- [x] **Git and merges** — stage one reviewed resolution and keep the other conflicts, branch tips and unrelated changes intact. Recheck the file, attributes, roots and index after review.
 - [ ] **Git and merges** — expand branch workflows, handle non-text conflicts and improve explicit staging across repositories.
 - [x] **Task diagnostics** — match GCC and TypeScript output, navigate from Problems and preserve unrelated diagnostics. Verify colored stderr and a clean rebuild with GCC.
 - [x] **Tasks** — same-source sequential dependencies with reviewed host and container commands, cancellation and rerun.
@@ -202,7 +205,10 @@ The goal is a fast native Rust editor for everyday use with familiar VS Code wor
 - [x] **Debug** — session Watch panel, selected frames, stepping, explicit refresh, inline errors and stale response handling.
 - [x] **Task diagnostics** — collect repeated diagnostic lines under a filename, reset at invalid input and open the exact row and column from Problems.
 - [x] **Debug** — deactivate breakpoints and logpoints for a workspace without deleting per-line settings and restore them during a session.
-- [ ] **Debug and tasks** — attach, remote problem matchers and background prerequisites. Cover Windows quoting and cancellation.
+- [x] **Testing** — run a reviewed node:test selection after a manual save. Check unchanged saves, duplicate names under different suites and changes to other tests or the executable.
+- [x] **Dev Containers** — inspect startup, request the log tail and mark lines recorded in the previous second. Reject an outdated request after a restart.
+- [x] **Tasks** — wait for one local process to emit a ready line before running a foreground command. Verify timeouts, early exit, cancellation and Windows descendant cleanup.
+- [ ] **Debug and tasks** — attach, remote problem matchers and general background dependencies in pre-launch plans. Cover Windows quoting and cancellation.
 - [x] **Tasks** — nest local sequences and parallel groups, schedule a shared prerequisite once and reject inconsistent orders. Verify progress past a waiting branch, failure and cancellation.
 - [x] **Notebooks** — run cells above the current cell or from it to the end. Skip markup, preserve results outside the range and undo applied outputs once.
 - [x] **Profiles** — duplicate a selected local profile after reviewing individual settings and shortcut rules. Exclude shadowed rules, commands, history and trust. Recheck source files and destination names.
