@@ -14,7 +14,7 @@ pub(super) const MAX_VIEW: usize = MAX_BLOB * 4;
 pub(super) const MAX_LINES: usize = 200_000;
 pub(super) const MAX_CONFLICTS: usize = 512;
 
-fn relative(root: &Path, path: &Path) -> Result<String> {
+pub(in crate::merge) fn relative(root: &Path, path: &Path) -> Result<String> {
     ensure!(
         root.is_absolute() && regular_metadata(&root.symlink_metadata()?, true),
         "The repository location changed."

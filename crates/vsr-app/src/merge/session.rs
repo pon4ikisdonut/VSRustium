@@ -164,6 +164,7 @@ pub(super) struct Session {
     pub drafts: BTreeMap<usize, Draft>,
     pub comparison: Comparison,
     pub lookup: super::index::Lookup,
+    pub completion: super::complete::Completion,
     undo: Vec<Resolution>,
     pub confirm: Option<Confirm>,
     pub reset_editor: bool,
@@ -185,12 +186,13 @@ impl Session {
         let index = source.hunks.iter().position(|h| h.tail >= line).unwrap_or(0);
         let mut session = Self {
             target: Target::capture(state.active_tab?, doc),
-            name: doc.display_name(),
+            name: crate::ui::review::text(&doc.display_name()).into_owned(),
             source,
             index,
             drafts: BTreeMap::new(),
             comparison: Comparison::default(),
             lookup: super::index::Lookup::default(),
+            completion: super::complete::Completion::new(state),
             undo: Vec::new(),
             confirm: None,
             reset_editor: true,

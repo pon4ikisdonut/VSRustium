@@ -1,6 +1,6 @@
 //! The Git index is consulted only on request. The result is a snapshot for
 //! this merge session. Closing the editor drops the reader and any subprocess.
-mod read;
+pub(super) mod read;
 #[cfg(test)]
 mod tests;
 

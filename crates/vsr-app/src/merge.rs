@@ -1,6 +1,8 @@
 //! In-buffer Git and diff3 resolution. The modal owns the drafts. Only explicit
 //! Apply, Undo and Save actions can mutate the editor or its backing file.
+//! A separate reviewed action can stage one already saved resolution.
 mod compare;
+mod complete;
 mod grid;
 mod index;
 mod session;
@@ -30,6 +32,10 @@ enum Action {
     Apply,
     Undo,
     Finish,
+    SaveResult,
+    Review,
+    Stage,
+    CancelCompletion,
     Navigate(usize),
     Choose(Pick),
     Reset,
@@ -63,6 +69,7 @@ pub(crate) fn protected_tab(ctx: &Context) -> Option<u64> {
 pub(crate) fn intercept_close(ctx: &Context) -> bool {
     let Some(handle) = ctx.data(|data| data.get_temp::<Handle>(id())) else { return false };
     let mut session = handle.lock().unwrap_or_else(|error| error.into_inner());
+    session.completion.cancel();
     if session.dirty() == 0 {
         drop(session);
         // If the native close opens Confirm Quit and the user cancels,
@@ -149,14 +156,26 @@ fn navigate(
         if ui.add_enabled(current && session.can_undo(), Button::new("Undo Resolution")).clicked() {
             *action = Action::Undo;
         }
-        if count == 0
-            && session.ready()
-            && ui
-                .add_enabled(current, Button::new("Save and Finish"))
-                .on_hover_text("Save the reviewed file. Staging remains a separate action.")
-                .clicked()
-        {
-            *action = Action::Finish;
+        if count == 0 && session.ready() && state.active_doc().is_some_and(|doc| doc.is_dirty()) {
+            if ui.add_enabled(current, Button::new("Save and Finish"))
+                .on_hover_text("Save and close without staging.").clicked() {
+                *action = Action::Finish;
+            }
+            if ui.add_enabled(current, Button::new("Save Result"))
+                .on_hover_text("Save the file and stay here to review it before staging.").clicked() {
+                *action = Action::SaveResult;
+            }
+        }
+        if count == 0 && session.source.problem.is_none() {
+            let available = session.available(state);
+            if ui.add_enabled(available.is_ok(), Button::new("Complete Merge…"))
+                .on_hover_text("Review the saved file before staging it in a two-head Git merge.")
+                .clicked() {
+                *action = Action::Review;
+            }
+            if let Err(reason) = available {
+                ui.label(reason.to_string());
+            }
         }
     });
 }
@@ -295,6 +314,19 @@ fn body(
 ) -> Action {
     let p = &state.palette;
     let mut action = Action::None;
+    if session.completion.active() {
+        action = complete::show(ui, session);
+        grid::show(
+            ui,
+            p,
+            &session.source.text,
+            &session.source.rows,
+            None,
+            (available - 190.).max(80.),
+            id().with((session.view_key(), "saved")),
+        );
+        return action;
+    }
     if !current {
         ui.strong("The editor changed. These results cannot be applied.");
         ui.horizontal_wrapped(|ui| {
@@ -305,6 +337,9 @@ fn body(
         });
     }
     navigate(ui, session, current, state, &mut action);
+    if let Some(error) = &session.completion.error {
+        ui.strong(format!("Nothing staged. {error}"));
+    }
     if let Some(error) = &session.lookup.error {
         ui.label(error);
     }
@@ -312,10 +347,11 @@ fn body(
     if session.source.hunks.is_empty() {
         if let Some(line) = session.source.problem {
             ui.strong(format!("Unrecognized, nested or incomplete markers at line {line}. Repair them in the editor first."));
-        } else if !session.can_undo() {
-            ui.label("No supported Git conflict markers in this file. Check the working tree in Source Control.");
+        } else if current && session.ready() && state.active_doc().is_some_and(|doc| doc.is_dirty())
+        {
+            ui.label("No remaining conflicts. Review this result before saving.");
         } else {
-            ui.label("No remaining conflicts. Review the result before saving. Stage separately.");
+            ui.label("No conflict markers found. Complete Merge checks the saved file and the three Git stages.");
         }
         grid::show(
             ui,
@@ -389,7 +425,9 @@ pub(crate) fn show(state: &mut VsrAppState, ctx: &Context) {
     let mut close = false;
     let mut reload = false;
     let action = if escape || modal.should_close() {
-        if session.confirm.take().is_some() {
+        if session.completion.active() {
+            Action::CancelCompletion
+        } else if session.confirm.take().is_some() {
             Action::None
         } else {
             Action::Close
@@ -421,12 +459,27 @@ pub(crate) fn show(state: &mut VsrAppState, ctx: &Context) {
             session.apply(state);
         }
         Action::Undo => {
+            session.completion.cancel();
             session.undo(state);
         }
         Action::Finish => close = session.finish(state),
+        Action::SaveResult => {
+            session.completion.cancel();
+            // Save rules may have trimmed or inserted a newline. Review the
+            // updated buffer, never the pre-save draft.
+            reload = session.finish(state) && !session.verify(state);
+        }
+        Action::Review => session.start_completion(state, ctx, false),
+        Action::Stage => session.start_completion(state, ctx, true),
+        Action::CancelCompletion => session.completion.cancel(),
     }
     if matches!(action, Action::Discard(_)) {
         session.confirm = None;
+    }
+    if close || reload {
+        session.completion.cancel();
+    } else {
+        close = session.poll_completion(state, ctx);
     }
     drop(session);
     if close || reload {

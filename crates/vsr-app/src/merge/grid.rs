@@ -81,7 +81,7 @@ pub(super) fn headings(
             1 => "1 line".into(),
             _ => format!("{count} lines"),
         };
-        let text = format!("{}  ·  {size}   {label}", side.name());
+        let text = format!("{}  ·  {size}   {}", side.name(), crate::ui::review::text(&label));
         egui::Frame::new().fill(bg).inner_margin(egui::Margin::symmetric(6, 3)).show(ui, |ui| {
             ui.set_min_width(ui.available_width());
             ui.add(

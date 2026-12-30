@@ -1,5 +1,6 @@
 //! A displayed diff owns the only snapshot that can authorize a hunk change.
 mod index;
+pub(crate) use index::{Prepared, Resolution};
 #[cfg(test)]
 mod tests;
 
@@ -57,6 +58,7 @@ struct Attributes {
     unsupported: bool,
     text: bool,
     crlf: Option<bool>,
+    custom_merge: bool,
 }
 
 async fn attributes(root: &Path, name: &str) -> Result<Attributes> {
@@ -77,6 +79,7 @@ async fn attributes(root: &Path, name: &str) -> Result<Attributes> {
             ensure!(file == name, "Unexpected Git attributes.");
             ensure!(key != "filter", "Open filtered files with Git directly.");
             match (key, value) {
+                ("merge", _) | ("conflict-marker-size", _) => rules.custom_merge = true,
                 ("text", "set" | "auto") => rules.text |= !cached,
                 ("eol", "lf" | "crlf") => {
                     if !cached {

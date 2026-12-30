@@ -1,7 +1,9 @@
 //! A hunk replaces an exact line interval of the original index blob.
 //! Never invoke a patch matcher or pass the worktree path to a Git writer.
+mod resolution;
 use super::{git, Attributes};
 use anyhow::{ensure, Context, Result};
+pub(crate) use resolution::Resolution;
 use sha2::{Digest, Sha256};
 use std::fs;
 use std::io::{Read, Write};
@@ -9,7 +11,7 @@ use std::path::{Path, PathBuf};
 use vsr_git::{DiffHunk, FileDiff};
 
 const TEXT: usize = 512 * 1024;
-const CHANGED: &str = "File, index or HEAD changed. Refresh the diff.";
+const CHANGED: &str = "File, index or HEAD changed. Review the changes again.";
 
 fn bytes(path: &Path, limit: usize) -> Result<Vec<u8>> {
     let meta = path.symlink_metadata()?;
@@ -96,6 +98,7 @@ pub(super) struct Snapshot {
     local_rules: [u8; 32],
     attributes: Attributes,
     conversion: Option<(String, String)>,
+    merge_head: Option<String>,
 }
 
 struct Sources {
@@ -106,7 +109,7 @@ struct Sources {
     right: String,
 }
 
-pub(super) struct Prepared {
+pub(crate) struct Prepared {
     file: tempfile::NamedTempFile,
     digest: [u8; 32],
     pub staged: bool,
@@ -149,11 +152,22 @@ async fn normalize(
     Ok(Some((auto, safe)))
 }
 
-async fn sources(root: &Path, name: &str, staged: bool, attributes: Attributes) -> Result<Sources> {
+async fn capture(
+    root: &Path,
+    name: &str,
+    attributes: Attributes,
+    merging: bool,
+) -> Result<(Snapshot, Vec<u8>, Vec<u8>)> {
     ensure!(!attributes.unsupported, "Git file attributes require whole-file staging.");
     let tree = git::Worktree::read(root).await?;
-    tree.check_location()?;
     ensure!(root.join(".git") == tree.common, "Linked worktrees require whole-file staging.");
+    let merge_head = if merging {
+        tree.check_merge_location(false)?;
+        Some(resolution::incoming(&tree)?)
+    } else {
+        tree.check_location()?;
+        None
+    };
     ensure!(
         git::read(root, &["rev-parse", "--shared-index-path"])
             .await?
@@ -175,7 +189,13 @@ async fn sources(root: &Path, name: &str, staged: bool, attributes: Attributes) 
         local_rules: local_rules(root, name)?,
         attributes,
         conversion,
+        merge_head,
     };
+    Ok((snapshot, original, work))
+}
+
+async fn sources(root: &Path, name: &str, staged: bool, attributes: Attributes) -> Result<Sources> {
+    let (snapshot, original, work) = capture(root, name, attributes, false).await?;
     let entry = git::read(root, &["ls-files", "-sv", "-z", "--", name]).await?;
     let index_oid = object(&entry, "H 100644 ", &format!(" 0\t{name}\0"))?;
     let base = git::read(root, &["ls-tree", "-z", &snapshot.tree.head, "--", name]).await?;
@@ -291,6 +311,18 @@ impl Sources {
 }
 
 impl Snapshot {
+    fn check_location(&self, locked: bool) -> Result<()> {
+        if let Some(merge_head) = &self.merge_head {
+            self.tree.check_merge_location(locked)?;
+            ensure!(*merge_head == resolution::incoming(&self.tree)?, CHANGED);
+        } else if locked {
+            self.tree.check_identity()?;
+        } else {
+            self.tree.check_location()?;
+        }
+        Ok(())
+    }
+
     fn verify(&self, name: &str) -> Result<()> {
         self.tree.check_identity()?;
         let original = bytes(&self.tree.common.join("index"), git::LIMIT)?;
@@ -310,25 +342,33 @@ impl Snapshot {
         let name = &diff.path;
         let rules = super::attributes(root, name).await?;
         ensure!(rules == self.attributes, "File attributes changed. Refresh the diff.");
-        let source = sources(root, name, diff.staged, rules).await?;
+        let mut source = sources(root, name, diff.staged, rules).await?;
         ensure!(source.snapshot == *self, CHANGED);
-        let dir = private(root)?;
-        let index = dir.path().join("index");
-        fs::write(&index, &source.original)?;
+        let original = std::mem::take(&mut source.original);
         let head_oid = source.head_oid.clone();
         let text = source.replace(diff.hunks.get(n).context(CHANGED)?, diff.staged)?;
-        let expected = git::inspect(
-            root,
-            &["hash-object", "--no-filters", "--stdin"],
-            Some(&dir),
-            Some(text.as_bytes()),
-        )
-        .await?;
+        self.prepare_blob(name, &head_oid, &original, text.as_bytes()).await
+    }
+
+    async fn prepare_blob(
+        &self,
+        name: &str,
+        head_oid: &str,
+        original: &[u8],
+        text: &[u8],
+    ) -> Result<Prepared> {
+        let root = &self.tree.root;
+        let dir = private(root)?;
+        let index = dir.path().join("index");
+        fs::write(&index, original)?;
+        let expected =
+            git::inspect(root, &["hash-object", "--no-filters", "--stdin"], Some(&dir), Some(text))
+                .await?;
         let oid = std::str::from_utf8(&expected)?.trim_end();
         ensure!(git::oid(oid), "Invalid blob ID.");
         // hash-object -w may refresh an existing loose object or create a
         // fan-out directory. Never follow either location into the worktree.
-        self.tree.check_location()?;
+        self.check_location(false)?;
         let objects = self.tree.common.join("objects");
         let parent = objects.join(&oid[..2]);
         let blob = parent.join(&oid[2..]);
@@ -347,10 +387,19 @@ impl Snapshot {
             root,
             &["hash-object", "-w", "--no-filters", "--stdin"],
             Some(&dir),
-            Some(text.as_bytes()),
+            Some(text),
         )
         .await?;
         ensure!(written == expected, CHANGED);
+        let before = if self.merge_head.is_some() {
+            ensure!(
+                git::read(root, &["cat-file", "blob", oid]).await? == text,
+                "The stored Git object differs from the saved result."
+            );
+            Some(resolution::listing(root, &dir).await?)
+        } else {
+            None
+        };
         git::inspect(
             root,
             &["update-index", "--cacheinfo", &format!("100644,{oid},{name}")],
@@ -358,7 +407,11 @@ impl Snapshot {
             None,
         )
         .await?;
-        self.tree.check_location()?;
+        if let Some(before) = before {
+            let after = resolution::listing(root, &dir).await?;
+            resolution::check_update(name, oid, &before, &after)?;
+        }
+        self.check_location(false)?;
         self.verify(name)?;
         let data = bytes(&index, git::LIMIT)?;
         let mut prepared = tempfile::NamedTempFile::new_in(&self.tree.common)?;
@@ -371,13 +424,22 @@ impl Snapshot {
             file: prepared,
             digest: Sha256::digest(data).into(),
             staged: oid != head_oid,
-            unstaged: Sha256::digest(text.as_bytes())[..] != self.clean,
+            unstaged: Sha256::digest(text)[..] != self.clean,
         })
     }
 
     pub(super) fn commit(&self, name: &str, prepared: Prepared) -> Result<()> {
+        self.install(name, prepared, || Ok(()))
+    }
+
+    fn install(
+        &self,
+        name: &str,
+        prepared: Prepared,
+        check: impl FnOnce() -> Result<()>,
+    ) -> Result<()> {
         use vsr_workspace::{coordination_lock_path, FileLockGuard};
-        self.tree.check_location()?;
+        self.check_location(false)?;
         let _file =
             FileLockGuard::try_lock_exclusive(&coordination_lock_path(&self.tree.root.join(name)))?;
         let path = self.tree.common.join("index.lock");
@@ -392,6 +454,8 @@ impl Snapshot {
         crate::file_access::verify_file(file.path(), &file.as_file().metadata()?, file.as_file())?;
         ensure!(Sha256::digest(data)[..] == prepared.digest, CHANGED);
         self.verify(name)?;
+        check()?;
+        self.check_location(true)?;
         lock.check()?;
         file.persist(self.tree.common.join("index"))?;
         Ok(())

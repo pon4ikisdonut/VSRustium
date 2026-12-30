@@ -147,7 +147,18 @@ async fn command(
         .kill_on_drop(read_only);
     if args.first() != Some(&"rev-parse") {
         // A vanished .git must not silently redirect the operation to a parent.
-        cmd.args(["--git-dir=.git", "--work-tree=."]);
+        if let Some(dir) = private.filter(|_| args.first() == Some(&"update-index")) {
+            // Even cacheinfo can inspect other racy entries when writing
+            // the index. Keep their worktree files and filters out of reach.
+            let empty = dir.path().join("work");
+            std::fs::create_dir(&empty)?;
+            let git_dir = root.join(".git");
+            let marker =
+                crate::tasks::variables::command_path(&git_dir).map_err(anyhow::Error::msg)?;
+            cmd.current_dir(&empty).arg(format!("--git-dir={marker}")).arg("--work-tree=.");
+        } else {
+            cmd.args(["--git-dir=.git", "--work-tree=."]);
+        }
     }
     // Older Git versions may not honor GIT_NO_LAZY_FETCH. Local object
     // inspections must not contact a promisor remote to fetch missing data.
@@ -158,6 +169,8 @@ async fn command(
                 args.first().copied(),
                 Some(
                     "for-each-ref"
+                        | "ls-files"
+                        | "check-attr"
                         | "ls-tree"
                         | "cat-file"
                         | "rev-parse"
@@ -390,15 +403,28 @@ impl Worktree {
     }
 
     pub(crate) fn check_location(&self) -> Result<()> {
+        self.check_operation(false)?;
+        check_marker(&self.git_dir, "MERGE_HEAD")
+    }
+
+    // The resolution writer separately pins a single regular MERGE_HEAD.
+    // Only the final validation runs with our own index.lock already held.
+    pub(crate) fn check_merge_location(&self, locked: bool) -> Result<()> {
+        self.check_operation(locked)?;
+        check_marker(&self.git_dir, "MERGE_HEAD.lock")
+    }
+
+    fn check_operation(&self, locked: bool) -> Result<()> {
         self.check_identity()?;
+        if !locked {
+            check_marker(&self.git_dir, "index.lock")?;
+        }
         for marker in [
-            "MERGE_HEAD",
             "CHERRY_PICK_HEAD",
             "REVERT_HEAD",
             "rebase-apply",
             "rebase-merge",
             "sequencer",
-            "index.lock",
             "HEAD.lock",
             "BISECT_START",
         ] {
