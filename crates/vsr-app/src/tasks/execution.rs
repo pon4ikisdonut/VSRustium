@@ -10,6 +10,7 @@ use std::{
 };
 use vsr_terminal::TerminalId;
 
+mod background;
 mod parallel;
 mod problems;
 

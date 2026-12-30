@@ -385,7 +385,9 @@ impl Picker {
             self.preview.is_ok(),
             egui::Checkbox::new(
                 &mut self.trusted,
-                if self.preview.as_ref().is_ok_and(|plan| plan.parallel != 0) {
+                if self.preview.as_ref().is_ok_and(|plan| plan.background().is_some()) {
+                    "I trust both commands to run together on this computer"
+                } else if self.preview.as_ref().is_ok_and(|plan| plan.parallel != 0) {
                     "I trust these commands to run in parallel on this computer"
                 } else if self.target.on_host() {
                     "I trust every step to run on the host with my permissions"
@@ -403,7 +405,10 @@ pub(super) fn review(ui: &mut Ui, plan: &Plan) {
     ui.weak(format!("Workspace folder  {}", plan.root.display()));
     let count = plan.steps.len();
     let nested = plan.nested();
-    if plan.parallel != 0 {
+    if plan.background().is_some() {
+        ui.strong("Background prerequisite · 30 s to become ready");
+        ui.weak("Step 2 starts in a terminal after step 1 signals readiness. Terminal → Terminate Task cancels both. The background service and its process group stop when the plan ends. Use a service that stays attached.");
+    } else if plan.parallel != 0 {
         if plan.parallel == 1 {
             ui.strong(format!("{} · 1 shared prerequisite", plan.label));
         } else if nested {
@@ -442,6 +447,10 @@ pub(super) fn review(ui: &mut Ui, plan: &Plan) {
                     let numbers = deps.iter().map(|n| (n + 1).to_string()).collect::<Vec<_>>();
                     ui.weak(format!("Wait for steps  {}", numbers.join(", ")));
                 }
+            } else if task.background.is_some() {
+                ui.strong(format!("1/2  {} · Background", crate::ui::review::text(&task.label)));
+            } else if plan.background().is_some() {
+                ui.strong(format!("2/2  {} · After ready", crate::ui::review::text(&task.label)));
             } else if plan.parallel == 0 {
                 ui.strong(format!("{}/{count}  {}", index + 1, task.label));
             } else if index < plan.parallel {
@@ -452,6 +461,9 @@ pub(super) fn review(ui: &mut Ui, plan: &Plan) {
             let command = format!("{:?} {:?}", task.executable, task.args);
             ui.add(egui::Label::new(egui::RichText::new(command).monospace()).wrap());
             ui.label(format!("Working directory  {:?}", task.cwd));
+            if let Some(background) = &task.background {
+                background.review(ui);
+            }
             match &task.matcher {
                 Ok(Some(matcher)) => {
                     ui.label(format!(

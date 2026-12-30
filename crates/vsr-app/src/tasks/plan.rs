@@ -29,6 +29,10 @@ pub(super) struct Plan {
 }
 
 impl Plan {
+    pub(super) fn background(&self) -> Option<&super::background::Matcher> {
+        self.steps.first()?.background.as_ref()
+    }
+
     pub(super) fn nested(&self) -> bool {
         self.parallel > MAX_PARALLEL
             || self.parallel == 1
@@ -39,6 +43,7 @@ impl Plan {
         entry: &Entry,
         workspace: &Workspace,
         container: Option<Arc<TaskFolder>>,
+        manual_host: bool,
     ) -> Result<Arc<Self>, String> {
         let root = &entry.root(workspace).0;
         let mut graph = Graph {
@@ -46,6 +51,7 @@ impl Plan {
             workspace,
             root,
             container,
+            manual_host,
             visiting: HashSet::new(),
             done: HashMap::new(),
             steps: Vec::new(),
@@ -55,6 +61,20 @@ impl Plan {
         let root_node = graph.visit(&entry.task)?;
         if graph.steps.is_empty() {
             return Err("This task has no commands to run".into());
+        }
+        if graph.steps.iter().any(|task| task.background.is_some()) {
+            if root_node.parallel
+                || !root_node.has_command
+                || graph.done.len() != 2
+                || graph.steps.len() != 2
+                || graph.steps[0].background.is_none()
+                || graph.steps[1].background.is_some()
+            {
+                return Err("Background tasks must be the only direct dependency of a foreground command. Select the foreground task.".into());
+            }
+            if !super::background::SUPPORTED {
+                return Err("Background tasks need managed process groups. Available on Windows, Linux and macOS.".into());
+            }
         }
         let (parallel, after) = if root_node.parallel {
             let count = graph.steps.len() - usize::from(root_node.has_command);
@@ -84,7 +104,7 @@ impl Plan {
             return Err("Task folder moved. Review the task again.".into());
         }
         self.steps[step].validate(&self.source)?;
-        if self.parallel != 0 {
+        if self.parallel != 0 || self.background().is_some() {
             // Preflight the entire batch before opening the first terminal,
             // then verify each directory again immediately before its launch.
             let steps = if step == 0 { &self.steps[..] } else { &self.steps[step..=step] };
@@ -94,8 +114,9 @@ impl Plan {
                     || Path::new(super::variables::command_path(&path)?.as_ref()) != task.cwd
                     || !path.is_dir()
                 {
+                    let kind = if self.parallel != 0 { "Parallel" } else { "Background" };
                     return Err(format!(
-                        "Parallel plans require direct working directories in the task folder: {:?}",
+                        "{kind} plans require direct working directories in the task folder: {:?}",
                         task.cwd
                     ));
                 }
@@ -106,11 +127,14 @@ impl Plan {
 
     pub(super) fn launch_blocker(&self, state: &super::VsrAppState) -> Option<&'static str> {
         let test = self.source.scope == super::Group::Test;
-        if self.parallel == 0 && !test {
+        let background = self.background().is_some();
+        if self.parallel == 0 && !test && !background {
             return None;
         }
         if state.remote.is_mounted() {
-            return Some(if test {
+            return Some(if background {
+                "Background tasks require a local workspace."
+            } else if test {
                 "Run Test Task requires a local workspace."
             } else {
                 "Parallel tasks require a local workspace."
@@ -122,7 +146,9 @@ impl Plan {
                     path == self.source.path || path == self.source.canonical_path
                 })
         }) {
-            return Some(if test {
+            return Some(if background {
+                "Save tasks.json and review the background task again."
+            } else if test {
                 "Save tasks.json and reopen Run Test Task to review it."
             } else {
                 "Save tasks.json and review the parallel plan again."
@@ -137,6 +163,7 @@ struct Graph<'a> {
     workspace: &'a Workspace,
     root: &'a Path,
     container: Option<Arc<TaskFolder>>,
+    manual_host: bool,
     visiting: HashSet<String>,
     done: HashMap<String, Branch>,
     steps: Vec<Task>,
@@ -243,9 +270,29 @@ impl Graph<'_> {
     fn resolve_node(&mut self, definition: &Value) -> Result<Node, String> {
         let platform = if self.container.is_some() { "linux" } else { PLATFORM };
         let config = task_config(&self.source.defaults, definition, platform)?;
-        for key in ["isBackground", "isWatching"] {
-            if config.get(key).is_some_and(|v| v.as_bool() != Some(false)) {
-                return Err("Background and watch tasks are unsupported".into());
+        if config.get("isWatching").is_some_and(|v| v != false)
+            || config.get("isBackground").is_some_and(|v| !v.is_boolean())
+        {
+            return Err("Background tasks require a boolean isBackground and no isWatching.".into());
+        }
+        if config["isBackground"] == true {
+            if !self.manual_host
+                || self.container.is_some()
+                || self.source.folder.is_none()
+                || self.source.path != self.source.canonical_path
+                || self.source.canonical_path
+                    != self.source.canonical_root.join(".vscode").join("tasks.json")
+            {
+                return Err("Background tasks require a manually selected local .vscode/tasks.json task on the host.".into());
+            }
+            let explicit = |key| definition[platform].get(key).or_else(|| definition.get(key));
+            if config["type"] != "process"
+                || config.get("command").is_none()
+                || config.get("dependsOn").is_some()
+                || explicit("isBackground").is_none()
+                || explicit("problemMatcher").is_none()
+            {
+                return Err("Background tasks require a process command, explicit isBackground and problemMatcher, and no dependencies.".into());
             }
         }
         let deps = dependencies(&config, self.source)?;

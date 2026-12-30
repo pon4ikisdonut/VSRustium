@@ -20,6 +20,8 @@ mod find;
 mod input;
 #[cfg(test)]
 mod links;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+mod task_group;
 pub use find::TerminalFind;
 
 const DEFAULT_ROWS: u16 = 24;
@@ -70,6 +72,9 @@ pub struct TerminalSpawnOptions {
     pub cwd: Option<PathBuf>,
     /// Only user-created local shells opt into links rooted at the launch cwd.
     pub local_file_links: bool,
+    /// Stop the task's attached process group on exit or cancellation.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    pub managed_task_group: bool,
     /// Extra environment variables (merged on top of `TERM=xterm-256color`).
     pub env: Vec<(String, String)>,
     /// Initial terminal row count.
@@ -93,6 +98,8 @@ impl Default for TerminalSpawnOptions {
             args: Vec::new(),
             cwd: None,
             local_file_links: false,
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            managed_task_group: false,
             env: Vec::new(),
             rows: DEFAULT_ROWS,
             cols: DEFAULT_COLS,
@@ -397,6 +404,8 @@ pub struct TerminalSession {
     link_root: Option<PathBuf>,
     parser: Arc<Mutex<Screen>>,
     handles: Mutex<PtyHandles>,
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    task_group: Option<task_group::Group>,
     input: Arc<input::Queue>,
     size: Mutex<(u16, u16)>,
     resize_lock: Mutex<()>,
@@ -488,6 +497,9 @@ impl TerminalSession {
             .map_err(|e| TerminalError::Spawn { shell: shell.clone(), reason: e.to_string() })?;
         // Explicitly drop the slave side in the parent so EOF/EIO is delivered promptly on exit.
         drop(pair.slave);
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        let task_group =
+            if opts.managed_task_group { task_group::Group::capture(child.as_ref()) } else { None };
 
         let reader_thread =
             match std::thread::Builder::new().name("vsr-pty-reader".to_string()).spawn(move || {
@@ -534,6 +546,10 @@ impl TerminalSession {
             }) {
                 Ok(thread) => thread,
                 Err(err) => {
+                    #[cfg(any(target_os = "linux", target_os = "macos"))]
+                    if let Some(group) = task_group {
+                        group.before_wait(true);
+                    }
                     let _ = child.kill();
                     let _ = child.wait();
                     return Err(TerminalError::PtyIo(err.to_string()));
@@ -547,6 +563,8 @@ impl TerminalSession {
             link_root: if opts.local_file_links { opts.cwd } else { None },
             parser,
             input,
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            task_group,
             handles: Mutex::new(PtyHandles {
                 master: Some(pair.master),
                 child: Some(child),
@@ -794,6 +812,10 @@ impl TerminalSession {
 
         let mut observed_status = None;
         if let Some(mut child_proc) = child.take() {
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            if let Some(group) = self.task_group {
+                group.before_wait(true);
+            }
             let deadline = Instant::now() + SHUTDOWN_GRACE;
             loop {
                 match child_proc.try_wait() {
@@ -853,6 +875,10 @@ impl TerminalSession {
 
         let mut handles = lock_unpoisoned(&self.handles);
         let child = handles.child.as_mut()?;
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        if self.task_group.is_some_and(|group| !group.before_wait(false)) {
+            return None;
+        }
         match child.try_wait() {
             Ok(Some(status)) => {
                 let converted = convert_exit_status(status);

@@ -1,7 +1,8 @@
-//! One approved plan per window. Each step owns a new PTY, and only a
-//! successful exit from that exact child allows the next check to begin.
+//! One approved plan per window. Foreground steps own PTYs. A reviewed
+//! background prerequisite owns its process group until the final exit.
 
 use super::{
+    background::Watch,
     picker::{checked, receive, request, Pending},
     plan::MAX_PARALLEL,
     prelaunch::Build,
@@ -82,7 +83,9 @@ struct Run {
     workspace: Arc<Workspace>,
     plan: Arc<Plan>,
     step: usize,
-    terminal: TerminalId,
+    terminal: Option<TerminalId>,
+    background: Option<Watch>,
+    session: std::sync::Weak<()>,
     // Keep ownership even after exit until all graph steps succeed.
     // Launch order can differ from review order when a child is slow.
     peers: Vec<(usize, TerminalId)>,
@@ -102,6 +105,10 @@ fn launch(
 ) -> Result<(TerminalId, Option<Capture>), String> {
     let task = &plan.steps[index];
     let mut options = task.terminal_options(state.container_shell.as_ref())?;
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    {
+        options.managed_task_group = index == 1 && plan.background().is_some();
+    }
     let capture = Capture::attach(state, plan, index, &mut options);
     let mut title = match &task.container {
         Some(folder) => format!("Dev Container {:.12} · {}", folder.route.id, task.label),
@@ -112,7 +119,8 @@ fn launch(
     } else if plan.steps.len() > 1 {
         title = format!("{}/{} · {title}", index + 1, plan.steps.len());
     }
-    let reveal = previous.is_none()
+    let reveal = (previous.is_none()
+        && (plan.background().is_none() || state.overlay == Overlay::None))
         || (index >= plan.parallel
             && state.overlay == Overlay::None
             && (state.terminal_focused
@@ -153,8 +161,21 @@ pub(super) fn start_plan(
     if let Some(message) = plan.launch_blocker(state) {
         return Err(message.into());
     }
-    let (terminal, capture) = launch(state, &plan, 0, None, build.is_some())?;
-    if plan.steps.iter().any(|step| matches!(step.matcher, Ok(Some(_)))) {
+    let (terminal, capture, background) = if let Some(matcher) = plan.background() {
+        if build.is_some() {
+            return Err("preLaunchTask requires foreground commands.".into());
+        }
+        let watch = Watch::start(&state.runtime, &plan.steps[0], matcher)?;
+        state.toast(
+            NotificationLevel::Info,
+            "Waiting for background readiness (30 s). Terminal → Terminate Task to cancel.",
+        );
+        (None, None, Some(watch))
+    } else {
+        let (terminal, capture) = launch(state, &plan, 0, None, build.is_some())?;
+        (Some(terminal), capture, None)
+    };
+    if background.is_none() && plan.steps.iter().any(|step| matches!(step.matcher, Ok(Some(_)))) {
         problems::clear(state, Some(&plan.source.canonical_root));
     }
     state.task_runner.last = Some(LastTask::capture(&workspace, &plan));
@@ -163,6 +184,8 @@ pub(super) fn start_plan(
         plan,
         step: 0,
         terminal,
+        background,
+        session: state.git.session(),
         peers: Vec::new(),
         checking: None,
         capture,
@@ -173,14 +196,15 @@ pub(super) fn start_plan(
 }
 
 impl Run {
-    fn stop(&self, state: &mut VsrAppState) {
+    fn stop(&mut self, state: &mut VsrAppState) {
+        self.background = None;
         for id in self.terminals() {
             Self::stop_terminal(state, id);
         }
     }
 
     fn terminals(&self) -> impl Iterator<Item = TerminalId> + '_ {
-        std::iter::once(self.terminal).chain(self.peers.iter().map(|&(_, id)| id))
+        self.terminal.into_iter().chain(self.peers.iter().map(|&(_, id)| id))
     }
 
     fn stop_terminal(state: &mut VsrAppState, id: TerminalId) {
@@ -203,6 +227,15 @@ impl Run {
             // the source again before starting another dependency or parent.
             self.checking = None;
         }
+        if let Some(background) = &self.background {
+            if !state.git.valid(&self.session) {
+                return Err("Background task stopped. The workspace session changed.".into());
+            }
+            let ready = background.ready()?;
+            if self.step == 0 {
+                return if ready && !closing { self.next(state, 1) } else { Ok(false) };
+            }
+        }
         if self.step < self.plan.parallel {
             let next = self.inspect_parallel(state)?;
             return match next {
@@ -210,14 +243,17 @@ impl Run {
                 _ => Ok(false),
             };
         }
-        if closing {
+        if closing && self.background.is_none() {
             return Ok(false);
         }
         let tab = state
             .terminal_manager
-            .get(self.terminal)
+            .get(self.terminal.ok_or("Missing task terminal.")?)
             .ok_or("Task terminal closed. Remaining steps cancelled.")?;
         let Some(status) = tab.session.exit_status() else { return Ok(false) };
+        // Stop the prerequisite as soon as the foreground process finishes,
+        // before any further work (including diagnostics) can delay cleanup.
+        self.background = None;
         // A cancelled command must not send an incomplete transcript for
         // matching or publish earlier steps from the interrupted plan.
         if status.signal.is_some() || matches!(status.exit_code, 130 | 0xc000013a) {
@@ -252,7 +288,8 @@ impl Run {
         let mut launched = 0u64;
         let mut finished = 0u64;
         let mut running = 0;
-        for (index, id) in std::iter::once((0, self.terminal)).chain(self.peers.iter().copied()) {
+        let first = self.terminal.ok_or("Missing parallel task terminal.")?;
+        for (index, id) in std::iter::once((0, first)).chain(self.peers.iter().copied()) {
             launched |= 1 << index;
             let tab = state
                 .terminal_manager
@@ -304,16 +341,29 @@ impl Run {
                     .terminal_manager
                     .active_id()
                     .filter(|active| self.terminals().any(|id| id == *active))
-                    .unwrap_or(self.terminal);
-                let (id, capture) =
-                    launch(state, &self.plan, next, Some(previous), self.build.is_some())
-                        .map_err(|error| format!("{:?}: {error}", self.plan.steps[next].label))?;
+                    .or(self.terminal);
+                if let Some(watch) = &self.background {
+                    if !watch.ready()? {
+                        return Err("Background task is no longer ready.".into());
+                    }
+                }
+                let (id, capture) = launch(state, &self.plan, next, previous, self.build.is_some())
+                    .map_err(|error| format!("{:?}: {error}", self.plan.steps[next].label))?;
+                if self.background.is_some() {
+                    if matches!(self.plan.steps[next].matcher, Ok(Some(_))) {
+                        problems::clear(state, Some(&self.plan.source.canonical_root));
+                    }
+                    state.toast(
+                        NotificationLevel::Info,
+                        "Background task ready. Step 2 is running in the terminal.",
+                    );
+                }
                 if next < self.plan.parallel {
                     debug_assert!(capture.is_none());
                     self.peers.push((next, id));
                 } else {
                     self.peers.clear();
-                    self.terminal = id;
+                    self.terminal = Some(id);
                     self.capture = capture;
                     self.step = next;
                 }
@@ -327,7 +377,7 @@ impl Run {
 }
 
 pub(crate) fn terminate(state: &mut VsrAppState) {
-    let Some(run) = state.task_runner.active.take() else {
+    let Some(mut run) = state.task_runner.active.take() else {
         state.toast(NotificationLevel::Info, "No task is running.");
         return;
     };
@@ -385,7 +435,7 @@ pub(crate) fn poll(state: &mut VsrAppState, ctx: &Context) {
             )
         }
         Err(error) => {
-            if run.plan.parallel != 0 {
+            if run.plan.parallel != 0 || run.background.is_some() {
                 run.stop(state);
             }
             if run.build.is_some() {

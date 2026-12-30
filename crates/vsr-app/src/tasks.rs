@@ -5,6 +5,7 @@
 mod container_tests;
 #[cfg(all(test, target_os = "linux"))]
 pub(crate) use container_tests::check_live_tasks;
+mod background;
 #[cfg(test)]
 mod dependencies;
 #[cfg(test)]
@@ -157,7 +158,17 @@ impl Entry {
                 _ => return Err("Container changed. Reopen Run Task.".into()),
             }
         };
-        Plan::resolve(self, workspace, container)
+        Plan::resolve(self, workspace, container, false)
+    }
+
+    // Only the manual picker may offer a managed background prerequisite.
+    // Pre-launch resolution and all container targets stay foreground-only.
+    fn preview(&self, workspace: &Workspace, target: &Destination) -> Result<Arc<Plan>, String> {
+        if target.on_host() {
+            Plan::resolve(self, workspace, None, true)
+        } else {
+            self.resolve(workspace, target)
+        }
     }
 }
 
@@ -204,6 +215,7 @@ struct Task {
     cwd: PathBuf,
     env: Vec<(String, String)>,
     container: Option<Arc<TaskFolder>>,
+    background: Option<background::Matcher>,
     matcher: Result<Option<vsr_workspace::task_matcher::Matchers>, String>,
 }
 
@@ -502,7 +514,7 @@ impl Picker {
         if self.selected != Some(index) {
             self.trusted = false;
             self.selected = Some(index);
-            self.preview = self.tasks[index].resolve(workspace, &self.target);
+            self.preview = self.tasks[index].preview(workspace, &self.target);
         }
     }
 
@@ -545,7 +557,7 @@ impl Picker {
         }
         self.selected = selected;
         self.preview = match selected {
-            Some(index) => self.tasks[index].resolve(workspace, &self.target),
+            Some(index) => self.tasks[index].preview(workspace, &self.target),
             None => Err("Choose a task to review.".into()),
         };
     }
@@ -690,7 +702,11 @@ impl Task {
             // Check for unsafe CLI option names before enabling Run.
             folder.check_command(&executable, cwd.to_str().ok_or("Expected a UTF-8 directory")?)?;
         }
+        let background = (task["isBackground"] == true)
+            .then(|| background::Matcher::parse(&task["problemMatcher"]))
+            .transpose()?;
         let matcher = match task.get("problemMatcher") {
+            _ if background.is_some() => Ok(None),
             None => Ok(None),
             Some(Value::Array(items)) if items.is_empty() => Ok(None),
             Some(_) if container.is_some() => Err("Unsupported for Dev Container tasks".into()),
@@ -703,6 +719,7 @@ impl Task {
             cwd,
             env,
             container,
+            background,
             matcher,
         })
     }
