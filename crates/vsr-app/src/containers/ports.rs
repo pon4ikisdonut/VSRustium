@@ -120,20 +120,20 @@ impl Inspection {
 }
 
 #[cfg(windows)]
-async fn local_endpoint(docker: &Path) -> Result<String, String> {
+pub(super) async fn local_endpoint(docker: &Path) -> Result<String, String> {
     let endpoint = transport::configured_host(docker).await?;
     match endpoint.as_str() {
         "npipe:////./pipe/docker_engine"
         | "npipe:////./pipe/dockerDesktopLinuxEngine"
         | "npipe:////./pipe/dockerDesktopWindowsEngine" => Ok(endpoint),
-        _ => Err("Published ports require a local Docker Engine or Docker Desktop pipe.".into()),
+        _ => Err("Select a local Docker Engine or Docker Desktop pipe.".into()),
     }
 }
 
 #[cfg(not(windows))]
-use transport::endpoint as local_endpoint;
+pub(super) use transport::endpoint as local_endpoint;
 
-async fn verify(
+pub(super) async fn verify(
     root: &Path,
     config: &Config,
     endpoint: Option<&str>,
@@ -153,22 +153,24 @@ async fn verify(
     .map_err(|_| "Failed to verify Docker settings.")?
 }
 
-fn command(docker: &Path, endpoint: &str, id: &str) -> Result<Command, String> {
+pub(super) fn pinned(docker: &Path, endpoint: &str, id: &str) -> Result<Command, String> {
     if !commands::valid_id(id) || !docker.is_absolute() {
-        return Err(INVALID.into());
+        return Err("Invalid Docker executable or container ID.".into());
     }
     let mut cmd = Command::new(docker);
     cmd.env_remove("DOCKER_HOST").env_remove("DOCKER_CONTEXT").args([
         "--host",
         endpoint,
         "container",
-        "inspect",
-        "--format",
-        FORMAT,
-        id,
     ]);
     #[cfg(windows)]
     cmd.creation_flags(0x0800_0000);
+    Ok(cmd)
+}
+
+fn command(docker: &Path, endpoint: &str, id: &str) -> Result<Command, String> {
+    let mut cmd = pinned(docker, endpoint, id)?;
+    cmd.args(["inspect", "--format", FORMAT, id]);
     Ok(cmd)
 }
 

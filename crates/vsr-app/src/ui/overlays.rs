@@ -27,6 +27,9 @@ pub fn show(state: &mut VsrAppState, ctx: &Context) {
     if state.overlay != Overlay::Notebook {
         crate::notebook::dismiss(ctx);
     }
+    if state.overlay != Overlay::Containers {
+        crate::containers::dismiss(ctx);
+    }
     if !matches!(state.overlay, Overlay::CompareSaved { .. }) {
         crate::compare_saved::dismiss(ctx);
     }

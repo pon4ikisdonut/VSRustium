@@ -121,7 +121,11 @@ pub(super) async fn capture_strict(cmd: Command, limit: u64) -> io::Result<Vec<u
     capture_output(cmd, limit, true).await
 }
 
-async fn capture_output(mut cmd: Command, limit: u64, strict: bool) -> io::Result<Vec<u8>> {
+async fn streams(
+    mut cmd: Command,
+    limit: u64,
+    err_limit: u64,
+) -> io::Result<(Vec<u8>, Vec<u8>, std::process::ExitStatus)> {
     let mut child = cmd
         .kill_on_drop(true)
         .stdin(Stdio::null())
@@ -130,8 +134,26 @@ async fn capture_output(mut cmd: Command, limit: u64, strict: bool) -> io::Resul
         .spawn()?;
     let out = child.stdout.take().ok_or_else(|| io::Error::other("No Docker output stream"))?;
     let err = child.stderr.take().ok_or_else(|| io::Error::other("No Docker error stream"))?;
-    let (stdout, stderr, status) =
-        tokio::try_join!(capped(out, limit), capped(err, 16 * 1024), child.wait())?;
+    tokio::try_join!(capped(out, limit), capped(err, err_limit), child.wait())
+}
+
+// Docker uses stderr for container stderr as well as CLI errors. Neither
+// stream may enter diagnostics or notifications on a failed request.
+pub(super) async fn capture_logs(
+    cmd: Command,
+    limit: u64,
+) -> Result<(Vec<u8>, Vec<u8>), &'static str> {
+    let (out, err, status) = streams(cmd, limit, limit)
+        .await
+        .map_err(|_| "Could not read logs within the size limit.")?;
+    if !status.success() {
+        return Err("Docker could not provide logs for this container.");
+    }
+    Ok((out, err))
+}
+
+async fn capture_output(cmd: Command, limit: u64, strict: bool) -> io::Result<Vec<u8>> {
+    let (stdout, stderr, status) = streams(cmd, limit, 16 * 1024).await?;
     if strict && (!status.success() || !stderr.is_empty()) {
         return Err(io::Error::other("Container command failed or reported warnings"));
     }

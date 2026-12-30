@@ -7,6 +7,7 @@ pub(crate) mod language;
 #[cfg(all(test, target_os = "linux"))]
 mod live;
 mod ports;
+mod startup;
 mod tasks;
 #[cfg(test)]
 mod tests;
@@ -221,6 +222,7 @@ enum Reply {
     Config(Option<Config>),
     Listed(Vec<Container>, Option<Action>),
     Ports(Box<ports::Report>),
+    Startup(Box<startup::Panel>),
     Git(Box<git_status::Panel>),
 }
 type ResultRx = oneshot::Receiver<Result<Reply, String>>;
@@ -232,6 +234,7 @@ struct Dialog {
     trust: bool,
     list: Option<Vec<Container>>,
     ports: Option<Box<ports::Report>>,
+    startup: Option<Box<startup::Panel>>,
     git: Option<Box<git_status::Panel>>,
     selected: Option<String>,
     confirm: Option<Action>,
@@ -242,6 +245,7 @@ struct Dialog {
 
 impl Dialog {
     fn reset(&mut self) {
+        self.startup = None;
         self.git = None;
         self.language_review = None;
         self.trust = false;
@@ -275,6 +279,7 @@ impl Dialog {
         };
         self.confirm = None;
         self.ports = None;
+        self.startup = None;
         self.git = None;
         self.language_review = None;
         self.error = None;
@@ -314,6 +319,7 @@ impl Dialog {
             self.selected = None;
         }
         self.ports = None;
+        self.startup = None;
         self.git = None;
         self.list = Some(list);
     }
@@ -335,6 +341,7 @@ impl Dialog {
             }
             Ok(Reply::Config(config)) => self.config = config,
             Ok(Reply::Ports(report)) => self.receive_ports(state, ctx, report),
+            Ok(Reply::Startup(panel)) => self.receive_startup(state, root, panel),
             Ok(Reply::Git(panel)) => self.receive_git(state, root, panel),
             Ok(Reply::Listed(list, action))
                 if self.trust && state.active_root().is_some_and(|r| r == root) =>
@@ -441,6 +448,7 @@ enum Intent {
     Reload,
     Refresh,
     Ports(Option<usize>),
+    Startup(startup::Step),
     Git(git_status::Step),
     Local,
     HostLanguage,
@@ -530,6 +538,12 @@ impl Dialog {
         ui.separator();
         let intent = self.choices(ui, route, cli_available, busy);
         if !busy && matches!(intent, Intent::None) {
+            let startup = self.startup_controls(ui, state, root);
+            if self.startup.is_some() || !matches!(startup, Intent::None) {
+                self.git = None;
+                self.language_review = None;
+                return startup;
+            }
             let git = self.git_controls(ui, state, root);
             if matches!(git, Intent::None) && self.git.is_none() {
                 self.language_controls(ui, state, root)
@@ -538,6 +552,7 @@ impl Dialog {
                 git
             }
         } else {
+            self.startup = None;
             self.git = None;
             self.language_review = None;
             intent
@@ -585,6 +600,7 @@ impl Dialog {
                             .clicked()
                         {
                             self.ports = None;
+                            self.startup = None;
                             self.git = None;
                             self.selected = Some(entry.id.clone());
                             self.confirm = None;
@@ -661,6 +677,19 @@ impl Dialog {
     }
 }
 
+// A different overlay may replace this one without passing through Close.
+pub(crate) fn dismiss(ctx: &Context) {
+    let active = Id::new("active-dev-container");
+    let stored = ctx.data_mut(|d| {
+        let id = d.get_temp::<Option<Id>>(active).flatten()?;
+        d.remove::<Option<Id>>(active);
+        d.get_temp::<Arc<Mutex<Dialog>>>(id)
+    });
+    if let Some(dialog) = stored {
+        dialog.lock().unwrap_or_else(|e| e.into_inner()).reset();
+    }
+}
+
 pub(crate) fn show(state: &mut VsrAppState, ctx: &Context) {
     let root = state.active_root().cloned();
     let id = Id::new(("dev_container", &root));
@@ -734,6 +763,7 @@ pub(crate) fn show(state: &mut VsrAppState, ctx: &Context) {
                 }
                 Intent::Refresh => dialog.inspect(state, ctx, &root, None),
                 Intent::Ports(copy) => dialog.inspect_ports(state, ctx, &root, copy),
+                Intent::Startup(step) => dialog.inspect_startup(state, ctx, &root, step),
                 Intent::Git(step) => dialog.inspect_git(state, ctx, &root, step),
                 Intent::Run(action) => dialog.inspect(state, ctx, &root, Some(action)),
                 _ => (),
