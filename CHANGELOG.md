@@ -1,6 +1,12 @@
 # Changelog
 
-## [Unreleased](https://github.com/pon4ikisdonut/VSRustium/compare/v0.2.3...dev)
+## [0.2.4](https://github.com/pon4ikisdonut/VSRustium/compare/v0.2.3...v0.2.4) — 2026-12-30
+
+### Downloads
+
+- Windows x64 portable ZIP, Linux x86_64 standalone and AppImage, Debian/Ubuntu DEB, Arch/Artix pacman package and PKGBUILD.
+- macOS ZIPs for Apple Silicon and Intel. Both app bundles use ad hoc signatures and lack Apple notarization.
+- Match each ZIP to its SHA-256 file. Use SHA256SUMS for the Linux files. Installation remains manual.
 
 ### Project readiness
 
@@ -122,8 +128,8 @@ The [20-workflow estimate](docs/PARITY.md) remains **67.5%**. The changes below 
 - Convert between editor rows and UTF-16 language server positions for mixed line endings. Send a full snapshot for a change inside a CRLF pair and resume incremental updates on the next ordinary edit.
 - Distinguish same-name drafts and display hidden directional controls explicitly when closing editors or switching folders.
 - Restore one copy of each live draft when revisiting an unchanged workspace checkpoint. Keep edits from a different window available. Protect tabs pinned during a pending bulk close.
-- Use `Alt+R` in Find without opening the Run menu. Keep menu mnemonics out of active inputs and dialogs. Display control characters and text direction overrides explicitly during review.
-- Keep syntax positions and breakpoints consistent through changes to CRLF, standalone carriage returns and Unicode line separators. Restore the viewport after Undo and Redo.
+- Use `Alt+R` in Find without opening the Run menu. Keep menu mnemonics out of active inputs and dialogs. Display control characters and text direction overrides explicitly during review (#85, #86).
+- Keep syntax positions and breakpoints consistent through changes to CRLF, standalone carriage returns and Unicode line separators. Restore the viewport after Undo and Redo (#91).
 - Send one interrupt for `Ctrl+C` without a terminal selection. Killing a Unix terminal no longer submits the partially typed command.
 - Preserve notebook metadata, selections and breakpoints around edited outputs. Stop Run All on the first failure.
 - Handle runtime registration and removal of named hint providers. Bound large language server responses and allow a slow debug launch its own startup interval.
@@ -151,7 +157,7 @@ Quick Open keeps the best 100 matches and ranks large searches off the UI thread
 - Check for Updates now shows the Apple Silicon or Intel ZIP size for the running Mac build. If the matching download is still pending, use **Check Again** in the notification.
 - On builds with a reviewed public key, `--verify-update-asset FILE` checks one local package against a signed manifest for the running OS and architecture. The separate full-directory check still requires the complete release.
 - The [offline audit](docs/update-signing.md) now checks the twelve ordinary release files, including both Mac bundles and their checksums. Verification fixtures cover both manifest versions. No project key is enrolled, so installation remains manual.
-- A manual CI run can choose an Intel Mac when the default runner is unavailable. Development packages are available from successful marked [Actions runs](https://github.com/pon4ikisdonut/VSRustium/actions/workflows/ci.yml?query=branch%3Adev). The current public release is [0.2.3](https://github.com/pon4ikisdonut/VSRustium/releases/tag/v0.2.3).
+- A manual CI run can choose an Intel Mac when the default runner is unavailable. Development packages are available from successful marked [Actions runs](https://github.com/pon4ikisdonut/VSRustium/actions/workflows/ci.yml?query=branch%3Adev).
 
 ## [0.2.3](https://github.com/pon4ikisdonut/VSRustium/compare/v0.2.2...v0.2.3) — 2026-12-28
 

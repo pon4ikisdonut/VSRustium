@@ -4067,7 +4067,7 @@ checksum = "0b928f33d975fc6ad9f86c8f283853ad26bdd5b10b7f1542aa2fa15e2289105a"
 
 [[package]]
 name = "vsr-app"
-version = "0.2.3"
+version = "0.2.4"
 dependencies = [
  "anyhow",
  "arboard",
@@ -4105,7 +4105,7 @@ dependencies = [
 
 [[package]]
 name = "vsr-config"
-version = "0.2.3"
+version = "0.2.4"
 dependencies = [
  "serde",
  "serde_json",
@@ -4117,7 +4117,7 @@ dependencies = [
 
 [[package]]
 name = "vsr-core"
-version = "0.2.3"
+version = "0.2.4"
 dependencies = [
  "dirs",
  "rustix 1.1.7",
@@ -4129,7 +4129,7 @@ dependencies = [
 
 [[package]]
 name = "vsr-editor"
-version = "0.2.3"
+version = "0.2.4"
 dependencies = [
  "regex",
  "regex-automata",
@@ -4141,7 +4141,7 @@ dependencies = [
 
 [[package]]
 name = "vsr-git"
-version = "0.2.3"
+version = "0.2.4"
 dependencies = [
  "rustix 1.1.7",
  "serde",
@@ -4155,7 +4155,7 @@ dependencies = [
 
 [[package]]
 name = "vsr-lsp"
-version = "0.2.3"
+version = "0.2.4"
 dependencies = [
  "dirs",
  "serde",
@@ -4170,7 +4170,7 @@ dependencies = [
 
 [[package]]
 name = "vsr-syntax"
-version = "0.2.3"
+version = "0.2.4"
 dependencies = [
  "serde",
  "streaming-iterator",
@@ -4194,7 +4194,7 @@ dependencies = [
 
 [[package]]
 name = "vsr-terminal"
-version = "0.2.3"
+version = "0.2.4"
 dependencies = [
  "filedescriptor",
  "portable-pty",
@@ -4210,7 +4210,7 @@ dependencies = [
 
 [[package]]
 name = "vsr-workspace"
-version = "0.2.3"
+version = "0.2.4"
 dependencies = [
  "chrono",
  "fs2",

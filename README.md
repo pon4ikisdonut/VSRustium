@@ -4,7 +4,7 @@
 
 VSRustium is an independent, native reimplementation of the VS Code workbench and editor. It opens straight into a familiar Dark Modern workspace with the Explorer on the left, tabs and breadcrumbs above your code, and a terminal one shortcut away. No Electron, no bundled Node.js, no AI chat or Copilot.
 
-Illustrated guides for portable builds are available for [stable 0.2.3](https://github.com/pon4ikisdonut/VSRustium/blob/v0.2.3/README.md) and [the development branch](https://github.com/pon4ikisdonut/VSRustium/blob/dev/README.md).
+Illustrated guides for portable builds are available for [stable 0.2.4](https://github.com/pon4ikisdonut/VSRustium/blob/v0.2.4/README.md) and [the development branch](https://github.com/pon4ikisdonut/VSRustium/blob/dev/README.md).
 
 ![VSRustium editing its own Rust source on Windows with Sticky Scroll](docs/workbench.png)
 
@@ -12,24 +12,24 @@ Illustrated guides for portable builds are available for [stable 0.2.3](https://
 
 ## Windows x64 portable builds
 
-Download the [Windows x64 ZIP](https://github.com/pon4ikisdonut/VSRustium/releases/download/v0.2.3/vsrustium-0.2.3-windows-x86_64.zip) and its [SHA-256 checksum](https://github.com/pon4ikisdonut/VSRustium/releases/download/v0.2.3/vsrustium-0.2.3-windows-x86_64.zip.sha256). Extract the ZIP and launch `vsr-app.exe`. The ZIP uses the Microsoft Visual C++ x64 runtime, including `VCRUNTIME140.dll`. Settings and recovery files use your Windows user profile. Verify the download with `Get-FileHash .\vsrustium-0.2.3-windows-x86_64.zip -Algorithm SHA256` and compare the result with the checksum before extracting.
+Download the [Windows x64 ZIP](https://github.com/pon4ikisdonut/VSRustium/releases/download/v0.2.4/vsrustium-0.2.4-windows-x86_64.zip) and its [SHA-256 checksum](https://github.com/pon4ikisdonut/VSRustium/releases/download/v0.2.4/vsrustium-0.2.4-windows-x86_64.zip.sha256). Extract the ZIP and launch `vsr-app.exe`. The ZIP uses the Microsoft Visual C++ x64 runtime, including `VCRUNTIME140.dll`. Settings and recovery files use your Windows user profile. Verify the download with `Get-FileHash .\vsrustium-0.2.4-windows-x86_64.zip -Algorithm SHA256` and compare the result with the checksum before extracting.
 
 For development snapshots, select a [packaging run on dev](https://github.com/pon4ikisdonut/VSRustium/actions/workflows/ci.yml?query=branch%3Adev) and look for the Windows x86_64 artifact with the version and commit in its name. Download the artifact while signed in to GitHub. Extract the artifact and then the portable ZIP inside it. Regular checks do not create an archive.
 
 ## Install on Linux
 
-Choose a Linux file from [VSRustium 0.2.3](https://github.com/pon4ikisdonut/VSRustium/releases/tag/v0.2.3). These builds target x86-64 with glibc 2.36 or newer. Save `SHA256SUMS` in the same directory and run `sha256sum --ignore-missing --check SHA256SUMS`. Check that your chosen file reports `OK` before running it.
+Choose a Linux file from [VSRustium 0.2.4](https://github.com/pon4ikisdonut/VSRustium/releases/tag/v0.2.4). These builds target x86-64 with glibc 2.36 or newer. Save `SHA256SUMS` in the same directory and run `sha256sum --ignore-missing --check SHA256SUMS`. Check that your chosen file reports `OK` before running it.
 
 **Arch Linux and Artix Linux**
 
 ```sh
-sudo pacman -U ./vsrustium-0.2.3-1-x86_64.pkg.tar.zst
+sudo pacman -U ./vsrustium-0.2.4-1-x86_64.pkg.tar.zst
 ```
 
 **Debian and Ubuntu**
 
 ```sh
-sudo apt install ./vsrustium_0.2.3_amd64.deb
+sudo apt install ./vsrustium_0.2.4_amd64.deb
 ```
 
 Run `vsr-app .` in your project directory. For the standalone binary, run `chmod +x vsr-app` once and launch it with `./vsr-app .`. To rebuild the Arch package, download `PKGBUILD` from the same release and run `makepkg` in a fresh directory as an ordinary user.
@@ -37,19 +37,19 @@ Run `vsr-app .` in your project directory. For the standalone binary, run `chmod
 **AppImage**
 
 ```sh
-chmod +x vsrustium-0.2.3-x86_64.AppImage
-./vsrustium-0.2.3-x86_64.AppImage .
+chmod +x vsrustium-0.2.4-x86_64.AppImage
+./vsrustium-0.2.4-x86_64.AppImage .
 ```
 
-If FUSE is unavailable, use `./vsrustium-0.2.3-x86_64.AppImage --appimage-extract-and-run .`. The desktop still requires a graphical session and the system graphics libraries.
+If FUSE is unavailable, use `./vsrustium-0.2.4-x86_64.AppImage --appimage-extract-and-run .`. The desktop still requires a graphical session and the system graphics libraries.
 
 ## Install on macOS
 
-Download the [Apple Silicon ZIP](https://github.com/pon4ikisdonut/VSRustium/releases/download/v0.2.3/vsrustium-0.2.3-macos-arm64.zip) or [Intel ZIP](https://github.com/pon4ikisdonut/VSRustium/releases/download/v0.2.3/vsrustium-0.2.3-macos-x86_64.zip) and its matching `.sha256` file. Run `shasum -a 256 -c vsrustium-0.2.3-macos-arm64.zip.sha256` in Downloads, substituting `x86_64` for Intel. Extract the archive and move VSRustium.app to Applications. These builds are ad hoc signed. Gatekeeper may block launch because they lack Apple notarization.
+Download the [Apple Silicon ZIP](https://github.com/pon4ikisdonut/VSRustium/releases/download/v0.2.4/vsrustium-0.2.4-macos-arm64.zip) or [Intel ZIP](https://github.com/pon4ikisdonut/VSRustium/releases/download/v0.2.4/vsrustium-0.2.4-macos-x86_64.zip) and its matching `.sha256` file. Run `shasum -a 256 -c vsrustium-0.2.4-macos-arm64.zip.sha256` in Downloads, substituting `x86_64` for Intel. Extract the archive and move VSRustium.app to Applications. These builds are ad hoc signed. Gatekeeper may block launch because they lack Apple notarization.
 
 ## Build on macOS
 
-These steps build the v0.2.3 desktop executable for Apple Silicon or Intel. Use a native Terminal session. On Apple Silicon, `uname -m` should print `arm64`. On Intel it should print `x86_64`.
+These steps build the v0.2.4 desktop executable for Apple Silicon or Intel. Use a native Terminal session. On Apple Silicon, `uname -m` should print `arm64`. On Intel it should print `x86_64`.
 
 **1. Install the build tools.** If the Xcode Command Line Tools are missing, run the following command and finish the installer before continuing.
 
@@ -64,18 +64,18 @@ curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh
 . "$HOME/.cargo/env"
 ```
 
-**3. Build and verify the release.** Run these commands in the same Terminal window. To build the latest development version instead, replace `--branch v0.2.3` with `--branch dev`.
+**3. Build and verify the release.** Run these commands in the same Terminal window. To build the latest development version instead, replace `--branch v0.2.4` with `--branch dev`.
 
 ```sh
 rustc --version
-git clone --branch v0.2.3 https://github.com/pon4ikisdonut/VSRustium.git
+git clone --branch v0.2.4 https://github.com/pon4ikisdonut/VSRustium.git
 cd VSRustium
 cargo build --locked --release -p vsr-app
 ./target/release/vsr-app --version
 ./target/release/vsr-app --smoke-test
 ```
 
-Expect `VSRustium 0.2.3` and a line starting with `OK`. If you set `CARGO_TARGET_DIR`, use that directory in place of `target`.
+Expect `VSRustium 0.2.4` and a line starting with `OK`. If you set `CARGO_TARGET_DIR`, use that directory in place of `target`.
 
 **4. Launch the editor.** The build produces a native executable. It does not create a signed `.app` bundle or a `.dmg` installer. Run the following to open the cloned repository, or replace `.` with the path to another project.
 
@@ -87,18 +87,18 @@ Expect `VSRustium 0.2.3` and a line starting with `OK`. If you set `CARGO_TARGET
 
 The interface is drawn with Rust’s `egui` and `eframe`. The text editor uses a Ropey buffer and Tree-sitter syntax highlighting. Familiar shortcuts, JSONC configuration, local Git, terminals, language servers and debugging work today. Some language servers require their own runtimes.
 
-**Estimated non-AI workflow coverage is 67.5% in 0.2.3.** The [20-workflow checklist](docs/PARITY.md) gives one point for an everyday workflow, half a point for partial support and zero for a prototype or missing workflow. The total is 7 + 13 × 0.5 = 13.5 out of 20. The [main snapshot at 8cc3c02](https://github.com/pon4ikisdonut/VSRustium/tree/8cc3c0207b73d0568d621c034add1356ca54c346) scored 62.5% and release 0.1.6 scored 52.5%. The estimate measures breadth. It cannot predict extension compatibility, reliability or visual fidelity.
+**Estimated non-AI workflow coverage is 67.5% in 0.2.4.** The [20-workflow checklist](docs/PARITY.md) gives one point for an everyday workflow, half a point for partial support and zero for a prototype or missing workflow. The total is 7 + 13 × 0.5 = 13.5 out of 20. The [main snapshot at 8cc3c02](https://github.com/pon4ikisdonut/VSRustium/tree/8cc3c0207b73d0568d621c034add1356ca54c346) scored 62.5% and release 0.1.6 scored 52.5%. The estimate measures breadth. It cannot predict extension compatibility, reliability or visual fidelity.
 
 | Status | Workflows |
 | --- | --- |
 | Usable for everyday work · 7 | Single-folder navigation, text editing, workspace search and replace, local Git operations, integrated terminals, theme switching, settings and shortcuts |
 | Partial · 13 | Language intelligence, debugging, build tasks, conflict resolution, extension execution, notebooks, remote editing, multi-root workspaces, Test Explorer, Marketplace installation, Dev Containers, profiles, manual settings sync |
 
-Profiles, selective settings sync, and a limited extension test adapter API are included in 0.2.3. Cloud sync, remote extension execution, arbitrary editor groups and webviews remain missing. See the [roadmap](TODO.md) for acceptance criteria.
+Profiles, selective settings sync, and a limited extension test adapter API are included in 0.2.4. Cloud sync, remote extension execution, arbitrary editor groups and webviews remain missing. See the [roadmap](TODO.md) for acceptance criteria.
 
-### On dev after 0.2.3
+### New in 0.2.4
 
-The [development branch](https://github.com/pon4ikisdonut/VSRustium/tree/dev) still reports the 0.2.3 Cargo version. Use the commit in the Actions artifact name to identify a development build. The [published 0.2.3 packages](https://github.com/pon4ikisdonut/VSRustium/releases/tag/v0.2.3) predate the changes below.
+The [full changelog](CHANGELOG.md) covers the changes since 0.2.3. Use the commit in the Actions artifact name to distinguish development snapshots from the published release.
 
 #### Choose a recent project
 
@@ -285,7 +285,7 @@ On a symbol, press `Alt+F12` for **Peek Definition**. The preview highlights the
 
 ![Peek Definition shows an unsaved Rust function while the caller remains visible](docs/peek-definition.png)
 
-When an approved UTF-16 language server offers inlay hints, the active editor shows type and parameter labels after the code. Hover over a label to see its source column. The editor hides hints on lines without room. Set `"editor.inlayHints.enabled": "off"` to disable them. Semantic highlighting supports full, delta and range responses. These two features are limited to documents up to 512 KiB. A server can limit hints by language or local file pattern, for example `**/src/**/*.rs` or `**/*.{js,jsx,ts}`. Matching is case sensitive. On dev, a server can also supply a relative pattern such as `src/**/*.rs` with a local `file:` base URI or a workspace folder. The same pattern in an adjacent folder will not match. Notebook selectors and path patterns in mapped containers remain unsupported.
+When an approved UTF-16 language server offers inlay hints, the active editor shows type and parameter labels after the code. Hover over a label to see its source column. The editor hides hints on lines without room. Set `"editor.inlayHints.enabled": "off"` to disable them. Semantic highlighting supports full, delta and range responses. These two features are limited to documents up to 512 KiB. A server can limit hints by language or local file pattern, for example `**/src/**/*.rs` or `**/*.{js,jsx,ts}`. Matching is case sensitive. In 0.2.4, a server can also supply a relative pattern such as `src/**/*.rs` with a local `file:` base URI or a workspace folder. The same pattern in an adjacent folder will not match. Notebook selectors and path patterns in mapped containers remain unsupported.
 
 When a server reports background loading, the status bar shows **Working…** if space permits. Wait for the server to finish. Hints can refresh without typing, even if the first response was empty. Local language servers and debug adapters have up to 30 seconds to initialize. The debugger allows another 30 seconds for the program to start. Stop cancels a pending launch.
 
@@ -293,7 +293,7 @@ When a server reports background loading, the status bar shows **Working…** if
 
 #### Choose and search a terminal
 
-**Open a file from terminal output (dev)** — Hold `Ctrl` (`Cmd` on macOS) and click a line such as `src/main.rs:7:5` to open line 7, column 5. Use Back to return. A matching open tab keeps your unsaved edits. The path must appear by itself on a fully visible line. Relative paths start at the original shell folder even after `cd`. Links work in local project shells launched without arguments. They skip paths with spaces, linked files, tasks, remote sessions and full-screen terminal programs. A new tab can open regular UTF-8 project files up to 2 MiB.
+**Open a file from terminal output** — Hold `Ctrl` (`Cmd` on macOS) and click a line such as `src/main.rs:7:5` to open line 7, column 5. Use Back to return. A matching open tab keeps your unsaved edits. The path must appear by itself on a fully visible line. Relative paths start at the original shell folder even after `cd`. Links work in local project shells launched without arguments. They skip paths with spaces, linked files, tasks, remote sessions and full-screen terminal programs. A new tab can open regular UTF-8 project files up to 2 MiB.
 
 Run **Terminal: Focus Next Terminal** or **Terminal: Focus Previous Terminal** to cycle through open sessions. Right-click a terminal tab to rename it or restore its original name with **Reset Name**. **Terminal: Rename…** opens the same input from the palette. The name belongs to the running session and never goes to the shell.
 
@@ -475,7 +475,7 @@ In **Compare to**, choose an earlier local run from the same folder and provider
 
 **Load missing merge bases** — Open a saved, unresolved file in **Merge Editor** and choose **Load Base from Git** before applying any resolution. Review **Base / Current** or **Base / Incoming**, then choose **Base only** if you want to restore the ancestor text. Each of the three Git stages must be a regular UTF-8 file up to 1 MiB. Git must support `merge-file --zdiff3`. The editor checks every conflict and surrounding line before showing the snapshot. A partial resolution or a custom merge may prevent a match. **Save and Finish** leaves staging up to you.
 
-**Pause all breakpoints (dev)** — In **Run and Debug → Breakpoints**, choose **Deactivate Breakpoints**, or run **Debug: Toggle Activate Breakpoints**. Continue to run without stops or logpoint messages. Choose **Activate Breakpoints** to restore the individual settings. Deactivation is temporary in this window. Saved expressions still require review.
+**Pause all breakpoints** — In **Run and Debug → Breakpoints**, choose **Deactivate Breakpoints**, or run **Debug: Toggle Activate Breakpoints**. Continue to run without stops or logpoint messages. Choose **Activate Breakpoints** to restore the individual settings. Deactivation is temporary in this window. Saved expressions still require review.
 
 **Build before debugging** — In a named `.vscode/launch.json` configuration, set `"preLaunchTask": "build"` to the exact label in the same folder’s `.vscode/tasks.json`. Press **F5**, inspect the task steps and the local debug adapter, then choose **Trust, Run Task and Debug**. A build may create the program. A failure, cancellation or change to the launch inputs prevents debugging. Sequential dependencies are supported. Background tasks, parallel plans, workspace-level launch configurations and containers cannot use this option.
 
@@ -503,7 +503,7 @@ In **Compare to**, choose an earlier local run from the same folder and provider
 
 **Debug Python in a Dev Container** — On Linux, use the single-folder bind mount described below. Install `debugpy-adapter` on the container’s PATH. In **Dev Containers**, select the trusted running container and choose **Use for New Terminals**. Save the Python program. In **Run and Debug**, choose a named Python launch from `.vscode/launch.json`, select **Dev Container** and press **F5**. Verify the container, user, paths, configuration files and command. Choose **Trust and Start in Container** for this launch. Inspect frames, watches and variables or step through the program. **Shift+F5** stops debugging. A failed container launch never falls back to a local Python interpreter. This path supports `launch` with `internalConsole`. Attach, Compose, remote sockets and saved multi-folder workspaces are unsupported.
 
-On `dev`, periodic Hot Exit writes run in the background. The workbench keeps one recovery writer per window. Switching workspaces, disabling recovery or closing the app waits for any unfinished checkpoint. In a paired WSL2 run of the [input benchmark](scripts/measure-input.sh), 17 of 480 keystrokes took over 50 ms with foreground recovery. None crossed that threshold with the background writer. Median delay stayed near 9.5 ms. These figures include the X11 display and exclude physical monitor latency.
+In 0.2.4, periodic Hot Exit writes run in the background. The workbench keeps one recovery writer per window. Switching workspaces, disabling recovery or closing the app waits for any unfinished checkpoint. In a paired WSL2 run of the [input benchmark](scripts/measure-input.sh), 17 of 480 keystrokes took over 50 ms with foreground recovery. None crossed that threshold with the background writer. Median delay stayed near 9.5 ms. These figures include the X11 display and exclude physical monitor latency.
 
 <details>
 <summary>See a test failure, a Git comparison and a notebook plot</summary>
@@ -543,7 +543,7 @@ This release merges all fixes and features developed since `v0.2.1` together wit
 
 **Tests from an extension** — In a single local folder, open **Test Explorer → Extension adapter**. Use **Load Extension…** to approve a trusted CommonJS extension in Node, or use an already active host. Choose its controller, review the folder, confirm trust and click **Discover**. Select a test or group to run it. **Rerun Failed** uses the original test IDs. **Run with Coverage** shows statement start lines when the adapter supplies detailed locations. Double-click a test to open its source.
 
-The extension runs with your permissions. Activation can share the active editor. Test requests omit editor content and cannot submit edits through the bridge. On dev, **Cancel** asks the adapter to stop discovery, a running test or coverage collection. If it returns within two seconds, you can reuse the same host. Otherwise the editor stops the shared extension host and you must approve it again. Detached child processes can survive. Debug profiles, continuous execution and remote adapters are unsupported. For a local example, open the [arithmetic fixture](crates/vsr-app/src/testing/adapter/fixture) as the project, then load that same folder as the extension. Its five cases include one intentional failure and a skipped case.
+The extension runs with your permissions. Activation can share the active editor. Test requests omit editor content and cannot submit edits through the bridge. In 0.2.4, **Cancel** asks the adapter to stop discovery, a running test or coverage collection. If it returns within two seconds, you can reuse the same host. Otherwise the editor stops the shared extension host and you must approve it again. Detached child processes can survive. Debug profiles, continuous execution and remote adapters are unsupported. For a local example, open the [arithmetic fixture](crates/vsr-app/src/testing/adapter/fixture) as the project, then load that same folder as the extension. Its five cases include one intentional failure and a skipped case.
 
 **Workspace extensions** — In Extensions, choose a managed package and select **Disable (Workspace)**. The command, language and theme lists respect this choice. **Enable (Workspace)** leaves any profile-wide block in place. Other windows pick up changes on **Refresh Extensions** or reopen. Stop a host in another window of the same project before changing its active dependencies. Save an unnamed multi-folder workspace first. Save As creates a separate scope.
 
@@ -551,7 +551,7 @@ The extension runs with your permissions. Activation can share the active editor
 
 **Sequential tasks** — Use `dependsOn` to reference a label in the same task file. For multiple prerequisites, set `dependsOrder` to `sequence`. A group may omit its own command. Review the complete plan and execution target before starting. Each successful step advances the queue in a separate terminal. **Terminate Task** stops the plan. **Rerun Last Task** rereads the file for a fresh review.
 
-**Breakpoint conditions** — Right-click the breakpoint gutter or choose **Edit at Cursor** in Run and Debug. Pick a condition, hit count, log message or ordinary breakpoint. The debugger interprets expressions. Unsupported modes show a warning. F9 and a left click still toggle breakpoints. On `dev`, local workspaces remember breakpoints in named UTF-8 files up to 8 MiB. In **Run and Debug → Breakpoints**, click a saved location to reopen a file. Ordinary breakpoints and hit counts are available on the next debug launch. Review each **If off** or **Log off** entry with **Edit → Apply** before using its expression again. Expressions are stored as plain text in the profile’s `data/breakpoints-v1` directory. Avoid secrets. If an underlying file changed while closed, check it before setting a new breakpoint. Restart debugging after changing workspaces.
+**Breakpoint conditions** — Right-click the breakpoint gutter or choose **Edit at Cursor** in Run and Debug. Pick a condition, hit count, log message or ordinary breakpoint. The debugger interprets expressions. Unsupported modes show a warning. F9 and a left click still toggle breakpoints. In 0.2.4, local workspaces remember breakpoints in named UTF-8 files up to 8 MiB. In **Run and Debug → Breakpoints**, click a saved location to reopen a file. Ordinary breakpoints and hit counts are available on the next debug launch. Review each **If off** or **Log off** entry with **Edit → Apply** before using its expression again. Expressions are stored as plain text in the profile’s `data/breakpoints-v1` directory. Avoid secrets. If an underlying file changed while closed, check it before setting a new breakpoint. Restart debugging after changing workspaces.
 
 **Semantic highlighting** — Compatible language servers can color symbols in the editor, Sticky Scroll and minimap. Choose `true`, `false` or `configuredByTheme` for `editor.semanticHighlighting.enabled`. Full UTF-16 token responses are supported for saved file paths with buffers up to 512 KiB. Syntax colors stay available while the server starts, for larger files and for unsupported servers.
 
@@ -597,25 +597,25 @@ Press `Ctrl+2` for a second view, then use `Ctrl+P` to open a different document
 
 Set `"update.mode": "manual"` in **User** settings for on-demand checks or `"none"` to disable them. Workspace settings cannot change this policy. The notification shows the stable release, platform download size when known and plain-text notes. **Remind Me Later** waits a day. **Skip This Version** applies only to that version and can be undone through a manual check. Missing platform files and network failures are retried after 15 minutes. GitHub rate limits can extend the wait. **View Release** opens the official page. Download, installation and restart are manual.
 
-**Check a download (dev)** — When GitHub supplies a SHA-256 for the suggested file, keep its original filename and choose **Compare File…** in the update notification. The editor checks the byte count and hash on a worker. Choose **Cancel** to stop or **Copy SHA-256** to compare elsewhere. A match means the bytes read agree with GitHub’s metadata. It does not authenticate the publisher. The editor never unpacks or runs the file.
+**Check a download** — When GitHub supplies a SHA-256 for the suggested file, keep its original filename and choose **Compare File…** in the update notification. The editor checks the byte count and hash on a worker. Choose **Cancel** to stop or **Copy SHA-256** to compare elsewhere. A match means the bytes read agree with GitHub’s metadata. It does not authenticate the publisher. The editor never unpacks or runs the file.
 
 To check one local package for a specific channel and declared runtime, see [Release verification](docs/update-signing.md#select-a-local-package-by-channel-and-runtime-on-dev). This build has no enrolled project signing key, so it cannot authenticate a signed bundle.
 
-**Linux package sizes on dev** — On x86_64 the notification distinguishes a standalone binary, an AppImage and the project's Debian/Ubuntu and Arch/Artix packages. If it cannot identify a system package, it omits the size. For an identified package still uploading, choose **Check Again** later. Run `vsr-app --smoke-test` to see the local choice without a network request. This hint does not authenticate a download or install anything.
+**Linux package sizes** — On x86_64 the notification distinguishes a standalone binary, an AppImage and the project's Debian/Ubuntu and Arch/Artix packages. If it cannot identify a system package, it omits the size. For an identified package still uploading, choose **Check Again** later. Run `vsr-app --smoke-test` to see the local choice without a network request. This hint does not authenticate a download or install anything.
 
-**Run tasks from different folders** — Choose **Terminal → Run Task** or press **Ctrl+Shift+B** for build tasks. Filter by folder or label, check the exact command, working directory and environment, then authorize that run. Each folder contributes `.vscode/tasks.json`. Saved workspaces also contribute their `tasks` object. A workspace-level task defaults to the first folder. Use `${workspaceFolder:API}` for the folder named API or `${fileWorkspaceFolder}` for the active document’s folder. A changed definition requires a new preview. Process and shell tasks support platform overrides. Custom shells remain unsupported. On `dev`, dependencies in the same file run in sequence unless you [request a local parallel group](#run-a-build-or-test-task).
+**Run tasks from different folders** — Choose **Terminal → Run Task** or press **Ctrl+Shift+B** for build tasks. Filter by folder or label, check the exact command, working directory and environment, then authorize that run. Each folder contributes `.vscode/tasks.json`. Saved workspaces also contribute their `tasks` object. A workspace-level task defaults to the first folder. Use `${workspaceFolder:API}` for the folder named API or `${fileWorkspaceFolder}` for the active document’s folder. A changed definition requires a new preview. Process and shell tasks support platform overrides. Custom shells remain unsupported. In 0.2.4, dependencies in the same file run in sequence unless you [request a local parallel group](#run-a-build-or-test-task).
 
 **Profiles** — Use **File → Preferences → Profiles** or the Accounts menu to open a separate window. Each profile has its own settings, shortcuts, snippets, managed extensions, history and recovery data. `vsr-app --profile "Work" .` opens the profile or creates it if missing. Profiles share your OS permissions and files on disk.
 
 ![Profiles window with a saved workspace and the option to open a separate window](docs/profiles.png)
 
-**Manual settings sync** — In **Settings → User → Sync…**, choose **New Sync File…** to export to a new `*.vsrustium-settings.json` file in a folder you synchronize yourself. In another profile choose **Open Sync File…**, review differences, select individual preferences and choose **File → User** or **User → File**. A changed file requires a fresh preview. This transfers up to 16 editor preferences on dev. Inlay hints, parameter hints and semantic highlighting join the original 13. When you create a file the three additions start selected only if explicitly set. Older clients reject files containing any of these additions. Leave those options unchecked when exporting to an older version. Importing an older file keeps the missing settings unchanged. Paths, commands, extensions, secrets and workspace settings are excluded. On dev, [keyboard shortcuts use a separate file](#share-shortcuts-between-profiles). There is no integrated cloud account or background transfer.
+**Manual settings sync** — In **Settings → User → Sync…**, choose **New Sync File…** to export to a new `*.vsrustium-settings.json` file in a folder you synchronize yourself. In another profile choose **Open Sync File…**, review differences, select individual preferences and choose **File → User** or **User → File**. A changed file requires a fresh preview. This transfers up to 16 editor preferences. Inlay hints, parameter hints and semantic highlighting join the original 13. When you create a file the three additions start selected only if explicitly set. Older clients reject files containing any of these additions. Leave those options unchecked when exporting to an older version. Importing an older file keeps the missing settings unchanged. Paths, commands, extensions, secrets and workspace settings are excluded. In 0.2.4, [keyboard shortcuts use a separate file](#share-shortcuts-between-profiles). There is no integrated cloud account or background transfer.
 
 **Sticky Scroll** — Click a pinned scope to return to its declaration. The editor shows up to five lines using cached syntax information or a bounded indentation scan. Above 512 KiB it parses short excerpts for the viewport and each pinned declaration. Complex multiline constructs can lose context at the edges of an excerpt. Set `"editor.stickyScroll.enabled": false` for a specific folder. Use **Explorer → … → Sticky Scroll** or `"workbench.tree.enableStickyScroll": false` to control the parent folders shown at the top of the tree.
 
 **Multi-root workspaces** — Open a folder, choose **File → Add Folder to Workspace** and then **Save Workspace As**. Save again after changing the folder list. Open the saved file with **File → Open Workspace from File** or `vsr-app project.code-workspace`. Right-click a root in Explorer to remove it or choose **Rename Workspace Folder…** to change its label. Neither action changes the directory on disk. **Save Workspace** writes the list, while **Save Workspace As** rebases relative paths. Check references such as `${workspaceFolder:API}` yourself after renaming a label. Adding or removing folders can rewrite the folder list. Quick Open, search and replace span all folders. Only distinct, non-overlapping local folders are supported.
 
-**Local folder URIs on dev** — An entry in `folders` may use `path` or `uri`. For example, combine `{"path":"ui"}` with `{"uri":"file:///home/alex/My%20API","name":"API"}`. On Windows, use a drive such as `file:///C:/Projects/My%20API`. Encode spaces as `%20` and a literal `#` as `%23`. **Save Workspace As** keeps absolute URIs intact. Remote hosts, UNC addresses and ambiguous entries with both fields are rejected.
+**Local folder URIs** — An entry in `folders` may use `path` or `uri`. For example, combine `{"path":"ui"}` with `{"uri":"file:///home/alex/My%20API","name":"API"}`. On Windows, use a drive such as `file:///C:/Projects/My%20API`. Encode spaces as `%20` and a literal `#` as `%23`. **Save Workspace As** keeps absolute URIs intact. Remote hosts, UNC addresses and ambiguous entries with both fields are rejected.
 
 **Quick Open across folders** — Press **Ctrl+P** and enter `API/src/main.rs` to narrow results to a named root. Append `:12:3` to jump to a line and column. An exact filename takes priority over a partial match in an open tab.
 
@@ -637,15 +637,15 @@ For **JS / TS · node:test**, install Node.js 22.18+ with built-in TypeScript su
 
 **Extension installation and updates** — Choose **Extensions → Browse Marketplace** to search Open VSX with system `curl` or choose **Install from VSIX** for a local archive. Online searches and explicit update checks send the query or extension ID to Open VSX. Registry downloads require a matching SHA-256 checksum. This detects a corrupted download but cannot authenticate a publisher. Signature verification and automatic updates are unavailable.
 
-Choose **Versions…** on an Open VSX result to pick a specific stable version on dev. Each page shows compatible builds from up to 100 registry entries. Select **Install…**, check the version, platform and checksum, then confirm or cancel. If you have the extension installed, **Update…** only offers newer releases. Use **Refresh** to retry the page after a timeout.
+Choose **Versions…** on an Open VSX result to pick a specific stable version. Each page shows compatible builds from up to 100 registry entries. Select **Install…**, check the version, platform and checksum, then confirm or cancel. If you have the extension installed, **Update…** only offers newer releases. Use **Refresh** to retry the page after a timeout.
 
 ![Stable versions of the GitHub theme in the VSRustium marketplace](docs/extension-versions.png)
 
-Select a VSRustium-managed extension to **Disable**, **Enable**, **Uninstall** or **Check for Updates**. Review replacements before applying. Stop an active extension host in every window before changing its package. An update keeps a disabled package disabled. The original directory is restored if the replacement cannot be moved into place, with a recovery path reported if restoration itself fails. External VS Code installations are read-only. Running CommonJS code always requires separate approval and uses your account permissions. Review required dependencies separately from optional extension packs. Missing, disabled or cyclic requirements can block activation. On dev, choose **Show Extension** to inspect an installed requirement, or **Search Open VSX** to look up a missing one by its exact ID. Review and install each package separately. Choose **Back to** followed by the original extension ID to recheck the list. Viewing the list makes no registry request.
+Select a VSRustium-managed extension to **Disable**, **Enable**, **Uninstall** or **Check for Updates**. Review replacements before applying. Stop an active extension host in every window before changing its package. An update keeps a disabled package disabled. The original directory is restored if the replacement cannot be moved into place, with a recovery path reported if restoration itself fails. External VS Code installations are read-only. Running CommonJS code always requires separate approval and uses your account permissions. Review required dependencies separately from optional extension packs. Missing, disabled or cyclic requirements can block activation. In 0.2.4, choose **Show Extension** to inspect an installed requirement, or **Search Open VSX** to look up a missing one by its exact ID. Review and install each package separately. Choose **Back to** followed by the original extension ID to recheck the list. Viewing the list makes no registry request.
 
 **Dev Containers** — Install Docker and the Dev Container CLI (`npm install -g @devcontainers/cli`). Put both on PATH and start Docker. In **Terminal → Dev Containers**, review the folder configuration before confirming trust. Configuration scripts can run on the host. Choose **Start Container** and check terminal output. Reopen the panel to inspect matching containers, status and published ports. Select a running container and choose **Open Container Terminal** for a single shell or **Use for New Terminals** for this folder. Test Explorer requires a separate **Run in Dev Container** choice and trust confirmation. Changing the selected container resets the test session.
 
-To reconnect, start the stopped container and open a fresh terminal. **Use Local Terminals** switches future terminals back to the host. Rebuilding can discard changes inside the container and creates a new ID. Select the new container again. Editing and the Source Control panel use the host. A separate [container status check](#check-git-in-a-dev-container) is available on dev. See the language server and Python debugging instructions above to run those tools inside a pinned container.
+To reconnect, start the stopped container and open a fresh terminal. **Use Local Terminals** switches future terminals back to the host. Rebuilding can discard changes inside the container and creates a new ID. Select the new container again. Editing and the Source Control panel use the host. A separate [container status check](#check-git-in-a-dev-container) is available. See the language server and Python debugging instructions above to run those tools inside a pinned container.
 
 **Tasks inside a container** — Connect with **Use for New Terminals**, open **Run Task**, choose the container, approve **Read container folder** and review the resolved command. Process tasks and `/bin/sh` tasks use Linux overrides and the selected root. A custom working directory uses the container’s `/bin/sh`. Avoid secrets in `options.env` because the CLI receives them as command arguments. A failed container task never retries on the host.
 
@@ -653,7 +653,7 @@ To reconnect, start the stopped container and open a fresh terminal. **Use Local
 
 - Click a conflict in **Source Control → Merge Changes**. Compare Current and Incoming, inspect Base for diff3 markers, edit Result and choose **Apply Resolution**. **Save and Finish** checks for remaining markers. Stage separately.
 - Open an `.ipynb` file and choose **File → Open Notebook Editor → Run Cell**. Confirm local execution only for trusted Python code. **Apply Cell** keeps the result in the document. Save with Ctrl+S after closing the editor. The Python kernel persists between cells until shutdown or close. Install `jupyter_client` and `ipykernel` in your Python environment and set `VSRUSTIUM_JUPYTER_PYTHON` to the absolute path of that interpreter to override the default. Execution is limited to 120 seconds and 32 KiB of text output per cell.
-- On Linux, **File → Open Remote Folder** uses SSHFS. Enter `user@host` and an absolute remote path, then choose **Mount and open folder**. Requires FUSE, sshfs, fusermount3, a verified host key and noninteractive SSH authentication. Saves update remote files. Tools run locally. Hot exit stays disabled until disconnect. Save edits and the workspace folder list before switching. Disconnect restores the named local workspace. If the mount disappears, use **Save As** outside the mount to rescue unsaved work. On dev, save all other changes and open **File → Open Remote Folder** again. Under **SSHFS mount lost**, check the host and path before choosing **Reconnect**. This creates a fresh mount for the same folder and closes clean tabs from the old mount. Reopen files from Explorer. If VSRustium cannot verify that the mount disappeared, it leaves the session alone. **Terminal → New SSH Terminal** also works independently.
+- On Linux, **File → Open Remote Folder** uses SSHFS. Enter `user@host` and an absolute remote path, then choose **Mount and open folder**. Requires FUSE, sshfs, fusermount3, a verified host key and noninteractive SSH authentication. Saves update remote files. Tools run locally. Hot exit stays disabled until disconnect. Save edits and the workspace folder list before switching. Disconnect restores the named local workspace. If the mount disappears, use **Save As** outside the mount to rescue unsaved work. In 0.2.4, save all other changes and open **File → Open Remote Folder** again. Under **SSHFS mount lost**, check the host and path before choosing **Reconnect**. This creates a fresh mount for the same folder and closes clean tabs from the old mount. Reopen files from Explorer. If VSRustium cannot verify that the mount disappeared, it leaves the session alone. **Terminal → New SSH Terminal** also works independently.
 - Use **Extensions → More Actions → Install from Folder** for declarative packages. For trusted unpacked CommonJS extensions, choose **Run Local Node Extension** and confirm the folder. Registered commands appear under **Extension** in the Command Palette. Use **Extensions: Stop Extension Host** to stop the process. Requires Node.js 20+ on PATH. The host supports one extension per window, command registration, messages, workspace folders, active editor snapshots up to 2 MiB and one edit transaction per command. The extension receives the active buffer, including unsaved text, when you approve it and on each command. Editor and text change events describe the difference since the previous snapshot. Changing the workspace or folder list stops the host. There is no continuous event stream, implicit activation, webview support or full VS Code API compatibility.
 
 **Trust warning** Both Node extensions and Python cells execute locally with your account permissions, including access to files and the network. Only open trusted remote projects.
@@ -701,7 +701,7 @@ Files over 512 KiB use viewport-based syntax highlighting and a sampled minimap.
 
 ## Language servers and debugging
 
-**Local servers start disabled in 0.2.3.** Open a folder, select **LSP off** in the status bar or run **Manage Language Server Trust** in the Command Palette. Inspect the folder paths before choosing **Trust and Enable**. Servers can read unsaved files and run build scripts or plugins on your computer. **Keep Off** preserves ordinary editing and syntax highlighting. Use **Stop Local Servers** in the same dialog to revoke permission. The choice lasts for the current folders in this window. Adding or removing a folder, opening another workspace or restarting requires another review. Dev Container servers have a separate approval.
+**Local servers start disabled.** Open a folder, select **LSP off** in the status bar or run **Manage Language Server Trust** in the Command Palette. Inspect the folder paths before choosing **Trust and Enable**. Servers can read unsaved files and run build scripts or plugins on your computer. **Keep Off** preserves ordinary editing and syntax highlighting. Use **Stop Local Servers** in the same dialog to revoke permission. The choice lasts for the current folders in this window. Adding or removing a folder, opening another workspace or restarting requires another review. Dev Container servers have a separate approval.
 
 VSRustium discovers these optional language servers on `PATH` and communicates over stdio.
 
@@ -846,13 +846,13 @@ Place `.json` or `.code-snippets` files in the snippets directory before startin
 | Command Palette | `Ctrl+Shift+P` / `F1` |
 | Open Keyboard Shortcuts | `Ctrl+K Ctrl+S` |
 | Quick Open | `Ctrl+P` |
-| Search from the current file's breadcrumbs (dev) | `Ctrl+Shift+.` |
+| Search from the current file's breadcrumbs | `Ctrl+Shift+.` |
 | Go to line / document symbol | `Ctrl+G` / `Ctrl+Shift+O` |
 | Expand / shrink selection | `Shift+Alt+Right` / `Shift+Alt+Left` (macOS uses `Ctrl+Cmd+Shift` with the arrows) |
 | Next / previous problem in files | `F8` / `Shift+F8` |
 | Next / previous problem in this editor | `Alt+F8` / `Shift+Alt+F8` |
 | Go Back / Go Forward | `Alt+Left` / `Alt+Right` |
-| Go to Bracket on dev | `Ctrl+Shift+\` |
+| Go to Bracket | `Ctrl+Shift+\` |
 | Build task picker | `Ctrl+Shift+B` |
 | Markdown preview | `Ctrl+Shift+V` |
 | Settings / color theme | `Ctrl+,` / `Ctrl+K Ctrl+T` |
@@ -863,17 +863,17 @@ Place `.json` or `.code-snippets` files in the snippets directory before startin
 | Toggle split view | `Ctrl+\` |
 | Focus the first / second editor group | `Ctrl+1` / `Ctrl+2` |
 | Find / replace in editor | `Ctrl+F` / `Ctrl+H` |
-| Find / replace in files on dev | `Ctrl+Shift+F` / `Ctrl+Shift+H` |
-| Copy / cut current line without a selection on dev | `Ctrl+C` / `Ctrl+X` |
+| Find / replace in files | `Ctrl+Shift+F` / `Ctrl+Shift+H` |
+| Copy / cut current line without a selection | `Ctrl+C` / `Ctrl+X` |
 | Toggle line / block comment | `Ctrl+/` / `Shift+Alt+A` or `Ctrl+Shift+A` |
-| Add / remove line comment on dev | `Ctrl+K Ctrl+C` / `Ctrl+K Ctrl+U` |
+| Add / remove line comment | `Ctrl+K Ctrl+C` / `Ctrl+K Ctrl+U` |
 | Go to the beginning or end of the document | `Ctrl+Home` / `Ctrl+End`, add `Shift` to select |
 | Toggle indentation or column zero / move to the end of each line | `Home` / `End` |
 | Delete / select line | `Ctrl+Shift+K` / `Ctrl+L` |
 | Insert line below / above | `Ctrl+Enter` / `Ctrl+Shift+Enter` |
 | Undo / redo | `Ctrl+Z` / `Ctrl+Y` |
 | Completion / parameter hints | `Ctrl+Space` / `Ctrl+Shift+Space` |
-| Definition / peek on dev / references / rename | `F12` / `Alt+F12` / `Shift+F12` / `F2` |
+| Definition / peek / references / rename | `F12` / `Alt+F12` / `Shift+F12` / `F2` |
 | Quick fix / format document | `Ctrl+.` / `Shift+Alt+F` |
 | Toggle terminal / new terminal | `` Ctrl+` `` / `` Ctrl+Shift+` `` |
 | Terminal copy / paste | `Ctrl+Shift+C` / `Ctrl+Shift+V` |

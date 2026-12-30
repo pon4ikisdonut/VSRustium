@@ -1,8 +1,12 @@
 # VSRustium engineering handoff
 
-Updated **2026-12-29**. Repository [pon4ikisdonut/VSRustium](https://github.com/pon4ikisdonut/VSRustium). Work on the `dev` branch and track `origin/dev`. Read [TODO.md](TODO.md) for acceptance criteria, [README.md](README.md) for end-user controls and [CHANGELOG.md](CHANGELOG.md) for release history.
+Updated **2026-12-30**. Repository [pon4ikisdonut/VSRustium](https://github.com/pon4ikisdonut/VSRustium). Work on the `dev` branch and track `origin/dev`. Read [TODO.md](TODO.md) for acceptance criteria, [README.md](README.md) for end-user controls and [CHANGELOG.md](CHANGELOG.md) for release history.
 
 Use an absolute `VSRUSTIUM_USER_DATA_DIR` for isolated GUI and test runs on every platform. This cycle started from [8cc3c02](https://github.com/pon4ikisdonut/VSRustium/commit/8cc3c02) on `main`. The current development branch is `dev`. Check for concurrent upstream changes before integrating.
+
+## Release 0.2.4
+
+The [integration check](https://github.com/pon4ikisdonut/VSRustium/actions/runs/52675641442) passed on `7577a47` after merging the repository guidelines from main. This release includes the editor, debugging, task, extension, notebook, remote, profile and multi-root work described below. The [coverage estimate](docs/PARITY.md) remains 67.5%. Verify all twelve files with the [release audit](docs/update-signing.md) before publishing. Pin the Arch recipe to the final Debian artifact.
 
 ## Development after 0.2.3
 
