@@ -25,6 +25,8 @@ pub(crate) fn git(root: &Path, args: &[&str]) -> String {
             "core.hooksPath=fixture-no-hooks",
             "-c",
             "commit.gpgsign=false",
+            "-c",
+            "tag.gpgsign=false",
         ])
         .args(args)
         .output()

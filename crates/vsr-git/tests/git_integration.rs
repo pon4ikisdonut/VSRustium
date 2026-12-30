@@ -41,6 +41,8 @@ mod local_checkout {
                 "-c",
                 "commit.gpgSign=false",
                 "-c",
+                "tag.gpgSign=false",
+                "-c",
                 "user.name=VSR Test",
                 "-c",
                 "user.email=test@vsrustium.dev",
