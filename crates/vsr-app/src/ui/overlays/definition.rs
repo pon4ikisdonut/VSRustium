@@ -1,4 +1,5 @@
 use egui::{text::LayoutJob, Context, FontId, Id, Key, RichText, ScrollArea, TextFormat, Ui};
+use vsr_lsp::client::Navigation;
 
 use super::{quick_input, VsrAppState};
 use crate::state::definition::Preview;
@@ -40,7 +41,11 @@ pub(super) fn show(state: &mut VsrAppState, ctx: &Context) {
             ui.strong(if picker.rust_root.is_some() {
                 "Rust references"
             } else {
-                "Peek Definition"
+                match picker.kind {
+                    Navigation::Definition => "Peek Definition",
+                    Navigation::Implementation => "Peek Implementations",
+                    Navigation::TypeDefinition => "Peek Type Definition",
+                }
             });
             if count > 1 || picker.truncated {
                 let more = if picker.truncated { "+" } else { "" };
@@ -71,7 +76,11 @@ pub(super) fn show(state: &mut VsrAppState, ctx: &Context) {
         if count == 0 {
             ui.horizontal(|ui| {
                 ui.spinner();
-                ui.label("Finding definitions…");
+                ui.label(match picker.kind {
+                    Navigation::Definition => "Finding definitions…",
+                    Navigation::Implementation => "Finding implementations…",
+                    Navigation::TypeDefinition => "Finding type definitions…",
+                });
             });
             return;
         }

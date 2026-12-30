@@ -81,6 +81,15 @@ impl Target {
         roots: &[(PathBuf, String); 1],
         language: LanguageId,
     ) -> Option<Self> {
+        let target = Self::from_location(location, roots, false)?;
+        (LanguageId::from_path(&target.path) == language).then_some(target)
+    }
+
+    pub(super) fn from_location(
+        location: LspLocation,
+        roots: &[(PathBuf, String)],
+        direct: bool,
+    ) -> Option<Self> {
         let (_, path) = location.uri.strip_prefix("file://")?.split_once('/')?;
         let lower = path.to_ascii_lowercase();
         if lower.contains("%2f")
@@ -89,27 +98,17 @@ impl Target {
         {
             return None;
         }
-        let target = Self::from_location(location, roots, false)?;
+        let path = local_path(&location.uri)?;
         // Device names must never reach even a Windows metadata probe.
         #[cfg(windows)]
-        if target.path.components().any(|component| match component {
+        if path.components().any(|component| match component {
             Component::Normal(name) => !name.to_str().is_some_and(crate::state::rename::valid_name),
             _ => false,
         }) {
             return None;
         }
-        (target.path.components().count() <= 128 && LanguageId::from_path(&target.path) == language)
-            .then_some(target)
-    }
-
-    pub(super) fn from_location(
-        location: LspLocation,
-        roots: &[(PathBuf, String)],
-        direct: bool,
-    ) -> Option<Self> {
-        let path = local_path(&location.uri)?;
         let range = location.range;
-        if range.end < range.start {
+        if path.components().count() > 128 || range.end < range.start {
             return None;
         }
         let root = roots
@@ -117,7 +116,7 @@ impl Target {
             .map(|(root, _)| key(root))
             .filter(|r| path.starts_with(r))
             .max_by_key(|r| r.components().count());
-        // Only a direct single-result F12 can follow a local dependency
+        // Only a direct single-result jump can follow a local dependency
         // outside the workspace. No preview probes a path outside the roots.
         if !direct && root.is_none() {
             return None;
@@ -131,7 +130,7 @@ impl Target {
 
     fn read(&self, open: bool) -> Result<(PathBuf, Vec<u8>, FileSnapshot), String> {
         if self.root.is_none() && !(self.direct && open) {
-            return Err("Definition outside the workspace".into());
+            return Err("Target outside the workspace".into());
         }
         let invalid = || "Expected a regular local file without symbolic links".to_owned();
         // Check from the root down so no metadata request traverses a link.
@@ -152,7 +151,7 @@ impl Target {
         let meta = file.metadata().map_err(|_| invalid())?;
         let limit = if self.direct && open { DIRECT_LIMIT } else { PREVIEW_LIMIT };
         if meta.len() > limit {
-            return Err("Definition file too large".into());
+            return Err("Target file too large".into());
         }
         let mut bytes = Vec::new();
         file.take(limit + 1).read_to_end(&mut bytes).map_err(|e| e.to_string())?;
@@ -179,14 +178,14 @@ impl Target {
         } else {
             let (path, bytes, snapshot) = self.read(open)?;
             if expected.is_some_and(|old| old != snapshot) {
-                return Err("Definition changed on disk. Request definitions again.".into());
+                return Err("Target changed on disk. Repeat the navigation command.".into());
             }
             let text = std::str::from_utf8(&bytes).map_err(|_| "Expected UTF-8 text")?;
             let buffer = TextBuffer::from_text(text.strip_prefix('\u{feff}').unwrap_or(text));
             (buffer, false, Some((path, bytes, snapshot)))
         };
         let position =
-            range_from_lsp(&buffer, self.range).ok_or("Invalid UTF-16 definition range")?.start;
+            range_from_lsp(&buffer, self.range).ok_or("Invalid UTF-16 target range")?.start;
         if open {
             return Ok(Loaded::Jump(position, disk));
         }
@@ -317,6 +316,12 @@ mod tests {
         assert!(matches!(direct.load(None, None, true), Ok(Loaded::Jump(_, Some(_)))));
         let traversal = root.join("..").join("dependency.rs");
         assert!(Target::from_location(location(&traversal), &roots, false).is_none());
+        for suffix in ["dir%2fother.rs", "dir%5Cother.rs", "%2e/other.rs", "dir//other.rs"] {
+            let mut item = location(&root);
+            item.uri.push('/');
+            item.uri.push_str(suffix);
+            assert!(Target::from_location(item, &roots, true).is_none());
+        }
         for uri in [
             "https://example.test/a",
             "file://host/a",

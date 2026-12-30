@@ -4,6 +4,7 @@ use std::path::PathBuf;
 
 use egui::Context;
 use vsr_core::NotificationLevel;
+use vsr_lsp::client::Navigation;
 
 use crate::state::{ActivityView, AsyncMessage, Overlay, PanelTab, VsrAppState};
 use crate::testing::RunCommand;
@@ -578,6 +579,18 @@ pub fn execute_command(state: &mut VsrAppState, ctx: &Context, command_id: &str)
         }
         "editor.action.revealDefinition" => state.request_definition(false),
         "editor.action.peekDefinition" => state.request_definition(true),
+        "editor.action.goToTypeDefinition" => {
+            state.request_navigation(Navigation::TypeDefinition, false)
+        }
+        "editor.action.peekTypeDefinition" => {
+            state.request_navigation(Navigation::TypeDefinition, true)
+        }
+        "editor.action.goToImplementation" => {
+            state.request_navigation(Navigation::Implementation, false)
+        }
+        "editor.action.peekImplementation" => {
+            state.request_navigation(Navigation::Implementation, true)
+        }
         "editor.action.findReferences" => {
             state.request_references();
         }

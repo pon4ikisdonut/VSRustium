@@ -25,11 +25,13 @@ use crate::types::{
 
 pub mod inlay;
 pub mod lens;
+mod navigation;
 mod rpc;
 pub mod semantic;
 mod startup;
 pub mod symbols;
 pub mod workspace;
+pub use navigation::Navigation;
 use workspace::WorkspaceMap;
 
 const DEFAULT_REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
@@ -137,6 +139,7 @@ pub struct LspClient {
     sync_kind: AtomicU8,
     signature_triggers: OnceLock<SignatureTriggers>,
     utf16_positions: OnceLock<bool>,
+    navigation: OnceLock<navigation::Providers>,
     lens_provider: OnceLock<lens::Provider>,
     rust_reference_lenses: bool,
     semantic_legend: OnceLock<semantic::Legend>,
@@ -366,6 +369,7 @@ impl LspClient {
             sync_kind: AtomicU8::new(TextDocumentSyncKind::Full as u8),
             signature_triggers: OnceLock::new(),
             utf16_positions: OnceLock::new(),
+            navigation: OnceLock::new(),
             lens_provider: OnceLock::new(),
             rust_reference_lenses: false,
             semantic_legend: OnceLock::new(),
@@ -495,6 +499,8 @@ impl LspClient {
                     "semanticTokens": semantic::capabilities(),
                     "inlayHint": { "dynamicRegistration": true },
                     "definition": { "linkSupport": true },
+                    "implementation": { "dynamicRegistration": false, "linkSupport": true },
+                    "typeDefinition": { "dynamicRegistration": false, "linkSupport": true },
                     "synchronization": {
                         "didSave": true,
                         "dynamicRegistration": false
@@ -535,6 +541,7 @@ impl LspClient {
             .utf16_positions
             .set(caps["capabilities"].get("positionEncoding").is_none_or(|v| v == "utf-16"));
         if self.utf16_positions.get() == Some(&true) {
+            let _ = self.navigation.set(navigation::Providers::from_initialize(&caps));
             let _ =
                 self.workspace_symbols.set(self.workspace.is_none() && symbols::provider(&caps));
             let _ = self.inlay_providers.set(inlay::Providers::new(&caps));
@@ -710,13 +717,24 @@ impl LspClient {
         uri: &str,
         position: Position,
     ) -> Result<Vec<LspLocation>, LspError> {
-        if self.utf16_positions.get() == Some(&false) {
-            return Err(LspError::Protocol("Definition requires UTF-16 positions".into()));
+        self.goto_target(Navigation::Definition, uri, position).await
+    }
+
+    /// Request a single kind of navigation. An unavailable provider never
+    /// falls back to another method, even if it has similar target ranges.
+    pub async fn goto_target(
+        &self,
+        kind: Navigation,
+        uri: &str,
+        position: Position,
+    ) -> Result<Vec<LspLocation>, LspError> {
+        if !self.supports_navigation(kind) {
+            return Err(LspError::Protocol("Navigation requires a UTF-16 provider".into()));
         }
-        let span = tracing::debug_span!("lsp_definition", server = %self.server_cmd, %uri);
+        let span = tracing::debug_span!("lsp_definition", server = %self.server_cmd, ?kind, %uri);
         let value = self
             .request(
-                "textDocument/definition",
+                kind.method(),
                 json!({
                     "textDocument": { "uri": uri },
                     "position": LspPosition::from(position)
@@ -735,9 +753,9 @@ impl LspClient {
             .iter()
             .take(MAX_DEFINITIONS + 1)
             .map(|item| {
-                crate::types::parse_single_location(item)
+                kind.location(item)
                     .filter(|loc| !loc.uri.is_empty() && loc.uri.len() <= 8192)
-                    .ok_or_else(|| LspError::Protocol("Invalid definition location".into()))
+                    .ok_or_else(|| LspError::Protocol("Invalid navigation location".into()))
             })
             .collect()
     }

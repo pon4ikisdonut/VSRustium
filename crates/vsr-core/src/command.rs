@@ -108,6 +108,12 @@ pub mod selection_keys {
         if cfg!(target_os = "macos") { "Cmd+Alt+L" } else { "Alt+L" };
 }
 
+pub mod navigation_keys {
+    pub const IMPLEMENTATION: &str = if cfg!(target_os = "macos") { "Cmd+F12" } else { "Ctrl+F12" };
+    pub const PEEK_IMPLEMENTATION: &str =
+        if cfg!(target_os = "macos") { "Cmd+Shift+F12" } else { "Ctrl+Shift+F12" };
+}
+
 /// Returns the built-in VS Code-compatible command registry.
 #[must_use]
 pub fn builtin_commands() -> Vec<CommandDescriptor> {
@@ -486,6 +492,20 @@ pub fn builtin_commands() -> Vec<CommandDescriptor> {
         ),
         cmd!("editor.action.revealDefinition", "Go to Definition", Some("Go"), Some("F12")),
         cmd!("editor.action.peekDefinition", "Peek Definition", Some("Go"), Some("Alt+F12")),
+        cmd!("editor.action.goToTypeDefinition", "Go to Type Definition", Some("Go"), None),
+        cmd!("editor.action.peekTypeDefinition", "Peek Type Definition", Some("Go"), None),
+        cmd!(
+            "editor.action.goToImplementation",
+            "Go to Implementations",
+            Some("Go"),
+            Some(navigation_keys::IMPLEMENTATION)
+        ),
+        cmd!(
+            "editor.action.peekImplementation",
+            "Peek Implementations",
+            Some("Go"),
+            Some(navigation_keys::PEEK_IMPLEMENTATION)
+        ),
         cmd!("testing.runCurrentFile", "Run Tests in Current File", Some("Testing"), None),
         cmd!("testing.runAtCursor", "Run Test at Cursor", Some("Testing"), None),
         cmd!("testing.debugAtCursor", "Debug Test at Cursor", Some("Testing"), None),

@@ -5,7 +5,7 @@ use egui::{
     RichText, Sense, Stroke, StrokeKind, Ui, ViewportCommand,
 };
 
-use vsr_core::command::selection_keys;
+use vsr_core::command::{navigation_keys, selection_keys};
 
 use crate::actions::execute_command;
 use crate::app::zen;
@@ -236,8 +236,25 @@ const MENUS: &[(&str, Key, &[Item])] = &[
             Command("Go to Bracket", "editor.action.jumpToBracket", "Ctrl+Shift+\\"),
             Separator,
             Command("Go to Definition", "editor.action.revealDefinition", "F12"),
-            Command("Peek Definition", "editor.action.peekDefinition", "Alt+F12"),
+            Command("Go to Type Definition", "editor.action.goToTypeDefinition", ""),
+            Command(
+                "Go to Implementations",
+                "editor.action.goToImplementation",
+                navigation_keys::IMPLEMENTATION,
+            ),
             Command("Go to References", "editor.action.findReferences", "Shift+F12"),
+            Submenu(
+                "Peek",
+                &[
+                    Command("Peek Definition", "editor.action.peekDefinition", "Alt+F12"),
+                    Command("Peek Type Definition", "editor.action.peekTypeDefinition", ""),
+                    Command(
+                        "Peek Implementations",
+                        "editor.action.peekImplementation",
+                        navigation_keys::PEEK_IMPLEMENTATION,
+                    ),
+                ],
+            ),
             Command("Show Code Lenses", "editor.action.showCodeLenses", ""),
             Separator,
             Command("Next Problem", "editor.action.marker.nextInFiles", "F8"),

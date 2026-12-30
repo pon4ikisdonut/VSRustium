@@ -214,7 +214,10 @@ impl WorkspaceMap {
 
     pub(super) fn response(&self, method: &str, value: &mut Value) -> Result<(), LspError> {
         match method {
-            "textDocument/definition" | "textDocument/references" => {
+            "textDocument/definition"
+            | "textDocument/implementation"
+            | "textDocument/typeDefinition"
+            | "textDocument/references" => {
                 if let Some(items) = value.as_array_mut() {
                     for item in items {
                         self.location(item)?;
@@ -301,9 +304,17 @@ mod tests {
         map.response("textDocument/codeAction", &mut edits).unwrap();
         assert_eq!(edits[0]["edit"]["changes"][&local][0]["newText"], remote);
         assert_eq!(edits[0]["edit"]["documentChanges"][0]["textDocument"]["uri"], local);
-        let mut locations = json!([{"uri": remote}, {"targetUri": remote}]);
-        map.response("textDocument/definition", &mut locations).unwrap();
-        assert_eq!(locations, json!([{"uri":local},{"targetUri":local}]));
+        for method in [
+            "textDocument/definition",
+            "textDocument/implementation",
+            "textDocument/typeDefinition",
+        ] {
+            let mut locations = json!([{"uri": remote}, {"targetUri": remote}]);
+            map.response(method, &mut locations).unwrap();
+            assert_eq!(locations, json!([{"uri":local},{"targetUri":local}]));
+            let mut outside = json!({"targetUri":"file:///not-mounted/lib.rs"});
+            assert!(map.response(method, &mut outside).is_err());
+        }
     }
 
     #[cfg(unix)]

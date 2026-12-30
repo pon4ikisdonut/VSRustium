@@ -174,7 +174,7 @@ impl KeybindingMatcher {
     /// Returns the default VS Code-compatible keybindings for VSRustium.
     #[must_use]
     pub fn with_defaults() -> Self {
-        use vsr_core::command::selection_keys;
+        use vsr_core::command::{navigation_keys, selection_keys};
         let debug_stopped = Some("debugState == 'stopped' && !terminalFocus && !overlayVisible");
         let files_search = Some("!terminalFocus && !debugConsoleFocus && !overlayVisible");
         let switch_editor =
@@ -321,6 +321,8 @@ impl KeybindingMatcher {
             ("ctrl+.", "editor.action.quickFix", Some("editorTextFocus")),
             ("f12", "editor.action.revealDefinition", Some("editorTextFocus")),
             ("alt+f12", "editor.action.peekDefinition", Some("editorTextFocus")),
+            (navigation_keys::IMPLEMENTATION, "editor.action.goToImplementation", Some("editorTextFocus")),
+            (navigation_keys::PEEK_IMPLEMENTATION, "editor.action.peekImplementation", Some("editorTextFocus")),
             ("f2", "editor.action.rename", Some("editorTextFocus")),
             ("shift+f12", "editor.action.findReferences", Some("editorTextFocus")),
             ("shift+alt+f", "editor.action.formatDocument", Some("editorTextFocus")),

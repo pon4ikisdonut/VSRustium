@@ -492,6 +492,11 @@ fn keybindings_parse_match_and_override() {
 fn advanced_lsp_default_keybindings_use_editor_context() {
     use vsr_config::ContextKeys;
 
+    let primary = Modifiers {
+        ctrl: !cfg!(target_os = "macos"),
+        meta: cfg!(target_os = "macos"),
+        ..Modifiers::none()
+    };
     let matcher = KeybindingMatcher::with_defaults();
     let editor = ContextKeys::new().with_bool("editorTextFocus", true);
     let terminal =
@@ -502,6 +507,11 @@ fn advanced_lsp_default_keybindings_use_editor_context() {
         (
             KeyEventSpec::new(Modifiers { alt: true, ..Modifiers::none() }, "f12"),
             "editor.action.peekDefinition",
+        ),
+        (KeyEventSpec::new(primary, "f12"), "editor.action.goToImplementation"),
+        (
+            KeyEventSpec::new(Modifiers { shift: true, ..primary }, "f12"),
+            "editor.action.peekImplementation",
         ),
         (
             KeyEventSpec::new(Modifiers { ctrl: true, ..Modifiers::none() }, "."),
@@ -528,6 +538,8 @@ fn advanced_lsp_default_keybindings_use_editor_context() {
     }
     // All advanced LSP commands must not fire while a terminal owns the keyboard.
     for event in [
+        KeyEventSpec::new(primary, "f12"),
+        KeyEventSpec::new(Modifiers { shift: true, ..primary }, "f12"),
         KeyEventSpec::new(Modifiers { ctrl: true, ..Modifiers::none() }, "t"),
         KeyEventSpec::new(Modifiers::none(), "f2"),
         KeyEventSpec::new(Modifiers { ctrl: true, ..Modifiers::none() }, "."),

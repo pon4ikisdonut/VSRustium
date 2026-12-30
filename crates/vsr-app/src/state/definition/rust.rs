@@ -119,6 +119,7 @@ impl VsrAppState {
             source,
             version: (doc.id, doc.version),
             request,
+            kind: vsr_lsp::client::Navigation::Definition,
             peek: true,
             rust_root: Some(review.root),
             expected: review.expected,

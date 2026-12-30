@@ -601,12 +601,13 @@ impl LspHost {
         });
     }
 
-    /// Requests go-to-definition at `pos` for `path`.
+    /// All three navigation methods share the same ordered document stream.
     pub(crate) fn request_goto_definition(
         &self,
         path: &Path,
         lang: LanguageId,
         pos: Position,
+        kind: vsr_lsp::client::Navigation,
     ) -> Option<(u64, LspSession)> {
         let client = self.document_client(path, lang)?;
         let session = self.document_session(path, lang)?;
@@ -621,7 +622,7 @@ impl LspHost {
             if launch.token.strong_count() == 0 {
                 return None;
             }
-            let result = client.goto_definition(&uri, pos).await.map_err(|e| e.to_string());
+            let result = client.goto_target(kind, &uri, pos).await.map_err(|e| e.to_string());
             Some(AsyncMessage::LspGotoDefReady { session: launch, request_id, path, result })
         });
         Some((request_id, session))

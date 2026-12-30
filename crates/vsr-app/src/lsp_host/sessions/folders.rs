@@ -19,7 +19,9 @@ def read():
         if line.lower().startswith(b'content-length:'): n = int(line.split(b':')[1])
     return json.loads(sys.stdin.buffer.read(n))
 def send(i, result):
-    body = json.dumps(dict(jsonrpc='2.0', id=i, result=result)).encode()
+    write(dict(jsonrpc='2.0', id=i, result=result))
+def write(frame):
+    body = json.dumps(frame).encode()
     sys.stdout.buffer.write(b'Content-Length: %d\r\n\r\n' % len(body) + body)
     sys.stdout.buffer.flush()
 events = []
@@ -32,8 +34,14 @@ while True:
         info = [p['rootUri'], [w['uri'] for w in p['workspaceFolders']]]
         commands = p['capabilities']['experimental'].get('commands')
         assert commands == ({'commands':['rust-analyzer.showReferences']} if sys.argv[1] == 'rust-lens' else None)
-        folders = {'supported': sys.argv[1] in ('multi', 'lens', 'lens8', 'rust-lens', 'symbols', 'symbols8')}
+        folders = {'supported': sys.argv[1] in ('multi', 'lens', 'lens8', 'rust-lens', 'symbols', 'symbols8', 'navigation', 'navigation8')}
         caps = dict(workspace=dict(workspaceFolders=folders), textDocumentSync=1)
+        if sys.argv[1] in ('navigation', 'navigation8'):
+            for name in ('implementation', 'typeDefinition'):
+                assert p['capabilities']['textDocument'][name] == {'linkSupport': True, 'dynamicRegistration': False}
+            caps['positionEncoding'] = 'utf-8' if sys.argv[1] == 'navigation8' else 'utf-16'
+            caps['implementationProvider'] = {'workDoneProgress': True}
+            caps['typeDefinitionProvider'] = True
         if sys.argv[1] in ('lens', 'lens8', 'rust-lens'):
             assert p['capabilities']['textDocument']['codeLens'] == {'dynamicRegistration': False}
             caps['positionEncoding'] = 'utf-8' if sys.argv[1] == 'lens8' else 'utf-16'
@@ -59,10 +67,17 @@ while True:
     elif m == '$/cancelRequest' and sys.argv[1].startswith('symbols'):
         events.append([m, msg['params']['id']])
         send(msg['params']['id'], symbols.get('hold'))
+    elif m == 'test/serverStatus':
+        write(dict(jsonrpc='2.0', method='experimental/serverStatus', params=msg['params']))
+        send(msg['id'], None)
     elif m == 'test/definitions':
         definitions = msg['params']
         send(msg['id'], None)
     elif m == 'textDocument/definition':
+        assert msg['params'] == definitions['query']
+        send(msg['id'], definitions['result'])
+    elif m in ('textDocument/implementation', 'textDocument/typeDefinition'):
+        events.append([m, msg['params']])
         assert msg['params'] == definitions['query']
         send(msg['id'], definitions['result'])
     elif m == 'test/lenses':

@@ -9,7 +9,7 @@ use super::*;
 use crate::lsp_host::{position_to_lsp, LspSession};
 use target::{key, Loaded, Target};
 use tokio::sync::{oneshot, Semaphore};
-use vsr_lsp::client::MAX_DEFINITIONS;
+use vsr_lsp::client::{Navigation, MAX_DEFINITIONS};
 
 type Version = (DocumentId, u64);
 
@@ -18,6 +18,7 @@ pub(crate) struct Picker {
     source: PathBuf,
     version: Version,
     pub(crate) request: u64,
+    pub(crate) kind: Navigation,
     peek: bool,
     pub(crate) rust_root: Option<PathBuf>,
     expected: HashMap<PathBuf, Version>,
@@ -76,16 +77,39 @@ impl Picker {
 
 impl VsrAppState {
     pub(crate) fn request_definition(&mut self, peek: bool) {
+        self.request_navigation(Navigation::Definition, peek);
+    }
+
+    pub(crate) fn request_navigation(&mut self, kind: Navigation, peek: bool) {
+        // Even a refused request supersedes a pending automatic jump.
+        self.definition_picker = None;
         let Some(id) = self.active_tab else { return };
         let Some(TabContent::Editor(doc)) =
             self.tabs.iter_mut().find(|t| t.id == id).map(|t| &mut t.content)
         else {
             return;
         };
-        let Some(path) = doc.path.clone() else { return };
-        let Some(pos) = position_to_lsp(&doc.buffer, doc.cursor_position()) else { return };
+        let Some(path) = doc.path.clone() else {
+            self.toast(NotificationLevel::Info, "Open a file to use language navigation");
+            return;
+        };
+        let Some(pos) = position_to_lsp(&doc.buffer, doc.cursor_position()) else {
+            self.toast(NotificationLevel::Warning, "The cursor has no valid UTF-16 position");
+            return;
+        };
+        let Some(client) = self.lsp_host.document_client(&path, doc.language) else {
+            self.toast(NotificationLevel::Info, "No running LSP server for this language");
+            return;
+        };
+        if !client.supports_navigation(kind) {
+            self.toast(
+                NotificationLevel::Info,
+                format!("No UTF-16 {} provider for this file", name(kind)),
+            );
+            return;
+        }
         // A prior command in this input batch may not have painted yet.
-        if doc.has_journal() && self.lsp_host.document_client(&path, doc.language).is_some() {
+        if doc.has_journal() {
             let edits = crate::lsp_host::journal_to_wire(doc.take_journal());
             self.lsp_host.did_change_lazy(
                 &path,
@@ -97,7 +121,7 @@ impl VsrAppState {
         }
         let version = (doc.id, doc.version);
         let Some((request, session)) =
-            self.lsp_host.request_goto_definition(&path, doc.language, pos)
+            self.lsp_host.request_goto_definition(&path, doc.language, pos, kind)
         else {
             self.toast(NotificationLevel::Info, "No running LSP server for this language");
             return;
@@ -118,6 +142,7 @@ impl VsrAppState {
             source: path,
             version,
             request,
+            kind,
             peek,
             rust_root: None,
             expected,
@@ -154,16 +179,28 @@ impl VsrAppState {
             return;
         }
         let mut picker = self.definition_picker.take().expect("checked above");
+        let label = name(picker.kind);
         let locations = match result {
             Ok(locations) if locations.is_empty() => {
-                self.toast(NotificationLevel::Info, "No definition found");
+                // In particular, rust-analyzer may reply before Cargo metadata
+                // and source roots are ready. Never queue a delayed cursor jump.
+                let busy = self
+                    .lsp_host
+                    .document_client(source, picker.session.language)
+                    .is_some_and(|client| client.has_background_work());
+                let message = if busy {
+                    format!("Language server is busy. Try finding the {label} again shortly.")
+                } else {
+                    format!("No {label} found")
+                };
+                self.toast(NotificationLevel::Info, message);
                 return;
             }
             Ok(locations) => locations,
             Err(error) => {
                 self.toast(
                     NotificationLevel::Error,
-                    format!("Definition: {}", error.chars().take(240).collect::<String>()),
+                    format!("Cannot find {label}. {}", error.chars().take(240).collect::<String>()),
                 );
                 return;
             }
@@ -179,7 +216,7 @@ impl VsrAppState {
         if picker.targets.is_empty() {
             self.toast(
                 NotificationLevel::Warning,
-                "No local definition available in this workspace",
+                format!("No local {label} available in this workspace"),
             );
             return;
         }
@@ -219,6 +256,7 @@ impl VsrAppState {
         picker.pending = Some(rx);
         let gate = Arc::clone(&picker.gate);
         let references = picker.rust_root.is_some();
+        let verify_open = picker.kind != Navigation::Definition && memory.is_some();
         self.definition_picker = Some(picker);
         let repaint = self.repaint_cb.clone();
         self.runtime.spawn(async move {
@@ -226,8 +264,8 @@ impl VsrAppState {
                 let permit = gate.acquire_owned().await;
                 tokio::task::spawn_blocking(move || {
                     let _permit = permit;
-                    if references && !target::regular(&target.path) {
-                        return Err("Expected a regular Rust source file without links.".into());
+                    if (references || verify_open) && !target::regular(&target.path) {
+                        return Err("Expected a regular local file without links.".into());
                     }
                     let result = target.load(memory, expected, open);
                     if references && (result.is_err() || !target::regular(&target.path)) {
@@ -236,7 +274,7 @@ impl VsrAppState {
                     result
                 })
                 .await
-                .unwrap_or_else(|_| Err("Definition preview interrupted".into()))
+                .unwrap_or_else(|_| Err("Location preview interrupted".into()))
             };
             // Count time waiting behind another blocking file check too.
             let result = tokio::select! {
@@ -293,10 +331,18 @@ impl VsrAppState {
                 Ok(Err(err)) => picker.error = Some(err),
                 Err(oneshot::error::TryRecvError::Empty) => picker.pending = Some(pending),
                 Err(oneshot::error::TryRecvError::Closed) => {
-                    picker.error = Some("Definition preview interrupted".into())
+                    picker.error = Some("Location preview interrupted".into())
                 }
             }
         }
         self.definition_picker = Some(picker);
+    }
+}
+
+fn name(kind: Navigation) -> &'static str {
+    match kind {
+        Navigation::Definition => "definition",
+        Navigation::TypeDefinition => "type definition",
+        Navigation::Implementation => "implementation",
     }
 }

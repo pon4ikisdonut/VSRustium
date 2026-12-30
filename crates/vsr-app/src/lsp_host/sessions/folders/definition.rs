@@ -1,6 +1,8 @@
 use super::*;
 use egui::{Context, Key};
 
+mod navigation;
+
 fn configure(state: &VsrAppState, client: &LspClient, source: &Path, result: serde_json::Value) {
     let query = json!({"textDocument":{"uri":path_to_file_uri(source)},"position":{"line":0,"character":2}});
     state
