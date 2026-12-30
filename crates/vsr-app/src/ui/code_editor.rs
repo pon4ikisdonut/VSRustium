@@ -1194,7 +1194,7 @@ fn show_completion_popup(
     if let Some(insert) = accept {
         state.invalidate_snippet_session();
         if let Some(TabContent::Editor(doc)) = state.tabs.get_mut(tab_idx).map(|t| &mut t.content) {
-            doc.insert_text(&insert);
+            crate::lsp_host::completion::accept(doc, &insert);
         }
         state.completion_popup.open = false;
     } else if close {

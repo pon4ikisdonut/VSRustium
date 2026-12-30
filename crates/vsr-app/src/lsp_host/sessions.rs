@@ -79,6 +79,8 @@ fn renamed_root_rejects_queued_messages_and_keeps_other_diagnostics() {
             text: "old".to_owned(),
         },
         AsyncMessage::LspCompletionReady {
+            pos: Position::zero(),
+            version: 0,
             session: old.clone(),
             path: path.clone(),
             items: vec![],

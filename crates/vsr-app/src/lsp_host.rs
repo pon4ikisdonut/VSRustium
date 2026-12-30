@@ -16,6 +16,7 @@ use vsr_lsp::{
 
 use crate::state::{AsyncMessage, TabContent, VsrAppState};
 
+pub(crate) mod completion;
 mod container;
 pub(crate) mod inlay;
 mod journal;
@@ -572,7 +573,14 @@ impl LspHost {
     }
 
     /// Requests completions at `pos` for `path`.
-    pub fn request_completion(&self, path: &Path, lang: LanguageId, pos: Position) {
+    pub fn request_completion(
+        &self,
+        path: &Path,
+        lang: LanguageId,
+        pos: Position,
+        typed: String,
+        version: u64,
+    ) {
         let (Some(client), Some(session)) =
             (self.document_client(path, lang), self.document_session(path, lang))
         else {
@@ -582,9 +590,11 @@ impl LspHost {
         let path_owned = path.to_path_buf();
         self.after_notifications(async move {
             let mut items = client.completion(&uri, pos).await.ok()?;
-            items.truncate(40);
+            completion::rank(&mut items, &typed);
             (!items.is_empty()).then_some(AsyncMessage::LspCompletionReady {
                 session,
+                pos,
+                version,
                 path: path_owned,
                 items,
             })

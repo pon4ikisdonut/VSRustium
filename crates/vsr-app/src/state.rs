@@ -408,6 +408,8 @@ pub enum AsyncMessage {
         text: String,
     },
     LspCompletionReady {
+        pos: Position,
+        version: u64,
         session: crate::lsp_host::LspSession,
         path: PathBuf,
         items: Vec<vsr_lsp::LspCompletionItem>,
@@ -3438,7 +3440,15 @@ impl VsrAppState {
                 AsyncMessage::LspHoverReady { path, pos, text, .. } => {
                     self.hover_popup = Some(HoverPopupState { path, pos, text });
                 }
-                AsyncMessage::LspCompletionReady { path, items, .. } => {
+                AsyncMessage::LspCompletionReady { path, items, pos, version, .. } => {
+                    if !self.active_doc().is_some_and(|doc| {
+                        doc.path.as_ref() == Some(&path)
+                            && doc.version == version
+                            && crate::lsp_host::position_to_lsp(&doc.buffer, doc.cursor_position())
+                                == Some(pos)
+                    }) {
+                        continue;
+                    }
                     self.completion_popup =
                         CompletionPopupState { open: true, path: Some(path), items, selected: 0 };
                 }
