@@ -37,8 +37,10 @@ pub(super) struct Report {
     pub output: String,
     pub tests: Cases,
     pub incomplete: bool,
+    pub on_save: bool,
     pub coverage: Option<Result<super::coverage::Report, String>>,
     pub adapter_index: Option<Arc<super::adapter::Index>>,
+    pub node_calls: BTreeMap<TestId, node::discovery::Call>,
 }
 
 impl Report {

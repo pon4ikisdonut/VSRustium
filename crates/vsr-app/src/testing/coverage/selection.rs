@@ -36,6 +36,7 @@ pub(in crate::testing) fn eligible(
     Ok(())
 }
 
+#[derive(Clone)]
 pub(in crate::testing) struct Selection {
     pub root: PathBuf,
     pub provider: Provider,
@@ -48,7 +49,7 @@ pub(in crate::testing) struct Selection {
 
 // A group in the Node tree belongs to one entry file. Keep the full ID,
 // including all suite components, even for tests with identical leaf names.
-#[derive(PartialEq)]
+#[derive(Clone, PartialEq)]
 pub(in crate::testing) struct NodeSource {
     pub file: Arc<str>,
     pub revision: Arc<[u8; 32]>,

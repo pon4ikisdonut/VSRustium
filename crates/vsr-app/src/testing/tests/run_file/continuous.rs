@@ -2,6 +2,8 @@ use super::*;
 use crate::actions::execute_command;
 use std::time::Instant;
 
+mod node;
+
 const SAVE: &str = "workbench.action.files.save";
 const REVIEW: &str = "Continuous Run…";
 const ENABLE: &str = "Enable on Save";

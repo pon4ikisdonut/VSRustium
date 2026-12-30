@@ -29,6 +29,7 @@ pub(in crate::testing::runner) async fn prepare(
     temporary: &Path,
     file_plan: Option<&current::Plan>,
     cancel: &mut oneshot::Receiver<()>,
+    report: &mut Report,
 ) -> io::Result<(Command, Vec<u8>)> {
     let node = selection.node.as_ref().ok_or_else(|| io::Error::other(CHANGED))?;
     let file_run = file_plan.is_some();
@@ -88,8 +89,49 @@ pub(in crate::testing::runner) async fn prepare(
             }
         }
     }
-    entry(&runner.root, node)?;
+    let path = entry(&runner.root, node)?;
     let executable = debug::executable("node", cwd).map_err(io::Error::other)?;
+    if let Some(run) = file_plan.filter(|run| run.node_catalog.is_some()) {
+        let catalog = run
+            .node_catalog
+            .as_ref()
+            .and_then(|c| c.node.as_ref())
+            .ok_or_else(|| io::Error::other(CHANGED))?;
+        if run.cursor.is_some()
+            || run.revision != *node.revision
+            || run.path != path
+            || node.file != catalog.file
+            || node.lines.iter().any(|(id, line)| catalog.lines.get(id) != Some(line))
+            || catalog.lines.len() != index.tests.len()
+            || !index.duplicates.is_empty()
+        {
+            return Err(io::Error::other(CHANGED));
+        }
+        for (id, case) in index.tests {
+            let call = case
+                .node_call
+                .filter(|call| {
+                    call.count as usize == catalog.lines.len()
+                        && catalog.lines.get(&id) == Some(&(call.line as usize))
+                })
+                .ok_or_else(|| io::Error::other(CHANGED))?;
+            report.node_calls.insert(id, call);
+        }
+        let interpreter = run.interpreter.clone().ok_or_else(|| io::Error::other(CHANGED))?;
+        let program = executable.clone();
+        let root = runner.root.clone();
+        let (tx, check) = oneshot::channel();
+        tokio::task::spawn_blocking(move || {
+            let result = interpreter.verify_node(&root, &program, || tx.is_closed());
+            let _ = tx.send(result);
+        });
+        tokio::select! {
+            biased;
+            _ = cancel => return Err(super::cancelled()),
+            result = check => result.map_err(|_| io::Error::other("Node.js verification stopped."))??,
+        }
+        run.verify()?;
+    }
     let mut command = runner.command(&executable)?;
     let digest = format!("{:x}", sha2::digest::Output::<Sha256>::from(*node.revision));
     command.arg("-").arg(node.file.as_ref());

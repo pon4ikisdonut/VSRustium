@@ -233,6 +233,7 @@ pub(super) async fn run(
             directory.path(),
             plan.map(AsRef::as_ref),
             cancel,
+            report,
         )
         .await?
     } else {

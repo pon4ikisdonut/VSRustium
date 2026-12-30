@@ -1,8 +1,10 @@
 //! Continuous Run only consumes the editor's successful manual Save command.
 //! Filesystem notifications can invalidate consent, never schedule execution.
+mod node;
+
 use super::{
-    coverage, current, debug, Action, Explorer, NotificationLevel, Overlay, Pending, Report,
-    VsrAppState,
+    coverage, current, debug, Action, Explorer, NotificationLevel, Overlay, Pending, Provider,
+    Report, VsrAppState,
 };
 use crate::state::ActivityView;
 use crate::tasks::variables::command_path;
@@ -68,6 +70,7 @@ pub(super) struct Session {
     selected: Option<usize>,
     snapshot: FileSnapshot,
     plan: Arc<current::Plan>,
+    node_check: Option<node::Check>,
 }
 
 impl Session {
@@ -76,22 +79,52 @@ impl Session {
     }
 
     fn review(model: &Explorer, state: &VsrAppState) -> Result<Self, String> {
-        if !model.provider.uses_python() || !model.tree.filter.is_empty() {
-            return Err("Choose unittest or pytest and clear the test filter.".into());
+        if !model.tree.filter.is_empty() {
+            return Err("Clear the test filter before enabling Continuous Run.".into());
         }
-        if !local(&model.root)
+        if !local(&model.root) {
+            return Err("Open a local test file.".into());
+        }
+        let mut plan = current::Plan::capture(model, state)?;
+        plan.verify().map_err(|e| e.to_string())?;
+        let node_check = if model.provider == Provider::Node {
+            node::capture(model, state, &mut plan)?;
+            Some(node::Check::start(state, &model.root))
+        } else {
+            Self::python(model, state, &mut plan)?;
+            None
+        };
+        let session = Self {
+            enabled: false,
+            paths: state.paths.clone(),
+            tab: state.active_tab.ok_or(CHANGED)?,
+            selected: model.tree.selected_row(),
+            snapshot: *state.file_snapshots.get(&plan.path).ok_or(CHANGED)?,
+            plan: Arc::new(plan),
+            node_check,
+        };
+        if !session.current(model, state) {
+            return Err("Finish other operations and open Testing in the sidebar.".into());
+        }
+        Ok(session)
+    }
+
+    fn python(
+        model: &Explorer,
+        state: &VsrAppState,
+        plan: &mut current::Plan,
+    ) -> Result<(), String> {
+        if !model.provider.uses_python()
             || state.active_doc().is_none_or(|d| d.language != LanguageId::Python)
         {
             return Err("Open a local Python test file.".into());
         }
-        let mut plan = current::Plan::capture(model, state)?;
         if plan.path.extension().is_none_or(|ext| ext != "py")
             || plan.selection.ids.len() > 128
             || plan.selection.ids.iter().any(|id| id.name.len() > 512)
         {
             return Err("Choose a .py file with up to 128 tests and IDs up to 512 bytes.".into());
         }
-        plan.verify().map_err(|e| e.to_string())?;
         let command = model.python.trim();
         let path = Path::new(command);
         if !local(path) && path.file_name() != Some(path.as_os_str()) {
@@ -111,18 +144,7 @@ impl Session {
             );
         }
         plan.interpreter = Some(Arc::new(interpreter));
-        let session = Self {
-            enabled: false,
-            paths: state.paths.clone(),
-            tab: state.active_tab.ok_or(CHANGED)?,
-            selected: model.tree.selected_row(),
-            snapshot: *state.file_snapshots.get(&plan.path).ok_or(CHANGED)?,
-            plan: Arc::new(plan),
-        };
-        if !session.current(model, state) {
-            return Err("Finish other operations and open Testing in the sidebar.".into());
-        }
-        Ok(session)
+        Ok(())
     }
 
     fn current(&self, model: &Explorer, state: &VsrAppState) -> bool {
@@ -140,6 +162,7 @@ impl Session {
             && !model.history.visible()
             && model.tree.selected_row() == self.selected
             && model.tree.filter.is_empty()
+            && (selection.provider != Provider::Node || model.tree.selected_ids() == selection.ids)
             && state.sidebar_visible
             && state.active_view == ActivityView::Testing
             && state.overlay != Overlay::Testing
@@ -155,7 +178,11 @@ impl Session {
             && state.file_snapshots.get(&plan.path) == Some(&self.snapshot)
             && state.active_doc().is_some_and(|doc| {
                 doc.id == plan.doc
-                    && doc.language == LanguageId::Python
+                    && if selection.provider == Provider::Node {
+                        node::language(&selection.root, &plan.path) == Some(doc.language)
+                    } else {
+                        doc.language == LanguageId::Python
+                    }
                     && doc.path.as_ref() == Some(&plan.path)
                     && if doc.is_dirty() {
                         self.enabled && model.pending.is_none()
@@ -168,10 +195,16 @@ impl Session {
     fn matches(&self, other: &Self) -> bool {
         let a = &self.plan;
         let b = &other.plan;
-        a.interpreter == b.interpreter
+        // Node's second digest is compared on completion, before enabling.
+        a.interpreter.is_some()
+            && (a.interpreter == b.interpreter
+                || (a.node_catalog.is_some() && other.node_check.is_some()))
             && a.revision == b.revision
             && a.selection.ids == b.selection.ids
             && a.selection.locations == b.selection.locations
+            && a.selection.node == b.selection.node
+            && a.node_catalog.as_ref().and_then(|c| c.node.as_ref())
+                == b.node_catalog.as_ref().and_then(|c| c.node.as_ref())
     }
 
     pub(super) fn saved_echo(&self, relative: &Path, cached: &mut Option<bool>) -> bool {
@@ -188,10 +221,16 @@ impl Explorer {
         }
     }
 
-    pub(super) fn check_continuous(&mut self, state: &VsrAppState) {
+    pub(super) fn check_continuous(&mut self, state: &mut VsrAppState) {
         if self.continuous.as_ref().is_some_and(|run| !run.current(self, state)) {
             self.stop();
             self.status = "Continuous Run off";
+        } else if let Some(run) = &mut self.continuous {
+            if let Err(message) = run.poll_node() {
+                self.continuous = None;
+                self.status = "Continuous Run off";
+                state.toast(NotificationLevel::Warning, message);
+            }
         }
     }
 
@@ -207,6 +246,13 @@ impl Explorer {
         {
             self.continuous = None;
             self.auto.invalidate();
+            return;
+        }
+        if run.plan.node_catalog.is_some() {
+            if !report.is_some_and(|report| node::advance(&run.plan, report, &mut self.tests)) {
+                self.continuous = None;
+                self.auto.invalidate();
+            }
             return;
         }
         // Only a completed exact file run may advance the discovery revision.
@@ -241,13 +287,19 @@ impl Explorer {
             return Err(CHANGED);
         }
         run.snapshot = *state.file_snapshots.get(&old.path).ok_or(CHANGED)?;
+        let mut selection = old.selection.clone();
+        if old.node_catalog.is_some() {
+            Arc::make_mut(&mut selection).node.as_mut().ok_or(CHANGED)?.revision =
+                Arc::new(revision);
+        }
         run.plan = Arc::new(current::Plan {
-            selection: old.selection.clone(),
+            selection,
             cursor: None,
             path: old.path.clone(),
             revision,
             cargo: None,
             interpreter: old.interpreter.clone(),
+            node_catalog: old.node_catalog.clone(),
             doc: old.doc,
             version: doc.version,
         });
@@ -291,17 +343,29 @@ pub(crate) fn manual_save(state: &mut VsrAppState, ctx: &Context, tab: u64) {
 
 pub(super) fn show(ui: &mut Ui, state: &mut VsrAppState, model: &mut Explorer) -> bool {
     let Some(run) = &model.continuous else {
-        if model.provider.uses_python()
+        if (model.provider.uses_python() || model.provider == Provider::Node)
             && !model.in_container
             && state.overlay == Overlay::None
             && state.active_view == ActivityView::Testing
-            && state.active_doc().is_some_and(|doc| doc.language == LanguageId::Python)
+            && state.active_doc().is_some_and(|doc| {
+                if model.provider == Provider::Node {
+                    doc.path
+                        .as_ref()
+                        .is_some_and(|path| node::language(&model.root, path) == Some(doc.language))
+                } else {
+                    doc.language == LanguageId::Python
+                }
+            })
         {
-            let ready = current::eligible(model, state);
+            let ready = current::eligible(model, state).and_then(|()| node::eligible(model, state));
             if ui
                 .add_enabled(ready.is_ok(), egui::Button::new("Continuous Run…"))
                 .on_disabled_hover_text(ready.err().unwrap_or_default())
-                .on_hover_text("Review this file's tests for automatic runs after manual Save")
+                .on_hover_text(if model.provider == Provider::Node {
+                    "Review the selected test or group for runs after manual Save"
+                } else {
+                    "Review this file's tests for automatic runs after manual Save"
+                })
                 .clicked()
             {
                 match Session::review(model, state) {
@@ -340,16 +404,35 @@ pub(super) fn show(ui: &mut Ui, state: &mut VsrAppState, model: &mut Explorer) -
 
     let plan = &run.plan;
     ui.strong("Review Continuous Run");
+    if run.node_check.is_some() {
+        ui.label("Checking Node.js executable…");
+        ui.spinner();
+        if ui.button("Cancel").clicked() {
+            model.continuous = None;
+        }
+        return true;
+    }
     ui.label("Each manual Save of changes to this file will run the listed tests. Imports, fixtures and hooks can execute project code.");
     ui.label("This window only. Keep this editor and Testing sidebar active. Auto Save never starts a run. Changing IDs or lines requires Discover again.");
     ui.label(model.provider.label());
-    ui.label(format!("Python: {}", text(&plan.interpreter.as_ref().unwrap().program)));
+    let interpreter = plan.interpreter.as_ref().unwrap();
+    if plan.node_catalog.is_some() {
+        ui.label(format!("Node.js: {}", text(&interpreter.program)));
+        ui.label(format!("Target: {}", text(&interpreter.target.to_string_lossy())));
+        ui.weak("Only the selected tests are filtered. The entire module loads. Adding, removing or moving tests anywhere in this file stops Continuous Run.");
+    } else {
+        ui.label(format!("Python: {}", text(&interpreter.program)));
+    }
     ui.label(format!("Folder: {}", text(&model.root.to_string_lossy())));
     ui.label(format!("File: {}", text(&plan.path.to_string_lossy())));
-    ui.strong(format!("Discovered tests ({})", plan.selection.ids.len()));
+    let kind = if plan.node_catalog.is_some() { "Selected" } else { "Discovered" };
+    ui.strong(format!("{kind} tests ({})", plan.selection.ids.len()));
     egui::ScrollArea::vertical().id_salt("continuous-tests").max_height(136.).show(ui, |ui| {
         for (name, (_, line)) in &plan.selection.locations {
             ui.label(format!("Line {line} · {}", text(name)));
+        }
+        if let Some(node) = &plan.selection.node {
+            node::show(ui, node);
         }
     });
     ui.horizontal_wrapped(|ui| {
@@ -357,7 +440,11 @@ pub(super) fn show(ui: &mut Ui, state: &mut VsrAppState, model: &mut Explorer) -
             let old = model.continuous.take().unwrap();
             match Session::review(model, state) {
                 Ok(mut session) if old.matches(&session) => {
-                    session.enabled = true;
+                    if let Some(check) = &mut session.node_check {
+                        check.expected = old.plan.interpreter.clone();
+                    } else {
+                        session.enabled = true;
+                    }
                     model.continuous = Some(session);
                 }
                 _ => state.toast(NotificationLevel::Warning, CHANGED),

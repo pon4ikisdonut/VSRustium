@@ -61,6 +61,9 @@ pub(super) struct Plan {
     pub revision: [u8; 32],
     pub cargo: Option<Arc<cargo::Catalog>>,
     pub interpreter: Option<Arc<super::continuous::Interpreter>>,
+    // A continuous Node run owns a subset. Check the original file's
+    // complete static ID/line catalog again before running that subset.
+    pub node_catalog: Option<Arc<coverage::Selection>>,
     pub doc: DocumentId,
     pub version: u64,
 }
@@ -141,6 +144,7 @@ impl Plan {
             revision,
             cargo,
             interpreter: None,
+            node_catalog: None,
             doc: doc.id,
             version: doc.version,
         })

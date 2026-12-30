@@ -174,6 +174,16 @@ impl Explorer {
                         return false;
                     }
                     relevant(self.provider, relative)
+                        || (self.provider == Provider::Node
+                            && self.continuous.is_some()
+                            && !vsr_workspace::should_ignore_watch_path(relative)
+                            && (matches!(
+                                relative.extension().and_then(|ext| ext.to_str()),
+                                Some("js" | "mjs" | "cjs" | "ts" | "mts" | "cts")
+                            ) || matches!(
+                                relative.file_name().and_then(|f| f.to_str()),
+                                Some("package.json" | "package-lock.json" | "tsconfig.json")
+                            )))
                         || (self.provider == Provider::Extension
                             && (self.adapter.tracks(relative)
                                 || self.coverage.measured_file(relative)
@@ -249,7 +259,7 @@ impl Explorer {
     }
 
     fn tick_auto(&mut self, state: &mut VsrAppState, ctx: &Context, now: Instant) {
-        if !self.local_view_active(state) {
+        if !self.local_view_active(state) || self.continuous.is_some() {
             self.auto.pause();
             return;
         }
@@ -282,6 +292,7 @@ impl Explorer {
         if !self.can_discover_local(state) {
             return;
         }
+        self.continuous = None;
         self.auto.due = None;
         self.auto.notice = None;
         let (tx, result) = oneshot::channel();

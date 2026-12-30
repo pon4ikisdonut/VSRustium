@@ -455,7 +455,7 @@ impl Explorer {
                 }
             }
         }
-        let result = pending.result.try_recv();
+        let mut result = pending.result.try_recv();
         if matches!(result, Err(oneshot::error::TryRecvError::Empty))
             && !pending.changed
             && pending.cancel.is_some()
@@ -474,6 +474,11 @@ impl Explorer {
             || matches!(pending.action, Action::Coverage(_))
         {
             self.clear_preview();
+        }
+        if let Ok(report) = &mut result {
+            // A partial reply ends Continuous Run. Remember what started this
+            // run before that happens. A manual rerun reuses the same plan.
+            report.on_save = self.continuous.is_some();
         }
         if !matches!(result, Err(oneshot::error::TryRecvError::Empty)) {
             self.finish_continuous(&pending, result.as_ref().ok());
