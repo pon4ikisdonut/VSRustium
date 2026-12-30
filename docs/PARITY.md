@@ -109,7 +109,7 @@ Repeat the notebook and workspace checks with CRLF files and a selection after t
 
 On development builds after 0.2.2, choose **Manage Language Server Trust** before checking language features. Include a second run with local servers off. Editing and syntax highlighting should still work.
 
-See the [unreleased changes](../CHANGELOG.md) for additions to the workflows above. The current score remains **13.5 out of 20**. Each partial workflow still has at least one important gap.
+See the [0.2.4 changelog](../CHANGELOG.md) for additions to the workflows above. The current score is **14 out of 20**. Each partial workflow still has at least one important gap.
 
 ## Reassessment
 

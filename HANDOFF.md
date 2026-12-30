@@ -10,7 +10,7 @@ The [integration check](https://github.com/pon4ikisdonut/VSRustium/actions/runs/
 
 ### Artix verification on 2026-12-30
 
-The workspace suite passed 1,707 Rust tests with 3 ignored by default. Live opt-ins covered local Jupyter, debugpy, Python coverage, Node, GCC and Cargo. Git fixtures disable tag signing only for temporary test commands. The real repository keeps its signing preferences. The headless smoke run reported 10 themes, 183 commands and 9 LSP specifications.
+The workspace suite passed 1,707 Rust tests with 3 ignored by default. Live opt-ins covered local Jupyter, debugpy, Python coverage, Node, GCC and Cargo. Two ignored cold-start checks passed separately. A separate online run installed a theme in a temporary profile and queried Open VSX versions and GitHub release metadata. The ignored release-mode ranking benchmark was not part of this run. Git fixtures disable tag signing only for temporary test commands. The real repository keeps its signing preferences. The headless smoke run reported 10 themes, 183 commands and 9 LSP specifications.
 
 The isolated X11 desktop check covered BOM and CRLF preservation, Unicode paths, draft recovery after interruption, Quick Open, split editors, Save All, keybinding edits and Quit with Hot Exit enabled and disabled. In a separate saved two-root workspace, Quick Open plus Ctrl+Tab correctly routed saves to two files named main.txt. No live Docker or SSHFS session was used. See the checklist for the remaining workflow limits.
 
