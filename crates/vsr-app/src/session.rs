@@ -457,6 +457,7 @@ pub fn restore(state: &mut VsrAppState) -> Result<usize> {
     state.active_tab = active.or(state.active_tab);
     state.secondary_tab = secondary.filter(|_| active.is_some());
     state.split_editor = state.secondary_tab.is_some();
+    state.group_maximized = false;
     state.right_pane_active = state.split_editor && session.right_pane_active;
     state.split_layout = session.split_layout.filter(|_| state.split_editor).unwrap_or_default();
     if let Some(id) = explicit {
@@ -647,6 +648,9 @@ mod tests {
         state.split_layout.first = 318;
         assert_ne!(stacked, fingerprint(&state));
         state.focus_other_pane();
+        let resized = fingerprint(&state);
+        state.group_maximized = true;
+        assert_eq!(resized, fingerprint(&state));
         let path = session_path(&state);
         state.session_lock = Some(acquire(&state)?);
         save(&state)?;
@@ -654,6 +658,7 @@ mod tests {
         let mut restored = window(dir.path())?;
         assert_eq!(restore(&mut restored)?, 1);
         assert_eq!(restored.split_layout, state.split_layout);
+        assert!(!restored.group_maximized);
         assert!(restored.right_pane_active);
         let mut json: serde_json::Value = serde_json::from_slice(&fs::read(&path)?)?;
         for invalid in [

@@ -3,6 +3,7 @@
 use std::path::PathBuf;
 
 use egui::Context;
+use vsr_core::command::editor_groups as group;
 use vsr_core::NotificationLevel;
 use vsr_lsp::client::Navigation;
 
@@ -229,6 +230,14 @@ pub fn execute_command(state: &mut VsrAppState, ctx: &Context, command_id: &str)
                 state.split_towards(!state.split_layout.stacked);
             }
         }
+        group::EXPAND
+        | group::TOGGLE_SIZES
+        | group::RESET
+        | group::MAXIMIZE
+        | group::LEFT
+        | group::RIGHT
+        | group::UP
+        | group::DOWN => state.arrange_groups(command_id),
         "workbench.action.focusFirstEditorGroup" | "workbench.action.focusSecondEditorGroup" => {
             ctx.memory_mut(|memory| memory.stop_text_input());
             state.focus_group(command_id == "workbench.action.focusSecondEditorGroup");

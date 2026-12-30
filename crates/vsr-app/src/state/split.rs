@@ -2,6 +2,7 @@
 //! The inactive tab stays in its physical pane as keyboard focus changes.
 
 use super::{TabContent, VsrAppState};
+use vsr_core::command::editor_groups as group;
 
 /// Physical layout is independent of which group currently owns the keyboard.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
@@ -49,6 +50,7 @@ impl VsrAppState {
 
     pub(crate) fn place_tab(&mut self, id: u64, right: bool) {
         let Some(peer) = self.tab_drop_peer(id, right) else { return };
+        self.group_maximized = false;
         self.find_bar.open = false;
         self.find_bar.request_focus = false;
         self.select_tab(id);
@@ -75,15 +77,55 @@ impl VsrAppState {
         }
         if self.split_editor {
             self.dragged_tab_id = None;
+            self.group_maximized = false;
             self.split_layout.stacked = stacked;
             self.request_repaint();
         }
+    }
+
+    /// With two groups there is exactly one neighbour, regardless of tab IDs.
+    pub(crate) fn group_move_command(&self) -> &'static str {
+        match (self.split_layout.stacked, self.right_pane_active) {
+            (false, false) => group::RIGHT,
+            (false, true) => group::LEFT,
+            (true, false) => group::DOWN,
+            (true, true) => group::UP,
+        }
+    }
+
+    pub(crate) fn arrange_groups(&mut self, id: &str) {
+        if self.split_tabs().is_none() {
+            return;
+        }
+        match id {
+            group::MAXIMIZE => self.group_maximized = !self.group_maximized,
+            group::RESET | group::EXPAND | group::TOGGLE_SIZES => {
+                // Use the same limits as dragging the divider. Rendering also
+                // enforces a minimum number of pixels for the smaller pane.
+                let expanded = if self.right_pane_active { 100 } else { 900 };
+                let reset = id == group::RESET
+                    || (id == group::TOGGLE_SIZES && self.split_layout.first == expanded);
+                self.split_layout.first = if reset { 500 } else { expanded };
+                self.group_maximized = false;
+            }
+            id if id == self.group_move_command() => {
+                // Move the size with the group. Keeping both tab IDs in their
+                // roles avoids a focus change and preserves editor history.
+                self.right_pane_active = !self.right_pane_active;
+                self.split_layout.first = 1000 - self.split_layout.first;
+            }
+            _ => return,
+        }
+        self.mru.cancel();
+        self.dragged_tab_id = None;
+        self.request_repaint();
     }
 
     pub(crate) fn join_editors(&mut self) {
         self.mru.cancel();
         self.dragged_tab_id = None;
         self.split_layout = Layout::default();
+        self.group_maximized = false;
         self.secondary_tab = None;
         self.right_pane_active = false;
         self.split_editor = false;
@@ -105,7 +147,7 @@ impl VsrAppState {
         }
     }
 
-    /// Return the visible tabs in screen order, independently of keyboard focus.
+    /// Return both groups in layout order, including a temporarily hidden peer.
     pub(crate) fn split_tabs(&self) -> Option<[u64; 2]> {
         if !self.split_editor {
             return None;

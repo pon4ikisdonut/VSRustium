@@ -7,6 +7,7 @@ use crate::state::{Overlay, VsrAppState};
 use crate::ui::editor_area;
 
 mod bracket;
+mod editor_groups;
 mod find_files;
 mod find_selection;
 mod folding;

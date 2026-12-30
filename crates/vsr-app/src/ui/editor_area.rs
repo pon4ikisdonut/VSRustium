@@ -106,7 +106,7 @@ fn tab_drop_preview(
     if released {
         state.dragged_tab_id = None;
     }
-    if !tab_drag_allowed(state, ui) || !ui.rect_contains_pointer(*source) {
+    if state.group_maximized || !tab_drag_allowed(state, ui) || !ui.rect_contains_pointer(*source) {
         return None;
     }
     let pos = ui.input(|i| i.pointer.interact_pos())?;
@@ -162,6 +162,7 @@ pub fn show(state: &mut VsrAppState, ui: &mut Ui) {
 
     if let Some(([first_id, second_id], [first, second])) = state
         .split_tabs()
+        .filter(|_| !state.group_maximized)
         .and_then(|tabs| groups::resize(state, ui, area).map(|rects| (tabs, rects)))
     {
         // Resolve focus before either editor consumes input. Switch only on press,
@@ -476,9 +477,15 @@ fn show_tab_bar(state: &mut VsrAppState, ui: &mut Ui, can_drag: bool) {
         action = Some(TabAction::Command("markdown.showPreviewToSide"));
     }
     if show_split {
-        let tip = if state.split_editor { "Join Editors" } else { "Split Editor Right (Ctrl+\\)" };
-        if tool(42.0, '\u{eb56}').on_hover_text(tip).clicked() {
-            action = Some(TabAction::Command("workbench.action.splitEditor"));
+        let (glyph, tip, id) = if state.group_maximized {
+            ('\u{eabb}', "Restore Editor Group Sizes", vsr_core::command::editor_groups::MAXIMIZE)
+        } else {
+            let tip =
+                if state.split_editor { "Join Editors" } else { "Split Editor Right (Ctrl+\\)" };
+            ('\u{eb56}', tip, "workbench.action.splitEditor")
+        };
+        if tool(42.0, glyph).on_hover_text(tip).clicked() {
+            action = Some(TabAction::Command(id));
         }
     }
     let more = tool(17.0, '\u{ea7c}').on_hover_text("More Actions...");

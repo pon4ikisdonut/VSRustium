@@ -137,7 +137,8 @@ pub(crate) fn prepare(state: &mut VsrAppState, ui: &Ui, area: Rect) -> (Rect, Op
     }
     // A stacked pair needs the width of one editor. Prefer a preview on
     // the right so both editors keep their usable height.
-    let (editor, preview) = layout(area, state.split_editor && !state.split_layout.stacked);
+    let columns = state.split_editor && !state.group_maximized && !state.split_layout.stacked;
+    let (editor, preview) = layout(area, columns);
     if !had_focus {
         side.focused = false;
     }

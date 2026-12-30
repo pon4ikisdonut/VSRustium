@@ -772,6 +772,8 @@ pub struct VsrAppState {
     pub secondary_tab: Option<u64>,
     pub split_editor: bool,
     pub(crate) split_layout: split::Layout,
+    /// Hide only the other view. The persisted split ratio stays untouched.
+    pub(crate) group_maximized: bool,
     /// A read-only view of an open tab, separate from editor groups and Hot Exit.
     pub(crate) markdown_side: Option<crate::preview::side::Side>,
     /// The second group is on the right, or below when stacked.
@@ -1016,6 +1018,7 @@ impl VsrAppState {
             secondary_tab: None,
             split_editor: false,
             split_layout: Default::default(),
+            group_maximized: false,
             markdown_side: None,
             right_pane_active: false,
             diff_side_by_side: false,

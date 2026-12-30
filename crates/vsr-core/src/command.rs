@@ -114,9 +114,32 @@ pub mod navigation_keys {
         if cfg!(target_os = "macos") { "Cmd+Shift+F12" } else { "Ctrl+Shift+F12" };
 }
 
+/// Layout actions shared by the palette, keyboard matcher and View menu.
+pub mod editor_groups {
+    pub const RESET: &str = "workbench.action.evenEditorWidths";
+    pub const EXPAND: &str = "workbench.action.minimizeOtherEditors";
+    pub const TOGGLE_SIZES: &str = "workbench.action.toggleEditorWidths";
+    pub const MAXIMIZE: &str = "workbench.action.toggleMaximizeEditorGroup";
+    pub const LEFT: &str = "workbench.action.moveActiveEditorGroupLeft";
+    pub const RIGHT: &str = "workbench.action.moveActiveEditorGroupRight";
+    pub const UP: &str = "workbench.action.moveActiveEditorGroupUp";
+    pub const DOWN: &str = "workbench.action.moveActiveEditorGroupDown";
+
+    #[must_use]
+    pub fn is_move(id: &str) -> bool {
+        matches!(id, LEFT | RIGHT | UP | DOWN)
+    }
+
+    #[must_use]
+    pub fn has_chord(id: &str) -> bool {
+        matches!(id, RESET | MAXIMIZE) || is_move(id)
+    }
+}
+
 /// Returns the built-in VS Code-compatible command registry.
 #[must_use]
 pub fn builtin_commands() -> Vec<CommandDescriptor> {
+    use editor_groups as group;
     vec![
         // File operations
         cmd!("workbench.action.openWorkspace", "Open Workspace from File...", Some("File"), None),
@@ -286,6 +309,14 @@ pub fn builtin_commands() -> Vec<CommandDescriptor> {
             Some("View"),
             Some(if cfg!(target_os = "macos") { "Cmd+Alt+0" } else { "Shift+Alt+0" })
         ),
+        cmd!(group::RESET, "Reset Editor Group Sizes", Some("View"), Some("Ctrl+K =")),
+        cmd!(group::EXPAND, "Expand Editor Group", Some("View"), None),
+        cmd!(group::TOGGLE_SIZES, "Toggle Editor Group Sizes", Some("View"), None),
+        cmd!(group::MAXIMIZE, "Toggle Maximize Editor Group", Some("View"), Some("Ctrl+K Ctrl+M")),
+        cmd!(group::LEFT, "Move Editor Group Left", Some("View"), Some("Ctrl+K Left")),
+        cmd!(group::RIGHT, "Move Editor Group Right", Some("View"), Some("Ctrl+K Right")),
+        cmd!(group::UP, "Move Editor Group Up", Some("View"), Some("Ctrl+K Up")),
+        cmd!(group::DOWN, "Move Editor Group Down", Some("View"), Some("Ctrl+K Down")),
         cmd!(
             "workbench.action.focusFirstEditorGroup",
             "Focus First Editor Group",

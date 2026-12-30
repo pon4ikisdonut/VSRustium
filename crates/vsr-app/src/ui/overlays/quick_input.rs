@@ -317,11 +317,16 @@ fn results<'a>(state: &VsrAppState, query: &'a str) -> Results<'a> {
             }
         }
         for cmd in builtin_commands() {
+            // Only the direction toward the peer can move a group in a pair.
+            let swap = vsr_core::command::editor_groups::is_move(cmd.id.as_str());
+            if swap && (!state.split_editor || cmd.id.as_str() != state.group_move_command()) {
+                continue;
+            }
             let label = cmd.label();
             let lower = label.to_lowercase();
             let score = if lower.starts_with(&needle) {
                 0
-            } else if lower.contains(&needle) {
+            } else if lower.contains(&needle) || (swap && "swap editor groups".contains(&needle)) {
                 1
             } else if cmd.id.as_str().to_lowercase().contains(&needle) {
                 2
@@ -331,6 +336,9 @@ fn results<'a>(state: &VsrAppState, query: &'a str) -> Results<'a> {
                 continue;
             };
             let mut item = Item::new(label, Action::Command(cmd.id.to_string()));
+            if swap {
+                item.detail = "Swap Editor Groups".into();
+            }
             item.keys = crate::keybindings::hint(
                 &state.keybindings,
                 cmd.id.as_str(),

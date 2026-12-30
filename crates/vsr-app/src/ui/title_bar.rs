@@ -5,7 +5,7 @@ use egui::{
     RichText, Sense, Stroke, StrokeKind, Ui, ViewportCommand,
 };
 
-use vsr_core::command::{navigation_keys, selection_keys};
+use vsr_core::command::{editor_groups as group, navigation_keys, selection_keys};
 
 use crate::actions::execute_command;
 use crate::app::zen;
@@ -189,6 +189,14 @@ const MENUS: &[(&str, Key, &[Item])] = &[
                     Command("Split Right", RIGHT, ""),
                     Command("Split Down", DOWN, ""),
                     Command("Toggle Editor Group Layout", TOGGLE_LAYOUT, LAYOUT_KEY),
+                    Separator,
+                    Command("Reset Editor Group Sizes", group::RESET, "Ctrl+K ="),
+                    Command("Expand Editor Group", group::EXPAND, ""),
+                    Command("Toggle Maximize Editor Group", group::MAXIMIZE, "Ctrl+K Ctrl+M"),
+                    Command("Move Editor Group Left", group::LEFT, "Ctrl+K Left"),
+                    Command("Move Editor Group Right", group::RIGHT, "Ctrl+K Right"),
+                    Command("Move Editor Group Up", group::UP, "Ctrl+K Up"),
+                    Command("Move Editor Group Down", group::DOWN, "Ctrl+K Down"),
                     Separator,
                     Command(
                         "Focus First Editor Group",
@@ -444,16 +452,20 @@ pub fn show(state: &mut VsrAppState, ui: &mut Ui) {
                 PANEL,
                 "Toggle Panel (Ctrl+J)",
             ),
-            (
-                89.0,
-                '\u{eb56}',
-                SPLIT,
-                if state.split_editor {
-                    "Join Editors (Ctrl+\\)"
-                } else {
-                    "Split Editor Right (Ctrl+\\)"
-                },
-            ),
+            if state.group_maximized {
+                (89.0, '\u{eabb}', group::MAXIMIZE, "Restore Editor Group Sizes")
+            } else {
+                (
+                    89.0,
+                    '\u{eb56}',
+                    SPLIT,
+                    if state.split_editor {
+                        "Join Editors (Ctrl+\\)"
+                    } else {
+                        "Split Editor Right (Ctrl+\\)"
+                    },
+                )
+            },
         ] {
             let enabled = command != SPLIT || !state.tabs.is_empty();
             if icon_button(
@@ -823,7 +835,17 @@ fn show_items(ui: &mut Ui, state: &VsrAppState, items: &[Item], pending: &mut Pe
                     | "workbench.action.focusSecondEditorGroup"
                     | RIGHT
                     | DOWN => !state.tabs.is_empty(),
-                    TOGGLE_LAYOUT | "workbench.action.joinAllGroups" => state.split_editor,
+                    id if group::is_move(id) => {
+                        if !state.split_editor || id != state.group_move_command() {
+                            continue;
+                        }
+                        true
+                    }
+                    group::RESET
+                    | group::EXPAND
+                    | group::MAXIMIZE
+                    | TOGGLE_LAYOUT
+                    | "workbench.action.joinAllGroups" => state.split_editor,
                     "workbench.action.files.saveAll" => state.has_dirty_tabs(),
                     "workbench.files.action.compareWithSaved" => {
                         crate::compare_saved::eligible(state).is_ok()
@@ -835,6 +857,7 @@ fn show_items(ui: &mut Ui, state: &VsrAppState, items: &[Item], pending: &mut Pe
                     PANEL => state.panel_visible,
                     RIGHT => state.split_editor && !state.split_layout.stacked,
                     DOWN => state.split_editor && state.split_layout.stacked,
+                    group::MAXIMIZE => state.group_maximized,
                     "workbench.action.toggleFullScreen" => state.full_screen,
                     "editor.action.toggleMinimap" => state.settings.editor_minimap_enabled,
                     "editor.action.toggleWordWrap" => {

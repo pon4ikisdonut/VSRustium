@@ -696,6 +696,49 @@ fn split_click_typing_and_save_follow_the_visible_file_on_each_side() -> anyhow:
 }
 
 #[test]
+fn editor_groups_maximized_hit_testing_and_toolbar_restore_follow_the_real_divider(
+) -> anyhow::Result<()> {
+    use vsr_core::command::editor_groups as group;
+    let dir = tempfile::tempdir()?;
+    let (ctx, mut state) = window(dir.path())?;
+    let first = state.new_untitled_tab();
+    state.split_towards(false);
+    let second = state.new_untitled_tab();
+    state.split_layout.first = 655;
+    execute_command(&mut state, &ctx, group::MAXIMIZE);
+    let narrow = render(&ctx, &mut state, 292., vec![]);
+    assert!(visible(&narrow, "\u{eabb}").is_some());
+    let wide = render(&ctx, &mut state, 1000., vec![]);
+    let restore = visible(&wide, "\u{eabb}").expect("restore action");
+    click(&ctx, &mut state, 560.);
+    assert_eq!(state.active_tab, Some(second));
+    let start = pos2(35., 24.);
+    let end = pos2(70., 200.);
+    frame(&ctx, &mut state, 1000., vec![Event::PointerMoved(start)]);
+    frame(&ctx, &mut state, 1000., vec![press(start, true)]);
+    frame(&ctx, &mut state, 1000., vec![Event::PointerMoved(end)]);
+    assert_eq!(state.dragged_tab_id, Some(first));
+    frame(&ctx, &mut state, 1000., vec![press(end, false)]);
+    assert!(state.group_maximized && state.dragged_tab_id.is_none());
+    assert_eq!(state.active_tab, Some(second));
+    frame(&ctx, &mut state, 1000., vec![Event::PointerMoved(restore)]);
+    for down in [true, false] {
+        frame(&ctx, &mut state, 1000., vec![press(restore, down)]);
+    }
+    assert!(!state.group_maximized);
+    assert_eq!(state.split_tabs(), Some([first, second]));
+    assert_eq!(state.split_layout.first, 655);
+    click(&ctx, &mut state, 560.);
+    assert_eq!(state.active_tab, Some(first));
+    execute_command(&mut state, &ctx, group::EXPAND);
+    click(&ctx, &mut state, 780.);
+    assert_eq!(state.active_tab, Some(first));
+    click(&ctx, &mut state, 920.);
+    assert_eq!(state.active_tab, Some(second));
+    Ok(())
+}
+
+#[test]
 fn split_mirror_routes_input_once_and_preserves_the_dirty_buffer_on_join() -> anyhow::Result<()> {
     let dir = tempfile::tempdir()?;
     let (ctx, mut state) = window(dir.path())?;
@@ -707,8 +750,15 @@ fn split_mirror_routes_input_once_and_preserves_the_dirty_buffer_on_join() -> an
     frame(&ctx, &mut state, 1000., vec![Event::Text("Ω".into())]);
     assert_eq!(state.split_tabs(), Some([id, id]));
     assert_eq!(state.active_doc().unwrap().buffer.text(), "Ω");
+    execute_command(&mut state, &ctx, vsr_core::command::editor_groups::LEFT);
+    assert!(!state.right_pane_active);
+    execute_command(&mut state, &ctx, vsr_core::command::editor_groups::MAXIMIZE);
+    assert!(state.group_maximized);
+    frame(&ctx, &mut state, 1000., vec![Event::Text("!".into())]);
     state.request_close_tab(id);
     assert!(!state.split_editor && !state.right_pane_active && state.secondary_tab.is_none());
+    assert!(!state.group_maximized);
+    assert_eq!(state.active_doc().unwrap().buffer.text(), "Ω!");
     assert_eq!(state.active_tab, Some(id));
     assert_eq!(state.overlay, Overlay::None);
     state.request_close_tab(id);

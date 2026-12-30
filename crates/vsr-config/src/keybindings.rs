@@ -174,7 +174,8 @@ impl KeybindingMatcher {
     /// Returns the default VS Code-compatible keybindings for VSRustium.
     #[must_use]
     pub fn with_defaults() -> Self {
-        use vsr_core::command::{navigation_keys, selection_keys};
+        use vsr_core::command::{editor_groups as group, navigation_keys, selection_keys};
+        let split = Some("editorTextFocus && multipleEditorGroups");
         let debug_stopped = Some("debugState == 'stopped' && !terminalFocus && !overlayVisible");
         let files_search = Some("!terminalFocus && !debugConsoleFocus && !overlayVisible");
         let switch_editor =
@@ -217,6 +218,12 @@ impl KeybindingMatcher {
                 "workbench.action.toggleEditorGroupLayout",
                 Some("editorTextFocus"),
             ),
+            ("ctrl+k =", group::RESET, split),
+            ("ctrl+k ctrl+m", group::MAXIMIZE, split),
+            ("ctrl+k left", group::LEFT, split),
+            ("ctrl+k right", group::RIGHT, split),
+            ("ctrl+k up", group::UP, split),
+            ("ctrl+k down", group::DOWN, split),
             ("ctrl+k ctrl+w", "workbench.action.closeAllEditors", Some("!terminalFocus")),
             ("ctrl+k u", "workbench.action.closeSavedEditors", Some("!terminalFocus")),
             ("ctrl+n", "workbench.action.files.newUntitledFile", None),

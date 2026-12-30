@@ -356,7 +356,9 @@ enum Dispatch {
 /// These defaults must not preempt longer user bindings. The menu and
 /// palette also consult this rule before advertising the shorter binding.
 pub(crate) fn prefers_longer_chord(command: &str) -> bool {
-    command == zen::TOGGLE || crate::ui::code_editor::commands::is_fold_chord(command)
+    command == zen::TOGGLE
+        || crate::ui::code_editor::commands::is_fold_chord(command)
+        || vsr_core::command::editor_groups::has_chord(command)
 }
 
 /// Finds an exact binding or an active prefix for the current chord candidates.
@@ -629,6 +631,7 @@ fn context_keys(state: &VsrAppState) -> ContextKeys {
         )
         .with_bool("parameterHintsVisible", state.signature_help.as_ref().is_some_and(|s| s.open))
         .with_bool("editorTextFocus", editor_focus)
+        .with_bool("multipleEditorGroups", state.split_editor)
         .with_bool("terminalFocus", terminal_focus)
         .with_bool(
             "terminalAltBuffer",
