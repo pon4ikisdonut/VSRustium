@@ -6,7 +6,13 @@ Use an absolute `VSRUSTIUM_USER_DATA_DIR` for isolated GUI and test runs on ever
 
 ## Release 0.2.4
 
-The [integration check](https://github.com/pon4ikisdonut/VSRustium/actions/runs/52675641442) passed on `7577a47` after merging the repository guidelines from main. This release includes the editor, debugging, task, extension, notebook, remote, profile and multi-root work described below. The [coverage estimate](docs/PARITY.md) remains 67.5%. Verify all twelve files with the [release audit](docs/update-signing.md) before publishing. Pin the Arch recipe to the final Debian artifact.
+The [integration check](https://github.com/pon4ikisdonut/VSRustium/actions/runs/52675641442) passed on `7577a47` after merging the repository guidelines from main. This release includes the editor, debugging, task, extension, notebook, remote, profile and multi-root work described below. The [coverage estimate](docs/PARITY.md) is 70% after promoting local multi-root workspaces to everyday use. Verify all twelve files with the [release audit](docs/update-signing.md) before publishing. Pin the Arch recipe to the final Debian artifact.
+
+### Artix verification on 2026-12-30
+
+The workspace suite passed 1,707 Rust tests with 3 ignored by default. Live opt-ins covered local Jupyter, debugpy, Python coverage, Node, GCC and Cargo. Git fixtures disable tag signing only for temporary test commands. The real repository keeps its signing preferences. The headless smoke run reported 10 themes, 183 commands and 9 LSP specifications.
+
+The isolated X11 desktop check covered BOM and CRLF preservation, Unicode paths, draft recovery after interruption, Quick Open, split editors, Save All, keybinding edits and Quit with Hot Exit enabled and disabled. In a separate saved two-root workspace, Quick Open plus Ctrl+Tab correctly routed saves to two files named main.txt. No live Docker or SSHFS session was used. See the checklist for the remaining workflow limits.
 
 ## Development after 0.2.3
 
@@ -409,7 +415,7 @@ The product is a native Rust workbench inspired by VS Code, designed for respons
 | Previous stable release | [v0.2.2](https://github.com/pon4ikisdonut/VSRustium/releases/tag/v0.2.2) at [782ed71](https://github.com/pon4ikisdonut/VSRustium/commit/782ed71fa2dfb808f517a4abb9e544d5af80a76e). The [tag workflow](https://github.com/pon4ikisdonut/VSRustium/actions/runs/52242293709) passed. All eight public downloads matched the GitHub asset digests. Both checksum files matched the payloads. The Windows ZIP and Linux executable passed clean-profile smoke tests. The Debian, pacman and AppImage packages contained that same Linux executable. These checks do not authenticate the publisher. |
 | Withheld tag | Keep [v0.2.0](https://github.com/pon4ikisdonut/VSRustium/tree/v0.2.0) at 718b766 for history only. A post-tag regression test caught an unreviewed cross-line replacement. No release was published for that tag. Version 0.2.1 limits replacements to the previewed rows and rechecks the file under the write lock. |
 | Development package | The [ee00fd4 snapshot](https://github.com/pon4ikisdonut/VSRustium/actions/runs/52190996215) passed ten CI jobs. Local runs passed 687 Windows GNU and 705 Linux tests. The Linux rerun used one test thread after four processes timed out during unrelated disk activity. The extracted Windows executable and Linux standalone file passed clean-profile smoke tests. The Linux AppImage, Debian and pacman packages contained the same executable. This artifact predates sibling exclusions, extension test adapters, split language servers, restored breakpoints and the Stashes view. Both this build and the public release report version 0.2.1. |
-| Release coverage | 0.2.3 and the current dev branch cover 67.5% of the [20 non-AI workflows](docs/PARITY.md), up 15 percentage points from 0.1.6. Seven are usable for everyday work and thirteen remain partial. Profiles and manual file sync are two of the partial workflows. |
+| Release coverage | 0.2.4 covers 70% of the [20 non-AI workflows](docs/PARITY.md), up 17.5 percentage points from 0.1.6. Eight are usable for everyday work and twelve remain partial. Profiles and manual file sync are two of the partial workflows. |
 | Workbench | [73a105b](https://github.com/pon4ikisdonut/VSRustium/commit/73a105b) uses exact replacement previews. [34ba449](https://github.com/pon4ikisdonut/VSRustium/commit/34ba449) routes keyboard and pointer input to the selected pane and projected row. [4b79207](https://github.com/pon4ikisdonut/VSRustium/commit/4b79207) prompts for untitled files on Save All. |
 | 0.2.1 CI | The [release commit](https://github.com/pon4ikisdonut/VSRustium/actions/runs/52178310614) and [annotated tag](https://github.com/pon4ikisdonut/VSRustium/actions/runs/52180616590) each passed all ten checks. Windows x64 MSVC and Linux x86_64 artifacts are built from the same revision. macOS runs source tests only. |
 | Local verification | Version 0.2.1 passed 568 tests on Windows GNU and 578 on Debian 12 under WSL2 with optional providers. Smoke checks found 10 themes, 9 language server specs, 105 Windows commands and 106 Linux commands in clean profiles. X11 checks covered two profiles, grouped editing, rapid input around Save and Quit, Quick Open and stale multi-root replacements. |
@@ -551,7 +557,7 @@ Paths below are relative to `crates/`. Start with `vsr-app/src/main.rs` for CLI 
 
 ### Workflow assessment
 
-The [20-workflow checklist](docs/PARITY.md) gives **67.5%** on `dev`, with 7 everyday and 13 partial workflows. The main snapshot at `8cc3c02` scored 62.5% and v0.1.6 scored 52.5%. Each of the four main additions, local profiles and manual file sync earned half a point. There is no integrated sync service. This score measures breadth only. Updater work, packaging, visual changes and speed have no separate weight.
+The [20-workflow checklist](docs/PARITY.md) gives **70%** in 0.2.4, with 8 everyday and 12 partial workflows. The main snapshot at `8cc3c02` scored 62.5% and v0.1.6 scored 52.5%. Each of the four main additions, local profiles and manual file sync earned half a point. There is no integrated sync service. This score measures breadth only. Updater work, packaging, visual changes and speed have no separate weight.
 
 ### Recent development on dev
 

@@ -87,18 +87,24 @@ Expect `VSRustium 0.2.4` and a line starting with `OK`. If you set `CARGO_TARGET
 
 The interface is drawn with Rust’s `egui` and `eframe`. The text editor uses a Ropey buffer and Tree-sitter syntax highlighting. Familiar shortcuts, JSONC configuration, local Git, terminals, language servers and debugging work today. Some language servers require their own runtimes.
 
-**Estimated non-AI workflow coverage is 67.5% in 0.2.4.** The [20-workflow checklist](docs/PARITY.md) gives one point for an everyday workflow, half a point for partial support and zero for a prototype or missing workflow. The total is 7 + 13 × 0.5 = 13.5 out of 20. The [main snapshot at 8cc3c02](https://github.com/pon4ikisdonut/VSRustium/tree/8cc3c0207b73d0568d621c034add1356ca54c346) scored 62.5% and release 0.1.6 scored 52.5%. The estimate measures breadth. It cannot predict extension compatibility, reliability or visual fidelity.
+**Estimated non-AI workflow coverage is 70% in 0.2.4.** The [20-workflow checklist](docs/PARITY.md) gives one point for an everyday workflow, half a point for partial support and zero for a prototype or missing workflow. The total is 8 + 12 × 0.5 = 14 out of 20. Version 0.2.3 scored 67.5%. The [main snapshot at 8cc3c02](https://github.com/pon4ikisdonut/VSRustium/tree/8cc3c0207b73d0568d621c034add1356ca54c346) scored 62.5% and release 0.1.6 scored 52.5%. The estimate measures breadth. It cannot predict extension compatibility, reliability or visual fidelity.
 
 | Status | Workflows |
 | --- | --- |
-| Usable for everyday work · 7 | Single-folder navigation, text editing, workspace search and replace, local Git operations, integrated terminals, theme switching, settings and shortcuts |
-| Partial · 13 | Language intelligence, debugging, build tasks, conflict resolution, extension execution, notebooks, remote editing, multi-root workspaces, Test Explorer, Marketplace installation, Dev Containers, profiles, manual settings sync |
+| Usable for everyday work · 8 | Single-folder navigation, local multi-root workspaces, text editing, workspace search and replace, local Git operations, integrated terminals, theme switching, settings and shortcuts |
+| Partial · 12 | Language intelligence, debugging, build tasks, conflict resolution, extension execution, notebooks, remote editing, Test Explorer, Marketplace installation, Dev Containers, profiles, manual settings sync |
+
+**Why the score changed.** In a saved local workspace, Quick Open distinguished two files named `main.txt` by their folder names. Switching with Ctrl+Tab and saving changed only the intended file. Folder-specific settings, search, repository selection, reordering and Save As also passed regression checks. Roots must be local and non-overlapping. Renaming a folder label does not rewrite task variables.
 
 Profiles, selective settings sync, and a limited extension test adapter API are included in 0.2.4. Cloud sync, remote extension execution, arbitrary editor groups and webviews remain missing. See the [roadmap](TODO.md) for acceptance criteria.
 
 ### New in 0.2.4
 
 The [full changelog](CHANGELOG.md) covers the changes since 0.2.3. Use the commit in the Actions artifact name to distinguish development snapshots from the published release.
+
+#### Complete a word
+
+With an approved language server, press **Ctrl+Space**. Plain-text suggestions matching the typed prefix appear first, then follow the server’s sort order. An exact prefix is inserted only once. Replies for an older document revision or cursor position are discarded. Complex completion edits and automatic imports remain limited.
 
 #### Choose a recent project
 

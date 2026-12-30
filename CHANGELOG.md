@@ -10,10 +10,11 @@
 
 ### Project readiness
 
-The [20-workflow estimate](docs/PARITY.md) remains **67.5%**. The changes below expand existing workflows. Two editor groups, a local extension host and manual update installation are still limits.
+The [20-workflow estimate](docs/PARITY.md) rises from 67.5% to **70%**. Eight workflows qualify for everyday use and twelve remain partial. Local multi-root workspaces gained half a point after testing same-name files, folder settings, repository isolation and workspace saves. Two editor groups, a local extension host and manual update installation are still limits.
 
 ### Added
 
+- Prioritize plain-text IntelliSense matches before limiting the popup to 40 suggestions. Respect server sort keys, preserve typed Unicode prefixes and ignore stale replies.
 - Compare two compatible runs in Test Explorer. Filter changed outcomes and see which cases started failing or recovered.
 - Choose one workspace folder in Quick Open, then open a file by name and location. The folder picker also works without an active file.
 - Browse local declarations in Outline with language servers off. Unsaved method names and nested functions update as you edit.
