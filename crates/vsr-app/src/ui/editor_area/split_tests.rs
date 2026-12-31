@@ -301,7 +301,7 @@ fn drag_first_tab(ctx: &Context, state: &mut VsrAppState, to: Pos2) -> Option<Re
     let output = ctx.run(input, |ctx| {
         egui::CentralPanel::default().show(ctx, |ui| {
             area = ui.available_rect_before_wrap();
-            area.min.y += 35.;
+            area.min.y += TAB_BAR_HEIGHT;
             show(state, ui);
         });
     });

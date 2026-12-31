@@ -34,6 +34,7 @@ pub const MAX_TAB_WIDTH: f32 = 240.0;
 const TAB_TITLE_CHAR_WIDTH: f32 = 7.4;
 /// Horizontal chrome around a tab title (badge, padding, close button).
 const TAB_TITLE_CHROME_WIDTH: f32 = 54.0;
+const TAB_BAR_HEIGHT: f32 = 32.0;
 
 /// Fit-to-content width of a single editor tab title, clamped to
 /// [`MIN_TAB_WIDTH`]..=[`MAX_TAB_WIDTH`].
@@ -272,7 +273,7 @@ fn tab_menu(ui: &mut Ui, state: &VsrAppState, tab: &EditorTab, action: &mut Opti
 
 fn show_tab_bar(state: &mut VsrAppState, ui: &mut Ui, can_drag: bool) {
     let p = &state.palette;
-    let bar = strip(ui, 35.0);
+    let bar = strip(ui, TAB_BAR_HEIGHT);
     let mut action = None;
     let painter = ui.painter_at(bar);
     painter.rect_filled(bar, 0, p.tab_bar_bg);

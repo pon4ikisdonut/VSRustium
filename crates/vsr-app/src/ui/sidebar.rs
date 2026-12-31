@@ -46,13 +46,6 @@ fn header_bar(
     actions: impl FnOnce(&mut Ui),
 ) {
     let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 35.0), Sense::hover());
-    ui.painter().text(
-        rect.left_center() + vec2(20.0, 0.0),
-        egui::Align2::LEFT_CENTER,
-        title,
-        egui::FontId::proportional(11.0),
-        p.side_bar_fg,
-    );
     let mut bar = ui.new_child(
         egui::UiBuilder::new()
             .id_salt(title)
@@ -61,6 +54,22 @@ fn header_bar(
     );
     bar.spacing_mut().item_spacing.x = 0.0;
     actions(&mut bar);
+    let remaining = bar.available_rect_before_wrap().right() - rect.left() - 16.0;
+    if remaining > 0.0 {
+        let mut job = egui::text::LayoutJob::simple_singleline(
+            title.into(),
+            crate::fonts::ui_bold(ui, 12.5),
+            p.side_bar_fg,
+        );
+        job.wrap.max_width = remaining;
+        job.wrap.max_rows = 1;
+        let label = ui.painter().layout_job(job);
+        ui.painter().galley(
+            rect.left_center() + vec2(12., -label.size().y * 0.5),
+            label,
+            p.side_bar_fg,
+        );
+    }
 }
 
 const ROW: f32 = 22.0;
@@ -128,7 +137,7 @@ fn section_header(
     );
     text.add(
         egui::Label::new(
-            RichText::new(title).font(crate::fonts::ui_bold(ui, 11.0)).color(p.side_bar_fg),
+            RichText::new(title).font(crate::fonts::ui_bold(ui, 12.0)).color(p.side_bar_fg),
         )
         .truncate()
         .sense(Sense::hover())
@@ -175,7 +184,7 @@ fn show_explorer(state: &mut VsrAppState, ui: &mut Ui) {
     let id = explorer_id(state);
     let mut view = ui.data_mut(|d| d.remove_temp::<ExplorerView>(id)).unwrap_or_default();
     ui.spacing_mut().item_spacing.y = 0.0;
-    header_bar(ui, &p, "EXPLORER", |ui| {
+    header_bar(ui, &p, "Explorer", |ui| {
         let more = explorer_button(ui, &p, '\u{ea7c}', "Views and More Actions…");
         let popup = more.id.with("views");
         if more.clicked() {
@@ -208,13 +217,13 @@ fn show_explorer(state: &mut VsrAppState, ui: &mut Ui) {
 
     let root = state.workspace_root.clone();
     let mut title = if let Some(file) = &state.workspace_file {
-        file.file_stem().unwrap_or_default().to_string_lossy().to_uppercase()
+        file.file_stem().unwrap_or_default().to_string_lossy().into_owned()
     } else if state.folders.len() > 1 {
-        "UNTITLED (WORKSPACE)".into()
+        "Untitled (Workspace)".into()
     } else {
         root.as_deref()
-            .map(|dir| dir.file_name().unwrap_or(dir.as_os_str()).to_string_lossy().to_uppercase())
-            .unwrap_or_else(|| "NO FOLDER OPENED".into())
+            .map(|dir| dir.file_name().unwrap_or(dir.as_os_str()).to_string_lossy().into_owned())
+            .unwrap_or_else(|| "No Folder Opened".into())
     };
     if state.workspace_folders_changed() {
         title.push_str(" •");
@@ -232,7 +241,14 @@ fn show_explorer(state: &mut VsrAppState, ui: &mut Ui) {
     } else {
         0.0
     };
-    let (rect, clicked) = section_header(ui, &p, &title, !view.collapsed, tool_width, false);
+    let (rect, clicked) = section_header(
+        ui,
+        &p,
+        &crate::ui::review::text(&title),
+        !view.collapsed,
+        tool_width,
+        false,
+    );
     if clicked {
         view.collapsed = !view.collapsed;
     }
@@ -330,7 +346,7 @@ fn show_explorer(state: &mut VsrAppState, ui: &mut Ui) {
         }
     }
     if !view.hide_outline {
-        if section_header(ui, &p, "OUTLINE", view.outline, 0.0, true).1 {
+        if section_header(ui, &p, "Outline", view.outline, 0.0, true).1 {
             view.outline = !view.outline;
             ui.ctx().request_discard("Resize Explorer outline");
         }
@@ -339,7 +355,7 @@ fn show_explorer(state: &mut VsrAppState, ui: &mut Ui) {
         }
     }
     if !view.hide_timeline {
-        if section_header(ui, &p, "TIMELINE", view.timeline, 0.0, true).1 {
+        if section_header(ui, &p, "Timeline", view.timeline, 0.0, true).1 {
             view.timeline = !view.timeline;
             ui.ctx().request_discard("Resize Explorer timeline");
         }

@@ -139,7 +139,7 @@ pub(super) fn show_search(state: &mut VsrAppState, ui: &mut Ui) {
     if search.replace_apply_running || modal {
         ui.disable();
     }
-    header_bar(ui, &p, "SEARCH", |ui| {
+    header_bar(ui, &p, "Search", |ui| {
         let more = explorer_button(ui, &p, '\u{ea7c}', "More Actions…");
         controls::popup(ui, &more, |ui| {
             if ui.selectable_label(search.show_replace, "Replace in Files").clicked() {

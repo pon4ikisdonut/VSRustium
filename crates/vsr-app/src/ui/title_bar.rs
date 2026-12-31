@@ -410,20 +410,20 @@ pub fn show(state: &mut VsrAppState, ui: &mut Ui) {
     let mut menus = egui::menu::BarState::load(&ctx, ui.id());
     let layout_width = if bar.width() >= 525.0 { 108.0 } else { 30.0 };
     right -= layout_width;
-    let menu_room = (right - left - NAV_WIDTH - MIN_CENTER_WIDTH - 16.0).max(38.0);
+    // Reserve the command center and navigation as a unit. Less frequently
+    // used menus stay available under More and through their Alt shortcuts.
+    let target = (bar.width() * 0.38 + 2.0).clamp(MIN_CENTER_WIDTH, 602.0);
+    let center_x = bar.center().x + 26.0;
+    let menu_room = (center_x - 0.5 * target - left - NAV_WIDTH - 8.0)
+        .min(right - left - NAV_WIDTH - MIN_CENTER_WIDTH - 16.0)
+        .max(38.0);
     left += menu_bar(ui, state, &mut menus, pos2(left, bar.center().y), menu_room, &mut pending);
 
     let start = left + NAV_WIDTH + 8.0;
     let end = right - 8.0;
-    // Keep the search field centered until the two sides can no longer fit
-    // symmetrically. Compact windows can then use the full remaining space.
-    let half_room = (bar.center().x - start).min(end - bar.center().x);
-    let width = (bar.width() * 0.38 + 2.0)
-        .min(602.0)
-        .min((2.0 * half_room).max(MIN_CENTER_WIDTH))
-        .min(end - start);
+    let width = target.min(end - start);
     if width >= 32.0 {
-        let x = (bar.center().x - width / 2.0).clamp(start, end - width).round();
+        let x = (center_x - width / 2.0).clamp(start, (end - width).max(start)).round();
         let center = Rect::from_min_size(pos2(x, bar.center().y - 12.0), vec2(width.round(), 24.0));
         if command_center(ui, state, center) {
             pending = Some("workbench.action.quickOpen");
@@ -635,14 +635,23 @@ fn command_center(ui: &Ui, state: &VsrAppState, rect: Rect) -> bool {
         FontId::proportional(MENU_FONT),
         p.title_bar_fg,
     );
-    job.wrap.max_width = (rect.width() - 36.0).max(0.0);
+    job.wrap.max_width = (rect.width() - 16.0).max(0.0);
     job.wrap.max_rows = 1;
     let label = painter.layout_job(job);
-    let text_width = if rect.width() >= 56.0 { label.size().x + 6.0 } else { 0.0 };
-    let icon = rect.center() - vec2(text_width / 2.0, 0.0);
-    icons::codicon(&painter, icon, '\u{ea6d}', 14.0, p.title_bar_fg.gamma_multiply(0.8));
-    if text_width > 0.0 {
-        painter.galley(icon + vec2(13.0, -label.size().y / 2.0), label, p.title_bar_fg);
+    if rect.width() >= 56.0 {
+        painter.galley(
+            rect.left_center() + vec2(8.0, -label.size().y / 2.0),
+            label,
+            p.title_bar_fg,
+        );
+    } else {
+        icons::codicon(
+            &painter,
+            rect.center(),
+            '\u{ea6d}',
+            14.0,
+            p.title_bar_fg.gamma_multiply(0.8),
+        );
     }
     button.on_hover_text("Search files by name (Ctrl+P)").clicked()
 }
@@ -1070,6 +1079,54 @@ mod tests {
             assert_eq!(state.active_tab, Some(second));
             assert_eq!(frame(&ctx, &mut state, width, vec![alt(Key::R)]), Some("Run"));
         }
+    }
+
+    #[test]
+    fn command_center_reserves_navigation_and_opens_quick_input_from_its_far_edge() {
+        let (ctx, mut state) = setup();
+        let paint = |state: &mut VsrAppState, events| {
+            let input = RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1360., 690.))),
+                events,
+                ..Default::default()
+            };
+            ctx.run(input, |ctx| {
+                egui::TopBottomPanel::top("title")
+                    .exact_height(HEIGHT)
+                    .frame(egui::Frame::NONE)
+                    .show(ctx, |ui| show(state, ui));
+            })
+        };
+        let frame = paint(&mut state, vec![]);
+        let field = frame
+            .shapes
+            .iter()
+            .find_map(|s| match &s.shape {
+                egui::Shape::Rect(r)
+                    if r.fill == state.palette.command_center_bg && r.rect.height() == 24. =>
+                {
+                    Some(r.rect)
+                }
+                _ => None,
+            })
+            .expect("visible command center");
+        assert!(field.width() >= 510. && field.right() < 1000.);
+        let at = field.right_center() - vec2(10., 0.);
+        for pressed in [true, false] {
+            let _ = paint(
+                &mut state,
+                vec![
+                    Event::PointerMoved(at),
+                    Event::PointerButton {
+                        pos: at,
+                        button: PointerButton::Primary,
+                        pressed,
+                        modifiers: Modifiers::NONE,
+                    },
+                ],
+            );
+        }
+        assert!(matches!(state.overlay, Overlay::QuickOpen));
     }
 
     #[test]

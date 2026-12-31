@@ -27,7 +27,7 @@ pub(super) fn show_source_control(state: &mut VsrAppState, ui: &mut Ui) {
     let id = ui.id().with(("scm", &state.git.current.root));
     let mut view = ui.data_mut(|d| d.remove_temp::<SourceView>(id)).unwrap_or_default();
     ui.spacing_mut().item_spacing.y = 0.0;
-    header_bar(ui, &p, "SOURCE CONTROL", |ui| {
+    header_bar(ui, &p, "Source Control", |ui| {
         if state.git.current.root.is_some() {
             let more = explorer_button(ui, &p, '\u{ea7c}', "Views and More Actions…");
             controls::popup(ui, &more, |ui| {

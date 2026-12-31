@@ -21,7 +21,7 @@ pub(super) fn show_extensions(state: &mut VsrAppState, ui: &mut Ui) {
     ui.spacing_mut().item_spacing.y = 0.0;
     let mut refresh = false;
     let mut focus = false;
-    header_bar(ui, &p, "EXTENSIONS", |ui| {
+    header_bar(ui, &p, "Extensions", |ui| {
         let more = explorer_button(ui, &p, '\u{ea7c}', "More Actions…");
         controls::popup(ui, &more, |ui| {
             if ui

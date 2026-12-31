@@ -844,7 +844,11 @@ impl eframe::App for VsrApp {
         // Resizable Primary Side Bar
         if self.state.sidebar_visible {
             egui::SidePanel::left("vsr_primary_sidebar")
-                .default_width(self.state.sidebar_width)
+                // Constrain the initial size only. A manual resize still owns
+                // the panel on subsequent frames, including a split layout.
+                .default_width(
+                    self.state.sidebar_width.min((ctx.screen_rect().width() * 0.28).max(170.0)),
+                )
                 .width_range(170.0..=520.0)
                 .resizable(true)
                 .frame(egui::Frame::NONE)

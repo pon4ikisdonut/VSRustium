@@ -185,7 +185,7 @@ fn split_drop_predicts_moving_markdown_preview_and_refuses_a_hidden_group() -> a
         let output = ctx.run(input, |ctx| {
             egui::CentralPanel::default().show(ctx, |ui| {
                 area = ui.available_rect_before_wrap();
-                area.min.y += 35.;
+                area.min.y += TAB_BAR_HEIGHT;
                 show(state, ui);
             });
         });

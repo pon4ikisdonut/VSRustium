@@ -17,7 +17,7 @@ use crate::ui::review::text as review_text;
 pub(super) fn show_debug(state: &mut VsrAppState, ui: &mut Ui) {
     let p = state.palette.clone();
     ui.spacing_mut().item_spacing.y = 0.0;
-    header_bar(ui, &p, "RUN AND DEBUG", |ui| {
+    header_bar(ui, &p, "Run and Debug", |ui| {
         if explorer_button(ui, &p, '\u{eb9b}', "Open Debug Console").clicked() {
             state.panel_visible = true;
             state.active_panel_tab = PanelTab::DebugConsole;

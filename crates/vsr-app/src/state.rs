@@ -1039,7 +1039,7 @@ impl VsrAppState {
             conflict_states: HashMap::new(),
 
             sidebar_visible: true,
-            sidebar_width: 260.0,
+            sidebar_width: 300.0,
             active_view: ActivityView::Explorer,
             activity_bar: activity_bar::Layout::default(),
             panel_visible: false,
