@@ -1,9 +1,11 @@
 //! Shared Quick Input field. The editable prefix selects the provider.
 use std::path::PathBuf;
 
+#[cfg(test)]
+use egui::Rect;
 use egui::{
-    pos2, vec2, Align, Color32, Context, FontId, Id, Key, Modifiers, Rect, ScrollArea, Sense,
-    Stroke, StrokeKind,
+    pos2, vec2, Align, Color32, Context, FontId, Id, Key, Modifiers, ScrollArea, Sense, Stroke,
+    StrokeKind,
 };
 use vsr_core::{builtin_commands, NotificationLevel, Position};
 

@@ -205,6 +205,27 @@ pub(super) const SETTINGS: &[Setting] = &[
         Number,
         false,
     ),
+    item(
+        crate::folder_settings::MINIMAP_SLIDER,
+        "Editor › Minimap: Show Slider",
+        "Highlight the visible lines on the minimap at all times or only when the pointer is over it.",
+        Choice(&["mouseover", "always"]),
+        false,
+    ),
+    item(
+        crate::folder_settings::SCROLL_VERTICAL,
+        "Editor › Scrollbar: Vertical",
+        "Show the vertical scrollbar automatically, keep it visible or hide it. Overview markers stay visible.",
+        Choice(&["auto", "visible", "hidden"]),
+        false,
+    ),
+    item(
+        crate::folder_settings::SCROLL_HORIZONTAL,
+        "Editor › Scrollbar: Horizontal",
+        "Show the horizontal scrollbar automatically, keep it visible or hide it when lines extend past the editor.",
+        Choice(&["auto", "visible", "hidden"]),
+        false,
+    ),
     item("editor.formatOnSave", "Editor: Format On Save", "Format a file on save.", Check, true),
     item(
         crate::folder_settings::INLAY_HINTS,
@@ -331,7 +352,10 @@ mod tests {
         assert_eq!(count("font size", 4), 1);
         assert_eq!(count("@modified font", 0), 1);
         assert_eq!(count("@id:editor.minimap.scale", 0), 1);
-        assert_eq!(count("minimap", 1), 3);
+        assert_eq!(count("minimap", 1), 4);
+        assert_eq!(count("@id:editor.minimap.showSlider", 1), 1);
+        assert_eq!(count("@id:editor.scrollbar.vertical", 1), 1);
+        assert_eq!(count("@id:editor.scrollbar.horizontal", 1), 1);
         assert_eq!(count("minimap", 3), 0);
         assert_eq!(count("@id:workbench.localHistory.enabled", 2), 1);
         assert_eq!(count("@id:workbench.editor.labelFormat", 2), 1);

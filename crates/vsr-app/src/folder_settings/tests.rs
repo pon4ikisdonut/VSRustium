@@ -1,6 +1,46 @@
 use super::*;
 
 #[test]
+fn scrollbar_modes_follow_the_document_folder_and_retain_safe_defaults() -> Result<()> {
+    use serde_json::json;
+    let mut base = Settings::default();
+    let defaults = Options::resolve(&base, None);
+    assert_eq!(defaults.horizontal_scrollbar, Scrollbar::Auto);
+    assert_eq!(defaults.vertical_scrollbar, Scrollbar::Auto);
+    assert!(!defaults.minimap_slider_always);
+    Scope::SavedWorkspace.apply(
+        &mut base,
+        json!({
+            "editor.scrollbar.vertical": "visible",
+            "editor.scrollbar.horizontal": "hidden",
+            "editor.minimap.showSlider": "always"
+        }),
+    )?;
+    let patch = Scope::Folder.patch(json!({
+        "editor.scrollbar.vertical": "auto",
+        "editor.scrollbar.horizontal": "visible",
+        "editor.minimap.showSlider": "mouseover",
+        "editor.scrollbar.other": "hidden"
+    }))?;
+    assert!(!patch.extra.contains_key("editor.scrollbar.other"));
+    let local = Options::resolve(&base, Some(&patch));
+    assert_eq!(local.vertical_scrollbar, Scrollbar::Auto);
+    assert_eq!(local.horizontal_scrollbar, Scrollbar::Visible);
+    assert!(!local.minimap_slider_always);
+    let unsupported = Scope::Folder.patch(json!({
+        "editor.scrollbar.vertical": false, "editor.scrollbar.horizontal": "none",
+        "editor.minimap.showSlider": "off"
+    }))?;
+    for patch in [None, Some(&unsupported)] {
+        let inherited = Options::resolve(&base, patch);
+        assert_eq!(inherited.vertical_scrollbar, Scrollbar::Visible);
+        assert_eq!(inherited.horizontal_scrollbar, Scrollbar::Hidden);
+        assert!(inherited.minimap_slider_always);
+    }
+    Ok(())
+}
+
+#[test]
 fn inlay_settings_accept_on_off_and_boolean_overrides() {
     use serde_json::json;
     assert!(inlay_setting(None, true));

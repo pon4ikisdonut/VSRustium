@@ -4,7 +4,9 @@ mod document;
 pub(crate) mod drafts;
 pub(crate) mod sync;
 
-use crate::folder_settings::{Scope, INLAY_HINTS, SEMANTIC};
+use crate::folder_settings::{
+    Scope, INLAY_HINTS, MINIMAP_SLIDER, SCROLL_HORIZONTAL, SCROLL_VERTICAL, SEMANTIC,
+};
 use egui::{vec2, Align, Align2, FontId, Layout, Rect, RichText, ScrollArea, Sense, Stroke, Ui};
 use serde_json::Value;
 use std::collections::HashMap;
@@ -732,9 +734,17 @@ fn control(
             let selected = if matches!(s.kind, Kind::IconTheme) {
                 icon_theme.map_or("Seti (unknown theme)", FileIconTheme::label)
             } else if s.key == "workbench.editor.labelFormat" {
-                match value.as_str() {
-                    Some(mode @ ("short" | "medium" | "long")) => mode,
-                    _ => "default",
+                value
+                    .as_str()
+                    .filter(|&v| matches!(v, "short" | "medium" | "long"))
+                    .unwrap_or("default")
+            } else if matches!(s.key, SCROLL_VERTICAL | SCROLL_HORIZONTAL) {
+                value.as_str().filter(|&v| matches!(v, "visible" | "hidden")).unwrap_or("auto")
+            } else if s.key == MINIMAP_SLIDER {
+                if value.as_str() == Some("always") {
+                    "always"
+                } else {
+                    "mouseover"
                 }
             } else if s.key == SEMANTIC {
                 match value.as_bool() {

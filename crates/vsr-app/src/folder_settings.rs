@@ -41,6 +41,9 @@ const MAX_FOLDER_BYTES: u64 = 1024 * 1024;
 const MAX_PROJECT_BYTES: u64 = 4 * MAX_FOLDER_BYTES;
 pub(crate) const SEMANTIC: &str = "editor.semanticHighlighting.enabled";
 pub(crate) const INLAY_HINTS: &str = "editor.inlayHints.enabled";
+pub(crate) const SCROLL_VERTICAL: &str = "editor.scrollbar.vertical";
+pub(crate) const SCROLL_HORIZONTAL: &str = "editor.scrollbar.horizontal";
+pub(crate) const MINIMAP_SLIDER: &str = "editor.minimap.showSlider";
 
 #[cfg(test)]
 mod tests;
@@ -91,6 +94,9 @@ impl Scope {
                     | "editor.stickyScroll.enabled"
                     | "editor.minimap.maxColumn"
                     | "editor.minimap.scale"
+                    | MINIMAP_SLIDER
+                    | SCROLL_VERTICAL
+                    | SCROLL_HORIZONTAL
                     | "editor.renderWhitespace"
                     | "editor.cursorBlinking"
                     | "editor.bracketPairColorization.enabled"
@@ -186,6 +192,25 @@ pub(crate) fn validate_folder_size(text: &str) -> Result<()> {
     Ok(())
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum Scrollbar {
+    #[default]
+    Auto,
+    Visible,
+    Hidden,
+}
+
+impl Scrollbar {
+    fn parse(value: Option<&Value>) -> Option<Self> {
+        match value?.as_str()? {
+            "auto" => Some(Self::Auto),
+            "visible" => Some(Self::Visible),
+            "hidden" => Some(Self::Hidden),
+            _ => None,
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Options {
     pub editor_font_size: f32,
@@ -196,6 +221,9 @@ pub(crate) struct Options {
     pub editor_sticky_scroll_enabled: bool,
     pub editor_minimap_max_column: usize,
     pub editor_minimap_scale: u8,
+    pub minimap_slider_always: bool,
+    pub vertical_scrollbar: Scrollbar,
+    pub horizontal_scrollbar: Scrollbar,
     pub editor_render_whitespace: RenderWhitespace,
     pub editor_cursor_blinking: CursorBlinking,
     pub editor_bracket_pair_colorization_enabled: bool,
@@ -226,6 +254,21 @@ fn semantic_setting(value: Option<&Value>, inherited: Option<bool>) -> Option<bo
 
 impl Options {
     pub(crate) fn resolve(base: &Settings, patch: Option<&SettingsPatch>) -> Self {
+        let scrollbar = |key: &str| {
+            Scrollbar::parse(patch.and_then(|p| p.extra.get(key)))
+                .or_else(|| Scrollbar::parse(base.extra.get(key)))
+                .unwrap_or_default()
+        };
+        let minimap_slider_always =
+            [patch.and_then(|p| p.extra.get(MINIMAP_SLIDER)), base.extra.get(MINIMAP_SLIDER)]
+                .into_iter()
+                .flatten()
+                .find_map(|value| match value.as_str()? {
+                    "always" => Some(true),
+                    "mouseover" => Some(false),
+                    _ => None,
+                })
+                .unwrap_or(false);
         // Keep inheritance live when a command changes zoom, wrap or the minimap.
         // Select scalar fields directly without cloning all settings on each frame.
         macro_rules! field {
@@ -242,6 +285,9 @@ impl Options {
             editor_sticky_scroll_enabled: field!(editor_sticky_scroll_enabled),
             editor_minimap_max_column: field!(editor_minimap_max_column),
             editor_minimap_scale: field!(editor_minimap_scale),
+            minimap_slider_always,
+            vertical_scrollbar: scrollbar(SCROLL_VERTICAL),
+            horizontal_scrollbar: scrollbar(SCROLL_HORIZONTAL),
             editor_render_whitespace: field!(editor_render_whitespace),
             editor_cursor_blinking: field!(editor_cursor_blinking),
             editor_bracket_pair_colorization_enabled: field!(

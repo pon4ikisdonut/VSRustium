@@ -4,10 +4,71 @@ use vsr_editor::{EditorDocument, FindIndex, GitDiffMarker};
 use vsr_syntax::{lex_highlight_range, HighlightSpan};
 
 use super::{cached, token_color, Highlights, MINIMAP_H_PADDING};
+use crate::folder_settings::Scrollbar;
 use crate::theme::ThemePalette;
 
 const VERTICAL: f32 = 14.0;
 pub(super) const HORIZONTAL: f32 = 12.0;
+
+// Keep one timer per pane. The outline, diagnostics and minimap remain usable
+// even while the two thumbs are transparent or explicitly hidden.
+#[derive(Clone, Copy)]
+struct ScrollSample {
+    doc: vsr_core::DocumentId,
+    line: usize,
+    x: f32,
+    until: f64,
+}
+
+fn auto_opacity(ui: &Ui, id: Id, doc: &EditorDocument, bounds: Rect) -> f32 {
+    let (now, focused) = ui.input(|input| (input.time, input.focused));
+    let slot = id.with("scroll-sample");
+    let mut sample = ScrollSample {
+        doc: doc.id,
+        line: doc.scroll.first_visible_line,
+        x: doc.scroll.offset_x,
+        until: f64::NEG_INFINITY,
+    };
+    ui.data_mut(|data| {
+        if let Some(old) = data.get_temp::<ScrollSample>(slot).filter(|old| old.doc == sample.doc) {
+            sample.until =
+                if old.line != sample.line || old.x != sample.x { now + 0.5 } else { old.until };
+        }
+        data.insert_temp(slot, sample);
+    });
+    let over = ui.rect_contains_pointer(bounds)
+        || ["vertical", "horizontal", "map"]
+            .into_iter()
+            .any(|part| ui.ctx().is_being_dragged(id.with(part)));
+    if focused && !over && now < sample.until {
+        ui.ctx().request_repaint_after_secs((sample.until - now) as f32);
+    }
+    let show = focused && (over || now < sample.until);
+    if ui.style().animation_time <= 0.0 {
+        return if show { 1.0 } else { 0.0 };
+    }
+    ui.ctx().animate_bool_with_time(id.with("scroll-reveal"), show, if show { 0.1 } else { 0.8 })
+}
+
+fn paint_thumb(
+    painter: &Painter,
+    rect: Rect,
+    response: &egui::Response,
+    palette: &ThemePalette,
+    mode: Scrollbar,
+    opacity: f32,
+) {
+    let color = if response.hovered() || response.dragged() {
+        palette.scrollbar_slider_hover_bg
+    } else if mode == Scrollbar::Auto {
+        palette.scrollbar_slider_bg.gamma_multiply(opacity)
+    } else {
+        palette.scrollbar_slider_bg
+    };
+    if color.a() > 0 {
+        painter.rect_filled(rect, 0., color);
+    }
+}
 
 pub(super) struct Layout {
     pub editor: Rect,
@@ -348,7 +409,7 @@ pub(super) fn paint(
             semantic,
         );
         let resp = ui.interact(map, id.with("map"), Sense::click_and_drag());
-        if resp.hovered() || resp.dragged() {
+        if settings.minimap_slider_always || resp.hovered() || resp.dragged() {
             let lens = Rect::from_min_size(
                 pos2(map.left(), axis.pos(first)),
                 vec2(map.width(), axis.thumb),
@@ -365,19 +426,21 @@ pub(super) fn paint(
         0.,
         p.border,
     );
-    if max > 0.0 {
+    let opacity = if settings.vertical_scrollbar == Scrollbar::Auto
+        || settings.horizontal_scrollbar == Scrollbar::Auto
+    {
+        auto_opacity(ui, id, doc, Rect::from_min_max(editor.min, ruler.max))
+    } else {
+        1.0
+    };
+    if max > 0.0 && settings.vertical_scrollbar != Scrollbar::Hidden {
         let axis = Axis::new(ruler.top(), ruler.height(), page, max, 20.0);
         let resp = ui.interact(ruler, id.with("vertical"), Sense::click_and_drag());
         let thumb = Rect::from_min_size(
             pos2(ruler.left(), axis.pos(first)),
             vec2(ruler.width(), axis.thumb),
         );
-        let col = if resp.hovered() || resp.dragged() {
-            p.scrollbar_slider_hover_bg
-        } else {
-            p.scrollbar_slider_bg
-        };
-        painter.rect_filled(thumb, 0., col);
+        paint_thumb(&painter, thumb, &resp, p, settings.vertical_scrollbar, opacity);
         if let Some(target) = axis.interact(ui, &resp, first, false) {
             scroll_to = Some(target);
         }
@@ -393,6 +456,7 @@ pub(super) fn paint(
     let overflow = (line_width + 12.0 - width).max(doc.scroll.offset_x);
     if width > 0.0
         && overflow > 0.0
+        && settings.horizontal_scrollbar != Scrollbar::Hidden
         && matches!(settings.editor_word_wrap, vsr_config::WordWrap::Off)
     {
         let track = Rect::from_min_max(
@@ -405,12 +469,14 @@ pub(super) fn paint(
             pos2(axis.pos(doc.scroll.offset_x), track.top()),
             vec2(axis.thumb, HORIZONTAL),
         );
-        let color = if resp.hovered() || resp.dragged() {
-            p.scrollbar_slider_hover_bg
-        } else {
-            p.scrollbar_slider_bg
-        };
-        ui.painter_at(editor).rect_filled(thumb, 0., color);
+        paint_thumb(
+            &ui.painter_at(editor),
+            thumb,
+            &resp,
+            p,
+            settings.horizontal_scrollbar,
+            opacity,
+        );
         if let Some(x) = axis.interact(ui, &resp, doc.scroll.offset_x, true) {
             doc.scroll.offset_x = x;
             ui.ctx().request_repaint();
@@ -422,6 +488,135 @@ pub(super) fn paint(
 mod tests {
     use super::*;
     use vsr_core::{DocumentId, LanguageId};
+
+    #[test]
+    fn scrollbar_reveal_is_local_to_a_pane_and_expires_after_keyboard_scrolling() {
+        let ctx = egui::Context::default();
+        ctx.style_mut(|style| style.animation_time = 0.);
+        let mut doc = EditorDocument::from_text(
+            DocumentId(7),
+            None,
+            LanguageId::Rust,
+            &"fn main() {}\n".repeat(100),
+        );
+        let mut frame = |time, pos, line, x| {
+            let mut result = [0_f32; 2];
+            doc.scroll.first_visible_line = line;
+            doc.scroll.offset_x = x;
+            let input = egui::RawInput {
+                time: Some(time),
+                events: vec![egui::Event::PointerMoved(pos)],
+                ..Default::default()
+            };
+            let _ = ctx.run(input, |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    for (pane, alpha) in result.iter_mut().enumerate() {
+                        let bounds = Rect::from_min_size(
+                            pos2(20. + pane as f32 * 400., 20.),
+                            vec2(380., 400.),
+                        );
+                        *alpha = auto_opacity(ui, Id::new(pane), &doc, bounds);
+                    }
+                });
+            });
+            result
+        };
+        let outside = pos2(120., 600.);
+        assert_eq!(frame(0., outside, 0, 0.), [0., 0.]);
+        assert_eq!(frame(0.1, pos2(160., 130.), 0, 0.), [1., 0.]);
+        assert_eq!(frame(0.2, pos2(620., 130.), 0, 0.), [0., 1.]);
+        assert_eq!(frame(0.3, outside, 0, 0.), [0., 0.]);
+        assert_eq!(frame(0.4, outside, 3, 0.), [1., 1.]);
+        assert_eq!(frame(0.8, outside, 3, 0.), [1., 1.]);
+        assert_eq!(frame(1., outside, 3, 0.), [0., 0.]);
+        assert_eq!(frame(1.1, outside, 3, 24.), [1., 1.]);
+        assert_eq!(frame(1.7, outside, 3, 24.), [0., 0.]);
+    }
+
+    #[test]
+    fn scrollbar_hidden_tracks_do_not_capture_input_or_erase_minimap_slider() {
+        let ctx = egui::Context::default();
+        let palette = ThemePalette::from_theme(&vsr_config::ColorTheme::dark_modern());
+        let layout = Layout::new(Rect::from_min_size(pos2(20., 20.), vec2(700., 500.)), 108.);
+        let mut doc = EditorDocument::from_text(
+            DocumentId(7),
+            None,
+            LanguageId::Rust,
+            &"fn main() {}\n".repeat(1000),
+        );
+        let mut frame = |mode: Scrollbar, point: Option<egui::Pos2>, pressed: bool| {
+            let mut settings =
+                crate::folder_settings::Options::resolve(&vsr_config::Settings::default(), None);
+            settings.horizontal_scrollbar = mode;
+            settings.vertical_scrollbar = mode;
+            settings.minimap_slider_always = true;
+            let events = point
+                .map(|pos| {
+                    vec![
+                        egui::Event::PointerMoved(pos),
+                        egui::Event::PointerButton {
+                            pos,
+                            button: egui::PointerButton::Primary,
+                            pressed,
+                            modifiers: egui::Modifiers::NONE,
+                        },
+                    ]
+                })
+                .unwrap_or_default();
+            let output = ctx.run(egui::RawInput { events, ..Default::default() }, |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    ui.allocate_rect(
+                        Rect::from_min_max(layout.editor.min, layout.ruler.max),
+                        Sense::click_and_drag(),
+                    );
+                    paint(
+                        ui,
+                        Id::new("editor"),
+                        &mut doc,
+                        &palette,
+                        &layout,
+                        &settings,
+                        0.8,
+                        20.,
+                        80.,
+                        1800.,
+                        &FindIndex::default(),
+                        None,
+                        &Highlights::default(),
+                    );
+                });
+            });
+            let mut thumbs = 0;
+            let mut lens = false;
+            for shape in output.shapes {
+                if let egui::Shape::Rect(r) = shape.shape {
+                    if r.fill == palette.scrollbar_slider_bg {
+                        thumbs += 1;
+                    }
+                    if r.rect.width() == layout.map.width()
+                        && r.fill == palette.scrollbar_slider_bg.gamma_multiply(0.65)
+                    {
+                        lens = true;
+                    }
+                }
+            }
+            assert!(lens);
+            (doc.scroll.first_visible_line, doc.scroll.offset_x, thumbs)
+        };
+        assert_eq!(frame(Scrollbar::Visible, None, false), (0, 0., 2));
+        assert_eq!(frame(Scrollbar::Hidden, None, false), (0, 0., 0));
+        let vertical = layout.ruler.center();
+        let horizontal = layout.editor.right_bottom() - vec2(80., 6.);
+        for pos in [vertical, horizontal] {
+            frame(Scrollbar::Hidden, Some(pos), true);
+            assert_eq!(frame(Scrollbar::Hidden, Some(pos), false), (0, 0., 0));
+        }
+        frame(Scrollbar::Visible, None, false);
+        frame(Scrollbar::Visible, Some(vertical), true);
+        assert!(frame(Scrollbar::Visible, Some(vertical), false).0 > 0);
+        frame(Scrollbar::Visible, Some(horizontal), true);
+        assert!(frame(Scrollbar::Visible, Some(horizontal), false).1 > 0.);
+    }
 
     #[test]
     fn overview_ruler_stays_outside_content_with_or_without_map() {
