@@ -13,6 +13,7 @@ mod inlay;
 mod overview;
 mod rows;
 mod sticky;
+mod suggestions;
 
 use std::sync::{Arc, OnceLock};
 
@@ -431,7 +432,7 @@ pub fn show(state: &mut VsrAppState, ui: &mut Ui, tab_idx: usize, is_primary: bo
     if is_primary
         && state.completion_popup.open
         && !state.completion_popup.items.is_empty()
-        && show_completion_popup(state, ui, editor_rect, gutter_w, line_height, first_line)
+        && suggestions::show(state, ui, tab_idx, geometry, first_line, &resource)
     {
         if let Some(doc) = state.active_doc_mut() {
             rows::request_unfold(ui, pane, doc);
@@ -1178,83 +1179,6 @@ fn handle_completion_key(state: &mut VsrAppState, event: &Event, visible_lines: 
         _ => return false,
     }
     true
-}
-
-fn show_completion_popup(
-    state: &mut VsrAppState,
-    ui: &mut Ui,
-    editor_rect: Rect,
-    gutter_w: f32,
-    line_height: f32,
-    first_line: usize,
-) -> bool {
-    if !state.completion_current() {
-        state.completion_popup = Default::default();
-        return false;
-    }
-    let p = state.palette.clone();
-    let count = state.completion_popup.items.len();
-    state.completion_popup.selected = state.completion_popup.selected.min(count.saturating_sub(1));
-
-    let selected = state.completion_popup.selected;
-    let request = state.completion_popup.source.as_ref().map(|s| s.request_id);
-    let slot = ui.id().with("lsp_completion_selection");
-    let previous = ui.data_mut(|data| {
-        let last = data.get_temp::<(Option<u64>, usize)>(slot);
-        data.insert_temp(slot, (request, selected));
-        last
-    });
-
-    let cursor_line = state.active_doc().map_or(first_line, |d| d.cursor_position().line);
-    let mut accept = None;
-    let y = (editor_rect.top()
-        + ((cursor_line.saturating_sub(first_line) + 1) as f32) * line_height)
-        .clamp(
-            editor_rect.top() + 8.0,
-            (editor_rect.bottom() - 180.0).max(editor_rect.top() + 8.0),
-        );
-    let pos = pos2(editor_rect.left() + gutter_w + 24.0, y);
-
-    egui::Area::new(ui.id().with("lsp_completion_popup"))
-        .fixed_pos(pos)
-        .order(egui::Order::Foreground)
-        .show(ui.ctx(), |ui| {
-            egui::Frame::new()
-                .fill(p.side_bar_bg)
-                .stroke(Stroke::new(1.0_f32, p.focus_border))
-                .corner_radius(CornerRadius::same(4))
-                .inner_margin(egui::Margin::same(4))
-                .show(ui, |ui| {
-                    ui.set_max_width((editor_rect.width() - gutter_w - 24.).clamp(112., 340.));
-                    ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Truncate);
-                    let mut scroll = egui::ScrollArea::vertical().max_height(180.0).animated(false);
-                    if previous.is_none_or(|(id, _)| id != request) {
-                        scroll = scroll.vertical_scroll_offset(0.);
-                    }
-                    scroll.show(ui, |ui| {
-                        for (idx, item) in state.completion_popup.items.iter().enumerate() {
-                            let response = ui.selectable_label(
-                                idx == selected,
-                                egui::RichText::new(crate::ui::review::text(&item.label))
-                                    .monospace().size(12.0),
-                            );
-                            if idx == selected && previous != Some((request, selected)) {
-                                response.scroll_to_me(None);
-                            }
-                            if response.clicked() {
-                                accept = Some(idx);
-                            }
-                        }
-                    });
-                    if matches!(&state.completion_popup.items[selected].text_edit,
-                        Some(vsr_lsp::LspCompletionEdit::InsertReplace {insert, replace, ..}) if insert != replace)
-                    {
-                        ui.separator();
-                        ui.weak("Enter inserts · Shift+Enter replaces");
-                    }
-                });
-        });
-    accept.is_some_and(|index| state.accept_completion(index, false))
 }
 
 fn show_hover_popup(state: &mut VsrAppState, ui: &mut Ui, editor_rect: Rect) {
