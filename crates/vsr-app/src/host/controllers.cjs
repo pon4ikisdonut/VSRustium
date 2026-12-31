@@ -245,7 +245,14 @@ function installTesting(api) {
           throw Error('Test tags changed. Discover again.');
       }
     }
-    async function discover(token) {
+    async function discover(token, reviewed) {
+      // Only a new explicit Discover may adopt a different callback. A
+      // refresh or lazy resolver can change either handler while we await it.
+      function checkHandlers() {
+        if (reviewed && (ctrl.refreshHandler !== reviewed.refresh || ctrl.resolveHandler !== reviewed.resolve))
+          throw Error('Discovery handler changed. Discover again.');
+      }
+      checkHandlers();
       catalog = undefined;
       if (ctrl.refreshHandler) await ctrl.refreshHandler(token);
       else await ctrl.resolveHandler?.(undefined, token);
@@ -258,8 +265,10 @@ function installTesting(api) {
           throw Error('Test tree exceeds 4096 nodes or 16 levels');
         visited.add(item);
         if (item.uri) checkTestPath(item.uri);
-        if (item.canResolveChildren && !item.children.size && ctrl.resolveHandler)
+        if (item.canResolveChildren && !item.children.size && ctrl.resolveHandler) {
+          checkHandlers();
           await ctrl.resolveHandler(item, token);
+        }
         if (token.isCancellationRequested) throw Error('Discovery cancelled');
         if (item.error) throw Error(display(item.error.value ?? item.error));
         // An empty lazy suite is not an executable leaf after resolution.
@@ -281,6 +290,7 @@ function installTesting(api) {
         }
       }
       for (const [,item] of ctrl.items) await visit(item, [], []);
+      checkHandlers();
       const handlers = [...profiles].filter(p => p.kind === Kind.Run || p.kind === Kind.Coverage)
         .map(p => [p, p.runHandler, p.loadDetailedCoverage]);
       catalog = {generation:++sequence, entries, registered, handlers,
@@ -298,9 +308,7 @@ function installTesting(api) {
       if (input.action === 'discover') {
         // A manual save permits a refresh of this exact controller. Rust
         // separately approves the refreshed catalog before requesting a run.
-        if (ctrl.refreshHandler !== current.refresh || ctrl.resolveHandler !== current.resolve)
-          throw Error('Discovery handler changed. Discover again.');
-        const reply = await discover(token);
+        const reply = await discover(token, current);
         verifyProfiles(current);
         for (const [key, {range}] of current.entries) {
           const next = catalog?.entries.get(key)?.range;

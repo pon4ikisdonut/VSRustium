@@ -240,6 +240,9 @@ impl Run {
                 let kind = if report.on_save { "Run on Save" } else { "Run Selected" };
                 (kind, Some(&plan.selection.ids))
             }
+            Action::File(plan) if plan.cursor.as_ref().is_some_and(|run| run.from_gutter) => {
+                ("Run from Gutter", Some(&plan.selection.ids))
+            }
             Action::File(plan) if plan.cursor.is_some() => {
                 ("Run at Cursor", Some(&plan.selection.ids))
             }

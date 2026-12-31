@@ -9,7 +9,7 @@ mod coverage;
 pub(crate) use coverage::{editor_coverage, visit_missed};
 mod current;
 pub(crate) use commands::RunCommand;
-pub(crate) use current::{run_at_cursor, run_current_file};
+pub(crate) use current::{gutter::Gutter, run_at_cursor, run_current_file};
 mod debug;
 pub(crate) use debug::debug_at_cursor;
 mod history;
@@ -424,6 +424,9 @@ impl Explorer {
         let (tx, result) = oneshot::channel();
         self.status = match action {
             Action::Discover => "Discovering…",
+            Action::File(ref plan) if plan.cursor.as_ref().is_some_and(|run| run.from_gutter) => {
+                "Running test from gutter…"
+            }
             Action::File(ref plan) if plan.cursor.is_some() => "Running test at cursor…",
             Action::File(_) => "Running current file…",
             Action::Coverage(_) => "Running with coverage…",

@@ -280,6 +280,10 @@ impl Catalog {
             && ids.iter().all(|id| matches!(&id.target, Target::Cargo(t) if t == &self.target))
     }
 
+    pub fn start(&self, id: &TestId) -> Option<usize> {
+        Some(self.sites.get(id.name.as_ref())?.span.start)
+    }
+
     pub fn at(&self, id: &TestId, byte: usize) -> Option<usize> {
         let site = self.sites.get(id.name.as_ref())?;
         site.span.contains(&byte).then_some(site.source.line)

@@ -1,5 +1,6 @@
 //! A file run is a closed set of discovered IDs. Never fall back to Run All.
 mod cursor;
+pub(super) mod gutter;
 
 use super::{
     cargo, coverage, Action, Cases, Explorer, Overlay, Provider, Status, Target, VsrAppState,
@@ -72,6 +73,7 @@ pub(super) struct CursorRun {
     pub catalog: Arc<coverage::Selection>,
     pub line: usize,
     pub byte: Option<usize>,
+    pub from_gutter: bool,
 }
 
 impl Plan {
@@ -250,14 +252,24 @@ pub(crate) fn run_at_cursor(state: &mut VsrAppState, ctx: &Context) {
 fn run(
     state: &mut VsrAppState,
     ctx: &Context,
-    capture: fn(&Explorer, &VsrAppState) -> Result<Plan, &'static str>,
+    capture: impl FnOnce(&Explorer, &VsrAppState) -> Result<Plan, &'static str>,
 ) {
     let stored = super::explorer(state, ctx);
     let mut model = stored.lock().unwrap_or_else(|e| e.into_inner());
     model.poll(state);
     model.history.hide();
-    crate::actions::open_overlay(state, Overlay::Testing);
-    match capture(&model, state) {
+    let captured = capture(&model, state);
+    // Keep an already visible test sidebar live. Closing the modal revokes
+    // its approval, which would otherwise hide the result after each click.
+    let in_sidebar = state.sidebar_visible
+        && state.active_view == crate::state::ActivityView::Testing
+        && captured
+            .as_ref()
+            .is_ok_and(|plan| plan.cursor.as_ref().is_some_and(|run| run.from_gutter));
+    if !in_sidebar {
+        crate::actions::open_overlay(state, Overlay::Testing);
+    }
+    match captured {
         Ok(plan) => model.start(state, ctx, Action::File(Arc::new(plan))),
         Err(reason) => {
             if model.pending.is_none() {

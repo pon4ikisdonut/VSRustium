@@ -143,11 +143,45 @@ fn adapter_manual_save_never_expands_a_tagged_selection_or_a_changed_catalog() -
 }
 
 #[test]
+fn adapter_manual_save_rejects_handler_swaps_during_rediscovery() -> Result<()> {
+    if std::env::var("VSRUSTIUM_TEST_NODE").as_deref() != Ok("1") {
+        return Ok(());
+    }
+    for mode in ["swapRefresh", "swapResolver"] {
+        let mut live = Fixture::new()?;
+        live.open_source();
+        live.click("Fail");
+        live.command(&format!("fixture.{mode}"));
+        live.approve_save();
+        live.edit_and_save("1 + 1 = 3", "1 + 1 = 2");
+        live.finish_refresh();
+        {
+            let model = live.stored.lock().unwrap();
+            assert!(model.pending.is_none() && model.continuous.is_none(), "{mode}");
+            assert!(
+                model.history.is_empty() && model.auto.stale() && model.adapter.index.is_none()
+            );
+        }
+        // Only now may the replacement resolver run. The fixture records
+        // any earlier invocation in the next ordinary test report.
+        live.click("Discover");
+        live.wait();
+        live.click("Run All");
+        live.wait();
+        let model = live.stored.lock().unwrap();
+        assert_eq!(model.status, "Finished", "{}", model.output);
+        assert!(!model.output.contains("unreviewed resolver"));
+    }
+    Ok(())
+}
+
+#[test]
 fn adapter_manual_save_revokes_consent_and_cancels_both_phases() -> Result<()> {
     if std::env::var("VSRUSTIUM_TEST_NODE").as_deref() != Ok("1") {
         return Ok(());
     }
-    for mode in ["cancelRefresh", "cancelRun"] {
+    for (mode, filter) in [("cancelRefresh", false), ("cancelRefresh", true), ("cancelRun", false)]
+    {
         let mut live = Fixture::new()?;
         live.open_source();
         let original = adapters::available(&live.state)[0].clone();
@@ -167,6 +201,9 @@ fn adapter_manual_save_revokes_consent_and_cancels_both_phases() -> Result<()> {
                 Some(Action::Selected(_))
             ));
             live.state.active_doc_mut().unwrap().insert_text("a second edit");
+            poll(&mut live.state, &live.ctx);
+        } else if filter {
+            live.filter("@failed");
             poll(&mut live.state, &live.ctx);
         } else {
             RunCommand::Cancel.execute(&mut live.state, &live.ctx);

@@ -79,6 +79,9 @@ struct Row {
 
 #[derive(Default)]
 pub(super) struct Tree {
+    // One active file, invalidated by a new catalog or committed results.
+    // Filtering and collapsing rows leave the underlying tests unchanged.
+    pub(super) gutter: Option<Arc<super::Gutter>>,
     pub filter: String,
     query: Filter,
     pub failed: Vec<TestId>,
@@ -134,6 +137,7 @@ fn module_path(provider: Provider, id: &TestId) -> (String, Option<String>, Stri
 
 impl Tree {
     pub fn rebuild(&mut self, provider: Provider, tests: &Cases) {
+        self.gutter = None;
         self.query = Filter::parse(&self.filter);
         self.build(provider, tests, None);
     }

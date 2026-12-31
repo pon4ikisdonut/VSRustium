@@ -281,10 +281,14 @@ pub fn show(state: &mut VsrAppState, ui: &mut Ui, tab_idx: usize, is_primary: bo
     };
     let total_lines = doc.buffer.len_lines();
     let digits = (total_lines.ilog10() + 1).max(3);
+    let (test_width, tests) =
+        if is_primary { crate::testing::Gutter::lookup(state, doc, &ctx) } else { (0., None) };
+    let test_left = editor_rect.left() + 27.;
+    let test_right = test_left + test_width - 4.;
     let gutter_w = match line_numbers_mode {
         LineNumbers::Off => 40.0,
         _ => (44.0 + digits as f32 * char_width).round(),
-    };
+    } + test_width;
     let wrap_cols = if matches!(resource.editor_word_wrap, WordWrap::Off) {
         usize::MAX
     } else {
@@ -377,7 +381,13 @@ pub fn show(state: &mut VsrAppState, ui: &mut Ui, tab_idx: usize, is_primary: bo
         // paint the new projection if a click changed a fold or selection.
         let mut view = rows::View::new(ui, pane, &state.runtime, doc, geometry, first_line);
         view.pin(ui, pane, &mut state.highlighter, doc, &resource, geometry);
-        handle_pointer_interaction(state, ui, tab_idx, geometry, &view, drag_end);
+        // Test buttons own this strip. A cancelled gesture or the first
+        // click that focuses another group must not set a breakpoint.
+        if !ui.input(|i| {
+            i.pointer.interact_pos().is_some_and(|p| (test_left..test_right).contains(&p.x))
+        }) {
+            handle_pointer_interaction(state, ui, tab_idx, geometry, &view, drag_end);
+        }
     }
 
     // Handle keyboard editing when focused (and track edits for LSP didChange + incremental syntax)
@@ -568,6 +578,7 @@ pub fn show(state: &mut VsrAppState, ui: &mut Ui, tab_idx: usize, is_primary: bo
     let mut hover_diag_tooltip: Option<String> = None;
     let mut hover_hint_tooltip = None;
     let mut unfold_line_clicked: Option<usize> = None;
+    let mut run_test = None;
     let mut sticky_scroll_target = None;
     let mut max_line_visual_w: f32 = 0.0;
     let rainbow_enabled = resource.editor_bracket_pair_colorization_enabled;
@@ -587,6 +598,11 @@ pub fn show(state: &mut VsrAppState, ui: &mut Ui, tab_idx: usize, is_primary: bo
         // Unfolded chevrons appear only on gutter hover, like the default folding controls.
         let show_folds = ui.rect_contains_pointer(gutter_rect);
         let coverage = crate::testing::editor_coverage(state, doc, ui.ctx());
+        let test_buttons = tests.as_ref().filter(|_| doc.version == doc_ver && !doc.is_dirty());
+        let test_input = test_buttons.is_some()
+            && !crate::app::modal_input_active(state, &ctx)
+            && !ctx.memory(|m| m.any_popup_open())
+            && ui.input(|i| i.focused && !i.key_pressed(Key::Escape));
         let last_rendered_line = last;
         let mut diagnostics = std::collections::HashMap::new();
         for diag in &doc.diagnostics {
@@ -757,6 +773,15 @@ pub fn show(state: &mut VsrAppState, ui: &mut Ui, tab_idx: usize, is_primary: bo
 
             // Line number
             if row.start == 0 {
+                if let Some(tests) = test_buttons.filter(|_| y_top >= body_top) {
+                    let rect = Rect::from_min_max(
+                        pos2(test_left, y_top),
+                        pos2(test_right, y_top + line_height),
+                    );
+                    if tests.button(ui, &p, line_idx, rect, test_input) {
+                        run_test = Some((tests, line_idx));
+                    }
+                }
                 if let Some(num_str) = line_number(line_numbers_mode, line_idx, active_line) {
                     let ln_col = if line_idx == active_line {
                         p.editor_line_number_active_fg
@@ -1073,6 +1098,10 @@ pub fn show(state: &mut VsrAppState, ui: &mut Ui, tab_idx: usize, is_primary: bo
             char_width,
             &font_id,
         );
+    }
+
+    if let Some((tests, line)) = run_test {
+        tests.launch(state, &ctx, line);
     }
 
     if let Some(fold_line) = unfold_line_clicked {

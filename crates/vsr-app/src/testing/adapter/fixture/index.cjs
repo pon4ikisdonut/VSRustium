@@ -54,6 +54,18 @@ exports.activate = ({subscriptions}) => {
     if (mode === 'stale') mode = undefined;
     assert.equal(rows().length, 5);
     ++refreshes;
+    if (mode === 'swapRefresh') {
+      mode = undefined;
+      const original = controller.refreshHandler;
+      controller.refreshHandler = t => original(t);
+    } else if (mode === 'swapResolver') {
+      mode = undefined;
+      const original = controller.resolveHandler, swappedAt = refreshes;
+      controller.resolveHandler = (...args) => {
+        if (refreshes === swappedAt) observed = 'unreviewed resolver';
+        return original(...args);
+      };
+    }
     const first = controller.createTestItem('a/b', 'Arithmetic', uri);
     first.tags = [new v.TestTag('math')];
     first.children.replace([
@@ -199,7 +211,7 @@ exports.activate = ({subscriptions}) => {
     fast = quick();
   }));
   for (const action of ['throw', 'hang', 'dispose', 'change', 'stream', 'cancelRefresh', 'cancelRun',
-                        'cancelDetails', 'renameDuringRun']) {
+                        'cancelDetails', 'renameDuringRun', 'swapRefresh', 'swapResolver']) {
     subscriptions.push(v.commands.registerCommand('fixture.' + action, () => {
       if (action === 'dispose') controller.dispose();
       else if (action === 'change') controller.items.replace([]);

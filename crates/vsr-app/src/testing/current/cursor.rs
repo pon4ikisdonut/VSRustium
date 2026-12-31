@@ -87,7 +87,7 @@ impl Plan {
         if matches!(model.provider, Provider::Node | Provider::Rust) {
             return Self::indexed_at_cursor(model, state);
         }
-        let mut plan = Self::capture(model, state)?;
+        let plan = Self::capture(model, state)?;
         let doc = state.active_doc().ok_or(CHANGED)?;
         let cursor = doc.primary_cursor();
         if doc.cursors.len() != 1 || !cursor.is_collapsed() || cursor.head > doc.buffer.len_chars()
@@ -97,18 +97,27 @@ impl Plan {
         let text = doc.buffer.text();
         // Tree-sitter and the collector count physical lines. Rope positions
         // may also include Unicode line separators inside string literals.
+        let byte = doc.buffer.char_to_byte(cursor.head);
+        let row = text[..byte].bytes().filter(|b| *b == b'\n').count();
+        plan.python_at(model, &text, row)
+    }
+
+    pub(super) fn python_at(
+        mut self,
+        model: &Explorer,
+        text: &str,
+        row: usize,
+    ) -> Result<Self, &'static str> {
         if text.as_bytes().windows(2).any(|s| s[0] == b'\r' && s[1] != b'\n') {
             return Err(AMBIGUOUS);
         }
-        let byte = doc.buffer.char_to_byte(cursor.head);
-        let row = text[..byte].bytes().filter(|b| *b == b'\n').count();
-        let function = definition(&text, row).ok_or(PLACE)?;
-        let relative = plan.path.strip_prefix(&model.root).map_err(|_| CHANGED)?;
+        let function = definition(text, row).ok_or(PLACE)?;
+        let relative = self.path.strip_prefix(&model.root).map_err(|_| CHANGED)?;
         let base = function.id(model.provider, relative).ok_or(AMBIGUOUS)?;
         let mut ids = Vec::new();
         let mut matched = None;
-        for id in &plan.selection.ids {
-            let (_, line) = plan.selection.locations.get(id.name.as_ref()).ok_or(CHANGED)?;
+        for id in &self.selection.ids {
+            let (_, line) = self.selection.locations.get(id.name.as_ref()).ok_or(CHANGED)?;
             if !(function.first..=function.last).contains(line) {
                 continue;
             }
@@ -130,9 +139,9 @@ impl Plan {
         }
         let (line, _) = matched.ok_or(PLACE)?;
         let selected = Arc::new(coverage::Selection::from_ids(model, ids)?);
-        let catalog = std::mem::replace(&mut plan.selection, selected);
-        plan.cursor = Some(CursorRun { catalog, line, byte: None });
-        Ok(plan)
+        let catalog = std::mem::replace(&mut self.selection, selected);
+        self.cursor = Some(CursorRun { catalog, line, byte: None, from_gutter: false });
+        Ok(self)
     }
 
     fn indexed_at_cursor(model: &Explorer, state: &VsrAppState) -> Result<Self, &'static str> {
@@ -141,8 +150,7 @@ impl Plan {
         } else {
             "Place one caret inside a discovered node:test or it call."
         };
-        const STATIC: &str = "Cannot isolate this Node test. Discover direct, uniquely named tests with literal names.";
-        let mut plan = Self::capture(model, state)?;
+        let plan = Self::capture(model, state)?;
         let doc = state.active_doc().ok_or(CHANGED)?;
         let [cursor] = doc.cursors.as_slice() else { return Err(caret) };
         if !cursor.is_collapsed() {
@@ -156,9 +164,19 @@ impl Plan {
             prefix.chunks().flat_map(str::bytes).filter(|&b| matches!(b, b'\r' | b'\n')).count();
         let bom = if doc.encoding == vsr_editor::EncodingInfo::Utf8Bom { 3 } else { 0 };
         let byte = bom + prefix.len_bytes() - breaks + line * doc.line_ending().as_str().len();
+        plan.indexed_at(model, byte, caret)
+    }
+
+    pub(super) fn indexed_at(
+        mut self,
+        model: &Explorer,
+        byte: usize,
+        caret: &'static str,
+    ) -> Result<Self, &'static str> {
+        const STATIC: &str = "Cannot isolate this Node test. Discover direct, uniquely named tests with literal names.";
         let mut matched = None;
-        for id in &plan.selection.ids {
-            if let Some(catalog) = &plan.cargo {
+        for id in &self.selection.ids {
+            if let Some(catalog) = &self.cargo {
                 if let Some(line) = catalog.at(id, byte) {
                     if matched.replace((id.clone(), line)).is_some() {
                         return Err(CHANGED);
@@ -166,10 +184,10 @@ impl Plan {
                 }
                 continue;
             }
-            let node = plan.selection.node.as_ref().ok_or(CHANGED)?;
+            let node = self.selection.node.as_ref().ok_or(CHANGED)?;
             let call = model.tests.get(id).and_then(|case| case.node_call).ok_or(STATIC)?;
             let line = call.line as usize;
-            if call.count as usize != plan.selection.ids.len() || node.lines.get(id) != Some(&line)
+            if call.count as usize != self.selection.ids.len() || node.lines.get(id) != Some(&line)
             {
                 return Err(CHANGED);
             }
@@ -181,8 +199,8 @@ impl Plan {
         }
         let (id, line) = matched.ok_or(caret)?;
         let selected = Arc::new(coverage::Selection::from_ids(model, vec![id])?);
-        let catalog = std::mem::replace(&mut plan.selection, selected);
-        plan.cursor = Some(CursorRun { catalog, line, byte: Some(byte) });
-        Ok(plan)
+        let catalog = std::mem::replace(&mut self.selection, selected);
+        self.cursor = Some(CursorRun { catalog, line, byte: Some(byte), from_gutter: false });
+        Ok(self)
     }
 }

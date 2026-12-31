@@ -1,6 +1,7 @@
 use super::*;
 
 mod continuous;
+mod gutter;
 mod node_cursor;
 mod rust;
 
