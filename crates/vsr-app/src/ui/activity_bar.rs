@@ -1,11 +1,60 @@
 //! Workbench view switcher with a fixed 48-point icon rail.
 
 use crate::actions::{execute_command, toggle_activity_view};
+use crate::state::activity_bar::Layout;
 use crate::state::{ActivityView, VsrAppState};
 use crate::ui::icons;
 use egui::{pos2, vec2, Align2, FontId, Rect, Sense, Ui};
 
+#[cfg(test)]
+mod tests;
+
 pub const ACTIVITY_BAR_WIDTH: f32 = 48.0;
+
+fn icon(view: ActivityView) -> (char, &'static str, &'static str) {
+    match view {
+        ActivityView::Explorer => ('\u{eaf0}', "Explorer", "Explorer (Ctrl+Shift+E)"),
+        ActivityView::Search => ('\u{ea6d}', "Search", "Search (Ctrl+Shift+F)"),
+        ActivityView::SourceControl => {
+            ('\u{ea68}', "Source Control", "Source Control (Ctrl+Shift+G)")
+        }
+        ActivityView::Debug => ('\u{eb91}', "Run and Debug", "Run and Debug (Ctrl+Shift+D)"),
+        ActivityView::Extensions => ('\u{eae6}', "Extensions", "Extensions (Ctrl+Shift+X)"),
+        ActivityView::Testing => ('\u{ea79}', "Test Explorer", "Test Explorer"),
+        ActivityView::ExtensionViews => ('\u{eb86}', "Extension Views", "Extension Views"),
+    }
+}
+
+fn customize(response: &egui::Response, layout: &mut Layout) {
+    response.context_menu(|ui| {
+        ui.set_min_width(180.);
+        egui::ScrollArea::vertical()
+            .max_height((ui.ctx().screen_rect().height() - 36.).max(60.))
+            .show(ui, |ui| {
+                ui.strong("Activity Bar");
+                let last = layout.pinned().count() == 1;
+                for (view, mut pinned) in layout.items() {
+                    if ui
+                        .add_enabled(
+                            !last || !pinned,
+                            egui::Checkbox::new(&mut pinned, icon(view).1),
+                        )
+                        .on_disabled_hover_text("Keep at least one view pinned.")
+                        .changed()
+                    {
+                        layout.toggle(view);
+                        ui.close_menu();
+                    }
+                }
+                ui.separator();
+                if ui.button("Reset Activity Bar").clicked() {
+                    *layout = Layout::default();
+                    ui.close_menu();
+                }
+                ui.weak("Drag icons to reorder");
+            });
+    });
+}
 
 pub fn show(state: &mut VsrAppState, ui: &mut Ui) {
     let p = &state.palette;
@@ -19,34 +68,65 @@ pub fn show(state: &mut VsrAppState, ui: &mut Ui) {
     );
     let extension = (state.host.trees.count() > 0
         || state.active_view == ActivityView::ExtensionViews)
-        .then_some((ActivityView::ExtensionViews, '\u{eb86}', "Extension Views", 0));
-    let slot = (bar.height() / if extension.is_some() { 9. } else { 8. }).min(48.);
+        .then_some(ActivityView::ExtensionViews);
+    let active = state.sidebar_visible.then_some(state.active_view);
+    let mut layout = state.activity_bar;
+    // Commands can reveal a hidden view temporarily without changing its pin.
+    let views = layout.items().filter_map(|(v, pin)| (pin || active == Some(v)).then_some(v));
+    let len = views.clone().count();
+    let slot = (bar.height() / (len + usize::from(extension.is_some()) + 2) as f32).min(48.);
+    if slot <= 0. {
+        return;
+    }
+    let size = (slot * 0.8).min(24.);
+    let id = ui.id().with(("activities", state.workspace_id()));
+    let drag = id.with("drag");
+    let interactive = !crate::app::modal_input_active(state, ui.ctx()) && ui.input(|i| i.focused);
+    let (pressed, released, pointer, enabled) = ui.input(|i| {
+        (
+            i.pointer.primary_pressed(),
+            i.pointer.primary_released(),
+            i.pointer.interact_pos(),
+            !i.key_pressed(egui::Key::Escape)
+                && !i.events.iter().any(|e| {
+                    matches!(e, egui::Event::PointerGone | egui::Event::WindowFocused(false))
+                })
+                && (i.pointer.primary_down() || i.pointer.primary_released()),
+        )
+    });
+    let enabled = interactive && enabled && !ui.memory(|m| m.any_popup_open());
+    // Capture only a press owned by our icon. A motion and release may arrive
+    // together, without a separate frame reporting drag_started.
+    let mut source = ui.data_mut(|d| d.remove_temp::<ActivityView>(drag));
+    if !enabled || pressed {
+        source = None;
+    }
     let mut pending = None;
-    let views = [
-        (
-            ActivityView::Explorer,
-            '\u{eaf0}',
-            "Explorer (Ctrl+Shift+E)",
-            state.tabs.iter().filter(|t| t.is_dirty()).count(),
-        ),
-        (ActivityView::Search, '\u{ea6d}', "Search (Ctrl+Shift+F)", 0),
-        (
-            ActivityView::SourceControl,
-            '\u{ea68}',
-            "Source Control (Ctrl+Shift+G)",
-            state.git.changes(),
-        ),
-        (ActivityView::Debug, '\u{eb91}', "Run and Debug (Ctrl+Shift+D)", 0),
-        (ActivityView::Extensions, '\u{eae6}', "Extensions (Ctrl+Shift+X)", 0),
-        (ActivityView::Testing, '\u{ea79}', "Test Explorer", 0),
-    ];
-    for (i, (view, glyph, tip, count)) in views.into_iter().chain(extension).enumerate() {
+    for (i, view) in views.clone().chain(extension).enumerate() {
+        let (glyph, _, tip) = icon(view);
+        let count = match view {
+            ActivityView::Explorer => state.tabs.iter().filter(|t| t.is_dirty()).count(),
+            ActivityView::SourceControl => state.git.changes(),
+            _ => 0,
+        };
         let rect =
             Rect::from_min_size(bar.min + vec2(0., slot * i as f32), vec2(bar.width(), slot));
+        let painter = painter.with_clip_rect(rect);
+        let draggable = view != ActivityView::ExtensionViews;
         let resp = ui
-            .interact(rect, ui.id().with(i), Sense::click())
+            .interact(
+                rect,
+                id.with(view),
+                if draggable { Sense::click_and_drag() } else { Sense::click() },
+            )
             .on_hover_cursor(egui::CursorIcon::PointingHand);
-        let active = state.sidebar_visible && view == state.active_view;
+        if enabled && draggable && pressed && resp.is_pointer_button_down_on() {
+            source = Some(view);
+        }
+        if interactive {
+            customize(&resp, &mut layout);
+        }
+        let active = active == Some(view);
         if active {
             painter.rect_filled(
                 Rect::from_min_size(rect.min, vec2(2., slot)),
@@ -56,12 +136,14 @@ pub fn show(state: &mut VsrAppState, ui: &mut Ui) {
         }
         let color =
             if active || resp.hovered() { p.activity_bar_fg } else { p.activity_bar_inactive_fg };
-        icons::codicon(&painter, rect.center(), glyph, 24., color);
-        if count > 0 {
+        icons::codicon(&painter, rect.center(), glyph, size, color);
+        if count > 0 && slot < 18. {
+            painter.circle_filled(rect.right_center() - vec2(8., 0.), 3., p.badge_bg);
+        } else if count > 0 {
             let text = if count > 99 { "99+".to_owned() } else { count.to_string() };
             let size = vec2((text.len() as f32 * 6. + 7.).max(16.), 16.);
-            let badge =
-                Rect::from_min_size(pos2(rect.right() - 5. - size.x, rect.center().y + 1.), size);
+            let top = (rect.center().y + 1.).min(rect.bottom() - size.y - 1.);
+            let badge = Rect::from_min_size(pos2(rect.right() - 5. - size.x, top), size);
             painter.rect_filled(badge, 8, p.badge_bg);
             painter.text(
                 badge.center(),
@@ -71,8 +153,38 @@ pub fn show(state: &mut VsrAppState, ui: &mut Ui) {
                 p.badge_fg,
             );
         }
-        if resp.on_hover_text(tip).clicked() {
+        if interactive && resp.on_hover_text(tip).clicked() {
             pending = Some(view);
+        }
+    }
+    let end = bar.bottom() - 2. * slot;
+    let blank = bar
+        .with_min_y(bar.top() + slot * (len + usize::from(extension.is_some())) as f32)
+        .with_max_y(end);
+    if interactive && blank.height() > 1. {
+        customize(&ui.interact(blank, id.with("blank"), Sense::click()), &mut layout);
+    }
+    if let Some(from) = source {
+        if !released {
+            ui.data_mut(|d| d.insert_temp(drag, from));
+        }
+        if let Some(pos) = pointer.filter(|p| ui.rect_contains_pointer(bar) && p.y < end) {
+            let row = ((pos.y - bar.top()) / slot) as usize;
+            let row = if blank.contains(pos) { len - 1 } else { row };
+            if let (Some(origin), Some(to)) =
+                (views.clone().position(|v| v == from), views.clone().nth(row))
+            {
+                if from != to && pending.is_none() {
+                    let edge = row + usize::from(origin < row);
+                    let y = (bar.top() + slot * edge as f32)
+                        .clamp(bar.top() + 1., end.max(bar.top() + 2.) - 1.);
+                    painter.hline(bar.x_range(), y, (2., p.focus_border));
+                    ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
+                    if released {
+                        layout.move_to(from, to);
+                    }
+                }
+            }
         }
     }
     let mut command = None;
@@ -109,17 +221,25 @@ pub fn show(state: &mut VsrAppState, ui: &mut Ui) {
         let resp =
             ui.interact(rect, id, Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand);
         let popup = id.with("menu");
-        if resp.clicked() || resp.secondary_clicked() {
+        if interactive && (resp.clicked() || resp.secondary_clicked()) {
             ui.memory_mut(|m| m.toggle_popup(popup));
         }
         let active = resp.hovered() || ui.memory(|m| m.is_popup_open(popup));
         icons::codicon(
-            &painter,
+            &painter.with_clip_rect(rect),
             rect.center(),
             glyph,
-            24.,
+            size,
             if active { p.activity_bar_fg } else { p.activity_bar_inactive_fg },
         );
+        if !interactive {
+            ui.memory_mut(|m| {
+                if m.is_popup_open(popup) {
+                    m.close_popup();
+                }
+            });
+            continue;
+        }
         egui::popup_above_or_below_widget(
             ui,
             popup,
@@ -143,7 +263,16 @@ pub fn show(state: &mut VsrAppState, ui: &mut Ui) {
             },
         );
     }
-    if let Some(view) = pending {
+    if layout != state.activity_bar {
+        if let Some(view) = active {
+            if state.activity_bar.pinned().any(|v| v == view) && !layout.pinned().any(|v| v == view)
+            {
+                toggle_activity_view(state, view);
+            }
+        }
+        state.activity_bar = layout;
+        ui.ctx().request_repaint();
+    } else if let Some(view) = pending {
         toggle_activity_view(state, view);
         if view == ActivityView::ExtensionViews && state.sidebar_visible {
             state.host.trees.open_sole();

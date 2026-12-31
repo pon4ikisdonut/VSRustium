@@ -17,6 +17,7 @@ use vsr_core::{LanguageId, LineEnding, NotificationLevel};
 use vsr_editor::{normalize_cursors, Cursor, EditGroup, EditOp, EncodingInfo, ScrollState};
 use vsr_workspace::{atomic_write, FileLockGuard, FileSnapshot, WorkspaceError};
 
+use crate::state::activity_bar;
 use crate::state::split::Layout;
 use crate::state::{TabContent, VsrAppState};
 
@@ -58,6 +59,8 @@ struct Session<T = String> {
     right_pane_active: bool,
     #[serde(default, deserialize_with = "restore_layout", skip_serializing_if = "Option::is_none")]
     split_layout: Option<Layout>,
+    #[serde(default, skip_serializing_if = "activity_bar::Layout::is_default")]
+    activity_bar: activity_bar::Layout,
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     pinned: BTreeSet<u64>,
     tabs: Vec<(u64, Tab<T>)>,
@@ -197,6 +200,7 @@ fn protect_other_drafts(state: &mut VsrAppState, paused: Option<FileSnapshot>) -
 /// A switch releases the old workspace before checking the destination. If ownership
 /// fails, this window must prompt for dirty tabs and leave the other backup untouched.
 pub(crate) fn begin(state: &mut VsrAppState) {
+    state.activity_bar = activity_bar::Layout::default();
     connect(state, |state| restore(state).map(|_| ()));
 }
 
@@ -230,6 +234,7 @@ pub(crate) fn fingerprint(state: &VsrAppState) -> u64 {
     state.split_editor.hash(&mut hash);
     state.right_pane_active.hash(&mut hash);
     state.split_layout.hash(&mut hash);
+    state.activity_bar.hash(&mut hash);
     for tab in &state.tabs {
         tab.id.hash(&mut hash);
         state.tab_pinned(tab.id).hash(&mut hash);
@@ -339,6 +344,7 @@ fn capture(state: &VsrAppState, keep_edits: bool) -> Session<Captured> {
         secondary: state.secondary_tab.filter(|_| state.split_editor),
         right_pane_active: state.split_editor && state.right_pane_active,
         split_layout: state.split_editor.then_some(state.split_layout),
+        activity_bar: state.activity_bar,
         pinned: tabs.iter().map(|(id, _)| *id).filter(|id| state.tab_pinned(*id)).collect(),
         tabs,
     }
@@ -358,6 +364,13 @@ pub fn restore(state: &mut VsrAppState) -> Result<usize> {
         }
     };
     ensure!(session.workspace.as_ref() == state.workspace_id(), "Session workspace mismatch");
+    // Apply workspace preferences even when the tabs are already live.
+    state.activity_bar = session.activity_bar;
+    if state.active_view != crate::state::ActivityView::ExtensionViews
+        && !state.activity_bar.pinned().any(|v| v == state.active_view)
+    {
+        state.active_view = state.activity_bar.pinned().next().unwrap_or_default();
+    }
     // Compare the entire validated checkpoint. If another window saved a
     // different draft under the same title or ID, recover it independently.
     let digest = Sha256::digest(&bytes).into();
@@ -630,6 +643,72 @@ mod tests {
         assert_eq!(restored.active_doc().unwrap().buffer.text(), "draft one");
         assert!(restored.has_dirty_tabs());
         assert_eq!(fs::read_to_string(a)?, "one");
+        Ok(())
+    }
+
+    #[test]
+    fn activity_bar_reloads_workspace_pins_even_for_seen_sessions_and_protects_drafts() -> Result<()>
+    {
+        use crate::state::ActivityView::{Explorer, Extensions, Search};
+        let dir = tempfile::tempdir()?;
+        let mut state = window(dir.path())?;
+        begin(&mut state);
+        state.new_untitled_tab();
+        state.active_doc_mut().unwrap().insert_text("draft");
+        let initial = fingerprint(&state);
+        state.activity_bar.move_to(Extensions, Explorer);
+        let moved = fingerprint(&state);
+        assert_ne!(initial, moved);
+        state.activity_bar.toggle(Explorer);
+        assert_ne!(moved, fingerprint(&state));
+        let pins = state.activity_bar;
+        save(&state)?;
+        let path = session_path(&state);
+
+        state.workspace_root = Some(dir.path().join("other"));
+        begin(&mut state);
+        assert!(state.activity_bar.is_default());
+        state.activity_bar.toggle(Search);
+        state.workspace_root = Some(dir.path().to_owned());
+        begin(&mut state);
+        assert_eq!(state.activity_bar, pins);
+        assert_eq!(state.active_view, Extensions);
+        assert_eq!(state.tabs.len(), 1);
+        drop(state);
+
+        let mut restored = window(dir.path())?;
+        assert_eq!(restore(&mut restored)?, 1);
+        assert_eq!(restored.activity_bar, pins);
+        assert_eq!(restored.active_doc().unwrap().buffer.text(), "draft");
+        let bytes = fs::read(&path)?;
+        let mut private = window(dir.path())?;
+        private.settings.extra.insert("files.hotExit".into(), serde_json::json!("off"));
+        begin(&mut private);
+        assert!(private.activity_bar.is_default() && !private.hot_exit_enabled);
+        private.activity_bar.toggle(Search);
+        assert!(save(&private).is_err());
+        assert_eq!(fs::read(&path)?, bytes);
+
+        let mut json: serde_json::Value = serde_json::from_slice(&bytes)?;
+        let mut hidden = json["activity_bar"].clone();
+        for pair in hidden.as_array_mut().unwrap() {
+            pair[1] = false.into();
+        }
+        let mut duplicate = json["activity_bar"].clone();
+        duplicate[0] = duplicate[1].clone();
+        let mut foreign = json["activity_bar"].clone();
+        foreign[0][0] = "ExtensionViews".into();
+        json.as_object_mut().unwrap().remove("activity_bar");
+        for invalid in [None, Some(hidden), Some(duplicate), Some(foreign), Some(false.into())] {
+            if let Some(value) = invalid {
+                json["activity_bar"] = value;
+            }
+            fs::write(&path, serde_json::to_vec(&json)?)?;
+            let mut other = window(dir.path())?;
+            assert_eq!(restore(&mut other)?, 1);
+            assert!(other.activity_bar.is_default());
+            assert_eq!(other.active_doc().unwrap().buffer.text(), "draft");
+        }
         Ok(())
     }
 

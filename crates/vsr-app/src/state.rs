@@ -34,6 +34,7 @@ use crate::snippets::{
 };
 use crate::theme::ThemePalette;
 
+pub(crate) mod activity_bar;
 pub(crate) mod breakpoints;
 mod debug_console;
 pub(crate) mod definition;
@@ -51,7 +52,9 @@ mod tool_discovery;
 pub(crate) mod watches;
 
 /// Active view shown in the Primary Side Bar.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, Default, Hash, serde::Serialize, serde::Deserialize,
+)]
 pub enum ActivityView {
     #[default]
     Explorer,
@@ -797,6 +800,7 @@ pub struct VsrAppState {
     pub sidebar_visible: bool,
     pub sidebar_width: f32,
     pub active_view: ActivityView,
+    pub(crate) activity_bar: activity_bar::Layout,
     pub panel_visible: bool,
     pub panel_height: f32,
     pub active_panel_tab: PanelTab,
@@ -1037,6 +1041,7 @@ impl VsrAppState {
             sidebar_visible: true,
             sidebar_width: 260.0,
             active_view: ActivityView::Explorer,
+            activity_bar: activity_bar::Layout::default(),
             panel_visible: false,
             panel_height: 220.0,
             active_panel_tab: PanelTab::Terminal,
