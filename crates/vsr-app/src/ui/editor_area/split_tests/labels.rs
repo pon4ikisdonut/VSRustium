@@ -117,6 +117,41 @@ fn bar(ctx: &Context, state: &mut VsrAppState, width: f32, event: Event) -> egui
 }
 
 #[test]
+fn tab_labels_keep_each_branch_when_separate_pairs_have_the_same_short_suffix() -> anyhow::Result<()>
+{
+    let dir = tempfile::tempdir()?;
+    let (ctx, mut state) = window(dir.path())?;
+    let root = dir.path().canonicalize()?;
+    let names = ["α-1", "α-2", "β-1", "β-2"];
+    let mut ids = Vec::new();
+    for name in names {
+        ids.push(open(&mut state, &root, &format!("service-component-branch-{name}/main.rs"))?);
+    }
+    let output = bar(&ctx, &mut state, 760., Event::PointerGone);
+    for (name, id) in names.into_iter().zip(ids) {
+        let pos = visible(&output, &format!("…{name}")).unwrap();
+        hit(&ctx, &mut state, 760., pos, PointerButton::Primary);
+        assert_eq!(state.active_tab, Some(id));
+    }
+    Ok(())
+}
+
+#[test]
+fn tab_labels_identify_a_difference_beyond_the_galley_limit() -> anyhow::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let (ctx, mut state) = window(dir.path())?;
+    state.settings.extra.insert(KEY.into(), "long".into());
+    let parent = dir.path().join("Ω".repeat(165)).join("a".repeat(165));
+    for name in ["left", "right"] {
+        state.new_untitled_tab();
+        state.active_doc_mut().unwrap().path = Some(parent.join(name).join("main.rs"));
+    }
+    assert_eq!(captions(&ctx, &state), ["main.rs  …left", "main.rs  …right"]);
+    assert!(tab_labels::tooltip(&state.tabs[0]).contains(&"Ω".repeat(165)));
+    Ok(())
+}
+
+#[test]
 fn tab_labels_elide_a_shared_prefix_only_when_clipped_at_a_utf8_boundary() -> anyhow::Result<()> {
     let dir = tempfile::tempdir()?;
     let (ctx, mut state) = window(dir.path())?;

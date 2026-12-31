@@ -113,7 +113,11 @@ impl VsrAppState {
             &self.saved_folders,
             &self.folders,
         )?;
-        self.workspace_file = Some(target.canonicalize()?);
+        let workspace = target.canonicalize()?;
+        if self.workspace_id() != Some(&workspace) {
+            crate::session::flush_activity_bar(self);
+        }
+        self.workspace_file = Some(workspace);
         self.untitled_origin = None;
         self.stop_container_debug();
         self.switch_breakpoint_workspace(true);

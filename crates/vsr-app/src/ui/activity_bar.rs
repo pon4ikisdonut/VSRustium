@@ -25,7 +25,7 @@ fn icon(view: ActivityView) -> (char, &'static str, &'static str) {
     }
 }
 
-fn customize(response: &egui::Response, layout: &mut Layout) {
+fn customize(response: &egui::Response, layout: &mut Layout, reveal: &mut Option<ActivityView>) {
     response.context_menu(|ui| {
         ui.set_min_width(180.);
         egui::ScrollArea::vertical()
@@ -43,6 +43,9 @@ fn customize(response: &egui::Response, layout: &mut Layout) {
                         .changed()
                     {
                         layout.toggle(view);
+                        if pinned {
+                            *reveal = Some(view);
+                        }
                         ui.close_menu();
                     }
                 }
@@ -102,6 +105,7 @@ pub fn show(state: &mut VsrAppState, ui: &mut Ui) {
         source = None;
     }
     let mut pending = None;
+    let mut reveal = None;
     for (i, view) in views.clone().chain(extension).enumerate() {
         let (glyph, _, tip) = icon(view);
         let count = match view {
@@ -124,7 +128,7 @@ pub fn show(state: &mut VsrAppState, ui: &mut Ui) {
             source = Some(view);
         }
         if interactive {
-            customize(&resp, &mut layout);
+            customize(&resp, &mut layout, &mut reveal);
         }
         let active = active == Some(view);
         if active || resp.hovered() {
@@ -186,7 +190,7 @@ pub fn show(state: &mut VsrAppState, ui: &mut Ui) {
         .with_min_y(bar.top() + slot * (len + usize::from(extension.is_some())) as f32)
         .with_max_y(end);
     if interactive && blank.height() > 1. {
-        customize(&ui.interact(blank, id.with("blank"), Sense::click()), &mut layout);
+        customize(&ui.interact(blank, id.with("blank"), Sense::click()), &mut layout, &mut reveal);
     }
     if let Some(from) = source {
         if !released {
@@ -298,16 +302,39 @@ pub fn show(state: &mut VsrAppState, ui: &mut Ui) {
         );
     }
     if layout != state.activity_bar {
-        if let Some(view) = active {
-            if state.activity_bar.pinned().any(|v| v == view) && !layout.pinned().any(|v| v == view)
-            {
-                toggle_activity_view(state, view);
+        // Only removing the active pin changes the current view. An explicitly
+        // checked box opens its view, but Reset and reordering do not.
+        if state.activity_bar.pinned().any(|v| v == state.active_view) {
+            let next = layout.visible_view(state.active_view);
+            if next != state.active_view {
+                if state.sidebar_visible {
+                    reveal = Some(next);
+                } else {
+                    state.active_view = next;
+                }
             }
         }
         state.activity_bar = layout;
+        if let Some(view) = reveal.filter(|view| active != Some(*view)) {
+            state.sidebar_visible = true;
+            state.active_view = view;
+            if !state.terminal_focused && !state.debug_console_focused {
+                ui.memory_mut(|m| m.stop_text_input());
+                state.editor_focused = state.active_doc().is_some();
+                if view == ActivityView::Explorer {
+                    crate::ui::sidebar::focus_explorer(state, ui.ctx());
+                }
+            }
+            if view == ActivityView::SourceControl {
+                state.spawn_git_status();
+            }
+        }
         ui.ctx().request_repaint();
     } else if let Some(view) = pending {
         toggle_activity_view(state, view);
+        if !state.sidebar_visible && !state.terminal_focused && !state.debug_console_focused {
+            ui.memory_mut(|m| m.stop_text_input());
+        }
         if view == ActivityView::ExtensionViews && state.sidebar_visible {
             state.host.trees.open_sole();
         }

@@ -177,7 +177,9 @@ pub fn execute_command(state: &mut VsrAppState, ctx: &Context, command_id: &str)
         }
         "workbench.action.toggleSidebarVisibility" => {
             state.sidebar_visible = !state.sidebar_visible;
-            if !state.sidebar_visible && !state.terminal_focused && !state.debug_console_focused {
+            if state.sidebar_visible {
+                state.active_view = state.activity_bar.visible_view(state.active_view);
+            } else if !state.terminal_focused && !state.debug_console_focused {
                 ctx.memory_mut(|m| m.stop_text_input());
                 state.editor_focused = state.active_doc().is_some();
             }

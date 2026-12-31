@@ -1289,6 +1289,9 @@ impl VsrAppState {
             || folders.len() == 1
             || !folders.iter().any(|(path, _)| Some(path) == self.untitled_origin.as_ref())
         {
+            if self.workspace_id() != Some(file.as_ref().unwrap_or(&canonical)) {
+                crate::session::flush_activity_bar(self);
+            }
             self.untitled_origin = None;
         }
         self.workspace_file = file;

@@ -120,27 +120,51 @@ pub(super) struct Label {
 // On a narrow strip, "service-alpha" and "service-beta" might otherwise
 // both read "serv…". Only omit their shared prefix if the full label won't
 // fit. Sort just the tabs with descriptions, leaving the usual case empty.
-fn distinguish_clipped(labels: &mut [Label]) {
-    let mut order: Vec<_> = (0..labels.len()).filter(|&i| labels[i].detail.is_some()).collect();
-    order.sort_unstable_by_key(|&i| labels[i].key());
+fn distinguish_clipped(names: &[String], dirs: &[String]) -> Vec<usize> {
+    let mut order: Vec<_> = (0..dirs.len()).filter(|&i| !dirs[i].is_empty()).collect();
+    order.sort_unstable_by_key(|&i| (&names[i], &dirs[i]));
+    let shared_start = |a: usize, b: usize| {
+        let x = &dirs[a];
+        let shared = x.bytes().zip(dirs[b].bytes()).take_while(|(l, r)| l == r).count();
+        let start = x.floor_char_boundary(shared);
+        if x[..start].chars().nth(2).is_some() {
+            start
+        } else {
+            0
+        }
+    };
+    let mut starts = vec![0; dirs.len()];
     for pair in order.windows(2) {
         let (a, b) = (pair[0], pair[1]);
-        let (left, x) = labels[a].key();
-        let (right, y) = labels[b].key();
-        if left != right || x == y || x.contains(r"\u{") || y.contains(r"\u{") {
+        let (x, y) = (&dirs[a], &dirs[b]);
+        if names[a] != names[b] || x == y || x.contains(r"\u{") || y.contains(r"\u{") {
             continue;
         }
-        let shared = x.bytes().zip(y.bytes()).take_while(|(l, r)| l == r).count();
-        let start = x.floor_char_boundary(shared);
-        if x[..start].chars().nth(2).is_none() {
-            continue;
-        }
+        let start = shared_start(a, b);
         for i in [a, b] {
-            if start < labels[i].key().1.len() {
-                labels[i].clipped_start = labels[i].clipped_start.max(start);
+            if start < dirs[i].len() {
+                starts[i] = starts[i].max(start);
             }
         }
     }
+    // Two pairs such as service-a-1/2 and service-b-1/2 would both become
+    // …1 and …2. For each collision, retain the differing branch as well.
+    order.retain(|&i| starts[i] > 0);
+    let short = |i: usize| (&names[i], &dirs[i][starts[i]..]);
+    order.sort_unstable_by_key(|&i| (short(i), &dirs[i]));
+    let mut collisions = Vec::new();
+    for group in order.chunk_by(|&a, &b| short(a) == short(b)) {
+        let first = group[0];
+        let last = group[group.len() - 1];
+        if dirs[first] != dirs[last] {
+            let start = shared_start(first, last);
+            collisions.extend(group.iter().map(|&i| (i, start)));
+        }
+    }
+    for (i, start) in collisions {
+        starts[i] = if start < dirs[i].len() { start } else { 0 };
+    }
+    starts
 }
 
 pub(super) fn layout(state: &VsrAppState, painter: &Painter) -> Vec<Label> {
@@ -156,6 +180,7 @@ pub(super) fn layout(state: &VsrAppState, painter: &Painter) -> Vec<Label> {
         })
         .collect();
     let dirs = descriptions(state, &names);
+    let starts = distinguish_clipped(&names, &dirs);
     let make = |mut label: String, size| {
         // A path may be thousands of characters long. Only lay out a bounded
         // prefix on each frame; hover uses the original escaped path.
@@ -165,24 +190,26 @@ pub(super) fn layout(state: &VsrAppState, painter: &Painter) -> Vec<Label> {
         }
         painter.layout_no_wrap(label, FontId::proportional(size), state.palette.foreground)
     };
-    let mut labels: Vec<_> = names
+    names
         .into_iter()
         .zip(dirs)
-        .map(|(name, dir)| Label {
-            title: make(name, SIZE),
-            detail: (!dir.is_empty()).then(|| make(dir, DETAIL)),
-            clipped_start: 0,
+        .zip(starts)
+        .map(|((name, mut dir), mut clipped_start)| {
+            // Choose the distinct part before capping a very long path.
+            if clipped_start > 0 && dir.len() > 320 && dir.chars().nth(320).is_some() {
+                dir = format!("…{}", &dir[clipped_start..]);
+                clipped_start = 0;
+            }
+            Label {
+                title: make(name, SIZE),
+                detail: (!dir.is_empty()).then(|| make(dir, DETAIL)),
+                clipped_start,
+            }
         })
-        .collect();
-    distinguish_clipped(&mut labels);
-    labels
+        .collect()
 }
 
 impl Label {
-    fn key(&self) -> (&str, &str) {
-        (self.title.text(), self.detail.as_ref().map_or("", |dir| dir.text()))
-    }
-
     pub(super) fn caption(&self, pinned: bool) -> String {
         let mut name = self.title.text().to_owned();
         if let Some(dir) = &self.detail {

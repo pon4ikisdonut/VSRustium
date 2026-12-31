@@ -1,5 +1,7 @@
 use super::*;
-use crate::state::ActivityView::{Debug, Explorer, ExtensionViews, Extensions, Search, Testing};
+use crate::state::ActivityView::{
+    Debug, Explorer, ExtensionViews, Extensions, Search, SourceControl, Testing,
+};
 use egui::{Context, Event, FullOutput, Modifiers, PointerButton, Pos2};
 use PointerButton::{Primary, Secondary};
 
@@ -92,7 +94,7 @@ fn activity_bar_menu_hides_active_icon_and_commands_reveal_it_temporarily() -> a
     let glyph = icon(Explorer).0.to_string();
     assert!(text(&rail.frame(vec![]), &glyph).is_some());
     rail.menu(pos2(24., 24.), "Explorer");
-    assert!(!rail.state.sidebar_visible);
+    assert!(rail.state.sidebar_visible && rail.state.active_view == Search);
     let pins = rail.state.activity_bar;
     assert_eq!(pins.pinned().next(), Some(Search));
     assert!(text(&rail.frame(vec![]), &glyph).is_none());
@@ -111,6 +113,60 @@ fn activity_bar_menu_hides_active_icon_and_commands_reveal_it_temporarily() -> a
     assert_eq!(rail.state.active_view, Search);
     assert!(rail.state.sidebar_visible);
     assert!(text(&rail.frame(vec![]), &glyph).is_some());
+    Ok(())
+}
+
+#[test]
+fn activity_bar_pins_open_views_and_reopening_the_sidebar_skips_temporary_icons(
+) -> anyhow::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let mut rail = Rail::new(&dir)?;
+    let blank = pos2(24., 304.);
+    let sidebar = "workbench.action.toggleSidebarVisibility";
+    rail.state.activity_bar.move_to(Testing, Explorer);
+    rail.state.active_view = Debug;
+    rail.state.search.query = "keep me".into();
+    rail.menu(blank, "Run and Debug");
+    // Explorer wins even though Testing was moved above it.
+    assert!(rail.state.sidebar_visible && rail.state.active_view == Explorer);
+    let pins = rail.state.activity_bar;
+    execute_command(&mut rail.state, &rail.ctx, "workbench.view.debug");
+    assert!(rail.state.sidebar_visible && rail.state.active_view == Debug);
+    assert_eq!(rail.state.activity_bar, pins);
+    rail.state.editor_focused = false;
+    execute_command(&mut rail.state, &rail.ctx, sidebar);
+    assert!(!rail.state.sidebar_visible && rail.state.editor_focused);
+    execute_command(&mut rail.state, &rail.ctx, sidebar);
+    assert!(rail.state.sidebar_visible && rail.state.active_view == Explorer);
+    assert_eq!(rail.state.activity_bar, pins);
+    execute_command(&mut rail.state, &rail.ctx, sidebar);
+    rail.menu(blank, "Explorer");
+    assert!(!rail.state.sidebar_visible);
+    assert_eq!(rail.state.active_view, Testing);
+    rail.menu(blank, "Run and Debug");
+    assert!(rail.state.sidebar_visible && rail.state.active_view == Debug);
+    assert!(rail.state.activity_bar.pinned().any(|v| v == Debug));
+    rail.menu(blank, "Run and Debug");
+    assert!(rail.state.sidebar_visible && rail.state.active_view == Testing);
+    assert_eq!(rail.state.search.query, "keep me");
+    assert_eq!(rail.state.active_doc().unwrap().buffer.text(), "draft");
+    Ok(())
+}
+
+#[test]
+fn activity_bar_last_pin_stays_available_when_the_sidebar_is_closed() -> anyhow::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let mut rail = Rail::new(&dir)?;
+    for view in [Search, SourceControl, Debug, Extensions, Testing] {
+        rail.state.activity_bar.toggle(view);
+    }
+    rail.state.editor_focused = false;
+    rail.click(pos2(24., 24.), Primary);
+    assert!(!rail.state.sidebar_visible && rail.state.editor_focused);
+    rail.menu(pos2(24., 72.), "Explorer");
+    assert_eq!(rail.state.activity_bar.pinned().collect::<Vec<_>>(), [Explorer]);
+    assert!(!rail.state.sidebar_visible);
+    assert!(rail.state.editor_focused);
     Ok(())
 }
 

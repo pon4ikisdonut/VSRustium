@@ -43,6 +43,18 @@ impl Layout {
         self.items().filter_map(|(view, pinned)| pinned.then_some(view))
     }
 
+    /// A command can show an unpinned view temporarily. Reopening the bar or
+    /// hiding its active icon should return to a view that is still pinned.
+    pub(crate) fn visible_view(self, current: ActivityView) -> ActivityView {
+        if current == ActivityView::ExtensionViews || self.pinned().any(|v| v == current) {
+            current
+        } else if self.pinned().any(|v| v == Explorer) {
+            Explorer
+        } else {
+            self.pinned().next().unwrap_or_default()
+        }
+    }
+
     pub(crate) fn toggle(&mut self, view: ActivityView) {
         let last = self.pinned().count() == 1;
         if let Some((_, pin)) = self.0.iter_mut().find(|(v, _)| *v == view) {

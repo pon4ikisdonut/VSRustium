@@ -30,6 +30,7 @@ pub(crate) struct History(Arc<Mutex<VecDeque<Revision>>>);
 struct Revision {
     path: PathBuf,
     digest: [u8; 32],
+    activity_bar: activity_bar::Layout,
 }
 
 impl History {
@@ -41,16 +42,30 @@ impl History {
             .any(|entry| entry.path == path && &entry.digest == digest)
     }
 
-    fn remember(&self, path: &Path, digest: [u8; 32]) {
+    fn activity_bar(&self, path: &Path) -> activity_bar::Layout {
+        self.0
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .find(|entry| entry.path == path)
+            .map(|entry| entry.activity_bar)
+            .unwrap_or_default()
+    }
+
+    fn remember(&self, path: &Path, digest: [u8; 32], activity_bar: activity_bar::Layout) {
         let mut recent = self.0.lock().unwrap_or_else(|e| e.into_inner());
         recent.retain(|entry| entry.path != path);
-        recent.push_front(Revision { path: path.to_owned(), digest });
+        recent.push_front(Revision { path: path.to_owned(), digest, activity_bar });
         recent.truncate(128);
     }
 }
 
 #[derive(Serialize, Deserialize)]
 struct Session<T = String> {
+    // Keep this first so editor_digest can skip just the preference without
+    // serializing or scanning the document backups again.
+    #[serde(default, skip_serializing_if = "activity_bar::Layout::is_default")]
+    activity_bar: activity_bar::Layout,
     workspace: Option<PathBuf>,
     active: Option<u64>,
     secondary: Option<u64>,
@@ -59,11 +74,22 @@ struct Session<T = String> {
     right_pane_active: bool,
     #[serde(default, deserialize_with = "restore_layout", skip_serializing_if = "Option::is_none")]
     split_layout: Option<Layout>,
-    #[serde(default, skip_serializing_if = "activity_bar::Layout::is_default")]
-    activity_bar: activity_bar::Layout,
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     pinned: BTreeSet<u64>,
     tabs: Vec<(u64, Tab<T>)>,
+}
+
+// Only skip an exact leading field in our validated JSON. For other encodings,
+// compare conservatively so a changed backup can never be mistaken for a pin.
+fn editor_digest(bytes: &[u8]) -> [u8; 32] {
+    let fields = bytes.strip_prefix(b"{").unwrap_or(bytes);
+    let editors = fields.strip_prefix(br#""activity_bar":"#).and_then(|value| {
+        let mut layout =
+            serde_json::Deserializer::from_slice(value).into_iter::<serde::de::IgnoredAny>();
+        layout.next()?.ok()?;
+        value[layout.byte_offset()..].strip_prefix(b",")
+    });
+    Sha256::digest(editors.unwrap_or(fields)).into()
 }
 
 // A damaged layout preference must not prevent recovery of unsaved text.
@@ -204,6 +230,28 @@ pub(crate) fn begin(state: &mut VsrAppState) {
     connect(state, |state| restore(state).map(|_| ()));
 }
 
+/// A folder change can beat the next periodic checkpoint. Flush only the
+/// outgoing workspace while its identity and exclusive lock still agree.
+pub(crate) fn flush_activity_bar(state: &mut VsrAppState) {
+    if !state.hot_exit_enabled || !requested(state) {
+        return;
+    }
+    let Ok((owner, path)) = current_owner(state) else { return };
+    // A previous write can be saving a non-default layout while the user
+    // clicks Reset. Let it finish before comparing the saved pins.
+    if let Err(error) = owner.finish() {
+        tracing::warn!("Could not finish the outgoing recovery checkpoint: {error}");
+    }
+    if state.recovery_history.activity_bar(&path) != state.activity_bar {
+        if let Err(error) = save(state) {
+            state.toast(
+                NotificationLevel::Warning,
+                format!("Could not save the Activity Bar layout. {error}"),
+            );
+        }
+    }
+}
+
 fn connect(state: &mut VsrAppState, on_lock: impl FnOnce(&mut VsrAppState) -> Result<()>) {
     state.hot_exit_enabled = false;
     state.session_lock = None;
@@ -301,7 +349,7 @@ impl Session<Captured> {
         ensure!(bytes.len() as u64 <= storage::MAX_SESSION_BYTES, "Session exceeds 64 MiB");
         storage::validate(path)?;
         atomic_write(path, &bytes)?;
-        history.remember(path, Sha256::digest(&bytes).into());
+        history.remember(path, editor_digest(&bytes), self.activity_bar);
         Ok(())
     }
 }
@@ -366,15 +414,12 @@ pub fn restore(state: &mut VsrAppState) -> Result<usize> {
     ensure!(session.workspace.as_ref() == state.workspace_id(), "Session workspace mismatch");
     // Apply workspace preferences even when the tabs are already live.
     state.activity_bar = session.activity_bar;
-    if state.active_view != crate::state::ActivityView::ExtensionViews
-        && !state.activity_bar.pinned().any(|v| v == state.active_view)
-    {
-        state.active_view = state.activity_bar.pinned().next().unwrap_or_default();
-    }
-    // Compare the entire validated checkpoint. If another window saved a
-    // different draft under the same title or ID, recover it independently.
-    let digest = Sha256::digest(&bytes).into();
+    state.active_view = state.activity_bar.visible_view(state.active_view);
+    // Another window may have changed only its Activity Bar pins. Still
+    // recover any different draft under the same title or ID independently.
+    let digest = editor_digest(&bytes);
     if state.recovery_history.seen(&path, &digest) {
+        state.recovery_history.remember(&path, digest, session.activity_bar);
         return Ok(0);
     }
     let explicit = state.active_doc().and(state.active_tab);
@@ -479,7 +524,7 @@ pub fn restore(state: &mut VsrAppState) -> Result<usize> {
     state.editor_focused = state.active_doc().is_some();
     // Opening a batch of restored tabs is not user navigation.
     state.navigation = Default::default();
-    state.recovery_history.remember(&path, digest);
+    state.recovery_history.remember(&path, digest, session.activity_bar);
     Ok(restored)
 }
 
@@ -536,6 +581,45 @@ mod tests {
     }
 
     #[test]
+    fn activity_bar_changes_in_another_window_do_not_replay_the_same_draft() -> Result<()> {
+        use crate::state::ActivityView::Search;
+        let dir = tempfile::tempdir()?;
+        let base = dir.path().canonicalize()?;
+        let other = base.join("second");
+        fs::create_dir(&other)?;
+        let mut first = window(&base)?;
+        begin(&mut first);
+        let draft = first.new_untitled_tab();
+        first.active_doc_mut().unwrap().insert_text("draft");
+        first.set_tab_pinned(draft, true);
+        save(&first)?;
+        let path = session_path(&first);
+        assert!(first.try_open_folder(&other));
+        begin(&mut first);
+        first.active_doc_mut().unwrap().insert_text(" local edit");
+
+        let mut second = window(&base)?;
+        begin(&mut second);
+        assert_eq!(second.active_doc().unwrap().buffer.text(), "draft");
+        second.activity_bar.toggle(Search);
+        save(&second)?;
+        let checkpoint = fs::read(&path)?;
+        second.session_lock = None;
+
+        assert!(first.try_open_folder(&base));
+        begin(&mut first);
+        assert_eq!(first.activity_bar, second.activity_bar);
+        assert_eq!(first.tabs.len(), 1);
+        assert_eq!(first.active_tab, Some(draft));
+        assert!(first.tab_pinned(draft));
+        assert_eq!(first.active_doc().unwrap().buffer.text(), "draft local edit");
+        // Merely applying the other window's layout must not trigger a write.
+        assert!(first.try_open_folder(&other));
+        assert_eq!(fs::read(path)?, checkpoint);
+        Ok(())
+    }
+
+    #[test]
     fn revisiting_recovery_does_not_suppress_new_drafts_from_another_window() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let base = dir.path().canonicalize()?;
@@ -548,10 +632,12 @@ mod tests {
         first.session_lock = None;
         begin(&mut second);
         assert_eq!(second.active_doc().unwrap().buffer.text(), "ours");
+        second.activity_bar.toggle(crate::state::ActivityView::Search);
         second.active_doc_mut().unwrap().insert_text(" changed elsewhere");
         save(&second)?;
         second.session_lock = None;
         begin(&mut first);
+        assert_eq!(first.activity_bar, second.activity_bar);
         assert_eq!(first.active_doc().unwrap().buffer.text(), "ours");
         let editors = first
             .tabs
@@ -643,6 +729,72 @@ mod tests {
         assert_eq!(restored.active_doc().unwrap().buffer.text(), "draft one");
         assert!(restored.has_dirty_tabs());
         assert_eq!(fs::read_to_string(a)?, "one");
+        Ok(())
+    }
+
+    #[test]
+    fn activity_bar_switch_before_checkpoint_keeps_only_the_outgoing_layout() -> Result<()> {
+        use crate::state::ActivityView::{Explorer, Search, Testing};
+        let dir = tempfile::tempdir()?;
+        let base = dir.path().canonicalize()?;
+        let other = base.join("second");
+        fs::create_dir(&other)?;
+        let mut state = window(&base)?;
+        begin(&mut state);
+        let draft = state.new_untitled_tab();
+        state.active_doc_mut().unwrap().insert_text("draft");
+        state.set_tab_pinned(draft, true);
+        state.activity_bar.move_to(Testing, Explorer);
+        state.activity_bar.toggle(Search);
+        let first = state.activity_bar;
+        let first_path = session_path(&state);
+        // No explicit Save or periodic checkpoint between the drag and Open.
+        assert!(state.try_open_folder(&other));
+        let second_path = session_path(&state);
+        assert!(first_path.is_file() && !second_path.exists());
+        begin(&mut state);
+        assert!(state.activity_bar.is_default());
+        state.activity_bar.toggle(Testing);
+        start_checkpoint(&state, &egui::Context::default(), fingerprint(&state))?;
+        state.activity_bar = activity_bar::Layout::default();
+        assert!(state.try_open_folder(&base));
+        let second: Session = serde_json::from_slice(&fs::read(&second_path)?)?;
+        assert_eq!(second.workspace.as_ref(), Some(&other));
+        assert!(second.activity_bar.is_default());
+        begin(&mut state);
+        assert_eq!(state.activity_bar, first);
+        assert_eq!(state.tabs.len(), 1);
+        assert!(state.tab_pinned(draft));
+        assert_eq!(state.active_doc().unwrap().buffer.text(), "draft");
+        Ok(())
+    }
+
+    #[test]
+    fn activity_bar_switch_never_writes_without_current_ownership_and_hot_exit() -> Result<()> {
+        use crate::state::ActivityView::{Debug, Search};
+        let dir = tempfile::tempdir()?;
+        let base = dir.path().canonicalize()?;
+        let other = base.join("second");
+        fs::create_dir(&other)?;
+        let mut state = window(&base)?;
+        begin(&mut state);
+        state.new_untitled_tab();
+        state.active_doc_mut().unwrap().insert_text("old draft");
+        save(&state)?;
+        let first_path = session_path(&state);
+        let before = fs::read(&first_path)?;
+        state.activity_bar.toggle(Search);
+        // The preference can change in the same frame as the switch.
+        state.settings.extra.insert("files.hotExit".into(), serde_json::json!("off"));
+        assert!(state.try_open_folder(&other));
+        let second_path = session_path(&state);
+        state.settings.extra.remove("files.hotExit");
+        // A second switch before begin() still holds the first folder's lock.
+        state.activity_bar.toggle(Debug);
+        state.active_doc_mut().unwrap().insert_text("new ");
+        assert!(state.try_open_folder(&base));
+        assert_eq!(fs::read(&first_path)?, before);
+        assert!(!second_path.exists());
         Ok(())
     }
 
