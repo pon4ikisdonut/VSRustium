@@ -235,23 +235,20 @@ fn show_explorer(state: &mut VsrAppState, ui: &mut Ui) {
         view.clear_selection();
     }
 
-    let tool_width = if root.is_some() && ui.rect_contains_pointer(ui.available_rect_before_wrap())
+    let header_count = usize::from(!view.hide_outline) + usize::from(!view.hide_timeline);
+    let header_h = (ui.available_height() / (1 + header_count) as f32).clamp(0., 28.);
+    let tool_width = if root.is_some()
+        && ui.available_width() >= 136.
+        && header_h >= ROW
+        && ui.rect_contains_pointer(ui.available_rect_before_wrap())
     {
         4.0 * ROW + 8.0
     } else {
         0.0
     };
-    let (rect, clicked) = section_header(
-        ui,
-        &p,
-        &crate::ui::review::text(&title),
-        !view.collapsed,
-        tool_width,
-        false,
-    );
-    if clicked {
-        view.collapsed = !view.collapsed;
-    }
+    let collapsed = view.collapsed;
+    let keys = explorer::keys(state, ui, &mut view);
+    let rect = Part::Workspace.header(state, ui, &mut view, &title, header_h.min(26.), tool_width);
     if let Some(dir) = root.as_deref().filter(|_| tool_width > 0.0) {
         let mut bar = ui.new_child(
             egui::UiBuilder::new()
@@ -301,20 +298,19 @@ fn show_explorer(state: &mut VsrAppState, ui: &mut Ui) {
         }
     }
 
-    let header_count = usize::from(!view.hide_outline) + usize::from(!view.hide_timeline);
     let body_count = usize::from(!view.hide_outline && view.outline)
         + usize::from(!view.hide_timeline && view.timeline);
-    let available = (ui.available_height() - header_count as f32 * ROW).max(0.0);
+    let available = (ui.available_height() - header_count as f32 * header_h).max(0.0);
     let body_h = if view.collapsed {
         available / body_count.max(1) as f32
     } else {
         (available * 0.26).min(220.0)
     };
-    if !view.collapsed {
+    if !view.collapsed && available > 0. {
         let h = available - body_count as f32 * body_h;
         let mut body = explorer_body(ui, "files", h);
         if let Some(dir) = root.as_deref() {
-            explorer_tree(state, &mut body, dir, &mut view, changed || clicked);
+            explorer_tree(state, &mut body, dir, &mut view, changed || collapsed, keys);
         } else {
             ScrollArea::vertical().show(&mut body, |ui| {
                 egui::Frame::new().inner_margin(egui::Margin::symmetric(20, 12)).show(ui, |ui| {
@@ -346,20 +342,14 @@ fn show_explorer(state: &mut VsrAppState, ui: &mut Ui) {
         }
     }
     if !view.hide_outline {
-        if section_header(ui, &p, "Outline", view.outline, 0.0, true).1 {
-            view.outline = !view.outline;
-            ui.ctx().request_discard("Resize Explorer outline");
-        }
-        if view.outline {
+        Part::Outline.header(state, ui, &mut view, "Outline", header_h, 0.);
+        if view.outline && body_h > 0. {
             show_outline(state, &mut explorer_body(ui, "outline", body_h));
         }
     }
     if !view.hide_timeline {
-        if section_header(ui, &p, "Timeline", view.timeline, 0.0, true).1 {
-            view.timeline = !view.timeline;
-            ui.ctx().request_discard("Resize Explorer timeline");
-        }
-        if view.timeline {
+        Part::Timeline.header(state, ui, &mut view, "Timeline", header_h, 0.);
+        if view.timeline && body_h > 0. {
             show_timeline(state, &mut explorer_body(ui, "timeline", body_h));
         }
     }
@@ -476,11 +466,13 @@ fn explorer_tree(
     root: &std::path::Path,
     view: &mut ExplorerView,
     reveal: bool,
+    keys: Vec<egui::Key>,
 ) {
-    let keys = explorer::keys(state, ui);
     let focused = explorer_focused(state, ui.ctx());
     let focus = std::mem::take(&mut view.reveal_selection);
     let reveal = reveal || (focus && view.selection().is_none());
+    let style =
+        style::TreeStyle::new(state, ui.rect_contains_pointer(ui.available_rect_before_wrap()));
     let Some(tree) = state.file_tree.as_mut() else { return };
     let active = view.last_file.as_deref();
     let root = active
@@ -558,7 +550,22 @@ fn explorer_tree(
     let mut find_folder = None;
     let mut next_overlay = None;
     let p = &state.palette;
-    let guides = ui.rect_contains_pointer(ui.available_rect_before_wrap());
+    let selection = if focused {
+        view.selection()
+    } else if state.editor_focused {
+        active
+    } else {
+        view.selection().or(active)
+    };
+    let active_dir = selection.and_then(|path| {
+        if view.selected_dir.as_deref() == Some(path) && view.row_hint < rows.len {
+            let dir = rows.row(view.row_hint).1;
+            if dir.path == path && dir.expanded && !dir.children.is_empty() {
+                return Some(path);
+            }
+        }
+        path.parent()
+    });
     let ctx = ui.ctx().clone();
     let mut reveal_parent = None;
     let output = scroll.show_rows(ui, ROW, rows.len, |ui, range| {
@@ -585,76 +592,39 @@ fn explorer_tree(
                 continue;
             }
             let resp = ui.interact(hit, ui.id().with(&row.path), Sense::click());
-            let selection = if focused {
-                view.selection()
-            } else if state.editor_focused {
-                active
-            } else {
-                view.selection().or(active)
-            };
             let selected = selection == Some(row.path.as_path());
             let painter = &ui.painter_at(hit);
             if slot.is_some() {
                 painter.rect_filled(rect, 0, p.side_bar_bg);
             }
-            if selected {
-                let color =
-                    if state.editor_focused { p.list_hover_bg } else { p.list_active_selection_bg };
-                painter.rect_filled(rect, 0, color);
-                if focused {
-                    painter.rect_stroke(rect, 0, (1., p.focus_border), egui::StrokeKind::Inside);
+            let git = state.git.badge(&row.path, row.is_dir).filter(|_| rect.width() >= 78.);
+            let badge = git.map(|label| decoration_color(p, label));
+            let normal = badge.unwrap_or(p.side_bar_fg);
+            let text_color = if selected {
+                style.select(painter, rect, p, focused, normal)
+            } else {
+                if resp.hovered() || resp.context_menu_opened() {
+                    style::highlight(painter, rect, p.list_hover_bg, None);
                 }
-            } else if resp.hovered() || resp.context_menu_opened() {
-                painter.rect_filled(rect, 0, p.list_hover_bg);
-            }
-
-            let base = rect.left() + 16.0;
-            if guides {
-                for level in 0..depth {
-                    painter.vline(
-                        base + level as f32 * INDENT + 0.5,
-                        rect.y_range(),
-                        Stroke::new(1.0_f32, p.side_bar_fg.gamma_multiply(0.2)),
-                    );
-                }
-            }
-
-            let x = base + depth as f32 * INDENT;
+                normal
+            };
+            let mut label = rect;
+            label.max.x -= if badge.is_some() { 28.0 } else { 8.0 };
+            let x = style.row_x(painter, rect, &rows, idx, depth, active_dir);
             let cy = rect.center().y;
-            let name_x = if row.is_dir {
+            if row.is_dir {
                 icons::codicon(
                     painter,
                     pos2(x, cy),
                     if row.expanded { '\u{eab4}' } else { '\u{eab6}' },
                     16.0,
-                    p.side_bar_fg,
+                    if selected { text_color } else { p.side_bar_fg },
                 );
-                x + 10.0
             } else if p.file_icons.visible() {
-                p.file_icons.paint(painter, pos2(x + 16.0, cy), &row.path, 16.0, p.side_bar_fg);
-                x + 28.0
-            } else {
-                x + 10.0
-            };
-
-            let git = state.git.badge(&row.path, row.is_dir);
-            let badge = git.map(|label| decoration_color(p, label));
-            let text_color = if selected && !state.editor_focused {
-                p.list_active_selection_fg
-            } else {
-                badge.unwrap_or(p.side_bar_fg)
-            };
-            let right = rect.right() - if badge.is_some() { 28.0 } else { 6.0 };
-            if name_x < right {
-                let clip = Rect::from_min_max(pos2(name_x, rect.top()), pos2(right, rect.bottom()));
-                painter.with_clip_rect(clip).text(
-                    pos2(name_x, cy),
-                    egui::Align2::LEFT_CENTER,
-                    &row.name,
-                    egui::FontId::proportional(13.0),
-                    text_color,
-                );
+                p.file_icons.paint(painter, pos2(x - 2.0, cy), &row.path, 16.0, p.side_bar_fg);
             }
+            label.min.x = x + 11.;
+            style::label(painter, label, &row.name, egui::FontId::proportional(13.), text_color);
             let center = pos2(rect.right() - 15.0, cy);
             if let Some(status) = git.filter(|_| !row.is_dir) {
                 painter.text(
@@ -905,17 +875,15 @@ fn panel_row(
     let (auto, rect) = ui.allocate_space(vec2(ui.available_width(), ROW));
     let resp = ui.interact(rect, key.unwrap_or(auto), Sense::click());
     if resp.hovered() {
-        ui.painter().rect_filled(rect, 0, p.list_hover_bg);
+        style::highlight(ui.painter(), rect, p.list_hover_bg, None);
     }
-    let center = rect.left_center() + vec2(20.0 + depth as f32 * INDENT, 0.0);
+    let offset = (depth as f32 * INDENT).min((rect.width() - 71.).max(0.));
+    let center = rect.left_center() + vec2(22.0 + offset, 0.0);
     icons::codicon(ui.painter(), center, glyph, 16.0, p.side_bar_fg);
-    ui.painter().with_clip_rect(rect).text(
-        center + vec2(12.0, 0.0),
-        egui::Align2::LEFT_CENTER,
-        label,
-        egui::FontId::proportional(13.0),
-        p.side_bar_fg,
-    );
+    let mut bounds = rect;
+    bounds.min.x = center.x + 13.;
+    bounds.max.x -= 8.;
+    style::label(ui.painter(), bounds, label, egui::FontId::proportional(13.0), p.side_bar_fg);
     resp.on_hover_cursor(egui::CursorIcon::PointingHand)
 }
 
@@ -1105,10 +1073,10 @@ mod controls;
 mod explorer;
 mod outline;
 pub(super) use controls::confirmation_modal;
-use explorer::release_explorer;
 pub(crate) use explorer::{
     explorer_focused, finish_rename, focus_explorer, pause_explorer, rename_file,
 };
+use explorer::{release_explorer, style, Part};
 mod debug;
 mod extensions;
 mod search;
@@ -1266,7 +1234,7 @@ mod explorer_tests {
             let _ = ctx.run(input, |ctx| {
                 egui::CentralPanel::default().frame(egui::Frame::NONE).show(ctx, |ui| {
                     ui.spacing_mut().item_spacing.y = 0.0;
-                    explorer_tree(&mut app, ui, &root, &mut view, true);
+                    explorer_tree(&mut app, ui, &root, &mut view, true, vec![]);
                 });
             });
         };

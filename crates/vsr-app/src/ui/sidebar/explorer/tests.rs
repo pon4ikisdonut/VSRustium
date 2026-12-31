@@ -6,6 +6,7 @@ use eframe::App;
 use egui::{pos2, Modifiers, PointerButton, Pos2, RawInput, Rect};
 use std::fs;
 
+mod headers;
 mod rename;
 
 const FOCUS: &str = "workbench.files.action.focusFilesExplorer";

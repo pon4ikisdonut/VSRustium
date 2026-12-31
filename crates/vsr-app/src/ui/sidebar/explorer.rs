@@ -4,6 +4,10 @@ use egui::{Context, Event, Key};
 use std::path::{Path, PathBuf};
 use vsr_workspace::{FileNode, FileTree};
 
+mod sections;
+pub(super) mod style;
+pub(super) use sections::Part;
+
 #[cfg(test)]
 mod tests;
 
@@ -14,11 +18,12 @@ mod tests;
 struct Focus {
     pass: u64,
     menu: bool,
+    part: Part,
 }
 
-fn remember(state: &VsrAppState, ctx: &Context, menu: bool) {
+fn remember(state: &VsrAppState, ctx: &Context, menu: bool, part: Part) {
     let pass = ctx.cumulative_pass_nr();
-    ctx.data_mut(|d| d.insert_temp(explorer_id(state), Focus { pass, menu }));
+    ctx.data_mut(|d| d.insert_temp(explorer_id(state), Focus { pass, menu, part }));
 }
 
 pub(super) fn release_explorer(state: &VsrAppState, ctx: &Context) {
@@ -26,16 +31,20 @@ pub(super) fn release_explorer(state: &VsrAppState, ctx: &Context) {
 }
 
 pub(crate) fn pause_explorer(state: &VsrAppState, ctx: &Context) {
-    if focus(state, ctx).is_some() {
-        remember(state, ctx, true);
+    if let Some(owner) = focus(state, ctx) {
+        remember(state, ctx, true, owner.part);
     }
 }
 
 pub(crate) fn explorer_focused(state: &VsrAppState, ctx: &Context) -> bool {
-    focus(state, ctx).is_some_and(|focus| !focus.menu)
+    focus(state, ctx).is_some_and(|focus| !focus.menu && focus.part == Part::Tree)
 }
 
 fn focus(state: &VsrAppState, ctx: &Context) -> Option<Focus> {
+    owner(state, ctx, false)
+}
+
+fn owner(state: &VsrAppState, ctx: &Context, tab: bool) -> Option<Focus> {
     if !state.sidebar_visible
         || state.active_view != ActivityView::Explorer
         || state.editor_focused
@@ -43,25 +52,44 @@ fn focus(state: &VsrAppState, ctx: &Context) -> Option<Focus> {
         || state.debug_console_focused
         || state.find_bar.open
         || state.dragged_tab_id.is_some()
-        || state.file_tree.is_none()
     {
         return None;
     }
     let pass = ctx.cumulative_pass_nr();
     let last = ctx.data(|d| d.get_temp::<Focus>(explorer_id(state)))?;
-    (pass.saturating_sub(last.pass) <= 1
-        && ctx.input(|i| i.focused)
-        && ctx.memory(|m| m.focused().is_none() && !m.any_popup_open())
-        && !crate::app::modal_input_active(state, ctx))
-    .then_some(last)
+    if pass.saturating_sub(last.pass) > 1
+        || (last.part == Part::Tree && state.file_tree.is_none())
+        || !ctx.input(|i| i.focused)
+        || ctx.memory(|m| m.any_popup_open())
+        || crate::app::modal_input_active(state, ctx)
+    {
+        return None;
+    }
+    // Tab can preselect the first egui widget before the sidebar draws.
+    // Only reclaim a new traversal, never a dialog or an existing field.
+    if let Some(id) = ctx.memory(|m| m.focused()) {
+        if !tab
+            || last.menu
+            || ctx.memory(|m| m.had_focus_last_frame(id))
+            || crate::app::editing_text_field(ctx)
+        {
+            return None;
+        }
+        ctx.memory_mut(|m| m.surrender_focus(id));
+    }
+    Some(last)
 }
 
 pub(super) fn take_keyboard(state: &mut VsrAppState, ctx: &Context) {
+    focus_part(state, ctx, Part::Tree);
+}
+
+fn focus_part(state: &mut VsrAppState, ctx: &Context, part: Part) {
     controls::take_keyboard(state);
     state.find_bar.request_focus = false;
     state.find_bar.open = false;
     ctx.memory_mut(|m| m.stop_text_input());
-    remember(state, ctx, false);
+    remember(state, ctx, false, part);
     ctx.request_repaint();
 }
 
@@ -133,13 +161,14 @@ pub(crate) fn finish_rename(state: &mut VsrAppState, ctx: &Context, from: &Path,
 
 // OrderedInput has already offered bindings and chord prefixes to the user.
 // Keep the remaining presses in order, even when several share an OS batch.
-pub(super) fn keys(state: &mut VsrAppState, ui: &egui::Ui) -> Vec<Key> {
+pub(super) fn keys(state: &mut VsrAppState, ui: &egui::Ui, view: &mut ExplorerView) -> Vec<Key> {
     let ctx = ui.ctx();
     let mut keys = Vec::new();
     // Keep focus while dragging the tree's scrollbar. Secondary presses
     // belong to context menus even when they are over the selected row.
     let (pressed, primary) = ui.input(|i| (i.pointer.any_pressed(), i.pointer.primary_pressed()));
-    let Some(owner) = focus(state, ctx) else {
+    let tab = !pressed && ui.input(|i| i.events.iter().any(sections::tab));
+    let Some(owner) = owner(state, ctx, tab) else {
         release_explorer(state, ctx);
         return keys;
     };
@@ -150,45 +179,68 @@ pub(super) fn keys(state: &mut VsrAppState, ui: &egui::Ui) -> Vec<Key> {
         if ui.input(|i| {
             i.key_pressed(Key::Escape) && !i.pointer.any_down() && !i.pointer.any_released()
         }) {
-            remember(state, ctx, false);
+            remember(state, ctx, false, owner.part);
             ctx.request_repaint();
         } else if owner.pass != ctx.cumulative_pass_nr() {
             release_explorer(state, ctx);
         }
         return keys;
     }
-    if pressed && (!primary || !ui.rect_contains_pointer(ui.max_rect())) {
+    if pressed && (!primary || owner.part != Part::Tree || !ui.rect_contains_pointer(ui.max_rect()))
+    {
         release_explorer(state, ctx);
         return keys;
     }
-    remember(state, ctx, false);
+    let mut part = owner.part;
+    let mut space = false;
+    let mut escape = false;
     ctx.input_mut(|input| {
         input.events.retain(|event| {
+            if std::mem::take(&mut space) && matches!(event, Event::Text(text) if text == " ") {
+                return false;
+            }
+            if sections::tab(event) {
+                let reverse = matches!(event, Event::Key { modifiers, .. } if modifiers.shift);
+                part = part.next(view, reverse, state.file_tree.is_some());
+                return false;
+            }
             let Event::Key { key, pressed: true, modifiers, .. } = event else { return true };
-            if modifiers.is_none()
-                && matches!(
-                    key,
-                    Key::ArrowUp
-                        | Key::ArrowDown
-                        | Key::ArrowLeft
-                        | Key::ArrowRight
-                        | Key::Home
-                        | Key::End
-                        | Key::Enter
-                        | Key::Escape
-                )
-            {
+            if !modifiers.is_none() {
+                return true;
+            }
+            if *key == Key::Escape {
+                escape = true;
+                return false;
+            }
+            if part != Part::Tree {
+                space = *key == Key::Space;
+                return !part.handle(view, *key);
+            }
+            if matches!(
+                key,
+                Key::ArrowUp
+                    | Key::ArrowDown
+                    | Key::ArrowLeft
+                    | Key::ArrowRight
+                    | Key::Home
+                    | Key::End
+                    | Key::Enter
+            ) {
                 keys.push(*key);
                 return false;
             }
             true
         });
     });
-    if keys.last() == Some(&Key::Escape) {
-        keys.pop();
+    if escape {
         release_explorer(state, ctx);
         state.editor_focused = state.active_doc().is_some();
         ctx.request_repaint();
+    } else {
+        if part == Part::Tree && part != owner.part {
+            view.reveal_selection = true;
+        }
+        remember(state, ctx, false, part);
     }
     keys
 }
