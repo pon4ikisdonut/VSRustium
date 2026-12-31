@@ -7,6 +7,7 @@ use vsr_config::{ContextKeys, KeyEventSpec};
 use vsr_core::AppPaths;
 
 mod breadcrumbs;
+mod labels;
 mod stacked;
 
 fn window(dir: &Path) -> anyhow::Result<(Context, VsrAppState)> {

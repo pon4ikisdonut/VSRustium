@@ -23,6 +23,7 @@ mod groups;
 mod marker;
 #[cfg(test)]
 mod split_tests;
+mod tab_labels;
 mod welcome;
 
 /// Minimum width of an editor tab in logical pixels (fit/shrink floor).
@@ -54,10 +55,14 @@ fn fit_tab_width(title: &str) -> f32 {
 /// is handled by the horizontal scroll area.
 pub fn editor_tab_widths<S: AsRef<str>>(titles: &[S], available_width: f32) -> Vec<f32> {
     let fit: Vec<f32> = titles.iter().map(|t| fit_tab_width(t.as_ref())).collect();
-    shrink_tab_widths(fit, available_width)
+    shrink_tab_widths(fit, available_width, |_| MIN_TAB_WIDTH)
 }
 
-fn shrink_tab_widths(fit: Vec<f32>, available_width: f32) -> Vec<f32> {
+fn shrink_tab_widths(
+    fit: Vec<f32>,
+    available_width: f32,
+    floor: impl Fn(usize) -> f32,
+) -> Vec<f32> {
     if fit.is_empty() {
         return fit;
     }
@@ -65,17 +70,19 @@ fn shrink_tab_widths(fit: Vec<f32>, available_width: f32) -> Vec<f32> {
     if total <= available_width {
         return fit;
     }
-    let min_total = MIN_TAB_WIDTH * fit.len() as f32;
+    let min_total: f32 = (0..fit.len()).map(&floor).sum();
     let target = available_width.max(min_total);
     let excess = total - target;
-    let shrinkable: f32 = fit.iter().map(|w| w - MIN_TAB_WIDTH).sum();
+    let shrinkable = total - min_total;
     if shrinkable <= 0.0 {
         return fit;
     }
     fit.into_iter()
-        .map(|w| {
-            let share = (w - MIN_TAB_WIDTH) / shrinkable * excess;
-            (w - share).max(MIN_TAB_WIDTH)
+        .enumerate()
+        .map(|(i, w)| {
+            let min = floor(i);
+            let share = (w - min) / shrinkable * excess;
+            (w - share).max(min)
         })
         .collect()
 }
@@ -282,11 +289,7 @@ fn show_tab_bar(state: &mut VsrAppState, ui: &mut Ui, can_drag: bool) {
     if show_markdown {
         strip.max.x -= 25.0;
     }
-    let titles: Vec<_> = state
-        .tabs
-        .iter()
-        .map(|tab| painter.layout_no_wrap(tab.title(), FontId::proportional(13.0), p.foreground))
-        .collect();
+    let titles = tab_labels::layout(state, &painter);
     let title_inset = |tab: &EditorTab, pinned: bool| {
         if p.file_icons.visible()
             || pinned
@@ -305,31 +308,30 @@ fn show_tab_bar(state: &mut VsrAppState, ui: &mut Ui, can_drag: bool) {
             .iter()
             .zip(&state.tabs)
             .map(|(title, tab)| {
-                (title.size().x.ceil() + 31.0 + title_inset(tab, state.tab_pinned(tab.id)))
-                    .clamp(MIN_TAB_WIDTH, MAX_TAB_WIDTH)
+                (title.width().ceil() + 31.0 + title_inset(tab, state.tab_pinned(tab.id)))
+                    .clamp(title.floor(), MAX_TAB_WIDTH)
             })
             .collect(),
         strip.width(),
+        |i| titles[i].floor(),
     );
     let total: f32 = widths.iter().sum();
     let scroll_id = ui.id().with("editor_tabs_scroll");
-    // Pinning can move the selected tab without changing the selection.
-    let active_position = state
-        .active_tab
-        .and_then(|id| state.tabs.iter().position(|tab| tab.id == id).map(|idx| (id, idx)));
-    let (mut offset, last_active, last_width, had_icons) = ui.data(|d| {
-        d.get_temp::<(f32, Option<(u64, usize)>, f32, bool)>(scroll_id).unwrap_or_default()
+    // Pinning, changing the format or closing a duplicate can shift the
+    // active tab without changing its ID. Leave deliberate wheel scrolling alone.
+    let active_position = state.active_tab.and_then(|id| {
+        let idx = state.tabs.iter().position(|tab| tab.id == id)?;
+        Some((id, idx, widths[..idx].iter().sum::<f32>(), widths[idx]))
+    });
+    let (mut offset, last_active, last_width) = ui.data(|d| {
+        d.get_temp::<(f32, Option<(u64, usize, f32, f32)>, f32)>(scroll_id).unwrap_or_default()
     });
     let (pointer, released) =
         ui.input(|i| (i.pointer.interact_pos(), i.pointer.primary_released()));
     if strip.width() > 0.0 && total > strip.width() {
-        if active_position != last_active
-            || last_width != strip.width()
-            || had_icons != p.file_icons.visible()
-        {
-            if let Some((_, idx)) = active_position {
-                let left: f32 = widths[..idx].iter().sum();
-                offset = offset.max(left + widths[idx] - strip.width()).min(left);
+        if active_position != last_active || last_width != strip.width() {
+            if let Some((_, _, left, width)) = active_position {
+                offset = offset.max(left + width - strip.width()).min(left);
             }
         }
         if ui.rect_contains_pointer(strip) {
@@ -338,13 +340,11 @@ fn show_tab_bar(state: &mut VsrAppState, ui: &mut Ui, can_drag: bool) {
         }
     }
     offset = offset.clamp(0.0, (total - strip.width()).max(0.0));
-    ui.data_mut(|d| {
-        d.insert_temp(scroll_id, (offset, active_position, strip.width(), p.file_icons.visible()))
-    });
+    ui.data_mut(|d| d.insert_temp(scroll_id, (offset, active_position, strip.width())));
 
     let mut x = strip.left() - offset.round();
     let painter = painter.with_clip_rect(strip);
-    for ((tab, title), width) in state.tabs.iter().zip(titles).zip(widths) {
+    for ((tab, title), width) in state.tabs.iter().zip(&titles).zip(widths) {
         let rect = Rect::from_min_max(
             pos2(x.round(), strip.top()),
             pos2((x + width).round(), strip.bottom()),
@@ -406,8 +406,10 @@ fn show_tab_bar(state: &mut VsrAppState, ui: &mut Ui, can_drag: bool) {
             rect.left_top() + vec2(title_inset(tab, pinned), 0.0),
             pos2(close.left() - 3.0, rect.bottom()),
         );
-        let origin = pos2(text_rect.left(), y - title.size().y * 0.5);
-        painter.with_clip_rect(text_rect).galley_with_override_text_color(origin, title, fg);
+        title.paint(&painter, text_rect, fg);
+        resp.widget_info(|| {
+            egui::WidgetInfo::labeled(egui::WidgetType::Button, true, title.caption(pinned))
+        });
         if close_resp.hovered() {
             painter.rect_filled(close, 4, p.input_border);
         }
@@ -449,16 +451,7 @@ fn show_tab_bar(state: &mut VsrAppState, ui: &mut Ui, can_drag: bool) {
                 }
             }
         } else if pinned || tab.file_path().is_some() {
-            resp.on_hover_ui(|ui| {
-                if pinned {
-                    ui.strong("Pinned Editor");
-                }
-                if let Some(path) = tab.file_path() {
-                    ui.label(path.to_string_lossy());
-                } else {
-                    ui.label(tab.title());
-                }
-            });
+            breadcrumb_hint(resp, || tab_labels::tooltip(tab), pinned.then_some("Pinned Editor"));
         }
     }
     let tool = |x: f32, glyph: char| {
@@ -496,15 +489,26 @@ fn show_tab_bar(state: &mut VsrAppState, ui: &mut Ui, can_drag: bool) {
     egui::popup_below_widget(ui, popup, &more, egui::PopupCloseBehavior::CloseOnClick, |ui| {
         if total > strip.width() {
             ScrollArea::vertical().max_height(240.0).show(ui, |ui| {
-                for tab in &state.tabs {
-                    let title = if state.tab_pinned(tab.id) {
-                        format!("{}  (Pinned)", tab.title())
-                    } else {
-                        tab.title()
-                    };
-                    if ui.selectable_label(Some(tab.id) == state.active_tab, title).clicked() {
+                ui.set_max_width((ui.ctx().screen_rect().width() - 32.).clamp(180., 480.));
+                ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Truncate);
+                for (tab, label) in state.tabs.iter().zip(&titles) {
+                    let pinned = state.tab_pinned(tab.id);
+                    let response = ui
+                        .push_id(tab.id, |ui| {
+                            ui.selectable_label(
+                                Some(tab.id) == state.active_tab,
+                                label.caption(pinned),
+                            )
+                        })
+                        .inner;
+                    if response.clicked() {
                         action = Some(TabAction::Select(tab.id));
                     }
+                    breadcrumb_hint(
+                        response,
+                        || tab_labels::tooltip(tab),
+                        pinned.then_some("Pinned Editor"),
+                    );
                 }
             });
             ui.separator();
@@ -539,7 +543,7 @@ fn breadcrumb_hint(response: egui::Response, text: impl FnOnce() -> String, acti
     }
     response.on_hover_ui(|ui| {
         if ui.is_sizing_pass() {
-            ui.ctx().request_discard("Measure breadcrumb tooltip");
+            ui.ctx().request_discard("Measure editor strip tooltip");
         }
         let line = ui.text_style_height(&egui::TextStyle::Body) + ui.spacing().item_spacing.y;
         let rows = ((room - ui.spacing().menu_margin.sum().y - 10.) / line) as usize;
@@ -553,6 +557,7 @@ fn breadcrumb_hint(response: egui::Response, text: impl FnOnce() -> String, acti
             ui.available_width(),
         );
         job.wrap.max_rows = rows.saturating_sub(usize::from(action.is_some())).max(1);
+        job.wrap.break_anywhere = true;
         let label = ui.painter().layout_job(job);
         let (rect, _) = ui.allocate_exact_size(label.size(), Sense::hover());
         ui.painter().galley(rect.min, label, fg);

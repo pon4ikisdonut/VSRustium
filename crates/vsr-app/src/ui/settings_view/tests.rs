@@ -175,6 +175,29 @@ fn empty_selection_clipboard_defaults_on_and_can_only_be_changed_by_the_user() -
 }
 
 #[test]
+fn tab_label_format_round_trips_from_workbench_to_settings_json() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let mut state = state_in(dir.path())?;
+    let ctx = Context::default();
+    crate::fonts::install_fonts(&ctx, None);
+    let key = "workbench.editor.labelFormat";
+    let scopes = Scopes::for_state(&state);
+    let mut page = Page { query: format!("@id:{key}"), ..Default::default() };
+    page.switch_scope(&scopes.user, &scopes);
+    ctx.data_mut(|d| d.insert_temp(scopes.id(), page));
+    let user = scopes.user;
+    for (from, to) in
+        [("default", "short"), ("short", "medium"), ("medium", "long"), ("long", "default")]
+    {
+        click(&ctx, &mut state, 540., from);
+        click(&ctx, &mut state, 540., to);
+        assert_eq!(vsr_config::parse_jsonc_value(&fs::read_to_string(&user)?)?[key], to);
+        assert_eq!(state.settings.extra[key], to);
+    }
+    Ok(())
+}
+
+#[test]
 fn semantic_highlighting_control_writes_a_boolean_or_the_theme_mode() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let mut state = state_in(dir.path())?;

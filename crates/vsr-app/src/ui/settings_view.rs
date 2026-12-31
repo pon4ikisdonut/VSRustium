@@ -731,6 +731,11 @@ fn control(
             let icon_theme = FileIconTheme::from_id(value.as_str());
             let selected = if matches!(s.kind, Kind::IconTheme) {
                 icon_theme.map_or("Seti (unknown theme)", FileIconTheme::label)
+            } else if s.key == "workbench.editor.labelFormat" {
+                match value.as_str() {
+                    Some(mode @ ("short" | "medium" | "long")) => mode,
+                    _ => "default",
+                }
             } else if s.key == SEMANTIC {
                 match value.as_bool() {
                     Some(true) => "true",

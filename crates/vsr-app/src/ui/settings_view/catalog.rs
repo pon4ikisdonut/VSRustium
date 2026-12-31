@@ -72,6 +72,13 @@ pub(super) const SETTINGS: &[Setting] = &[
         false,
     ),
     item(
+        "workbench.editor.labelFormat",
+        "Workbench › Editor: Label Format",
+        "Add a distinguishing folder to matching tab names (default), or always show the parent folder (short), workspace-relative path (medium) or absolute path (long).",
+        Choice(&["default", "short", "medium", "long"]),
+        false,
+    ),
+    item(
         "workbench.localHistory.enabled",
         "Workbench › Local History: Enabled",
         "Keep up to 20 local copies of each saved text file up to 1 MiB.",
@@ -327,6 +334,7 @@ mod tests {
         assert_eq!(count("minimap", 1), 3);
         assert_eq!(count("minimap", 3), 0);
         assert_eq!(count("@id:workbench.localHistory.enabled", 2), 1);
+        assert_eq!(count("@id:workbench.editor.labelFormat", 2), 1);
         assert_eq!(count("breadcrumbs", 1), 4);
         assert_eq!(count("@id:breadcrumbs.symbolPath", 1), 1);
         assert_eq!(count("@id:editor.inlayHints.enabled", 1), 1);
