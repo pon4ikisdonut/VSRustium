@@ -21,7 +21,7 @@ fn configuration_requires_one_explicit_bind_and_container_user() {
         "workspaceMount":"type=bind,target=/work space,source=${localWorkspaceFolder}",
         "remoteUser":"developer"
     });
-    let parse = |v: &Value| Mount::parse(v.to_string().as_bytes());
+    let parse = |v: &Value| Mount::parse(Path::new("project"), v.to_string().as_bytes());
     assert_eq!(parse(&config).unwrap(), plan(Path::new("project")).mount);
     for (key, bad) in [
         ("workspaceFolder", "/"),
@@ -29,8 +29,13 @@ fn configuration_requires_one_explicit_bind_and_container_user() {
         ("workspaceFolder", "/project//workspace"),
         ("workspaceFolder", "/work space/"),
         ("workspaceMount", "source=/tmp,target=/work space,type=bind"),
+        ("workspaceMount", "source=${localWorkspaceFolderBasename},target=/work space,type=bind"),
         ("workspaceMount", "source=${localWorkspaceFolder},target=/work space,type=volume"),
         ("workspaceMount", "source=${localWorkspaceFolder},target=/other,type=bind"),
+        (
+            "workspaceMount",
+            "target=/work space,type=bind,source=${localWorkspaceFolder},target=/other",
+        ),
         ("remoteUser", "--root"),
         ("remoteUser", "$USER"),
         ("remoteUser", "user:group"),
@@ -42,7 +47,84 @@ fn configuration_requires_one_explicit_bind_and_container_user() {
         changed[key] = json!(bad);
         assert!(parse(&changed).is_err(), "{key}: {bad}");
     }
-    assert!(Mount::parse(b"{}").is_err());
+    assert!(Mount::parse(Path::new("project"), b"{}").is_err());
+}
+
+#[test]
+fn workspace_basename_must_resolve_to_the_same_concrete_bind_target() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("Проект 1");
+    std::fs::create_dir(&root).unwrap();
+    let template = "/workspaces/${localWorkspaceFolderBasename}";
+    let expected = "/workspaces/Проект 1";
+    let config = |folder: &str, target: &str| {
+        json!({
+            "workspaceFolder": folder,
+            "workspaceMount": format!("target={target},source=${{localWorkspaceFolder}},type=bind"),
+            "remoteUser": "dev"
+        })
+        .to_string()
+    };
+    for (folder, target) in [(template, template), (expected, template), (template, expected)] {
+        let mount = Mount::parse(&root, config(folder, target).as_bytes()).unwrap();
+        assert_eq!(mount.folder, expected);
+    }
+    let data = config(template, expected);
+    assert!(Mount::parse(&dir.path().join("Проект 2"), data.as_bytes()).is_err());
+    let nested = root.join(".devcontainer");
+    std::fs::create_dir(&nested).unwrap();
+    std::fs::write(nested.join("devcontainer.json"), data).unwrap();
+    let mount = Config::read(&root, false).unwrap().unwrap().language.unwrap();
+    assert_eq!(mount.folder, expected);
+    let route = fixture_route(&root);
+    let check = |dest: &str| {
+        let info = json!({
+            "id":route.id, "os":"linux", "status":"running", "pid": 101, "started":"now",
+            "root":root, "config":route.config_path, "mounts":[["bind",root,dest]]
+        });
+        route.check_mount(&mount, info.to_string().as_bytes())
+    };
+    check(expected).unwrap();
+    assert!(check(template).is_err());
+    assert!(check("/workspaces/Проект 2").is_err());
+}
+
+#[test]
+fn workspace_basename_is_one_safe_segment_and_never_reinterpreted() {
+    let template = "/workspaces/${localWorkspaceFolderBasename}";
+    let resolve = Mount::resolve_folder;
+    for name in [
+        "",
+        "..",
+        ".",
+        "${localEnv:HOME}",
+        "${localWorkspaceFolderBasename}",
+        "repo,readonly",
+        "repo\"x",
+        "repo\nname",
+        "repo\u{202e}name",
+    ] {
+        assert!(resolve(Path::new(name), template).is_none(), "{name:?}");
+    }
+    let root = Path::new("repo");
+    for path in [
+        "/workspaces/${localEnv:NAME}",
+        "/${localWorkspaceFolder}",
+        "/${localWorkspaceFolderBasename}/../other",
+        "/prefix-${localWorkspaceFolderBasename}",
+        "/${localWorkspaceFolderBasename}/$(pwd)",
+        "/${localWorkspaceFolderBasename}/.",
+    ] {
+        assert!(resolve(root, path).is_none(), "{path:?}");
+    }
+    let long = "/${localWorkspaceFolderBasename}".repeat(1024);
+    assert!(resolve(root, &long).is_none());
+    #[cfg(unix)]
+    {
+        use std::{ffi::OsStr, os::unix::ffi::OsStrExt};
+        let bytes = Path::new(OsStr::from_bytes(b"repo\xFF"));
+        assert!(resolve(bytes, template).is_none());
+    }
 }
 
 #[test]

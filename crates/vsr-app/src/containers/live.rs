@@ -112,11 +112,14 @@ async fn disposable_docker_project() -> Result<()> {
         return Ok(());
     }
     let temp = tempfile::Builder::new().prefix("vsrustium-devcontainer-").tempdir()?;
-    let root = temp.path().canonicalize()?;
+    // Let the real CLI and VSRustium resolve the same variable independently.
+    // The existing shell, task and language checks expect exactly /workspace.
+    let root = temp.path().canonicalize()?.join("workspace");
+    fs::create_dir(&root)?;
     let label = format!(
         "vsrustium.test={}-{}",
         std::process::id(),
-        root.file_name().context("Missing temporary project")?.to_string_lossy()
+        temp.path().file_name().context("Missing temporary project")?.to_string_lossy()
     );
     let path = config(&root, true)?.context("Missing fixture configuration")?;
     fs::write(root.join(".devcontainer/lsp-fixture"), language::live::SERVER)?;
@@ -128,8 +131,8 @@ async fn disposable_docker_project() -> Result<()> {
             "runArgs":["--label",label],
             "remoteUser":"root",
             "updateRemoteUserUID":false,
-            "workspaceMount":"source=${localWorkspaceFolder},target=/workspace,type=bind",
-            "workspaceFolder":"/workspace",
+            "workspaceMount":"source=${localWorkspaceFolder},target=/${localWorkspaceFolderBasename},type=bind",
+            "workspaceFolder":"/${localWorkspaceFolderBasename}",
             "postCreateCommand":["/usr/bin/install","-m","755","/workspace/.devcontainer/lsp-fixture","/usr/local/bin/pyright-langserver"],
             "postAttachCommand":["/bin/sh","-c","printf attached > /workspace/attached"]
         }))?,

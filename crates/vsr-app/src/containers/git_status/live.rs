@@ -20,15 +20,17 @@ async fn disposable_container_git_status() -> Result<()> {
     let temp = tempfile::Builder::new().prefix("vsrustium-devgit-").tempdir()?;
     let root = temp.path().canonicalize()?;
     ensure!(!root.to_string_lossy().contains(','));
-    let label = format!("vsrustium.git={}", root.file_name().unwrap().to_string_lossy());
+    let name = root.file_name().context("Missing project name")?.to_string_lossy();
+    let label = format!("vsrustium.git={name}");
+    let destination = format!("/workspaces/{name}");
     let uid = rustix::process::geteuid().as_raw().to_string();
     fs::write(
         root.join(".devcontainer.json"),
         serde_json::to_vec(&json!({
             "image":image,
             "remoteUser":uid,
-            "workspaceMount":"source=${localWorkspaceFolder},target=/workspace,type=bind",
-            "workspaceFolder":"/workspace",
+            "workspaceMount":"source=${localWorkspaceFolder},target=/workspaces/${localWorkspaceFolderBasename},type=bind",
+            "workspaceFolder":"/workspaces/${localWorkspaceFolderBasename}",
         }))?,
     )?;
     let git = |args: &[&str]| -> Result<()> {
@@ -79,7 +81,7 @@ async fn disposable_container_git_status() -> Result<()> {
         .arg("--label")
         .arg(format!("devcontainer.config_file={}", config.path.display()))
         .arg("--mount")
-        .arg(format!("type=bind,source={},target=/workspace", root.display()))
+        .arg(format!("type=bind,source={},target={destination}", root.display()))
         .args(["--entrypoint", "/usr/bin/sleep", &image, "180"])
         .status()?;
     ensure!(status.success(), "Cannot start the local Git image");
@@ -87,6 +89,7 @@ async fn disposable_container_git_status() -> Result<()> {
         route: fixture.route(&config, "running").await?,
         mount: config.language.clone().map_err(anyhow::Error::msg)?,
     };
+    ensure!(target.mount.folder == destination);
     let owner = Arc::new(());
     let session = Arc::downgrade(&owner);
     let plan = target.inspect().await.map_err(anyhow::Error::msg)?;

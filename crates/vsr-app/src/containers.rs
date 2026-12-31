@@ -97,7 +97,7 @@ impl Config {
             hash: Sha256::digest(&bytes).into(),
             docker: commands::docker(),
             cli: Cli::discover(),
-            language: language::Mount::parse(&bytes),
+            language: language::Mount::parse(root, &bytes),
         }))
     }
 

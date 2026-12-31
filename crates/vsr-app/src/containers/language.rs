@@ -20,7 +20,30 @@ pub(super) struct Mount {
 }
 
 impl Mount {
-    pub(super) fn parse(bytes: &[u8]) -> Result<Self, String> {
+    // Expand only complete path segments, once. Never interpret a folder name
+    // as a variable or let it add fields to Docker's comma-separated --mount.
+    fn resolve_folder(root: &Path, path: &str) -> Option<String> {
+        let mut folder = String::new();
+        for segment in path.strip_prefix('/')?.split('/') {
+            let part = if segment == "${localWorkspaceFolderBasename}" {
+                root.file_name()?.to_str()?
+            } else {
+                segment
+            };
+            if matches!(part, "" | "." | "..")
+                || folder.len() + 1 + part.len() >= 4096
+                || part.contains(['\\', '$', ':', ',', '"'])
+                || crate::ui::review::text(part) != part
+            {
+                return None;
+            }
+            folder.push('/');
+            folder.push_str(part);
+        }
+        Some(folder)
+    }
+
+    pub(super) fn parse(root: &Path, bytes: &[u8]) -> Result<Self, String> {
         let text = std::str::from_utf8(bytes).map_err(|_| "Expected UTF-8 devcontainer.json")?;
         let config = vsr_config::parse_jsonc_value(text)
             .map_err(|_| "Review the JSON in devcontainer.json before starting a container tool")?;
@@ -33,23 +56,18 @@ impl Mount {
         let folder = config
             .get("workspaceFolder")
             .and_then(Value::as_str)
-            .filter(|s| {
-                s.starts_with('/')
-                    && !s.contains(['\\', '$', ':', ','])
-                    && !s.contains(char::is_control)
-                    && s[1..].split('/').all(|part| !matches!(part, "" | "." | ".."))
-            })
+            .and_then(|path| Self::resolve_folder(root, path))
             .ok_or(
-                "Set workspaceFolder to a literal absolute Linux directory, such as /workspace.",
+                "Set workspaceFolder to an absolute Linux directory such as /workspace or /workspaces/${localWorkspaceFolderBasename}. Use the variable only as a whole path segment.",
             )?;
         let mount = config.get("workspaceMount").and_then(Value::as_str).unwrap_or_default();
-        let target = format!("target={folder}");
-        let parts: Vec<_> = mount.split(',').collect();
+        let parts: Vec<_> = mount.split(',').take(4).collect();
+        let target = parts.iter().find_map(|part| part.strip_prefix("target="));
         let source = "source=${localWorkspaceFolder}";
         if parts.len() != 3
             || !parts.contains(&"type=bind")
             || !parts.contains(&source)
-            || !parts.contains(&target.as_str())
+            || target.and_then(|path| Self::resolve_folder(root, path)).as_ref() != Some(&folder)
         {
             return Err(format!("Set workspaceMount to {source},target={folder},type=bind."));
         }
@@ -63,7 +81,7 @@ impl Mount {
                     && user.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
             })
             .ok_or("Set remoteUser to an explicit Linux user name or numeric UID.")?;
-        Ok(Self { folder: folder.to_owned(), user: user.to_owned() })
+        Ok(Self { folder, user: user.to_owned() })
     }
 }
 
