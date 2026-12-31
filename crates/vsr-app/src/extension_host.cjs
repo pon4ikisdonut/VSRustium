@@ -175,7 +175,7 @@ function getConfiguration(section = '', scope) {
 // Keep object identity (including private fields) in this command. Only
 // bounded presentation strings cross the pipe, never the filter text.
 function commandPicker(seq) {
-  let number = 0, pending, closed = false;
+  let number = 0, pending, closed = false, cancelled = false;
   const field = (value, limit) => {
     if (typeof value !== 'string' || Buffer.byteLength(value) > limit)
       throw Error('Invalid or oversized extension dialog field');
@@ -198,6 +198,7 @@ function commandPicker(seq) {
     return done;
   }
   return {
+    get cancelled() { return cancelled; },
     async insert(request) {
       if (closed) return false;
       return ask({...request, id:number + 1}, 0, true);
@@ -306,7 +307,7 @@ function commandPicker(seq) {
         return;
       }
       const result = pending.many ? reply.indices : pending.count ? reply.index : reply.value;
-      if (result === null) closed = true;
+      if (result === null) { closed = true; cancelled = true; }
       else if (pending.many) {
         // A confirmed empty selection is distinct from cancellation. Never
         // accept repeated, reordered or out-of-range indices.
@@ -325,9 +326,11 @@ function commandPicker(seq) {
     }
   };
 }
+const outputs = outputChannels(calls, display);
 const api = {
   Position, Range, Selection, Uri, EndOfLine, Disposable, SnippetString,
   window: {
+    createOutputChannel:outputs.create,
     get activeTextEditor() { return calls.getStore()?.editor; },
     showTextDocument,
     onDidChangeActiveTextEditor:active.subscribe,
@@ -717,7 +720,7 @@ function verifyWorkspaceMarker(request) {
   if (!stat.isFile() || stat.nlink !== 1n || fs.realpathSync.native(file) !== file ||
       String(stat.size) !== marker.size || String(stat.mtimeNs) !== marker.modified) changed();
 }
-async function handle(request, token, picker) {
+async function handle(request, token, picker, output) {
   verifyWorkspaceMarker(request);
   verifyTestFolder(request);
   const roots = request.folders?.length ? request.folders :
@@ -741,6 +744,7 @@ async function handle(request, token, picker) {
   }
   calls.run({...call, canEdit:false}, () => observe(request.doc, call));
   try {
+    call.output = output;
     await calls.run(call, async () => {
       if (!extension) {
         const folder = path.dirname(request.manifest), pkg = require(request.manifest);
@@ -758,13 +762,15 @@ async function handle(request, token, picker) {
     });
   } finally {
     call.canEdit = false;
+    delete call.output;
     delete call.configuration;
   }
   return {messages:call.messages, edited:call.edited};
 }
 async function respond(seq, request, token, picker) {
   let reply;
-  try { reply = await handle(request, token, picker); }
+  const output = !request.testFolder && (request.entry || request.command) ? outputs.begin() : undefined;
+  try { reply = await handle(request, token, picker, output); }
   catch (error) { reply = {error:display(error)}; }
   // Even a fire-and-forget call cannot leave a dialog for the next command.
   if (picker) await picker.close();
@@ -773,6 +779,7 @@ async function respond(seq, request, token, picker) {
   reply.seq = seq;
   reply.views = trees.catalog();
   reply.commands = [...commands.keys()].map(id => [id, display(titles?.get(id) || id)]);
+  if (output && !picker?.cancelled && reply.error === undefined) reply.channels = output.finish();
   send(JSON.stringify(reply) + '\n');
 }
 return (async () => {

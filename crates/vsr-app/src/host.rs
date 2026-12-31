@@ -5,6 +5,7 @@ mod editor;
 mod on_command;
 pub(crate) mod on_language;
 pub(crate) mod on_workspace;
+pub(crate) mod output;
 pub(crate) mod picker;
 mod process;
 pub(crate) mod review;
@@ -64,6 +65,7 @@ struct Reply {
     controllers: Vec<adapters::Controller>,
     tests: Option<crate::testing::adapter::Response>,
     progress: Option<adapters::Progress>,
+    channels: Vec<output::Operation>,
     messages: Vec<String>,
     edited: Option<editor::Edit>,
     error: Option<String>,
@@ -184,6 +186,7 @@ pub(crate) struct Host {
     pub commands: Vec<(String, String)>,
     controllers: Vec<std::sync::Arc<adapters::Controller>>,
     pub trees: trees::Views,
+    pub output: output::Channels,
     source: Option<PathBuf>,
     pending: Option<Pending>,
     picker: Option<picker::Command>,
@@ -757,6 +760,19 @@ pub(crate) fn poll(state: &mut VsrAppState, ctx: &egui::Context) {
                 state.host = Host::default();
                 state.toast(NotificationLevel::Error, error.to_string());
                 return;
+            }
+            if !reply.channels.is_empty() {
+                if let Err(error) = output::receive(
+                    state,
+                    ctx,
+                    &pending,
+                    picker.as_ref(),
+                    std::mem::take(&mut reply.channels),
+                ) {
+                    state.host = Host::default();
+                    state.toast(NotificationLevel::Error, error.to_string());
+                    return;
+                }
             }
             if let Some(job) = pending.test {
                 adapters::finish(state, ctx, job, reply);

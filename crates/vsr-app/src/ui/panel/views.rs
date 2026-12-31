@@ -311,9 +311,74 @@ pub(super) fn problems(state: &mut VsrAppState, ui: &mut Ui, options: &mut Probl
     }
 }
 
-pub(super) fn output(state: &VsrAppState, ui: &mut Ui, options: &PanelOptions) {
+fn output_picker(state: &mut VsrAppState, ui: &mut Ui) {
+    if state.host.output.entries().is_empty() {
+        return;
+    }
+    let source = state.host.output_source();
+    let channels = &mut state.host.output;
+    ui.add_space(4.);
+    ui.horizontal(|ui| {
+        ui.add_space(12.);
+        let current = channels.selected();
+        let mut selected = current.map(|c| c.id);
+        let label = current.map_or("VSRustium", |c| c.label.as_str());
+        let width = (ui.available_width() - 12.).clamp(64., 270.);
+        let picker = egui::ComboBox::from_id_salt(("output_channel", &source))
+            .width(width)
+            .truncate()
+            .selected_text(label)
+            .show_ui(ui, |ui| {
+                ui.set_max_width(width);
+                ui.selectable_value(&mut selected, None, "VSRustium");
+                for channel in channels.entries() {
+                    ui.selectable_value(&mut selected, Some(channel.id), &channel.label)
+                        .on_hover_text(format!("{}\n{source}", channel.label));
+                }
+            })
+            .response
+            .on_hover_text(if current.is_some() {
+                format!("{label}\n{source}")
+            } else {
+                "VSRustium log".to_owned()
+            });
+        if selected != current.map(|c| c.id) {
+            channels.select(selected);
+        }
+        if std::mem::take(&mut channels.focus) {
+            picker.request_focus();
+            state.editor_focused = false;
+        }
+        if let Some(channel) = channels.selected() {
+            ui.add_space(8.);
+            let note = if channel.clipped {
+                format!("Earlier output trimmed · {source}")
+            } else {
+                source
+            };
+            ui.add(egui::Label::new(RichText::new(&note).weak()).truncate()).on_hover_text(note);
+        }
+    });
+    ui.add_space(4.);
+}
+
+pub(super) fn output(state: &mut VsrAppState, ui: &mut Ui, options: &PanelOptions) {
+    output_picker(state, ui);
     let p = &state.palette;
     let filter = options.output_filter.trim().to_lowercase();
+    if let Some(channel) = state.host.output.selected() {
+        let lines: Vec<_> = channel.lines.iter().filter(|s| matches_filter(s, &filter)).collect();
+        ScrollArea::both()
+            .id_salt(("extension_output", channel.id))
+            .auto_shrink([false, false])
+            .stick_to_bottom(!options.output_locked)
+            .show_rows(ui, 19.0, lines.len(), |ui, rows| {
+                for line in &lines[rows] {
+                    output_line(ui, (*line).clone(), p.foreground);
+                }
+            });
+        return;
+    }
     let entries = state.log_buffer.snapshot();
     let lines: Vec<_> = entries
         .iter()
@@ -331,20 +396,15 @@ pub(super) fn output(state: &VsrAppState, ui: &mut Ui, options: &PanelOptions) {
                     LogLevel::Info => p.foreground,
                     LogLevel::Debug | LogLevel::Trace => p.muted_fg,
                 };
-                let text = ui.painter().layout_no_wrap(
-                    entry.format_line(),
-                    FontId::monospace(13.0),
-                    color,
-                );
-                let (rect, _) =
-                    ui.allocate_exact_size(vec2(text.size().x + 24.0, 19.0), Sense::hover());
-                ui.painter().galley(
-                    rect.left_center() + vec2(12.0, -text.size().y / 2.0),
-                    text,
-                    color,
-                );
+                output_line(ui, entry.format_line(), color);
             }
         });
+}
+
+fn output_line(ui: &mut Ui, line: String, color: egui::Color32) {
+    let text = ui.painter().layout_no_wrap(line, FontId::monospace(13.0), color);
+    let (rect, _) = ui.allocate_exact_size(vec2(text.size().x + 24.0, 19.0), Sense::hover());
+    ui.painter().galley(rect.left_center() + vec2(12.0, -text.size().y / 2.0), text, color);
 }
 
 pub(super) fn repl_id() -> egui::Id {

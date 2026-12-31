@@ -1,0 +1,14 @@
+{
+  "name": "output-fixture",
+  "publisher": "vsrustium",
+  "version": "1.0.0",
+  "main": "./index.cjs",
+  "contributes": {
+    "commands": [
+      {"command":"orbit.reading","title":"Orbit: Append Reading"},
+      {"command":"orbit.report","title":"Orbit: Show Report"},
+      {"command":"orbit.hide","title":"Orbit: Hide Readings"},
+      {"command":"orbit.dispose","title":"Orbit: Close Report"}
+    ]
+  }
+}

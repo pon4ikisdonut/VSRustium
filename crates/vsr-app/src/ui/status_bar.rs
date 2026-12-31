@@ -254,6 +254,7 @@ pub fn show(state: &mut VsrAppState, ui: &mut Ui) {
                 .clicked() {
                 state.panel_visible = true;
                 state.active_panel_tab = PanelTab::Output;
+                state.host.output.select(None);
             }
         }
     }
@@ -287,6 +288,7 @@ pub fn show(state: &mut VsrAppState, ui: &mut Ui) {
         if ui.button("Show Output").clicked() {
             state.panel_visible = true;
             state.active_panel_tab = PanelTab::Output;
+            state.host.output.select(None);
         }
     });
     editor_items(&mut right, state, fg);

@@ -146,7 +146,7 @@ fn toolbar(state: &mut VsrAppState, ui: &mut Ui, rect: Rect, options: &mut Panel
             PanelTab::Problems => options.problems.menu(ui),
             PanelTab::Output => {
                 if ui.button("Clear Output").clicked() {
-                    state.log_buffer.clear();
+                    crate::host::output::clear(state);
                 }
                 ui.checkbox(&mut options.output_locked, "Lock Scrolling");
             }
@@ -207,7 +207,7 @@ fn toolbar(state: &mut VsrAppState, ui: &mut Ui, rect: Rect, options: &mut Panel
                 }
             }
             if action(ui, p, &mut right, y, '\u{eabf}', "Clear Output").clicked() {
-                state.log_buffer.clear();
+                crate::host::output::clear(state);
             }
             filter = Some((&mut options.output_filter, "Filter Output", "output"));
         }

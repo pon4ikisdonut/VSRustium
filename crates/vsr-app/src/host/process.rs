@@ -29,6 +29,8 @@ const BRIDGE: &str = concat!(
     "\n",
     include_str!("editor/snippet.cjs"),
     "\n",
+    include_str!("output.cjs"),
+    "\n",
     include_str!("../extension_host.cjs")
 );
 
@@ -235,6 +237,19 @@ fn read_replies(
         reader.by_ref().take(16 * 1024 * 1024).read_line(&mut line)?;
         ensure!(line.ends_with('\n'), "Host stopped or exceeded response limit");
         let mut reply: Reply = serde_json::from_str(&line)?;
+        if !reply.channels.is_empty() {
+            ensure!(
+                reply.pick.is_none()
+                    && reply.show.is_none()
+                    && reply.progress.is_none()
+                    && reply.notice.is_none()
+                    && reply.tests.is_none()
+                    && reply.tree.is_none()
+                    && reply.error.is_none(),
+                "Unexpected output channel event"
+            );
+            super::output::validate(&reply.channels)?;
+        }
         if reply.pick.is_some() || reply.show.is_some() {
             ensure!(
                 reply.seq == expected
@@ -440,6 +455,35 @@ mod tests {
         }
         drop(send);
         assert!(write_requests(std::io::sink(), receive).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn output_channels_are_only_accepted_once_on_final_replies() -> Result<()> {
+        let valid = serde_json::json!({"seq":1,"channels":[{"op":"create","name":"A","id":1}]});
+        for extra in [
+            serde_json::json!({"seq":0,"notice":{"version":1,"items":[]}}),
+            serde_json::json!({"seq":1,"error":"failed"}),
+            serde_json::json!({"seq":1,"show":{"id":1,"version":1,"dirty":false,"preserveFocus":false}}),
+            serde_json::json!({"seq":1,"channels":[{"op":"create","name":"","id":1}]}),
+        ] {
+            let mut invalid = valid.clone();
+            invalid.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+            let (sender, received) = mpsc::sync_channel(2);
+            let data = format!("{invalid}\n");
+            let changes = Changes::default();
+            assert!(read_replies(data.as_bytes(), &sender, &changes, &Mailbox::default(), &None)
+                .is_err());
+            assert!(received.try_recv().is_err() && changes.lock().unwrap().is_none());
+        }
+        let data = format!("{valid}\n{valid}\n");
+        let (sender, received) = mpsc::sync_channel(2);
+        let err =
+            read_replies(data.as_bytes(), &sender, &Changes::default(), &Mailbox::default(), &None)
+                .unwrap_err();
+        assert!(err.to_string().contains("Unexpected extension host response"));
+        assert_eq!(received.try_recv()??.channels.len(), 1);
+        assert!(received.try_recv().is_err());
         Ok(())
     }
 
