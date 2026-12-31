@@ -388,7 +388,7 @@ impl Launch {
                 request["activateOnly"] = Value::Bool(true);
                 (None, true)
             }
-            None => (None, false),
+            None | Some(Trigger::SharedTests) => (None, false),
         };
         // Validate and capture the exact editor input before replacing an existing host.
         let marker_folder = marker.as_ref().and_then(|file| file.bound());

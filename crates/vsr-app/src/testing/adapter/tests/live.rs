@@ -24,7 +24,7 @@ struct Fixture {
 }
 
 impl Fixture {
-    fn new() -> Result<Self> {
+    fn unloaded() -> Result<Self> {
         let dir = tempfile::tempdir()?;
         let base = dir.path().canonicalize()?;
         let root = base.join("проект tests");
@@ -65,6 +65,11 @@ impl Fixture {
         frame(&result.ctx, &mut result.state, Vec::new());
         assert!(adapters::available(&result.state).is_empty());
         assert!(!adapters::busy(&result.state));
+        Ok(result)
+    }
+
+    fn new() -> Result<Self> {
+        let mut result = Self::unloaded()?;
         // Simulate only the user's approval. All package and workspace checks run.
         adapters::approve_fixture(&mut result.state, &result.package)?;
         result.wait();
@@ -165,16 +170,18 @@ impl Fixture {
             std::thread::sleep(Duration::from_millis(5));
         }
     }
+
+    fn choose_installed(&mut self, id: &str) {
+        let previous = self.state.host.owner.clone();
+        self.click("Installed extensions…");
+        assert!(!adapters::busy(&self.state));
+        self.click(id);
+        self.wait_review();
+        assert_eq!(self.state.host.owner, previous);
+    }
 }
 
-#[test]
-fn multi_root_installed_picker_reviews_the_exact_package_before_loading() -> Result<()> {
-    if std::env::var("VSRUSTIUM_TEST_NODE").as_deref() != Ok("1") {
-        return Ok(());
-    }
-    let mut live = Fixture::new()?;
-    assert!(adapters::installed(&live.state).is_empty());
-    live.second_root()?;
+fn install_without_controller(live: &mut Fixture) -> Result<PathBuf> {
     let package = live.root.parent().unwrap().join("no-tests");
     fs::create_dir(&package)?;
     fs::write(
@@ -187,29 +194,107 @@ fn multi_root_installed_picker_reviews_the_exact_package_before_loading() -> Res
             .package
             .unwrap();
     live.state.refresh_extensions();
-    let choose = |live: &mut Fixture, id: &str| {
-        live.click("Installed extensions…");
-        assert!(live.state.host.owner.is_none() && !adapters::busy(&live.state));
-        live.click(id);
-        live.wait_review();
-        assert!(live.state.host.owner.is_none());
+    Ok(installed.path)
+}
+
+#[test]
+fn single_root_installed_picker_rejects_stale_identity_and_keeps_load_in_place() -> Result<()> {
+    use crate::host::review::tests::press;
+    let mut live = Fixture::unloaded()?;
+    let position = |live: &mut Fixture, label: &str| {
+        frame(&live.ctx, &mut live.state, vec![]).shapes.iter().find_map(|s| match &s.shape {
+            egui::Shape::Text(t) if t.galley.text() == label => {
+                Some(t.visual_bounding_rect().center())
+            }
+            _ => None,
+        })
     };
+    let button = position(&mut live, "Load Extension…").unwrap();
+    assert!(position(&mut live, "Installed extensions…").unwrap().y > button.y);
+    let exact = adapters::installed(&live.state)[0].clone();
+    let mut stale_id = exact.clone();
+    stale_id.id = "fixture.changed".into();
+    let mut stale_path = exact;
+    stale_path.path = live.root.clone();
+    for stale in [stale_id, stale_path] {
+        adapters::load_installed(&mut live.state, stale);
+        assert!(!adapters::busy(&live.state));
+    }
+    live.choose_installed("fixture.math");
+    press(&mut live.state, &live.ctx, "Cancel");
+    assert!(live.state.host.owner.is_none() && !adapters::busy(&live.state));
+    live.choose_installed("fixture.math");
+    live.state.extensions.set_workspace_disabled([live.package.clone()].into());
+    press(&mut live.state, &live.ctx, "Trust and Run");
+    assert!(live.state.host.owner.is_none() && !adapters::busy(&live.state));
+    assert!(adapters::installed(&live.state).is_empty());
+    assert!(position(&mut live, "Installed extensions…").is_none());
+    assert_eq!(position(&mut live, "Load Extension…"), Some(button));
+    Ok(())
+}
+
+#[test]
+fn single_root_installed_picker_uses_the_shared_host_and_requires_separate_discovery() -> Result<()>
+{
+    if std::env::var("VSRUSTIUM_TEST_NODE").as_deref() != Ok("1") {
+        return Ok(());
+    }
+    let mut live = Fixture::unloaded()?;
+    let package = install_without_controller(&mut live)?;
+    let approve = |live: &mut Fixture| {
+        crate::host::review::tests::press(&mut live.state, &live.ctx, "Trust and Run");
+        live.wait();
+    };
+    live.choose_installed("fixture.empty");
+    fs::write(package.join("index.cjs"), "exports.activate = () => { return 1; };")?;
+    approve(&mut live);
+    assert!(live.state.status_toast.as_ref().unwrap().message.contains("changed"));
+    assert!(live.state.host.owner.is_none());
+    live.choose_installed("fixture.empty");
+    approve(&mut live);
+    assert_eq!(live.state.host.owner.as_deref(), Some("fixture.empty"));
+    assert!(adapters::available(&live.state).is_empty());
+    live.choose_installed("fixture.math");
+    approve(&mut live);
+    assert_eq!(live.state.host.owner.as_deref(), Some("fixture.math"));
+    assert!(!live.state.host.commands.is_empty());
+    live.click("Choose a controller");
+    live.click("Fixture · fixture.math");
+    live.click("Discover");
+    assert!(!adapters::busy(&live.state));
+    assert!(live.stored.lock().unwrap().tests.is_empty());
+    live.click(TRUST);
+    live.click("Discover");
+    live.wait();
+    assert_eq!(live.stored.lock().unwrap().tests.len(), 5);
+    Ok(())
+}
+
+#[test]
+fn multi_root_installed_picker_reviews_the_exact_package_before_loading() -> Result<()> {
+    if std::env::var("VSRUSTIUM_TEST_NODE").as_deref() != Ok("1") {
+        return Ok(());
+    }
+    let mut live = Fixture::new()?;
+    assert!(adapters::installed(&live.state).is_empty());
+    live.second_root()?;
+    let installed = install_without_controller(&mut live)?;
     let approve = |live: &mut Fixture| {
         crate::host::review::tests::press(&mut live.state, &live.ctx, "Trust and Load");
         live.wait();
     };
-    choose(&mut live, "fixture.math");
+    live.choose_installed("fixture.math");
     live.state.extensions.set_workspace_disabled([live.package.clone()].into());
     approve(&mut live);
     assert!(live.state.host.owner.is_none());
     assert!(adapters::installed(&live.state).iter().all(|ext| ext.id != "fixture.math"));
     live.state.refresh_extensions();
-    choose(&mut live, "fixture.empty");
-    fs::write(installed.path.join("index.cjs"), "exports.activate = () => { return 1; };")?;
+    live.choose_installed("fixture.empty");
+    fs::write(installed.join("index.cjs"), "exports.activate = () => { return 1; };")?;
     approve(&mut live);
     assert!(live.state.status_toast.as_ref().unwrap().message.contains("changed"));
     assert!(live.state.host.owner.is_none());
-    choose(&mut live, "fixture.empty");
+    live.choose_installed("fixture.empty");
     approve(&mut live);
     assert!(live
         .state
@@ -219,7 +304,7 @@ fn multi_root_installed_picker_reviews_the_exact_package_before_loading() -> Res
         .message
         .contains("did not register a test controller"));
     assert!(live.state.host.owner.is_none());
-    choose(&mut live, "fixture.math");
+    live.choose_installed("fixture.math");
     approve(&mut live);
     assert_eq!(live.state.host.owner.as_deref(), Some("fixture.math"));
     assert_eq!(adapters::available(&live.state).len(), 1);

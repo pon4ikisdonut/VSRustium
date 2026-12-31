@@ -161,7 +161,7 @@ pub(crate) fn load(state: &mut VsrAppState, package: PathBuf) {
 }
 
 pub(crate) fn installed(state: &VsrAppState) -> Vec<&InstalledExtension> {
-    if state.folders.len() > 1 && selected(state).is_ok() {
+    if selected(state).is_ok() {
         eligible(state).collect()
     } else {
         Vec::new()
@@ -170,8 +170,19 @@ pub(crate) fn installed(state: &VsrAppState) -> Vec<&InstalledExtension> {
 
 pub(crate) fn load_installed(state: &mut VsrAppState, extension: InstalledExtension) {
     let path = extension.path.clone();
-    let selection =
-        Selection { extension, target: EditTarget::capture(state), trigger: Trigger::FolderTests };
+    let target = EditTarget::capture(state);
+    if state.folders.len() == 1 {
+        // The ordinary host shares the current editor on activation. Keep the
+        // exact installation pinned through review instead of running a bare path.
+        let selection = Selection { extension, target, trigger: Trigger::SharedTests };
+        if let Err(error) = selection.check_current(state) {
+            state.toast(vsr_core::NotificationLevel::Warning, error.to_string());
+            return;
+        }
+        crate::host::begin(state, path, Some(selection));
+        return;
+    }
+    let selection = Selection { extension, target, trigger: Trigger::FolderTests };
     begin(state, path, Some(selection));
 }
 

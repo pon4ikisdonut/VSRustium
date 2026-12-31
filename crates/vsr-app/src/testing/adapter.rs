@@ -65,17 +65,25 @@ fn installed_picker(ui: &mut Ui, state: &mut VsrAppState) {
     if packages.is_empty() {
         return;
     }
+    let single = state.folders.len() == 1;
+    let id = if single { "shared-test-extensions" } else { "folder-test-extensions" };
     let mut selected = None;
     ui.add_enabled_ui(!adapters::busy(state), |ui| {
-        egui::ComboBox::from_id_salt(("folder-test-extensions", state.active_root()))
+        egui::ComboBox::from_id_salt((id, state.active_root()))
             .selected_text("Installed extensions…")
             .width(ui.available_width().min(300.))
             .show_ui(ui, |ui| {
-                ui.weak("Test support is checked after loading.");
+                ui.weak(if single {
+                    "Extensions with a main entry may have no tests."
+                } else {
+                    "Test support is checked after loading."
+                });
                 for ext in packages {
-                    if ui.selectable_label(false, &ext.id).clicked() {
-                        selected = Some(ext.clone());
-                    }
+                    ui.push_id((&ext.id, &ext.path), |ui| {
+                        if ui.selectable_label(false, &ext.id).clicked() {
+                            selected = Some(ext.clone());
+                        }
+                    });
                 }
             });
     });
@@ -119,8 +127,14 @@ pub(super) fn settings(ui: &mut Ui, state: &mut VsrAppState, model: &mut Explore
                     adapters::load(state, folder);
                 }
             }
-        } else if ui.add_enabled(enabled, egui::Button::new("Load Extension…")).clicked() {
-            crate::host::pick(state);
+        } else {
+            if ui.add_enabled(enabled, egui::Button::new("Load Extension…")).clicked() {
+                crate::host::pick(state);
+            }
+            installed_picker(ui, state);
+            if !adapters::busy(state) && state.host.owner.is_some() {
+                ui.weak("The active extension has no registered test controller.");
+            }
         }
         return;
     }
