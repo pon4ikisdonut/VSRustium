@@ -67,19 +67,28 @@ pub(super) fn colors(bg: Color32, fg: Color32, muted: Color32, hit: Color32) -> 
     [normal, readable(muted, normal), readable(hit, normal)]
 }
 
-pub(super) fn keyboard_button(ui: &Ui, rect: Rect, id: Id, visible: bool, fg: Color32) -> bool {
-    let gear = Rect::from_center_size(rect.right_center() - vec2(13., 0.), vec2(20., 20.));
-    let settings = ui.interact(gear, id.with("keys"), egui::Sense::click());
-    if settings.hovered() {
-        ui.painter().rect_filled(gear, 3, fg.gamma_multiply(0.13));
+pub(super) fn action_button(
+    ui: &Ui,
+    rect: Rect,
+    id: Id,
+    visible: bool,
+    fg: Color32,
+    side: bool,
+) -> bool {
+    let (name, glyph, hint) = if side {
+        ("side", '\u{eb56}', "Open to the Side (Alt+Enter)")
+    } else {
+        ("keys", '\u{eaf8}', "Open Keyboard Shortcuts")
+    };
+    let bounds = Rect::from_center_size(rect.right_center() - vec2(13., 0.), vec2(20., 20.));
+    let button = ui.interact(bounds, id.with(name), egui::Sense::click());
+    if button.hovered() {
+        ui.painter().rect_filled(bounds, 3, fg.gamma_multiply(0.13));
     }
-    if visible || settings.has_focus() {
-        icons::codicon(ui.painter(), gear.center(), '\u{eaf8}', 16., fg);
+    if visible || button.has_focus() {
+        icons::codicon(ui.painter(), bounds.center(), glyph, 16., fg);
     }
-    settings
-        .on_hover_cursor(egui::CursorIcon::PointingHand)
-        .on_hover_text("Open Keyboard Shortcuts")
-        .clicked()
+    button.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(hint).clicked()
 }
 
 fn tooltip(response: egui::Response, item: &Item, keys: Option<&str>) {

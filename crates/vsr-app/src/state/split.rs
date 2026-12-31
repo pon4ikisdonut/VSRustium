@@ -50,13 +50,20 @@ impl VsrAppState {
 
     pub(crate) fn place_tab(&mut self, id: u64, right: bool) {
         let Some(peer) = self.tab_drop_peer(id, right) else { return };
+        self.select_tab(id);
+        self.show_peer(peer, right);
+    }
+
+    /// Keep a specific document opposite the newly selected editor, even
+    /// when a second group was already showing a different tab.
+    pub(crate) fn show_peer(&mut self, peer: u64, right: bool) {
         self.group_maximized = false;
         self.find_bar.open = false;
         self.find_bar.request_focus = false;
-        self.select_tab(id);
         self.secondary_tab = Some(peer);
         self.right_pane_active = right;
         self.split_editor = true;
+        self.request_repaint();
     }
 
     pub(crate) fn toggle_split(&mut self) {

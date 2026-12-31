@@ -135,7 +135,11 @@ mod tests {
         let local = super::super::results(&state, "Local/other.txt:2:4");
         assert_eq!(local.items.len(), 1);
         assert_eq!(local.items[0].detail, "Local");
-        local.items.into_iter().next().unwrap().run(&mut state, &egui::Context::default());
+        local.items.into_iter().next().unwrap().run(
+            &mut state,
+            &egui::Context::default(),
+            super::super::OpenTarget::Active,
+        );
         let doc = state.active_doc().unwrap();
         assert_eq!(doc.path.as_deref(), Some(target.as_path()));
         assert_eq!(doc.cursor_position(), Position::new(1, 3));

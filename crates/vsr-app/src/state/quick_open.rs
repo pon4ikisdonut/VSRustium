@@ -194,27 +194,39 @@ struct Lookup {
     result: Ranking,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum OpenTarget {
+    Active,
+    Beside,
+}
+
 #[derive(Default)]
 pub(crate) struct Cache {
     lookup: RefCell<Option<Lookup>>,
-    deferred_enter: Cell<bool>,
+    deferred_enter: Cell<Option<OpenTarget>>,
 }
 
 impl Cache {
     pub(crate) fn clear(&self) {
         self.lookup.borrow_mut().take();
-        self.deferred_enter.set(false);
+        self.deferred_enter.set(None);
     }
 
     // A fast Enter belongs to this query only. A later edit, replacement
     // index, folder change or cancelled picker must revoke it.
-    pub(crate) fn submit(&self, pressed: bool, waiting: bool, reset: bool) -> bool {
-        let deferred = self.deferred_enter.replace(false) && !reset;
+    pub(crate) fn submit(
+        &self,
+        pressed: Option<OpenTarget>,
+        waiting: bool,
+        reset: bool,
+    ) -> Option<OpenTarget> {
+        let deferred = self.deferred_enter.take().filter(|_| !reset);
+        let target = pressed.or(deferred);
         if waiting {
-            self.deferred_enter.set(pressed || deferred);
-            return false;
+            self.deferred_enter.set(target);
+            return None;
         }
-        pressed || deferred
+        target
     }
 
     pub(crate) fn rank(
@@ -228,7 +240,7 @@ impl Cache {
         if !slot.as_ref().is_some_and(|last| last.source.ptr_eq(&source) && *last.query == query) {
             // Dropping the receiver also cancels a running or queued scan.
             slot.take();
-            self.deferred_enter.set(false);
+            self.deferred_enter.set(None);
             let query = Arc::new(query);
             let background = index.len() >= WORKER_THRESHOLD
                 && (query.scope.is_some() || !query.needle.is_empty());
@@ -261,7 +273,7 @@ impl Cache {
                 }
                 Err(oneshot::error::TryRecvError::Empty) => Ok(None),
                 Err(oneshot::error::TryRecvError::Closed) => {
-                    self.deferred_enter.set(false);
+                    self.deferred_enter.set(None);
                     Err("File search stopped. Edit the search to try again.")
                 }
             },
@@ -342,29 +354,33 @@ mod tests {
         let cache = &state.file_ranking;
         // Defer Enter for the same query and let the worker wake a quiet window.
         let mut hits = cache.rank(&state, query(&state, "file.rs")).unwrap();
-        let immediate = cache.submit(true, hits.is_none(), true);
+        let side = Some(OpenTarget::Beside);
+        let immediate = cache.submit(side, hits.is_none(), true);
         ready.recv_timeout(Duration::from_secs(10)).unwrap();
         if hits.is_none() {
             hits = cache.rank(&state, query(&state, "file.rs")).unwrap();
-            assert!(!immediate && cache.submit(false, hits.is_none(), false));
+            assert!(immediate.is_none());
+            assert_eq!(cache.submit(None, hits.is_none(), false), side);
         } else {
-            assert!(immediate);
+            assert_eq!(immediate, side);
         }
         assert_eq!(hits.unwrap()[0].path, Path::new("file.rs"));
-        assert!(!cache.submit(false, false, false));
+        assert_eq!(cache.submit(None, false, false), None);
 
-        assert!(!cache.submit(true, true, false));
+        assert_eq!(cache.submit(side, true, false), None);
         let _ = cache.rank(&state, query(&state, "prefix")).unwrap();
-        assert!(!cache.submit(false, false, false));
-        assert!(!cache.submit(true, true, false));
+        assert_eq!(cache.submit(None, false, false), None);
+        assert_eq!(cache.submit(side, true, false), None);
         state.file_index = vec![PathBuf::from("replacement")].into();
         let hits = cache.rank(&state, query(&state, "prefix")).unwrap().unwrap();
         assert!(hits.is_empty());
-        assert!(!cache.submit(false, false, false));
-        assert!(!cache.submit(true, true, false));
+        assert_eq!(cache.submit(None, false, false), None);
+        assert_eq!(cache.submit(side, true, false), None);
         cache.clear();
-        assert!(!cache.submit(false, false, false));
-        assert!(!cache.submit(true, true, false));
-        assert!(!cache.submit(false, false, true));
+        assert_eq!(cache.submit(None, false, false), None);
+        assert_eq!(cache.submit(side, true, false), None);
+        assert_eq!(cache.submit(None, false, true), None);
+        assert_eq!(cache.submit(side, true, false), None);
+        assert_eq!(cache.submit(Some(OpenTarget::Active), false, false), Some(OpenTarget::Active));
     }
 }

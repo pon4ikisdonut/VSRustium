@@ -46,6 +46,90 @@ fn click(pos: Pos2, pressed: bool) -> Event {
 }
 
 #[test]
+fn quick_input_opens_a_position_and_an_existing_tab_beside_a_dirty_editor() -> anyhow::Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let (mut state, ctx) = setup(tmp.path())?;
+    let path = tmp.path().join("orbit.txt");
+    std::fs::write(&path, "first\r\nзвезда\r\n")?;
+    state.file_index = vec![path.clone()].into();
+    let a = state.new_untitled_tab();
+    state.active_doc_mut().unwrap().insert_text("draft");
+    let paint = |state: &mut VsrAppState, events| frame(state, &ctx, 480., events);
+    crate::actions::open_overlay(&mut state, Overlay::QuickOpen);
+    let _ = paint(&mut state, vec![]);
+    let _ = paint(&mut state, vec![Event::Text("orbit.txt:2:3".into())]);
+    let _ = paint(
+        &mut state,
+        vec![Event::Key {
+            key: Key::Enter,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: Modifiers::ALT,
+        }],
+    );
+    assert_eq!(state.overlay, Overlay::None);
+    let b = state.active_tab.unwrap();
+    assert_ne!(a, b);
+    assert_eq!(state.split_tabs(), Some([a, b]));
+    assert!(state.right_pane_active);
+    assert_eq!(state.active_doc().unwrap().cursor_position(), Position::new(1, 2));
+    state.split_towards(true);
+    state.group_maximized = true;
+    state.split_layout.first = 370;
+    crate::actions::open_overlay(&mut state, Overlay::QuickOpen);
+    let _ = paint(&mut state, vec![]);
+    let _ = paint(&mut state, vec![Event::Text("Untitled".into())]);
+    let pos = bounds(&paint(&mut state, vec![]), "\u{eb56}").center();
+    let _ = paint(&mut state, vec![Event::PointerMoved(pos), click(pos, true)]);
+    let _ = paint(&mut state, vec![click(pos, false)]);
+    assert_eq!(state.overlay, Overlay::None);
+    assert_eq!(state.active_tab, Some(a));
+    assert_eq!(state.split_tabs(), Some([a, b]));
+    assert!(!state.group_maximized && !state.right_pane_active);
+    assert!(state.split_layout.stacked);
+    assert_eq!(state.split_layout.first, 370);
+    assert!(state.active_doc().unwrap().is_dirty());
+    assert_eq!(state.active_doc().unwrap().buffer.text(), "draft");
+    assert_eq!(std::fs::read_to_string(path)?, "first\r\nзвезда\r\n");
+    Ok(())
+}
+
+#[test]
+fn quick_input_beside_ignores_commands_and_a_missing_file_cannot_create_a_group(
+) -> anyhow::Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let (mut state, ctx) = setup(tmp.path())?;
+    let tab = state.new_untitled_tab();
+    crate::actions::open_overlay(&mut state, Overlay::CommandPalette);
+    let _ = frame(&mut state, &ctx, 550., vec![]);
+    let _ = frame(&mut state, &ctx, 550., vec![Event::Text("files.newUntitled".into())]);
+    let _ = frame(
+        &mut state,
+        &ctx,
+        550.,
+        vec![Event::Key {
+            key: Key::Enter,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: Modifiers::ALT,
+        }],
+    );
+    assert_eq!(state.overlay, Overlay::CommandPalette);
+    assert_eq!(state.active_tab, Some(tab));
+    state.overlay = Overlay::None;
+    Item::new("gone".into(), Action::File(tmp.path().join("gone"), Some(Position::new(3, 5)))).run(
+        &mut state,
+        &ctx,
+        OpenTarget::Beside,
+    );
+    assert_eq!(state.active_tab, Some(tab));
+    assert_eq!(state.split_tabs(), None);
+    Ok(())
+}
+
+#[test]
 fn quick_input_path_hits_span_the_delimiter_and_respect_the_original_rank() {
     let mut item = Item::new("Язык.rs".into(), Action::Tab(1));
     item.detail = "Язык/команда".into();

@@ -9,6 +9,7 @@ use egui::{
 };
 use vsr_core::{builtin_commands, NotificationLevel, Position};
 
+use crate::state::quick_open::OpenTarget;
 use crate::{
     actions::execute_command,
     state::{Overlay, VsrAppState},
@@ -81,7 +82,21 @@ impl Item {
         }
     }
 
-    fn run(self, state: &mut VsrAppState, ctx: &Context) {
+    fn can_open_beside(&self, state: &VsrAppState) -> bool {
+        state.active_doc().is_some()
+            && match &self.action {
+                Action::File(..) => true,
+                Action::Tab(id) => state.tabs.iter().any(|tab| {
+                    tab.id == *id && matches!(tab.content, crate::state::TabContent::Editor(_))
+                }),
+                _ => false,
+            }
+    }
+
+    fn run(self, state: &mut VsrAppState, ctx: &Context, target: OpenTarget) {
+        let origin = state.active_tab;
+        let right = !state.right_pane_active;
+        let beside = target == OpenTarget::Beside && self.can_open_beside(state);
         match self.action {
             Action::Folder(entry) => crate::multi::guard::open(state, ctx, entry.path),
             Action::Browse(picker, index) => {
@@ -96,13 +111,13 @@ impl Item {
             Action::Track(candidate) => crate::git_roots::branch::track(state, ctx, candidate),
             Action::Checkout(name) => crate::git_roots::branch::checkout(state, ctx, name),
             Action::Tab(id) => state.select_tab(id),
-            Action::File(path, Some(pos)) => state.open_file_at(
-                &path,
-                pos.line.saturating_add(1),
-                pos.character.saturating_add(1),
-            ),
-            Action::File(path, None) => {
-                state.open_file(&path);
+            Action::File(path, position) => {
+                if state.open_file(&path).is_none() {
+                    return;
+                }
+                if let Some(pos) = position {
+                    state.jump_to(origin, pos);
+                }
             }
             Action::IconTheme(theme) => {
                 if let Err(err) = crate::ui::settings_view::save_icon_theme(state, ctx, theme) {
@@ -124,6 +139,9 @@ impl Item {
                 }
             }
             Action::Line(pos) => state.jump_to(state.active_tab, pos),
+        }
+        if let Some(peer) = origin.filter(|_| beside) {
+            state.show_peer(peer, right);
         }
     }
 }
@@ -582,6 +600,7 @@ pub(super) fn show(state: &mut VsrAppState, ctx: &Context) {
     let hovered_colors = row::colors(bg.blend(p.list_hover_bg), foreground, p.muted_fg, highlight);
     let focused_colors = row::colors(bg.blend(selected), focused, focused, focus_highlight);
     let mut chosen = None;
+    let mut target = OpenTarget::Active;
     let mut recent_change = None;
     let mut preview = None;
     let mut cancel = ctx.input(|i| i.key_pressed(Key::Escape));
@@ -689,7 +708,13 @@ pub(super) fn show(state: &mut VsrAppState, ctx: &Context) {
                         "Search files by name (use : for line, @ for symbols, > for commands)"
                     };
                     ui.memory_mut(|mem| mem.request_focus(field_id));
-                    let enter = ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Enter));
+                    let enter = ctx.input_mut(|i| {
+                        if i.consume_key(Modifiers::ALT, Key::Enter) {
+                            Some(OpenTarget::Beside)
+                        } else {
+                            i.consume_key(Modifiers::NONE, Key::Enter).then_some(OpenTarget::Active)
+                        }
+                    });
                     // Physical Ctrl on all platforms, including macOS. Leave
                     // Home/End and selection shortcuts to the query editor.
                     let jump = ctx.input_mut(|input| {
@@ -741,7 +766,7 @@ pub(super) fn show(state: &mut VsrAppState, ctx: &Context) {
                     }
                     let mut data = if stale {
                         const MESSAGE: &str = "Workspace folders changed. Choose a folder again.";
-                        if enter {
+                        if enter.is_some() {
                             cancel = true;
                             state.toast(NotificationLevel::Warning, MESSAGE);
                         }
@@ -786,7 +811,11 @@ pub(super) fn show(state: &mut VsrAppState, ctx: &Context) {
                             preview = resolve_theme(label, path.as_ref()).ok();
                         }
                     }
-                    let mut picked = (enter && !data.items.is_empty()).then_some(index);
+                    let mut picked = enter.filter(|target| {
+                        data.items.get(index).is_some_and(|item| {
+                            *target == OpenTarget::Active || item.can_open_beside(state)
+                        })
+                    }).map(|target| (index, target));
                     ui.add_space(6.);
                     if data.items.is_empty() {
                         let text = ui.painter().layout(
@@ -841,6 +870,7 @@ pub(super) fn show(state: &mut VsrAppState, ctx: &Context) {
                                 let fg = colors[0];
                                 let gear = matches!(item.action, Action::Command(_))
                                     && rect.width() > 200.;
+                                let side = rect.width() > 120. && item.can_open_beside(state);
                                 let response = if let Action::Folder(entry) = &item.action {
                                     let (link, change) = crate::ui::recent::controls(
                                         ui,
@@ -855,9 +885,9 @@ pub(super) fn show(state: &mut VsrAppState, ctx: &Context) {
                                     }
                                     link
                                 } else {
-                                    // A press on a keyboard shortcut button can never
-                                    // dispatch its command, even on first hover.
-                                    let target = if gear {
+                                    // Keep row actions separate from the main hit area,
+                                    // even on the first frame with the pointer inside it.
+                                    let target = if gear || side {
                                         rect.with_max_x(rect.right() - 24.)
                                     } else {
                                         rect
@@ -868,21 +898,23 @@ pub(super) fn show(state: &mut VsrAppState, ctx: &Context) {
                                         Sense::click(),
                                     )
                                 };
-                                if gear
-                                    && row::keyboard_button(
-                                        ui, rect, response.id, i == index || hovered, fg,
-                                    )
-                                {
-                                    chosen = Some(Item::new(
-                                        String::new(),
-                                        Action::Command(
-                                            "workbench.action.openGlobalKeybindings".into(),
-                                        ),
-                                    ));
+                                if (gear || side) && row::action_button(
+                                    ui, rect, response.id, i == index || hovered, fg, side,
+                                ) {
+                                    if side {
+                                        picked = Some((i, OpenTarget::Beside));
+                                    } else {
+                                        chosen = Some(Item::new(
+                                            String::new(),
+                                            Action::Command(
+                                                "workbench.action.openGlobalKeybindings".into(),
+                                            ),
+                                        ));
+                                    }
                                 }
                                 row::paint(ui, &response, item, state, data.filter, colors);
                                 if response.clicked() {
-                                    picked = Some(i);
+                                    picked = Some((i, OpenTarget::Active));
                                 }
                                 let response = response.on_hover_cursor(egui::CursorIcon::PointingHand);
                                 if roots {
@@ -891,7 +923,8 @@ pub(super) fn show(state: &mut VsrAppState, ctx: &Context) {
                             }
                         });
                     }
-                    if let Some(i) = picked {
+                    if let Some((i, selection)) = picked {
+                        target = selection;
                         chosen = Some(data.items.swap_remove(i));
                     }
                 });
@@ -924,7 +957,7 @@ pub(super) fn show(state: &mut VsrAppState, ctx: &Context) {
         state.document_symbol_picker = None;
         state.overlay = Overlay::None;
         if let Some(item) = chosen.filter(|_| !cancel) {
-            item.run(state, ctx);
+            item.run(state, ctx, target);
         }
     }
 }
