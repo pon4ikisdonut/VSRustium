@@ -67,6 +67,84 @@ fn editing_app(root: &Path) -> anyhow::Result<(VsrApp, Context)> {
 }
 
 #[cfg(unix)]
+fn terminal_batch(app: &mut VsrApp, ctx: &Context, mut events: Vec<Event>) {
+    for _ in 0..16 {
+        let mut raw = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(600., 260.))),
+            events: std::mem::take(&mut events),
+            ..Default::default()
+        };
+        eframe::App::raw_input_hook(app, ctx, &mut raw);
+        if raw.events.is_empty() {
+            return;
+        }
+        let _ = ctx.run(raw, |ctx| {
+            app.handle_global_shortcuts(ctx);
+            egui::CentralPanel::default()
+                .show(ctx, |ui| crate::ui::panel::show(&mut app.state, ui));
+            crate::ui::overlays::show(&mut app.state, ctx);
+            app.input.finish(ctx, &mut app.state);
+        });
+    }
+    panic!("terminal input queue did not drain");
+}
+
+#[cfg(unix)]
+#[test]
+fn terminal_pane_shortcut_batch_sends_text_only_to_the_chosen_pty() -> anyhow::Result<()> {
+    use std::time::{Duration, Instant};
+    let root = tempfile::tempdir()?;
+    let (mut app, ctx) = editing_app(root.path())?;
+    app.state.settings.terminal_integrated_shell = Some("/bin/cat".to_owned());
+    app.state.spawn_terminal_tab();
+    let first = app.state.terminal_manager.active_id().unwrap();
+    let mut split = shortcut(Key::Num5);
+    if let Event::Key { modifiers, .. } = &mut split {
+        modifiers.shift = true;
+    }
+    let mut held = split.clone();
+    if let Event::Key { repeat, .. } = &mut held {
+        *repeat = true;
+    }
+    let mut left = key_event(Key::ArrowLeft, true);
+    if let Event::Key { modifiers, .. } = &mut left {
+        modifiers.alt = true;
+        modifiers.mac_cmd = cfg!(target_os = "macos");
+        modifiers.command = modifiers.mac_cmd;
+    }
+    terminal_batch(
+        &mut app,
+        &ctx,
+        vec![
+            split,
+            held,
+            key_event(Key::Num5, false),
+            Event::Text("second".into()),
+            left,
+            key_event(Key::ArrowLeft, false),
+            Event::Text("first".into()),
+        ],
+    );
+    let manager = &app.state.terminal_manager;
+    assert_eq!(manager.len(), 2);
+    assert_eq!(manager.active_id(), Some(first));
+    let second = manager.panes(first).unwrap()[1];
+    let deadline = Instant::now() + Duration::from_secs(8);
+    loop {
+        let a = manager.get(first).unwrap().session.plain_text();
+        let b = manager.get(second).unwrap().session.plain_text();
+        if a.contains("first") && b.contains("second") {
+            assert!(!a.contains("second") && !b.contains("first"), "{a:?} {b:?}");
+            break;
+        }
+        assert!(Instant::now() < deadline, "{a:?} {b:?}");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    app.state.terminal_manager.close_all();
+    Ok(())
+}
+
+#[cfg(unix)]
 #[test]
 fn terminal_find_batch_keeps_query_and_control_keys_out_of_a_live_pty() -> anyhow::Result<()> {
     use std::sync::{Arc, Mutex};
@@ -94,29 +172,7 @@ fn terminal_find_batch_keeps_query_and_control_keys_out_of_a_live_pty() -> anyho
         }
     };
     wait(&|| app.state.terminal_manager.get(id).unwrap().session.plain_text().contains("READY"));
-    let batch = |app: &mut VsrApp, mut events: Vec<Event>| {
-        for _ in 0..16 {
-            let mut raw = egui::RawInput {
-                screen_rect: Some(egui::Rect::from_min_size(
-                    egui::Pos2::ZERO,
-                    egui::vec2(600., 260.),
-                )),
-                events: std::mem::take(&mut events),
-                ..Default::default()
-            };
-            eframe::App::raw_input_hook(app, &ctx, &mut raw);
-            if raw.events.is_empty() {
-                return;
-            }
-            let _ = ctx.run(raw, |ctx| {
-                app.handle_global_shortcuts(ctx);
-                egui::CentralPanel::default()
-                    .show(ctx, |ui| crate::ui::panel::show(&mut app.state, ui));
-                app.input.finish(ctx, &mut app.state);
-            });
-        }
-        panic!("terminal input queue did not drain");
-    };
+    let batch = |app: &mut VsrApp, events: Vec<Event>| terminal_batch(app, &ctx, events);
     let mut find = shortcut(Key::F);
     if let Event::Key { modifiers, .. } = &mut find {
         modifiers.mac_cmd = cfg!(target_os = "macos");

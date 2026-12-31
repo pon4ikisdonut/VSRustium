@@ -161,6 +161,63 @@ fn missing_directory_fails_preflight_and_failed_spawn_stops_a_live_sibling() {
 }
 
 #[test]
+fn terminal_kill_does_not_cancel_a_task_or_its_parallel_peer() {
+    let mut f = Fixture::new();
+    let user = f.unrelated_terminal();
+    let first = f.parallel(gate("peer")).unwrap();
+    let peer = f.wait_peer(first, false);
+    for id in [first, peer] {
+        assert!(f.state.terminal_manager.switch(id));
+        crate::actions::execute_command(&mut f.state, &f.ctx, vsr_core::command::terminal::KILL);
+        assert_eq!(f.state.overlay, Overlay::None);
+        assert!(f.state.status_toast.as_ref().unwrap().message.contains("Terminate Task"));
+        assert!(f.state.task_runner.busy());
+        for tab in [first, peer, user] {
+            assert!(f.state.terminal_manager.get(tab).unwrap().session.is_alive());
+        }
+    }
+    assert!(f.state.terminal_manager.switch(user));
+    crate::actions::execute_command(&mut f.state, &f.ctx, vsr_core::command::terminal::KILL);
+    assert!(matches!(f.state.overlay, Overlay::ConfirmKillTerminal { id, .. } if id == user));
+    f.state.overlay = Overlay::None;
+    terminate(&mut f.state);
+    f.drain();
+    assert!(f.state.terminal_manager.get(user).unwrap().session.is_alive());
+    f.state.terminal_manager.close_all();
+}
+
+#[test]
+fn terminal_workspace_reset_only_stops_task_ids_across_split_panes() {
+    let mut f = Fixture::new();
+    let mut other = Fixture::new();
+    let outside = other.unrelated_terminal();
+    let user = f.unrelated_terminal();
+    let first = f.parallel(gate("peer")).unwrap();
+    let peer = f.wait_peer(first, false);
+    let sibling = f.unrelated_terminal();
+    // Two windows may issue the same ID. A title, position or group must
+    // never substitute for ownership by this window's running task.
+    assert_eq!(outside, user);
+    let manager = &mut f.state.terminal_manager;
+    assert!(manager.split(first, user) && manager.split(user, sibling));
+    for id in [first, peer, user, sibling] {
+        assert!(manager.rename(id, "check"));
+    }
+    assert!(manager.switch(first));
+    crate::tasks::reset(&mut f.state);
+    let manager = &mut f.state.terminal_manager;
+    assert!(manager.get(first).is_none() && manager.get(peer).is_none());
+    assert_eq!(manager.active_id(), Some(user));
+    assert!(!f.state.terminal_focused);
+    assert_eq!(manager.panes(user), Some([user, sibling].as_slice()));
+    assert!(manager.get(user).unwrap().session.is_alive());
+    assert!(manager.get(sibling).unwrap().session.is_alive());
+    manager.close_all();
+    assert!(other.state.terminal_manager.get(outside).unwrap().session.is_alive());
+    other.state.terminal_manager.close_all();
+}
+
+#[test]
 fn failure_interruption_and_cancellation_stop_all_live_peers_but_leave_user_terminals() {
     let mut f = Fixture::new();
     let user = f.unrelated_terminal();

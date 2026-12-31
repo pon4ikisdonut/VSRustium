@@ -91,6 +91,12 @@ pub enum Overlay {
     BranchPicker,
     CreateBranch,
     RenameTerminal(vsr_terminal::TerminalId),
+    SwitchTerminal(Arc<[(vsr_terminal::TerminalId, String)]>),
+    ConfirmKillTerminal {
+        id: vsr_terminal::TerminalId,
+        title: String,
+        active: Option<vsr_terminal::TerminalId>,
+    },
     Tasks,
     MarkdownPreview,
     Marketplace,

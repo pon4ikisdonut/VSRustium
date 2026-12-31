@@ -104,6 +104,26 @@ fn named_default_never_falls_back_to_a_disabled_namesake_or_legacy_shell() {
     state.terminal_manager.close_all();
 }
 
+#[test]
+fn terminal_split_failure_keeps_the_existing_group_and_active_tab() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut state = app(dir.path());
+    state.settings.terminal_integrated_shell = Some(shell().to_str().unwrap().into());
+    state.spawn_terminal_tab();
+    let first = state.terminal_manager.active_id().unwrap();
+    let context = egui::Context::default();
+    terminal::execute(&mut state, &context, Command::Split(first));
+    let second = state.terminal_manager.active_id().unwrap();
+    assert_ne!(first, second);
+    state.settings.extra.insert(DEFAULT_PROFILE.into(), json!("Missing default"));
+    terminal::execute(&mut state, &context, Command::Split(first));
+    assert!(state.status_toast.as_ref().unwrap().message.contains(DEFAULT_PROFILE));
+    assert_eq!(state.terminal_manager.len(), 2);
+    assert_eq!(state.terminal_manager.active_id(), Some(second));
+    assert_eq!(state.terminal_manager.panes(second), Some([first, second].as_slice()));
+    state.terminal_manager.close_all();
+}
+
 fn change(state: &VsrAppState, ctx: &egui::Context, choice: Option<Profile>) -> Change {
     let file = Snapshot::read(&state.paths.settings_path(), PROFILE_LIMIT).unwrap().0;
     Change { file, choice, ctx: ctx.clone() }
@@ -219,11 +239,10 @@ fn selected_profile_runs_in_a_real_pty_with_separate_arguments() {
     state.spawn_terminal_tab();
     let new = state.terminal_manager.active_id().unwrap();
     assert_ne!(explicit, new);
-    let mut options = super::super::PanelOptions::default();
-    terminal::execute(&mut state, &mut options, Command::Split(new));
+    terminal::execute(&mut state, &egui::Context::default(), Command::Split(new));
     let split = state.terminal_manager.active_id().unwrap();
     assert_ne!(new, split);
-    assert_eq!(options.splits, [vec![new, split]]);
+    assert_eq!(state.terminal_manager.panes(new), Some([new, split].as_slice()));
     for id in [explicit, new, split] {
         let tab = state.terminal_manager.get(id).unwrap();
         assert_eq!(tab.title, "Test shell");

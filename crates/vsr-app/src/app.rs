@@ -3,6 +3,7 @@
 use std::path::Path;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
+use vsr_core::command::terminal;
 
 use egui::{Context, Event, Key};
 use vsr_config::{
@@ -299,6 +300,13 @@ impl VsrApp {
                 Dispatch::Command(command) => {
                     self.pending_chords.clear();
                     self.pending_chord_since = None;
+                    // A held split shortcut must not spawn a process per repeat.
+                    if command == terminal::SPLIT
+                        && matches!(event, Event::Key { repeat: true, .. })
+                    {
+                        mark_consumed(&events, &mut consumed, index);
+                        continue;
+                    }
                     if matches!(command.as_str(), navigation::BACK | navigation::FORWARD)
                         && !self.can_switch(ctx)
                     {
@@ -353,6 +361,10 @@ enum Dispatch {
     Prefix(Vec<KeyEventSpec>),
 }
 
+pub(crate) fn terminal_pane_chord(command: &str) -> bool {
+    matches!(command, terminal::SPLIT | terminal::NEXT_PANE | terminal::PREVIOUS_PANE)
+}
+
 /// These defaults must not preempt longer user bindings. The menu and
 /// palette also consult this rule before advertising the shorter binding.
 pub(crate) fn prefers_longer_chord(command: &str) -> bool {
@@ -361,6 +373,7 @@ pub(crate) fn prefers_longer_chord(command: &str) -> bool {
         zen::TOGGLE | "editor.action.goToImplementation" | "editor.action.peekImplementation"
     ) || crate::ui::code_editor::commands::is_fold_chord(command)
         || vsr_core::command::editor_groups::has_chord(command)
+        || terminal_pane_chord(command)
 }
 
 /// Finds an exact binding or an active prefix for the current chord candidates.
@@ -411,32 +424,32 @@ fn find_dispatch(
         }
     }
 
+    let active_prefix = |start: &[KeyEventSpec]| {
+        candidates.iter().find_map(|candidate| {
+            let sequence = chord_sequence(start, candidate);
+            matcher
+                .has_prefix_with_context(&sequence, context)
+                .then_some(Dispatch::Prefix(sequence))
+        })
+    };
     if !pending.is_empty() {
         for candidate in candidates {
             if let Some(command) =
                 matched_command(matcher, std::slice::from_ref(candidate), context)
             {
+                // A failed chord must not launch a new shell or redirect
+                // input while a user chord can still continue or restart.
+                if terminal_pane_chord(&command) {
+                    if let Some(prefix) = active_prefix(pending).or_else(|| active_prefix(&[])) {
+                        return Some(prefix);
+                    }
+                }
                 return Some(Dispatch::Command(command));
             }
         }
     }
 
-    for candidate in candidates {
-        let sequence = chord_sequence(pending, candidate);
-        if matcher.has_prefix_with_context(&sequence, context) {
-            return Some(Dispatch::Prefix(sequence));
-        }
-    }
-
-    if !pending.is_empty() {
-        for candidate in candidates {
-            if matcher.has_prefix_with_context(std::slice::from_ref(candidate), context) {
-                return Some(Dispatch::Prefix(vec![candidate.clone()]));
-            }
-        }
-    }
-
-    None
+    active_prefix(pending).or_else(|| if pending.is_empty() { None } else { active_prefix(&[]) })
 }
 
 fn matched_command(
@@ -617,6 +630,7 @@ fn context_keys(state: &VsrAppState) -> ContextKeys {
         Overlay::QuickOpen
             | Overlay::QuickOpenRoots(_)
             | Overlay::QuickOpenFolder(_)
+            | Overlay::SwitchTerminal(_)
             | Overlay::CommandPalette
     );
 
@@ -637,6 +651,13 @@ fn context_keys(state: &VsrAppState) -> ContextKeys {
         .with_bool("editorTextFocus", editor_focus)
         .with_bool("multipleEditorGroups", state.split_editor)
         .with_bool("terminalFocus", terminal_focus)
+        .with_bool(
+            "terminalSplitPaneActive",
+            state
+                .terminal_manager
+                .active_id()
+                .is_some_and(|id| state.terminal_manager.panes(id).is_some()),
+        )
         .with_bool(
             "terminalAltBuffer",
             terminal_focus
@@ -1184,6 +1205,70 @@ mod tests {
         let specs = key_event_specs(Key::P, modifiers);
         assert!(specs.iter().any(|spec| spec.modifiers.ctrl && !spec.modifiers.meta));
         assert!(specs.iter().any(|spec| !spec.modifiers.ctrl && spec.modifiers.meta));
+    }
+
+    #[test]
+    fn terminal_pane_shortcuts_respect_focus_alternate_screen_and_user_chords() {
+        let mut matcher = KeybindingMatcher::with_defaults();
+        let shell = ContextKeys::new().with_bool("terminalFocus", true);
+        let split = shell.clone().with_bool("terminalSplitPaneActive", true);
+        let full_screen = split.clone().with_bool("terminalAltBuffer", true);
+        let mac = cfg!(target_os = "macos");
+        let split_key = key_event_specs(
+            Key::Num5,
+            egui::Modifiers { ctrl: true, command: !mac, shift: true, ..Default::default() },
+        );
+        assert_eq!(
+            find_dispatch(&matcher, &[], &split_key, &shell),
+            Some(Dispatch::Command(terminal::SPLIT.into()))
+        );
+        assert_eq!(find_dispatch(&matcher, &[], &split_key, &full_screen), None);
+        let split_hint = |matcher: &KeybindingMatcher| {
+            crate::keybindings::hint(matcher, terminal::SPLIT, terminal::SPLIT_KEY)
+        };
+        assert_eq!(split_hint(&matcher).as_deref(), Some(terminal::SPLIT_KEY));
+        for (key, command) in [
+            (Key::ArrowRight, terminal::NEXT_PANE),
+            (Key::ArrowDown, terminal::NEXT_PANE),
+            (Key::ArrowLeft, terminal::PREVIOUS_PANE),
+            (Key::ArrowUp, terminal::PREVIOUS_PANE),
+        ] {
+            let candidates = key_event_specs(
+                key,
+                egui::Modifiers { alt: true, mac_cmd: mac, command: mac, ..Default::default() },
+            );
+            assert_eq!(
+                find_dispatch(&matcher, &[], &candidates, &split),
+                Some(Dispatch::Command(command.into()))
+            );
+            assert_eq!(find_dispatch(&matcher, &[], &candidates, &shell), None);
+            assert_eq!(find_dispatch(&matcher, &[], &candidates, &full_screen), None);
+            assert_ne!(
+                find_dispatch(&matcher, &[], &candidates, &ContextKeys::new()),
+                Some(Dispatch::Command(command.into()))
+            );
+        }
+        matcher
+            .extend_from_jsonc(
+                r#"[{"key":"ctrl+shift+5 x","command":"mine","when":"terminalFocus"}]"#,
+            )
+            .unwrap();
+        assert!(matches!(
+            find_dispatch(&matcher, &[], &split_key, &shell),
+            Some(Dispatch::Prefix(_))
+        ));
+        assert_eq!(split_hint(&matcher), None);
+        let pending = key_event_specs(Key::F6, egui::Modifiers::NONE);
+        matcher.extend_from_jsonc(r#"[{"key":"f6 y","command":"other"}]"#).unwrap();
+        assert_eq!(
+            find_dispatch(&matcher, &pending, &split_key, &shell),
+            Some(Dispatch::Prefix(split_key.clone()))
+        );
+        matcher.extend_from_jsonc(r#"[{"key":"f6 ctrl+shift+5 x","command":"longer"}]"#).unwrap();
+        assert_eq!(
+            find_dispatch(&matcher, &pending, &split_key, &shell),
+            Some(Dispatch::Prefix(chord_sequence(&pending, &split_key[0])))
+        );
     }
 
     #[test]

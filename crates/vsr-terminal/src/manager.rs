@@ -32,6 +32,7 @@ impl TerminalTab {
 pub struct TerminalManager {
     tabs: Vec<TerminalTab>,
     active: Option<TerminalId>,
+    splits: Vec<Vec<TerminalId>>,
     next_id: u64,
 }
 
@@ -45,7 +46,7 @@ impl TerminalManager {
     /// Creates an empty terminal manager.
     #[must_use]
     pub const fn new() -> Self {
-        Self { tabs: Vec::new(), active: None, next_id: 1 }
+        Self { tabs: Vec::new(), active: None, splits: Vec::new(), next_id: 1 }
     }
 
     /// Spawns a new terminal tab and marks it active.
@@ -136,6 +137,44 @@ impl TerminalManager {
         }
     }
 
+    /// Ordered panes of a split group. An independent terminal has no group.
+    #[must_use]
+    pub fn panes(&self, id: TerminalId) -> Option<&[TerminalId]> {
+        self.splits.iter().find(|group| group.contains(&id)).map(Vec::as_slice)
+    }
+
+    /// Place a newly opened, independent terminal immediately after its source.
+    pub fn split(&mut self, source: TerminalId, new: TerminalId) -> bool {
+        if source == new
+            || self.get(source).is_none()
+            || self.get(new).is_none()
+            || self.panes(new).is_some()
+        {
+            return false;
+        }
+        for group in &mut self.splits {
+            if let Some(index) = group.iter().position(|&id| id == source) {
+                group.insert(index + 1, new);
+                return true;
+            }
+        }
+        self.splits.push(vec![source, new]);
+        true
+    }
+
+    /// Keep the session open as an independent terminal.
+    pub fn unsplit(&mut self, id: TerminalId) -> bool {
+        let Some(index) = self.splits.iter().position(|group| group.contains(&id)) else {
+            return false;
+        };
+        let group = &mut self.splits[index];
+        group.retain(|pane| *pane != id);
+        if group.len() < 2 {
+            self.splits.remove(index);
+        }
+        true
+    }
+
     /// Renames the tab identified by `id`. Returns `true` if found.
     pub fn rename(&mut self, id: TerminalId, title: impl Into<String>) -> bool {
         if let Some(tab) = self.tabs.iter_mut().find(|t| t.id == id) {
@@ -158,24 +197,27 @@ impl TerminalManager {
     }
 
     /// Shuts down and removes the tab identified by `id`.
-    /// If it was active, selects an adjacent tab (or `None` if no tabs remain).
     pub fn close(&mut self, id: TerminalId) -> bool {
-        let Some(pos) = self.tabs.iter().position(|t| t.id == id) else {
-            return false;
-        };
-        let tab = self.tabs.remove(pos);
-        let _ = tab.session.shutdown();
+        self.take(id).is_some()
+    }
 
+    /// Remove one tab, preferring a sibling for the new selection. The caller
+    /// can drop the returned session on a worker to avoid blocking UI on exit.
+    #[must_use]
+    pub fn take(&mut self, id: TerminalId) -> Option<TerminalTab> {
+        let pos = self.tabs.iter().position(|t| t.id == id)?;
+        let tab = self.tabs.remove(pos);
         if self.active == Some(id) {
-            self.active = if self.tabs.is_empty() {
-                None
-            } else if pos < self.tabs.len() {
-                Some(self.tabs[pos].id)
-            } else {
-                Some(self.tabs[self.tabs.len() - 1].id)
-            };
+            self.active = self
+                .panes(id)
+                .and_then(|group| {
+                    let i = group.iter().position(|&pane| pane == id)?;
+                    Some(group[(i + 1) % group.len()])
+                })
+                .or_else(|| self.tabs.get(pos).or_else(|| self.tabs.last()).map(|tab| tab.id));
         }
-        true
+        self.unsplit(id);
+        Some(tab)
     }
 
     /// Shuts down and removes all open terminal tabs.
@@ -183,6 +225,7 @@ impl TerminalManager {
         for tab in self.tabs.drain(..) {
             let _ = tab.session.shutdown();
         }
+        self.splits.clear();
         self.active = None;
     }
 

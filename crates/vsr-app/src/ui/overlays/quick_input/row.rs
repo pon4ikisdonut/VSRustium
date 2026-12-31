@@ -33,6 +33,7 @@ pub(super) fn target(slot: Id, item: &Item) -> Id {
     match &item.action {
         Action::File(path, pos) => id.with((path, pos)),
         Action::Tab(tab) => id.with(tab),
+        Action::Terminal(tab) => id.with(tab),
         Action::Line(pos) => id.with(pos),
         Action::Command(name) | Action::Checkout(name) => id.with(name),
         Action::Activate { package, command } => id.with((package, command)),

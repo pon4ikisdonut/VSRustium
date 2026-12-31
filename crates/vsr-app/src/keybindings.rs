@@ -81,11 +81,15 @@ pub(crate) fn hint(
     static DEFAULTS: LazyLock<KeybindingMatcher> = LazyLock::new(KeybindingMatcher::with_defaults);
     let rules = matcher.rules();
     let mut best = None;
+    let pane = crate::app::terminal_pane_chord(id);
     for (i, rule) in rules.iter().enumerate().rev().filter(|(_, r)| r.command.as_str() == id) {
         // A later exact match wins. For overlapping sequences, mirror
         // dispatch's priority for longer bindings over built-in defaults.
+        let default_pane = pane && DEFAULTS.rules().contains(rule);
         if rules.iter().enumerate().any(|(j, r)| {
-            if r.when.is_some() && r.when != rule.when {
+            // Every pane default requires terminalFocus, plus narrower checks.
+            let covers_pane = default_pane && r.when.as_deref() == Some("terminalFocus");
+            if r.when.is_some() && r.when != rule.when && !covers_pane {
                 return false;
             }
             if rule.chords == r.chords {
@@ -104,7 +108,7 @@ pub(crate) fn hint(
         }
         // Keep native defaults such as Cmd+Shift+F12 in their advertised
         // order. The shared Ctrl+K prefix also handles Cmd+K on macOS.
-        if cfg!(target_os = "macos") && crate::app::prefers_longer_chord(id) {
+        if cfg!(target_os = "macos") && !pane && crate::app::prefers_longer_chord(id) {
             if KeyChord::parse_sequence(printed).is_ok_and(|keys| keys == rule.chords) {
                 return short_hint(printed.replace("Ctrl+", "Cmd+"));
             }

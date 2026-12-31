@@ -114,6 +114,22 @@ pub mod navigation_keys {
         if cfg!(target_os = "macos") { "Cmd+Shift+F12" } else { "Ctrl+Shift+F12" };
 }
 
+/// Terminal actions shared by the palette, keyboard matcher and Terminal menu.
+pub mod terminal {
+    pub const SPLIT: &str = "workbench.action.terminal.split";
+    pub const UNSPLIT: &str = "workbench.action.terminal.unsplit";
+    pub const SWITCH: &str = "workbench.action.terminal.switchTerminal";
+    pub const KILL: &str = "workbench.action.terminal.kill";
+    pub const NEXT_PANE: &str = "workbench.action.terminal.focusNextPane";
+    pub const PREVIOUS_PANE: &str = "workbench.action.terminal.focusPreviousPane";
+
+    pub const SPLIT_KEY: &str = "Ctrl+Shift+5";
+    pub const NEXT_KEY: &str =
+        if cfg!(target_os = "macos") { "Cmd+Alt+Right" } else { "Alt+Right" };
+    pub const PREVIOUS_KEY: &str =
+        if cfg!(target_os = "macos") { "Cmd+Alt+Left" } else { "Alt+Left" };
+}
+
 /// Layout actions shared by the palette, keyboard matcher and View menu.
 pub mod editor_groups {
     pub const RESET: &str = "workbench.action.evenEditorWidths";
@@ -293,6 +309,22 @@ pub fn builtin_commands() -> Vec<CommandDescriptor> {
             None
         ),
         cmd!("workbench.action.terminal.rename", "Rename…", Some("Terminal"), None),
+        cmd!(terminal::SPLIT, "Split Terminal", Some("Terminal"), Some(terminal::SPLIT_KEY)),
+        cmd!(terminal::UNSPLIT, "Unsplit Terminal", Some("Terminal"), None),
+        cmd!(terminal::SWITCH, "Switch Terminal…", Some("Terminal"), None),
+        cmd!(terminal::KILL, "Kill Active Terminal", Some("Terminal"), None),
+        cmd!(
+            terminal::NEXT_PANE,
+            "Focus Next Terminal in Terminal Group",
+            Some("Terminal"),
+            Some(terminal::NEXT_KEY)
+        ),
+        cmd!(
+            terminal::PREVIOUS_PANE,
+            "Focus Previous Terminal in Terminal Group",
+            Some("Terminal"),
+            Some(terminal::PREVIOUS_KEY)
+        ),
         cmd!("workbench.action.toggleFullScreen", "Toggle Full Screen", Some("View"), Some("F11")),
         cmd!(
             "workbench.action.toggleZenMode",

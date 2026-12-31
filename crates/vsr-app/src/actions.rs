@@ -3,7 +3,7 @@
 use std::path::PathBuf;
 
 use egui::Context;
-use vsr_core::command::editor_groups as group;
+use vsr_core::command::{editor_groups as group, terminal};
 use vsr_core::NotificationLevel;
 use vsr_lsp::client::Navigation;
 
@@ -217,6 +217,14 @@ pub fn execute_command(state: &mut VsrAppState, ctx: &Context, command_id: &str)
         "workbench.action.terminal.rename" => {
             let id = state.terminal_manager.active_id();
             crate::ui::panel::terminal_actions::rename(state, id);
+        }
+        terminal::SPLIT
+        | terminal::UNSPLIT
+        | terminal::KILL
+        | terminal::SWITCH
+        | terminal::NEXT_PANE
+        | terminal::PREVIOUS_PANE => {
+            crate::ui::panel::terminal_actions::command(state, ctx, command_id);
         }
         "workbench.action.toggleFullScreen" => crate::app::zen::toggle_full_screen(state, ctx),
         crate::app::zen::TOGGLE => crate::app::zen::toggle(state, ctx),

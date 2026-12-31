@@ -29,7 +29,6 @@ struct PanelOptions {
     output_filter: String,
     console_filter: String,
     output_locked: bool,
-    splits: Vec<Vec<TerminalId>>,
     selected_terminal: Option<TerminalId>,
 }
 
@@ -286,7 +285,7 @@ fn toolbar(state: &mut VsrAppState, ui: &mut Ui, rect: Rect, options: &mut Panel
             ui.memory_mut(|mem| mem.request_focus(views::repl_id()));
         }
     } else if let Some(command) = command {
-        terminal::execute(state, options, command);
+        terminal::execute(state, ui.ctx(), command);
     }
 }
 
@@ -576,7 +575,7 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn terminal_actions_split_switch_and_close_sessions() {
+    fn terminal_actions_split_switch_and_request_close_for_selected_session() {
         let ctx = egui::Context::default();
         crate::fonts::install_fonts(&ctx, None);
         let mut state = VsrAppState::new(None, crate::LogBuffer::default()).expect("state");
@@ -610,8 +609,10 @@ mod tests {
         click(&ctx, &mut state, pos2(60.0, 620.0));
         assert_eq!(state.terminal_manager.active_id(), Some(first));
         click(&ctx, &mut state, label(&output, "\u{ea81}"));
-        assert_eq!(state.terminal_manager.len(), 1);
-        assert_ne!(state.terminal_manager.active_id(), Some(first));
+        assert_eq!(state.terminal_manager.len(), 2);
+        assert!(
+            matches!(state.overlay, crate::state::Overlay::ConfirmKillTerminal { id, .. } if id == first)
+        );
         state.terminal_manager.close_all();
     }
 

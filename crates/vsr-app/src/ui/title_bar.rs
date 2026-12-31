@@ -5,7 +5,7 @@ use egui::{
     RichText, Sense, Stroke, StrokeKind, Ui, ViewportCommand,
 };
 
-use vsr_core::command::{editor_groups as group, navigation_keys, selection_keys};
+use vsr_core::command::{editor_groups as group, navigation_keys, selection_keys, terminal};
 
 use crate::actions::execute_command;
 use crate::app::zen;
@@ -292,6 +292,18 @@ const MENUS: &[(&str, Key, &[Item])] = &[
         &[
             Command("New Terminal", "workbench.action.terminal.new", "Ctrl+Shift+`"),
             Command("New SSH Terminal...", "remote.ssh.terminal", ""),
+            Command("Split Terminal", terminal::SPLIT, terminal::SPLIT_KEY),
+            Command("Switch Terminal...", terminal::SWITCH, ""),
+            Submenu(
+                "Manage Terminal",
+                &[
+                    Command("Focus Next Pane", terminal::NEXT_PANE, terminal::NEXT_KEY),
+                    Command("Focus Previous Pane", terminal::PREVIOUS_PANE, terminal::PREVIOUS_KEY),
+                    Command("Unsplit Terminal", terminal::UNSPLIT, ""),
+                    Command("Rename Terminal...", "workbench.action.terminal.rename", ""),
+                    Command("Kill Active Terminal...", terminal::KILL, ""),
+                ],
+            ),
             Command("Test Explorer", "workbench.view.testing", ""),
             Command("Dev Containers...", "remote.containers", ""),
             Command("Run Task...", "workbench.action.tasks.runTask", ""),

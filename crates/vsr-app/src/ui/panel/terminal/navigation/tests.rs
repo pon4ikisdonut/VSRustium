@@ -4,6 +4,8 @@ use egui::{Event, Modifiers, PointerButton, Pos2};
 use std::time::{Duration, Instant};
 use vsr_terminal::TerminalSpawnOptions;
 
+mod groups;
+
 const NEXT: &str = "workbench.action.terminal.focusNext";
 const PREVIOUS: &str = "workbench.action.terminal.focusPrevious";
 const RENAME: &str = "workbench.action.terminal.rename";

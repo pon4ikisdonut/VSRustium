@@ -21,6 +21,7 @@ pub(super) enum Command {
     DefaultProfile(Box<super::profiles::Change>),
     Kill(TerminalId),
     Split(TerminalId),
+    Unsplit(TerminalId),
     Switch(TerminalId),
     Rename(TerminalId),
     Clear(TerminalId),
@@ -30,14 +31,30 @@ fn name(tab: &vsr_terminal::TerminalTab) -> std::borrow::Cow<'_, str> {
     crate::ui::review::text(tab.display_title())
 }
 
-fn tab_action(response: egui::Response, tab: &vsr_terminal::TerminalTab) -> Option<Command> {
+fn tab_action(
+    response: egui::Response,
+    tab: &vsr_terminal::TerminalTab,
+    grouped: bool,
+) -> Option<Command> {
     let mut command = None;
     if response.clicked() {
         command = Some(Command::Switch(tab.id));
     }
     response.context_menu(|ui| {
+        if ui.button("Split Terminal").clicked() {
+            command = Some(Command::Split(tab.id));
+            ui.close_menu();
+        }
+        if grouped && ui.button("Unsplit Terminal").clicked() {
+            command = Some(Command::Unsplit(tab.id));
+            ui.close_menu();
+        }
         if ui.button("Rename Terminal…").clicked() {
             command = Some(Command::Rename(tab.id));
+            ui.close_menu();
+        }
+        if ui.button("Kill Terminal…").clicked() {
+            command = Some(Command::Kill(tab.id));
             ui.close_menu();
         }
     });
@@ -69,7 +86,7 @@ pub(super) fn title(state: &VsrAppState, ui: &Ui, right: &mut f32, y: f32) -> Op
     let center = rect.left_center() + vec2(11.0, 0.0);
     icons::codicon(ui.painter(), center, '\u{ea85}', 16.0, p.foreground);
     ui.painter_at(rect).galley(center + vec2(12.0, -text.size().y / 2.0), text, p.foreground);
-    tab_action(button, tab)
+    tab_action(button, tab, state.terminal_manager.panes(tab.id).is_some())
 }
 
 pub(super) fn list(state: &VsrAppState, ui: &mut Ui) -> Option<Command> {
@@ -101,6 +118,9 @@ pub(super) fn menu(state: &VsrAppState, ui: &mut Ui) -> Option<Command> {
         if ui.button("Split Terminal").clicked() {
             command = Some(Command::Split(id));
         }
+        if state.terminal_manager.panes(id).is_some() && ui.button("Unsplit Terminal").clicked() {
+            command = Some(Command::Unsplit(id));
+        }
         if ui.button("Clear Terminal").clicked() {
             command = Some(Command::Clear(id));
         }
@@ -111,36 +131,21 @@ pub(super) fn menu(state: &VsrAppState, ui: &mut Ui) -> Option<Command> {
     command
 }
 
-pub(super) fn execute(state: &mut VsrAppState, options: &mut PanelOptions, command: Command) {
+pub(super) fn execute(state: &mut VsrAppState, ctx: &egui::Context, command: Command) {
     match command {
         Command::Profile(profile) => return super::profiles::launch(state, profile),
         Command::DefaultProfile(change) => return change.apply(state),
         Command::New => state.spawn_terminal_tab(),
         Command::Find => return find::open(state),
         Command::Rename(id) => return navigation::rename(state, Some(id)),
-        Command::Switch(id) => {
-            state.terminal_manager.switch(id);
-        }
-        Command::Kill(id) => {
-            state.terminal_manager.close(id);
-        }
+        Command::Switch(id) => return navigation::select(state, ctx, id),
+        Command::Kill(id) => return navigation::kill(state, id),
+        Command::Split(id) => return navigation::split(state, ctx, id),
+        Command::Unsplit(id) => return navigation::unsplit(state, ctx, id),
         Command::Clear(id) => {
             if let Some(tab) = state.terminal_manager.get(id) {
                 tab.session.set_scrollback(0);
                 let _ = tab.session.write_bytes(b"\x0c");
-            }
-        }
-        Command::Split(id) => {
-            let previous = state.terminal_manager.active_id();
-            state.spawn_terminal_tab();
-            if let Some(new_id) =
-                state.terminal_manager.active_id().filter(|new| Some(*new) != previous)
-            {
-                if let Some(group) = options.splits.iter_mut().find(|group| group.contains(&id)) {
-                    group.push(new_id);
-                } else {
-                    options.splits.push(vec![id, new_id]);
-                }
             }
         }
     }
@@ -179,7 +184,7 @@ pub(super) fn show(
             p.accent_foreground,
         );
         if response.on_hover_text("New Terminal (Ctrl+Shift+`)").clicked() {
-            execute(state, options, Command::New);
+            execute(state, ui.ctx(), Command::New);
         }
         return;
     }
@@ -188,33 +193,36 @@ pub(super) fn show(
         let sidebar = rect.with_min_x(rect.right() - width);
         rect.max.x = sidebar.left();
         if let Some(command) = tabs(state, ui, sidebar, options.selected_terminal) {
-            execute(state, options, command);
+            execute(state, ui.ctx(), command);
         }
     }
     let Some(active) = state.terminal_manager.active_id() else { return };
-    options.splits.retain_mut(|group| {
-        group.retain(|id| state.terminal_manager.get(*id).is_some());
-        group.len() > 1
-    });
-    let group = options.splits.iter().find(|group| group.contains(&active));
-    let panes = group
+    let group = state
+        .terminal_manager
+        .panes(active)
         .filter(|group| rect.width() >= group.len() as f32 * 100.0)
-        .map_or(std::slice::from_ref(&active), Vec::as_slice);
+        .map(<[_]>::to_vec);
+    let panes = group.as_deref().unwrap_or(std::slice::from_ref(&active));
     let width = rect.width() / panes.len() as f32;
+    // Resolve focus before painting any grid. A click on a later pane must
+    // not leave two cursors active or let both PTYs process a single event.
+    if ui.rect_contains_pointer(rect) && !crate::app::modal_input_active(state, ui.ctx()) {
+        if let Some(pos) =
+            ui.input(|i| i.pointer.interact_pos().filter(|_| i.pointer.primary_pressed()))
+        {
+            let slot = ((pos.x - rect.left()) / width) as usize;
+            navigation::select(state, ui.ctx(), panes[slot.min(panes.len() - 1)]);
+        }
+    }
+    if options.selected_terminal != state.terminal_manager.active_id() {
+        state.terminal_selection = None;
+        state.terminal_selecting = false;
+        options.selected_terminal = state.terminal_manager.active_id();
+    }
+    let block_input = finding || state.terminal_find.is_some();
     for (index, id) in panes.iter().enumerate() {
         let left = rect.left() + index as f32 * width;
         let area = Rect::from_min_size(pos2(left, rect.top()), vec2(width, rect.height()));
-        if ui.rect_contains_pointer(area) && ui.input(|i| i.pointer.primary_pressed()) {
-            state.terminal_manager.switch(*id);
-            state.terminal_focused = true;
-            state.editor_focused = false;
-        }
-        if options.selected_terminal != state.terminal_manager.active_id() {
-            state.terminal_selection = None;
-            state.terminal_selecting = false;
-            options.selected_terminal = state.terminal_manager.active_id();
-        }
-        let block_input = finding || state.terminal_find.is_some();
         grid(state, ui, area, *id, block_input);
         if index != 0 {
             ui.painter().vline(
@@ -277,7 +285,9 @@ fn tabs(
             );
             if response.middle_clicked() {
                 command = Some(Command::Kill(tab.id));
-            } else if let Some(action) = tab_action(response, tab) {
+            } else if let Some(action) =
+                tab_action(response, tab, state.terminal_manager.panes(tab.id).is_some())
+            {
                 command = Some(action);
             }
             if hovered {

@@ -98,6 +98,7 @@ pub fn show(state: &mut VsrAppState, ctx: &Context) {
             | Overlay::StashDiff
             | Overlay::CreateBranch
             | Overlay::RenameTerminal(_)
+            | Overlay::ConfirmKillTerminal { .. }
     ) && ctx.input(|i| i.key_pressed(Key::Escape))
     {
         cancel_theme_preview(state);
@@ -127,6 +128,9 @@ pub fn show(state: &mut VsrAppState, ctx: &Context) {
         Overlay::MergeEditor => crate::merge::show(state, ctx),
         Overlay::CreateBranch => crate::git_roots::branch::show(state, ctx),
         Overlay::RenameTerminal(id) => super::panel::terminal_actions::show_rename(state, ctx, id),
+        Overlay::ConfirmKillTerminal { id, title, active } => {
+            super::panel::terminal_actions::show_kill(state, ctx, id, &title, active);
+        }
         Overlay::LocalHistory => crate::history::show(state, ctx),
         Overlay::CompareSaved { tab_id } => crate::compare_saved::show(state, ctx, tab_id),
         Overlay::StashDiff => crate::git_roots::stash::inspect::show(state, ctx),
@@ -144,6 +148,7 @@ pub fn show(state: &mut VsrAppState, ctx: &Context) {
         | Overlay::ThemePicker
         | Overlay::IconThemePicker
         | Overlay::BranchPicker
+        | Overlay::SwitchTerminal(_)
         | Overlay::GoToLine => quick_input::show(state, ctx),
         Overlay::About => show_about(state, ctx),
         Overlay::CreateEntry { parent_dir, is_dir } => {

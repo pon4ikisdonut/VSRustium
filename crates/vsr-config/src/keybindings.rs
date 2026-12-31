@@ -174,8 +174,11 @@ impl KeybindingMatcher {
     /// Returns the default VS Code-compatible keybindings for VSRustium.
     #[must_use]
     pub fn with_defaults() -> Self {
-        use vsr_core::command::{editor_groups as group, navigation_keys, selection_keys};
+        use vsr_core::command::{
+            editor_groups as group, navigation_keys, selection_keys, terminal,
+        };
         let split = Some("editorTextFocus && multipleEditorGroups");
+        let panes = Some("terminalFocus && terminalSplitPaneActive && !terminalAltBuffer");
         let debug_stopped = Some("debugState == 'stopped' && !terminalFocus && !overlayVisible");
         let files_search = Some("!terminalFocus && !debugConsoleFocus && !overlayVisible");
         let switch_editor =
@@ -245,6 +248,11 @@ impl KeybindingMatcher {
                 Some("!terminalFocus && !overlayVisible"),
             ),
             ("ctrl+j", "workbench.action.togglePanel", None),
+            (terminal::SPLIT_KEY, terminal::SPLIT, Some("terminalFocus && !terminalAltBuffer")),
+            (terminal::NEXT_KEY, terminal::NEXT_PANE, panes),
+            (terminal::PREVIOUS_KEY, terminal::PREVIOUS_PANE, panes),
+            (if cfg!(target_os = "macos") { "Cmd+Alt+Down" } else { "Alt+Down" }, terminal::NEXT_PANE, panes),
+            (if cfg!(target_os = "macos") { "Cmd+Alt+Up" } else { "Alt+Up" }, terminal::PREVIOUS_PANE, panes),
             ("ctrl+`", "workbench.action.terminal.toggleTerminal", None),
             (
                 if cfg!(target_os = "macos") { "cmd+f" } else { "ctrl+f" },

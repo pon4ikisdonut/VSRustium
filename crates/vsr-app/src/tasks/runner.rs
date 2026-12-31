@@ -23,6 +23,11 @@ pub(crate) struct Runner {
 }
 
 impl Runner {
+    /// Closing a terminal in a live plan would implicitly cancel its peers.
+    pub(crate) fn owns_terminal(&self, id: TerminalId) -> bool {
+        self.active.as_ref().is_some_and(|run| run.terminals().any(|target| target == id))
+    }
+
     pub(crate) fn busy(&self) -> bool {
         self.active.is_some()
     }

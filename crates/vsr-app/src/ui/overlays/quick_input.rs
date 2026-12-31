@@ -56,6 +56,7 @@ enum Action {
     IconTheme(FileIconTheme),
     File(PathBuf, Option<Position>),
     Tab(u64),
+    Terminal(vsr_terminal::TerminalId),
     Line(Position),
 }
 
@@ -111,6 +112,7 @@ impl Item {
             Action::Track(candidate) => crate::git_roots::branch::track(state, ctx, candidate),
             Action::Checkout(name) => crate::git_roots::branch::checkout(state, ctx, name),
             Action::Tab(id) => state.select_tab(id),
+            Action::Terminal(id) => crate::ui::panel::terminal_actions::select(state, ctx, id),
             Action::File(path, position) => {
                 if state.open_file(&path).is_none() {
                     return;
@@ -231,7 +233,52 @@ fn results<'a>(state: &VsrAppState, query: &'a str) -> Results<'a> {
         empty: "No matching results.".into(),
         waiting: false,
     };
-    if state.overlay == Overlay::RecentFolders {
+    if let Overlay::SwitchTerminal(snapshot) = &state.overlay {
+        let manager = &state.terminal_manager;
+        // A task can add/remove a PTY while this picker is open. Do not let a
+        // keystroke or an in-flight click switch to a different row by index.
+        if snapshot.len() != manager.len()
+            || snapshot
+                .iter()
+                .zip(manager.tabs())
+                .any(|((id, title), tab)| *id != tab.id || title != tab.display_title())
+        {
+            out.empty = "Terminals changed. Reopen Switch Terminal.".into();
+            return out;
+        }
+        out.empty = "No matching terminals.".into();
+        let number = out.filter.strip_prefix('#').and_then(|n| n.parse::<u64>().ok());
+        let query = out.filter.to_lowercase();
+        let mut exact = 0;
+        for ((id, title), tab) in snapshot.iter().zip(manager.tabs()) {
+            let name = crate::ui::review::text(title);
+            if number.map_or_else(|| matches(&name, out.filter).is_none(), |n| n != id.as_u64()) {
+                continue;
+            }
+            let mut item = Item::new(format!("#{} · {name}", id.as_u64()), Action::Terminal(*id));
+            item.icon = Some('\u{ea85}');
+            if manager.active_id() == Some(*id) {
+                item.detail.push_str("Active · ");
+            }
+            if let Some(group) = manager.panes(*id) {
+                if let Some(i) = group.iter().position(|pane| pane == id) {
+                    item.detail.push_str(&format!(
+                        "Group #{} · {}/{} · ",
+                        group[0].as_u64(),
+                        i + 1,
+                        group.len()
+                    ));
+                }
+            }
+            item.detail.push_str(if tab.session.is_alive() { "Running" } else { "Exited" });
+            if !query.is_empty() && query == name.to_lowercase() {
+                out.items.insert(exact, item);
+                exact += 1;
+            } else {
+                out.items.push(item);
+            }
+        }
+    } else if state.overlay == Overlay::RecentFolders {
         use crate::ui::review::text;
         out.empty = "No matching recent folders or workspaces.".into();
         for entry in state.recent_workspaces.entries() {
@@ -539,6 +586,7 @@ pub(super) fn show(state: &mut VsrAppState, ctx: &Context) {
     let field_id = Id::new("quick-input-field");
     let is_theme = matches!(state.overlay, Overlay::ThemePicker | Overlay::IconThemePicker);
     let recent = state.overlay == Overlay::RecentFolders;
+    let terminals = matches!(state.overlay, Overlay::SwitchTerminal(_));
     let is_branch = state.overlay == Overlay::BranchPicker;
     let first = std::mem::take(&mut state.overlay_focus_requested);
     if first {
@@ -567,6 +615,7 @@ pub(super) fn show(state: &mut VsrAppState, ctx: &Context) {
     let roots = matches!(state.overlay, Overlay::QuickOpenRoots(_));
     let compact = width < 410.
         && (scoped
+            || terminals
             || (matches!(state.overlay, Overlay::QuickOpen | Overlay::CommandPalette)
                 && !state.overlay_query.starts_with('@')));
     let row_height = if roots {
@@ -698,6 +747,8 @@ pub(super) fn show(state: &mut VsrAppState, ctx: &Context) {
                         "Select Color Theme"
                     } else if recent {
                         "Open Recent Folder or Workspace"
+                    } else if terminals {
+                        "Switch Terminal by name or #number"
                     } else if is_branch {
                         "Switch branches or track a cached remote branch"
                     } else if roots {
@@ -750,7 +801,7 @@ pub(super) fn show(state: &mut VsrAppState, ctx: &Context) {
                             .desired_width(f32::INFINITY)
                             .hint_text(hint),
                     );
-                    if !is_theme && !is_branch && !recent && !scoped && !roots {
+                    if !is_theme && !is_branch && !recent && !scoped && !roots && !terminals {
                         state.overlay = match state.overlay_query.chars().next() {
                             Some('>') => Overlay::CommandPalette,
                             Some(':') => Overlay::GoToLine,
@@ -788,6 +839,10 @@ pub(super) fn show(state: &mut VsrAppState, ctx: &Context) {
                                 .as_ref()
                                 .and_then(|picker| picker.local)
                                 .map_or(0, |(_, _, index)| index)
+                        } else if terminals && data.filter.is_empty() {
+                            data.items.iter().position(|item| matches!(item.action,
+                                Action::Terminal(id) if Some(id) == state.terminal_manager.active_id()
+                            )).unwrap_or_default()
                         } else if is_theme && data.filter.is_empty() {
                             data.items
                                 .iter()

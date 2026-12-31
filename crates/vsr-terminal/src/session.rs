@@ -232,7 +232,7 @@ pub struct TerminalSnapshot {
     pub alternate_screen: bool,
     /// Current terminal title set via OSC 0/2 sequences.
     pub title: String,
-    /// Whether the underlying shell process appears to still be running.
+    /// Whether the process and its PTY can still accept terminal input.
     pub alive: bool,
     bracketed_paste: bool,
     application_cursor: bool,
@@ -691,7 +691,8 @@ impl TerminalSession {
         if let Some(find) = find {
             find.update(&mut guard);
         }
-        Self::capture(&mut guard, self.is_alive(), self.scrollback_limit)
+        let interactive = self.poll_exit_status().is_none() && self.alive.load(Ordering::Acquire);
+        Self::capture(&mut guard, interactive, self.scrollback_limit)
     }
 
     fn capture(guard: &mut Screen, alive: bool, history_limit: usize) -> TerminalSnapshot {
@@ -782,14 +783,11 @@ impl TerminalSession {
         self.snapshot().plain_text()
     }
 
-    /// Checks whether the child process is still running, updating cached exit status if exited.
+    /// Check the child itself. A process can redirect all three streams and
+    /// continue running after the PTY reader receives EOF.
     #[must_use]
     pub fn is_alive(&self) -> bool {
-        if !self.alive.load(Ordering::Acquire) {
-            self.poll_exit_status();
-            return false;
-        }
-        self.poll_exit_status().is_none()
+        self.poll_exit_status().is_none() && lock_unpoisoned(&self.handles).child.is_some()
     }
 
     /// Returns the exit status once the child process has exited.
