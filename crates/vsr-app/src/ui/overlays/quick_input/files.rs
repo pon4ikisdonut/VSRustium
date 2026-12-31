@@ -1,5 +1,5 @@
 //! Use the same folder labels and ranking for open editors and the file index.
-use super::{matches, Action, Item, Position, VsrAppState};
+use super::{matches, Action, Item, Position, Source, VsrAppState};
 use crate::state::{
     quick_open::{Paths, Query},
     Overlay,
@@ -50,7 +50,8 @@ pub(super) fn items(
                 paths.display(path)
             })
             .unwrap_or_default();
-        if matches(&title, &needle).is_none() && matches(&display, &needle).is_none() {
+        let by_path = matches(&title, &needle).is_none();
+        if by_path && matches(&display, &needle).is_none() {
             continue;
         }
         let action = match (tab.file_path(), location) {
@@ -64,8 +65,9 @@ pub(super) fn items(
         };
         let mut item = Item::new(title, action);
         item.detail = display.rsplit_once('/').map_or("", |(dir, _)| dir).to_owned();
-        if tab.is_dirty() {
-            item.detail.push_str("  ●");
+        item.dirty = tab.is_dirty();
+        if by_path {
+            item.source = Source::OpenPath;
         }
         ranked.push((order, item));
     }
@@ -82,6 +84,7 @@ pub(super) fn items(
             let order =
                 if filter.is_empty() { 2 } else { rank(&file.relative_path, name, &needle) };
             let mut item = Item::new(name.to_owned(), Action::File(file.path.clone(), location));
+            item.source = Source::Indexed;
             item.detail = folder.to_owned();
             ranked.push((order, item));
         }

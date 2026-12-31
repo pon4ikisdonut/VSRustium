@@ -48,6 +48,25 @@ fn label(path: &Path) -> String {
 }
 
 #[test]
+fn quick_open_ranges_replay_directory_hits_exact_basenames_and_unicode_expansions() {
+    for (text, query, expected) in [
+        ("main/src/main.rs", "main.rs", vec!["main.rs"]),
+        ("main/src/main.rs", "mn", vec!["m", "n"]),
+        ("src/quick_open.rs", "s/qop", vec!["s", "/q", "op"]),
+        ("İ/東京/🚀.rs", "i\u{307}/東🚀", vec!["İ/東", "🚀"]),
+        ("İ/京.rs", "\u{307}京", vec!["İ", "京"]),
+        ("K/ΟΣ", "k/ος", vec!["K/ΟΣ"]),
+        ("папка/Я.rs", " Я.RS ", vec!["Я.rs"]),
+        ("some/path", "", vec![]),
+    ] {
+        let ranges = super::fuzzy_file_ranges(text, query).unwrap();
+        let parts = ranges.into_iter().map(|range| &text[range]).collect::<Vec<_>>();
+        assert_eq!(parts, expected, "{text}: {query}");
+    }
+    assert!(super::fuzzy_file_ranges("root/file.txt", "zzz").is_none());
+}
+
+#[test]
 fn bounded_ranking_matches_full_sort_across_queries_and_limits() {
     let mut paths = files(307);
     paths.extend(["main.rs", "Server/main.rs", "MAIN.RS", "😀/язык.rs"].map(PathBuf::from));

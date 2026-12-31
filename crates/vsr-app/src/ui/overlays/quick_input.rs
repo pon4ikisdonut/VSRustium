@@ -1,9 +1,9 @@
 //! Shared Quick Input field. The editable prefix selects the provider.
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 use egui::{
     pos2, vec2, Align, Color32, Context, FontId, Id, Key, Modifiers, Rect, ScrollArea, Sense,
-    Stroke, StrokeKind, Ui,
+    Stroke, StrokeKind,
 };
 use vsr_core::{builtin_commands, NotificationLevel, Position};
 
@@ -11,11 +11,15 @@ use crate::{
     actions::execute_command,
     state::{Overlay, VsrAppState},
     theme::{hex_to_color32, FileIconTheme, ThemePalette},
-    ui::icons,
 };
 
 mod files;
+mod highlights;
 mod roots;
+mod row;
+#[cfg(test)]
+mod rows_tests;
+use highlights::Source;
 
 const ROW: f32 = 22.;
 const FIELD: f32 = 26.;
@@ -55,14 +59,24 @@ enum Action {
 struct Item {
     label: String,
     detail: String,
-    keys: Option<String>,
+    printed_keys: Option<&'static str>,
     icon: Option<char>,
+    source: Source,
+    dirty: bool,
     action: Action,
 }
 
 impl Item {
     fn new(label: String, action: Action) -> Self {
-        Self { label, detail: String::new(), keys: None, icon: None, action }
+        Self {
+            label,
+            detail: String::new(),
+            printed_keys: None,
+            icon: None,
+            source: Source::Label,
+            dirty: false,
+            action,
+        }
     }
 
     fn run(self, state: &mut VsrAppState, ctx: &Context) {
@@ -130,7 +144,8 @@ fn matches(label: &str, needle: &str) -> Option<Vec<std::ops::Range<usize>>> {
     if needle.is_empty() {
         return Some(Vec::new());
     }
-    if label.is_ascii() && needle.is_ascii() {
+    let ascii = label.is_ascii() && needle.is_ascii();
+    if ascii {
         if let Some(start) = label.to_ascii_lowercase().find(&needle.to_ascii_lowercase()) {
             return Some(std::iter::once(start..start + needle.len()).collect());
         }
@@ -138,7 +153,15 @@ fn matches(label: &str, needle: &str) -> Option<Vec<std::ops::Range<usize>>> {
     let mut chars = label.char_indices();
     let mut ranges = Vec::<std::ops::Range<usize>>::new();
     for target in needle.chars() {
-        let (i, ch) = chars.find(|(_, ch)| ch.to_lowercase().eq(target.to_lowercase()))?;
+        let Some((i, ch)) = chars.find(|(_, ch)| ch.to_lowercase().eq(target.to_lowercase()))
+        else {
+            // Opening a file excludes it from the index. Keep matching a
+            // lowercase expansion such as İ → i + combining dot in its tab.
+            if !ascii {
+                return vsr_workspace::search::fuzzy_file_ranges(label, needle);
+            }
+            return None;
+        };
         if let Some(last) = ranges.last_mut().filter(|r| r.end == i) {
             last.end += ch.len_utf8();
         } else {
@@ -194,10 +217,14 @@ fn results<'a>(state: &VsrAppState, query: &'a str) -> Results<'a> {
         for entry in state.recent_workspaces.entries() {
             let detail = text(&entry.path.to_string_lossy()).into_owned();
             let name = text(&entry.name);
-            if matches(&name, out.filter).is_none() && matches(&detail, out.filter).is_none() {
+            let by_path = matches(&name, out.filter).is_none();
+            if by_path && matches(&detail, out.filter).is_none() {
                 continue;
             }
             let mut item = Item::new(name.into_owned(), Action::Folder(entry.clone()));
+            if by_path {
+                item.source = Source::Detail;
+            }
             item.icon =
                 Some(if entry.path.extension().is_some_and(|ext| ext == "code-workspace") {
                     '\u{eb45}'
@@ -297,8 +324,13 @@ fn results<'a>(state: &VsrAppState, query: &'a str) -> Results<'a> {
                 Some(owner) => format!("Extension {owner}: {title}"),
                 None => format!("Extension: {title}"),
             };
-            if matches(&label, out.filter).is_some() || id.to_lowercase().contains(&needle) {
+            let by_id = matches(&label, out.filter).is_none();
+            if !by_id || id.to_lowercase().contains(&needle) {
                 let mut item = Item::new(label, Action::Command(format!("vsrustium.host:{id}")));
+                item.icon = Some('\u{eae6}');
+                if by_id {
+                    item.source = Source::Detail;
+                }
                 item.detail = id.clone();
                 ranked.push((1, item));
             }
@@ -306,12 +338,17 @@ fn results<'a>(state: &VsrAppState, query: &'a str) -> Results<'a> {
         for offer in crate::host::offers(state) {
             let package = &offer.extension.id;
             let label = format!("Activate {package}: {}…", offer.title);
-            if matches(&label, out.filter).is_some() || offer.id.to_lowercase().contains(&needle) {
+            let by_id = matches(&label, out.filter).is_none();
+            if !by_id || offer.id.to_lowercase().contains(&needle) {
                 let mut item = Item::new(
                     label,
                     Action::Activate { package: package.clone(), command: offer.id.to_owned() },
                 );
                 item.detail = offer.id.to_owned();
+                item.icon = Some('\u{eae6}');
+                if by_id {
+                    item.source = Source::Detail;
+                }
                 // A declaration must never displace a matching built-in or live command.
                 ranked.push((4, item));
             }
@@ -336,14 +373,17 @@ fn results<'a>(state: &VsrAppState, query: &'a str) -> Results<'a> {
                 continue;
             };
             let mut item = Item::new(label, Action::Command(cmd.id.to_string()));
-            if swap {
+            item.icon = Some(row::command_icon(cmd.category));
+            if score == 2 {
+                item.detail = cmd.id.to_string();
+                item.source = Source::Detail;
+            } else if swap {
                 item.detail = "Swap Editor Groups".into();
+                if score == 1 && !lower.contains(&needle) {
+                    item.source = Source::Detail;
+                }
             }
-            item.keys = crate::keybindings::hint(
-                &state.keybindings,
-                cmd.id.as_str(),
-                cmd.keybinding_hint.unwrap_or_default(),
-            );
+            item.printed_keys = Some(cmd.keybinding_hint.unwrap_or_default());
             ranked.push((score, item));
         }
         ranked.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.label.cmp(&b.1.label)));
@@ -502,10 +542,20 @@ pub(super) fn show(state: &mut VsrAppState, ctx: &Context) {
     }
     let screen = ctx.screen_rect();
     let width = (screen.width() - 16.).clamp(36., 600.);
-    let top = screen.top() + 36_f32.min(screen.height() * 0.1);
+    let top = screen.top() + 6_f32.min(screen.height() * 0.1);
     let scoped = matches!(state.overlay, Overlay::QuickOpenFolder(_));
     let roots = matches!(state.overlay, Overlay::QuickOpenRoots(_));
-    let row_height = if roots { 2. * ROW } else { ROW };
+    let compact = width < 410.
+        && (scoped
+            || (matches!(state.overlay, Overlay::QuickOpen | Overlay::CommandPalette)
+                && !state.overlay_query.starts_with('@')));
+    let row_height = if roots {
+        2. * ROW
+    } else if compact {
+        40.
+    } else {
+        ROW
+    };
     let scope_height = if scoped { ROW } else { 0. };
     let height = (screen.bottom() - top - FIELD - 24. - scope_height)
         .min(screen.height() * 0.4)
@@ -519,10 +569,16 @@ pub(super) fn show(state: &mut VsrAppState, ctx: &Context) {
         if p.is_dark { Color32::from_gray(34) } else { p.side_bar_bg },
     );
     let selected = color("quickInputList.focusBackground", p.list_active_selection_bg);
+    let foreground = color("quickInput.foreground", p.foreground);
+    let focused = color("quickInputList.focusForeground", p.list_active_selection_fg);
     let highlight = color(
         "list.highlightForeground",
         if p.is_dark { Color32::from_rgb(0x2a, 0xaa, 0xff) } else { p.accent },
     );
+    let focus_highlight = color("list.focusHighlightForeground", highlight);
+    let normal = row::colors(bg, foreground, p.muted_fg, highlight);
+    let hovered_colors = row::colors(bg.blend(p.list_hover_bg), foreground, p.muted_fg, highlight);
+    let focused_colors = row::colors(bg.blend(selected), focused, focused, focus_highlight);
     let mut chosen = None;
     let mut recent_change = None;
     let mut preview = None;
@@ -632,6 +688,27 @@ pub(super) fn show(state: &mut VsrAppState, ctx: &Context) {
                     };
                     ui.memory_mut(|mem| mem.request_focus(field_id));
                     let enter = ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Enter));
+                    // Physical Ctrl on all platforms, including macOS. Leave
+                    // Home/End and selection shortcuts to the query editor.
+                    let jump = ctx.input_mut(|input| {
+                        let mut jump = None;
+                        input.events.retain(|e| {
+                            if let egui::Event::Key {
+                                key: key @ (Key::Home | Key::End),
+                                pressed: true,
+                                modifiers: m,
+                                ..
+                            } = e
+                            {
+                                if m.ctrl && !m.shift && !m.alt && !m.mac_cmd {
+                                    jump = Some(*key);
+                                    return false;
+                                }
+                            }
+                            true
+                        });
+                        jump
+                    });
                     let navigate = navigation(ctx, (height / row_height).floor() as usize);
                     let before = state.overlay_query.starts_with('@');
                     let edit = ui.put(
@@ -694,7 +771,11 @@ pub(super) fn show(state: &mut VsrAppState, ctx: &Context) {
                         };
                     }
                     let old = state.overlay_selected_idx;
-                    let index = navigate(old, data.items.len());
+                    let index = match jump {
+                        Some(Key::Home) => 0,
+                        Some(Key::End) => data.items.len().saturating_sub(1),
+                        _ => navigate(old, data.items.len()),
+                    };
                     state.overlay_selected_idx = index;
                     if is_theme && (old != index || edit.changed()) {
                         if let Some(Item { label, action: Action::Theme(path), .. }) =
@@ -721,6 +802,9 @@ pub(super) fn show(state: &mut VsrAppState, ctx: &Context) {
                         );
                     } else {
                         let mut scroll = ScrollArea::vertical()
+                            // Keep the keyboard selection visible in the next frame,
+                            // even when Ctrl+End jumps across the whole result set.
+                            .animated(false)
                             .max_height(height)
                             .min_scrolled_height(row_height)
                             .auto_shrink([false, true]);
@@ -731,38 +815,30 @@ pub(super) fn show(state: &mut VsrAppState, ctx: &Context) {
                             for (i, item) in data.items.iter().enumerate() {
                                 let (rect, response) = ui.allocate_exact_size(
                                     vec2(ui.available_width(), row_height),
-                                    if recent { Sense::hover() } else { Sense::click() },
+                                    Sense::hover(),
                                 );
-                                if i == index && (reset || old != index) {
-                                    response.scroll_to_me_animation(
-                                        None,
-                                        egui::style::ScrollAnimation::none(),
-                                    );
+                                if i == index && (reset || old != index || jump.is_some()) {
+                                    response.scroll_to_me(None);
                                 }
                                 if !ui.is_rect_visible(rect) {
                                     continue;
                                 }
+                                let hovered = ui.rect_contains_pointer(rect);
                                 if i == index {
                                     ui.painter().rect_filled(rect, 3, selected);
-                                } else if response.hovered()
-                                    || (recent && response.contains_pointer())
-                                {
+                                } else if hovered {
                                     ui.painter().rect_filled(rect, 3, p.list_hover_bg);
                                 }
-                                let fg = if i == index {
-                                    p.list_active_selection_fg
+                                let colors = if i == index {
+                                    focused_colors
+                                } else if hovered {
+                                    hovered_colors
                                 } else {
-                                    p.foreground
+                                    normal
                                 };
-                                let path = match &item.action {
-                                    Action::File(path, _) => Some(path.as_path()),
-                                    Action::Tab(id) => state
-                                        .tabs
-                                        .iter()
-                                        .find(|t| t.id == *id)
-                                        .and_then(|t| t.file_path()),
-                                    _ => None,
-                                };
+                                let fg = colors[0];
+                                let gear = matches!(item.action, Action::Command(_))
+                                    && rect.width() > 200.;
                                 let response = if let Action::Folder(entry) = &item.action {
                                     let (link, change) = crate::ui::recent::controls(
                                         ui,
@@ -777,59 +853,32 @@ pub(super) fn show(state: &mut VsrAppState, ctx: &Context) {
                                     }
                                     link
                                 } else {
-                                    response
+                                    // A press on a keyboard shortcut button can never
+                                    // dispatch its command, even on first hover.
+                                    let target = if gear {
+                                        rect.with_max_x(rect.right() - 24.)
+                                    } else {
+                                        rect
+                                    };
+                                    ui.interact(
+                                        target,
+                                        row::target(response.id, item),
+                                        Sense::click(),
+                                    )
                                 };
-                                let mut content = response.rect;
-                                if matches!(item.action, Action::Command(_)) && rect.width() > 200.
+                                if gear
+                                    && row::keyboard_button(
+                                        ui, rect, response.id, i == index || hovered, fg,
+                                    )
                                 {
-                                    content.max.x -= 24.;
-                                    if i == index || response.contains_pointer() {
-                                        let gear = Rect::from_center_size(
-                                            rect.right_center() - vec2(13., 0.),
-                                            vec2(20., 20.),
-                                        );
-                                        let settings = ui.interact(
-                                            gear,
-                                            response.id.with("keys"),
-                                            Sense::click(),
-                                        );
-                                        if settings.hovered() {
-                                            ui.painter().rect_filled(
-                                                gear,
-                                                3,
-                                                fg.gamma_multiply(0.13),
-                                            );
-                                        }
-                                        icons::codicon(
-                                            ui.painter(),
-                                            gear.center(),
-                                            '\u{eaf8}',
-                                            16.,
-                                            fg,
-                                        );
-                                        if settings
-                                            .on_hover_cursor(egui::CursorIcon::PointingHand)
-                                            .on_hover_text("Open Keyboard Shortcuts")
-                                            .clicked()
-                                        {
-                                            chosen = Some(Item::new(
-                                                String::new(),
-                                                Action::Command(
-                                                    "workbench.action.openGlobalKeybindings".into(),
-                                                ),
-                                            ));
-                                        }
-                                    }
+                                    chosen = Some(Item::new(
+                                        String::new(),
+                                        Action::Command(
+                                            "workbench.action.openGlobalKeybindings".into(),
+                                        ),
+                                    ));
                                 }
-                                paint_item(
-                                    ui,
-                                    content,
-                                    item,
-                                    path,
-                                    data.filter,
-                                    p.file_icons,
-                                    [fg, p.muted_fg, highlight],
-                                );
+                                row::paint(ui, &response, item, state, data.filter, colors);
                                 if response.clicked() {
                                     picked = Some(i);
                                 }
@@ -875,94 +924,6 @@ pub(super) fn show(state: &mut VsrAppState, ctx: &Context) {
         if let Some(item) = chosen.filter(|_| !cancel) {
             item.run(state, ctx);
         }
-    }
-}
-
-fn paint_item(
-    ui: &Ui,
-    rect: Rect,
-    item: &Item,
-    path: Option<&Path>,
-    filter: &str,
-    file_icons: FileIconTheme,
-    [fg, muted, highlight]: [Color32; 3],
-) {
-    let painter = ui.painter_at(rect);
-    let mut left = rect.left() + 6.;
-    let mut right = rect.right() - 6.;
-    let y = rect.center().y;
-    if let Some(ch) = item.icon {
-        icons::codicon(&painter, pos2(left + 8., y), ch, 16., fg);
-        left += 21.;
-    } else if let Some(path) =
-        path.or_else(|| matches!(item.action, Action::Tab(_)).then(|| Path::new(&item.label)))
-    {
-        if file_icons.visible() {
-            file_icons.paint(&painter, pos2(left + 8., y), path, 16., fg);
-            left += 21.;
-        }
-    } else if matches!(item.action, Action::Theme(_) | Action::IconTheme(_)) {
-        left += 21.;
-    }
-    if let Action::IconTheme(theme) = item.action {
-        if rect.width() >= 350. && theme.visible() {
-            for name in ["photo.png", "README.md", "main.rs"] {
-                right -= 22.;
-                theme.paint(&painter, pos2(right + 10., y), Path::new(name), 16., fg);
-            }
-            right -= 6.;
-        }
-    }
-    if let Some(keys) = item.keys.as_deref().filter(|_| rect.width() > 300.) {
-        let area = Rect::from_min_max(pos2(left + 100., y - 9.), pos2(right, y + 9.));
-        if let Some(width) = crate::keybindings::paint_caps(&painter, area, keys, true, fg) {
-            right -= width + 6.;
-        }
-    }
-    if right <= left {
-        return;
-    }
-    let painter = painter
-        .with_clip_rect(Rect::from_min_max(pos2(left, rect.top()), pos2(right, rect.bottom())));
-    let ranges = matches(&item.label, filter);
-    let detail_filter = if ranges.is_some() { "" } else { filter };
-    let stacked = matches!(item.action, Action::Browse(..));
-    for (text, size, color, hits, detail) in [
-        (&item.label, 13., fg, ranges, false),
-        (&item.detail, 12., muted, matches(&item.detail, detail_filter), true),
-    ] {
-        if text.is_empty() || left >= right {
-            continue;
-        }
-        let mut job = egui::text::LayoutJob::default();
-        let fmt = egui::TextFormat::simple(FontId::proportional(size), color);
-        let mut start = 0;
-        for range in hits.unwrap_or_default() {
-            job.append(&text[start..range.start], 0., fmt.clone());
-            job.append(
-                &text[range.clone()],
-                0.,
-                egui::TextFormat { color: highlight, ..fmt.clone() },
-            );
-            start = range.end;
-        }
-        job.append(&text[start..], 0., fmt);
-        if !stacked || !detail {
-            job.wrap = egui::text::TextWrapping::truncate_at_width(right - left);
-        }
-        let galley = painter.layout_job(job);
-        let size = galley.size();
-        let mut center = pos2(left, y);
-        if stacked {
-            center.y += if detail { 9. } else { -9. };
-            if detail {
-                // Long workspace paths usually share a prefix. Keep the end visible.
-                center.x = left.min(right - size.x);
-            }
-        } else {
-            left += size.x + 8.;
-        }
-        painter.galley(center - vec2(0., size.y * 0.5), galley, color);
     }
 }
 

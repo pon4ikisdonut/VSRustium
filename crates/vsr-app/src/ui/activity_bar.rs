@@ -127,6 +127,25 @@ pub fn show(state: &mut VsrAppState, ui: &mut Ui) {
             customize(&resp, &mut layout);
         }
         let active = active == Some(view);
+        if active || resp.hovered() {
+            let side = 32_f32.min((slot - 2.).max(0.)).min(rect.width());
+            let background = if active {
+                state
+                    .theme
+                    .raw_colors
+                    .get("activityBar.activeBackground")
+                    .map_or(p.list_hover_bg, |color| {
+                        crate::theme::hex_to_color32(color, p.list_hover_bg)
+                    })
+            } else {
+                p.list_hover_bg
+            };
+            painter.rect_filled(
+                Rect::from_center_size(rect.center(), vec2(side, side)),
+                6,
+                background,
+            );
+        }
         if active {
             painter.rect_filled(
                 Rect::from_min_size(rect.min, vec2(2., slot)),
@@ -153,8 +172,13 @@ pub fn show(state: &mut VsrAppState, ui: &mut Ui) {
                 p.badge_fg,
             );
         }
-        if interactive && resp.on_hover_text(tip).clicked() {
-            pending = Some(view);
+        if interactive {
+            if resp.clicked() {
+                pending = Some(view);
+            }
+            if source.is_none() {
+                resp.on_hover_text(tip);
+            }
         }
     }
     let end = bar.bottom() - 2. * slot;
@@ -168,7 +192,17 @@ pub fn show(state: &mut VsrAppState, ui: &mut Ui) {
         if !released {
             ui.data_mut(|d| d.insert_temp(drag, from));
         }
-        if let Some(pos) = pointer.filter(|p| ui.rect_contains_pointer(bar) && p.y < end) {
+        // The last frame's tooltip can still cover the destination on release.
+        // Only a captured press can reach this branch. Other overlays still win.
+        if let Some(pos) = pointer.filter(|pos| {
+            pos.y < end
+                && bar.intersect(ui.clip_rect()).contains(*pos)
+                && (ui.rect_contains_pointer(bar)
+                    || ui
+                        .ctx()
+                        .layer_id_at(*pos)
+                        .is_some_and(|layer| layer.order == egui::Order::Tooltip))
+        }) {
             let row = ((pos.y - bar.top()) / slot) as usize;
             let row = if blank.contains(pos) { len - 1 } else { row };
             if let (Some(origin), Some(to)) =

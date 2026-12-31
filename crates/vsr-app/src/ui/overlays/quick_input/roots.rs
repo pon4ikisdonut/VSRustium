@@ -1,5 +1,5 @@
 //! Pick an existing root without switching the workspace or the active repository.
-use super::{matches, Action, Item, Results, VsrAppState};
+use super::{matches, Action, Item, Results, Source, VsrAppState};
 use crate::state::quick_open::{FolderScope, Paths, RootPicker};
 use crate::ui::review::text;
 
@@ -38,6 +38,12 @@ pub(super) fn results<'a>(picker: &RootPicker, query: &'a str) -> Results<'a> {
                 continue;
             };
         let mut item = Item::new(label(index, name), Action::Browse(picker.clone(), index));
+        item.source =
+            if rank == 2 || (rank == 0 && !needle.is_empty() && title.to_lowercase() != needle) {
+                Source::RootPath
+            } else {
+                Source::RootName(item.label.len() - title.len())
+            };
         item.icon = Some('\u{eaf7}');
         item.detail = detail;
         ranked.push((rank, item));

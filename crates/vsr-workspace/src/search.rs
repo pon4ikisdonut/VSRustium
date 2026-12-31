@@ -635,14 +635,62 @@ pub fn fuzzy_filter_files_iter_by<'a>(
 }
 
 fn fuzzy_score(candidate: &str, query_lower: &str) -> Option<i64> {
+    score_with_matches(candidate, query_lower, |_| {})
+}
+
+/// Replay the scorer only for displayed rows. Offsets refer to the original
+/// UTF-8 path, even if a lowercase mapping expands one scalar into several.
+#[must_use]
+pub fn fuzzy_file_ranges(candidate: &str, query: &str) -> Option<Vec<std::ops::Range<usize>>> {
+    use std::ops::Range;
+    fn append(ranges: &mut Vec<Range<usize>>, next: Range<usize>) {
+        if let Some(last) = ranges.last_mut().filter(|last| last.end == next.start) {
+            last.end = next.end;
+        } else {
+            ranges.push(next);
+        }
+    }
+
+    let query = query.trim();
+    let mut lower = Vec::new();
+    if query.is_empty() {
+        return Some(lower);
+    }
+    score_with_matches(candidate, &query.to_lowercase(), |hit| append(&mut lower, hit))?;
+    if candidate.is_ascii() {
+        return Some(lower);
+    }
+    let mut original = Vec::with_capacity(lower.len());
+    let mut hits = lower.into_iter().peekable();
+    let mut start = 0;
+    for (offset, ch) in candidate.char_indices() {
+        let Some(hit) = hits.peek() else { break };
+        // Context-sensitive Greek final sigma has the same width as sigma.
+        let end = start + ch.to_lowercase().map(char::len_utf8).sum::<usize>();
+        if hit.start < end {
+            append(&mut original, offset..offset + ch.len_utf8());
+        }
+        while hits.next_if(|range| range.end <= end).is_some() {}
+        start = end;
+    }
+    Some(original)
+}
+
+fn score_with_matches(
+    candidate: &str,
+    query_lower: &str,
+    mut hit: impl FnMut(std::ops::Range<usize>),
+) -> Option<i64> {
     let cand_lower = candidate.to_lowercase();
     let file_name_start = cand_lower.rfind('/').map_or(0, |i| i + 1);
     // Reserve the first two ranks before truncation. An early fuzzy hit
     // inside a directory must never hide an exact name in a deep folder.
     if cand_lower == query_lower {
+        hit(0..cand_lower.len());
         return Some(i64::MAX);
     }
     if &cand_lower[file_name_start..] == query_lower {
+        hit(file_name_start..cand_lower.len());
         return Some(i64::MAX - 1);
     }
     let mut score = 0i64;
@@ -671,6 +719,7 @@ fn fuzzy_score(candidate: &str, query_lower: &str) -> Option<i64> {
         }
 
         search_from = abs_idx + qch.len_utf8();
+        hit(abs_idx..search_from);
         prev_match_end = Some(search_from);
     }
 
