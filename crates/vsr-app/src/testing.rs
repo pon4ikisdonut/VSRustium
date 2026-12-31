@@ -141,6 +141,9 @@ struct Case {
     status: Status,
     source: Option<Source>,
     failure: Option<Failure>,
+    // Only the local, byte-verified file runner can link a saved result.
+    #[serde(skip)]
+    result: Option<history::ResultLink>,
     // Only the local reader may associate results with scanned source bytes.
     #[serde(skip)]
     node_revision: Option<Arc<[u8; 32]>>,
@@ -541,8 +544,7 @@ impl Explorer {
 
     fn receive(&mut self, action: Action, mut report: Report) {
         // Snapshot only this reply, before selected cases merge with the live tree.
-        self.output_run =
-            history::Run::capture(self, &action, &report).map(|run| self.history.push(run));
+        self.output_run = self.record_run(&action, &mut report);
         if matches!(action, Action::Coverage(_)) && report.status != "Cancelled" {
             self.coverage.generated(report.coverage.take(), &report.output);
         }
@@ -900,6 +902,9 @@ fn draw(ui: &mut Ui, state: &mut VsrAppState, model: &mut Explorer) -> bool {
     }
     if model.history.visible() {
         model.history.show(ui, state);
+        if model.history.is_empty() {
+            model.tree.gutter = None;
+        }
         return close;
     }
     if continuous::show(ui, state, model) {

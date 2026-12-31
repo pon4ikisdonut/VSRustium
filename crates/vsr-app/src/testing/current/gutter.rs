@@ -1,5 +1,7 @@
 //! Test buttons belong to the unfiltered discovery catalog. Painting never
 //! opens a project file, starts discovery or moves an editor selection.
+mod peek;
+
 use super::{eligible, run, Explorer, Plan, Provider, Status, VsrAppState, CHANGED};
 use crate::testing::{tree::Badge, TestId};
 use crate::theme::ThemePalette;
@@ -17,6 +19,37 @@ struct Mark {
     line: usize,
     byte: Option<usize>,
     status: Status,
+    failures: Vec<usize>,
+}
+
+pub(crate) enum Gesture {
+    Run,
+    Review(egui::Response),
+}
+
+impl Mark {
+    fn failures(&self, model: &Explorer) -> Option<Vec<usize>> {
+        // A parametrized definition is one group only if the entire group
+        // was in the same complete, retained reply.
+        let run = model.tests.get(self.ids.first()?)?.result?.number;
+        if !model.history.retained(run) {
+            return None;
+        }
+        let mut failed = Vec::new();
+        for (index, id) in self.ids.iter().enumerate() {
+            let case = model.tests.get(id)?;
+            if case.result?.number != run {
+                return None;
+            }
+            if case.status == Status::Failed {
+                if case.failure.as_ref()?.message.trim().is_empty() {
+                    return None;
+                }
+                failed.push(index);
+            }
+        }
+        Some(failed)
+    }
 }
 
 pub(crate) struct Gutter {
@@ -113,6 +146,7 @@ impl Gutter {
                 line,
                 byte,
                 status: Status::Passed,
+                failures: Vec::new(),
             });
             mark.ids.push(id.clone());
             mark.status = match (mark.status, case.status) {
@@ -135,6 +169,9 @@ impl Gutter {
                         && id.name.strip_prefix(base).is_some_and(|s| s.starts_with('['))
                 })
         });
+        for mark in rows.values_mut().filter(|mark| mark.status == Status::Failed) {
+            mark.failures = mark.failures(model).unwrap_or_default();
+        }
         Some(rows)
     }
 
@@ -145,10 +182,10 @@ impl Gutter {
         row: usize,
         rect: Rect,
         enabled: bool,
-    ) -> bool {
-        let Some(mark) = self.rows.get(&row) else { return false };
+    ) -> Option<Gesture> {
+        let mark = self.rows.get(&row)?;
         if !ui.clip_rect().contains(rect.center()) {
-            return false;
+            return None;
         }
         let (status, color) = Badge::Result(mark.status).style(palette);
         let painter = ui.painter_at(rect);
@@ -171,24 +208,33 @@ impl Gutter {
         }
         icons::codicon(&painter, rect.center(), glyph, rect.height().min(16.), color);
         if !enabled {
-            return false;
+            return None;
         }
         let response = button.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_ui(|ui| {
             let name = review::visible(&mark.ids[0].name, 128);
+            let verb = if mark.status == Status::Failed { "Rerun" } else { "Run" };
             if mark.ids.len() == 1 {
-                ui.strong(format!("Run Test · {name}"));
+                ui.strong(format!("{verb} Test · {name}"));
             } else {
                 ui.strong(format!(
-                    "Run all {} parameters · {}",
+                    "{verb} all {} parameters · {}",
                     mark.ids.len(),
                     name.split('[').next().unwrap_or(&name)
                 ));
             }
             ui.label(format!("{status} · Line {}", mark.line));
+            if !mark.failures.is_empty() {
+                ui.label("Right-click to inspect failures without running tests");
+            }
         });
+        if !mark.failures.is_empty()
+            && (response.secondary_clicked() || response.context_menu_opened())
+        {
+            return Some(Gesture::Review(response));
+        }
         let clicked = response.clicked_by(egui::PointerButton::Primary);
         if !clicked && !response.is_pointer_button_down_on() {
-            return false;
+            return None;
         }
         // RawInput.modifiers describes the end of the batch. A modified
         // press followed by an ordinary release must never run project code.
@@ -207,8 +253,10 @@ impl Gutter {
                 });
             (input.pointer.primary_pressed(), valid)
         });
-        if !valid {
-            return false;
+        // A press on a different row that dismisses Peek is not a request
+        // to execute its test, even when press and release arrive together.
+        if !valid || (pressed && peek::was_open(ui.ctx())) {
+            return None;
         }
         let pass = ui.ctx().cumulative_pass_nr();
         let slot = Id::new("pressed-test-gutter");
@@ -220,37 +268,53 @@ impl Gutter {
             if armed && !clicked {
                 data.insert_temp(slot, (response.id, pass));
             }
-            armed && clicked
+            (armed && clicked).then_some(Gesture::Run)
         })
     }
 
-    pub(crate) fn launch(self: &Arc<Self>, state: &mut VsrAppState, ctx: &Context, row: usize) {
-        run(state, ctx, |model, state| {
-            if !model.tree.gutter.as_ref().is_some_and(|current| Arc::ptr_eq(self, current))
-                || state.conflict_states.contains_key(&self.path)
-                || state.file_snapshots.get(&self.path) != Some(&self.snapshot)
-            {
-                return Err(CHANGED);
-            }
-            let mark = self.rows.get(&row).ok_or(CHANGED)?;
-            let plan = Plan::capture(model, state)?;
-            if self.doc != plan.doc || self.version != plan.version || self.path != plan.path {
-                return Err(CHANGED);
-            }
-            let mut selected = match mark.byte {
-                Some(byte) => plan.indexed_at(model, byte, CHANGED)?,
-                None => plan.python_at(
-                    model,
-                    &state.active_doc().ok_or(CHANGED)?.buffer.text(),
-                    mark.line - 1,
-                )?,
-            };
-            let cursor = selected.cursor.as_mut().ok_or(CHANGED)?;
-            if selected.selection.ids != mark.ids || cursor.line != mark.line {
-                return Err(CHANGED);
-            }
-            cursor.from_gutter = true;
-            Ok(selected)
-        });
+    pub(crate) fn handle(
+        self: &Arc<Self>,
+        state: &mut VsrAppState,
+        ctx: &Context,
+        row: usize,
+        gesture: Gesture,
+    ) {
+        match gesture {
+            Gesture::Run => run(state, ctx, |model, state| self.plan(model, state, row)),
+            Gesture::Review(response) => self.review(state, row, &response),
+        }
+    }
+
+    fn plan(
+        self: &Arc<Self>,
+        model: &Explorer,
+        state: &VsrAppState,
+        row: usize,
+    ) -> Result<Plan, &'static str> {
+        if !model.tree.gutter.as_ref().is_some_and(|current| Arc::ptr_eq(self, current))
+            || state.conflict_states.contains_key(&self.path)
+            || state.file_snapshots.get(&self.path) != Some(&self.snapshot)
+        {
+            return Err(CHANGED);
+        }
+        let mark = self.rows.get(&row).ok_or(CHANGED)?;
+        let plan = Plan::capture(model, state)?;
+        if self.doc != plan.doc || self.version != plan.version || self.path != plan.path {
+            return Err(CHANGED);
+        }
+        let mut selected = match mark.byte {
+            Some(byte) => plan.indexed_at(model, byte, CHANGED)?,
+            None => plan.python_at(
+                model,
+                &state.active_doc().ok_or(CHANGED)?.buffer.text(),
+                mark.line - 1,
+            )?,
+        };
+        let cursor = selected.cursor.as_mut().ok_or(CHANGED)?;
+        if selected.selection.ids != mark.ids || cursor.line != mark.line {
+            return Err(CHANGED);
+        }
+        cursor.from_gutter = true;
+        Ok(selected)
     }
 }

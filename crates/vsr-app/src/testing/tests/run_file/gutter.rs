@@ -1,6 +1,8 @@
 use super::*;
 use egui::{Event, FullOutput, Pos2};
 
+mod peek;
+
 struct Window {
     state: VsrAppState,
     model: Arc<Mutex<Explorer>>,

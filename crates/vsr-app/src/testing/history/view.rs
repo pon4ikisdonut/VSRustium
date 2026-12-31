@@ -1,5 +1,8 @@
-use super::{compare::Comparison, Explorer, History, Row, Run, Status, VsrAppState, MAX_RUNS};
+use super::{
+    compare::Comparison, Explorer, History, ResultLink, Row, Run, Status, VsrAppState, MAX_RUNS,
+};
 use crate::state::Overlay;
+use crate::ui::review;
 use egui::{Label, RichText, ScrollArea, TextEdit, Ui};
 use vsr_core::NotificationLevel;
 
@@ -12,6 +15,7 @@ pub(super) struct View {
     comparison: Option<Comparison>,
     matches: Vec<usize>,
     selected: Option<usize>,
+    reveal: bool,
 }
 
 impl Explorer {
@@ -53,6 +57,19 @@ impl Explorer {
 }
 
 impl History {
+    pub(in crate::testing) fn open_failure(&mut self, link: ResultLink) -> bool {
+        let Some(run) = self.runs.iter().find(|r| r.number == link.number) else { return false };
+        if run.rows.get(link.index).is_none_or(|row| row.status != Status::Failed) {
+            return false;
+        }
+        let mut view = View::default();
+        view.filter(run);
+        view.selected = Some(link.index);
+        view.reveal = true;
+        self.view = Some(view);
+        true
+    }
+
     fn open_latest(&mut self) {
         let mut view = View::default();
         view.filter(&self.runs[0]);
@@ -297,7 +314,9 @@ impl View {
             ui.spacing_mut().item_spacing = egui::vec2(4., 0.);
             let height = (ui.ctx().screen_rect().height() * 0.25).clamp(72., 320.);
             let mut list = ScrollArea::vertical().id_salt("history-results").max_height(height);
-            if reset_scroll {
+            if std::mem::take(&mut self.reveal) && !reset_scroll {
+                list = list.vertical_scroll_offset(self.selected.unwrap_or_default() as f32 * 22.);
+            } else if reset_scroll {
                 list = list.vertical_scroll_offset(0.);
             }
             list.show_rows(ui, 22., self.matches.len(), |ui, range| {
@@ -321,9 +340,10 @@ impl View {
                                 _ => status,
                             };
                             ui.label(RichText::new(status).size(11.).color(color));
+                            let name = review::text(&row.name);
                             if ui
-                                .selectable_label(self.selected == Some(index), row.name.as_ref())
-                                .on_hover_text(row.name.as_ref())
+                                .selectable_label(self.selected == Some(index), name.as_ref())
+                                .on_hover_text(name.as_ref())
                                 .clicked()
                             {
                                 self.selected = Some(index);
@@ -350,20 +370,23 @@ impl View {
 impl Row {
     fn details(&self, ui: &mut Ui, state: &mut VsrAppState, run: &Run) {
         if !self.group.is_empty() {
-            ui.weak(self.group.as_ref());
+            ui.weak(review::text(&self.group).as_ref());
         }
-        ui.add(Label::new(RichText::new(self.name.as_ref()).strong()).wrap());
+        ui.add(Label::new(RichText::new(review::text(&self.name).as_ref()).strong()).wrap());
         if !self.message.is_empty() {
             let color = if self.status == Status::Failed {
                 state.palette.error_fg
             } else {
                 state.palette.warning_fg
             };
-            ui.add(Label::new(RichText::new(self.message.as_ref()).color(color)).wrap());
+            ui.add(
+                Label::new(RichText::new(review::text(&self.message).as_ref()).color(color)).wrap(),
+            );
         }
         let Some(source) = &self.source else { return };
-        ui.add(Label::new(source.path.display().to_string()).truncate())
-            .on_hover_text(source.path.display().to_string());
+        let path = source.path.to_string_lossy();
+        let path = review::text(&path);
+        ui.add(Label::new(path.as_ref()).truncate()).on_hover_text(path.as_ref());
         if state.active_root() != Some(&run.root) {
             ui.weak("Switch to this folder to open its recorded location.");
             return;

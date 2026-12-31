@@ -578,7 +578,7 @@ pub fn show(state: &mut VsrAppState, ui: &mut Ui, tab_idx: usize, is_primary: bo
     let mut hover_diag_tooltip: Option<String> = None;
     let mut hover_hint_tooltip = None;
     let mut unfold_line_clicked: Option<usize> = None;
-    let mut run_test = None;
+    let mut test_action = None;
     let mut sticky_scroll_target = None;
     let mut max_line_visual_w: f32 = 0.0;
     let rainbow_enabled = resource.editor_bracket_pair_colorization_enabled;
@@ -778,8 +778,8 @@ pub fn show(state: &mut VsrAppState, ui: &mut Ui, tab_idx: usize, is_primary: bo
                         pos2(test_left, y_top),
                         pos2(test_right, y_top + line_height),
                     );
-                    if tests.button(ui, &p, line_idx, rect, test_input) {
-                        run_test = Some((tests, line_idx));
+                    if let Some(action) = tests.button(ui, &p, line_idx, rect, test_input) {
+                        test_action = Some((tests, line_idx, action));
                     }
                 }
                 if let Some(num_str) = line_number(line_numbers_mode, line_idx, active_line) {
@@ -1100,8 +1100,8 @@ pub fn show(state: &mut VsrAppState, ui: &mut Ui, tab_idx: usize, is_primary: bo
         );
     }
 
-    if let Some((tests, line)) = run_test {
-        tests.launch(state, &ctx, line);
+    if let Some((tests, line, action)) = test_action {
+        tests.handle(state, &ctx, line, action);
     }
 
     if let Some(fold_line) = unfold_line_clicked {

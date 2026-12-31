@@ -84,6 +84,35 @@ impl History {
 }
 
 impl Explorer {
+    pub(super) fn record_run(&mut self, action: &Action, report: &mut Report) -> Option<u64> {
+        let run = Run::capture(self, action, report)?;
+        let number = self.history.push(run);
+        let run = &self.history.runs[0];
+        if matches!(action, Action::File(_))
+            && !run.incomplete
+            && run.counts.failed > 0
+            && run.counts.missing == 0
+            && run.rows.len() == run.counts.total()
+            && run.rows.len() == report.tests.len()
+        {
+            // Match before merging with the old tree. An unrelated later
+            // selection must never steal a failure's link to its own run.
+            let rows: std::collections::BTreeMap<_, _> =
+                run.rows.iter().enumerate().filter_map(|(i, row)| Some((row.key?, i))).collect();
+            if rows.len() == run.rows.len() {
+                let mut budget = compare::KEY_BUDGET;
+                for (id, case) in &mut report.tests {
+                    if let Some(index) = compare::key(id, case, None, &mut budget)
+                        .and_then(|key| rows.get(&key).copied())
+                    {
+                        case.result = Some(ResultLink { number, index });
+                    }
+                }
+            }
+        }
+        Some(number)
+    }
+
     fn current_output_run(&self) -> Option<&Run> {
         let run = self.history.runs.front()?;
         (self.output_run == Some(run.number)
@@ -94,6 +123,18 @@ impl Explorer {
             && self.provider == run.provider
             && self.in_container == run.in_container)
             .then_some(run)
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+pub(in crate::testing) struct ResultLink {
+    pub number: u64,
+    index: usize,
+}
+
+impl History {
+    pub(in crate::testing) fn retained(&self, number: u64) -> bool {
+        self.runs.iter().any(|run| run.number == number)
     }
 }
 
