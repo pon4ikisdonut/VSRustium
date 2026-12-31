@@ -100,10 +100,16 @@ struct Draft {
     apply_error: bool,
     menu: Option<cells::Menu>,
     focus_source: bool,
+    split_chord: Option<f64>,
     confirm_close: bool,
     quit_after_close: bool,
     batch: Option<run_all::Batch>,
     batch_error: Option<String>,
+}
+
+fn caret(ctx: &egui::Context, editor: egui::Id) -> Option<usize> {
+    let range = egui::TextEdit::load_state(ctx, editor)?.cursor.char_range()?;
+    (range.primary.index == range.secondary.index).then_some(range.primary.index)
 }
 
 fn binding(state: &VsrAppState) -> egui::Id {
@@ -180,19 +186,23 @@ pub(crate) fn show(state: &mut VsrAppState, ctx: &egui::Context) {
     let mut can_advance = false;
     let mut protect = false;
     let mut structure = None;
+    let mut next_caret = None;
     let mut approval = None;
     let mut escape = false;
+    let editor_id = id.with(("notebook-source", draft.index));
     let dialog = egui::Modal::new(id).show(ctx, |ui| {
         let layer = ui.layer_id();
         let covered = ui.memory(|m| m.any_popup_open()
             || m.top_modal_layer().is_some_and(|top| top != layer));
         let shortcut = if covered {
             ui.disable();
+            draft.split_chord = None;
             None
         } else {
             escape = prompting && ui.input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::Escape));
             let ready = draft.binding.is_some() && !running;
-            keys::take(ui, ready && !prompting, ready && matches!(draft.menu, Some(cells::Menu::Actions)))
+            let source = !draft.markdown_preview && ui.memory(|m| m.has_focus(editor_id));
+            keys::take(ui, ready && !prompting, ready && matches!(draft.menu, Some(cells::Menu::Actions)), source && !prompting, &mut draft.split_chord)
         };
         ui.set_width((ctx.screen_rect().width() - 60.).clamp(240., 960.));
         // A modal remembers the small loading frame. Allow it to grow when
@@ -242,7 +252,8 @@ pub(crate) fn show(state: &mut VsrAppState, ctx: &egui::Context) {
                     .id_salt("notebook-cell-actions")
                     .max_height(ui.available_height())
                     .show(ui, |ui| {
-                        structure = cells::menu(ui, &mut draft.menu, draft.index, items, doc, shortcut);
+                        let cursor = if draft.markdown_preview { None } else { caret(ctx, editor_id) };
+                        structure = cells::menu(ui, &mut draft.menu, draft.index, items, doc, shortcut, cursor);
                     });
             }
             return false;
@@ -260,7 +271,12 @@ pub(crate) fn show(state: &mut VsrAppState, ctx: &egui::Context) {
             }
             return false;
         }
-        ui.weak("Shift+Enter applies without running · Alt+↑/↓ changes cells");
+        if draft.split_chord.is_some() {
+            ctx.request_repaint_after(std::time::Duration::from_secs(2));
+            ui.weak("Split Cell · press Ctrl+Shift+\\ to finish the chord");
+        } else {
+            ui.weak("Shift+Enter applies without running · Alt+↑/↓ changes cells");
+        }
         let Some(doc) = state.active_doc_mut() else {
             ui.label("Open a notebook first.");
             return ui.button("Close").clicked();
@@ -285,6 +301,16 @@ pub(crate) fn show(state: &mut VsrAppState, ctx: &egui::Context) {
         let dirty = draft.exec.busy()
             || draft.exec.reply.is_some()
             || (draft.edited.is_some() && draft.edited != source);
+        if shortcut == Some(Action::Split) {
+            if dirty {
+                draft.batch_error = Some("Apply or revert the cell before splitting.".into());
+            } else if let Some(at) = caret(ctx, editor_id) {
+                structure = Some(cells::Command::Reshape(cells::Reshape::Split(at)));
+                return false;
+            } else {
+                draft.batch_error = Some("Place the cursor in the source without selecting text.".into());
+            }
+        }
         let close = ui
             .horizontal_wrapped(|ui| {
                 let close = ui.button("Close").clicked();
@@ -295,7 +321,7 @@ pub(crate) fn show(state: &mut VsrAppState, ctx: &egui::Context) {
                 )));
                 if ui
                     .add_enabled(ready, egui::Button::new("Cells"))
-                    .on_hover_text("Add, copy, move or delete cells, or clear outputs. In Cells, Alt+Shift+↑/↓ copies a cell.")
+                    .on_hover_text("Add, copy, split, join, move or delete cells, or clear outputs. In Cells, Alt+Shift+↑/↓ copies a cell.")
                     .on_disabled_hover_text("Finish execution and apply or revert the cell first.")
                     .clicked()
                 {
@@ -396,7 +422,6 @@ pub(crate) fn show(state: &mut VsrAppState, ctx: &egui::Context) {
                     }
                     return;
                 }
-                let editor_id = id.with(("notebook-source", index));
                 if draft.focus_source && ui.is_enabled() && !draft.exec.busy() {
                     ui.memory_mut(|m| m.request_focus(editor_id));
                     draft.focus_source = false;
@@ -441,6 +466,9 @@ pub(crate) fn show(state: &mut VsrAppState, ctx: &egui::Context) {
                 if let Some(text) = apply_result(doc.buffer.text(), index, edited, draft.exec.reply.as_deref()) {
                     let original = doc.buffer.text();
                     if text != original {
+                        if !advance {
+                            next_caret = caret(ctx, editor_id);
+                        }
                         cells::commit(doc, vsr_editor::EditOp::new(0, original, text));
                     }
                     draft.exec.leave_cell();
@@ -502,15 +530,23 @@ pub(crate) fn show(state: &mut VsrAppState, ctx: &egui::Context) {
         draft.quit_after_close = false;
         draft.exec.cancel_prompt();
     } else if let Some(action) = structure {
-        if let (Some(doc), Some(book)) = (state.active_doc_mut(), draft.book.as_deref()) {
+        let reshape = matches!(action, cells::Command::Reshape(_));
+        if dismiss
+            || binding(state) != id
+            || ctx.input(|i| i.viewport().close_requested() || !i.focused)
+        {
+            draft.menu = None;
+        } else if let (Some(doc), Some(book)) = (state.active_doc_mut(), draft.book.as_deref()) {
             match action.apply(doc, book, draft.index) {
-                Ok(selected) => {
+                Ok((selected, cursor)) => {
                     draft.index = selected;
+                    next_caret = cursor;
                     draft.menu = None;
                     draft.markdown_preview = false;
                     draft.exec.leave_cell();
                     applied = true;
                 }
+                Err(error) if reshape => draft.menu = Some(cells::Menu::Blocked(error.to_string())),
                 Err(_) => draft.menu = Some(cells::Menu::Error),
             }
         }
@@ -518,6 +554,14 @@ pub(crate) fn show(state: &mut VsrAppState, ctx: &egui::Context) {
         draft.exec.approve(python, code, cwd);
     }
     if applied {
+        if let Some(at) = next_caret {
+            use egui::text::{CCursor, CCursorRange};
+            let mut field = egui::text_edit::TextEditState::default();
+            field.cursor.set_char_range(Some(CCursorRange::one(CCursor::new(at))));
+            field.store(ctx, binding(state).with(("notebook-source", draft.index)));
+            draft.focus_source = true;
+            ctx.request_repaint();
+        }
         state.invalidate_snippet_session();
         draft.batch_error = None;
         draft.book = None;

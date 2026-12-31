@@ -2,6 +2,7 @@ use super::bridge::{Kernel, Request};
 mod cells;
 mod clear;
 mod markdown;
+mod reshape;
 mod run_all;
 mod shortcuts;
 use super::interpreter::Interpreter;

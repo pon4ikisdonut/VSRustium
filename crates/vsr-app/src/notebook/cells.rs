@@ -8,6 +8,9 @@ use std::collections::HashSet;
 use std::sync::Arc;
 use vsr_editor::{Cursor, EditGroup, EditOp, EditorDocument};
 
+mod reshape;
+pub(super) use reshape::Reshape;
+
 #[derive(Clone, Copy)]
 pub(super) enum Change {
     Code,
@@ -22,6 +25,7 @@ pub(super) enum Change {
 pub(super) enum Command {
     Structure(Change),
     Clear(Arc<clear::Plan>),
+    Reshape(Reshape),
 }
 
 impl Command {
@@ -30,16 +34,22 @@ impl Command {
         doc: &mut EditorDocument,
         book: &Value,
         index: usize,
-    ) -> Result<usize> {
+    ) -> Result<(usize, Option<usize>)> {
         match self {
             Self::Structure(change) => {
                 let (op, selected) = edit(&doc.buffer.text(), book, index, change)?;
                 commit(doc, op);
-                Ok(selected)
+                Ok((selected, None))
             }
             Self::Clear(plan) => {
                 plan.apply(doc, index)?;
-                Ok(index)
+                Ok((index, None))
+            }
+            Self::Reshape(action) => {
+                let (op, selected, cursor) =
+                    reshape::edit(&doc.buffer.text(), book, index, action)?;
+                commit(doc, op);
+                Ok((selected, Some(cursor)))
             }
         }
     }
@@ -52,6 +62,7 @@ pub(super) enum Menu {
     ConfirmClear(Arc<clear::Plan>),
     NothingToClear,
     InvalidOutputs,
+    Blocked(String),
     Error,
 }
 
@@ -62,6 +73,7 @@ pub(super) fn menu(
     cells: &[Value],
     doc: &EditorDocument,
     shortcut: Option<Action>,
+    cursor: Option<usize>,
 ) -> Option<Command> {
     let count = cells.len();
     let mut action = None;
@@ -123,6 +135,9 @@ pub(super) fn menu(
                         Err(_) => Menu::InvalidOutputs,
                     });
                 }
+                if let Some(edit) = reshape::buttons(ui, index, cells, cursor, shortcut) {
+                    action = Some(Command::Reshape(edit));
+                }
             }
         }
         Menu::ConfirmDelete => {
@@ -133,6 +148,9 @@ pub(super) fn menu(
             if ui.button("Delete Cell").clicked() {
                 action = Some(Command::Structure(Change::Delete));
             }
+        }
+        Menu::Blocked(message) => {
+            ui.colored_label(ui.visuals().error_fg_color, message);
         }
         Menu::Error => {
             ui.colored_label(
@@ -175,20 +193,39 @@ fn new_cell(code: bool, id: Option<String>) -> String {
     cell.to_string()
 }
 
-fn new_id(book: &Value, array: &str, layout: &crate::jsonc::ArrayLayout) -> Result<Option<String>> {
+fn new_id(
+    book: &Value,
+    array: &str,
+    layout: &crate::jsonc::ArrayLayout,
+    validate: bool,
+) -> Result<Option<String>> {
     let minor = book
         .get("nbformat_minor")
         .map(|v| v.as_u64().context("Invalid notebook minor version"))
         .transpose()?
         .unwrap_or(0);
     // IDs became required in 4.5. Do not silently upgrade an older schema.
-    if minor >= 5 {
+    if minor >= 5 || validate {
         let mut ids = HashSet::new();
         for (i, item) in layout.items.iter().enumerate() {
             if member_range(&array[item.value.clone()], "id")?.is_some() {
                 let id = book["cells"][i]["id"].as_str().context("Invalid cell ID")?;
+                if validate {
+                    ensure!(
+                        (1..=64).contains(&id.len())
+                            && id
+                                .bytes()
+                                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-')),
+                        "Invalid cell ID"
+                    );
+                }
                 ensure!(ids.insert(id), "Duplicate cell ID");
+            } else if validate && minor >= 5 {
+                anyhow::bail!("An nbformat 4.5 or newer cell is missing its ID.");
             }
+        }
+        if minor < 5 {
+            return Ok(None);
         }
         let id = (1..=ids.len() + 1)
             .map(|n| format!("vsr-{n}"))
@@ -281,7 +318,7 @@ pub(super) fn edit(
     ensure!(index < count || (index == 0 && count == 0), "Invalid cell index");
     let (range, value, selected) = match action {
         Change::Code | Change::Markdown | Change::CopyUp | Change::CopyDown => {
-            let id = new_id(book, array, &layout)?;
+            let id = new_id(book, array, &layout, false)?;
             let body = if matches!(action, Change::CopyUp | Change::CopyDown) {
                 let item = items.get(index).context("Empty notebook")?;
                 copy_cell(&array[item.value.clone()], &cells[index], id)?
