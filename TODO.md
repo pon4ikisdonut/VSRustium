@@ -91,7 +91,9 @@ The goal is a fast native Rust editor for everyday use with familiar VS Code wor
 | Testing | [x] Review and debug the test at the caret | Hide that Python case under another test's name. Move the caret to cancel review, retry, stop in the correct case and verify its neighbor never ran. |
 | Testing | [x] Run reviewed Python cases on manual Save | Change one local file twice. Verify the exact unittest or pytest IDs. Check unchanged saves, Auto Save, Save All, cancellation and changed test locations. |
 | Testing | [x] Show line coverage and navigate misses in the editor | Compare LCOV with two missed CRLF lines. Check wrapping, Back, hiding marks, a stale report, a draft and a conflicting save. |
-| Testing | [ ] More adapter workflows | Support concurrent folder sessions, continuous runs for extension adapters and remote adapters with explicit review. |
+| Testing | [x] Run a local definition from the gutter | Test a failing and a passing node:test case independently, keep the selection and hide buttons on unsaved edits. Cover pytest parameters, unittest and Cargo. |
+| Testing | [x] Repeat an approved single-source adapter selection after a manual save | Refresh first, run only the reviewed group and cancel on a different catalog, profile or host. |
+| Testing | [ ] More adapter workflows | Support concurrent folder sessions, multiple source files and remote adapters with explicit review. |
 | Testing | [x] Run discovered local tests in the current file | Use two modules with the same test name. Include hidden cases, leave the neighbor untouched and reject changed sources. Check pytest, unittest and node:test. |
 | Testing | [x] Run the unittest or pytest case at the cursor | Include decorated and parameterized cases. Repeat the original choice after moving the cursor and reject late collection changes. |
 | Testing | [x] Run a discovered local node:test call at the cursor | Select a multiline test in a nested suite under a filter, repeat with BOM and CRLF, and reject dynamic or stale selections. |
@@ -112,6 +114,7 @@ The goal is a fast native Rust editor for everyday use with familiar VS Code wor
 | Extensions | [x] Reveal a range in the active local text editor | Check an unsaved CRLF buffer with non-BMP text. Capture the selection, edit it and undo. Refuse another URI, a split surrogate and a changed editor. |
 | Extensions | [x] Select a stable Open VSX release | Refresh the list, cancel the review, install an earlier version, then upgrade. Check the target platform and digest. |
 | Extensions | [x] Insert a linked snippet from a local command | Check a UTF-16 position, range and reversed selection. Tab between fields, keep duplicate fields in sync and undo a CRLF insertion. |
+| Extensions | [x] Separate plain output channels | Run the fixture twice, hide one channel, filter and clear it and confirm the second still holds its own report. |
 | Extensions | [ ] More activation events, multiple hosts and more APIs | Run a documented fixture set with independent activation, crash recovery and explicit trust. |
 | Extensions | [x] Check multiple Quick Pick rows in a reviewed Node command | Preserve hidden checks while filtering and distinguish an empty list from cancellation. Validate object identity for duplicate labels. |
 | Extensions | [x] Native single-choice input during a reviewed Node command | Filter duplicate labels, preserve the original choice object, cancel and change the editor while waiting. |
@@ -120,6 +123,7 @@ The goal is a fast native Rust editor for everyday use with familiar VS Code wor
 | Containers | [x] Run a language server in a pinned Linux Dev Container | Confirm the command and verify an unsaved edit, URI mapping, diagnostics, invalidation and explicit host fallback. |
 | Containers | [x] Python debugging over a pinned local Linux container | Launch a saved program, check paths and variables, edit breakpoints, stop and invalidate approval on restart. |
 | Containers | [x] Review a read-only Git snapshot in the selected container | Show staged and unstaged changes to the same file. Preserve the index. Refuse an old approval after a restart. |
+| Containers | [x] Resolve the open folder name in an explicit bind | Check the exact source and target in Docker and the reviewed container path. Reject partial substitutions and ambiguous roots. |
 | Containers | [ ] More LSP layouts, Git mutations, other adapters and extension transport | A tool installed only inside the container works there. Host fallback always requires an explicit choice. |
 | Containers | [x] Inspect published ports of the selected local Docker container | Check IPv4 and IPv6 bindings, changed process identity, expiration and refusal to copy a public binding. |
 
@@ -192,6 +196,7 @@ The goal is a fast native Rust editor for everyday use with familiar VS Code wor
 - [x] **Language tools** — search folder symbols with Ctrl+T. Review local Rust implementations in the Peek window and test the same URI with different punctuation escaping and drive-letter casing.
 - [x] **Language tools** — match local relative URI and workspace-folder patterns on static and dynamic inlay hint registrations.
 - [x] **Language tools** — use static UTF-16 providers to navigate to implementations and types. Test two implementation previews, a direct jump to a type and recovery from an early empty response.
+- [x] **Language tools** — show completion details at the caret and apply plain server ranges. Test dual ranges, rapid keys, UTF-16, filter text and stale replies.
 - [ ] **Language tools** — broaden real-server checks for actions, rename, hints and references across languages. Extend selector coverage to notebook cells and add inline placement that preserves cursor geometry.
 - [x] **Merges** — aligned Current, Incoming and diff3 Base comparisons, per-conflict drafts, keyboard navigation and safe save.
 - [x] **Git stashes** — review and save literal paths with optional untracked files, apply by object ID with the index, handle conflicts and retain the entry.
@@ -239,6 +244,7 @@ The goal is a fast native Rust editor for everyday use with familiar VS Code wor
 - [x] **Notebook cells** — edit structure, preview Markdown, move with the keyboard, cancel Python launch and apply an output exactly once. Undo restores the original JSON.
 - [x] **Terminal profiles** — select a local named shell, set or reset the default for new and split sessions, preserve User JSONC and refuse stale changes.
 - [x] **Remote** — rescue unsaved edits from a lost Linux SSHFS mount, explicitly reconnect the same folder, then restore the previous local workspace on disconnect.
+- [x] **Notebooks** — split at the source cursor, join in either direction and restore exact saved bytes with Undo. Decline unsafe metadata or output loss.
 - [ ] **Notebooks and remote** — interactive output, non-Python kernels, port forwarding and WSL.
 - [x] **CSS Emmet** — expand common CSS shorthands through the command, preserve semicolons and support one-step undo.
 - [x] **Workbench** — pin and remove recent workspaces from Welcome and Open Recent. Check a narrow window, a restart and an update in another window.
@@ -246,6 +252,7 @@ The goal is a fast native Rust editor for everyday use with familiar VS Code wor
 - [x] **Language tools** — inspect Code Lens titles and jump to their lines without executing server commands. Test an actual `gopls` session and late replies.
 - [x] **Terminal** — open a single visible local file location with Ctrl+click or Cmd+click and keep an existing draft.
 - [x] **Extensions** — review a required or optional package and return to the source extension after explicit lookup or installation.
+- [x] **Terminals** — navigate both panes, find a renamed shell by name or number, unsplit it and close only the confirmed session.
 - [ ] **Workbench** — Markdown fidelity, broader Emmet syntax, external icon packs, keyboard-only navigation, accessibility and localization.
 - [x] **Performance** — reproducible [startup, memory and editor measurements](docs/PERFORMANCE.md) with a controlled executable page cache on Linux.
 - [x] **Performance** — move developer tool discovery off the desktop thread, keep manual adapter choices and compare release builds on the same long search path.

@@ -4,6 +4,12 @@
 
 ### Added
 
+- Accept a plain completion edit from the language server near the caret. For two ranges, choose whether to insert or replace. Server filter text can differ from the displayed label.
+- Run a discovered test from the gutter in a saved local file. Review a single-file extension test selection for another run after manual saves.
+- Split a notebook cell or join adjacent compatible cells. Undo restores the original notebook in one step.
+- Focus an adjacent terminal pane, search by name or number, detach a split or confirm closing just the active terminal.
+- Switch between named Output channels from approved Node commands. Clear a single channel without losing another extension report.
+- Use `/${localWorkspaceFolderBasename}` as a path segment in a verified Docker workspace bind.
 - Use `Alt+Enter` or the split button in Quick Open to keep a draft visible beside a result. Highlights span names and directories. The palette shows shortcuts and a gear for built-in commands.
 - Distinguish matching tab names by folder and choose a label format. Drag Activity Bar icons to reorder them and use the context menu to change which views stay pinned.
 - Configure vertical and horizontal scrollbars and the minimap slider per folder. The title field, tab strip and default sidebar width now follow the available space.

@@ -118,6 +118,29 @@ Drag a built-in view icon up or down. Right-click the bar to pin or hide a view,
 
 In Settings, search for `editor.scrollbar.vertical` or `editor.scrollbar.horizontal`. Each accepts `auto`, `visible` or `hidden`. Automatic sliders appear during interaction and fade when idle. Hiding them leaves wheel and keyboard scrolling available. Set `editor.minimap.showSlider` to `always` or `mouseover`. Each editor group uses the settings of its file.
 
+#### Use the language server’s completion range
+
+With one cursor in a source file, press `Ctrl+Space`. The list opens near the cursor and can show a type or other detail. Match against the text supplied by the server, which can differ from the label. With a normal text edit, `Enter` or `Tab` applies the server’s range. If the server supplies separate insert and replace ranges, `Enter` keeps the suffix and `Shift+Enter` replaces it. Use `Esc` to leave the file alone. Complex edits such as automatic imports and snippet expansion in these results remain unsupported.
+
+![clangd proposes the integer orbitRadius after a Unicode comment](docs/completion-edit.png)
+
+#### Run a test from the editor
+
+In **Testing**, choose a local provider, check the folder before trusting it and discover the tests. In the saved file, click the play icon beside a definition to run that test. The result appears there and in **History**. The editor keeps your selection. For a parameterized pytest function, the button runs all discovered cases at that definition. Editing the file hides the buttons. Save and discover again if the list has changed.
+
+![A failed node:test case and a successful one after separate runs, with text still selected](docs/run-from-gutter.png)
+
+For **Extension adapter**, a controller with up to 128 tests in one saved local file up to 1 MiB can repeat a reviewed selection. Choose the group or test, click **Continuous Run…**, review the folder, extension, profile and tests, then choose **Enable on Save**. Keep the file and Testing open. A manual save of changes asks the extension to discover again and runs only the approved selection if the catalog still matches. Auto Save never triggers it. A changed catalog requires another review.
+
+#### Rearrange cells and terminals
+
+- In the notebook source editor, place one cursor without a selection and choose **Cells → Split Cell** or press `Ctrl+K` followed by `Ctrl+Shift+\`. In **Cells**, join with the next cell using `Ctrl+Alt+J` or the previous one using `Ctrl+Alt+Shift+J`. Join keeps the first ID. Use the same cell type and clear outputs separately. The editor refuses edits that would discard protected data. Each operation takes one Undo.
+- Focus a split terminal and use `Alt` with an arrow key (`Cmd+Alt` on macOS) to change panes. Use **Switch Terminal...** to filter by name or `#number`. **Unsplit Terminal** moves the active pane to its own tab and keeps its shell running. Check the target before confirming **Kill Active Terminal...**.
+
+#### Inspect extension output
+
+An approved local Node extension can use `window.createOutputChannel`. Choose **Output** and switch between VSRustium and the extension’s named channels. Filtering and clearing let you inspect one channel without clearing another. Each host can keep up to eight channels in memory, with up to 64 KiB and 2,048 lines per channel. This supports plain text from successful activation and commands. The [example extension](crates/vsr-app/src/host/output/fixture) has separate **Append Reading** and **Show Report** commands.
+
 ### Workflows in 0.2.4 and dev
 
 #### Complete a word
@@ -628,7 +651,7 @@ The extension runs with your permissions. Activation can share the active editor
 
 **Extension commands** — Open the Command Palette and look for the package name next to a command. Enabled VSRustium-managed CommonJS extensions can list commands from `contributes.commands` or `onCommand:<id>` before they start. Check the package, directory, editor and command before allowing a local Node process to run with your account permissions. One host runs per window. A new host replaces the previous one only after approval. Opening a folder never activates these commands.
 
-**Language servers in a Dev Container** — On Linux, open a single local folder. Set an explicit `remoteUser`, a literal `workspaceFolder` such as `/workspace` and `workspaceMount` to `source=${localWorkspaceFolder},target=/workspace,type=bind`. Install the language server in the container and select the running container for terminals. Open a saved source file. Under **Dev Containers**, choose **Run … in Container**, check the command and mount, then select **Confirm Language Server**. The server receives unsaved edits for that language. Choose **Use Host Language Server** to switch back. A disconnect or rebuild requires fresh approval. This supports one language at a time, a local Docker Unix socket and a single container without Compose or `remoteEnv`.
+**Language servers in a Dev Container** — On Linux, open a single local folder. Set an explicit `remoteUser`, a literal `workspaceFolder` such as `/workspace` and `workspaceMount` to `source=${localWorkspaceFolder},target=/workspace,type=bind`. On dev, the final folder name can also fill a whole path segment in both fields. For example, use `/workspaces/${localWorkspaceFolderBasename}` as the folder and mount target. The Docker bind must still match the opened project exactly. Install the language server in the container and select the running container for terminals. Open a saved source file. Under **Dev Containers**, choose **Run … in Container**, check the command and mount, then select **Confirm Language Server**. The server receives unsaved edits for that language. Choose **Use Host Language Server** to switch back. A disconnect or rebuild requires fresh approval. This supports one language at a time, a local Docker Unix socket and a single container without Compose or `remoteEnv`.
 
 **JavaScript and TypeScript coverage** — Use **Run with Coverage** for a saved local `node:test` case or group in one file. The native Node inspector reports line counts for loaded modules. Node can omit the test file itself. Use JS or TypeScript with built-in strip-only support, without source maps. The result includes assertion failures and leaves `coverage/lcov.info` alone. Project code runs with your permissions. Keep full paths through suites unique, including dynamically generated cases.
 
