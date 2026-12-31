@@ -280,11 +280,11 @@ pub fn execute_command(state: &mut VsrAppState, ctx: &Context, command_id: &str)
             crate::ui::sidebar::focus_search(state, ctx, true);
         }
         "workbench.view.scm" => {
-            toggle_activity_view(state, ActivityView::SourceControl);
+            toggle_activity_from_ui(state, ctx, ActivityView::SourceControl);
             state.spawn_git_status();
         }
         "workbench.view.debug" => {
-            toggle_activity_view(state, ActivityView::Debug);
+            toggle_activity_from_ui(state, ctx, ActivityView::Debug);
         }
         "workbench.action.debug.start" => {
             state.sidebar_visible = true;
@@ -337,7 +337,7 @@ pub fn execute_command(state: &mut VsrAppState, ctx: &Context, command_id: &str)
             }
         }
         "workbench.view.extensions" => {
-            toggle_activity_view(state, ActivityView::Extensions);
+            toggle_activity_from_ui(state, ctx, ActivityView::Extensions);
         }
         "workbench.actions.view.problems" => {
             state.panel_visible = true;
@@ -686,6 +686,15 @@ pub fn toggle_activity_view(state: &mut VsrAppState, view: ActivityView) {
     }
 }
 
+/// A shortcut can close a sidebar while its text field still owns keyboard
+/// input. Release it immediately so the next editor key is not swallowed.
+pub(crate) fn toggle_activity_from_ui(state: &mut VsrAppState, ctx: &Context, view: ActivityView) {
+    toggle_activity_view(state, view);
+    if !state.sidebar_visible && !state.terminal_focused && !state.debug_console_focused {
+        ctx.memory_mut(|m| m.stop_text_input());
+    }
+}
+
 /// Opens an overlay and resets its filter query and selection cursor.
 pub fn open_overlay(state: &mut VsrAppState, overlay: Overlay) {
     state.overlay = overlay;
@@ -866,6 +875,43 @@ pub fn read_from_clipboard() -> Option<String> {
 mod tests {
     use super::*;
     use vsr_config::{ContextKeys, KeyEventSpec, Modifiers};
+
+    #[test]
+    fn activity_bar_shortcuts_release_hidden_fields_without_stealing_panel_focus(
+    ) -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let base = dir.path();
+        let paths = vsr_core::AppPaths::from_root_dirs(
+            base.join("config"),
+            base.join("data"),
+            base.join("cache"),
+        );
+        let mut state = VsrAppState::new_with_paths(None, crate::LogBuffer::default(), paths)?;
+        let ctx = Context::default();
+        state.new_untitled_tab();
+        for (command, view, panel) in [
+            ("workbench.view.extensions", ActivityView::Extensions, false),
+            ("workbench.view.debug", ActivityView::Debug, false),
+            ("workbench.view.scm", ActivityView::SourceControl, false),
+            ("workbench.view.extensions", ActivityView::Extensions, true),
+        ] {
+            state.sidebar_visible = true;
+            state.active_view = view;
+            state.editor_focused = false;
+            state.debug_console_focused = panel;
+            let _ = ctx.run(Default::default(), |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    ui.text_edit_singleline(&mut String::new()).request_focus();
+                });
+            });
+            assert!(crate::app::editing_text_field(&ctx));
+            execute_command(&mut state, &ctx, command);
+            assert!(!state.sidebar_visible);
+            assert_eq!(crate::app::editing_text_field(&ctx), panel);
+            assert_eq!(state.editor_focused, !panel);
+        }
+        Ok(())
+    }
 
     #[test]
     fn line_actions_dispatch_user_shortcuts_to_the_active_draft_only() -> anyhow::Result<()> {

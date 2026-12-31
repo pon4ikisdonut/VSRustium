@@ -1,6 +1,6 @@
 //! Workbench view switcher with a fixed 48-point icon rail.
 
-use crate::actions::{execute_command, toggle_activity_view};
+use crate::actions::{execute_command, toggle_activity_from_ui};
 use crate::state::activity_bar::Layout;
 use crate::state::{ActivityView, VsrAppState};
 use crate::ui::icons;
@@ -331,10 +331,7 @@ pub fn show(state: &mut VsrAppState, ui: &mut Ui) {
         }
         ui.ctx().request_repaint();
     } else if let Some(view) = pending {
-        toggle_activity_view(state, view);
-        if !state.sidebar_visible && !state.terminal_focused && !state.debug_console_focused {
-            ui.memory_mut(|m| m.stop_text_input());
-        }
+        toggle_activity_from_ui(state, ui.ctx(), view);
         if view == ActivityView::ExtensionViews && state.sidebar_visible {
             state.host.trees.open_sole();
         }
