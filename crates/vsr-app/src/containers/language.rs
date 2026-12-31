@@ -43,6 +43,68 @@ impl Mount {
         Some(folder)
     }
 
+    fn workspace_folder(root: &Path, config: &Value) -> Result<String, String> {
+        let (folder, mount) = match (config.get("workspaceFolder"), config.get("workspaceMount")) {
+            // The CLI may mount a parent Git repository instead. This is only
+            // a candidate for review: inspect_mount must find the exact bind.
+            (None, None) => {
+                return Self::resolve_folder(root, "/workspaces/${localWorkspaceFolderBasename}")
+                    .ok_or_else(|| "Cannot derive a safe default container path. Set workspaceFolder and workspaceMount explicitly.".into());
+            }
+            (Some(Value::String(folder)), Some(Value::String(mount))) => (folder, mount),
+            _ => {
+                return Err("Set workspaceFolder and workspaceMount together as strings, or omit both for the default project mount.".into());
+            }
+        };
+        let folder = Self::resolve_folder(root, folder).ok_or(
+            "Set workspaceFolder to an absolute Linux directory such as /workspace or /workspaces/${localWorkspaceFolderBasename}. Use the variable only as a whole path segment.",
+        )?;
+        // The CLI expands the source before Docker parses its CSV fields.
+        // Keep this subset unquoted and reject multiple spellings of a key.
+        if root.to_str().is_none_or(|s| s.contains([',', '"', '\r', '\n'])) {
+            return Err(
+                "Use a UTF-8 project path without commas, quotes or line breaks in workspaceMount."
+                    .into(),
+            );
+        }
+        let (mut kind, mut source, mut target, mut consistency) = (None, None, None, None);
+        for field in mount.split(',') {
+            let (key, value) =
+                field.split_once('=').ok_or("Expected key=value fields in workspaceMount.")?;
+            let slot = match key {
+                "type" => &mut kind,
+                "source" | "src" => &mut source,
+                "target" | "dst" | "destination" => &mut target,
+                "consistency" => &mut consistency,
+                _ => {
+                    return Err("Only type, source, target and optional consistency are supported in workspaceMount.".into());
+                }
+            };
+            if slot.replace(value).is_some() {
+                return Err(
+                    "Specify each workspaceMount field only once, including aliases.".into()
+                );
+            }
+        }
+        if kind != Some("bind") || source != Some("${localWorkspaceFolder}") {
+            return Err(
+                "Set type=bind and source=${localWorkspaceFolder} in workspaceMount.".into()
+            );
+        }
+        if !matches!(consistency, None | Some("default" | "consistent" | "cached" | "delegated")) {
+            return Err(
+                "Use default, consistent, cached or delegated for workspaceMount consistency."
+                    .into(),
+            );
+        }
+        if target.and_then(|path| Self::resolve_folder(root, path)).as_ref() != Some(&folder) {
+            return Err(format!(
+                "Set the workspaceMount target to match workspaceFolder ({folder})."
+            ));
+        }
+        Ok(folder)
+    }
+
     pub(super) fn parse(root: &Path, bytes: &[u8]) -> Result<Self, String> {
         let text = std::str::from_utf8(bytes).map_err(|_| "Expected UTF-8 devcontainer.json")?;
         let config = vsr_config::parse_jsonc_value(text)
@@ -53,24 +115,7 @@ impl Mount {
                 "Container tools require a single container without Compose or remoteEnv.".into()
             );
         }
-        let folder = config
-            .get("workspaceFolder")
-            .and_then(Value::as_str)
-            .and_then(|path| Self::resolve_folder(root, path))
-            .ok_or(
-                "Set workspaceFolder to an absolute Linux directory such as /workspace or /workspaces/${localWorkspaceFolderBasename}. Use the variable only as a whole path segment.",
-            )?;
-        let mount = config.get("workspaceMount").and_then(Value::as_str).unwrap_or_default();
-        let parts: Vec<_> = mount.split(',').take(4).collect();
-        let target = parts.iter().find_map(|part| part.strip_prefix("target="));
-        let source = "source=${localWorkspaceFolder}";
-        if parts.len() != 3
-            || !parts.contains(&"type=bind")
-            || !parts.contains(&source)
-            || target.and_then(|path| Self::resolve_folder(root, path)).as_ref() != Some(&folder)
-        {
-            return Err(format!("Set workspaceMount to {source},target={folder},type=bind."));
-        }
+        let folder = Self::workspace_folder(root, &config)?;
         let user = config
             .get("remoteUser")
             .and_then(Value::as_str)

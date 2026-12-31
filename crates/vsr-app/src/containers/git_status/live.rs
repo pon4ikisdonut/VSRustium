@@ -29,7 +29,7 @@ async fn disposable_container_git_status() -> Result<()> {
         serde_json::to_vec(&json!({
             "image":image,
             "remoteUser":uid,
-            "workspaceMount":"source=${localWorkspaceFolder},target=/workspaces/${localWorkspaceFolderBasename},type=bind",
+            "workspaceMount":"source=${localWorkspaceFolder},destination=/workspaces/${localWorkspaceFolderBasename},type=bind",
             "workspaceFolder":"/workspaces/${localWorkspaceFolderBasename}",
         }))?,
     )?;
@@ -81,7 +81,7 @@ async fn disposable_container_git_status() -> Result<()> {
         .arg("--label")
         .arg(format!("devcontainer.config_file={}", config.path.display()))
         .arg("--mount")
-        .arg(format!("type=bind,source={},target={destination}", root.display()))
+        .arg(format!("type=bind,source={},destination={destination}", root.display()))
         .args(["--entrypoint", "/usr/bin/sleep", &image, "180"])
         .status()?;
     ensure!(status.success(), "Cannot start the local Git image");

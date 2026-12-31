@@ -51,6 +51,107 @@ fn configuration_requires_one_explicit_bind_and_container_user() {
 }
 
 #[test]
+fn default_workspace_requires_the_exact_project_bind_and_explicit_user() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("repository").join("Сервис 2");
+    let config = json!({"image": "debian", "remoteUser": "1000"});
+    let parse = |v: &Value| Mount::parse(&root, v.to_string().as_bytes());
+    let mount = parse(&config).unwrap();
+    assert_eq!(mount.folder, "/workspaces/Сервис 2");
+    assert_eq!(mount.user, "1000");
+    let route = fixture_route(&root);
+    let check = |mounts: Value| {
+        let info = json!({
+            "id":route.id, "os":"linux", "status":"running", "pid": 101, "started":"now",
+            "root":root, "config":route.config_path, "mounts":mounts
+        });
+        route.check_mount(&mount, info.to_string().as_bytes())
+    };
+    check(json!([["bind", root, mount.folder]])).unwrap();
+    let error = check(json!([["bind", root.parent(), "/workspaces/repository"]])).unwrap_err();
+    assert!(error.contains("parent repository") && error.contains(&mount.folder));
+    for mounts in [
+        json!([["bind", root.parent(), mount.folder]]),
+        json!([["bind", root, "/workspace"]]),
+        json!([["volume", root, mount.folder]]),
+        json!([["bind", root, mount.folder], ["bind", root, mount.folder]]),
+        json!([["bind", root, mount.folder], ["volume", "cache", "/workspaces/Сервис 2/src"]]),
+    ] {
+        assert!(check(mounts).is_err());
+    }
+    for (key, value) in [
+        ("workspaceFolder", json!(mount.folder)),
+        ("workspaceMount", json!("type=bind,src=${localWorkspaceFolder},dst=/workspaces/Сервис 2")),
+        ("workspaceFolder", Value::Null),
+        ("workspaceMount", Value::Null),
+        ("remoteUser", Value::Null),
+        ("remoteUser", json!("${localEnv:USER}")),
+        ("remoteEnv", json!({})),
+        ("dockerComposeFile", json!(["compose.yaml"])),
+        ("service", json!("api")),
+    ] {
+        let mut bad = config.clone();
+        bad[key] = value;
+        assert!(parse(&bad).is_err(), "{bad}");
+    }
+    assert!(parse(&json!({"image":"debian"})).is_err());
+    assert!(Mount::parse(Path::new("unsafe,ro"), config.to_string().as_bytes()).is_err());
+}
+
+#[test]
+fn workspace_mount_supports_docker_aliases_and_consistency_without_overrides() {
+    let parse = |root: &Path, fields: &str| {
+        let v = json!({
+            "remoteUser": "dev",
+            "workspaceFolder": "/workspaces/${localWorkspaceFolderBasename}",
+            "workspaceMount": fields,
+        });
+        Mount::parse(root, v.to_string().as_bytes())
+    };
+    let root = Path::new("app");
+    for source in ["source", "src"] {
+        for target in ["target", "dst", "destination"] {
+            for consistency in [
+                "",
+                ",consistency=default",
+                ",consistency=consistent",
+                ",consistency=cached",
+                ",consistency=delegated",
+            ] {
+                let fields = format!(
+                    "{target}=/workspaces/app{consistency},type=bind,{source}=${{localWorkspaceFolder}}"
+                );
+                assert_eq!(parse(root, &fields).unwrap().folder, "/workspaces/app");
+            }
+        }
+    }
+    let fields =
+        "type=bind,src=${localWorkspaceFolder},dst=/workspaces/${localWorkspaceFolderBasename}";
+    assert_eq!(parse(root, fields).unwrap().folder, "/workspaces/app");
+    for suffix in [
+        "destination=/workspaces/app",
+        "target=/elsewhere",
+        "src=${localWorkspaceFolder}",
+        "source=/other",
+        "type=bind",
+        "consistency=cached,consistency=consistent",
+        "consistency=",
+        "consistency=${localEnv:CACHE}",
+        "readonly",
+        "ro=true",
+        "bind-propagation=shared",
+        "bind-create-src",
+        "",
+        " unknown=true",
+    ] {
+        assert!(parse(root, &format!("{fields},{suffix}")).is_err(), "{suffix}");
+    }
+    for path in ["parent,ro", "parent\"", "parent\n"] {
+        assert!(parse(&Path::new(path).join(root), fields).is_err());
+    }
+}
+
+#[test]
 fn workspace_basename_must_resolve_to_the_same_concrete_bind_target() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path().join("Проект 1");

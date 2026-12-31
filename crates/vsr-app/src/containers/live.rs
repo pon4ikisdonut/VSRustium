@@ -131,7 +131,7 @@ async fn disposable_docker_project() -> Result<()> {
             "runArgs":["--label",label],
             "remoteUser":"root",
             "updateRemoteUserUID":false,
-            "workspaceMount":"source=${localWorkspaceFolder},target=/${localWorkspaceFolderBasename},type=bind",
+            "workspaceMount":"src=${localWorkspaceFolder},dst=/${localWorkspaceFolderBasename},type=bind,consistency=cached",
             "workspaceFolder":"/${localWorkspaceFolderBasename}",
             "postCreateCommand":["/usr/bin/install","-m","755","/workspace/.devcontainer/lsp-fixture","/usr/local/bin/pyright-langserver"],
             "postAttachCommand":["/bin/sh","-c","printf attached > /workspace/attached"]
@@ -201,5 +201,59 @@ async fn disposable_docker_project() -> Result<()> {
     ensure!(fixture.owned()?.is_empty());
     fixture.armed = false;
     println!("Verified discovery, shell, tasks, container LSP document updates and diagnostics, lifecycle, stop, disconnect, start, rebuild, bind mount and cleanup.");
+    Ok(())
+}
+
+#[tokio::test]
+async fn disposable_docker_project_default_mount() -> Result<()> {
+    if std::env::var("VSRUSTIUM_TEST_DEVCONTAINER").as_deref() != Ok("1") {
+        return Ok(());
+    }
+    let temp = tempfile::Builder::new().prefix("vsrustium-default-mount-").tempdir()?;
+    let root = temp.path().canonicalize()?;
+    // The CLI can pick a Git ancestor. Never expose a containing repository
+    // when the host points TMPDIR at a checkout.
+    ensure!(
+        std::env::var_os("GIT_DIR").is_none() && std::env::var_os("GIT_WORK_TREE").is_none(),
+        "Unset Git repository overrides before testing the CLI default mount"
+    );
+    for ancestor in root.ancestors() {
+        ensure!(
+            matches!(fs::symlink_metadata(ancestor.join(".git")), Err(e) if e.kind() == io::ErrorKind::NotFound),
+            "Use a temporary directory outside a repository"
+        );
+    }
+    let name = root.file_name().context("Missing project name")?.to_string_lossy();
+    let label = format!("vsrustium.default={name}");
+    let expected = format!("/workspaces/{name}");
+    fs::write(
+        root.join(".devcontainer.json"),
+        serde_json::to_vec(&json!({
+            "image": "debian:bookworm-slim", "remoteUser": "root",
+            "updateRemoteUserUID": false, "runArgs": ["--label", label, "--network=none"]
+        }))?,
+    )?;
+    let cfg = Config::read(&root, false)?.context("Missing test configuration")?;
+    let cli = cfg.cli.as_ref().context("Dev Container CLI required")?;
+    let mount = cfg.language.clone().map_err(anyhow::Error::msg)?;
+    ensure!(mount.folder == expected);
+    let docker = cfg.docker.clone().context("Docker CLI required")?;
+    inventory::check_cli(&docker, &root).map_err(anyhow::Error::msg)?;
+    let endpoint = language::transport::endpoint(&docker).await.map_err(anyhow::Error::msg)?;
+    language::transport::socket(&endpoint, &root).map_err(anyhow::Error::msg)?;
+    let mut fixture = Fixture { root, docker, label, armed: false };
+    ensure!(fixture.owned()?.is_empty());
+    fixture.armed = true;
+    fixture.run(cli, Action::Up, None)?;
+    let route = fixture.route(&cfg, "running").await?;
+    route.inspect_mount(&endpoint, &mount).await.map_err(anyhow::Error::msg)?;
+    let task = route.task_folder().await.map_err(anyhow::Error::msg)?;
+    ensure!(
+        task.path == expected,
+        "Dev Container CLI disagrees about the default working directory"
+    );
+    fixture.remove()?;
+    ensure!(fixture.owned()?.is_empty());
+    fixture.armed = false;
     Ok(())
 }

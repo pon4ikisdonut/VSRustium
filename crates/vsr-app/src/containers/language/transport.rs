@@ -151,16 +151,23 @@ impl Route {
             {
                 return Err("Invalid Docker mount destination.".into());
             }
-            if destination == mount.folder && kind == "bind" && source == info.root && !exact {
+            if destination == mount.folder && !exact {
+                if kind != "bind" || source != info.root {
+                    return Err(format!(
+                        "Docker must bind the open project itself at {}. Check the source and type in workspaceMount and rebuild.",
+                        mount.folder
+                    ));
+                }
                 exact = true;
             } else if path.starts_with(target) || target.starts_with(path) {
                 return Err("The project mount is ambiguous or shadowed by another mount.".into());
             }
         }
         if !exact {
-            return Err(
-                "Docker must bind the entire local project directly to workspaceFolder.".into()
-            );
+            return Err(format!(
+                "No direct project bind at {}. If the CLI mounted a parent repository, set workspaceFolder and workspaceMount explicitly and rebuild.",
+                mount.folder
+            ));
         }
         Ok(info.instance)
     }
