@@ -119,7 +119,7 @@ pub(super) struct Trail {
 pub(super) fn layout(state: &VsrAppState, ui: &Ui, index: usize, with_file: bool) -> Trail {
     let extra = &state.settings.extra;
     let mode = extra.get("breadcrumbs.symbolPath").and_then(|v| v.as_str());
-    let width = (ui.available_width() - 20.).floor();
+    let width = (ui.available_width() - super::PATH_INSET - super::PATH_END).floor();
     if mode == Some("off") || width < if with_file { 100. } else { 28. } {
         return Trail::default();
     }
@@ -158,12 +158,12 @@ pub(super) fn layout(state: &VsrAppState, ui: &Ui, index: usize, with_file: bool
         return trail;
     }
     let font = FontId::proportional(13.);
-    let fg = state.palette.breadcrumb_fg;
+    let fg = super::breadcrumb_fg(state);
     let mut space = width;
     if let Some(name) = doc.path.as_ref().and_then(|p| p.file_name()).filter(|_| with_file) {
         let leaf =
             ui.painter().layout_no_wrap(name.to_string_lossy().into_owned(), font.clone(), fg);
-        space -= (leaf.size().x.ceil() + 22.).min((width * 0.48).ceil());
+        space -= (leaf.size().x.ceil() + super::LEAF_WITH_ICON).min((width * 0.48).ceil());
     }
     // The innermost symbol and filename win over ancestors in narrow splits.
     for symbol in chain.into_iter().rev() {
@@ -203,12 +203,13 @@ impl Trail {
         let tab = &state.tabs[index];
         let TabContent::Editor(doc) = &tab.content else { return };
         let p = &state.palette;
+        let normal = super::breadcrumb_fg(state);
         let painter = ui.painter_at(bar);
         let y = bar.center().y;
         let mut chosen = None;
         for (i, (symbol, label)) in self.parts.into_iter().rev().enumerate() {
             if self.with_file || i > 0 {
-                icons::codicon(&painter, pos2(x + 8., y), '\u{eab6}', 16., p.breadcrumb_fg);
+                icons::codicon(&painter, pos2(x + 8., y), '\u{eab6}', 16., normal);
                 x += 16.;
             }
             let pos = symbol.selection_range.start;
@@ -234,7 +235,7 @@ impl Trail {
                 painter.rect_filled(rect, 2., p.list_hover_bg);
                 p.foreground
             } else {
-                p.breadcrumb_fg
+                normal
             };
             if self.icons {
                 let glyph = match symbol.kind {

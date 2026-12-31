@@ -35,6 +35,10 @@ const TAB_TITLE_CHAR_WIDTH: f32 = 7.4;
 /// Horizontal chrome around a tab title (badge, padding, close button).
 const TAB_TITLE_CHROME_WIDTH: f32 = 54.0;
 const TAB_BAR_HEIGHT: f32 = 32.0;
+const FILE_ICON_SIZE: f32 = 14.0;
+const PATH_INSET: f32 = 16.;
+const PATH_END: f32 = 6.;
+const LEAF_WITH_ICON: f32 = 24.;
 
 /// Fit-to-content width of a single editor tab title, clamped to
 /// [`MIN_TAB_WIDTH`]..=[`MAX_TAB_WIDTH`].
@@ -238,7 +242,7 @@ enum TabAction {
 }
 
 fn tab_menu(ui: &mut Ui, state: &VsrAppState, tab: &EditorTab, action: &mut Option<TabAction>) {
-    ui.set_min_width(180.0);
+    ui.set_min_width((ui.ctx().screen_rect().width() - 32.).clamp(0., 180.));
     let pinned = state.tab_pinned(tab.id);
     if ui.button(if pinned { "Unpin Editor" } else { "Pin Editor" }).clicked() {
         *action = Some(TabAction::Pin(tab.id, !pinned));
@@ -271,17 +275,73 @@ fn tab_menu(ui: &mut Ui, state: &VsrAppState, tab: &EditorTab, action: &mut Opti
     }
 }
 
+// Only the built-in Modern themes use a continuous strip. Keep the borders
+// and separate surfaces of imported, high contrast and customized tab themes.
+fn modern_tabs(state: &VsrAppState) -> bool {
+    let p = &state.palette;
+    let selector = match (p.id.as_str(), p.name.as_str()) {
+        ("dark-modern", "Default Dark Modern") => "[Default Dark Modern]",
+        ("light-modern", "Default Light Modern") => "[Default Light Modern]",
+        _ => return false,
+    };
+    if p.tab_bar_bg != p.tab_inactive_bg || p.tab_active_bg != p.editor_bg {
+        return false;
+    }
+    let Some(colors) = state.settings.extra.get("workbench.colorCustomizations") else {
+        return true;
+    };
+    ![Some(colors), colors.get(selector)]
+        .into_iter()
+        .flatten()
+        .filter_map(serde_json::Value::as_object)
+        .any(|layer| {
+            layer.keys().any(|k| k.starts_with("tab.") || k.starts_with("editorGroupHeader."))
+        })
+}
+
+const TAB_TOP: egui::CornerRadius = egui::CornerRadius { nw: 6, ne: 6, sw: 0, se: 0 };
+
+fn active_tab(painter: &egui::Painter, rect: Rect, bg: Color32, strip: Color32) {
+    painter.rect_filled(rect, TAB_TOP, bg);
+    // Two small inverse corners blend into the editor without changing
+    // neighboring hit boxes or drawing across the toolbar clip.
+    let r = f32::from(TAB_TOP.ne);
+    for (edge, dx) in [(rect.left_bottom(), -r), (rect.right_bottom(), r)] {
+        let center = edge + vec2(dx, -r);
+        let corner = Rect::from_two_pos(edge, center);
+        painter.rect_filled(corner, 0, bg);
+        painter.with_clip_rect(corner).circle_filled(center, r, strip);
+    }
+}
+
 fn show_tab_bar(state: &mut VsrAppState, ui: &mut Ui, can_drag: bool) {
     let p = &state.palette;
-    let bar = strip(ui, TAB_BAR_HEIGHT);
+    let height = ui.available_height().clamp(0., TAB_BAR_HEIGHT);
+    let bar = strip(ui, height);
+    if !bar.is_positive() {
+        return;
+    }
     let mut action = None;
     let painter = ui.painter_at(bar);
-    painter.rect_filled(bar, 0, p.tab_bar_bg);
-    painter.rect_filled(
-        Rect::from_min_size(bar.left_bottom() - vec2(0.0, 1.0), vec2(bar.width(), 1.0)),
-        0,
-        p.tab_border,
-    );
+    let modern = modern_tabs(state);
+    let strip_bg = if modern { p.tab_border } else { p.tab_bar_bg };
+    let hover_bg = if !modern {
+        p.list_hover_bg
+    } else if p.is_dark {
+        Color32::from_white_alpha(18)
+    } else {
+        Color32::from_black_alpha(18)
+    };
+    if modern {
+        painter.rect_filled(bar, TAB_TOP, strip_bg);
+    } else {
+        painter.rect_filled(bar, 0, strip_bg);
+        painter.rect_filled(
+            Rect::from_min_size(bar.left_bottom() - vec2(0.0, 1.0), vec2(bar.width(), 1.0)),
+            0,
+            p.tab_border,
+        );
+    }
     let mut strip = bar;
     let show_split = bar.width() >= 140.0;
     let show_markdown = bar.width() >= 190.0
@@ -299,7 +359,7 @@ fn show_tab_bar(state: &mut VsrAppState, ui: &mut Ui, can_drag: bool) {
                 TabContent::Welcome | TabContent::Settings | TabContent::Shortcuts
             )
         {
-            31.0
+            28.0
         } else {
             11.0
         }
@@ -309,7 +369,7 @@ fn show_tab_bar(state: &mut VsrAppState, ui: &mut Ui, can_drag: bool) {
             .iter()
             .zip(&state.tabs)
             .map(|(title, tab)| {
-                (title.width().ceil() + 31.0 + title_inset(tab, state.tab_pinned(tab.id)))
+                (title.width().ceil() + 30.0 + title_inset(tab, state.tab_pinned(tab.id)))
                     .clamp(title.floor(), MAX_TAB_WIDTH)
             })
             .collect(),
@@ -358,38 +418,54 @@ fn show_tab_bar(state: &mut VsrAppState, ui: &mut Ui, can_drag: bool) {
         let y = rect.center().y;
         let id = ui.id().with(("editor_tab", tab.id));
         let resp = ui.interact(visible, id, Sense::click_and_drag());
-        let close = Rect::from_center_size(pos2(rect.right() - 15.0, y), vec2(20.0, 20.0));
-        let close_resp = ui.interact(close.intersect(strip), id.with("close"), Sense::click());
+        let close = Rect::from_center_size(pos2(rect.right() - 16.0, y), vec2(20.0, 20.0));
+        let close_resp = ui.interact(close.intersect(visible), id.with("close"), Sense::click());
         let active = state.active_tab == Some(tab.id);
         let pinned = state.tab_pinned(tab.id);
         let hovered = resp.hovered() || close_resp.hovered();
-        let bg = if active {
-            p.tab_active_bg
-        } else if hovered {
-            p.list_hover_bg
+        let fg = if modern && (active || hovered) {
+            p.foreground
+        } else if active {
+            p.tab_active_fg
+        } else if modern && !p.is_dark {
+            p.breadcrumb_fg
         } else {
-            p.tab_inactive_bg
+            p.tab_inactive_fg
         };
-        let fg = if active { p.tab_active_fg } else { p.tab_inactive_fg };
-        let mut fill = rect;
-        fill.max.x -= 1.0;
-        if !active {
-            fill.max.y -= 1.0;
-        }
-        painter.rect_filled(fill, 0, bg);
-        painter.rect_filled(
-            Rect::from_min_size(fill.right_top(), vec2(1.0, rect.height())),
-            0,
-            p.tab_border,
-        );
-        if active {
+        if modern {
+            if active {
+                active_tab(&painter, rect, p.tab_active_bg, strip_bg);
+            } else if hovered {
+                painter.rect_filled(rect.shrink2(vec2(2., 3.)), 5, hover_bg);
+            }
+        } else {
+            let bg = if active {
+                p.tab_active_bg
+            } else if hovered {
+                hover_bg
+            } else {
+                p.tab_inactive_bg
+            };
+            let mut fill = rect;
+            fill.max.x -= 1.0;
+            if !active {
+                fill.max.y -= 1.0;
+            }
+            painter.rect_filled(fill, 0, bg);
             painter.rect_filled(
-                Rect::from_min_size(fill.left_top(), vec2(fill.width(), 1.0)),
+                Rect::from_min_size(fill.right_top(), vec2(1.0, rect.height())),
                 0,
-                p.tab_active_border_top,
+                p.tab_border,
             );
+            if active {
+                painter.rect_filled(
+                    Rect::from_min_size(fill.left_top(), vec2(fill.width(), 1.0)),
+                    0,
+                    p.tab_active_border_top,
+                );
+            }
         }
-        let icon = pos2(rect.left() + 18.0, y);
+        let icon = pos2(rect.left() + 16.0, y);
         match tab.content {
             _ if pinned => icons::codicon(&painter, icon, '\u{eba0}', 16.0, fg),
             TabContent::Welcome => icons::codicon(&painter, icon, '\u{ec29}', 16.0, p.info_fg),
@@ -399,7 +475,7 @@ fn show_tab_bar(state: &mut VsrAppState, ui: &mut Ui, can_drag: bool) {
                 &painter,
                 icon,
                 tab.file_path().unwrap_or_else(|| Path::new("")),
-                16.0,
+                FILE_ICON_SIZE,
                 fg,
             ),
         }
@@ -412,12 +488,12 @@ fn show_tab_bar(state: &mut VsrAppState, ui: &mut Ui, can_drag: bool) {
             egui::WidgetInfo::labeled(egui::WidgetType::Button, true, title.caption(pinned))
         });
         if close_resp.hovered() {
-            painter.rect_filled(close, 4, p.input_border);
+            painter.rect_filled(close, 4, if modern { hover_bg } else { p.input_border });
         }
         if tab.is_dirty() && !close_resp.hovered() {
             painter.circle_filled(close.center(), 4.0, p.tab_modified_dot);
         } else if active || hovered {
-            icons::codicon(&painter, close.center(), '\u{ea76}', 16.0, p.foreground);
+            icons::codicon(&painter, close.center(), '\u{ea76}', 16.0, fg);
         }
         if close_resp.clicked()
             || (!pinned && (close_resp.middle_clicked() || resp.middle_clicked()))
@@ -426,7 +502,7 @@ fn show_tab_bar(state: &mut VsrAppState, ui: &mut Ui, can_drag: bool) {
         } else if resp.clicked() {
             action = Some(TabAction::Select(tab.id));
         }
-        close_resp.on_hover_text("Close (Ctrl+W)");
+        let close_hovered = close_resp.on_hover_text("Close (Ctrl+W)").hovered();
         resp.context_menu(|ui| tab_menu(ui, state, tab, &mut action));
         if can_drag && resp.drag_started_by(egui::PointerButton::Primary) {
             state.dragged_tab_id = Some(tab.id);
@@ -438,9 +514,9 @@ fn show_tab_bar(state: &mut VsrAppState, ui: &mut Ui, can_drag: bool) {
             {
                 let edge =
                     if state.tabs.iter().take_while(|t| t.id != tab.id).any(|t| t.id == dragged) {
-                        rect.right_top() - vec2(2.0, 0.0)
+                        visible.right_top() - vec2(2.0, 0.0)
                     } else {
-                        rect.left_top()
+                        visible.left_top()
                     };
                 painter.rect_filled(
                     Rect::from_min_size(edge, vec2(2.0, rect.height())),
@@ -451,7 +527,7 @@ fn show_tab_bar(state: &mut VsrAppState, ui: &mut Ui, can_drag: bool) {
                     action = Some(TabAction::Reorder(dragged, tab.id));
                 }
             }
-        } else if pinned || tab.file_path().is_some() {
+        } else if !close_hovered && (pinned || tab.file_path().is_some()) {
             breadcrumb_hint(resp, || tab_labels::tooltip(tab), pinned.then_some("Pinned Editor"));
         }
     }
@@ -460,7 +536,7 @@ fn show_tab_bar(state: &mut VsrAppState, ui: &mut Ui, can_drag: bool) {
         let resp = ui.interact(r.intersect(bar), ui.id().with(glyph), Sense::click());
         let painter = ui.painter_at(bar);
         if resp.hovered() {
-            painter.rect_filled(r, 4, p.list_hover_bg);
+            painter.rect_filled(r, 5, hover_bg);
         }
         icons::codicon(&painter, r.center(), glyph, 16.0, p.foreground);
         resp
@@ -482,23 +558,34 @@ fn show_tab_bar(state: &mut VsrAppState, ui: &mut Ui, can_drag: bool) {
             action = Some(TabAction::Command(id));
         }
     }
-    let more = tool(17.0, '\u{ea7c}').on_hover_text("More Actions...");
+    let more = tool(16.0_f32.min(bar.width() * 0.5), '\u{ea7c}').on_hover_text("More Actions...");
     let popup = more.id.with("menu");
     if more.clicked() {
         ui.memory_mut(|m| m.toggle_popup(popup));
     }
     egui::popup_below_widget(ui, popup, &more, egui::PopupCloseBehavior::CloseOnClick, |ui| {
-        if total > strip.width() {
-            ScrollArea::vertical().max_height(240.0).show(ui, |ui| {
-                ui.set_max_width((ui.ctx().screen_rect().width() - 32.).clamp(180., 480.));
-                ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Truncate);
+        // A single scroller keeps the actions reachable even if the window
+        // is shorter than the menu itself.
+        let screen = ui.ctx().screen_rect();
+        let overflow = total > strip.width();
+        let width = if overflow {
+            titles.iter().map(|t| t.width() + 48.).fold(180., f32::max)
+        } else {
+            180.
+        };
+        let height = (screen.bottom() - more.rect.bottom() - 24.).clamp(20., 420.);
+        ui.set_width(width.min((screen.width() - 32.).clamp(1., 480.)));
+        ui.set_max_height(height);
+        ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Truncate);
+        ScrollArea::vertical().min_scrolled_height(0.).max_height(height).show(ui, |ui| {
+            if overflow {
                 for (tab, label) in state.tabs.iter().zip(&titles) {
                     let pinned = state.tab_pinned(tab.id);
                     let response = ui
                         .push_id(tab.id, |ui| {
                             ui.selectable_label(
                                 Some(tab.id) == state.active_tab,
-                                label.caption(pinned),
+                                label.caption_for_width(pinned, ui.available_width() - 24.),
                             )
                         })
                         .inner;
@@ -511,12 +598,12 @@ fn show_tab_bar(state: &mut VsrAppState, ui: &mut Ui, can_drag: bool) {
                         pinned.then_some("Pinned Editor"),
                     );
                 }
-            });
-            ui.separator();
-        }
-        if let Some(tab) = state.active_tab_ref() {
-            tab_menu(ui, state, tab, &mut action);
-        }
+                ui.separator();
+            }
+            if let Some(tab) = state.active_tab_ref() {
+                tab_menu(ui, state, tab, &mut action);
+            }
+        });
     });
 
     match action {
@@ -539,33 +626,53 @@ fn breadcrumb_hint(response: egui::Response, text: impl FnOnce() -> String, acti
     let response = response.on_hover_cursor(egui::CursorIcon::PointingHand);
     let screen = response.ctx.screen_rect();
     let room = (response.rect.top() - screen.top()).max(screen.bottom() - response.rect.bottom());
-    if room < 56. {
+    if room < 40. || screen.width() < 48. {
         return;
     }
     response.on_hover_ui(|ui| {
         if ui.is_sizing_pass() {
             ui.ctx().request_discard("Measure editor strip tooltip");
         }
-        let line = ui.text_style_height(&egui::TextStyle::Body) + ui.spacing().item_spacing.y;
-        let rows = ((room - ui.spacing().menu_margin.sum().y - 10.) / line) as usize;
+        let line = ui.text_style_height(&egui::TextStyle::Body);
+        let room = room - ui.spacing().menu_margin.sum().y - 10.;
+        let rows = (room / line) as usize;
         // Bound wrapping as well: a long path must not cover the row again
         // after the tooltip has its final size.
         let fg = ui.visuals().text_color();
+        // An egui tooltip can inherit the width of a previous frame. Reflow
+        // after a resize or Save As, even when the widget ID did not change.
+        let width = (screen.width() - 24.).min(ui.spacing().tooltip_width);
+        ui.set_max_width(width);
         let mut job = egui::text::LayoutJob::simple(
             text(),
             egui::TextStyle::Body.resolve(ui.style()),
             fg,
-            ui.available_width(),
+            width,
         );
-        job.wrap.max_rows = rows.saturating_sub(usize::from(action.is_some())).max(1);
+        job.wrap.max_rows = rows.max(1);
         job.wrap.break_anywhere = true;
         let label = ui.painter().layout_job(job);
+        let show_action = label.size().y + line + ui.spacing().item_spacing.y <= room;
         let (rect, _) = ui.allocate_exact_size(label.size(), Sense::hover());
         ui.painter().galley(rect.min, label, fg);
-        if let Some(action) = action.filter(|_| rows > 1) {
+        if let Some(action) = action.filter(|_| show_action) {
             ui.add(egui::Label::new(RichText::new(action).weak()).truncate());
         }
     });
+}
+
+fn breadcrumb_fg(state: &VsrAppState) -> Color32 {
+    let p = &state.palette;
+    if let Some(color) = state.theme.raw_colors.get("breadcrumb.foreground") {
+        crate::theme::hex_to_color32(color, p.breadcrumb_fg)
+    } else if p.id == "dark-modern"
+        && p.name == "Default Dark Modern"
+        && p.breadcrumb_fg == Color32::from_gray(0xa0)
+    {
+        Color32::from_gray(0xa9)
+    } else {
+        p.breadcrumb_fg
+    }
 }
 
 /// Lay out the path from the leaf backwards so narrow panes keep the file visible.
@@ -581,15 +688,25 @@ fn breadcrumbs(state: &mut VsrAppState, ui: &mut Ui, index: usize) {
     if !show_path && trail.width == 0. {
         return;
     }
-    let icons = state.palette.file_icons.visible()
-        && extra.get("breadcrumbs.icons").and_then(serde_json::Value::as_bool) != Some(false);
     let p = &state.palette;
-    let bar = strip(ui, 22.0);
+    let height = ui.available_height().clamp(0., 22.);
+    let bar = strip(ui, height);
+    if !bar.is_positive() {
+        return;
+    }
     let painter = ui.painter_at(bar);
+    let fg = breadcrumb_fg(state);
+    if let Some(color) = state.theme.raw_colors.get("breadcrumb.background") {
+        painter.rect_filled(bar, 0, crate::theme::hex_to_color32(color, p.editor_bg));
+    }
     let workspace = tab_root(state, path);
     let mut parts = Vec::new();
     let mut width = 0.0;
-    let available = (bar.width() - 20. - trail.width).max(0.);
+    let inset = if bar.width() < 80. { 4. } else { PATH_INSET };
+    let available = (bar.width() - inset - PATH_END - trail.width).max(0.);
+    let icons = available >= 56.
+        && p.file_icons.visible()
+        && extra.get("breadcrumbs.icons").and_then(serde_json::Value::as_bool) != Some(false);
     for part in path.ancestors().take_while(|_| show_path) {
         let is_root = Some(part) == workspace;
         let name = if is_root {
@@ -607,14 +724,14 @@ fn breadcrumbs(state: &mut VsrAppState, ui: &mut Ui, index: usize) {
         let padding = if part != path {
             16.0
         } else if icons {
-            22.0
+            LEAF_WITH_ICON
         } else {
             2.0
         };
         let mut job = egui::text::LayoutJob::simple_singleline(
             crate::ui::review::text(&name).into_owned(),
             FontId::proportional(13.0),
-            p.breadcrumb_fg,
+            fg,
         );
         if part == path {
             job.wrap = egui::text::TextWrapping::truncate_at_width((available - padding).max(1.));
@@ -630,20 +747,23 @@ fn breadcrumbs(state: &mut VsrAppState, ui: &mut Ui, index: usize) {
             break;
         }
     }
-    let mut x = bar.left() + 14.0;
+    let mut x = bar.left() + inset;
     let y = bar.center().y;
     let mut folder = None;
     for (part, label, w) in parts.into_iter().rev() {
         let hit = Rect::from_min_size(pos2(x, bar.top()), vec2(w, bar.height())).intersect(bar);
+        if !hit.is_positive() {
+            break;
+        }
         let resp = ui.interact(hit, ui.id().with(("breadcrumb", part)), Sense::click());
         resp.widget_info(|| {
             egui::WidgetInfo::labeled(egui::WidgetType::Button, true, label.text())
         });
-        let fg = if resp.hovered() || resp.has_focus() { p.foreground } else { p.breadcrumb_fg };
+        let fg = if resp.hovered() || resp.has_focus() { p.foreground } else { fg };
         let leaf = part == path;
         let text_x = if leaf && icons {
-            p.file_icons.paint(&painter, pos2(x + 8.0, y), path, 16.0, fg);
-            x + 20.0
+            p.file_icons.paint(&painter, pos2(x + 10.0, y), path, FILE_ICON_SIZE, fg);
+            x + LEAF_WITH_ICON - 2.
         } else if leaf {
             x
         } else {
@@ -656,7 +776,7 @@ fn breadcrumbs(state: &mut VsrAppState, ui: &mut Ui, index: usize) {
         }
         breadcrumb_hint(
             resp,
-            || crate::ui::review::text(&part.to_string_lossy()).into_owned(),
+            || tab_labels::path_label(part),
             workspace.is_some().then_some("Search in this folder"),
         );
         x += w;

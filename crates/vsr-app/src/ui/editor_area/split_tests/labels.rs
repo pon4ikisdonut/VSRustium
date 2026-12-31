@@ -106,14 +106,152 @@ fn tab_labels_identify_same_name_workspace_folders_after_reordering() -> anyhow:
 }
 
 fn bar(ctx: &Context, state: &mut VsrAppState, width: f32, event: Event) -> egui::FullOutput {
+    sized_bar(ctx, state, vec2(width, 535.), event)
+}
+
+fn sized_bar(
+    ctx: &Context,
+    state: &mut VsrAppState,
+    size: egui::Vec2,
+    event: Event,
+) -> egui::FullOutput {
     let input = RawInput {
-        screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(width, 535.))),
+        screen_rect: Some(Rect::from_min_size(Pos2::ZERO, size)),
         events: vec![event],
         ..Default::default()
     };
     ctx.run(input, |ctx| {
         egui::CentralPanel::default().show(ctx, |ui| show_tab_bar(state, ui, false));
     })
+}
+
+#[test]
+fn tab_strip_modern_geometry_keeps_the_editor_origin_and_custom_colors() -> anyhow::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let (ctx, mut state) = window(dir.path())?;
+    let root = dir.path().canonicalize()?;
+    open(&mut state, &root, "src/main.rs")?;
+    state.workspace_root = Some(root);
+    state.set_theme("Default Dark Modern");
+    let mut origin = Pos2::ZERO;
+    let output = ctx.run(Default::default(), |ctx| {
+        egui::CentralPanel::default().show(ctx, |ui| {
+            origin = ui.cursor().min;
+            show_tab_bar(&mut state, ui, false);
+            super::super::breadcrumbs(&mut state, ui, 0);
+            assert_eq!(ui.cursor().min.y, origin.y + 54.);
+        });
+    });
+    for fill in [Color32::from_gray(0x2b), state.palette.editor_bg] {
+        assert!(output.shapes.iter().any(|s| matches!(&s.shape, egui::Shape::Rect(r)
+            if r.fill == fill && r.rect.height() == 32. && r.corner_radius == TAB_TOP)));
+    }
+    let label = |name| {
+        output
+            .shapes
+            .iter()
+            .find_map(|s| match &s.shape {
+                egui::Shape::Text(t) if t.galley.text() == name => Some(t),
+                _ => None,
+            })
+            .unwrap()
+    };
+    assert_eq!(label("main.rs").pos.x, origin.x + 28.);
+    assert_eq!(label("main.rs").override_text_color, Some(state.palette.foreground));
+    assert_eq!(label("src").pos.x, origin.x + 16.);
+    assert_eq!(label("src").override_text_color, Some(Color32::from_gray(0xa9)));
+    state.settings.extra.insert("workbench.colorCustomizations".into(), serde_json::json!({
+        "[Default Dark Modern]": {"tab.activeBorderTop":"#45AA67", "tab.activeForeground":"#F9D301"},
+        "breadcrumb.foreground":"#AD74E6"
+    }));
+    state.set_theme("Default Dark Modern");
+    assert!(!modern_tabs(&state));
+    assert_eq!(breadcrumb_fg(&state), Color32::from_rgb(0xad, 0x74, 0xe6));
+    let output = bar(&ctx, &mut state, 480., Event::PointerGone);
+    assert!(output.shapes.iter().any(|s| matches!(&s.shape, egui::Shape::Rect(r)
+        if r.fill == Color32::from_rgb(0x45, 0xaa, 0x67) && r.rect.height() == 1.)));
+    assert!(output.shapes.iter().any(|s| matches!(&s.shape, egui::Shape::Text(t)
+        if t.galley.text() == "main.rs" && t.override_text_color == Some(Color32::from_rgb(0xf9, 0xd3, 0x01)))));
+    state.set_theme("Default Light Modern");
+    assert!(modern_tabs(&state));
+    state.set_theme("Default Dark+");
+    assert!(!modern_tabs(&state));
+    Ok(())
+}
+
+#[test]
+fn tab_strip_hover_follows_each_identical_filename_and_its_breadcrumb() -> anyhow::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let (ctx, mut state) = window(dir.path())?;
+    ctx.style_mut(|s| {
+        s.animation_time = 0.;
+        s.interaction.tooltip_delay = 0.;
+        s.interaction.show_tooltips_only_when_still = false;
+    });
+    let root = dir.path().canonicalize()?;
+    let first = open(&mut state, &root, "один/main.rs")?;
+    let second = open(&mut state, &root, "два/main.rs")?;
+    state.workspace_root = Some(root);
+    let paths = state
+        .tabs
+        .iter()
+        .map(|tab| command_path(tab.file_path().unwrap()).unwrap().into_owned())
+        .collect::<Vec<_>>();
+    let output = render(&ctx, &mut state, 700., vec![]);
+    let leaf = output
+        .shapes
+        .iter()
+        .filter_map(|s| match &s.shape {
+            egui::Shape::Text(t) if t.galley.text() == "main.rs" => {
+                Some(t.visual_bounding_rect().center())
+            }
+            _ => None,
+        })
+        .max_by(|a, b| a.y.total_cmp(&b.y))
+        .unwrap();
+    let one = visible(&output, "один").unwrap();
+    for (pos, index) in [(one, 0), (visible(&output, "два").unwrap(), 1), (leaf, 1)] {
+        for _ in 0..3 {
+            frame(&ctx, &mut state, 700., vec![Event::PointerMoved(pos)]);
+        }
+        let out = render(&ctx, &mut state, 700., vec![]);
+        assert!(out.shapes.iter().any(|s| matches!(&s.shape, egui::Shape::Text(t)
+            if t.galley.text() == paths[index] && !t.galley.elided && s.clip_rect.contains(t.visual_bounding_rect().center()))));
+        assert!(visible(&out, &paths[1 - index]).is_none());
+        assert_ne!(ctx.layer_id_at(pos).map(|id| id.order), Some(egui::Order::Tooltip));
+    }
+    assert_eq!(state.active_tab, Some(second));
+    frame(&ctx, &mut state, 700., vec![Event::PointerMoved(one)]);
+    for down in [true, false] {
+        frame(&ctx, &mut state, 700., vec![press(one, down)]);
+    }
+    assert_eq!(state.active_tab, Some(first));
+    Ok(())
+}
+
+#[test]
+fn tab_strip_overflow_stays_clickable_in_a_short_narrow_window() -> anyhow::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let (ctx, mut state) = window(dir.path())?;
+    let first = open(&mut state, dir.path(), "service-component-branch-α/main.rs")?;
+    open(&mut state, dir.path(), "service-component-branch-β/main.rs")?;
+    let size = vec2(176., 136.);
+    let draw = |state: &mut VsrAppState, event| sized_bar(&ctx, state, size, event);
+    let click = |state: &mut VsrAppState, pos| {
+        for event in [Event::PointerMoved(pos), press(pos, true), press(pos, false)] {
+            draw(state, event);
+        }
+    };
+    let more = visible(&draw(&mut state, Event::PointerGone), "\u{ea7c}").unwrap();
+    click(&mut state, more);
+    draw(&mut state, Event::PointerMoved(more));
+    let out = draw(&mut state, Event::PointerMoved(more));
+    let entry = visible(&out, "main.rs  …α").unwrap();
+    assert!(visible(&out, "main.rs  …β").is_some());
+    assert!(entry.y > more.y && entry.y < size.y);
+    click(&mut state, entry);
+    assert_eq!(state.active_tab, Some(first));
+    Ok(())
 }
 
 #[test]

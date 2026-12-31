@@ -10,7 +10,7 @@ const GAP: f32 = 7.;
 const SIZE: f32 = 13.;
 const DETAIL: f32 = 11.5;
 
-fn path_label(path: &Path) -> String {
+pub(super) fn path_label(path: &Path) -> String {
     let display =
         crate::tasks::variables::command_path(path).unwrap_or_else(|_| path.to_string_lossy());
     text(&display).into_owned()
@@ -211,10 +211,24 @@ pub(super) fn layout(state: &VsrAppState, painter: &Painter) -> Vec<Label> {
 
 impl Label {
     pub(super) fn caption(&self, pinned: bool) -> String {
+        self.caption_for_width(pinned, f32::INFINITY)
+    }
+
+    pub(super) fn caption_for_width(&self, pinned: bool, width: f32) -> String {
         let mut name = self.title.text().to_owned();
         if let Some(dir) = &self.detail {
-            name.push_str("  ");
-            name.push_str(dir.text());
+            // egui clips menu rows at the end. Surface the distinguishing
+            // directory first when the basename alone would hide it.
+            let start = if self.width() > width { self.clipped_start } else { 0 };
+            let hint = &dir.text()[start..];
+            let prefix = if start > 0 { "…" } else { "" };
+            if self.title.size().x > width * 0.65 {
+                name = format!("{prefix}{hint}  {name}");
+            } else {
+                name.push_str("  ");
+                name.push_str(prefix);
+                name.push_str(hint);
+            }
         }
         if pinned {
             name.push_str("  (Pinned)");
@@ -266,7 +280,7 @@ impl Label {
                 rect.left() + name + GAP,
                 space - name,
                 DETAIL,
-                fg.gamma_multiply(0.82),
+                fg.gamma_multiply(0.94),
                 self.clipped_start,
             );
         } else {
