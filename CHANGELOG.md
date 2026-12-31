@@ -4,6 +4,10 @@
 
 ### Added
 
+- Use the keyboard to open and collapse Explorer sections. Search the Command Palette by exact title, words or ID. Long tab labels keep the part that differs between paths.
+- Inspect a failed test beside its source and open that specific run. In a single folder, pick an installed extension from the current profile for test discovery.
+- Observe selection and expansion events in a native extension tree. Running a row command still needs confirmation.
+- Use the default Linux Dev Container workspace path when Docker confirms a direct bind of the open folder and the configuration names the remote user.
 - Accept a plain completion edit from the language server near the caret. For two ranges, choose whether to insert or replace. Server filter text can differ from the displayed label.
 - Run a discovered test from the gutter in a saved local file. Review a single-file extension test selection for another run after manual saves.
 - Split a notebook cell or join adjacent compatible cells. Undo restores the original notebook in one step.

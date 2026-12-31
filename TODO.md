@@ -93,6 +93,8 @@ The goal is a fast native Rust editor for everyday use with familiar VS Code wor
 | Testing | [x] Show line coverage and navigate misses in the editor | Compare LCOV with two missed CRLF lines. Check wrapping, Back, hiding marks, a stale report, a draft and a conflicting save. |
 | Testing | [x] Run a local definition from the gutter | Test a failing and a passing node:test case independently, keep the selection and hide buttons on unsaved edits. Cover pytest parameters, unittest and Cargo. |
 | Testing | [x] Repeat an approved single-source adapter selection after a manual save | Refresh first, run only the reviewed group and cancel on a different catalog, profile or host. |
+| Testing | [x] Inspect a failed test in the gutter | Right-click the failed definition after a later passing run. Review the correct saved result and dismiss it without running the neighbor. |
+| Testing | [x] Load an installed adapter in a single folder | Review and cancel a local package, then approve it. Verify a separate decision for discovery, reject stale package identities and keep direct folder loading. |
 | Testing | [ ] More adapter workflows | Support concurrent folder sessions, multiple source files and remote adapters with explicit review. |
 | Testing | [x] Run discovered local tests in the current file | Use two modules with the same test name. Include hidden cases, leave the neighbor untouched and reject changed sources. Check pytest, unittest and node:test. |
 | Testing | [x] Run the unittest or pytest case at the cursor | Include decorated and parameterized cases. Repeat the original choice after moving the cursor and reject late collection changes. |
@@ -115,6 +117,7 @@ The goal is a fast native Rust editor for everyday use with familiar VS Code wor
 | Extensions | [x] Select a stable Open VSX release | Refresh the list, cancel the review, install an earlier version, then upgrade. Check the target platform and digest. |
 | Extensions | [x] Insert a linked snippet from a local command | Check a UTF-16 position, range and reversed selection. Tab between fields, keep duplicate fields in sync and undo a CRLF insertion. |
 | Extensions | [x] Separate plain output channels | Run the fixture twice, hide one channel, filter and clear it and confirm the second still holds its own report. |
+| Extensions | [x] Observe changes in a native single-selection tree | Check expansion, collapse, selection, refresh, disposal and a separately confirmed item command. |
 | Extensions | [ ] More activation events, multiple hosts and more APIs | Run a documented fixture set with independent activation, crash recovery and explicit trust. |
 | Extensions | [x] Check multiple Quick Pick rows in a reviewed Node command | Preserve hidden checks while filtering and distinguish an empty list from cancellation. Validate object identity for duplicate labels. |
 | Extensions | [x] Native single-choice input during a reviewed Node command | Filter duplicate labels, preserve the original choice object, cancel and change the editor while waiting. |
@@ -124,10 +127,13 @@ The goal is a fast native Rust editor for everyday use with familiar VS Code wor
 | Containers | [x] Python debugging over a pinned local Linux container | Launch a saved program, check paths and variables, edit breakpoints, stop and invalidate approval on restart. |
 | Containers | [x] Review a read-only Git snapshot in the selected container | Show staged and unstaged changes to the same file. Preserve the index. Refuse an old approval after a restart. |
 | Containers | [x] Resolve the open folder name in an explicit bind | Check the exact source and target in Docker and the reviewed container path. Reject partial substitutions and ambiguous roots. |
+| Containers | [x] Verify the default project mount | Omit both workspace fields, keep an explicit user and inspect the actual Linux bind. Refuse a parent Git mount, a volume over source files and partial configuration. |
 | Containers | [ ] More LSP layouts, Git mutations, other adapters and extension transport | A tool installed only inside the container works there. Host fallback always requires an explicit choice. |
 | Containers | [x] Inspect published ports of the selected local Docker container | Check IPv4 and IPv6 bindings, changed process identity, expiration and refusal to copy a public binding. |
 
 ## P2 — Daily use and remaining parity
+
+- [x] **Workbench** — rank exact command names, words and IDs, navigate Explorer headers and keep the distinguishing part of long tab labels visible. Check the Rust example in a wide window and a split at 720 × 446.
 
 - [x] **Workbench** — open a Quick Open result beside an unsaved editor by keyboard and mouse. Check a deferred query, a missing path and two files with the same name.
 - [x] **Workbench** — restore pinned Activity Bar views without duplicating a draft when another window changes only the layout. Test four similar tab paths, narrow command rows and separate scrollbar settings in two panes.

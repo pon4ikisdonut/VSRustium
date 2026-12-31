@@ -102,6 +102,14 @@ Profiles, selective settings sync, and a limited extension test adapter API are 
 
 The version string still reads 0.2.4. Use the commit in the [Actions artifact name](https://github.com/pon4ikisdonut/VSRustium/actions/workflows/ci.yml?query=branch%3Adev) to identify a development build. The [stable guide](https://github.com/pon4ikisdonut/VSRustium/blob/v0.2.4/README.md) matches the published packages. The [Unreleased section](CHANGELOG.md#unreleased) lists additions since then, including implementation and type navigation, staging a single resolution, background task readiness, editor group controls, Node tests on save and Docker startup logs.
 
+#### Find a command or explore a folder
+
+Press `F1` and type `fold`. **View: Fold** comes before **Fold All** and commands containing the word “folder”. Move to the first line of a block, run the command, then run **View: Unfold**. You can also search by command ID.
+
+In Explorer, use `Tab` or `Shift+Tab` to move between the file tree and section headers. On a header, press `↑` or `↓` to choose another section, `→` to open it and `←` to collapse it. `Enter` and `Space` toggle the section. `Esc` returns to the editor. If a folder path in a tab is too long to display in full, the label keeps the part that distinguishes it from the other tabs.
+
+![A Rust project in the dev build with Explorer, breadcrumbs, indentation guides and the minimap](docs/workbench-modern.png)
+
 #### Open another file beside a draft
 
 With a text editor active, press `Ctrl+P` and type a file name or path. Add a location such as `models/main.rs:2:21`. Press `Alt+Enter` or click the split icon on that row. The original editor stays in place. If two groups are already open, the other group shows the result and its previous tab stays open. A stacked pair keeps its orientation. Enter alone opens normally.
@@ -130,6 +138,12 @@ In **Testing**, choose a local provider, check the folder before trusting it and
 
 ![A failed node:test case and a successful one after separate runs, with text still selected](docs/run-from-gutter.png)
 
+Right-click the failed result in the gutter to inspect the error without running the test again. **Open Run #1**, for example, opens the first run even if a different test just passed in run #2. The link needs the original result in this window’s history.
+
+![The failing beta test links to run 1 while the last run passed alpha](docs/failure-peek.png)
+
+In one local folder, choose **Extension adapter → Installed extensions…** to review an enabled CommonJS package from the current profile. Loading the package runs its extension code. A separate trust decision allows Test Explorer to run tests. You can still select a folder with **Load Extension…**.
+
 For **Extension adapter**, a controller with up to 128 tests in one saved local file up to 1 MiB can repeat a reviewed selection. Choose the group or test, click **Continuous Run…**, review the folder, extension, profile and tests, then choose **Enable on Save**. Keep the file and Testing open. A manual save of changes asks the extension to discover again and runs only the approved selection if the catalog still matches. Auto Save never triggers it. A changed catalog requires another review.
 
 #### Rearrange cells and terminals
@@ -140,6 +154,10 @@ For **Extension adapter**, a controller with up to 128 tests in one saved local 
 #### Inspect extension output
 
 An approved local Node extension can use `window.createOutputChannel`. Choose **Output** and switch between VSRustium and the extension’s named channels. Filtering and clearing let you inspect one channel without clearing another. Each host can keep up to eight channels in memory, with up to 64 KiB and 2,048 lines per channel. This supports plain text from successful activation and commands. The [example extension](crates/vsr-app/src/host/output/fixture) has separate **Append Reading** and **Show Report** commands.
+
+#### Select items in an extension tree
+
+Open a registered tree in **Extension Views**. Select a row or use its disclosure arrow. Extensions can observe single selection, expansion and collapse with `window.createTreeView`. A row’s command requires **Run…** followed by **Run Command**. The [tree fixture](crates/vsr-app/src/host/trees/fixture) demonstrates selection, refresh and disposal. Multiple selection is unsupported.
 
 ### Workflows in 0.2.4 and dev
 
@@ -651,7 +669,7 @@ The extension runs with your permissions. Activation can share the active editor
 
 **Extension commands** — Open the Command Palette and look for the package name next to a command. Enabled VSRustium-managed CommonJS extensions can list commands from `contributes.commands` or `onCommand:<id>` before they start. Check the package, directory, editor and command before allowing a local Node process to run with your account permissions. One host runs per window. A new host replaces the previous one only after approval. Opening a folder never activates these commands.
 
-**Language servers in a Dev Container** — On Linux, open a single local folder. Set an explicit `remoteUser`, a literal `workspaceFolder` such as `/workspace` and `workspaceMount` to `source=${localWorkspaceFolder},target=/workspace,type=bind`. On dev, the final folder name can also fill a whole path segment in both fields. For example, use `/workspaces/${localWorkspaceFolderBasename}` as the folder and mount target. The Docker bind must still match the opened project exactly. Install the language server in the container and select the running container for terminals. Open a saved source file. Under **Dev Containers**, choose **Run … in Container**, check the command and mount, then select **Confirm Language Server**. The server receives unsaved edits for that language. Choose **Use Host Language Server** to switch back. A disconnect or rebuild requires fresh approval. This supports one language at a time, a local Docker Unix socket and a single container without Compose or `remoteEnv`.
+**Language servers in a Dev Container** — On Linux, open a single local folder. Set an explicit `remoteUser`, a literal `workspaceFolder` such as `/workspace` and `workspaceMount` to `source=${localWorkspaceFolder},target=/workspace,type=bind`. On dev, the final folder name can also fill a whole path segment in both fields. For example, use `/workspaces/${localWorkspaceFolderBasename}` as the folder and mount target. Alternatively, omit both fields and keep `remoteUser`. On dev, a folder named `client` then needs a direct bind at `/workspaces/client`. The Docker bind must match the opened project exactly. A parent repository mount or a nested volume over the source tree is rejected. Install the language server in the container and select the running container for terminals. Open a saved source file. Under **Dev Containers**, choose **Run … in Container**, check the command and mount, then select **Confirm Language Server**. The server receives unsaved edits for that language. Choose **Use Host Language Server** to switch back. A disconnect or rebuild requires fresh approval. This supports one language at a time, a local Docker Unix socket and a single container without Compose or `remoteEnv`.
 
 **JavaScript and TypeScript coverage** — Use **Run with Coverage** for a saved local `node:test` case or group in one file. The native Node inspector reports line counts for loaded modules. Node can omit the test file itself. Use JS or TypeScript with built-in strip-only support, without source maps. The result includes assertion failures and leaves `coverage/lcov.info` alone. Project code runs with your permissions. Keep full paths through suites unique, including dynamically generated cases.
 

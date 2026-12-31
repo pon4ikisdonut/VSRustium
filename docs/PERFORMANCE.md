@@ -83,6 +83,12 @@ Two local Linux release builds differed only by the checkpoint change and the me
 
 Typical latency remained around 9.5 ms. The 4 KiB insertion p95 rose about 4 ms. The largest improvement was in occasional long waits at the recovery interval. The revised build had no samples above 50 ms in these runs. This fixture has no breakpoints and does not measure closing a window, which can still wait for the writer. Repeat on native filesystems and Windows before generalizing.
 
+## Command Palette checks on 2026-12-31
+
+The release test `command_palette_large_catalog_orders_equal_titles_by_id_and_keeps_late_exact_hits` registered 2,048 extension commands in reverse ID order. They all had the title `Launch Sample`. It checked the full order, repeated the search with the list reversed, and found the last command by ID.
+
+On Debian 12 under WSL, the median time to build results was 0.993 ms for `>launch sample` (2,048 matches) and 0.902 ms for `>sample.run0000` (one match). Each median covers seven fresh processes after one warm-up. Other builds were active. The timers cover the search and result construction only. Profile loading, UI input and painting are outside these measurements.
+
 ## Quick Open checks on 2026-12-31
 
 The development build after 0.2.4 highlights matches in both the directory and file name. The release-mode `benchmark_quick_open_100` checked equal results before timing a full sort and a bounded top 100 on 100,000 synthetic paths. The table shows median milliseconds across seven runs per method, alternating the order. The host was also building other targets. Compare methods within each row. These samples do not measure key-to-paint time or a change since the preceding release.
