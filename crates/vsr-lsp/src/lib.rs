@@ -31,8 +31,8 @@ pub use servers::{
 };
 pub use types::{
     core_diagnostic_to_lsp_json, extract_hover_text, lsp_diagnostic_to_core, parse_lsp_text_edit,
-    parse_lsp_text_edits, LspCodeAction, LspCompletionItem, LspDiagnostic, LspDocumentSymbol,
-    LspHover, LspLocation, LspParameterInfo, LspPosition, LspRange, LspSignatureHelp,
-    LspSignatureInfo, LspStatus, LspTextEdit, LspWorkspaceEdit, PublishDiagnosticsParams,
-    ShutdownOutcome, TextDocumentSyncKind,
+    parse_lsp_text_edits, LspCodeAction, LspCompletionEdit, LspCompletionItem, LspDiagnostic,
+    LspDocumentSymbol, LspHover, LspLocation, LspParameterInfo, LspPosition, LspRange,
+    LspSignatureHelp, LspSignatureInfo, LspStatus, LspTextEdit, LspWorkspaceEdit,
+    PublishDiagnosticsParams, ShutdownOutcome, TextDocumentSyncKind,
 };

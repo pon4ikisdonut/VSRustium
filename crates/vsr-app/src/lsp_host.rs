@@ -34,7 +34,7 @@ type Repaint = Arc<dyn Fn() + Send + Sync>;
 
 /// A single server launch, including initialization. Only the host owns its
 /// lifetime. Responses queued before a folder change cannot revive that server.
-#[derive(Clone)]
+#[derive(Debug, Clone)]
 pub struct LspSession {
     pub(crate) language: LanguageId,
     slot: usize,
@@ -568,35 +568,6 @@ impl LspHost {
                 path: path_owned,
                 pos,
                 text,
-            })
-        });
-    }
-
-    /// Requests completions at `pos` for `path`.
-    pub fn request_completion(
-        &self,
-        path: &Path,
-        lang: LanguageId,
-        pos: Position,
-        typed: String,
-        version: u64,
-    ) {
-        let (Some(client), Some(session)) =
-            (self.document_client(path, lang), self.document_session(path, lang))
-        else {
-            return;
-        };
-        let uri = path_to_file_uri(path);
-        let path_owned = path.to_path_buf();
-        self.after_notifications(async move {
-            let mut items = client.completion(&uri, pos).await.ok()?;
-            completion::rank(&mut items, &typed);
-            (!items.is_empty()).then_some(AsyncMessage::LspCompletionReady {
-                session,
-                pos,
-                version,
-                path: path_owned,
-                items,
             })
         });
     }

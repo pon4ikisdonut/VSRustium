@@ -196,31 +196,8 @@ fn extract_markup_text(value: &Value) -> Option<String> {
     }
 }
 
-/// Completion item returned from `textDocument/completion`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct LspCompletionItem {
-    pub label: String,
-    pub kind: Option<u32>,
-    pub detail: Option<String>,
-    pub insert_text: Option<String>,
-    pub sort_text: Option<String>,
-}
-
-impl LspCompletionItem {
-    /// Parses either a `CompletionItem[]` or a `CompletionList { items: [...] }`.
-    #[must_use]
-    pub fn list_from_json(value: &Value) -> Vec<Self> {
-        if value.is_null() {
-            return Vec::new();
-        }
-        let array = value.as_array().or_else(|| value.get("items").and_then(Value::as_array));
-        let Some(items) = array else {
-            return Vec::new();
-        };
-        items.iter().filter_map(|item| serde_json::from_value::<Self>(item.clone()).ok()).collect()
-    }
-}
+mod completion;
+pub use completion::{LspCompletionEdit, LspCompletionItem};
 
 /// Location returned from `textDocument/definition`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

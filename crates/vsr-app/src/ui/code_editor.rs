@@ -384,8 +384,13 @@ pub fn show(state: &mut VsrAppState, ui: &mut Ui, tab_idx: usize, is_primary: bo
     if is_primary {
         if !has_focus {
             state.signature_help = None;
-            state.completion_popup.open = false;
+            state.completion_popup = Default::default();
         } else {
+            if state.completion_popup.source.is_some()
+                && (!state.completion_current() || ui.input(|i| i.key_pressed(Key::Escape)))
+            {
+                state.completion_popup = Default::default();
+            }
             handle_hint_keys(state, ui);
         }
     }
@@ -422,6 +427,22 @@ pub fn show(state: &mut VsrAppState, ui: &mut Ui, tab_idx: usize, is_primary: bo
                 doc.scroll.offset_x = 0.;
             }
         }
+    }
+
+    // Apply suggestions before draining syntax edits and notifying the server.
+    if is_primary
+        && state.completion_popup.open
+        && !state.completion_popup.items.is_empty()
+        && show_completion_popup(state, ui, editor_rect, gutter_w, line_height, first_line)
+    {
+        if let Some(doc) = state.active_doc_mut() {
+            rows::request_unfold(ui, pane, doc);
+            ensure_cursor_visible(doc, geometry.page_rows());
+            if matches!(resource.editor_word_wrap, WordWrap::Off) {
+                reveal_column(doc, editor_rect.width() - gutter_w - 12., char_width, tab_size);
+            }
+        }
+        ctx.request_repaint();
     }
 
     // Apply replacements before draining the edit journal for syntax and LSP.
@@ -1090,11 +1111,6 @@ pub fn show(state: &mut VsrAppState, ui: &mut Ui, tab_idx: usize, is_primary: bo
         egui::show_tooltip_text(&ctx, ui.layer_id(), ui.id().with("inlay_tip"), tip);
     }
 
-    // Floating LSP Completion popup
-    if is_primary && state.completion_popup.open && !state.completion_popup.items.is_empty() {
-        show_completion_popup(state, ui, tab_idx, editor_rect, gutter_w, line_height, first_line);
-    }
-
     // Floating LSP Hover documentation popover
     if is_primary && state.hover_popup.is_some() {
         show_hover_popup(state, ui, editor_rect);
@@ -1122,37 +1138,41 @@ pub fn show(state: &mut VsrAppState, ui: &mut Ui, tab_idx: usize, is_primary: bo
 fn show_completion_popup(
     state: &mut VsrAppState,
     ui: &mut Ui,
-    tab_idx: usize,
     editor_rect: Rect,
     gutter_w: f32,
     line_height: f32,
     first_line: usize,
-) {
+) -> bool {
+    if !state.completion_current() || ui.input(|i| i.key_pressed(Key::Escape)) {
+        state.completion_popup = Default::default();
+        return false;
+    }
     let p = state.palette.clone();
     let count = state.completion_popup.items.len();
     state.completion_popup.selected = state.completion_popup.selected.min(count.saturating_sub(1));
 
-    let mut accept: Option<String> = None;
-    let mut close = false;
-    if ui.input(|i| i.key_pressed(Key::Escape)) {
-        close = true;
-    } else if ui.input(|i| i.key_pressed(Key::ArrowDown)) {
+    let before = state.completion_popup.selected;
+    if ui.input(|i| i.key_pressed(Key::ArrowDown)) {
         state.completion_popup.selected = (state.completion_popup.selected + 1) % count;
     } else if ui.input(|i| i.key_pressed(Key::ArrowUp)) {
         state.completion_popup.selected = (state.completion_popup.selected + count - 1) % count;
-    } else if ui.input(|i| i.key_pressed(Key::Enter) || i.key_pressed(Key::Tab)) {
-        let item = &state.completion_popup.items[state.completion_popup.selected];
-        accept = Some(item.insert_text.clone().unwrap_or_else(|| item.label.clone()));
     }
-
-    let cursor_line = state
-        .tabs
-        .get(tab_idx)
-        .and_then(|t| match &t.content {
-            TabContent::Editor(d) => Some(d.cursor_position().line),
+    let selected = state.completion_popup.selected;
+    if let Some(replace) = ui.input(|i| {
+        i.events.iter().find_map(|e| match e {
+            Event::Key { key: key @ (Key::Enter | Key::Tab), pressed: true, modifiers, .. }
+                if !modifiers.ctrl && !modifiers.command && !modifiers.alt =>
+            {
+                Some(*key == Key::Enter && modifiers.shift)
+            }
             _ => None,
         })
-        .unwrap_or(first_line);
+    }) {
+        return state.accept_completion(selected, replace);
+    }
+
+    let cursor_line = state.active_doc().map_or(first_line, |d| d.cursor_position().line);
+    let mut accept = None;
     let y = (editor_rect.top()
         + ((cursor_line.saturating_sub(first_line) + 1) as f32) * line_height)
         .clamp(
@@ -1171,35 +1191,32 @@ fn show_completion_popup(
                 .corner_radius(CornerRadius::same(4))
                 .inner_margin(egui::Margin::same(4))
                 .show(ui, |ui| {
-                    ui.set_max_width(340.0);
+                    ui.set_max_width((editor_rect.width() - gutter_w - 24.).clamp(112., 340.));
+                    ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Truncate);
                     egui::ScrollArea::vertical().max_height(180.0).show(ui, |ui| {
                         for (idx, item) in state.completion_popup.items.iter().enumerate() {
-                            let sel = idx == state.completion_popup.selected;
-                            if ui
-                                .selectable_label(
-                                    sel,
-                                    egui::RichText::new(&item.label).monospace().size(12.0),
-                                )
-                                .clicked()
-                            {
-                                accept = Some(
-                                    item.insert_text.clone().unwrap_or_else(|| item.label.clone()),
-                                );
+                            let response = ui.selectable_label(
+                                idx == selected,
+                                egui::RichText::new(crate::ui::review::text(&item.label))
+                                    .monospace().size(12.0),
+                            );
+                            if idx == selected && before != selected {
+                                response.scroll_to_me(None);
+                            }
+                            if response.clicked() {
+                                accept = Some(idx);
                             }
                         }
                     });
+                    if matches!(&state.completion_popup.items[selected].text_edit,
+                        Some(vsr_lsp::LspCompletionEdit::InsertReplace {insert, replace, ..}) if insert != replace)
+                    {
+                        ui.separator();
+                        ui.weak("Enter inserts · Shift+Enter replaces");
+                    }
                 });
         });
-
-    if let Some(insert) = accept {
-        state.invalidate_snippet_session();
-        if let Some(TabContent::Editor(doc)) = state.tabs.get_mut(tab_idx).map(|t| &mut t.content) {
-            crate::lsp_host::completion::accept(doc, &insert);
-        }
-        state.completion_popup.open = false;
-    } else if close {
-        state.completion_popup.open = false;
-    }
+    accept.is_some_and(|index| state.accept_completion(index, false))
 }
 
 fn show_hover_popup(state: &mut VsrAppState, ui: &mut Ui, editor_rect: Rect) {

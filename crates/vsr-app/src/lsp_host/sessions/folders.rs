@@ -3,6 +3,7 @@
 use super::*;
 use serde_json::json;
 
+mod completions;
 mod definition;
 mod idle;
 mod lens;
@@ -36,6 +37,13 @@ while True:
         assert commands == ({'commands':['rust-analyzer.showReferences']} if sys.argv[1] == 'rust-lens' else None)
         folders = {'supported': sys.argv[1] in ('multi', 'lens', 'lens8', 'rust-lens', 'symbols', 'symbols8', 'navigation', 'navigation8')}
         caps = dict(workspace=dict(workspaceFolders=folders), textDocumentSync=1)
+        if sys.argv[1] in ('completion', 'completion8'):
+            offers = p['capabilities']['textDocument']['completion']
+            assert offers['completionItem']['insertReplaceSupport']
+            assert not offers['completionItem']['snippetSupport']
+            assert offers['insertTextMode'] == 1
+            caps['positionEncoding'] = 'utf-8' if sys.argv[1] == 'completion8' else 'utf-16'
+            caps['completionProvider'] = {}
         if sys.argv[1] in ('navigation', 'navigation8'):
             for name in ('implementation', 'typeDefinition'):
                 assert p['capabilities']['textDocument'][name] == {'linkSupport': True, 'dynamicRegistration': False}
@@ -73,6 +81,17 @@ while True:
     elif m == 'test/definitions':
         definitions = msg['params']
         send(msg['id'], None)
+    elif m == 'test/completion':
+        completion = msg['params']
+        send(msg['id'], None)
+    elif m == 'textDocument/completion':
+        events.append([m, msg['params']])
+        if completion.get('hold'): held = (msg['id'], completion['result'])
+        else: send(msg['id'], completion['result'])
+    elif m == 'test/releaseCompletion':
+        send(*held)
+        send(msg['id'], None)
+    elif m == 'completionItem/resolve': raise AssertionError('unexpected completion resolve')
     elif m == 'textDocument/definition':
         assert msg['params'] == definitions['query']
         send(msg['id'], definitions['result'])

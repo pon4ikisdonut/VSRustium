@@ -411,8 +411,7 @@ pub enum AsyncMessage {
         text: String,
     },
     LspCompletionReady {
-        pos: Position,
-        version: u64,
+        request_id: u64,
         session: crate::lsp_host::LspSession,
         path: PathBuf,
         items: Vec<vsr_lsp::LspCompletionItem>,
@@ -622,6 +621,7 @@ pub struct CompletionPopupState {
     pub path: Option<PathBuf>,
     pub items: Vec<vsr_lsp::LspCompletionItem>,
     pub selected: usize,
+    pub(crate) source: Option<crate::lsp_host::completion::Source>,
 }
 
 /// Floating LSP hover documentation popup.
@@ -2607,7 +2607,7 @@ impl VsrAppState {
         self.open_document_versions()
     }
 
-    fn wire_version(version: u64) -> i32 {
+    pub(crate) fn wire_version(version: u64) -> i32 {
         i32::try_from(version).unwrap_or(i32::MAX)
     }
 
@@ -3451,17 +3451,8 @@ impl VsrAppState {
                 AsyncMessage::LspHoverReady { path, pos, text, .. } => {
                     self.hover_popup = Some(HoverPopupState { path, pos, text });
                 }
-                AsyncMessage::LspCompletionReady { path, items, pos, version, .. } => {
-                    if !self.active_doc().is_some_and(|doc| {
-                        doc.path.as_ref() == Some(&path)
-                            && doc.version == version
-                            && crate::lsp_host::position_to_lsp(&doc.buffer, doc.cursor_position())
-                                == Some(pos)
-                    }) {
-                        continue;
-                    }
-                    self.completion_popup =
-                        CompletionPopupState { open: true, path: Some(path), items, selected: 0 };
+                AsyncMessage::LspCompletionReady { path, items, request_id, .. } => {
+                    self.receive_completion(request_id, &path, items);
                 }
                 AsyncMessage::LspGotoDefReady { request_id, path, result, .. } => {
                     self.receive_definitions(request_id, &path, result);

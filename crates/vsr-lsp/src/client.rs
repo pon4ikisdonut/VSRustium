@@ -506,7 +506,10 @@ impl LspClient {
                         "dynamicRegistration": false
                     },
                     "hover": { "contentFormat": ["markdown", "plaintext"] },
-                    "completion": { "completionItem": { "snippetSupport": false } },
+                    "completion": {
+                        "completionItem": { "snippetSupport": false, "insertReplaceSupport": true },
+                        "insertTextMode": 1
+                    },
                     "publishDiagnostics": { "relatedInformation": false }
                 }
             }
@@ -696,6 +699,9 @@ impl LspClient {
         uri: &str,
         position: Position,
     ) -> Result<Vec<LspCompletionItem>, LspError> {
+        if self.utf16_positions.get() != Some(&true) {
+            return Err(LspError::Protocol("Completion requires UTF-16 positions".into()));
+        }
         let span = tracing::debug_span!("lsp_completion", server = %self.server_cmd, %uri);
         let value = self
             .request(
