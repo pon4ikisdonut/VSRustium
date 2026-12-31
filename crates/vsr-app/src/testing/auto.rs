@@ -186,6 +186,8 @@ impl Explorer {
                             )))
                         || (self.provider == Provider::Extension
                             && (self.adapter.tracks(relative)
+                                // The old index is retired during a reviewed refresh.
+                                || self.continuous.as_ref().is_some_and(|s| s.adapter_source(relative))
                                 || self.coverage.measured_file(relative)
                                 || (measuring
                                     && !vsr_workspace::should_ignore_watch_path(relative))))
@@ -203,13 +205,14 @@ impl Explorer {
             return;
         }
         self.auto.stale = true;
-        self.continuous = None;
+        let on_save = self.continuous.take().is_some();
         self.debug_review = None;
         self.coverage.clear_generated();
         if let Some(pending) = &mut self.pending {
             pending.changed = true;
-            if self.provider != Provider::Extension
-                && matches!(pending.action, Action::Coverage(_) | Action::File(_))
+            if on_save
+                || (self.provider != Provider::Extension
+                    && matches!(pending.action, Action::Coverage(_) | Action::File(_)))
             {
                 if let Some(cancel) = pending.cancel.take() {
                     let _ = cancel.send(());

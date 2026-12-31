@@ -57,7 +57,7 @@ function verifyTestSources(input) {
   const root = calls.getStore()?.folders?.[0]?.uri.fsPath;
   if (!root || path.relative(root, fs.realpathSync.native(root)) || !fs.statSync(root).isDirectory())
     throw Error('Workspace changed. Reopen the folder.');
-  if (input.action === 'discover') return;
+  if (input.action === 'discover' && input.generation == null) return;
   let budget = 32 * 1024 * 1024;
   for (const [name, digest] of Object.entries(input.sources)) {
     const file = path.resolve(root, name), rel = path.relative(root, file);

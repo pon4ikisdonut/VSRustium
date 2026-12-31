@@ -209,13 +209,17 @@ function installTesting(api) {
         return ids;
       };
     }
-    function verifyCatalog(current) {
-      if (catalog !== current || JSON.stringify(registrations()) !== JSON.stringify(current.registered))
+    function verifyProfiles(current) {
+      if (JSON.stringify(registrations()) !== JSON.stringify(current.registered))
         throw Error('Tests or profiles changed. Discover again.');
       for (const [profile, handler, details] of current.handlers) {
         if (handler !== profile.runHandler || details !== profile.loadDetailedCoverage)
           throw Error('Test handler changed. Discover again.');
       }
+    }
+    function verifyCatalog(current) {
+      if (catalog !== current) throw Error('Tests changed. Discover again.');
+      verifyProfiles(current);
       const eligible = eligibility(current.registered);
       const verified = new Set();
       for (const {entry, item, range} of current.entries.values()) {
@@ -279,17 +283,32 @@ function installTesting(api) {
       for (const [,item] of ctrl.items) await visit(item, [], []);
       const handlers = [...profiles].filter(p => p.kind === Kind.Run || p.kind === Kind.Coverage)
         .map(p => [p, p.runHandler, p.loadDetailedCoverage]);
-      catalog = {generation:++sequence, entries, registered, handlers};
+      catalog = {generation:++sequence, entries, registered, handlers,
+        refresh:ctrl.refreshHandler, resolve:ctrl.resolveHandler};
       verifyCatalog(catalog);
       return {generation:catalog.generation, items:[...entries.values()].map(v => v.entry)};
     }
     async function execute(input, token) {
       verifyTestSources(input);
-      if (input.action === 'discover') return discover(token);
-      if (input.action !== 'run' && input.action !== 'coverage') throw Error('Unknown test operation');
+      if (input.action === 'discover' && input.generation == null) return discover(token);
+      if (!['discover', 'run', 'coverage'].includes(input.action)) throw Error('Unknown test operation');
       const current = catalog;
       if (!current || current.generation !== input.generation) throw Error('Tests changed. Discover again.');
       verifyCatalog(current);
+      if (input.action === 'discover') {
+        // A manual save permits a refresh of this exact controller. Rust
+        // separately approves the refreshed catalog before requesting a run.
+        if (ctrl.refreshHandler !== current.refresh || ctrl.resolveHandler !== current.resolve)
+          throw Error('Discovery handler changed. Discover again.');
+        const reply = await discover(token);
+        verifyProfiles(current);
+        for (const [key, {range}] of current.entries) {
+          const next = catalog?.entries.get(key)?.range;
+          if (!next || next.length !== range.length || range.some((n, i) => n !== next[i]))
+            throw Error('Test range changed. Discover again.');
+        }
+        return reply;
+      }
       const kind = input.action === 'coverage' ? Kind.Coverage : Kind.Run;
       const profile = [...profiles].find(p => p.serial === input.profile && p.kind === kind);
       if (!profile) throw Error('Test profile changed. Discover again.');

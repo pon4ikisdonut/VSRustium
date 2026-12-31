@@ -53,7 +53,7 @@ impl RunCommand {
         }
         if self == Self::Cancel {
             let pending = model.pending.as_ref().ok_or("No test run is active.")?;
-            if matches!(pending.action, Action::Discover) {
+            if matches!(pending.action, Action::Discover) && model.continuous.is_none() {
                 return Err("Discovery is active. Use Cancel in Test Explorer to stop it.");
             }
             if pending.cancel.is_none() {
@@ -118,6 +118,8 @@ impl RunCommand {
 impl Explorer {
     pub(super) fn submit(&mut self, state: &mut VsrAppState, ctx: &Context, action: Action) {
         if self.provider == Provider::Extension {
+            // Explicit discovery, coverage and reruns revoke the on-save plan.
+            self.stop_continuous();
             adapter::start(self, state, action);
         } else {
             self.start(state, ctx, action);

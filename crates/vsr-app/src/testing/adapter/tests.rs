@@ -39,6 +39,42 @@ fn entry(file: &Path) -> Value {
 }
 
 #[test]
+fn adapter_manual_save_requires_a_fresh_complete_catalog_with_stable_identity() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let root = dir.path().canonicalize()?;
+    let file = root.join("examples.txt");
+    fs::write(&file, "first\nsecond\nthird")?;
+    let selected = entry(&file);
+    let mut sibling = selected.clone();
+    sibling["ids"][0] = json!("sibling");
+    let initial = validate(review(&root), json!({"generation":2,"items":[selected,sibling]}))?;
+    let same = |generation: u32, rows: Value| -> Result<bool> {
+        let next = validate(review(&root), json!({"generation":generation, "items":rows}))?;
+        Ok(on_save::same_catalog(
+            initial.adapter_index.as_ref().unwrap(),
+            &initial.tests,
+            next.adapter_index.as_ref().unwrap(),
+            &next.tests,
+        ))
+    };
+    fs::write(&file, "edited\nsecond\nthird")?;
+    assert!(same(3, json!([sibling, selected]))?);
+    assert!(!same(2, json!([selected, sibling]))?);
+    assert!(!same(3, json!([selected]))?);
+    for (field, value) in [
+        ("/ids/0", json!("changed")),
+        ("/labels/0", json!("changed")),
+        ("/source/line", json!(1)),
+        ("/profiles", json!([2])),
+    ] {
+        let mut changed = sibling.clone();
+        *changed.pointer_mut(field).unwrap() = value;
+        assert!(!same(3, json!([selected, changed]))?, "{field}");
+    }
+    Ok(())
+}
+
+#[test]
 fn tagged_only_profiles_bind_to_serials_and_complete_test_paths() -> Result<()> {
     let temp = tempfile::tempdir()?;
     let root = temp.path().canonicalize()?;

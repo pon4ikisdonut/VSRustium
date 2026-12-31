@@ -234,6 +234,7 @@ impl Run {
         let (kind, selected) = match action {
             Action::Discover => return None,
             Action::All => ("Run All", None),
+            Action::Selected(ids) if report.on_save => ("Run on Save", Some(ids)),
             Action::Selected(ids) => ("Run Selected", Some(ids)),
             Action::File(plan) if plan.node_catalog.is_some() => {
                 let kind = if report.on_save { "Run on Save" } else { "Run Selected" };

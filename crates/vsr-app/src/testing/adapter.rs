@@ -1,5 +1,6 @@
 //! An explicit provider, independent from every local or container runner.
 //! No watch event, activation event or paint can ask it to discover or run.
+pub(super) mod on_save;
 mod profiles;
 mod progress;
 pub(super) use progress::Live;
@@ -249,7 +250,11 @@ fn submit(
     };
     let mut input = json!({"action":"discover"});
     let mut live = None;
-    if !matches!(action, Action::Discover) {
+    if matches!(action, Action::Discover) {
+        if let Some(session) = &model.continuous {
+            input = session.adapter_refresh().context("Review the adapter selection again.")?;
+        }
+    } else {
         let mut ids = match &action {
             Action::All => model.tests.keys().cloned().collect(),
             Action::Selected(ids) => ids.clone(),

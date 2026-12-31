@@ -481,6 +481,13 @@ impl Explorer {
             report.on_save = self.continuous.is_some();
         }
         if !matches!(result, Err(oneshot::error::TryRecvError::Empty)) {
+            if self.provider == Provider::Extension
+                && matches!(pending.action, Action::Discover)
+                && self.continuous.is_some()
+            {
+                self.finish_adapter_refresh(state, &pending, result.ok());
+                return;
+            }
             self.finish_continuous(&pending, result.as_ref().ok());
         }
         match result {

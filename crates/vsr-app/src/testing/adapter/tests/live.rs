@@ -1,6 +1,7 @@
 //! Exercise real CommonJS activation and Test Explorer's 232-point sidebar.
 //! All workspaces, packages and profile files live under the temporary root.
 use super::*;
+mod on_save;
 use crate::testing::{
     coverage, poll,
     tests::{click, frame},
@@ -428,6 +429,7 @@ fn extension_tests_refresh_exact_ids_run_groups_failures_and_show_line_coverage(
     let id = live.stored.lock().unwrap().tree.selected_test().unwrap().clone();
     let plan = coverage::Selection::capture(&live.stored.lock().unwrap(), &live.state)
         .map_err(anyhow::Error::msg)?;
+    fs::write(live.root.join(format!("{FILE}.vary")), "")?;
     live.click("Discover");
     live.wait();
     {

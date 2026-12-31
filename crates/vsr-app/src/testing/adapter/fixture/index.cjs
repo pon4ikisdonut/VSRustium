@@ -53,10 +53,12 @@ exports.activate = ({subscriptions}) => {
     if (mode === 'cancelRefresh') return pause(token);
     if (mode === 'stale') mode = undefined;
     assert.equal(rows().length, 5);
+    ++refreshes;
     const first = controller.createTestItem('a/b', 'Arithmetic', uri);
     first.tags = [new v.TestTag('math')];
     first.children.replace([
-      test('x', 'Pass ' + ++refreshes, 1), test('y', 'Fail', 2), test('z', 'Skip', 3)
+      test('x', 'Pass ' + (flag('vary') ? refreshes : 1), 1),
+      test('y', 'Fail', 2), test('z', 'Skip', 3)
     ]);
     const other = controller.createTestItem('a', 'Again', uri);
     other.canResolveChildren = true;

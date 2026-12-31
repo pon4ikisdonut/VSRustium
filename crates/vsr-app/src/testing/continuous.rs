@@ -3,6 +3,7 @@
 mod node;
 
 use super::{
+    adapter::{self, on_save},
     coverage, current, debug, Action, Explorer, NotificationLevel, Overlay, Pending, Provider,
     Report, VsrAppState,
 };
@@ -71,6 +72,7 @@ pub(super) struct Session {
     snapshot: FileSnapshot,
     plan: Arc<current::Plan>,
     node_check: Option<node::Check>,
+    adapter: Option<on_save::Pin>,
 }
 
 impl Session {
@@ -85,9 +87,16 @@ impl Session {
         if !local(&model.root) {
             return Err("Open a local test file.".into());
         }
-        let mut plan = current::Plan::capture(model, state)?;
+        let (adapter, mut plan) = if model.provider == Provider::Extension {
+            let (pin, plan) = on_save::Pin::capture(model, state)?;
+            (Some(pin), plan)
+        } else {
+            (None, current::Plan::capture(model, state)?)
+        };
         plan.verify().map_err(|e| e.to_string())?;
-        let node_check = if model.provider == Provider::Node {
+        let node_check = if adapter.is_some() {
+            None
+        } else if model.provider == Provider::Node {
             node::capture(model, state, &mut plan)?;
             Some(node::Check::start(state, &model.root))
         } else {
@@ -102,6 +111,7 @@ impl Session {
             snapshot: *state.file_snapshots.get(&plan.path).ok_or(CHANGED)?,
             plan: Arc::new(plan),
             node_check,
+            adapter,
         };
         if !session.current(model, state) {
             return Err("Finish other operations and open Testing in the sidebar.".into());
@@ -162,7 +172,9 @@ impl Session {
             && !model.history.visible()
             && model.tree.selected_row() == self.selected
             && model.tree.filter.is_empty()
-            && (selection.provider != Provider::Node || model.tree.selected_ids() == selection.ids)
+            && (!matches!(selection.provider, Provider::Node | Provider::Extension)
+                || model.tree.selected_ids() == selection.ids)
+            && self.adapter.as_ref().is_none_or(|pin| pin.current(model, state))
             && state.sidebar_visible
             && state.active_view == ActivityView::Testing
             && state.overlay != Overlay::Testing
@@ -180,6 +192,8 @@ impl Session {
                 doc.id == plan.doc
                     && if selection.provider == Provider::Node {
                         node::language(&selection.root, &plan.path) == Some(doc.language)
+                    } else if selection.provider == Provider::Extension {
+                        self.adapter.is_some()
                     } else {
                         doc.language == LanguageId::Python
                     }
@@ -195,6 +209,19 @@ impl Session {
     fn matches(&self, other: &Self) -> bool {
         let a = &self.plan;
         let b = &other.plan;
+        if let Some(pin) = &self.adapter {
+            return other.adapter.as_ref().is_some_and(|new| pin.matches(new))
+                && a.doc == b.doc
+                && a.version == b.version
+                && a.path == b.path
+                && self.tab == other.tab
+                && self.snapshot == other.snapshot
+                && self.paths == other.paths
+                && self.selected == other.selected
+                && a.selection.root == b.selection.root
+                && a.revision == b.revision
+                && a.selection.ids == b.selection.ids;
+        }
         // Node's second digest is compared on completion, before enabling.
         a.interpreter.is_some()
             && (a.interpreter == b.interpreter
@@ -211,6 +238,18 @@ impl Session {
         self.enabled
             && self.plan.path.strip_prefix(&self.plan.selection.root).ok() == Some(relative)
             && *cached.get_or_insert_with(|| self.plan.verify().is_ok())
+    }
+
+    pub(super) fn adapter_source(&self, relative: &Path) -> bool {
+        self.adapter.is_some()
+            && self.plan.path.strip_prefix(&self.plan.selection.root).ok() == Some(relative)
+    }
+
+    pub(super) fn adapter_refresh(&self) -> Option<serde_json::Value> {
+        if !self.enabled {
+            return None;
+        }
+        self.adapter.as_ref()?.refresh(&self.plan)
     }
 }
 
@@ -234,6 +273,39 @@ impl Explorer {
         }
     }
 
+    // Keep a separate cancellation point after extension discovery: even a
+    // reply already queued when the user changes selection cannot start Run.
+    pub(super) fn finish_adapter_refresh(
+        &mut self,
+        state: &mut VsrAppState,
+        pending: &Pending,
+        report: Option<Report>,
+    ) {
+        let Some(mut run) = self.continuous.take() else { return };
+        self.last = None;
+        if !pending.changed
+            && pending.cancel.is_some()
+            && run
+                .adapter
+                .as_mut()
+                .zip(report)
+                .is_some_and(|(pin, reply)| pin.accept(self, &run.plan, reply))
+        {
+            super::publish_diagnostics(state, &self.tests);
+            if run.current(self, state) {
+                adapter::start(self, state, Action::Selected(run.plan.selection.ids.clone()));
+                if self.pending.is_some() {
+                    self.continuous = Some(run);
+                    self.status = "Running on save…";
+                    return;
+                }
+            }
+        }
+        self.adapter.index = None;
+        self.auto.invalidate();
+        self.status = "Adapter changed or refresh failed. Discover and review again.";
+    }
+
     pub(super) fn finish_continuous(&mut self, pending: &Pending, report: Option<&Report>) {
         let Some(run) = &self.continuous else { return };
         if pending.changed
@@ -241,11 +313,21 @@ impl Explorer {
             || !report.is_some_and(|r| {
                 matches!(r.status, "Finished" | "Failed")
                     && !r.incomplete
-                    && r.tests.keys().eq(run.plan.selection.ids.iter())
+                    && if run.adapter.is_some() {
+                        r.tests.len() == run.plan.selection.ids.len()
+                            && run.plan.selection.ids.iter().all(|id| {
+                                r.tests.get(id).is_some_and(|c| c.status != super::Status::Missing)
+                            })
+                    } else {
+                        r.tests.keys().eq(run.plan.selection.ids.iter())
+                    }
             })
         {
             self.continuous = None;
             self.auto.invalidate();
+            return;
+        }
+        if run.adapter.is_some() {
             return;
         }
         if run.plan.node_catalog.is_some() {
@@ -266,7 +348,7 @@ impl Explorer {
 
     fn saved(
         &mut self,
-        state: &VsrAppState,
+        state: &mut VsrAppState,
         ctx: &Context,
         dirty: bool,
     ) -> Result<(), &'static str> {
@@ -306,6 +388,14 @@ impl Explorer {
         if !run.current(self, state) {
             return Err(CHANGED);
         }
+        if changed && run.adapter.is_some() {
+            run.plan.verify().map_err(|_| CHANGED)?;
+            self.continuous = Some(run);
+            adapter::start(self, state, Action::Discover);
+            self.pending.as_ref().ok_or(CHANGED)?;
+            self.status = "Checking adapter tests…";
+            return Ok(());
+        }
         if changed {
             self.start(state, ctx, Action::File(run.plan.clone()));
             self.pending.as_ref().ok_or(CHANGED)?;
@@ -343,12 +433,14 @@ pub(crate) fn manual_save(state: &mut VsrAppState, ctx: &Context, tab: u64) {
 
 pub(super) fn show(ui: &mut Ui, state: &mut VsrAppState, model: &mut Explorer) -> bool {
     let Some(run) = &model.continuous else {
-        if (model.provider.uses_python() || model.provider == Provider::Node)
+        if model.provider != Provider::Rust
             && !model.in_container
             && state.overlay == Overlay::None
             && state.active_view == ActivityView::Testing
             && state.active_doc().is_some_and(|doc| {
-                if model.provider == Provider::Node {
+                if model.provider == Provider::Extension {
+                    doc.path.is_some()
+                } else if model.provider == Provider::Node {
                     doc.path
                         .as_ref()
                         .is_some_and(|path| node::language(&model.root, path) == Some(doc.language))
@@ -357,11 +449,15 @@ pub(super) fn show(ui: &mut Ui, state: &mut VsrAppState, model: &mut Explorer) -
                 }
             })
         {
-            let ready = current::eligible(model, state).and_then(|()| node::eligible(model, state));
+            let ready = if model.provider == Provider::Extension {
+                on_save::eligible(model, state)
+            } else {
+                current::eligible(model, state).and_then(|()| node::eligible(model, state))
+            };
             if ui
                 .add_enabled(ready.is_ok(), egui::Button::new("Continuous Run…"))
                 .on_disabled_hover_text(ready.err().unwrap_or_default())
-                .on_hover_text(if model.provider == Provider::Node {
+                .on_hover_text(if matches!(model.provider, Provider::Node | Provider::Extension) {
                     "Review the selected test or group for runs after manual Save"
                 } else {
                     "Review this file's tests for automatic runs after manual Save"
@@ -412,20 +508,29 @@ pub(super) fn show(ui: &mut Ui, state: &mut VsrAppState, model: &mut Explorer) -
         }
         return true;
     }
-    ui.label("Each manual Save of changes to this file will run the listed tests. Imports, fixtures and hooks can execute project code.");
-    ui.label("This window only. Keep this editor and Testing sidebar active. Auto Save never starts a run. Changing IDs or lines requires Discover again.");
+    if run.adapter.is_none() {
+        ui.label("Each manual Save of changes to this file will run the listed tests. Imports, fixtures and hooks can execute project code.");
+        ui.label("This window only. Keep this editor and Testing sidebar active. Auto Save never starts a run. Changing IDs or lines requires Discover again.");
+    }
     ui.label(model.provider.label());
-    let interpreter = plan.interpreter.as_ref().unwrap();
-    if plan.node_catalog.is_some() {
-        ui.label(format!("Node.js: {}", text(&interpreter.program)));
-        ui.label(format!("Target: {}", text(&interpreter.target.to_string_lossy())));
-        ui.weak("Only the selected tests are filtered. The entire module loads. Adding, removing or moving tests anywhere in this file stops Continuous Run.");
-    } else {
-        ui.label(format!("Python: {}", text(&interpreter.program)));
+    if let Some(pin) = &run.adapter {
+        pin.show(ui);
+    } else if let Some(interpreter) = &plan.interpreter {
+        if plan.node_catalog.is_some() {
+            ui.label(format!("Node.js: {}", text(&interpreter.program)));
+            ui.label(format!("Target: {}", text(&interpreter.target.to_string_lossy())));
+            ui.weak("Only the selected tests are filtered. The entire module loads. Adding, removing or moving tests anywhere in this file stops Continuous Run.");
+        } else {
+            ui.label(format!("Python: {}", text(&interpreter.program)));
+        }
     }
     ui.label(format!("Folder: {}", text(&model.root.to_string_lossy())));
     ui.label(format!("File: {}", text(&plan.path.to_string_lossy())));
-    let kind = if plan.node_catalog.is_some() { "Selected" } else { "Discovered" };
+    let kind = if plan.node_catalog.is_some() || run.adapter.is_some() {
+        "Selected"
+    } else {
+        "Discovered"
+    };
     ui.strong(format!("{kind} tests ({})", plan.selection.ids.len()));
     egui::ScrollArea::vertical().id_salt("continuous-tests").max_height(136.).show(ui, |ui| {
         for (name, (_, line)) in &plan.selection.locations {
@@ -433,6 +538,9 @@ pub(super) fn show(ui: &mut Ui, state: &mut VsrAppState, model: &mut Explorer) -
         }
         if let Some(node) = &plan.selection.node {
             node::show(ui, node);
+        }
+        if run.adapter.is_some() {
+            on_save::show_ids(ui, model, plan);
         }
     });
     ui.horizontal_wrapped(|ui| {

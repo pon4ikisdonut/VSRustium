@@ -95,6 +95,10 @@ pub(crate) fn busy(state: &VsrAppState) -> bool {
     state.host.busy()
 }
 
+pub(crate) fn source(state: &VsrAppState) -> Option<&std::path::Path> {
+    state.host.source.as_deref()
+}
+
 pub(crate) fn reload_candidate(state: &VsrAppState) -> Option<&std::path::Path> {
     let host = &state.host;
     if host.test_folder.is_none()
