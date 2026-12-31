@@ -135,7 +135,7 @@ fn rows(state: &mut VsrAppState, ui: &mut Ui) {
     }
     let p = &state.palette;
     let height = if page.rows.iter().any(|row| !row.description.is_empty()) { 38. } else { 24. };
-    let mut toggle = None;
+    let mut interaction = None;
     let mut action = None;
     ui.spacing_mut().item_spacing.y = 0.;
     ScrollArea::vertical().id_salt(("tree", page.serial)).show_rows(
@@ -171,13 +171,36 @@ fn rows(state: &mut VsrAppState, ui: &mut Ui) {
                         );
                     }
                 }
-                let sense = if row.state == 0 { Sense::hover() } else { Sense::click() };
-                let response = ui.interact(area, id, sense);
-                if response.hovered() && row.state != 0 {
+                let selected = page.selection == Some(index);
+                let fg = if selected { p.list_active_selection_fg } else { p.side_bar_fg };
+                let indent = (row.depth as f32 * 10.).min((area.width() - 68.).max(0.));
+                let mut body = area;
+                let mut hovered = false;
+                if page.selectable && row.state != 0 {
+                    let mut arrow = area;
+                    arrow.max.x = area.left() + indent + 16.;
+                    body.min.x = arrow.right();
+                    let toggle = ui.interact(arrow, id.with("toggle"), Sense::click());
+                    hovered = toggle.hovered();
+                    if toggle.clicked() {
+                        interaction = Some(RowAction::Toggle(index));
+                    }
+                    toggle.on_hover_text(if row.state == 2 { "Collapse" } else { "Expand" });
+                }
+                let clickable = page.selectable || row.state != 0;
+                let sense = if clickable { Sense::click() } else { Sense::hover() };
+                let response = ui.interact(body, id, sense);
+                if selected {
+                    ui.painter().rect_filled(area, 2, p.list_active_selection_bg);
+                } else if hovered || (response.hovered() && clickable) {
                     ui.painter().rect_filled(area, 2, p.list_hover_bg);
                 }
-                if row.state != 0 && response.clicked() {
-                    toggle = Some(index);
+                if response.clicked() && !selected {
+                    interaction = Some(if page.selectable {
+                        RowAction::Select(index)
+                    } else {
+                        RowAction::Toggle(index)
+                    });
                 }
                 response.on_hover_ui(|ui| {
                     ui.label(&row.label);
@@ -188,14 +211,14 @@ fn rows(state: &mut VsrAppState, ui: &mut Ui) {
                         ui.label(&row.tooltip);
                     }
                 });
-                area.min.x += (row.depth as f32 * 10.).min((area.width() - 68.).max(0.));
+                area.min.x += indent;
                 if row.state != 0 {
                     crate::ui::icons::draw_chevron(
                         ui.painter(),
                         pos2(area.left() + 7., area.center().y),
                         14.,
                         row.state == 2,
-                        p.side_bar_fg,
+                        fg,
                     );
                 }
                 area.min.x += 16.;
@@ -207,19 +230,20 @@ fn rows(state: &mut VsrAppState, ui: &mut Ui) {
                 );
                 labels.set_clip_rect(ui.clip_rect().intersect(area));
                 labels.add_space(if row.description.is_empty() { (height - 17.) / 2. } else { 2. });
-                labels.add(Label::new(&row.label).truncate().selectable(false));
+                labels.add(
+                    Label::new(RichText::new(&row.label).color(fg)).truncate().selectable(false),
+                );
                 if !row.description.is_empty() {
-                    labels.add(
-                        Label::new(RichText::new(&row.description).weak().size(11.))
-                            .truncate()
-                            .selectable(false),
-                    );
+                    let description = RichText::new(&row.description).size(11.);
+                    let description =
+                        if selected { description.color(fg) } else { description.weak() };
+                    labels.add(Label::new(description).truncate().selectable(false));
                 }
             }
         },
     );
-    let result = if let Some(index) = toggle {
-        read(state, Some(index))
+    let result = if let Some(interaction) = interaction {
+        read(state, Some(interaction))
     } else if let Some(index) = action {
         actions::prepare(state, index)
     } else {

@@ -39,11 +39,19 @@ function installTrees(api) {
     }, 80);
     timer.unref();
   }
-  api.window.registerTreeDataProvider = (id, provider) => {
+  api.window.registerTreeDataProvider = (id, provider) => register(id, provider);
+  api.window.createTreeView = (id, options) => {
+    if (options?.canSelectMany || options?.showCollapseAll || options?.dragAndDropController ||
+        options?.manageCheckboxStateManually)
+      throw Error('Only basic single-selection tree views are supported');
+    return register(id, options?.treeDataProvider,
+      {selection:channel(), expand:channel(), collapse:channel()});
+  };
+  function register(id, provider, events) {
     if (!valid(id) || providers.has(id) || providers.size >= 12 ||
         typeof provider?.getChildren !== 'function' || typeof provider.getTreeItem !== 'function')
       throw Error('Invalid, duplicate or excess tree provider');
-    const view = {id, provider, serial:++version, revision:version, generation:0,
+    const view = {id, provider, events, serial:++version, revision:version, generation:0,
       rows:[], expanded:new Map()};
     const subscription = provider.onDidChangeTreeData?.(() => {
       if (providers.get(id) !== view) return;
@@ -53,17 +61,37 @@ function installTrees(api) {
     });
     providers.set(id, view);
     notifyChange();
-    return new Disposable(() => {
+    const registration = new Disposable(() => {
       if (providers.get(id) !== view) return;
       providers.delete(id);
       if (visible === view) visible = undefined;
       ++version;
       view.rows = [];
+      view.chosen = undefined;
       view.expanded.clear();
+      if (events) for (const event of Object.values(events)) event.clear();
       notifyChange();
       subscription?.dispose();
     });
-  };
+    if (!events) return registration;
+    return {
+      get selection() { return selection(view); },
+      onDidChangeSelection:events.selection.subscribe,
+      onDidExpandElement:events.expand.subscribe,
+      onDidCollapseElement:events.collapse.subscribe,
+      dispose:() => registration.dispose()
+    };
+  }
+  function selection(view) {
+    return Object.freeze(view.chosen ? [view.chosen.element] : []);
+  }
+  function choose(view, row) {
+    if (!view.events) return;
+    const changed = view.chosen?.key !== row?.key;
+    // Keep only the selected element across invalidation, never its command or arguments.
+    view.chosen = row && {key:row.key, element:row.element};
+    if (changed) view.events.selection.fire({selection:selection(view)});
+  }
   function current(input) {
     const view = providers.get(input.id);
     if (!view || view.serial !== input.serial || view.revision !== input.revision)
@@ -104,7 +132,11 @@ function installTrees(api) {
     // Only one tree is visible. Retain expansion keys, not a second set
     // of extension objects and opaque command arguments when switching.
     if (input.action === 'refresh' && visible !== view) {
-      if (visible) visible.rows = [];
+      if (visible) {
+        visible.rows = [];
+        choose(visible, undefined);
+        current(input);
+      }
       visible = view;
     }
     let rows = [], budget = 1024 * 1024;
@@ -132,6 +164,7 @@ function installTrees(api) {
           if (typeof item.id !== 'string' || !item.id || Buffer.byteLength(item.id) > 512)
             throw Error('Invalid tree item ID');
           row.key = 'id:' + JSON.stringify(item.id);
+          row.stable = true;
         } else {
           row.key = (parent?.key || '') + '/' + JSON.stringify([index, data.label]);
         }
@@ -145,6 +178,10 @@ function installTrees(api) {
     }
     if (input.action === 'refresh') {
       await visit();
+    } else if (input.action === 'select') {
+      if (!view.events) throw Error('This tree does not support selection');
+      selected(input);
+      rows = view.rows;
     } else if (input.action === 'toggle') {
       const before = selected(input);
       if (!before.data.state) throw Error('This item has no children');
@@ -163,8 +200,25 @@ function installTrees(api) {
     current(input);
     view.rows = rows;
     view.expanded = new Map(rows.filter(r => r.data.state).map(r => [r.key, r.data.state === 2]));
+    let selection;
+    if (view.events) {
+      // An index and a label alone cannot identify a replacement element.
+      const old = view.chosen;
+      if (input.action === 'select') selection = input.index;
+      else if (old) {
+        const index = rows.findIndex(r => r.key === old.key && (r.stable || r.element === old.element));
+        if (index >= 0) selection = index;
+      }
+      choose(view, selection === undefined ? undefined : rows[selection]);
+      if (input.action === 'toggle') {
+        const row = rows[input.index];
+        const event = row.data.state === 2 ? view.events.expand : view.events.collapse;
+        event.fire({element:row.element});
+      }
+      current(input); // Listeners may synchronously invalidate or dispose the provider.
+    }
     return {serial:view.serial, revision:view.revision, generation:++view.generation,
-      rows:rows.map(row => row.data)};
+      selectable:!!view.events, selection, rows:rows.map(row => row.data)};
   }
   return {
     catalog, read,

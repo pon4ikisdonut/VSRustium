@@ -33,6 +33,9 @@ pub(super) struct Page {
     serial: u64,
     revision: u64,
     generation: u64,
+    #[serde(default)]
+    selectable: bool,
+    selection: Option<usize>,
     rows: Vec<Row>,
 }
 
@@ -76,6 +79,10 @@ impl Page {
             "Tree snapshot changed. Refresh the view."
         );
         ensure!(self.rows.len() <= 1024, "Tree exceeds 1024 rows");
+        ensure!(
+            self.selection.is_none_or(|i| self.selectable && i < self.rows.len()),
+            "Invalid tree selection"
+        );
         let mut allowed = 0;
         let mut bytes = 0;
         for item in &self.rows {
@@ -224,18 +231,35 @@ fn check(state: &VsrAppState) -> Result<()> {
     Ok(())
 }
 
+enum RowAction {
+    Select(usize),
+    Toggle(usize),
+}
+
 /// A tree read intentionally carries neither editor content nor edit authority.
-fn read(state: &mut VsrAppState, toggle: Option<usize>) -> Result<()> {
+fn read(state: &mut VsrAppState, action: Option<RowAction>) -> Result<()> {
     check(state)?;
     let views = &state.host.trees;
     let provider = views.current().context("Choose a view first.")?;
     let request = Request { serial: provider.serial, revision: provider.revision };
     let mut data = json!({"id":provider.id, "serial":provider.serial, "revision":provider.revision,
         "action":"refresh"});
-    if let Some(index) = toggle {
+    if let Some(action) = action {
         let page = views.page.as_ref().context("Tree changed")?;
-        ensure!(page.rows.get(index).is_some_and(|r| r.state != 0), "Expected a tree branch");
-        data["action"] = Value::String("toggle".into());
+        let (operation, index) = match action {
+            RowAction::Toggle(index) => {
+                ensure!(
+                    page.rows.get(index).is_some_and(|r| r.state != 0),
+                    "Expected a tree branch"
+                );
+                ("toggle", index)
+            }
+            RowAction::Select(index) => {
+                ensure!(page.selectable && index < page.rows.len(), "Invalid tree selection");
+                ("select", index)
+            }
+        };
+        data["action"] = Value::String(operation.into());
         data["generation"] = json!(page.generation);
         data["index"] = json!(index);
     }

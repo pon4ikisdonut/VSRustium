@@ -60,16 +60,56 @@ exports.activate = ({subscriptions}) => {
     for (let i = 0; i < 50; ++i) event.fire();
   }, 30));
   command('dispose', () => registration.dispose());
-  command('extra', () => subscriptions.push(v.window.registerTreeDataProvider('fixture.extra', {
-    getChildren:parent => parent ? [leaf] : [group],
-    getTreeItem(element) {
-      if (element === group)
-        return new v.TreeItem({label:'Secondary'}, v.TreeItemCollapsibleState.Expanded);
-      const item = new v.TreeItem(v.Uri.joinPath(v.workspace.workspaceFolders[0].uri, 'entry.js'));
-      item.description = true;
-      return item;
-    }
-  })));
+  let extra;
+  command('extra', () => {
+    let child, changes = 0;
+    const treeDataProvider = {
+      onDidChangeTreeData:event.event,
+      getChildren(parent) {
+        if (!parent) return [group];
+        if (view.selection.length && view.selection[0] !== group)
+          assert.equal(view.selection[0], child);
+        child = {self:leaf}; // A fresh object with a stable item ID on each refresh.
+        return [child];
+      },
+      getTreeItem(element) {
+        if (element === group)
+          return new v.TreeItem({label:'Secondary'}, v.TreeItemCollapsibleState.Expanded);
+        const item = new v.TreeItem(v.Uri.joinPath(v.workspace.workspaceFolders[0].uri, 'entry.js'));
+        item.id = 'entry';
+        item.description = true;
+        item.command = {command:'fixture.apply', title:'Insert a prefix', arguments:[leaf]};
+        return item;
+      }
+    };
+    assert.throws(() => v.window.createTreeView('fixture.extra', {treeDataProvider, canSelectMany:true}));
+    const view = extra = v.window.createTreeView('fixture.extra', {treeDataProvider});
+    assert.deepEqual(view.selection, []);
+    assert.throws(() => v.window.registerTreeDataProvider('fixture.extra', treeDataProvider));
+    const removed = view.onDidChangeSelection(() => assert.fail('disposed listener'));
+    removed.dispose();
+    view.onDidChangeSelection(({selection}) => {
+      assert.equal(v.window.activeTextEditor, undefined);
+      assert.equal(view.selection[0], selection[0]);
+      const name = !selection.length ? 'none' : selection[0] === group ? 'Secondary' : 'entry.js';
+      if (name === 'entry.js') assert.equal(selection[0], child);
+      v.window.showInformationMessage('Selection ' + ++changes + ': ' + name);
+    });
+    for (const [listen, name] of [[view.onDidExpandElement, 'Expanded'], [view.onDidCollapseElement, 'Collapsed']])
+      listen(({element}) => {
+        assert.equal(v.window.activeTextEditor, undefined);
+        assert.equal(element, group);
+        assert.ok(!view.selection.length || view.selection[0] === group);
+        v.window.showInformationMessage(name);
+      });
+    subscriptions.push(view);
+  });
+  command('disposeExtra', () => {
+    if (!extra) return;
+    extra.dispose();
+    extra.dispose();
+    assert.deepEqual(extra.selection, []);
+  });
   for (const name of ['cycle', 'limit', 'duplicate', 'changing', 'reset'])
     command(name, () => { mode = name; event.fire(); });
 };

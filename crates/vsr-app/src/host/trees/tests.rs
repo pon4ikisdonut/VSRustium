@@ -63,6 +63,19 @@ fn stale_or_replaced_views_invalidate_the_selection_and_reject_late_replies() ->
 }
 
 #[test]
+fn tree_selection_must_belong_to_a_selectable_visible_page() -> Result<()> {
+    let request = Request { serial: 1, revision: 1 };
+    let mut page = snapshot();
+    page.selection = Some(1);
+    assert!(page.validate(&request).is_err());
+    page.selectable = true;
+    page.validate(&request)?;
+    page.selection = Some(page.rows.len());
+    assert!(page.validate(&request).is_err());
+    Ok(())
+}
+
+#[test]
 fn tree_input_rejects_overflow_invalid_nesting_and_untrusted_action_fields() -> Result<()> {
     let request = Request { serial: 1, revision: 1 };
     let validate = |page: &Page| page.validate(&request);
@@ -133,10 +146,10 @@ fn press(ctx: &Context, state: &mut VsrAppState, pos: Pos2) {
     }
 }
 
-fn click(ctx: &Context, state: &mut VsrAppState, label: &str) {
+fn label_rect(ctx: &Context, state: &mut VsrAppState, label: &str) -> egui::Rect {
     frame(ctx, state, vec![]);
     let output = frame(ctx, state, vec![]);
-    let pos = output
+    output
         .shapes
         .iter()
         .find_map(|shape| match &shape.shape {
@@ -146,11 +159,15 @@ fn click(ctx: &Context, state: &mut VsrAppState, label: &str) {
                     shape.clip_rect.contains(rect.center()) && rect.right() <= 245.,
                     "clipped tree control {label} at {rect:?}"
                 );
-                Some(rect.center())
+                Some(rect)
             }
             _ => None,
         })
-        .unwrap_or_else(|| panic!("missing tree control {label}"));
+        .unwrap_or_else(|| panic!("missing tree control {label}"))
+}
+
+fn click(ctx: &Context, state: &mut VsrAppState, label: &str) {
+    let pos = label_rect(ctx, state, label).center();
     press(ctx, state, pos);
 }
 
@@ -216,7 +233,7 @@ fn the_same_extension_in_a_new_process_cannot_reuse_its_previous_selection_or_co
     views.select(Some(first));
     read(&mut state, None)?;
     wait(&mut state, &ctx);
-    read(&mut state, Some(0))?;
+    read(&mut state, Some(RowAction::Toggle(0)))?;
     wait(&mut state, &ctx);
     state.host.trees.select(Some(second));
     assert!(actions::prepare(&mut state, 1).is_err());
@@ -238,10 +255,71 @@ fn the_same_extension_in_a_new_process_cannot_reuse_its_previous_selection_or_co
     read(&mut state, None)?;
     wait(&mut state, &ctx);
     assert_eq!(rows(&state).len(), 1);
-    read(&mut state, Some(0))?;
+    read(&mut state, Some(RowAction::Toggle(0)))?;
     state.workspace_root = None;
     host::poll(&mut state, &ctx);
     assert!(state.host.process.is_none() && state.host.trees.count() == 0);
+    Ok(())
+}
+
+#[test]
+fn create_tree_view_selects_without_running_commands_and_reports_disclosure() -> Result<()> {
+    if std::env::var("VSRUSTIUM_TEST_NODE").as_deref() != Ok("1") {
+        return Ok(());
+    }
+    let dir = tempfile::tempdir()?;
+    let ctx = Context::default();
+    crate::fonts::install_fonts(&ctx, None);
+    let mut state = fixture(&dir, &ctx)?;
+    state.active_view = ActivityView::ExtensionViews;
+    state.sidebar_visible = true;
+    host::execute(&mut state, "fixture.extra");
+    wait(&mut state, &ctx);
+    let serial = state.host.trees.catalog.items[1].serial;
+    state.host.trees.select(Some(serial));
+    tick_until(&ctx, &mut state, |v| v.page.is_some());
+    let selection = |s: &VsrAppState| s.host.trees.page.as_ref().unwrap().selection;
+    assert_eq!(selection(&state), None);
+    assert!(read(&mut state, Some(RowAction::Select(2))).is_err());
+    click(&ctx, &mut state, "Secondary");
+    wait(&mut state, &ctx);
+    assert_eq!(state.status_toast.as_ref().unwrap().message, "Selection 1: Secondary");
+    assert_eq!(selection(&state), Some(0));
+    assert_eq!(rows(&state).len(), 2);
+    click(&ctx, &mut state, "Secondary");
+    assert!(state.host.pending.is_none());
+    click(&ctx, &mut state, "entry.js");
+    wait(&mut state, &ctx);
+    assert_eq!(state.status_toast.as_ref().unwrap().message, "Selection 2: entry.js");
+    for _ in 0..2 {
+        click(&ctx, &mut state, "Refresh");
+        wait(&mut state, &ctx);
+        assert_eq!(selection(&state), Some(1));
+    }
+    for (count, event) in [(1, "Collapsed"), (2, "Expanded")] {
+        let label = label_rect(&ctx, &mut state, "Secondary");
+        press(&ctx, &mut state, label.left_center() - egui::vec2(9., 0.));
+        wait(&mut state, &ctx);
+        assert_eq!(state.status_toast.as_ref().unwrap().message, event);
+        assert_eq!(selection(&state), None);
+        assert_eq!(rows(&state).len(), count);
+    }
+    click(&ctx, &mut state, "entry.js");
+    wait(&mut state, &ctx);
+    assert_eq!(state.status_toast.as_ref().unwrap().message, "Selection 4: entry.js");
+    assert!(state.host.trees.review.is_none() && state.host.output.entries()[0].lines.is_empty());
+    click(&ctx, &mut state, "Run…");
+    assert!(state.host.trees.review.is_some() && state.host.pending.is_none());
+    assert_eq!(state.active_doc().unwrap().buffer.text(), "🚀\u{2028}\u{2029}");
+    click(&ctx, &mut state, "Run Command");
+    wait(&mut state, &ctx);
+    tick_until(&ctx, &mut state, |v| v.page.is_some());
+    assert_eq!(state.active_doc().unwrap().buffer.text(), "ok 🚀\u{2028}\u{2029}");
+    assert_eq!(selection(&state), Some(1));
+    host::execute(&mut state, "fixture.disposeExtra");
+    wait(&mut state, &ctx);
+    assert!(state.host.trees.page.is_none() && state.host.trees.current().is_none());
+    assert_eq!(state.host.trees.count(), 1);
     Ok(())
 }
 
@@ -263,6 +341,7 @@ fn approved_node_view_in_a_narrow_sidebar_requires_review_and_handles_idle_event
     wait(&mut state, &ctx);
     assert_eq!(rows(&state).len(), 1);
     assert_eq!(rows(&state)[0].description, "Version 0 / 1");
+    assert!(read(&mut state, Some(RowAction::Select(0))).is_err());
     click(&ctx, &mut state, "Group");
     wait(&mut state, &ctx);
     assert_eq!(rows(&state)[1].description, "Node 👋");
