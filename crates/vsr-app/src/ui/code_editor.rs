@@ -285,9 +285,13 @@ pub fn show(state: &mut VsrAppState, ui: &mut Ui, tab_idx: usize, is_primary: bo
         if is_primary { crate::testing::Gutter::lookup(state, doc, &ctx) } else { (0., None) };
     let test_left = editor_rect.left() + 27.;
     let test_right = test_left + test_width - 4.;
+    // Keep room for diagnostics and the folding controls while aligning the
+    // first text column with the inset tab strip and breadcrumbs.
+    let inset = crate::app::surface::inset(state, &ctx);
+    let base = if inset { 41.0 } else { 44.0 };
     let gutter_w = match line_numbers_mode {
         LineNumbers::Off => 40.0,
-        _ => (44.0 + digits as f32 * char_width).round(),
+        _ => (base + digits as f32 * char_width).round(),
     } + test_width;
     let wrap_cols = if matches!(resource.editor_word_wrap, WordWrap::Off) {
         usize::MAX
@@ -789,7 +793,10 @@ pub fn show(state: &mut VsrAppState, ui: &mut Ui, tab_idx: usize, is_primary: bo
                         p.editor_line_number_fg
                     };
                     painter.text(
-                        pos2(text_origin_x - 16.0, y_top + line_height * 0.5),
+                        pos2(
+                            text_origin_x - if inset { 20. } else { 16. },
+                            y_top + line_height * 0.5,
+                        ),
                         Align2::RIGHT_CENTER,
                         num_str,
                         font_id.clone(),

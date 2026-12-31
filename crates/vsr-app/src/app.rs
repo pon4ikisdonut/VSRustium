@@ -19,6 +19,7 @@ use crate::ui::{activity_bar, editor_area, overlays, panel, sidebar, status_bar,
 mod autosave;
 mod input_queue;
 pub(crate) mod mru;
+pub(crate) mod surface;
 pub(crate) mod zen;
 
 const KEY_CHORD_TIMEOUT: Duration = Duration::from_secs(2);
@@ -843,20 +844,27 @@ impl eframe::App for VsrApp {
                 title_bar::show(&mut self.state, ui);
             });
 
+        let inset = surface::inset(&self.state, ctx);
+        let outside = self.state.palette.title_bar_bg;
         if self.state.zen.is_none() {
-            // Bottom Status Bar (22px)
             egui::TopBottomPanel::bottom("vsr_status_bar")
-                .exact_height(22.0)
+                .exact_height(if inset { surface::STATUS } else { 22.0 })
                 .frame(egui::Frame::NONE)
                 .show(ctx, |ui| {
                     status_bar::show(&mut self.state, ui);
                 });
 
-            // Left Activity Bar (48px)
+            // The outside margin is part of the 48-point column.
             egui::SidePanel::left("vsr_activity_bar")
                 .exact_width(activity_bar::ACTIVITY_BAR_WIDTH)
                 .resizable(false)
-                .frame(egui::Frame::NONE)
+                .frame(if inset {
+                    egui::Frame::NONE
+                        .fill(outside)
+                        .inner_margin(egui::Margin { left: surface::GAP, ..Default::default() })
+                } else {
+                    egui::Frame::NONE
+                })
                 .show(ctx, |ui| {
                     activity_bar::show(&mut self.state, ui);
                 });
@@ -879,6 +887,21 @@ impl eframe::App for VsrApp {
                 });
         }
 
+        if inset {
+            let screen = ctx.screen_rect();
+            let rest = ctx.available_rect();
+            let left = egui::Rect::from_min_max(
+                egui::pos2(screen.left() + f32::from(surface::GAP), rest.top()),
+                rest.left_bottom(),
+            );
+            surface::edge(
+                &ctx.layer_painter(egui::LayerId::background()),
+                left,
+                outside,
+                self.state.palette.side_bar_border,
+            );
+        }
+
         // Resizable Integrated Bottom Panel
         if self.state.panel_visible {
             egui::TopBottomPanel::bottom("vsr_bottom_panel")
@@ -894,8 +917,21 @@ impl eframe::App for VsrApp {
 
         // Central Editor Area
         let editor_bg = self.state.palette.editor_bg;
-        egui::CentralPanel::default().frame(egui::Frame::new().fill(editor_bg)).show(ctx, |ui| {
+        let frame = if inset {
+            egui::Frame::NONE.fill(outside).inner_margin(egui::Margin::symmetric(surface::GAP, 0))
+        } else {
+            egui::Frame::NONE.fill(editor_bg)
+        };
+        egui::CentralPanel::default().frame(frame).show(ctx, |ui| {
+            let rect = ui.max_rect();
+            if inset {
+                ui.set_clip_rect(rect.intersect(ui.clip_rect()));
+                ui.painter().rect_filled(rect, 7, editor_bg);
+            }
             editor_area::show(&mut self.state, ui);
+            if inset {
+                surface::edge(ui.painter(), rect, outside, self.state.palette.side_bar_border);
+            }
         });
 
         // Floating overlays (Command Palette, Quick Open, Theme Picker, Modals)

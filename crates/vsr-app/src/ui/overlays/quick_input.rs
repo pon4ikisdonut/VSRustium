@@ -560,6 +560,9 @@ pub(super) fn show(state: &mut VsrAppState, ctx: &Context) {
     let height = (screen.bottom() - top - FIELD - 24. - scope_height)
         .min(screen.height() * 0.4)
         .max(row_height);
+    // Keep an extra sliver of the next row from peeking through the frame.
+    // Page Up and Page Down use the same count of fully visible results.
+    let height = (height / row_height).floor() * row_height;
     let p = state.palette.clone();
     let color = |key: &str, fallback| {
         state.theme.raw_colors.get(key).map_or(fallback, |hex| hex_to_color32(hex, fallback))

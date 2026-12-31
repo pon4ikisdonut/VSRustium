@@ -77,7 +77,12 @@ pub fn show(state: &mut VsrAppState, ui: &mut Ui) {
     // Commands can reveal a hidden view temporarily without changing its pin.
     let views = layout.items().filter_map(|(v, pin)| (pin || active == Some(v)).then_some(v));
     let len = views.clone().count();
-    let slot = (bar.height() / (len + usize::from(extension.is_some()) + 2) as f32).min(48.);
+    let inset = crate::app::surface::inset(state, ui.ctx());
+    let slot = (bar.height() / (len + usize::from(extension.is_some()) + 2) as f32).min(if inset {
+        44.
+    } else {
+        48.
+    });
     if slot <= 0. {
         return;
     }
@@ -133,7 +138,13 @@ pub fn show(state: &mut VsrAppState, ui: &mut Ui) {
         let active = active == Some(view);
         if active || resp.hovered() {
             let side = 32_f32.min((slot - 2.).max(0.)).min(rect.width());
-            let background = if active {
+            let background = if inset && active {
+                if p.is_dark {
+                    egui::Color32::from_gray(0x35)
+                } else {
+                    egui::Color32::from_gray(0xe4)
+                }
+            } else if active {
                 state
                     .theme
                     .raw_colors
@@ -150,7 +161,7 @@ pub fn show(state: &mut VsrAppState, ui: &mut Ui) {
                 background,
             );
         }
-        if active {
+        if active && !inset {
             painter.rect_filled(
                 Rect::from_min_size(rect.min, vec2(2., slot)),
                 0,

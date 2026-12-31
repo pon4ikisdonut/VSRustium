@@ -328,9 +328,9 @@ fn show_tab_bar(state: &mut VsrAppState, ui: &mut Ui, can_drag: bool) {
     let hover_bg = if !modern {
         p.list_hover_bg
     } else if p.is_dark {
-        Color32::from_white_alpha(18)
+        Color32::from_gray(0x39)
     } else {
-        Color32::from_black_alpha(18)
+        Color32::from_gray(0xdf)
     };
     if modern {
         painter.rect_filled(bar, TAB_TOP, strip_bg);

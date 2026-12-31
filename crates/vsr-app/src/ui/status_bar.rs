@@ -134,28 +134,47 @@ fn editor_items(ui: &mut Ui, state: &mut VsrAppState, fg: Color32) {
     }
 }
 
-/// Render exactly 22 points, with the editor items right-aligned.
+/// Keep the entire height available for status items at either density.
 pub fn show(state: &mut VsrAppState, ui: &mut Ui) {
+    let inset = crate::app::surface::inset(state, ui.ctx());
     let p = &state.palette;
     let fg = p.status_bar_fg;
     let bg =
         if state.workspace_root.is_some() { p.status_bar_bg } else { p.status_bar_no_folder_bg };
-    let (_, bar) = ui.allocate_space(vec2(ui.available_width(), 22.));
+    let height = if inset { crate::app::surface::STATUS } else { 22. };
+    let (_, bar) = ui.allocate_space(vec2(ui.available_width(), height));
     ui.painter().rect_filled(bar, 0, bg);
-    ui.painter().hline(
-        bar.x_range(),
-        bar.top() + 0.5,
-        egui::Stroke::new(1.0_f32, p.status_bar_border),
+    if !inset {
+        ui.painter().hline(
+            bar.x_range(),
+            bar.top() + 0.5,
+            egui::Stroke::new(1.0_f32, p.status_bar_border),
+        );
+    }
+    let local = Rect::from_min_size(
+        bar.min + vec2(if inset { 8. } else { 0. }, 0.),
+        vec2(34., bar.height()),
     );
-    let local = Rect::from_min_size(bar.min, vec2(34., bar.height()));
     let left_start = pos2(local.right() + 3., bar.top());
     let local_resp = ui.interact(local, ui.id().with("workspace"), Sense::click());
-    ui.painter().rect_filled(
-        local,
-        0,
-        if local_resp.hovered() { p.focus_border } else { p.accent },
+    if inset {
+        if local_resp.hovered() {
+            ui.painter().rect_filled(local.shrink(3.), 4, p.list_hover_bg);
+        }
+    } else {
+        ui.painter().rect_filled(
+            local,
+            0,
+            if local_resp.hovered() { p.focus_border } else { p.accent },
+        );
+    }
+    icons::codicon(
+        ui.painter(),
+        local.center(),
+        '\u{eb3a}',
+        16.,
+        if inset { fg } else { p.accent_foreground },
     );
-    icons::codicon(ui.painter(), local.center(), '\u{eb3a}', 16., p.accent_foreground);
     picker(ui, local_resp, "Workspace", |ui| {
         if ui.button("Open Folder…").clicked() {
             execute_command(state, ui.ctx(), "workbench.action.files.openFolder");
@@ -263,7 +282,7 @@ pub fn show(state: &mut VsrAppState, ui: &mut Ui) {
             .id_salt("right")
             .max_rect(Rect::from_min_max(
                 pos2(left.cursor().left() + 4., bar.top()),
-                bar.max - vec2(5., 0.),
+                bar.max - vec2(if inset { 12. } else { 5. }, 0.),
             ))
             .layout(egui::Layout::right_to_left(egui::Align::Center)),
     );
