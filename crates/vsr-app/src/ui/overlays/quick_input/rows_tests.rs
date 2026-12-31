@@ -188,6 +188,183 @@ fn quick_input_target_distinguishes_identical_filenames_positions_and_command_ow
 }
 
 #[test]
+fn command_palette_ranks_titles_labels_words_ids_and_fuzzy_matches() -> anyhow::Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let (mut state, _) = setup(tmp.path())?;
+    state.overlay = Overlay::CommandPalette;
+    for (query, expected) in [
+        ("fold", "editor.fold"),
+        ("  View: FoLD  ", "editor.fold"),
+        ("editor.fold", "editor.fold"),
+        ("view fold", "editor.fold"),
+        ("fold 3", "editor.foldLevel3"),
+        ("unfold", "editor.unfold"),
+        ("save", "workbench.action.files.save"),
+        ("open file", "workbench.action.files.openFile"),
+        ("File: Open Folder...", "workbench.action.files.openFolder"),
+        ("File: Open Folder…", "workbench.action.files.openFolder"),
+        ("find in folder", "filesExplorer.findInFolder"),
+        ("find in folder...", "filesExplorer.findInFolder"),
+        ("keyboard shortcuts", "workbench.action.openGlobalKeybindings"),
+        ("new file", "workbench.action.files.newUntitledFile"),
+        ("files.newUntitled", "workbench.action.files.newUntitledFile"),
+        ("fldlvl4", "editor.foldLevel4"),
+    ] {
+        let rows = results(&state, &format!(">{query}")).items;
+        assert!(
+            matches!(&rows[0].action, Action::Command(id) if id == expected),
+            "{query:?} returned {:?}",
+            rows[0].label
+        );
+    }
+    let folded = results(&state, ">fold");
+    assert_eq!(folded.items[1].label, "View: Fold All");
+    let rename =
+        folded.items.iter().find(|item| item.label.starts_with("Explorer: Rename")).unwrap();
+    let hits = highlights::for_row(rename, folded.filter);
+    assert_eq!(hits.label.len(), 1);
+    assert_eq!(&rename.label[hits.label[0].clone()], "Fold");
+    let grouped = results(&state, ">fold 3");
+    let item = &grouped.items[0];
+    let hits = highlights::for_row(item, grouped.filter);
+    assert_eq!(
+        hits.label.iter().map(|r| &item.label[r.clone()]).collect::<Vec<_>>(),
+        ["Fold", "3"]
+    );
+    assert!(results(&state, ">zzz-no-such-command").items.is_empty());
+    Ok(())
+}
+
+#[test]
+fn command_palette_preserves_unicode_offsets_and_live_command_identity() -> anyhow::Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let (mut state, _) = setup(tmp.path())?;
+    state.host.owner = Some("demo.İмена".into());
+    state.host.commands = vec![
+        ("demo.индекс".into(), "İndex".into()),
+        ("demo.foldAll".into(), "Свернуть Всё".into()),
+        ("demo.fold".into(), "Свернуть".into()),
+        ("demo.Fold".into(), "Другое".into()),
+        ("editor.fold".into(), "Fold".into()),
+    ];
+    for (query, expected, parts) in [
+        ("свернуть", "demo.fold", &["Свернуть"][..]),
+        ("св вс", "demo.foldAll", &["Св", "Вс"][..]),
+        ("index", "demo.индекс", &["İndex"][..]),
+        ("demo.ИНДЕКС", "demo.индекс", &["demo.индекс"][..]),
+        ("demo.fold", "demo.fold", &["demo.fold"][..]),
+        ("demo.Fold", "demo.Fold", &["demo.Fold"][..]),
+    ] {
+        let rows = results(&state, &format!(">{query}")).items;
+        let item = &rows[0];
+        assert!(
+            matches!(&item.action, Action::Command(id) if id == &format!("vsrustium.host:{expected}"))
+        );
+        let hits = highlights::for_row(item, query);
+        let found = hits
+            .label
+            .iter()
+            .map(|r| &item.label[r.clone()])
+            .chain(hits.detail.iter().map(|r| &item.detail[r.clone()]))
+            .collect::<Vec<_>>();
+        assert_eq!(found, parts, "{query:?}");
+    }
+    for query in [">editor.fold", ">fold"] {
+        let rows = results(&state, query).items;
+        assert!(matches!(&rows[0].action, Action::Command(id) if id == "editor.fold"));
+        assert!(
+            matches!(&rows[1].action, Action::Command(id) if id == "vsrustium.host:editor.fold")
+        );
+    }
+    let slot = Id::new("slot");
+    let target = |state: &VsrAppState| row::target(slot, &results(state, ">demo.fold").items[0]);
+    let old = target(&state);
+    state.host.owner = Some("another.owner".into());
+    assert_ne!(target(&state), old);
+    Ok(())
+}
+
+#[test]
+fn command_palette_large_catalog_orders_equal_titles_by_id_and_keeps_late_exact_hits(
+) -> anyhow::Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let (mut state, _) = setup(tmp.path())?;
+    let count = 2048;
+    state.host.commands = (0..count)
+        .rev()
+        .map(|n| (format!("sample.run{n:04}"), "Launch Sample".to_owned()))
+        .collect();
+    let started = std::time::Instant::now();
+    let all = results(&state, ">launch sample").items;
+    let broad = started.elapsed();
+    assert_eq!(all.len(), count);
+    assert!(all.windows(2).all(|pair| pair[0].detail < pair[1].detail));
+    let started = std::time::Instant::now();
+    let exact = results(&state, ">sample.run0000").items;
+    let narrow = started.elapsed();
+    assert_eq!(exact.len(), 1);
+    assert_eq!(exact[0].detail, "sample.run0000");
+    state.host.commands.reverse();
+    let again = results(&state, ">launch sample").items;
+    assert!(again.iter().map(|x| &x.detail).eq(all.iter().map(|x| &x.detail)));
+    eprintln!("Palette, {count} extension commands: broad {broad:?}, exact {narrow:?}");
+    Ok(())
+}
+
+#[test]
+fn command_palette_resets_keyboard_selection_and_highlights_the_winning_title() -> anyhow::Result<()>
+{
+    let tmp = tempfile::tempdir()?;
+    let (mut state, ctx) = setup(tmp.path())?;
+    crate::actions::open_overlay(&mut state, Overlay::CommandPalette);
+    let paint = |state: &mut VsrAppState, events| frame(state, &ctx, 600., events);
+    let stroke = |key| Event::Key {
+        key,
+        physical_key: None,
+        pressed: true,
+        repeat: false,
+        modifiers: Modifiers::NONE,
+    };
+    let _ = paint(&mut state, vec![]);
+    let _ = paint(&mut state, vec![Event::Text("fold".into())]);
+    let output = paint(&mut state, vec![]);
+    assert!(bounds(&output, "View: Fold").bottom() <= bounds(&output, "View: Fold All").top());
+    let _ = paint(&mut state, vec![stroke(Key::ArrowDown)]);
+    assert_eq!(state.overlay_selected_idx, 1);
+    let _ = paint(&mut state, vec![Event::Text(" 3".into())]);
+    assert_eq!(state.overlay_selected_idx, 0);
+    assert_eq!(state.overlay_query, ">fold 3");
+    let _ = bounds(&paint(&mut state, vec![]), "View: Fold Level 3");
+    let _ = paint(&mut state, vec![stroke(Key::Escape)]);
+    assert_eq!(state.overlay, Overlay::None);
+    Ok(())
+}
+
+#[test]
+fn command_palette_swap_alias_tracks_the_current_editor_group() -> anyhow::Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let (mut state, _) = setup(tmp.path())?;
+    let query = ">swap editor groups";
+    assert!(results(&state, query).items.is_empty());
+    state.new_untitled_tab();
+    for stacked in [false, true] {
+        state.split_towards(stacked);
+        for right in [true, false] {
+            state.right_pane_active = right;
+            let rows = results(&state, query);
+            assert_eq!(rows.items.len(), 1);
+            let item = &rows.items[0];
+            assert!(
+                matches!(&item.action, Action::Command(id) if id == state.group_move_command())
+            );
+            let hits = highlights::for_row(item, rows.filter);
+            assert_eq!(&item.detail[hits.detail[0].clone()], "Swap Editor Groups");
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn quick_input_stacks_command_id_and_keys_and_keeps_gear_outside_the_action() -> anyhow::Result<()>
 {
     const ID: &str = "workbench.action.files.newUntitledFile";

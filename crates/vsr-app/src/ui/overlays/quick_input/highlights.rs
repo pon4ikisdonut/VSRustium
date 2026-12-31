@@ -1,11 +1,13 @@
 //! Resolve highlights for painted rows only. A path is scored in directory/name
 //! order, but the result row presents the name first.
-use super::{matches, Item};
+use super::{commands, matches, Item};
 use std::{borrow::Cow, ops::Range};
 
 pub(super) enum Source {
     Label,
     Detail,
+    Command(usize),
+    CommandDetail,
     RootName(usize),
     RootPath,
     OpenPath,
@@ -27,6 +29,10 @@ pub(super) fn for_row<'a>(item: &'a Item, filter: &str) -> Hits<'a> {
     match item.source {
         Source::Label => hits.label = matches(&item.label, filter).unwrap_or_default(),
         Source::Detail => hits.detail = matches(&item.detail, filter).unwrap_or_default(),
+        Source::Command(offset) => {
+            hits.label = commands::ranges(&item.label[offset..], filter, offset)
+        }
+        Source::CommandDetail => hits.detail = commands::ranges(&item.detail, filter, 0),
         Source::RootName(prefix) => {
             hits.label = matches(&item.label[prefix..], filter).unwrap_or_default();
             for range in &mut hits.label {

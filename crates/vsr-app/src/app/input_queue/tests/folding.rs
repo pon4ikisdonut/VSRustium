@@ -40,6 +40,22 @@ fn palette(app: &mut VsrApp, ctx: &Context, name: &str) {
 }
 
 #[test]
+fn command_palette_fold_executes_the_exact_action_in_a_batched_f1_frame() -> anyhow::Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let (mut app, ctx) = editor(tmp.path())?;
+    app.state.active_doc_mut().unwrap().set_cursor_position(Position::zero());
+    let before = app.state.active_doc().unwrap().buffer.text();
+    palette(&mut app, &ctx, "fold");
+    assert_eq!(folded(&app), [0]);
+    palette(&mut app, &ctx, "VIEW: UNFOLD");
+    assert!(folded(&app).is_empty());
+    palette(&mut app, &ctx, "editor.fold");
+    assert_eq!(folded(&app), [0]);
+    assert_eq!(app.state.active_doc().unwrap().buffer.text(), before);
+    Ok(())
+}
+
+#[test]
 fn recursive_chords_preserve_children_siblings_and_the_previous_undo() -> anyhow::Result<()> {
     let tmp = tempfile::tempdir()?;
     let (mut app, ctx) = editor(tmp.path())?;

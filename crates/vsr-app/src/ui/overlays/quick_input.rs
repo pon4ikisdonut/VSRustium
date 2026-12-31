@@ -7,7 +7,7 @@ use egui::{
     pos2, vec2, Align, Color32, Context, FontId, Id, Key, Modifiers, ScrollArea, Sense, Stroke,
     StrokeKind,
 };
-use vsr_core::{builtin_commands, NotificationLevel, Position};
+use vsr_core::{NotificationLevel, Position};
 
 use crate::state::quick_open::OpenTarget;
 use crate::{
@@ -16,6 +16,7 @@ use crate::{
     theme::{hex_to_color32, FileIconTheme, ThemePalette},
 };
 
+mod commands;
 mod files;
 mod highlights;
 mod roots;
@@ -384,77 +385,7 @@ fn results<'a>(state: &VsrAppState, query: &'a str) -> Results<'a> {
     } else if let Some(commands) = query.strip_prefix('>') {
         out.filter = commands.trim();
         out.empty = "No matching commands.".into();
-        let needle = out.filter.to_lowercase();
-        let mut ranked = Vec::new();
-        for (id, title) in &state.host.commands {
-            let label = match &state.host.owner {
-                Some(owner) => format!("Extension {owner}: {title}"),
-                None => format!("Extension: {title}"),
-            };
-            let by_id = matches(&label, out.filter).is_none();
-            if !by_id || id.to_lowercase().contains(&needle) {
-                let mut item = Item::new(label, Action::Command(format!("vsrustium.host:{id}")));
-                item.icon = Some('\u{eae6}');
-                if by_id {
-                    item.source = Source::Detail;
-                }
-                item.detail = id.clone();
-                ranked.push((1, item));
-            }
-        }
-        for offer in crate::host::offers(state) {
-            let package = &offer.extension.id;
-            let label = format!("Activate {package}: {}…", offer.title);
-            let by_id = matches(&label, out.filter).is_none();
-            if !by_id || offer.id.to_lowercase().contains(&needle) {
-                let mut item = Item::new(
-                    label,
-                    Action::Activate { package: package.clone(), command: offer.id.to_owned() },
-                );
-                item.detail = offer.id.to_owned();
-                item.icon = Some('\u{eae6}');
-                if by_id {
-                    item.source = Source::Detail;
-                }
-                // A declaration must never displace a matching built-in or live command.
-                ranked.push((4, item));
-            }
-        }
-        for cmd in builtin_commands() {
-            // Only the direction toward the peer can move a group in a pair.
-            let swap = vsr_core::command::editor_groups::is_move(cmd.id.as_str());
-            if swap && (!state.split_editor || cmd.id.as_str() != state.group_move_command()) {
-                continue;
-            }
-            let label = cmd.label();
-            let lower = label.to_lowercase();
-            let score = if lower.starts_with(&needle) {
-                0
-            } else if lower.contains(&needle) || (swap && "swap editor groups".contains(&needle)) {
-                1
-            } else if cmd.id.as_str().to_lowercase().contains(&needle) {
-                2
-            } else if matches(&label, out.filter).is_some() {
-                3
-            } else {
-                continue;
-            };
-            let mut item = Item::new(label, Action::Command(cmd.id.to_string()));
-            item.icon = Some(row::command_icon(cmd.category));
-            if score == 2 {
-                item.detail = cmd.id.to_string();
-                item.source = Source::Detail;
-            } else if swap {
-                item.detail = "Swap Editor Groups".into();
-                if score == 1 && !lower.contains(&needle) {
-                    item.source = Source::Detail;
-                }
-            }
-            item.printed_keys = Some(cmd.keybinding_hint.unwrap_or_default());
-            ranked.push((score, item));
-        }
-        ranked.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.label.cmp(&b.1.label)));
-        out.items = ranked.into_iter().map(|(_, item)| item).collect();
+        out.items = commands::items(state, out.filter);
     } else if query.starts_with(':') {
         out.filter = "";
         let Some(doc) = state.active_doc() else {
@@ -1059,6 +990,19 @@ mod tests {
                 matches!(&item.action, Action::Activate { package, command } if package == name && command == id)));
         }
         assert!(state.host.commands.is_empty());
+        // A manifest that reuses a built-in ID cannot take over that action,
+        // including after the package disappears between display and accept.
+        let mut deferred = results(&state, &query).items.into_iter().filter(
+            |item| matches!(&item.action, Action::Activate { command, .. } if command == id),
+        );
+        let selected = deferred.next().unwrap();
+        assert_eq!(deferred.count(), 1);
+        assert!(
+            matches!(&selected.action, Action::Activate { package, .. } if package == "demo.one")
+        );
+        state.extensions.update_local("demo.one", None);
+        selected.run(&mut state, &Context::default(), OpenTarget::Active);
+        assert!(state.tabs.is_empty() && state.host.commands.is_empty());
         Ok(())
     }
 

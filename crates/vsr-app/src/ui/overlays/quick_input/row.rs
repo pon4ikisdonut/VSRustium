@@ -35,7 +35,10 @@ pub(super) fn target(slot: Id, item: &Item) -> Id {
         Action::Tab(tab) => id.with(tab),
         Action::Terminal(tab) => id.with(tab),
         Action::Line(pos) => id.with(pos),
-        Action::Command(name) | Action::Checkout(name) => id.with(name),
+        // A replacement extension host can register the same ID under a
+        // different owner between pointer down and pointer up.
+        Action::Command(name) => id.with((name, &item.label)),
+        Action::Checkout(name) => id.with(name),
         Action::Activate { package, command } => id.with((package, command)),
         Action::Folder(entry) => id.with(&entry.path),
         Action::Browse(picker, index) => id.with(picker.folders().get(*index)),
