@@ -11,7 +11,7 @@ use vsr_lsp::{LspCompletionEdit, LspCompletionItem, LspStatus, TextDocumentSyncK
 
 #[derive(Debug, Clone)]
 pub(crate) struct Source {
-    request_id: u64,
+    pub(crate) request_id: u64,
     session: LspSession,
     document: DocumentId,
     version: u64,
@@ -57,6 +57,9 @@ fn span(
     let long = buffer.lsp_to_char(replace.end.into())?;
     if !(start <= cursor.head && cursor.head <= short && short <= long)
         || long - start > 16 * 1024
+        // Unicode separators such as U+2028 split editor rows but not LSP
+        // lines. Do not remove another row unless the user selected it.
+        || (cursor.is_collapsed() && buffer.char_to_line(start) != buffer.char_to_line(long))
         || (!cursor.is_collapsed() && (cursor.range() != (start, short) || short != long))
     {
         return None;
@@ -79,10 +82,9 @@ fn rank(
                 let (start, _) = span(edit, buffer, caret, false)?;
                 // A zero-width edit inserts at the caret. Never guess a word
                 // there or remove an unrelated prefix on the server's behalf.
-                caret.head - start > 256
-                    || filter
-                        .unwrap_or(&item.label)
-                        .starts_with(&buffer.slice_chars(start, caret.head))
+                let candidate = filter.unwrap_or(&item.label);
+                caret.head - start <= candidate.len()
+                    && candidate.starts_with(&buffer.slice_chars(start, caret.head))
             } else {
                 filter.unwrap_or_else(|| item.insertion()).starts_with(typed)
             };
@@ -263,6 +265,46 @@ mod tests {
 
     fn range(start: usize, end: usize) -> serde_json::Value {
         json!({"start":{"line":0,"character":start},"end":{"line":0,"character":end}})
+    }
+
+    #[test]
+    fn completion_long_edits_still_require_a_matching_prefix_to_rank_first() {
+        let text = "x".repeat(300);
+        let doc = EditorDocument::from_text(DocumentId::new(1), None, LanguageId::Rust, &text);
+        let items = LspCompletionItem::list_from_json(&json!([
+            {"label":"unrelated", "sortText":"a", "textEdit":{"range":range(0,300),"newText":"a"}},
+            {"label":"local", "sortText":"b", "filterText":"xx", "textEdit":{"range":range(299,300),"newText":"b"}},
+            {"label":"full", "sortText":"c", "filterText":text, "textEdit":{"range":range(0,300),"newText":"c"}}
+        ]));
+        let items = rank(items, "", &doc.buffer, Some(Cursor::collapsed(300)));
+        assert_eq!(
+            items.iter().map(|i| i.label.as_str()).collect::<Vec<_>>(),
+            ["local", "full", "unrelated"]
+        );
+    }
+
+    #[test]
+    fn completion_does_not_replace_another_editor_row_within_one_lsp_line() {
+        let text = "keep\u{2028}pri\u{2029}tail";
+        let mut doc = EditorDocument::from_text(DocumentId::new(1), None, LanguageId::Rust, text);
+        doc.cursors = vec![Cursor::collapsed(8)];
+        assert_eq!(doc.buffer.char_to_lsp(8), Some(Position::new(0, 8)));
+        let items = LspCompletionItem::list_from_json(&json!([
+            {"label":"left","textEdit":{"range":range(0,8),"newText":"bad"}},
+            {"label":"right","textEdit":{"insert":range(5,8),"replace":range(5,13),"newText":"bad"}}
+        ]));
+        for item in &items {
+            assert!(!accept(&mut doc, item, false));
+            assert!(!accept(&mut doc, item, true));
+        }
+        assert!(rank(items, "pri", &doc.buffer, Some(doc.primary_cursor())).is_empty());
+        assert!(!doc.has_journal());
+        let valid =
+            item(json!({"label":"print","textEdit":{"range":range(5,8),"newText":"print"}}));
+        assert!(accept(&mut doc, &valid, false));
+        assert_eq!(doc.buffer.text(), "keep\u{2028}print\u{2029}tail");
+        assert!(doc.undo());
+        assert_eq!(doc.buffer.text(), text);
     }
 
     #[test]

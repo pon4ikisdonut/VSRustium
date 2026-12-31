@@ -386,9 +386,7 @@ pub fn show(state: &mut VsrAppState, ui: &mut Ui, tab_idx: usize, is_primary: bo
             state.signature_help = None;
             state.completion_popup = Default::default();
         } else {
-            if state.completion_popup.source.is_some()
-                && (!state.completion_current() || ui.input(|i| i.key_pressed(Key::Escape)))
-            {
+            if state.completion_popup.source.is_some() && !state.completion_current() {
                 state.completion_popup = Default::default();
             }
             handle_hint_keys(state, ui);
@@ -429,7 +427,7 @@ pub fn show(state: &mut VsrAppState, ui: &mut Ui, tab_idx: usize, is_primary: bo
         }
     }
 
-    // Apply suggestions before draining syntax edits and notifying the server.
+    // Apply clicked suggestions before draining syntax edits and notifying the server.
     if is_primary
         && state.completion_popup.open
         && !state.completion_popup.items.is_empty()
@@ -1135,6 +1133,53 @@ pub fn show(state: &mut VsrAppState, ui: &mut Ui, tab_idx: usize, is_primary: bo
     }
 }
 
+// Route events in order. A frame may contain several arrows and Enter,
+// or an edit that invalidates the response before the next key.
+fn handle_completion_key(state: &mut VsrAppState, event: &Event, visible_lines: usize) -> bool {
+    let Event::Key { key, pressed: true, modifiers, .. } = *event else { return false };
+    if !state.completion_popup.open && state.completion_popup.source.is_none() {
+        return false;
+    }
+    if !state.completion_current() {
+        state.completion_popup = Default::default();
+        return false;
+    }
+    if key == Key::Escape && modifiers == Modifiers::NONE {
+        state.completion_popup = Default::default();
+        return true;
+    }
+    if key == Key::Tab && modifiers == Modifiers::SHIFT {
+        // Let the active snippet move back before falling through to outdent.
+        state.completion_popup = Default::default();
+        return false;
+    }
+    let popup = &mut state.completion_popup;
+    let count = popup.items.len();
+    if !popup.open || count == 0 {
+        return false;
+    }
+    let selected = popup.selected.min(count - 1);
+    match key {
+        Key::ArrowDown if modifiers == Modifiers::NONE => popup.selected = (selected + 1) % count,
+        Key::ArrowUp if modifiers == Modifiers::NONE => {
+            popup.selected = (selected + count - 1) % count
+        }
+        Key::Enter | Key::Tab
+            if modifiers == Modifiers::NONE
+                || (key == Key::Enter && modifiers == Modifiers::SHIFT) =>
+        {
+            if state.accept_completion(selected, modifiers.shift) {
+                if let Some(doc) = state.active_doc_mut() {
+                    ensure_cursor_visible(doc, visible_lines);
+                }
+                state.cursor_blink_epoch = std::time::Instant::now();
+            }
+        }
+        _ => return false,
+    }
+    true
+}
+
 fn show_completion_popup(
     state: &mut VsrAppState,
     ui: &mut Ui,
@@ -1143,7 +1188,7 @@ fn show_completion_popup(
     line_height: f32,
     first_line: usize,
 ) -> bool {
-    if !state.completion_current() || ui.input(|i| i.key_pressed(Key::Escape)) {
+    if !state.completion_current() {
         state.completion_popup = Default::default();
         return false;
     }
@@ -1151,25 +1196,14 @@ fn show_completion_popup(
     let count = state.completion_popup.items.len();
     state.completion_popup.selected = state.completion_popup.selected.min(count.saturating_sub(1));
 
-    let before = state.completion_popup.selected;
-    if ui.input(|i| i.key_pressed(Key::ArrowDown)) {
-        state.completion_popup.selected = (state.completion_popup.selected + 1) % count;
-    } else if ui.input(|i| i.key_pressed(Key::ArrowUp)) {
-        state.completion_popup.selected = (state.completion_popup.selected + count - 1) % count;
-    }
     let selected = state.completion_popup.selected;
-    if let Some(replace) = ui.input(|i| {
-        i.events.iter().find_map(|e| match e {
-            Event::Key { key: key @ (Key::Enter | Key::Tab), pressed: true, modifiers, .. }
-                if !modifiers.ctrl && !modifiers.command && !modifiers.alt =>
-            {
-                Some(*key == Key::Enter && modifiers.shift)
-            }
-            _ => None,
-        })
-    }) {
-        return state.accept_completion(selected, replace);
-    }
+    let request = state.completion_popup.source.as_ref().map(|s| s.request_id);
+    let slot = ui.id().with("lsp_completion_selection");
+    let previous = ui.data_mut(|data| {
+        let last = data.get_temp::<(Option<u64>, usize)>(slot);
+        data.insert_temp(slot, (request, selected));
+        last
+    });
 
     let cursor_line = state.active_doc().map_or(first_line, |d| d.cursor_position().line);
     let mut accept = None;
@@ -1193,14 +1227,18 @@ fn show_completion_popup(
                 .show(ui, |ui| {
                     ui.set_max_width((editor_rect.width() - gutter_w - 24.).clamp(112., 340.));
                     ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Truncate);
-                    egui::ScrollArea::vertical().max_height(180.0).show(ui, |ui| {
+                    let mut scroll = egui::ScrollArea::vertical().max_height(180.0).animated(false);
+                    if previous.is_none_or(|(id, _)| id != request) {
+                        scroll = scroll.vertical_scroll_offset(0.);
+                    }
+                    scroll.show(ui, |ui| {
                         for (idx, item) in state.completion_popup.items.iter().enumerate() {
                             let response = ui.selectable_label(
                                 idx == selected,
                                 egui::RichText::new(crate::ui::review::text(&item.label))
                                     .monospace().size(12.0),
                             );
-                            if idx == selected && before != selected {
+                            if idx == selected && previous != Some((request, selected)) {
                                 response.scroll_to_me(None);
                             }
                             if response.clicked() {
@@ -1799,49 +1837,29 @@ fn handle_keyboard_input(
     for event in events {
         state.validate_snippet_session(tab_idx);
 
-        // Completion navigation belongs to the popup. Do not move the cursor
-        // or insert a newline before applying the selected completion.
-        if state.completion_popup.open
-            && !state.completion_popup.items.is_empty()
-            && matches!(
-                &event,
-                Event::Key {
-                    key: Key::ArrowUp | Key::ArrowDown | Key::Enter | Key::Escape,
-                    pressed: true,
-                    ..
-                }
-            )
-        {
+        if handle_completion_key(state, &event, visible_lines) {
+            ctx.request_repaint();
             continue;
         }
         let navigating_snippet = state.snippet_session.is_some();
-        // The completion popup is painted after keyboard editing. Leave its
-        // Tab event untouched so it can accept the selected completion instead
-        // of indenting or expanding a snippet.
         if let Event::Key { key: Key::Tab, pressed: true, modifiers, .. } = &event {
             let ctrl = modifiers.command || modifiers.ctrl;
-            if !ctrl {
-                let completion_open =
-                    state.completion_popup.open && !state.completion_popup.items.is_empty();
-                if completion_open {
-                    continue;
-                }
-                if (navigating_snippet || !state.snippets.is_empty())
-                    && state.handle_snippet_tab_with_clipboard(
-                        tab_idx,
-                        modifiers.shift,
-                        &read_from_clipboard().unwrap_or_default(),
-                    )
+            if !ctrl
+                && (navigating_snippet || !state.snippets.is_empty())
+                && state.handle_snippet_tab_with_clipboard(
+                    tab_idx,
+                    modifiers.shift,
+                    &read_from_clipboard().unwrap_or_default(),
+                )
+            {
+                if let Some(TabContent::Editor(doc)) =
+                    state.tabs.get_mut(tab_idx).map(|t| &mut t.content)
                 {
-                    if let Some(TabContent::Editor(doc)) =
-                        state.tabs.get_mut(tab_idx).map(|t| &mut t.content)
-                    {
-                        ensure_cursor_visible(doc, visible_lines);
-                    }
-                    state.validate_snippet_session(tab_idx);
-                    state.cursor_blink_epoch = std::time::Instant::now();
-                    continue;
+                    ensure_cursor_visible(doc, visible_lines);
                 }
+                state.validate_snippet_session(tab_idx);
+                state.cursor_blink_epoch = std::time::Instant::now();
+                continue;
             }
         }
 
