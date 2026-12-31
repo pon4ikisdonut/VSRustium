@@ -83,6 +83,19 @@ Two local Linux release builds differed only by the checkpoint change and the me
 
 Typical latency remained around 9.5 ms. The 4 KiB insertion p95 rose about 4 ms. The largest improvement was in occasional long waits at the recovery interval. The revised build had no samples above 50 ms in these runs. This fixture has no breakpoints and does not measure closing a window, which can still wait for the writer. Repeat on native filesystems and Windows before generalizing.
 
+## Quick Open checks on 2026-12-31
+
+The development build after 0.2.4 highlights matches in both the directory and file name. The release-mode `benchmark_quick_open_100` checked equal results before timing a full sort and a bounded top 100 on 100,000 synthetic paths. The table shows median milliseconds across seven runs per method, alternating the order. The host was also building other targets. Compare methods within each row. These samples do not measure key-to-paint time or a change since the preceding release.
+
+| Query | Windows full sort | Windows top 100 | Debian 12 full sort | Debian 12 top 100 |
+| --- | ---: | ---: | ---: | ---: |
+| Empty | 72.50 | 13.69 | 129.96 | 5.60 |
+| `rs` | 81.98 | 36.89 | 120.10 | 39.21 |
+| `main.rs` | 51.92 | 36.70 | 58.90 | 42.56 |
+| `язык` | 41.28 | 34.90 | 49.24 | 39.85 |
+
+In the UI, a scoped or nonempty query over an index with at least 4,096 entries runs on a worker. A pending `Alt+Enter` retains the request to open beside the active editor until results arrive. Editing the query or changing the index invalidates a deferred selection. The unscoped empty picker can take its first candidates directly.
+
 ## Development checks on 2026-12-29
 
 The recovery, tab and notebook changes were tested with local 0.2.3 development builds. The SHA-256 prefixes of the Windows GNU and Linux executables were `77b018fcea6c8933` and `ddf958dc210bd7fb`. The host and measurement scripts are described above. These results also establish the baseline for further launch work.

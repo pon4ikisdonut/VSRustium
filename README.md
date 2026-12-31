@@ -98,9 +98,27 @@ The interface is drawn with Rust’s `egui` and `eframe`. The text editor uses a
 
 Profiles, selective settings sync, and a limited extension test adapter API are included in 0.2.4. Cloud sync, remote extension execution, arbitrary editor groups and webviews remain missing. See the [roadmap](TODO.md) for acceptance criteria.
 
-### New in 0.2.4
+### Try the development build
 
-The [full changelog](CHANGELOG.md) covers the changes since 0.2.3. Use the commit in the Actions artifact name to distinguish development snapshots from the published release.
+The version string still reads 0.2.4. Use the commit in the [Actions artifact name](https://github.com/pon4ikisdonut/VSRustium/actions/workflows/ci.yml?query=branch%3Adev) to identify a development build. The [stable guide](https://github.com/pon4ikisdonut/VSRustium/blob/v0.2.4/README.md) matches the published packages. The [Unreleased section](CHANGELOG.md#unreleased) lists additions since then, including implementation and type navigation, staging a single resolution, background task readiness, editor group controls, Node tests on save and Docker startup logs.
+
+#### Open another file beside a draft
+
+With a text editor active, press `Ctrl+P` and type a file name or path. Add a location such as `models/main.rs:2:21`. Press `Alt+Enter` or click the split icon on that row. The original editor stays in place. If two groups are already open, the other group shows the result and its previous tab stays open. A stacked pair keeps its orientation. Enter alone opens normally.
+
+Quick Open highlights matches in the file name and path. In the Command Palette, the gear on a built-in command opens Keyboard Shortcuts. Use `Ctrl+Home` or `Ctrl+End` to reach the first or last result. Home and End still move within the query.
+
+By default, matching tab names show enough of the parent path to tell them apart. In User Settings, look up `workbench.editor.labelFormat`. Choose `short` for the immediate parent, `medium` for the workspace-relative directory or `long` for the full directory. Hover over a shortened tab to check its path.
+
+![A recovered two-column session with an unsaved src/main.rs, models/main.rs and Test Explorer moved above Search](docs/open-beside.png)
+
+#### Arrange the Activity Bar and scrollbars
+
+Drag a built-in view icon up or down. Right-click the bar to pin or hide a view, or choose **Reset Activity Bar**. At least one built-in view stays pinned. A command can temporarily reveal a hidden view. Hot Exit keeps this layout with the workspace when the window owns its session. An extension view is available only while its host provides it.
+
+In Settings, search for `editor.scrollbar.vertical` or `editor.scrollbar.horizontal`. Each accepts `auto`, `visible` or `hidden`. Automatic sliders appear during interaction and fade when idle. Hiding them leaves wheel and keyboard scrolling available. Set `editor.minimap.showSlider` to `always` or `mouseover`. Each editor group uses the settings of its file.
+
+### Workflows in 0.2.4 and dev
 
 #### Complete a word
 
@@ -905,6 +923,7 @@ Place `.json` or `.code-snippets` files in the snippets directory before startin
 | Command Palette | `Ctrl+Shift+P` / `F1` |
 | Open Keyboard Shortcuts | `Ctrl+K Ctrl+S` |
 | Quick Open | `Ctrl+P` |
+| Open the selected file beside the active editor | `Alt+Enter` in Quick Open |
 | Search from the current file's breadcrumbs | `Ctrl+Shift+.` |
 | Go to line / document symbol | `Ctrl+G` / `Ctrl+Shift+O` |
 | Expand / shrink selection | `Shift+Alt+Right` / `Shift+Alt+Left` (macOS uses `Ctrl+Cmd+Shift` with the arrows) |

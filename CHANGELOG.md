@@ -4,6 +4,9 @@
 
 ### Added
 
+- Use `Alt+Enter` or the split button in Quick Open to keep a draft visible beside a result. Highlights span names and directories. The palette shows shortcuts and a gear for built-in commands.
+- Distinguish matching tab names by folder and choose a label format. Drag Activity Bar icons to reorder them and use the context menu to change which views stay pinned.
+- Configure vertical and horizontal scrollbars and the minimap slider per folder. The title field, tab strip and default sidebar width now follow the available space.
 - Open or preview implementations and type definitions with an approved language server. If indexing is still in progress, an empty reply suggests trying again later.
 - Review a saved result in Merge Editor and stage only that file. Cancelling leaves the Git index unchanged.
 - Start a local foreground task after one background process reports readiness. The plan stops the process when the foreground task ends.

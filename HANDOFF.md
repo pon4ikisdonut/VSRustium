@@ -126,6 +126,18 @@ The maintainer's [second dev series](https://github.com/pon4ikisdonut/VSRustium/
 - **Notebook.** Run a reviewed Python batch in a fresh kernel. Let a second cell use a variable from the first and force an exception before a final sentinel. Apply the completed responses once. `notebook/output_edits.rs` limits each edit to output fields and execution counts. Check unknown metadata, selections, breakpoint positions and byte-exact Undo on CRLF.
 - **Git and settings.** Open the cached branch picker from both entry points. Cancel once, then track a remote branch without fetching. Check the upstream, worktree and open documents. Repeat with an unsaved file. For shortcut sync review selected rules in two disposable profiles and try importing a conflict and a clipboard chord.
 
+### Validation of Quick Open, tab labels and the Activity Bar
+
+Windows GNU passed 1,693 tests and Debian 12 passed 1,772. The two cold-start tests passed separately on each platform. Both passed formatting, strict Clippy and 20 CLI checks. Linux also passed Rust 1.91, X11 and Wayland. Release smoke registered 194 Windows and 195 Linux commands.
+
+The X11 project had `src/main.rs` and `models/main.rs`. With an unsaved edit in the first, `Alt+Enter` opened `models/main.rs:2:21` beside it. Typing one character and saving changed only the second file and preserved CRLF. The split icon opened a third tab opposite the second file. Reopening the original tab and saving wrote the first edit. Repeated the picker at 780 × 548. Check `quick_input_` and `state::quick_open::` for keyboard, pointer and pending searches.
+
+In a separate run, drag Testing above Search, hide Extensions and wait for the checkpoint. Reopening the isolated profile restored both editors, the draft, the new order and the hidden view. Reset restored the default layout. Keep `activity_bar_`, `revisiting_recovery_` and `tab_labels_` in regression checks. Never write the old window's state under a new workspace ID.
+
+On the same 1360 × 840 X11 desktop as VS Code 1.151.1, the command field now starts at x=447, Explorer ends around x=348 and the first code line starts around x=422. Compare the same Rust files at the same scale. Fonts, syntax colors, panel edges and row spacing still differ.
+
+[CI for 48a56c6](https://github.com/pon4ikisdonut/VSRustium/actions/runs/52864341971) passed all ten jobs. The three artifact digests, twelve package files and Windows documents matched the run and its commit. Packaged smoke passed on Windows, X11 and Wayland. Offline package inspection passed without a production signature.
+
 ### Validation of language navigation, task readiness, merge review, group layout, JavaScript and Docker
 
 Windows GNU passed 1,659 tests and Debian 12 passed 1,738. Both passed formatting, strict Clippy, the two separate cold-start tests and 20 CLI checks. Release smoke registered 194 Windows and 195 Linux commands. The Linux build also passed Rust 1.91, X11 and Wayland. Four initial debugpy, clangd and rust-analyzer checks timed out on a busy builder. All four passed in isolation and the full suite passed on the same sources. Rechecked SSHFS save, undo and recovery, live Open VSX and the published 0.2.4 metadata.

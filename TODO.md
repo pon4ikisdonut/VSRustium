@@ -125,6 +125,9 @@ The goal is a fast native Rust editor for everyday use with familiar VS Code wor
 
 ## P2 — Daily use and remaining parity
 
+- [x] **Workbench** — open a Quick Open result beside an unsaved editor by keyboard and mouse. Check a deferred query, a missing path and two files with the same name.
+- [x] **Workbench** — restore pinned Activity Bar views without duplicating a draft when another window changes only the layout. Test four similar tab paths, narrow command rows and separate scrollbar settings in two panes.
+
 - [x] **Editor** — group nearby replacements without moving breakpoints across unchanged rows. Check dense matches, empty captures, budget errors, exact Undo and one-off Find navigation.
 - [x] **Profiles** — rename a named profile without moving its directory. Check a stale second window, a reserved name and reopening by the new name.
 - [x] **Notebooks** — copy a clean cell up or down. Keep attachments and custom metadata, clear stale results, verify unique IDs and undo the copy.
