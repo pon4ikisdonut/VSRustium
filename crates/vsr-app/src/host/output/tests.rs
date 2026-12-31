@@ -102,6 +102,12 @@ fn output_channels_live_node_never_publish_failed_over_budget_or_late_operations
                 for (let i = 0; i < 129; i++) log.clear();
             });
             c.registerCommand('reset', () => { log.clear(); log.append('clean'); });
+            c.registerCommand('dispose', () => {
+                log.dispose();
+                log.dispose();
+                assert.throws(() => log.append('discarded'));
+                assert.throws(() => log.show());
+            });
         };
     "#,
     )?;
@@ -115,6 +121,59 @@ fn output_channels_live_node_never_publish_failed_over_budget_or_late_operations
     registered(&mut state, "reset")?;
     wait(&mut state, &ctx);
     assert_eq!(state.host.output.selected().unwrap().lines, ["clean"]);
+    registered(&mut state, "dispose")?;
+    wait(&mut state, &ctx);
+    assert!(state.host.process.is_some() && state.host.output.entries().is_empty());
+    Ok(())
+}
+
+#[test]
+fn output_channels_live_node_keep_inserted_snippets_and_rollback_refused_editor_requests(
+) -> Result<()> {
+    if !with_node() {
+        return Ok(());
+    }
+    let tmp = tempfile::tempdir()?;
+    let ctx = egui::Context::default();
+    let mut state = activate(
+        tmp.path(),
+        &ctx,
+        r#"
+        const {window:w, commands:c, SnippetString} = require('vscode');
+        const assert = require('node:assert/strict');
+        exports.activate = () => {
+            const log = w.createOutputChannel('Notes');
+            log.appendLine('ready');
+            c.registerCommand('reject', async () => {
+                log.dispose();
+                assert.equal(await w.activeTextEditor.insertSnippet(new SnippetString('$CLIPBOARD')), false);
+            });
+            c.registerCommand('stale', async () => {
+                log.clear();
+                await assert.rejects(() => w.showTextDocument(w.activeTextEditor.document));
+            });
+            c.registerCommand('insert', async () => {
+                assert.equal(await w.activeTextEditor.insertSnippet(new SnippetString('ok')), true);
+                log.appendLine('inserted');
+            });
+        };
+    "#,
+    )?;
+    let path = tmp.path().join("notes.txt");
+    fs::write(&path, "")?;
+    state.open_file(&path).unwrap();
+    registered(&mut state, "reject")?;
+    wait(&mut state, &ctx);
+    registered(&mut state, "stale")?;
+    state.active_doc_mut().unwrap().insert_text("x");
+    wait(&mut state, &ctx);
+    assert_eq!(state.host.output.entries()[0].lines, ["ready"]);
+    registered(&mut state, "insert")?;
+    wait(&mut state, &ctx);
+    assert_eq!(state.host.output.entries()[0].lines, ["ready", "inserted"]);
+    assert_eq!(state.active_doc().unwrap().buffer.text(), "xok");
+    assert!(state.active_doc_mut().unwrap().undo());
+    assert_eq!(state.active_doc().unwrap().buffer.text(), "x");
     Ok(())
 }
 
@@ -212,6 +271,9 @@ fn output_channels_limit_bytes_lines_count_and_reject_reused_handles() -> Result
     assert_eq!(channels.entries[0].raw.len(), BYTES - 3);
     channels.apply(vec![write("\n".repeat(4096))], true)?;
     assert_eq!(channels.entries[0].lines.len(), 2048);
+    channels.apply(vec![write("partial".into())], true)?;
+    assert_eq!(channels.entries[0].lines.len(), 2048);
+    assert_eq!(channels.entries[0].lines[2047], "partial");
     channels.apply(vec![Dispose { id: 1 }], true)?;
     assert!(channels.apply(vec![create(1)], true).is_err());
     assert!(channels.apply(vec![write("stale".into())], true).is_err());

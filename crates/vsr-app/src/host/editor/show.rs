@@ -31,7 +31,7 @@ impl Show {
         let command =
             state.host.picker.as_mut().ok_or_else(|| anyhow!("Unexpected editor request"))?;
         ensure!(
-            !command.cancelled && command.count < 4 && self.id == command.count + 1,
+            !command.closed() && command.count < 4 && self.id == command.count + 1,
             "Stale editor request"
         );
         command.count = self.id;
@@ -39,7 +39,9 @@ impl Show {
         if !matches!(answer, Answer::Shown(true)) {
             // A snippet commits immediately. A second edit or dialog must
             // never reuse the previous snapshot, even after a caught failure.
-            state.host.picker.as_mut().unwrap().cancelled = true;
+            let command = state.host.picker.as_mut().unwrap();
+            command.snippet_inserted = matches!(answer, Answer::Inserted(_));
+            command.cancelled = !command.snippet_inserted;
         }
         state
             .host

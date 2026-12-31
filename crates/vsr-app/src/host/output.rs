@@ -44,6 +44,9 @@ pub(crate) struct Channels {
     entries: Vec<Channel>,
     last_id: u32,
     current: Option<u32>,
+    // A confirmed tree item invokes a command without a command picker.
+    // Set only from the outbound request, never from a provider's response.
+    pub(super) tree_command: bool,
     pub(crate) focus: bool,
 }
 
@@ -69,7 +72,9 @@ impl Channel {
             return;
         }
         let bytes = self.raw.len().saturating_sub(BYTES);
-        let lines = self.raw.rmatch_indices('\n').nth(2048).map_or(0, |(at, _)| at + 1);
+        // A final append without a newline still consumes a displayed row.
+        let breaks = if self.raw.ends_with('\n') { 2048 } else { 2047 };
+        let lines = self.raw.rmatch_indices('\n').nth(breaks).map_or(0, |(at, _)| at + 1);
         let skip = self.raw.ceil_char_boundary(bytes.max(lines));
         if skip != 0 {
             self.raw.drain(..skip);
@@ -202,7 +207,9 @@ pub(super) fn receive(
 ) -> Result<()> {
     ensure!(
         state.host.test_folder.is_none()
-            && (pending.activation || command.is_some_and(|p| !p.cancelled))
+            && (pending.activation
+                || state.host.output.tree_command
+                || command.is_some_and(|p| !p.cancelled))
             && pending.test.is_none()
             && pending.tree.is_none(),
         "Unexpected output channel response"

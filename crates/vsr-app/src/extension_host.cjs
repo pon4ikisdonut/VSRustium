@@ -301,6 +301,7 @@ function commandPicker(seq) {
         const answer = pending.snippet ? (reply.inserted ?? reply.shown) : reply.shown;
         if (pending.snippet ? answer !== false && !answer?.selection : typeof answer !== 'boolean') return;
         if (pending.snippet || !answer) closed = true;
+        if (!answer) cancelled = true;
         const {resolve} = pending;
         pending = undefined;
         resolve(answer);
@@ -769,7 +770,8 @@ async function handle(request, token, picker, output) {
 }
 async function respond(seq, request, token, picker) {
   let reply;
-  const output = !request.testFolder && (request.entry || request.command) ? outputs.begin() : undefined;
+  const output = !request.testFolder && (request.entry || request.command || request.treeCommand)
+    ? outputs.begin() : undefined;
   try { reply = await handle(request, token, picker, output); }
   catch (error) { reply = {error:display(error)}; }
   // Even a fire-and-forget call cannot leave a dialog for the next command.

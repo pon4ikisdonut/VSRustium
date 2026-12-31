@@ -1,12 +1,15 @@
 const v = require('vscode');
 const assert = require('node:assert/strict');
 exports.activate = ({subscriptions}) => {
+  const output = v.window.createOutputChannel('Tree actions');
+  subscriptions.push(output);
   const event = new v.EventEmitter(), group = {}, leaf = {}, other = {};
   leaf.self = leaf; // Test command arguments must not cross the JSON boundary.
   let change = 0, visits = 0, mode = '';
   const provider = {
     onDidChangeTreeData:event.event,
     async getChildren(element) {
+      output.appendLine('read');
       assert.equal(v.window.activeTextEditor, undefined);
       assert.ok(v.workspace.workspaceFolders?.length);
       if (element === undefined) {
@@ -43,6 +46,7 @@ exports.activate = ({subscriptions}) => {
   }
   const apply = command('apply', async element => {
     assert.equal(element, leaf);
+    output.appendLine('apply');
     await v.window.activeTextEditor.edit(edit => edit.insert(new v.Position(0, 0), 'ok '));
     ++change;
     event.fire(group);

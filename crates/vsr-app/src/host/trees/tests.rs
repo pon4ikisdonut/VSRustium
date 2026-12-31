@@ -277,6 +277,7 @@ fn approved_node_view_in_a_narrow_sidebar_requires_review_and_handles_idle_event
     click(&ctx, &mut state, "Run…");
     assert!(state.host.trees.review.is_some() && state.host.pending.is_none());
     click(&ctx, &mut state, "Cancel");
+    assert!(state.host.output.entries()[0].lines.is_empty());
     assert!(state.host.trees.review.is_none() && state.host.pending.is_none());
     actions::prepare(&mut state, 1)?;
     state.sidebar_visible = false;
@@ -290,6 +291,7 @@ fn approved_node_view_in_a_narrow_sidebar_requires_review_and_handles_idle_event
     click(&ctx, &mut state, "Run…");
     click(&ctx, &mut state, "Run Command");
     wait(&mut state, &ctx);
+    assert_eq!(state.host.output.entries()[0].lines, ["apply"]);
     assert_eq!(state.active_doc().unwrap().buffer.text(), "ok 🚀\u{2028}\u{2029}!");
     tick_until(&ctx, &mut state, |v| v.page.is_some());
     assert_eq!(rows(&state).len(), 3);

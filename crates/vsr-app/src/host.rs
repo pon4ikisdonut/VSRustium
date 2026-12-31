@@ -609,7 +609,9 @@ impl Host {
             folder.check_request(&request, &pending)?;
         }
         let process = self.process.as_ref().ok_or_else(|| anyhow::anyhow!("Extension stopped"))?;
+        let tree_command = request.get("treeCommand").is_some();
         process.send(request)?;
+        self.output.tree_command = tree_command;
         self.trees.cancel_review();
         self.pending = Some(pending);
         Ok(())
@@ -840,7 +842,7 @@ pub(crate) fn poll(state: &mut VsrAppState, ctx: &egui::Context) {
             }
             if let Some(edit) = reply.edited {
                 if state.host.marker_folder.is_some()
-                    || picker.as_ref().is_some_and(|command| command.cancelled)
+                    || picker.as_ref().is_some_and(picker::Command::closed)
                 {
                     return;
                 }

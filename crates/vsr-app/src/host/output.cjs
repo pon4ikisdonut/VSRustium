@@ -37,7 +37,12 @@ function outputChannels(calls, display) {
     }
     function record(op) {
       const current = calls.getStore()?.output;
-      if (!current?.ids.has(id)) return;
+      if (!current || !id) return;
+      if (!current.ids.has(id)) {
+        if (op.op === 'dispose') return;
+        throw Error('Output channel is closed');
+      }
+      if (op.op === 'write' && !op.replace && !op.text) return;
       current.record({...op, id});
       if (op.op === 'dispose') current.ids.delete(id);
     }
@@ -48,7 +53,7 @@ function outputChannels(calls, display) {
     }
     return Object.freeze({
       name,
-      append(value) { if (value) write(value, false, false); },
+      append(value) { write(value, false, false); },
       appendLine(value) { write(value, false, true); },
       replace(value) { write(value, true, false); },
       clear() { write('', true, false); },

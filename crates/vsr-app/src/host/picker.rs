@@ -163,12 +163,25 @@ pub(super) struct Command {
     name: String,
     pub(super) count: u8,
     pub(super) cancelled: bool,
+    pub(super) snippet_inserted: bool,
     dialog: Option<Dialog>,
 }
 
 impl Command {
     pub(super) fn new(name: &str) -> Self {
-        Self { name: name.into(), count: 0, cancelled: false, dialog: None }
+        Self {
+            name: name.into(),
+            count: 0,
+            cancelled: false,
+            snippet_inserted: false,
+            dialog: None,
+        }
+    }
+
+    // Both outcomes close the editor transaction. Only a cancelled command
+    // must discard its output channel changes.
+    pub(super) fn closed(&self) -> bool {
+        self.cancelled || self.snippet_inserted
     }
 }
 
@@ -249,7 +262,7 @@ pub(super) fn open(
     let folder = state.host.source.as_ref().ok_or_else(|| anyhow!("Unknown extension source"))?;
     let command = state.host.picker.as_mut().ok_or_else(|| anyhow!("Unexpected dialog"))?;
     ensure!(
-        request.id() == command.count + 1 && !command.cancelled && command.dialog.is_none(),
+        request.id() == command.count + 1 && !command.closed() && command.dialog.is_none(),
         "Stale extension dialog request"
     );
     let name = state
